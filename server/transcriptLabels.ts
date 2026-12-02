@@ -121,6 +121,23 @@ function* labelledLow(p: string): Steps<boolean> {
 }
 
 /**
+ * w7646: fewer icacls processes for a tree nobody else can have labelled (a slot's plugin stage): each call is a new
+ * process, and on Windows a process start is nearly all of its cost (measured on BEAST, idle: 16 ms to start a process,
+ * 16-17 ms a whole icacls call; one slot's 194 folders took 960 calls, so about 16 s, and about 2 minutes a slot on
+ * LothDesktop at 100% CPU).
+ * - `fresh`: nothing in the tree is Low yet (a stage folder this process just copied, under a Medium folder no Low
+ *   process can write to): the per-folder read that skips a Low folder is not made (a third of a Low walk's calls).
+ * - `oneCall`: `<dir>\*` is labelled with the folders' inheritable label, so a folder's sub-folders take it in that same
+ *   call and none needs one of its own (a file takes the same level; the inherit flags mean nothing on a file; measured:
+ *   194 of 194 such calls answered 0). Same order as before: to Low a sub-folder still gets its label after all inside
+ *   it, to Medium before its entries are read. A folder with a link in it is labelled entry by entry as before.
+ */
+export interface LabelTreeOptions {
+  fresh?: boolean;
+  oneCall?: boolean;
+}
+
+/**
  * Labels the folder `root` and everything in it `level`: files plain, folders `(OI)(CI)`. Never with icacls /T, which follows
  * junctions: a Low worker could plant one in its own Low folder and have this Medium host relabel any folder Low (w5774,
  * measured on BEAST). Junctions and links are skipped, not labelled, and counted in the answer.
@@ -130,7 +147,7 @@ function* labelledLow(p: string): Steps<boolean> {
  * left as it is (nothing Medium is inside one, and walking it could race a worker). A folder with no link in it is labelled
  * with one `<dir>\*` call; its sub-folders get their inheritable label after that.
  */
-function* labelTreeSteps(root: string, level: 'low' | 'medium', account: string | undefined, found?: string[], odd?: string[]): Steps<number> {
+function* labelTreeSteps(root: string, level: 'low' | 'medium', account: string | undefined, found?: string[], odd?: string[], opts: LabelTreeOptions = {}): Steps<number> {
   if (isLink(root)) throw new Error(`${root} is a junction or link; not labelled (w5703)`);
   if (hasTrickName(root)) throw new Error(`${JSON.stringify(root)} has a name ending in a dot or a space, or a device name such as NUL; not labelled (w6380, w6452)`);
   const dirLabel = `(OI)(CI)${level}`;
@@ -154,9 +171,9 @@ function* labelTreeSteps(root: string, level: 'low' | 'medium', account: string 
     if (level === 'medium') {
       if (!entries.length) return;
       if (skipped) for (const e of entries.filter((x) => !x.link && !x.dir)) yield* icaclsLabel(e.p, level, account);
-      else yield* icaclsLabel(path.join(dir, '*'), level, account);
+      else yield* icaclsLabel(path.join(dir, '*'), opts.oneCall ? dirLabel : level, account);
       for (const d of dirs) {
-        yield* icaclsLabel(d, dirLabel, account);
+        if (skipped || !opts.oneCall) yield* icaclsLabel(d, dirLabel, account);
         // Review w6362: read again before walking it. Its parent is Medium by now, but what was listed is not trusted.
         if (isLink(d)) {
           links++;
@@ -168,19 +185,19 @@ function* labelTreeSteps(root: string, level: 'low' | 'medium', account: string 
       return;
     }
     const todo: string[] = [];
-    for (const d of dirs) if (!(yield* labelledLow(d))) todo.push(d);
+    for (const d of dirs) if (opts.fresh || !(yield* labelledLow(d))) todo.push(d);
     for (const d of todo) yield* inside(d);
     if (!entries.length) return;
     if (skipped) for (const e of entries.filter((x) => !x.link && !x.dir)) yield* icaclsLabel(e.p, level, account);
-    else yield* icaclsLabel(path.join(dir, '*'), level, account);
-    for (const d of skipped ? todo : dirs) yield* icaclsLabel(d, dirLabel, account);
+    else yield* icaclsLabel(path.join(dir, '*'), opts.oneCall ? dirLabel : level, account);
+    if (skipped || !opts.oneCall) for (const d of skipped ? todo : dirs) yield* icaclsLabel(d, dirLabel, account);
   }
   if (level === 'medium') {
     yield* icaclsLabel(root, dirLabel, account);
     // Review w6362: the root's own parent may be Low, so it could have been swapped for a link since the check above.
     if (isLink(root)) throw new Error(`${root} turned into a junction or link while it was labelled; not walked (w6362)`);
     yield* inside(root);
-  } else if (!(yield* labelledLow(root))) {
+  } else if (opts.fresh || !(yield* labelledLow(root))) {
     // Review w6374: likewise here, after the icacls read; a root under a Low parent could have been swapped since.
     if (isLink(root)) throw new Error(`${root} turned into a junction or link before it was walked; not labelled (w6374)`);
     yield* inside(root);
@@ -190,8 +207,8 @@ function* labelTreeSteps(root: string, level: 'low' | 'medium', account: string 
 }
 
 /** labelTreeSteps with a synchronous icacls (the spawner: one conversation's files). Answers the links skipped. */
-export function labelTreeSync(root: string, level: 'low' | 'medium', icacls: IcaclsSync = realIcacls, account = currentAccount(), found?: string[], odd?: string[]): number {
-  return runSteps(labelTreeSteps(root, level, account, found, odd), icacls);
+export function labelTreeSync(root: string, level: 'low' | 'medium', icacls: IcaclsSync = realIcacls, account = currentAccount(), found?: string[], odd?: string[], opts: LabelTreeOptions = {}): number {
+  return runSteps(labelTreeSteps(root, level, account, found, odd, opts), icacls);
 }
 
 /**

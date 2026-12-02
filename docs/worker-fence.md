@@ -1465,7 +1465,8 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   at the shared folder's own path (`ownFiles`), never through the junction, which the Low worker could swap. Proven by
   `server/transcriptLabels.test.ts` "Windows: a slot's own home" on the Windows CI.
 - **Made by** `ensureSlotHome`: at the daemon's start for every sandbox and every light folder (`agentN`, w7392)
-  (`startSlotHomes`, one `slot Claude homes (<mode>):` line naming each slot's state), and before each sandbox or light
+  (`startSlotHomes`, one `slot Claude homes (<mode>):` line naming each slot's state; w7646: in the background, after the
+  daemon is on the portal and its tray runs, see "Filled in the background" below), and before each sandbox or light
   folder agent's launch (`server/launch.ts`), so a slot added later or a link a worker broke is repaired. It carries `settings.json` once (as `carrySettings`: never `enabledPlugins`,
   `extraKnownMarketplaces` or credential helpers) and relinks `projects`: a link that leads elsewhere (a junction left on
   a root that moved, or one a worker swapped) is removed without following it, an empty folder is removed, anything else
@@ -1489,7 +1490,7 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   cache folders `installed_plugins.json` names and the marketplace checkout `known_marketplaces.json` names, moves their
   paths into the slot's `plugins`, and turns those plugins on in the slot's `settings.json` (`enabledPlugins` and the
   marketplace's `extraKnownMarketplaces` entry, as `claude plugin install` does; without them they load disabled, measured
-  with `claude plugin list`). w7408: it is built in `tools-medium/slot-plugins/<slot>-XXXXXX` (no worker can write
+  with `claude plugin list`). w7408: it is built in `tools-medium/slot-plugins/<slot>.stage` (w7646; was `<slot>-XXXXXX`) (no worker can write
   `tools-medium`, so nothing can be swapped under the copy; on an elevated Windows publish it is given to the daemon's user
   there, then labelled Low bottom-up by `labelTreeSync`) and renamed in by the child held in the home (review w7400). What
   stood at `plugins` is renamed out (a rename never follows a link at its last name; a link is taken away) and kept as the
@@ -1501,6 +1502,22 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   plugins out never says "not seeded" for a slot that was seeded, and always removes its stage folder. About 21 MB and 0.6 s on LothDesktop (measured). Nothing is seeded when the Medium folder is
   not on the shared home's versions, or names a path outside its `plugins`: the home then waits for the publish, and its
   agent starts in the shared home, as before. Every later publish refreshes a seeded home like any other (`slotHomesIn`).
+- **Filled in the background (w7646).** On LothDesktop (2026-12-02, CPU at 100%) the slot step ran before the daemon
+  connected, one slot at a time, each in a child given 120 s: about 2 minutes a slot, 26 minutes off the portal, six slots
+  timed out, and each timed-out child left a `<slot>-XXXXXX` copy behind (79 there). The time is icacls processes: one
+  slot's 194 folders took 960 of them (a read, a `<dir>\*` and a label per folder to Low, then the backup to Medium), and a
+  Windows process start is nearly all of a call's 16-17 ms (measured on BEAST). Now:
+  - the daemon sets `FF_CLAUDE_SLOT_HOMES` at once and fills the homes after connect and the tray, `SLOT_PARALLEL` (4) slots
+    at a time, each child with `SLOT_BACKGROUND_MS` (30 min), never holding its event loop; a slot not ready yet keeps its
+    agents in the shared home, as before. It logs a line per slot with its time;
+  - a fresh stage is labelled with one icacls per folder (`labelTreeSync` `fresh` and `oneCall`: no reads, and `<dir>\*`
+    takes the folders' inheritable label): 380 calls a slot instead of 960. Measured on BEAST (37-54% CPU from other work):
+    one slot 18.2 s to 8.3 s, eight slots 145 s to 27 s;
+  - one stage folder per slot, `<slot>.stage`, with a `state.json` (copied, given, labelled): a child ended part way leaves
+    it, and the next try resumes it; one seed of a slot at a time (`<slot>.lock`, taken over from a gone process);
+  - the daemon sweeps `slot-plugins` after each fill (`sweepSlotStages`, in a child): the `<slot>-XXXXXX` leftovers, stages
+    of slots no longer listed and gone locks older than an hour, each labelled Medium top-down before removal; the backups
+    `<slot>.replaced` stay. Only inside `<root>/tools-medium/slot-plugins`, refused when that is a link.
 - **Never through a worker's link (review w7394).** The worker can write its slot home, and the seed, carrySettings and the
   publish run outside every fence. So a slot's `settings.json` is read only when it is a plain file with one name
   (`readOwnJson`: opened with O_NOFOLLOW and non-blocking on macOS and Linux, checked on the open file); a link, a second
