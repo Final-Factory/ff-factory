@@ -54,6 +54,29 @@ export const SOCKET_MAX_BACKOFF_MS = 2_000;
 export const SOCKET_SLOW_BACKOFF_MS = 30_000;
 
 /**
+ * w7668 (review note 1): an attempt that fails before it opens within this long was refused (the portal down or
+ * restarting, or a proxy answering for it at once), not left waiting by a stalled portal, whose upgrades hang for
+ * SOCKET_CONNECT_TIMEOUT_MS or more. The count of slow attempts then starts again, so a page that had timed out twice
+ * before a watchdog restart looks again within about 2 s once the portal is back, not in 15-45 s.
+ */
+export const SOCKET_REFUSED_MS = 2_000;
+
+/** The count of slow attempts in a row after an attempt failed `failedAfterMs` after it began, before it opened. */
+export function socketSlowAfterFailure(slow: number, failedAfterMs: number): number {
+  return failedAfterMs < SOCKET_REFUSED_MS ? 0 : slow;
+}
+
+/**
+ * w7668 (review note 1): when a kept slow attempt (the spare) is closed from the far end while the page waits out a
+ * backoff, the portal ended it (a restart drops every connection) or a proxy gave up on it. Try once soon instead of
+ * sitting out the rest of the wait: at most `leftMs`, else 0.375-0.625 s. The count of slow attempts is kept, so if
+ * that attempt hangs too, the waits grow as before; if it is refused, socketSlowAfterFailure starts them again.
+ */
+export function socketRetryAfterSpareClosedMs(leftMs: number, rand: number): number {
+  return Math.max(0, Math.min(leftMs, socketBackoffMs(0, rand)));
+}
+
+/**
  * The wait before attempt `attempt` (0 first), with `rand` in [0, 1) for the jitter: ±25%, and ±50% once `slow` attempts
  * in a row timed out (w7668: SOCKET_SLOW_BACKOFF_MS), so pages stalled together spread out.
  */
