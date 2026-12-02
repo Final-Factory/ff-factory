@@ -1322,6 +1322,7 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   the first one on PATH and resolves the server again. On BEAST that was Python 3.10, which needs packages (tomli)
   the daemon's own warm never fetched, and Low agents still had no bridge (`CONNECTION_CLOSED`). The daemon now fills
   the cache once more under the Low APPDATA when the fence comes on ("its package is in ... for Low agents"; w5402).
+- **uv's Python and the missing Low folders** (w5403 on LothLaptop, fixed by w6947). With no managed Python under the Low APPDATA, uv fell back to the Microsoft Store `python.exe` alias, which fails under the moved home of the scoped Unity MCP server (`Broken Python trampoline`, exit 2): no bridge. The server now gets `UV_PYTHON` set to the daemon's pinned Python. And `lowTargets` labelled only the `WORKER_CHILDREN` that already existed, so on LothLaptop `gamedata` and `player-cache` were missing and a Low worker could not create them under the Medium root (the player's data folder and `build_player.sh`'s cache were refused); the daemon now creates them and labels them Low.
 - **`AppData\LocalLow` is writable at Low by Windows' design**, so the fence does not stop a player writing there. The
   game's own data goes to `FF_GAME_DATA_DIR` (w5297), but Unity's native writes are not checked.
 
@@ -1331,7 +1332,7 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
 |---|---|---|---|
 | LothDesktop | `V:\ffw` | half a day after the code lands: label, Git copy, setting on, one editor plus one player plus one agent turn | Steam Input in players; any tool that writes `%USERPROFILE%` directly (not through the env var) is refused and must be moved into the root |
 | BEAST | `F:\ffw` | the same, through an ffsb sandbox (the BEAST rule) | the ffsb helpers run outside the root on C: and must stay Medium; check they never run inside a Low worker |
-| LothLaptop | its root | the same | laptop power and GPU switching unchanged; the same Steam Input caveat |
+| LothLaptop | `V:\ffw` | the same. **Fence on** (w5403, 2026-11-29 and 2026-12-02, measured from a Low worker in slot1): `whoami /groups` Low (S-1-16-4096); git commit and `gh api user` work; a `unity-slot run` batchmode build exits 0 with the licence resolved; writes to `%USERPROFILE%`, `C:\`, `V:\` and `V:\ffw` are refused, `$TMPDIR` allowed; `ff-leftovers list` and `end` work; after w6947 a new Low session has the `mcp__UnityMCP__*` tools, and its server runs on the daemon's `python-3.13.17` and answers (no editor started, under lothsahn's hold); `gamedata` and `player-cache` exist, labelled `Low:(OI)(CI)(NW)`, and a Low file write into each works. **Check 5's player run: not run, LothLaptop hold** (lothsahn: "don't run any further tests that can cause poweroffs"); a 2026-11-29 run before w6947 started and quit by itself but could not write `gamedata` | laptop power and GPU switching unchanged; the same Steam Input caveat; LothLaptop powers off under load |
 
 Not changed by any of these: the person's own Medium processes, the daemon itself (it stays Medium and launches
 workers), firewall rules and the network.
