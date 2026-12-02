@@ -1,0 +1,60 @@
+import type { FfuSlotsReport, SessionInfo, WorkItem } from '../shared/types.ts';
+import { ffuMoveOffers, ffuSlotsToTake } from '../shared/capacity.ts';
+import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
+import { hasAgentRoom, placeId, type Computer } from './placement.ts';
+import { isMidTurn } from './sessions.ts';
+
+/** What one pass of ffuMovePass reads and does (AgentManager wires it; tests fake it). */
+export interface FfuMoveDeps {
+  places: readonly Computer[];
+  statsOf(id: string): { ffuSlots?: FfuSlotsReport } | undefined;
+  session(id: string): SessionInfo | undefined;
+  openWork(info: SessionInfo): readonly Pick<WorkItem, 'id' | 'title'>[];
+  /** When each waiting worker was last offered a move (session to ms); kept by the caller across passes. */
+  told: Map<string, number>;
+  report(text: string): void;
+}
+
+/**
+ * w7581: offer the dispatcher the move of a worker that has waited FFU_MOVE_AFTER_MS or more in an ffu slot line while another
+ * computer with an agent slot free (FFU work needs only that, hasAgentRoom) has an ffu slot to take (shared/capacity.ts
+ * ffuMoveOffers, from each daemon's slot report). The move itself is stop_agent move_to (moveWorker): it saves and pushes the
+ * worker's work, hands its requests back Queued for the computer named, and a new session goes on there; it never touches a
+ * slot holder (an offer holds none). Only a worker between turns, with no pending permission and with open work, still on the
+ * computer it waits on, is offered (moveWorker refuses one mid-turn). Each worker is offered at most once per FFU_MOVE_AFTER_MS:
+ * a mark is pruned only by age, so room flipping for a tick does not repeat the offer (review w7587). One pass offers each free
+ * slot to one waiter only. Returns the sessions offered.
+ */
+export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
+  const reports = new Map(d.places.map((p) => [p.id, d.statsOf(p.id)?.ffuSlots] as const));
+  const offers = ffuMoveOffers(
+    d.places.map((p) => {
+      const r = reports.get(p.id);
+      return { id: p.id, online: p.online, room: hasAgentRoom(p), ...(p.ffuSlotFree ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}) };
+    }),
+    now,
+  );
+  for (const [sid, at] of [...d.told]) if (now - at >= FFU_MOVE_AFTER_MS) d.told.delete(sid);
+  // Free slots left to offer this pass, per computer.
+  const left = new Map<string, number>();
+  for (const [id, r] of reports) if (r) left.set(id, ffuSlotsToTake(r));
+  const told: string[] = [];
+  for (const o of offers) {
+    if (d.told.has(o.session)) continue;
+    const to = o.to.filter((id) => (left.get(id) ?? 0) > 0);
+    if (!to.length) continue;
+    const info = d.session(o.session);
+    if (!info || info.kind !== 'worker' || !info.machineId || !info.machineSandbox || placeId(info.machineId) !== placeId(o.from)) continue;
+    if (isMidTurn(info) || info.pendingPermissions.length) continue;
+    const reqs = d.openWork(info);
+    if (!reqs.length) continue;
+    d.told.set(o.session, now);
+    left.set(to[0]!, (left.get(to[0]!) ?? 1) - 1);
+    const mins = Math.round((now - Date.parse(o.since)) / 60_000);
+    d.report(
+      `[machines] ffu move offer (w7581): worker ${o.session} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => `${w.id} "${w.title.slice(0, 60)}"`).join(', ')}) has waited ${mins} min in line for an ffu build slot there and holds none, while ${to.join(', ')} ${to.length === 1 ? 'has' : 'have'} one to take. stop_agent ${o.session} with move_to "${to[0]}" moves it: its work is saved and pushed on its branch${o.branch ? ` (${o.branch})` : ''}, its requests are Queued for ${to[0]}, and a new worker there takes a slot at once. Leave it if its work must stay on ${info.machineId}.`,
+    );
+    told.push(o.session);
+  }
+  return told;
+}

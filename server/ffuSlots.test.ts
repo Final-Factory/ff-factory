@@ -1330,6 +1330,38 @@ test('w7548: a freed slot goes to the worker that waited longest; one that stopp
   assert.equal(ffuSlotMain(['take'], d), 0, d.said.join(''));
 });
 
+test('w7581: back-to-back waits keep their place: a slot freed in the gap between two takes stays the waiter\'s', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active'), cccc3333: own('active') };
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners }), { remote });
+  // b waited long (its first refusal 40 min ago, asking again every few minutes), then its take --wait ended.
+  for (let m = 0; m <= 40; m += 5) assert.equal(ffuSlotMain(['take'], at(root, 'bbbb2222', NOW + m * 60_000, { live, owners })), 4);
+  // The slot frees 90 s after b's wait ended, and c, new, asks first: refused, b is still in line and counted as asking.
+  releaseSlot(at(root, 'aaaa1111', NOW + 41 * 60_000, { live, owners }));
+  assert.equal(ffuSlotMain(['take'], at(root, 'cccc3333', NOW + 41.5 * 60_000, { live, owners })), 4);
+  // b's next wait starts 2.5 min after the last: it gets the slot.
+  const b = at(root, 'bbbb2222', NOW + 42.5 * 60_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], b), 0, b.said.join(''));
+});
+
+test('w7581: the slot report names the waiters in line, and take --wait says once, after 20 min, that a move needs a turn end', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 1 }), { remote });
+  let clock = NOW + 60_000;
+  const b = at(root, 'bbbb2222', clock, { live, owners, max: 1 });
+  b.now = () => clock;
+  b.sleep = (ms) => void (clock += ms);
+  assert.equal(ffuSlotMain(['take', '--branch', 'w7581-b', '--wait', '25'], b), 4);
+  const said = b.said.join('');
+  assert.equal(said.match(/FF Factory can move you/g)?.length, 1, said);
+  assert.match(said, /you have waited 20 min in line here; .*between turns/);
+  const r = slotsReport(b);
+  assert.deepEqual(r.waiters?.map((w) => [w.session, w.since, w.branch]), [['bbbb2222', new Date(NOW + 60_000).toISOString(), 'w7581-b']]);
+});
+
 test('w7548: a refused take fetches the shared clone at most every FETCH_FRESH_MS; a take that gets a slot always fetches', (t) => {
   const { root, remote } = world(t);
   const count = (d: FfuSlotDeps) => {

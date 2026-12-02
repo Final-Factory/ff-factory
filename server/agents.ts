@@ -141,6 +141,7 @@ import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
 import { BUILD_PLAN_DOC, BuildPlans, NOT_RELEASE, type BuildPlan, type SeatResult } from './buildPlans.ts';
@@ -1200,6 +1201,16 @@ export class Agents {
     machines.enforceMovedAway = (id, sids, how) => this.enforceMovedAway(id, sids, how);
     // w2884: a worker whose agent host died mid-turn, resumed by Machines: said on its requests' logs.
     machines.workerNote = (sid, text) => void this.orchestrators.noteOnHeld(sid, text);
+    // w7581: a worker waiting long for an ffu slot while another computer has one: the dispatcher is offered its move.
+    const ffuMoveTick = setInterval(() => {
+      try {
+        this.ffuMovePass(Date.now());
+      } catch (e) {
+        console.warn('ffu move offer: pass failed:', (e as Error).message);
+      }
+    }, 60_000);
+    ffuMoveTick.unref?.();
+    this.ticks.push(ffuMoveTick);
     this.placeAgainTick = setInterval(() => this.placeAgain.tick(), 60_000);
     this.placeAgainTick.unref?.();
     this.ticks.push(this.placeAgainTick);
@@ -6321,6 +6332,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     this.orchestrators.linkWorker(cur.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)} in ${key} by FF Factory (w2055): ${why}`);
     console.log(`timed leg (w2055): ${cur.id} started on ${key} as worker ${s.info.id} (${machine}: ${why})`);
     this.machines.report?.(`[machines] timed leg ${cur.id} started on ${key}${moves.length ? ` after ${moves.length} worker(s) moved off it` : ''} (w2055).`);
+  }
+
+  /** w7581: when each waiting worker was last offered a move (session to ms), so the dispatcher is told once per FFU_MOVE_AFTER_MS. */
+  private readonly ffuMoveTold = new Map<string, number>();
+
+  /** w7581: offer the dispatcher the move of a long ffu slot waiter to a computer with a free slot (server/ffuMove.ts). */
+  ffuMovePass(now: number): string[] {
+    return ffuMovePass(
+      {
+        places: this.placesNow(),
+        statsOf: (id) => this.machines.statsOf(id),
+        session: (id) => this.sessions.sessions.get(id)?.info,
+        openWork: (info) => this.openWorkOf(info),
+        told: this.ffuMoveTold,
+        report: (text) => {
+          console.log(text);
+          this.machines.report?.(text);
+        },
+      },
+      now,
+    );
   }
 
   /**

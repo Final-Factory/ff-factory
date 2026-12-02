@@ -39,6 +39,7 @@ import { gitSpawnSync, splitGlobal } from '../server/safeGit.ts';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
 import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
 import type { FfuSlotsReport, FfuSlotView } from '../shared/types.ts';
+import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
 import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
@@ -763,12 +764,16 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
     };
   });
   // w6803: rescues not on origin yet, so the daemon's sweep runs to try them again even with no stale slot.
-  const unpushed = (readSlotState(d.root).rescues ?? []).filter((r) => !r.pushed);
+  const st = readSlotState(d.root);
+  const unpushed = (st.rescues ?? []).filter((r) => !r.pushed);
+  // w7581: the line, so the portal can offer a long waiter a computer with a free slot.
+  const line = lineOf(d, st);
   return {
     at: new Date(d.now()).toISOString(),
     max: d.max,
     slots,
     ...(unpushed.length ? { unpushedRescues: unpushed.map((r) => ({ branch: r.branch, holder: r.holder, slot: r.slot, at: r.at, due: rescueDue(d, r), ...(r.pushError ? { error: r.pushError } : {}) })) } : {}),
+    ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}) })) } : {}),
   };
 }
 
@@ -1302,6 +1307,7 @@ function tellAndKeep(d: FfuSlotDeps, st: FfuSlotState): void {
 export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number): string {
   const until = d.now() + minutes * 60_000;
   let told = false;
+  let toldMove = false;
   let fileErrors = 0;
   for (;;) {
     try {
@@ -1323,6 +1329,15 @@ export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number)
       }
       if (!told) d.say(`ffu-slot: no slot is free; waiting up to ${minutes} min for one (${(e as Error).message.replace(/\. Wait for one:.*$/s, '')})\n`);
       told = true;
+      // w7581: the portal offers a long waiter's move to a computer with a free slot, but only between turns (a move stops its
+      // process): said once, when this session has been in line that long.
+      if (!toldMove) {
+        const me = lineOf(d, readSlotState(d.root)).find((w) => w.session === d.session);
+        if (me && d.now() - (Date.parse(me.since) || d.now()) >= FFU_MOVE_AFTER_MS) {
+          toldMove = true;
+          d.say(`ffu-slot: you have waited ${Math.round((d.now() - Date.parse(me.since)) / 60_000)} min in line here; FF Factory can move you to a computer with a free ffu slot, but only while you are between turns. Commit and push your branch, start this wait again in the background and end your turn (or end your turn with a wake_me check-in instead): your place in line here is kept meanwhile (w7581)\n`);
+        }
+      }
       d.sleep(WAIT_POLL_MS);
       if (d.readFacts) d.facts = d.readFacts() ?? d.facts;
       if (d.readPinMode) d.pinMode = d.readPinMode();

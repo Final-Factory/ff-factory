@@ -767,6 +767,12 @@ export interface FfuSlotsReport {
    * push failed.
    */
   unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; error?: string }[];
+  /**
+   * w7581: the workers in line for a slot there (machine/ffuSlots.ts FfuSlotState.waiters, those still in line), oldest first:
+   * `since` is when each first asked, `seen` when it last did. The portal offers one that has waited long a move to a computer
+   * with a free slot (shared/capacity.ts ffuMoveOffers).
+   */
+  waiters?: { session: string; since: string; seen: string; branch?: string }[];
 }
 
 /**

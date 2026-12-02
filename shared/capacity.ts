@@ -10,6 +10,7 @@
 // the game's needs only an agent slot, not a free game sandbox, an editor or RAM for Unity. needsOf says which a request is.
 import { desktopLacks, needsWindow, pairDrivesMenus, windowLacks, type DesktopSession } from './desktop.ts';
 import { steamAccountText, steamLacks, steamSignedIn, type SteamClient } from './steam.ts';
+import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
 import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
 
 /**
@@ -486,6 +487,37 @@ export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly 
  * `placed` FFU workers started there since that report have not taken yet; false when unknown.
  */
 export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && ffuSlotsToTake(r) > placed;
+
+/** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
+export interface FfuMoveOffer {
+  session: string;
+  from: string;
+  since: string;
+  branch?: string;
+  to: string[];
+}
+
+/**
+ * w7581: the waiters to offer a move: in line on a computer for FFU_MOVE_AFTER_MS or more, still asking (seen within
+ * FFU_WAITER_GONE_MS), holding no slot on any computer, while another online computer with room shows a slot to take
+ * (Computer.ffuSlotFree, which counts the FFU workers placed there since its report). Each computer's report is its daemon's
+ * `ffu-slot list --json` (every 2 min). Every computer that reports slots runs ffu with the toolchain ffu-slot pins (Rust
+ * 1.94.0), so any of them can build it. `to` goes most slots to take first.
+ */
+export function ffuMoveOffers(places: readonly { id: string; online: boolean; room: boolean; ffuSlotFree?: boolean; report?: FfuSlotsReport }[], now: number): FfuMoveOffer[] {
+  const holders = new Set(places.flatMap((p) => p.report?.slots.map((s) => s.holder).filter((h): h is string => !!h) ?? []));
+  const open = places.filter((p) => p.online && p.room && p.ffuSlotFree && p.report).sort((a, b) => ffuSlotsToTake(b.report!) - ffuSlotsToTake(a.report!));
+  const out: FfuMoveOffer[] = [];
+  for (const p of places) {
+    for (const w of p.report?.waiters ?? []) {
+      if (holders.has(w.session) || out.some((o) => o.session === w.session)) continue;
+      if (now - (Date.parse(w.since) || now) < FFU_MOVE_AFTER_MS || now - (Date.parse(w.seen) || 0) >= FFU_WAITER_GONE_MS) continue;
+      const to = open.filter((x) => x.id !== p.id).map((x) => x.id);
+      if (to.length) out.push({ session: w.session, from: p.id, since: w.since, ...(w.branch ? { branch: w.branch } : {}), to });
+    }
+  }
+  return out;
+}
 
 /**
  * w7548: of `ids`, the computers with room that FFU work `w` fits, those it should go to: a computer whose ffu build slots

@@ -131,6 +131,22 @@ line (`slots.json` `waiters`, by when it first asked): while it still asks (with
 holds itself, review w7552), and a later take is refused with exit 4 naming who is
 ahead. One that stopped asking (a wake_me check-in) holds nothing back but keeps its place for 30 min. A worker refused
 at its own two-slot cap, or one that releases a slot, is not in line. `ffu-slot list` prints the line (`waiting`).
+Back-to-back waits by one session keep its place: its entry stays while it asked within 3 min (test 'w7581: back-to-back
+waits keep their place').
+
+**Moving a long waiter to a free slot elsewhere** (w7581, lothsahn: move "ffu workers already queued for a slot to a
+machine with a free one"). The slot report the daemon sends every 2 min (`ffu-slot list --json`) carries the line
+(`waiters`: session, since, seen, branch). Every 60 s the portal (`server/ffuMove.ts` ffuMovePass, offers from
+`ffuMoveOffers` in `shared/capacity.ts`) looks for a waiter in line 20 min or more (`FFU_MOVE_AFTER_MS`, the figure in
+the request), seen within 30 min, holding no slot on any computer, whose worker is between turns with no pending permission and
+open work and is still on the computer it waits on, while another online computer with an agent slot free (FFU work
+needs no editor) reports a free ffu slot (every install pins the same Rust, so any computer that reports
+slots has the toolchain). It then tells the dispatcher once per 20 min per worker (the mark goes only by age, so room flipping for a minute
+does not repeat it, review w7587), each free slot to one waiter per pass, naming `stop_agent <worker> move_to
+"<computer>"`: that route (moveWorker) saves and pushes the branch, queues the requests there, and a new worker takes a
+slot at once. Nothing is moved without the dispatcher, and a slot holder is never offered. A worker mid-turn cannot be
+moved, so `take --wait` says once, after 20 min in line, to push its branch, start the wait again in the background
+and end its turn, or end it with a wake_me check-in (its place is kept meanwhile).
 
 A worker that holds a slot builds only in the slot's target (w4258, lothsahn: "A worker that holds an ffu slot builds in
 that slot's target and never in a private $TMPDIR/ffu-target"). The guard (`server/ffuTargetGuard.ts`) refuses a command
