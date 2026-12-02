@@ -8,9 +8,9 @@ import { until, repos, pool, ready, clockSkew, fakeTicket } from './machineSandb
 
 /**
  * The machine sandbox tests (docs/machines.md): editor starts: bench tickets, Unity slots, a booting editor, an editor closed for a timed run, a queued start.
- * One of the server/machineSandboxes*.test.ts files split out of machineSandboxes.test.ts (w5826), and out of
- * machineSandboxesEditors.test.ts (w7767: 206 s on a slow-disk Windows runner, past the shard's 180 s cap); helpers in
- * machineSandboxesTestKit.ts.
+ * One of the server/machineSandboxes*.test.ts files split out of machineSandboxes.test.ts (w5826). w7767 split four files
+ * more out of this one (WaitLoop, Handover, Worktree, DiskGuard): it took 206 s on a slow-disk Windows runner, past the
+ * shard's 180 s cap. Helpers in machineSandboxesTestKit.ts.
  */
 
 test('w1615, w1860: an editor start takes a shared bench ticket after its slot: queued while a timed run holds the lock, started at its turn, the ticket held while the editor runs and taken again when it is lost; a stop cancels a queued start', async (t) => {
