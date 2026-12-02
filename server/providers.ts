@@ -553,7 +553,8 @@ export class ProviderManager {
     this.file = path.join(cfg.dataDir, 'providers', `${this.id}.json`);
     this.data = this.load();
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    this.snap = new SnapshotFile(this.file, () => JSON.stringify(this.data), { delayMs: 2000, intervalMs: 2000, label: `provider ${this.id} state` }, () => stringifyPrettyPieces(this.data));
+    // w7789 review: flushSync writes the same pretty text the background write does (stringifyPrettyPieces, byte for byte).
+    this.snap = new SnapshotFile(this.file, () => JSON.stringify(this.data, null, 2), { delayMs: 2000, intervalMs: 2000, label: `provider ${this.id} state` }, () => stringifyPrettyPieces(this.data));
     this.timer = setInterval(() => this.heartbeat(), PING_MS);
     this.timer.unref();
   }
