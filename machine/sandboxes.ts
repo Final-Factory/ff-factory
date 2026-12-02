@@ -24,7 +24,8 @@ import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type Tr
 import { checkArray, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
 import { armScriptReimport } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
-import { guardStoreOrigin, StoreFetcher } from './storeFetch.ts';
+import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
+import type { RawGit } from '../server/isolatedFetch.ts';
 import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
 import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
@@ -96,6 +97,8 @@ export interface SandboxEditor {
 
 export interface PoolDeps {
   git(args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<RunResult>;
+  /** w7790: the daemon's git with no repository bound, for the store's own fetch (default: daemonRawGit). */
+  rawGit?: RawGit;
   /** w6412: after a switch, what to say about git packages the cache lacks (and, editorGitPackages on, their mirrors begun). */
   gitPackagesAfterSwitch?(dir: string): string | undefined;
   copyTree(src: string, dst: string, signal?: AbortSignal, mode?: 'robocopy' | 'clone', exclude?: string[]): Promise<void>;
@@ -407,6 +410,9 @@ export function editorLaunchEnv(env: Record<string, string>, f: { mkdirSync: typ
   }
 }
 
+/** w7790: the daemon's git, no repository bound (every call names its folder): the store's fetch runs in a folder of its own. */
+export const daemonRawGit: RawGit = (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...ENV, ...opts.env } }));
+
 /** The real machine: git in the main clone, robocopy/cp for the Library, the daemon's Unity code. */
 export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: string, where: UnityLocation = {}, log: (line: string) => void = () => undefined, fence?: (sandbox?: string) => EditorFence | undefined, root?: string, editorTmpdir = false, sharedLock: () => SharedLockSetting = () => 'off', gitPackagesMode: () => GitPackagesMode = () => 'warn'): PoolDeps {
   // w6412: one mirror set for every sandbox, fetched with the daemon's own git and credential (outside the worker fence).
@@ -429,6 +435,7 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
   return {
     // w5614: daemonGit marks the daemon's own git calls, which the store lock's warning leaves out (machine/storeLock.ts).
     git: (args, opts = {}) => daemonGit(run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: ENV })),
+    rawGit: daemonRawGit,
     gitPackagesAfterSwitch: (dir) => gitPackages.afterSwitch(dir, lowFenced()),
     copyTree: (src, dst, signal, mode, exclude) => copyTree(src, dst, { signal, mode, exclude }),
     libraryCopyBytes: async (src, mode) => (platform === 'win32' && mode !== 'clone' ? treeBytes(src) : undefined),
@@ -864,10 +871,12 @@ export class SandboxPool {
       step('waiting for the main clone');
       await withBaseRepoLock(async () => {
         step('fetching origin');
-        // w7773: the main clone's origin must be a GitHub repository before the daemon fetches it (w6099, machine/storeFetch.ts).
-        const refused = await guardStoreOrigin(this.d.git, `sandbox ${r.id}'s fetch of origin in the main clone`, signal);
-        if (refused) throw new Error(`${refused}; the sandbox was not made`);
-        await must(['fetch', '--prune', 'origin'], 15 * 60_000);
+        // w7773: the main clone's origin must be a GitHub repository before the daemon fetches it (w6099), and w7790: the
+        // fetch takes the URL that was checked, in the daemon's own git folder, reading none of the store's config.
+        const net = this.storeNet();
+        if (!net) throw new Error(`no git folder in the main clone ${this.o.repoPath}; the sandbox was not made`);
+        const failed = await fetchStoreOrigin(this.d.git, net, `sandbox ${r.id}'s fetch of origin in the main clone`, signal);
+        if (failed) throw new Error(`${failed}; the sandbox was not made`);
         // git-lfs writes lfs.repositoryformatversion into the clone's shared .git/config the first time it runs there (the
         // checkout's smudge and the dedup below, both outside this lock). A worktree add of another sandbox reading that
         // config meanwhile failed on Windows: "unable to access '.git/config': Permission denied" (w3337: CI's w1918 run on
@@ -1770,6 +1779,7 @@ export class SandboxPool {
     if (!(every > 0) || !this.settings || !fs.existsSync(this.o.repoPath)) return;
     this.storeFetcher ??= new StoreFetcher({
       git: (args, opts) => this.d.git(args, opts),
+      net: () => this.storeNet(),
       lock: withBaseRepoLock,
       now: () => this.d.now(),
       everyMs: every,
@@ -1778,6 +1788,11 @@ export class SandboxPool {
     });
     // maybeRun never rejects (its log and warn are guarded); the catch keeps any slip from being an unhandled rejection.
     void this.storeFetcher.maybeRun()?.catch(() => undefined);
+  }
+
+  /** w7790: the store's fetch: the daemon's raw git, the store's git folder, and a git folder of its own beside the state file. */
+  private storeNet(): StoreNet | undefined {
+    return storeNet(this.d.rawGit ?? daemonRawGit, this.o.repoPath, path.dirname(this.o.stateFile));
   }
 
   /** w7744: the store fetch's timer, for tests. */

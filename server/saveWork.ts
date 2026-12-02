@@ -7,7 +7,7 @@ import { checkoutPin, FOREIGN_FILE, pinRefusal, writeBeside, type CheckoutPin, t
 import { clearStaleIndexLock, clearStaleLockIn, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
 import { parseStatus } from './gitStatus.ts';
 import { fontAtlasNoise, mayBeDynamicFont, noiseFiles } from './editorNoise.ts';
-import { guardRemote } from './remoteGuard.ts';
+import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
 
 /**
  * Save a released worker's uncommitted work before its sandbox goes to other work (w656, run by its machine's daemon):
@@ -292,7 +292,7 @@ async function savePinned(opts: { dir: string; branch: string; message: string; 
   }
   if (opts.holdPush) {
     const side = savedBranch(branch, sha);
-    const held = await git(dir, ['push', 'origin', `HEAD:refs/heads/${side}`], 5 * 60_000, opts.env);
+    const held = await git(dir, ['push', 'origin', `HEAD:refs/heads/${side}`], 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
     if (held.code !== 0) {
       // Left unpushed, the switch that hands the sandbox over would push the branch (switchBranch): put the work back
       // uncommitted and refuse, so the sandbox stays held and the save is tried again.
@@ -302,7 +302,7 @@ async function savePinned(opts: { dir: string; branch: string; message: string; 
     notes.push(`not pushed to ${branch} (${opts.holdPush}: a push there would cancel the run, w5067); pushed to the side branch ${side} instead, and ${branch} here is a commit ahead of origin`);
     return { sha, files, pushed: true, sideRef: side, notes };
   }
-  const push = await git(dir, ['push', '-u', 'origin', `${branch}:${branch}`], 5 * 60_000, opts.env);
+  const push = await git(dir, ['push', '-u', 'origin', `${branch}:${branch}`], 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
   if (push.code === 0) notes.push(`pushed ${branch}`);
   else notes.push(`not pushed (${(push.stderr || push.stdout).trim().split('\n').slice(-1)[0]}): the commit is in this machine's repository, and the next switch away pushes it`);
   return { sha, files, pushed: push.code === 0, notes };

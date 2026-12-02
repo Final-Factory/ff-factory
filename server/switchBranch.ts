@@ -3,7 +3,7 @@ import { clearStaleIndexLock, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLo
 import { parseStatus } from './gitStatus.ts';
 import { restoreCommittedBytes } from './committedBytes.ts';
 import { savedBranch } from './saveWork.ts';
-import { guardRemote } from './remoteGuard.ts';
+import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
 
 const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const SHARED = /^(master|main|develop)$/;
@@ -96,10 +96,10 @@ export async function switchBranch(opts: {
         // w5068: a push to the branch cancels its pull request's CI run in progress (w5067: 6d6488f046 cancelled PR #4137's).
         // The commits go to a side branch: kept on origin, and the branch itself is pushed by its worker when CI is done.
         const side = savedBranch(from, (await must(dir, ['rev-parse', '--short=10', 'HEAD'], 'reading HEAD')).trim());
-        await must(dir, ['push', 'origin', `HEAD:refs/heads/${side}`], `pushing ${from}'s commits to ${side} (${from} is not pushed while ${opts.holdPush})`, 5 * 60_000, opts.env);
+        await must(dir, ['push', 'origin', `HEAD:refs/heads/${side}`], `pushing ${from}'s commits to ${side} (${from} is not pushed while ${opts.holdPush})`, 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
         notes.push(`${unpushed} unpushed commit(s) of ${from} were pushed to the side branch ${side}, not to ${from} (${opts.holdPush}: a push there would cancel the run, w5068); ${from} here is still ahead of origin`);
       } else {
-        const pushed = await git(dir, ['push', '-u', 'origin', `${from}:${from}`], 5 * 60_000, opts.env);
+        const pushed = await git(dir, ['push', '-u', 'origin', `${from}:${from}`], 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
         if (pushed.code === 0) notes.push(`pushed ${unpushed} unpushed commit(s) of ${from} first`);
         else if (REJECTED.test(pushed.stderr)) {
           // w2079: another worker pushed the branch meanwhile (m5/slot3 kept 41 commits of a duplicate of w1903's worker on
@@ -107,14 +107,14 @@ export async function switchBranch(opts: {
           // kept on origin, never merged into the owner's branch, and the switch goes on.
           const sha = (await must(dir, ['rev-parse', '--short=10', 'HEAD'], 'reading HEAD')).trim();
           const backup = backupBranch(from, sha);
-          await must(dir, ['push', 'origin', `HEAD:refs/heads/${backup}`], `pushing ${from}'s commits to ${backup}`, 5 * 60_000, opts.env);
+          await must(dir, ['push', 'origin', `HEAD:refs/heads/${backup}`], `pushing ${from}'s commits to ${backup}`, 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
           notes.push(`${from} on origin has commits this one lacks (another worker pushed it), so its ${unpushed} unpushed commit(s) were pushed to the backup branch ${backup}, not to ${from}`);
         } else throw new Error(`pushing ${from} failed: ${(pushed.stderr || pushed.stdout).trim().split('\n').slice(-3).join(' ')}`);
       }
     }
   }
 
-  await lock(() => must(dir, ['fetch', '--prune', 'origin'], 'git fetch', 5 * 60_000, opts.env));
+  await lock(() => must(dir, ['fetch', '--prune', 'origin'], 'git fetch', 5 * 60_000, { ...opts.env, ...guardedNetEnv() }));
   const has = async (ref: string) => (await git(dir, ['show-ref', '--verify', '--quiet', ref])).code === 0;
   let r;
   if (await has(`refs/heads/${branch}`)) {
