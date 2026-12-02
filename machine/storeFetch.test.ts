@@ -6,13 +6,29 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { run, type RunResult } from '../server/proc.ts';
 import { fetchStore, StoreFetcher, type StoreFetchResult } from './storeFetch.ts';
+import { pool, ready, repos, until } from '../server/machineSandboxesTestKit.ts';
+
+/**
+ * w7773: the remote guard lets local origins through only where a test sets this (server/testLocalRemotes.ts, which the
+ * test kit imports). The fixture's origin is a local bare repository, so the fetch tests turn it on, and the guard's own
+ * tests turn it off to see what a daemon sees.
+ */
+const localRemotes = (on: boolean) => ((globalThis as { ffTestLocalRemotes?: boolean }).ffTestLocalRemotes = on);
+const GITHUB = 'https://github.com/Final-Factory/FinalFactory.git';
+/** Answers the guard's reads (`git remote`, `git remote get-url`) as a store whose origin is `url`. */
+const remoteAnswer = (args: string[], url: string): RunResult | undefined => {
+  if (args[0] !== 'remote') return undefined;
+  if (args.length === 1) return { code: 0, stdout: 'origin\n', stderr: '' };
+  return { code: 0, stdout: `${url}\n`, stderr: '' };
+};
 
 // w7744: the shared store fetches origin itself (slot repos' fetches no longer move its refs) and warns when it cannot.
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).trim();
 
 /** An "origin" with a commit on master, a work clone to push from, and a bare store cloned from origin as BEAST's is. */
-function fixture() {
+function fixture(local = true) {
+  localRemotes(local);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-fetch-'));
   const origin = path.join(dir, 'origin.git');
   const work = path.join(dir, 'work');
@@ -88,6 +104,8 @@ test('StoreFetcher runs when due, warns on the first failure, again only after w
   const warns: string[] = [];
   let locked = 0;
   const git = async (args: string[]): Promise<RunResult> => {
+    const remote = remoteAnswer(args, GITHUB);
+    if (remote) return remote;
     if (args.includes('fetch')) return fail ? { code: 128, stdout: '', stderr: 'fatal: could not read Username for \'https://github.com\'' } : { code: 0, stdout: '', stderr: '' };
     if (args[0] === 'rev-parse' && args.includes('refs/remotes/origin/master')) return { code: 0, stdout: 'abcdef0123456789\n', stderr: '' };
     return { code: 1, stdout: '', stderr: '' };
@@ -164,6 +182,8 @@ test('StoreFetcher never rejects when its log or warning throws, and fetches aga
   let fetches = 0;
   const f = new StoreFetcher({
     git: async (args) => {
+      const remote = remoteAnswer(args, GITHUB);
+      if (remote) return remote;
       if (args.includes('fetch')) fetches += 1;
       return { code: 128, stdout: '', stderr: 'fatal: nope' };
     },
@@ -183,4 +203,112 @@ test('StoreFetcher never rejects when its log or warning throws, and fetches aga
   now = 10;
   await f.maybeRun();
   assert.equal(fetches, 2);
+});
+
+// ---------------------------------------------------------------- w7773: the origin guard before the daemon's store fetches
+
+/** A git whose origin reads as `url`, counting fetches; every other call succeeds with nothing. */
+function fakeStore(url: string) {
+  const calls = { fetches: 0 };
+  const git = async (args: string[]): Promise<RunResult> => {
+    const remote = remoteAnswer(args, url);
+    if (remote) return remote;
+    if (args.includes('fetch')) calls.fetches += 1;
+    if (args[0] === 'rev-parse' && args.includes('refs/remotes/origin/master')) return { code: 0, stdout: 'abcdef0123456789\n', stderr: '' };
+    return { code: args[0] === 'rev-parse' || args[0] === 'symbolic-ref' ? 1 : 0, stdout: '', stderr: '' };
+  };
+  return { git, calls };
+}
+
+test('w7773: the store fetch refuses an origin on the disk in macOS, Linux and Windows forms, runs no fetch, and warns', async () => {
+  localRemotes(false);
+  for (const url of ['/Users/w/ffw/planted.git', '/home/w/planted.git', 'F:/ffw/planted.git', 'F:\\ffw\\planted.git', 'file:///F:/ffw/planted.git', 'file:///Users/w/planted.git', '../planted', 'ext::sh -c x', 'http://github.com/o/r.git']) {
+    const { git, calls } = fakeStore(url);
+    const warns: string[] = [];
+    const logs: string[] = [];
+    const f = new StoreFetcher({ git, lock: (fn) => fn(), now: () => 0, log: (l) => logs.push(l), warn: (t) => warns.push(t), firstMs: 0 });
+    const r = await f.maybeRun();
+    assert.equal(r?.ok, false, url);
+    assert.equal(calls.fetches, 0, `no fetch with origin ${url}`);
+    assert.match(r!.line, /^no fetch: refused by FF Factory: origin points at .*not a GitHub repository/, url);
+    assert.equal(warns.length, 1, `the warning fires for ${url}`);
+    assert.match(warns[0], /warning: the main clone could not fetch origin \(1 in a row.*refused by FF Factory/);
+    assert.equal(logs.length, 1);
+  }
+});
+
+test('w7773: a GitHub origin over https or ssh still fetches', async () => {
+  localRemotes(false);
+  for (const url of [GITHUB, 'git@github.com:Final-Factory/FinalFactory.git', 'ssh://git@github.com/Final-Factory/FinalFactory.git']) {
+    const { git, calls } = fakeStore(url);
+    const r = await fetchStore(git);
+    assert.equal(r.ok, true, `${url}: ${r.line}`);
+    assert.equal(calls.fetches, 1, url);
+  }
+});
+
+test('w7773: a store without an origin, or whose origin cannot be read, is not fetched', async () => {
+  localRemotes(false);
+  let fetches = 0;
+  const noOrigin = async (args: string[]): Promise<RunResult> => {
+    if (args.includes('fetch')) fetches += 1;
+    if (args[0] === 'remote' && args.length === 1) return { code: 0, stdout: 'upstream\n', stderr: '' };
+    return { code: 0, stdout: `${GITHUB}\n`, stderr: '' };
+  };
+  const r = await fetchStore(noOrigin);
+  assert.equal(r.ok, false);
+  assert.match(r.line, /no remote named origin/);
+  const unreadable = async (args: string[]): Promise<RunResult> => {
+    if (args.includes('fetch')) fetches += 1;
+    if (args[0] === 'remote' && args.length === 1) return { code: 0, stdout: 'origin\n', stderr: '' };
+    return { code: 128, stdout: '', stderr: 'fatal' };
+  };
+  assert.match((await fetchStore(unreadable)).line, /could not read origin's URL/);
+  assert.equal(fetches, 0);
+});
+
+test('w7773: a real store whose origin is a bare repository on the disk is refused, and nothing moves', async () => {
+  const f = fixture(false);
+  try {
+    f.commit('two');
+    const res = await fetchStore(f.git);
+    assert.equal(res.ok, false);
+    assert.match(res.line, /refused by FF Factory: origin points at/);
+    assert.equal(sh(f.store, 'rev-parse', 'refs/remotes/origin/master'), f.first, 'no fetch ran');
+  } finally {
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test('w7773: a url.<x>.insteadOf that turns the GitHub origin into a path on the disk is refused', async () => {
+  const f = fixture(false);
+  try {
+    f.commit('two');
+    sh(f.store, 'remote', 'set-url', 'origin', GITHUB);
+    sh(f.store, 'config', `url.${f.origin.replace(/\\/g, '/')}.insteadOf`, 'https://github.com/Final-Factory/FinalFactory.git');
+    const res = await fetchStore(f.git);
+    assert.equal(res.ok, false, res.line);
+    // The git fence (w5573) already refuses every git call in a repository whose own config sets insteadOf; the guard's
+    // refusal carries that reason, and no fetch runs.
+    assert.match(res.line, /^no fetch: refused by FF Factory: could not read origin's URL.*git said: .*insteadof/is);
+    assert.equal(sh(f.store, 'rev-parse', 'refs/remotes/origin/master'), f.first, 'no fetch ran');
+  } finally {
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test('w7773: a new sandbox is not made when the main clone\'s origin is a path on the disk; it is with the test kit\'s origin allowed', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  t.after(() => localRemotes(true));
+  const { p } = pool(r);
+  localRemotes(false);
+  await p.create({ id: 'planted', branch: 'sandbox/planted', base: 'origin/master', seedLibrary: false, startUnity: false });
+  await until('the create to fail', () => p.list().find((x) => x.id === 'planted')?.status === 'error');
+  const row = p.list().find((x) => x.id === 'planted')!;
+  assert.match(row.statusDetail ?? '', /refused by FF Factory: origin points at .*the sandbox was not made/);
+  assert.equal(fs.existsSync(path.join(row.path, '.git')), false, 'no checkout was made');
+  localRemotes(true);
+  await p.create({ id: 'allowed', branch: 'sandbox/allowed', base: 'origin/master', seedLibrary: false, startUnity: false });
+  await ready(p, 'allowed');
 });
