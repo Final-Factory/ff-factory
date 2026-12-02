@@ -48,6 +48,9 @@ const ciKey = (ref: string, head?: string) => (head ? `${ref}@${head.toLowerCase
 const READ_FAIL_LOG_MS = 30 * 60_000;
 const BUSY: ReadonlySet<SessionInfo['status']> = new Set(['running', 'starting', 'waiting_permission']);
 
+/** w7753: the longest the blocker watch acts on cleared gates before it lets the portal answer (BlockerWatch.tick). */
+export const GATE_SLICE_MS = 25;
+
 /** `none`: no check or workflow run exists for the pull request's head yet (w907: it may never get one). */
 /** `green` (w2045): done with every check passed or skipped, the only reading the merge-on-green pilot merges on. */
 /** `failed` (w2140): the failed runs, "Windows tests: failure", when it finished red. */
@@ -365,7 +368,14 @@ export class BlockerWatch {
       }
       const facts = this.facts(ci, pr, health);
       for (const [id, why] of this.oneWakePerPr(blocked, facts)) did.set(id, why);
+      // w7753: the gates that cleared are acted on in slices: each clear resumes a worker (its wake, syncWaiting and the
+      // ledger's index again), and 50 at once were one 2.8 s block at 16:41:43Z on 2026-12-02 (resumeGatedWorker > schedule).
+      let slice = performance.now();
       for (const w of blocked) {
+        if (performance.now() - slice > GATE_SLICE_MS) {
+          await new Promise<void>((r) => setImmediate(r));
+          slice = performance.now();
+        }
         // One request that throws does not hold up the others (w1094: a throw ended the whole look).
         try {
           const live = this.d.store.work.get(w.id);
