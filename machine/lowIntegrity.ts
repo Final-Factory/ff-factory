@@ -665,14 +665,87 @@ export async function lowRunners(root: string, exec: Exec, o: { list?: (dir: str
   return low;
 }
 
+/** stat, lstat and realpath for folderChainProblem (tests give fakes). */
+export interface FolderFs {
+  stat(p: string): { isDirectory(): boolean };
+  lstat(p: string): { isSymbolicLink(): boolean };
+  realpath(p: string): string;
+}
+export const realFolderFs: FolderFs = { stat: fs.statSync, lstat: fs.lstatSync, realpath: fs.realpathSync.native };
+
 /**
- * w7229: the staging folder of a runner move (runnerMove.ts stageDirOf) checked before a copy is made there: throws when
- * icacls cannot read it or says it is labelled Low, so a Low worker can write it (and plant a file in a staged bin).
+ * Why a Low process could put a folder of its own in place of the Windows folder `dir`, or undefined when it cannot: `dir`
+ * and every folder above it up to the drive root must be no link and read by icacls as neither Low nor Untrusted
+ * (isLabelledBelowMedium). A folder's FILE_DELETE_CHILD lets a Low process rename a Medium child away whatever the child's
+ * label (w5717; w6101 had a Medium shims folder in a Low one), so one below-Medium folder anywhere above is enough (review of
+ * ff-factory #1850, w7768). With `leafMayLink`, `dir` itself may be a link or junction (a PATH entry): then its target's
+ * real path and every folder above that are checked the same way. `cache` shares icacls' answers across calls (one PATH's
+ * entries). A folder that cannot be read is a reason too.
  */
-export async function runnerStageCheck(dir: string, exec: Exec): Promise<void> {
-  const r = await exec('icacls', [dir], { timeoutMs: 60_000 });
-  if (r.code !== 0) throw new Error(`icacls could not read the staging folder ${dir}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
-  if (isLabelledBelowMedium(r.stdout)) throw new Error(`the staging folder ${dir} is labelled ${isLabelledLow(r.stdout) ? 'Low' : 'Untrusted'}, so a worker could write the copy before it starts: not staged there (w7229)`);
+export async function folderChainProblem(
+  dir: string,
+  exec: Exec,
+  o: { fsx?: FolderFs; cache?: Map<string, Promise<string | undefined>>; leafMayLink?: boolean } = {},
+): Promise<string | undefined> {
+  const fsx = o.fsx ?? realFolderFs;
+  const cache = o.cache ?? new Map<string, Promise<string | undefined>>();
+  // a trailing separator would let lstat follow the link it names: the folder is looked at without one
+  const plain = (p: string) => {
+    const bare = p.replace(/[\\/]+$/, '');
+    return /^[a-z]:$/i.test(bare) ? `${bare}\\` : bare;
+  };
+  const label = (p: string) => {
+    const k = p.toLowerCase();
+    let v = cache.get(k);
+    if (!v) {
+      v = exec('icacls', [p], { timeoutMs: 60_000 }).then(
+        (r) =>
+          r.code !== 0
+            ? `icacls could not read ${p} (exit ${r.code}: ${(r.stderr || r.stdout).trim().slice(-120)})`
+            : isLabelledBelowMedium(r.stdout)
+              ? `${p} is labelled ${isLabelledLow(r.stdout) ? 'Low' : 'Untrusted'}`
+              : undefined,
+        (e: Error) => `icacls could not read ${p} (${e.message.slice(0, 120)})`,
+      );
+      cache.set(k, v);
+    }
+    return v;
+  };
+  const chain = async (from: string, leafMayLink: boolean): Promise<string | undefined> => {
+    for (let q = from; ; ) {
+      const up = path.win32.dirname(q);
+      if (up !== q && !(q === from && leafMayLink) && fsx.lstat(q).isSymbolicLink()) return `${q} is a link or junction`;
+      const why = await label(q);
+      if (why) return why;
+      if (up === q) return undefined;
+      q = up;
+    }
+  };
+  dir = plain(dir);
+  try {
+    if (!fsx.stat(dir).isDirectory()) return `${dir} is not a folder`;
+    const why = await chain(dir, !!o.leafMayLink);
+    if (why) return why;
+    if (o.leafMayLink && fsx.lstat(dir).isSymbolicLink()) {
+      const real = plain(fsx.realpath(dir));
+      const there = await chain(real, false);
+      if (there) return `it links to ${real}, and ${there}`;
+    }
+    return undefined;
+  } catch (e) {
+    return `${dir} could not be read (${((e as NodeJS.ErrnoException).code ?? (e as Error).message).slice(0, 120)})`;
+  }
+}
+
+/**
+ * w7229: the staging folder of a runner move (runnerMove.ts stageDirOf) or an adoption (runnerAdopt.ts) checked before a
+ * copy is made there: throws when it, or any folder above it up to the drive root, is a link, cannot be read by icacls or
+ * is labelled Low or Untrusted (folderChainProblem, w7768), so a Low worker could write it or put its own folder in its place
+ * (and plant a file in a staged bin).
+ */
+export async function runnerStageCheck(dir: string, exec: Exec, fsx: FolderFs = realFolderFs): Promise<void> {
+  const why = await folderChainProblem(dir, exec, { fsx });
+  if (why) throw new Error(`the staging folder ${dir} is not safe from a Low worker: ${why}, so a worker could write the copy before it starts: not staged there (w7229, w7768)`);
 }
 
 /**
