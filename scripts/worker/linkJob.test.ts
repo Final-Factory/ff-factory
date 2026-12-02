@@ -452,3 +452,68 @@ test('w7121 review: runLocked tells the job whether it holds the lock: held when
   assert.deepEqual(seen, [true, false, false]);
   fs.rmSync(F, { recursive: true, force: true });
 });
+
+// w7646: on LothDesktop (2026-12-02, a full CPU) a daemon took 26 minutes to start (its slot homes), and update job 7ac07d88,
+// which changed one setting, restarted it at 07:34, 07:39 and 07:42Z and put app.old back: each restart began its start again.
+test('w7646: a daemon still starting (its log grows) is waited for and never restarted; a quiet one is restarted once', async () => {
+  const m = machine({ updateOk: false, comesBack: 'never' });
+  let busyCalls = 0;
+  // Busy for 15 minutes (fake clock), then online on the old code.
+  m.deps.busy = () => (busyCalls++, true);
+  const started = { at: -1 };
+  const view = m.deps.view;
+  let t = 0;
+  m.deps.now = () => t;
+  m.deps.sleep = async (ms) => void (t += ms);
+  m.deps.view = async () => (started.at >= 0 && t - started.at >= 15 * 60_000 ? { online: true, daemon: OLD } : view());
+  const swap = m.deps.swapBack;
+  m.deps.swapBack = async () => {
+    await swap();
+    started.at = t;
+  };
+  const r = await runJob(job(), m.deps);
+  assert.equal(r.rollback, 'ok', r.note);
+  assert.ok(!m.steps.includes('restart'), `never restarted: ${m.steps.join(', ')}`);
+  assert.ok(busyCalls > 0);
+  assert.ok(PUT_BACK.busyMs >= 30 * 60_000, 'longer than the 26 minutes measured');
+
+  const quiet = machine({ updateOk: false, comesBack: 'never' });
+  quiet.deps.busy = () => false;
+  await runJob(job(), quiet.deps);
+  assert.deepEqual(quiet.steps.slice(-2), ['swapBack', 'restart'], 'a daemon that writes nothing is restarted once, as before');
+});
+
+test('w7646: a settings update (the same commit before and after) puts no code back and waits for its daemon', async () => {
+  const m = machine({ updateOk: false, updateSwaps: false });
+  m.folders.app = NEW.slice(0, 12);
+  let t = 0;
+  m.deps.now = () => t;
+  m.deps.sleep = async (ms) => void (t += ms);
+  m.deps.busy = () => true;
+  m.deps.view = async () => (t >= 10 * 60_000 ? { online: true, daemon: NEW.slice(0, 12) } : { online: false });
+  const r = await runJob(job(), m.deps);
+  assert.ok(!m.steps.includes('swapBack'), 'app and app.old are not swapped');
+  assert.ok(!m.steps.includes('restart'), 'a starting daemon is not restarted');
+  assert.match(r.note ?? '', /came online on bbbbbbbbb later than the installer waited \(a settings update: no code to put back\)/);
+});
+
+test('w7646: daemonLogWatch: busy while the log was written lately or changes between looks; not when it is still or gone', async () => {
+  const { daemonLogWatch, DAEMON_BUSY_MS } = await import('./codeHeal.ts');
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'w7646-log-'));
+  const log = path.join(dir, 'daemon.log');
+  let t = Date.now();
+  const busy = daemonLogWatch(log, () => t);
+  assert.equal(busy(), false, 'no log');
+  fs.writeFileSync(log, 'a\n');
+  assert.equal(busy(), true, 'just written');
+  t += DAEMON_BUSY_MS + 1000;
+  const old = (Date.now() - DAEMON_BUSY_MS - 60_000) / 1000;
+  fs.utimesSync(log, old, old);
+  assert.equal(busy(), true, 'its time changed since the last look (counted from when it was seen)');
+  t += DAEMON_BUSY_MS + 1000;
+  assert.equal(busy(), false, 'still for longer than DAEMON_BUSY_MS');
+  fs.appendFileSync(log, 'b\n');
+  fs.utimesSync(log, old, old);
+  assert.equal(busy(), true, 'it grew, whatever its time says');
+  fs.rmSync(dir, { recursive: true, force: true });
+});

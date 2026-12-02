@@ -65,6 +65,34 @@ export async function script(what: string, platform: NodeJS.Platform, text: stri
   return r.out;
 }
 
+/** w7646: how recent a write to a daemon's log must be for it to count as alive and still starting (daemonLogWatch). */
+export const DAEMON_BUSY_MS = 5 * 60_000;
+
+/**
+ * w7646: whether a daemon the portal does not see yet is alive and still starting: its log (<appDir>/logs/daemon.log) grew
+ * or was written within DAEMON_BUSY_MS. Each call reads the file's size and time; a change seen between two calls counts
+ * from when it was seen (a clock or a timestamp that lags). The update job (linkJob.ts) and the installer's update
+ * (worker.ts) neither restart nor give up on such a daemon: on LothDesktop (2026-12-02) a daemon filling its slot homes
+ * before it connected was restarted three times and began again each time.
+ */
+export function daemonLogWatch(logFile: string, now: () => number = Date.now): () => boolean {
+  let last: string | undefined;
+  let changedAt = 0;
+  return () => {
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(logFile);
+    } catch {
+      return false;
+    }
+    const t = now();
+    const sig = `${st.size}:${st.mtimeMs}`;
+    if (last !== undefined && sig !== last) changedAt = t;
+    last = sig;
+    return t - Math.max(changedAt, st.mtimeMs) < DAEMON_BUSY_MS;
+  };
+}
+
 /** Restart the daemon's service (its agents run on). */
 export async function restartDaemon(appDir: string, service: string, platform: NodeJS.Platform = process.platform, run = script): Promise<void> {
   if (platform === 'win32') await run('restarting the daemon', platform, win.controlScript('restart', appDir, { task: service, only: true }));

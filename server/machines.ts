@@ -418,6 +418,13 @@ export function parseSandboxRef(ref: string): { machine: string; sandbox: string
   return m ? { machine: m[1].toLowerCase(), sandbox: slugify(m[2]) } : undefined;
 }
 
+/**
+ * How long the portal waits for an update job's report over a daemon's link (w1596). w7646: 25 min before; the job now waits
+ * up to 40 min for a daemon still starting (scripts/worker/worker.ts UPDATE_WAIT) and as long again for one put back
+ * (linkJob.ts PUT_BACK.busyMs), so its own report, with its log, comes first.
+ */
+export const LINK_UPDATE_MS = 90 * 60_000;
+
 /** A session whose process runs on a machine; the daemon there runs the real AgentSession. */
 export class RemoteSession implements SessionHandle {
   readonly info: SessionInfo;
@@ -1696,7 +1703,7 @@ export class MachineManager {
     this.bundles.offer(id, b);
     const callId = randomUUID();
     const form = o.form ?? 'update';
-    const report = this.linkReports.wait(callId, id, o.timeoutMs ?? (o.flags?.moveToDevDrive ? 4 * 3_600_000 : 25 * 60_000), `its ${form} job`);
+    const report = this.linkReports.wait(callId, id, o.timeoutMs ?? (o.flags?.moveToDevDrive ? 4 * 3_600_000 : LINK_UPDATE_MS), `its ${form} job`);
     report.catch(() => undefined);
     // Longer than the daemon's own limits before it answers (the bundle's download, machine/selfUpdate.ts DOWNLOAD.totalMs,
     // then git), so its refusal arrives while this still waits (w1641: beast's came 16 s after a 5-minute wait).
