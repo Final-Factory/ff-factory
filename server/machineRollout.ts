@@ -52,12 +52,12 @@ export const ROLLOUT_LIMITS = {
   toolsMs: 15 * 60_000,
   /**
    * w5967: how long the portal waits for a tools job over a daemon's link. Longer than the job's own limit (TOOLS_JOB_MS in
-   * scripts/worker/linkJob.ts, 30 min), so the job's own failed report, with its log, comes first. On 2026-11-26 beast's
+   * scripts/worker/linkJob.ts, 90 min since w7646), so the job's own failed report, with its log, comes first. On 2026-11-26 beast's
    * tools job 442c5638 ran past 15 min (its runs before: 2 to 12.5 min) while every other machine's update waited behind it.
    */
-  toolsLinkMs: 35 * 60_000,
+  toolsLinkMs: 95 * 60_000,
   /** w5967: a tools publish that has not ended this long after it started is failed with the reason, whatever it waits on. */
-  toolsDeadlineMs: 40 * 60_000,
+  toolsDeadlineMs: 100 * 60_000,
   /** After a failed run, how long the machine gets to be seen online before it counts as left without a daemon. */
   settleMs: 90_000,
   /** The main report waits this long after the verification for machines that are only reconnecting to the new portal. */

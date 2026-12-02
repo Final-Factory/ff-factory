@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { MachineRollout, ROLLOUT_FILE, VERIFIED_FILE, changedSettings, installerSummary, timedRunText, toolsLine, toolsResult, type RolloutHost, type RolloutMachine } from './machineRollout.ts';
+import { MachineRollout, ROLLOUT_FILE, ROLLOUT_LIMITS, VERIFIED_FILE, changedSettings, installerSummary, timedRunText, toolsLine, toolsResult, type RolloutHost, type RolloutMachine } from './machineRollout.ts';
+import { TOOLS_JOB_MS } from '../scripts/worker/linkJob.ts';
 import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import type { BenchState, Requester } from '../shared/types.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
@@ -993,6 +994,7 @@ The portal sees ${id} online running ${NEW.slice(0, 7)}.`, before: OLD.slice(0, 
   assert.equal(r.state.machines.beast.status, 'ok', 'its daemon update stays done');
   assert.equal(w.told.length, 1, 'one report, once beast settled');
   assert.match(w.told[0].text, /- beast: updated\..* Agent tools FAILED: the agent tools run on beast did not end/);
-  // The wait over the link is longer than the job's own 30-minute limit, so the job's failed report comes first.
-  for (const c of w.linkCalls.filter((x) => x.form === 'tools')) assert.equal(c.timeoutMs, 35 * 60_000);
+  // The wait over the link is longer than the job's own limit (90 minutes since w7646), so the job's failed report comes first.
+  for (const c of w.linkCalls.filter((x) => x.form === 'tools')) assert.equal(c.timeoutMs, 95 * 60_000);
+  assert.ok(ROLLOUT_LIMITS.toolsLinkMs > TOOLS_JOB_MS && ROLLOUT_LIMITS.toolsDeadlineMs > ROLLOUT_LIMITS.toolsLinkMs);
 });

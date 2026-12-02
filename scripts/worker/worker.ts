@@ -28,7 +28,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkMode, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
-import { healable, healBrokenCode } from './codeHeal.ts';
+import { daemonLogWatch, healable, healBrokenCode } from './codeHeal.ts';
 import { updateLockModeOf, withUpdateLock, type UpdateLock } from './updateLock.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -69,6 +69,13 @@ import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.t
 import { MAC_READ_LOG_DIR, READ_LOG_TASK } from '../../machine/readLog.ts';
 import { MAC_FDA_NOTE, haveTty, macReadLogCommand, macReadLogThere, runMacReadLogStep } from './readLogDaemon.ts';
 import { READ_LOG_RESOLVE_PS, elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory, type ReadLogVerdict } from './readLogTask.ts';
+
+/**
+ * w7646: how long an update waits for the portal to see the new daemon. A daemon whose log grows is starting and is waited
+ * for up to maxMs, never restarted (26 min on LothDesktop at a full CPU, 2026-12-02); one whose log stays still for quietMs
+ * is restarted once and given quietMs again. Before: a restart at once, then 2 minutes.
+ */
+export const UPDATE_WAIT = { quietMs: 5 * 60_000, maxMs: 40 * 60_000 };
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -3331,6 +3338,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   }
   const code = await updateSource(l, f, portalUrl);
   say(`The daemon code: ff-factory ${code.commit.slice(0, 12)}${f.source ? ` from ${f.source}` : f.ref && f.ref !== 'portal' ? ` (${f.ref})` : ' (the commit the portal runs)'}.`);
+  const installStart = Date.now();
   const installed = await install(o, code.from, 'all', facts);
   const onDisk = daemonVersionIn(l);
   if (!sameCommit(onDisk, code.commit)) {
@@ -3342,16 +3350,43 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     return false;
   }
   const verdict = (v: Awaited<ReturnType<typeof portalView>>) => updateVerdict(code.commit, onDisk, v, m.machineId);
-  if (!installed || !verdict(await portalView(portalUrl, token)).ok) {
-    say(`The portal does not see the new daemon yet: restarting it once (${serviceNoun(o.service)})...`);
+  const restart = async () => {
     if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
     else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
     else await bash('restarting the daemon', macControlScript('restart', o.service));
+  };
+  // w7646: a new daemon the portal does not see yet is waited for, never restarted, while its log grows (it is starting: on
+  // LothDesktop, 2026-12-02, its slot homes took 26 min at a full CPU, and this restart, three times, began them again).
+  // One that writes nothing for UPDATE_WAIT.quietMs is restarted once, and given that long again.
+  const busy = daemonLogWatch(path.join(l.logs, 'daemon.log'), Date.now, installStart);
+  const t0 = Date.now();
+  let restartedAt: number | undefined;
+  if (!installed) {
+    say(`The install did not end cleanly: restarting the daemon once (${serviceNoun(o.service)})...`);
+    await restart();
+    restartedAt = Date.now();
   }
   const p = new Progress();
   let view = await portalView(portalUrl, token);
-  for (let i = 0; i < 60 && !verdict(view).ok; i++) {
-    p.update(`waiting for the portal to see daemon ${code.commit.slice(0, 12)} online (${i * 2}s)`);
+  let saidBusy = false;
+  while (!verdict(view).ok) {
+    const waited = Date.now() - t0;
+    if (waited >= UPDATE_WAIT.maxMs) break;
+    if (busy()) {
+      if (!saidBusy && waited >= UPDATE_WAIT.quietMs) {
+        saidBusy = true;
+        p.done();
+        say(`The portal does not see the new daemon yet, but it is writing its log (still starting): waiting for it, up to ${Math.round(UPDATE_WAIT.maxMs / 60_000)} min, without restarting it (w7646).`);
+      }
+    } else if (waited >= UPDATE_WAIT.quietMs) {
+      if (restartedAt === undefined) {
+        p.done();
+        say(`The portal does not see the new daemon, and its log has not moved for ${Math.round(UPDATE_WAIT.quietMs / 60_000)} min: restarting it once (${serviceNoun(o.service)})...`);
+        await restart();
+        restartedAt = Date.now();
+      } else if (Date.now() - restartedAt >= UPDATE_WAIT.quietMs) break;
+    }
+    p.update(`waiting for the portal to see daemon ${code.commit.slice(0, 12)} online (${Math.round(waited / 1000)}s)`);
     await new Promise((r) => setTimeout(r, 2000));
     view = await portalView(portalUrl, token);
   }
