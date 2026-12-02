@@ -1,0 +1,556 @@
+// "Adopt a registered ffu runner" (w7650, docs/machines.md "Adopting a registered ffu runner"): one narrow, named
+// operation of the Windows daemon. A worker can register an ffu CI runner (config.cmd needs no admin), but at Low it cannot
+// finish the install: the runner's home <root>/ffu-runners is Medium (lowIntegrity.ts CI_CHILDREN, so Low workers stay off
+// the runners' .credentials), and a scheduled task or Startup entry a Low process makes would start the runner at Low. The
+// daemon runs at Medium as the desktop user, so it finishes the install, the way install-ffu-runner.ps1 does from a
+// person's shell (w7643: LothLaptop's ffu-lothlaptop-1 and -2, registered and offline in a worker's folder).
+//
+// What it does, and all it does (the caller names only the machine and the runner's name, ^ffu-[a-z0-9-]+$):
+// 1. finds the one folder <root>/sandboxes/**/ffu-runners/<name> (a bounded walk that follows no link or junction) whose
+//    .runner is an ffu runner's (runnerPlace.ts isFfuRunner) registered as <name>; <root>/ffu-runners/<name> must not exist;
+// 2. copies only the registration files (runnerMove.ts REGISTRATION_FILES) into <root>/ffu-runners/<name>, each checked
+//    (regular file, no other hard link, at most 64 KB, its JSON fields GitHub's own hosts); never the runner's programs, which
+//    the official zip, checked by its SHA-256 in the script, supplies. No registration token is used;
+// 3. runs ffu's own tools/ci-runners/install-ffu-runner.ps1, fetched at a pinned commit and checked against its pinned
+//    SHA-256 (ffu is private and ff-factory public, so it is fetched, never copied here), with FFU_RUNNER_SKIP_CONFIG=1 and
+//    FFU_RUNNER_NO_START=1 (ffu#1492): the runner zip, rust 1.94.0 in <root>/ffu-runners/cargo and rustup, .path, .env, the
+//    Startup entry and the scheduled task at the machine's priority with no time limit;
+// 4. writes the machine's .env extras from ADOPT_PROFILES below, a fixed list kept here: nothing of the caller's reaches the
+//    .env, a command line or a shell;
+// 5. starts the task, waits for the listener in the new folder, and only then deletes the registration files in the worker's
+//    folder (a Low worker reads its folder; the runner's private key then lives only in the Medium copy).
+// A failure before the listener starts removes the folder this run made (the registration stays in the worker's folder,
+// so the operation can be asked again). One adoption at a time.
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { REGISTRATION_FILES } from './runnerMove.ts';
+import { envFileValues, sameRoot, withEnv } from './runnerEnv.ts';
+import { isFfuRunner } from './runnerPlace.ts';
+import { runnerCensus } from './benchRunners.ts';
+import { trustedGh } from './evidenceGate.ts';
+import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
+import { steamEnv } from './steamStart.ts';
+import type { Proc } from './unity.ts';
+import { appTokenFor } from '../shared/githubAppRoute.ts';
+import { agentPythonDir, pinnedAgentPythonReady } from '../server/agentPython.ts';
+import { run as runAsync } from '../server/proc.ts';
+
+/** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
+export const ADOPT_SCRIPT = {
+  repo: 'Final-Factory/ffu',
+  path: 'tools/ci-runners/install-ffu-runner.ps1',
+  commit: '0d24c31f438c81505bb80548322460431762ee7e',
+  sha256: 'a217ed9511d92c445eda320bade2eab5266d9177f8e4ff79f6fd2a82812f1051',
+} as const;
+
+export interface AdoptProfile {
+  /** The runner's labels, as registered (the script only prints them when it skips config.cmd). */
+  labels: string;
+  /** The scheduled task's priority, 4 (Normal) to 8. */
+  priority: 4 | 5 | 6 | 7 | 8;
+  /** .env lines the machine's runners carry beside the script's own. */
+  env: readonly (readonly [string, string])[];
+  /** Whether FF Factory's stamped python (<root>\tools\python) goes first on the runner's PATH. */
+  pythonFirst: boolean;
+}
+
+/**
+ * The machines whose runners may be adopted, and how (w7643, ffu docs/ci-runners.md "LothLaptop takes Windows and GPU
+ * jobs, held down for heat", merged in ffu#1485): the NVIDIA card alone, never the Radeon iGPU; few jobs at once; BelowNormal.
+ * A machine missing here is refused.
+ */
+export const ADOPT_PROFILES: Readonly<Record<string, AdoptProfile>> = {
+  lothlaptop: {
+    labels: 'ffu-windows,ffu-gpu',
+    priority: 7,
+    env: [
+      ['WGPU_ADAPTER_NAME', 'NVIDIA'],
+      ['VK_LOADER_DRIVERS_DISABLE', 'amd-vulkan64.json'],
+      ['FFU_BUILD_SLOTS', '1'],
+      ['FFU_BUILD_JOBS', '4'],
+      ['CARGO_BUILD_JOBS', '4'],
+      ['RUST_TEST_THREADS', '4'],
+      ['FFU_TEST_JOBS', '2'],
+      ['FFU_PACED_JOBS', '1'],
+      ['FFU_CI_TARGET_LIMIT_GB', '12'],
+    ],
+    pythonFirst: true,
+  },
+};
+
+/** A runner name the operation takes: an ffu runner's, plain enough for a folder, a task name and a command line. */
+export const ADOPT_NAME = /^ffu-[a-z0-9-]{1,40}$/;
+/** The largest registration file copied (GitHub's are under 2 KB). */
+export const MAX_REG_BYTES = 64 * 1024;
+/** How deep under <root>/sandboxes the walk looks for an ffu-runners folder (sandboxes/agent-work/agent1/ffu-runners is 3). */
+export const SEARCH_DEPTH = 4;
+/** Folders the walk never enters: a Unity project's, a repo's or a build's insides hold no worker's runner. */
+const SKIP_DIRS = new Set(['.git', 'library', 'node_modules', 'target', 'temp', 'logs', 'obj', 'assets', 'packages', 'projectsettings', 'usersettings', 'builds', '_work', '_diag', '_tmp']);
+/** How long the script may run (the runner zip and the toolchain download on a first install). */
+export const SCRIPT_TIMEOUT_MS = 25 * 60_000;
+/** How long the started task has to show its listener in the new folder. */
+export const LISTEN_WAIT_MS = 3 * 60_000;
+const LISTEN_POLL_MS = 5_000;
+
+/** The only fields an ffu_runner_adopt message carries. */
+const MSG_FIELDS = new Set(['type', 'id', 'name', 'why', 'githubToken']);
+
+/** Why an ffu_runner_adopt message is refused, or undefined: a runner name, who asked, and the vault's token, nothing else. */
+export function runnerAdoptMsgProblem(msg: Record<string, unknown>): string | undefined {
+  const extra = Object.keys(msg).filter((k) => !MSG_FIELDS.has(k));
+  if (extra.length) return `ffu_runner_adopt takes no ${extra.slice(0, 4).join(', ')}: only the runner's name; its folder, script and settings are the daemon's own`;
+  if (typeof msg.name !== 'string' || !ADOPT_NAME.test(msg.name)) return 'ffu_runner_adopt: name is an ffu runner\'s name (ffu-[a-z0-9-]+)';
+  if (msg.why !== undefined && (typeof msg.why !== 'string' || msg.why.length > 300)) return 'ffu_runner_adopt: why is a short text';
+  if (msg.githubToken !== undefined && typeof msg.githubToken !== 'string') return 'ffu_runner_adopt: githubToken is a string';
+  return undefined;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const parse = (b: Buffer): unknown => JSON.parse(b.toString('utf8').replace(/^﻿/, ''));
+/** An https URL on GitHub Actions' own service hosts. */
+const actionsUrl = (v: unknown): boolean => {
+  if (typeof v !== 'string') return false;
+  try {
+    const u = new URL(v);
+    return u.protocol === 'https:' && !u.username && !u.password && !u.port && /^[a-z0-9-]+\.actions\.githubusercontent\.com$/.test(u.hostname);
+  } catch {
+    return false;
+  }
+};
+const scalar = (v: unknown) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+/** The keys a .runner (actions/runner RunnerSettings) may hold here, lower-cased; anything else (a monitor socket) is refused. */
+const RUNNER_KEYS = new Set(['agentid', 'agentname', 'poolid', 'poolname', 'serverurl', 'serverurlv2', 'githuburl', 'workfolder', 'usev2flow', 'ephemeral', 'disableupdate', 'skipsessionrecover']);
+const CRED_DATA_KEYS = new Set(['clientid', 'authorizationurl', 'oauthendpointurl', 'requirefipscryptography']);
+const RSA_KEYS = ['d', 'dp', 'dq', 'exponent', 'inverseq', 'modulus', 'p', 'q'];
+/** Windows DPAPI's blob header (version 1, provider df9d8cd0-1501-11d1-8c7a-00c04fc297eb): how the Windows runner keeps its key. */
+const DPAPI_HEAD = Buffer.from('01000000d08c9ddf0115d1118c7a00c04fc297eb', 'hex');
+
+function runnerProblem(b: Buffer, name: string): string | undefined {
+  let j: unknown;
+  try {
+    j = parse(b);
+  } catch {
+    return 'is not JSON';
+  }
+  if (!isObj(j)) return 'is not a JSON object';
+  const bad = Object.keys(j).filter((k) => !RUNNER_KEYS.has(k.toLowerCase()) || !scalar(j[k]));
+  if (bad.length) return `holds ${bad.slice(0, 3).join(', ')}, not a runner registration's fields`;
+  const get = (k: string) => Object.entries(j).find(([x]) => x.toLowerCase() === k)?.[1];
+  if (get('agentname') !== name) return `is registered as ${JSON.stringify(get('agentname'))}, not ${name}`;
+  if (!isFfuRunner({ poolName: get('poolname') as string, gitHubUrl: get('githuburl') as string })) return 'is not an ffu runner (group ffu-machines)';
+  if (!/^https:\/\/github\.com\/Final-Factory(\/ffu)?\/?$/i.test(String(get('githuburl') ?? ''))) return 'names another GitHub organisation';
+  if (!actionsUrl(get('serverurl'))) return 'names a server that is not GitHub Actions\'';
+  if (get('serverurlv2') !== undefined && !(typeof get('serverurlv2') === 'string' && /^https:\/\/broker\.actions\.githubusercontent\.com\/?$/.test(get('serverurlv2') as string))) return 'names a broker that is not GitHub\'s';
+  if (get('workfolder') !== '_work') return 'has a work folder that is not _work';
+  return undefined;
+}
+
+function credentialsProblem(b: Buffer): string | undefined {
+  let j: unknown;
+  try {
+    j = parse(b);
+  } catch {
+    return 'is not JSON';
+  }
+  if (!isObj(j) || Object.keys(j).some((k) => !['scheme', 'data'].includes(k.toLowerCase()))) return 'is not a runner credential';
+  const get = (o: Record<string, unknown>, k: string) => Object.entries(o).find(([x]) => x.toLowerCase() === k)?.[1];
+  if (get(j, 'scheme') !== 'OAuth') return 'is not an OAuth runner credential';
+  const data = get(j, 'data');
+  if (!isObj(data) || Object.keys(data).some((k) => !CRED_DATA_KEYS.has(k.toLowerCase()) || !scalar(data[k]))) return 'holds fields a runner credential has not';
+  for (const k of ['authorizationurl', 'oauthendpointurl']) if (get(data, k) !== undefined && !actionsUrl(get(data, k))) return 'names a token service that is not GitHub Actions\'';
+  if (get(data, 'authorizationurl') === undefined) return 'names no token service';
+  return undefined;
+}
+
+function rsaProblem(b: Buffer): string | undefined {
+  if (b.length > DPAPI_HEAD.length && b.subarray(0, DPAPI_HEAD.length).equals(DPAPI_HEAD)) return undefined;
+  let j: unknown;
+  try {
+    j = parse(b);
+  } catch {
+    return 'is neither a Windows-protected key nor a JSON one';
+  }
+  if (!isObj(j)) return 'is not a key';
+  const keys = Object.keys(j).map((k) => k.toLowerCase()).sort();
+  if (keys.join() !== RSA_KEYS.join() || Object.values(j).some((v) => typeof v !== 'string' || !/^[A-Za-z0-9+/=]*$/.test(v))) return 'is not an RSA key';
+  return undefined;
+}
+
+/** Why a registration file's content is refused, or undefined. `.runner_migrated` and `.credentials_migrated` are checked as their originals. */
+export function registrationProblem(file: string, b: Buffer, name: string): string | undefined {
+  const why = file.startsWith('.runner') ? runnerProblem(b, name) : file === '.credentials_rsaparams' ? rsaProblem(b) : credentialsProblem(b);
+  return why ? `${file} ${why}` : undefined;
+}
+
+export interface AdoptFs {
+  lstat(p: string): fs.Stats;
+  readdir(p: string): fs.Dirent[];
+  /** A file's bytes, read through one handle whose own stat is checked: undefined with the reason when it is not a plain small file. */
+  readPlain(p: string): { bytes?: Buffer; why?: string };
+}
+
+export const realAdoptFs: AdoptFs = {
+  lstat: (p) => fs.lstatSync(p),
+  readdir: (p) => fs.readdirSync(p, { withFileTypes: true }),
+  readPlain(p) {
+    const l = fs.lstatSync(p);
+    if (l.isSymbolicLink() || !l.isFile()) return { why: 'is not a plain file' };
+    const fd = fs.openSync(p, 'r');
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return { why: 'is not a plain file' };
+      if (st.nlink > 1) return { why: 'has another hard link' };
+      if (st.size > MAX_REG_BYTES) return { why: `is over ${MAX_REG_BYTES} bytes` };
+      const b = Buffer.alloc(st.size);
+      let at = 0;
+      while (at < b.length) {
+        const n = fs.readSync(fd, b, at, b.length - at, at);
+        if (n <= 0) break;
+        at += n;
+      }
+      return { bytes: b.subarray(0, at) };
+    } finally {
+      fs.closeSync(fd);
+    }
+  },
+};
+
+const isLinkOrNotDir = (f: AdoptFs, p: string) => {
+  try {
+    const s = f.lstat(p);
+    return s.isSymbolicLink() || !s.isDirectory();
+  } catch {
+    return true;
+  }
+};
+
+/**
+ * The folders <sandboxes>/**\/ffu-runners/<name> holding a .runner, found without following a link or junction, at most
+ * SEARCH_DEPTH folders down, never inside a project's or a build's folders (SKIP_DIRS).
+ */
+export function findSources(sandboxes: string, name: string, f: AdoptFs = realAdoptFs): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    let ents: fs.Dirent[];
+    try {
+      ents = f.readdir(dir);
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      if (!e.isDirectory() || e.isSymbolicLink()) continue;
+      const p = path.join(dir, e.name);
+      if (e.name.toLowerCase() === 'ffu-runners') {
+        const c = path.join(p, name);
+        if (!isLinkOrNotDir(f, p) && !isLinkOrNotDir(f, c)) {
+          try {
+            if (f.lstat(path.join(c, '.runner')).isFile()) out.push(c);
+          } catch {
+            /* no registration there */
+          }
+        }
+        continue;
+      }
+      if (depth < SEARCH_DEPTH && !SKIP_DIRS.has(e.name.toLowerCase())) walk(p, depth + 1);
+    }
+  };
+  if (!isLinkOrNotDir(f, sandboxes)) walk(sandboxes, 1);
+  return out;
+}
+
+/** Every folder from just below `top` down to `dir` is a real folder (no link, no junction); `dir` must be below `top`. */
+export function plainChain(top: string, dir: string, f: AdoptFs = realAdoptFs): boolean {
+  const rel = path.relative(top, dir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  let p = top;
+  for (const part of rel.split(path.sep)) {
+    p = path.join(p, part);
+    if (isLinkOrNotDir(f, p)) return false;
+  }
+  return true;
+}
+
+/** The registration files of a source folder, each read and checked; the reason when one is refused. */
+export function readRegistrationFiles(dir: string, name: string, f: AdoptFs = realAdoptFs): { files?: Map<string, Buffer>; why?: string } {
+  const files = new Map<string, Buffer>();
+  for (const file of REGISTRATION_FILES) {
+    const p = path.join(dir, file);
+    let there = true;
+    try {
+      f.lstat(p);
+    } catch {
+      there = false;
+    }
+    if (!there) continue;
+    const r = f.readPlain(p);
+    if (!r.bytes) return { why: `${p} ${r.why ?? 'could not be read'}` };
+    const why = registrationProblem(file, r.bytes, name);
+    if (why) return { why: `${dir}: ${why}` };
+    files.set(file, r.bytes);
+  }
+  for (const need of ['.runner', '.credentials', '.credentials_rsaparams']) if (!files.has(need)) return { why: `${dir} holds no ${need}: it is not a complete registration` };
+  return { files };
+}
+
+/**
+ * The adopted runner's .env: the script's lines, the profile's, and a PATH of FF Factory's python (when its stamp checks)
+ * before the runner's .path, whose first entries are cargo and Git Bash and whose rest is the daemon's own PATH (the user's
+ * WindowsApps among it, where python and python3 are the Store's stubs).
+ */
+export function adoptedEnv(envText: string | undefined, dotPath: string, profile: AdoptProfile, python: string | undefined): string {
+  const pathValue = [...(python ? [python] : []), dotPath.trim()].filter(Boolean).join(';');
+  return withEnv(envText, [...profile.env.map(([k, v]) => [k, v] as [string, string]), ['PATH', pathValue]], 'win32');
+}
+
+/** The .env values that must name folders inside the worker root ("Write only inside the worker install"), and why one is not. */
+export function envOutsideRoot(envText: string, root: string): string | undefined {
+  const have = envFileValues(envText);
+  for (const k of ['TEMP', 'TMP', 'TMPDIR', 'CARGO_HOME', 'RUSTUP_HOME']) {
+    const v = [...have].find(([x]) => x.toUpperCase() === k)?.[1];
+    if (v === undefined) return `.env has no ${k}`;
+    const under = sameRoot(v, root, 'win32') || v.replace(/\//g, '\\').toLowerCase().startsWith(`${root.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()}\\`);
+    if (!under || /(^|[\\/])\.\.([\\/]|$)/.test(v)) return `.env's ${k} (${v}) is outside ${root}`;
+  }
+  return undefined;
+}
+
+export type AdoptState = 'adopted' | 'already' | 'refused' | 'failed';
+export interface AdoptResult {
+  ok: boolean;
+  state: AdoptState;
+  /** What happened, in plain words, for the caller and the daemon log. */
+  text: string;
+}
+
+export interface RunnerAdoptDeps {
+  /** The machine's id (ADOPT_PROFILES' key) and its worker root. */
+  machine: string;
+  root: string;
+  f?: AdoptFs;
+  /** The installer's text at the pinned commit, with the token the portal sent as the last try; the reason when none could read it. */
+  fetchScript(githubToken: string | undefined): Promise<{ text?: string; error?: string }>;
+  /** Runs the checked script: powershell.exe -File <script> <labels> -Name <name>, with `env` added to the daemon's (no shell). */
+  runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string }>;
+  /** schtasks /run /tn <name>, and /delete when a failed run must not leave a task pointing at a removed folder. */
+  task(verb: 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
+  /** Whether a runner listener runs from this folder now. */
+  listening(dir: string): Promise<boolean>;
+  /** <root>\tools\python when its stamp checks (agentPython.ts pinnedAgentPythonReady), else the reason it is left out. */
+  python(): { dir?: string; why: string };
+  log(line: string): void;
+  sleep?(ms: number): Promise<void>;
+  now?(): number;
+  /** Tests only: the SHA-256 the fetched installer must have in place of ADOPT_SCRIPT.sha256 (the daemon never sets it). */
+  expectSha?: string;
+}
+
+/** The daemon's one adoption at a time. */
+export class RunnerAdopt {
+  private running?: string;
+  private readonly d: RunnerAdoptDeps;
+  constructor(d: RunnerAdoptDeps) {
+    this.d = d;
+  }
+
+  /** Whether this machine has a profile, so the daemon offers the operation in its hello. */
+  static offered(machine: string): boolean {
+    return Object.hasOwn(ADOPT_PROFILES, machine);
+  }
+
+  async adopt(name: string, why: string, githubToken?: string): Promise<AdoptResult> {
+    if (this.running) return { ok: false, state: 'refused', text: `an adoption of ${this.running} is under way; ask again when it has answered` };
+    this.running = name;
+    try {
+      const r = await this.adoptOnce(name, githubToken);
+      this.d.log(`runner adopt: ${name} (${why}): ${r.state}: ${r.text}`);
+      return r;
+    } catch (e) {
+      const text = `failed: ${(e as Error).message}`;
+      this.d.log(`runner adopt: ${name} (${why}): ${text}`);
+      return { ok: false, state: 'failed', text };
+    } finally {
+      this.running = undefined;
+    }
+  }
+
+  private async adoptOnce(name: string, githubToken: string | undefined): Promise<AdoptResult> {
+    const d = this.d;
+    const f = d.f ?? realAdoptFs;
+    const refuse = (text: string): AdoptResult => ({ ok: false, state: 'refused', text });
+    if (!ADOPT_NAME.test(name)) return refuse(`${name} is not an ffu runner's name`);
+    const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
+    if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
+    const home = path.join(d.root, 'ffu-runners');
+    const target = path.join(home, name);
+    const sandboxes = path.join(d.root, 'sandboxes');
+    const sources = findSources(sandboxes, name, f).filter((s) => plainChain(sandboxes, s, f));
+    let targetThere = true;
+    try {
+      f.lstat(target);
+    } catch {
+      targetThere = false;
+    }
+    if (targetThere) {
+      // Asked again after it was adopted: finish the clean-up a slow first start left, else refuse.
+      if (!(await d.listening(target))) return refuse(`${target} exists already and no runner listens there; nothing was changed`);
+      const left = sources.length === 1 ? this.dropSource(sources[0], name, f) : '';
+      return { ok: true, state: 'already', text: `${name} runs from ${target} already${left}` };
+    }
+    if (sources.length === 0) return refuse(`no registered ${name} in ${sandboxes}\\**\\ffu-runners\\${name} (a link or junction on the way is not followed)`);
+    if (sources.length > 1) return refuse(`${sources.length} folders hold a ${name} (${sources.join(', ')}); one must be removed first`);
+    const source = sources[0];
+    if (await d.listening(source)) return refuse(`a runner listens in ${source}: end it first (it would take jobs beside the copy)`);
+    const reg = readRegistrationFiles(source, name, f);
+    if (!reg.files) return refuse(reg.why ?? 'its registration could not be read');
+
+    const fetched = await d.fetchScript(githubToken);
+    if (fetched.text === undefined) return { ok: false, state: 'failed', text: `the installer could not be fetched: ${fetched.error ?? 'no text'}` };
+    const sha = createHash('sha256').update(Buffer.from(fetched.text, 'utf8')).digest('hex');
+    const pinned = d.expectSha ?? ADOPT_SCRIPT.sha256;
+    if (sha !== pinned) return { ok: false, state: 'failed', text: `the installer at ${ADOPT_SCRIPT.commit.slice(0, 10)} has SHA-256 ${sha}, not the pinned ${pinned}; not run` };
+
+    const stage = path.join(d.root, 'tmp-daemon', 'runner-adopt');
+    fs.mkdirSync(path.join(stage, 'tmp'), { recursive: true });
+    const script = path.join(stage, 'install-ffu-runner.ps1');
+    fs.writeFileSync(script, fetched.text);
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(target); // not recursive: a folder made since the look above is never written into
+    let taskMade = false;
+    const undo = async (text: string): Promise<AdoptResult> => {
+      fs.rmSync(target, { recursive: true, force: true });
+      if (taskMade) await d.task('delete', name);
+      return { ok: false, state: 'failed', text: `${text}; ${target} was removed${taskMade ? ` and its task deleted` : ''}, and the registration stays in ${source}, so it can be asked again` };
+    };
+    try {
+      for (const [file, bytes] of reg.files) fs.writeFileSync(path.join(target, file), bytes, { flag: 'wx' });
+      const tmp = path.join(stage, 'tmp');
+      const env = {
+        FF_WORKER_ROOT: d.root,
+        FFU_RUNNER_SKIP_CONFIG: '1',
+        FFU_RUNNER_NO_START: '1',
+        FFU_RUNNER_TASK_PRIORITY: String(profile.priority),
+        CARGO_HOME: path.join(home, 'cargo'),
+        RUSTUP_HOME: path.join(home, 'rustup'),
+        TEMP: tmp,
+        TMP: tmp,
+      };
+      taskMade = true; // the script registers the task before it can fail after it
+      const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
+      const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
+      if (ran.code !== 0 || !/^OK: /m.test(ran.out)) return await undo(`the installer failed (exit ${ran.code}): ${tail}`);
+      let dotPath: string;
+      try {
+        dotPath = fs.readFileSync(path.join(target, '.path'), 'utf8');
+      } catch {
+        return await undo('the installer left no .path');
+      }
+      const envFile = path.join(target, '.env');
+      const had = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8') : undefined;
+      const py = profile.pythonFirst ? d.python() : { why: 'not asked for' };
+      const text = adoptedEnv(had, dotPath, profile, py.dir);
+      const outside = envOutsideRoot(text, d.root);
+      if (outside) return await undo(outside);
+      fs.writeFileSync(envFile, text);
+      const started = await d.task('run', name);
+      if (started.code !== 0) return await undo(`schtasks /run ${name} failed (${started.code}): ${started.out.trim().slice(0, 200)}`);
+      const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+      const now = d.now ?? Date.now;
+      const until = now() + LISTEN_WAIT_MS;
+      let up = await d.listening(target);
+      while (!up && now() < until) {
+        await sleep(LISTEN_POLL_MS);
+        up = await d.listening(target);
+      }
+      const pyText = profile.pythonFirst ? (py.dir ? `, ${py.dir} first on its PATH` : `, FF Factory's python left off its PATH (${py.why})`) : '';
+      const did = `${name} installed in ${target} (task ${name} at priority ${profile.priority}, no time limit${pyText})`;
+      if (!up) {
+        return { ok: false, state: 'failed', text: `${did} and its task started, but no listener ran there after ${LISTEN_WAIT_MS / 60_000} min; the registration in ${source} is kept: ask again once it listens (that finishes the clean-up), or read ${path.join(target, '_diag')}` };
+      }
+      return { ok: true, state: 'adopted', text: `${did}; it listens now${this.dropSource(source, name, f)}` };
+    } catch (e) {
+      return await undo(`failed: ${(e as Error).message}`);
+    }
+  }
+
+  /** Deletes the registration files in the worker's folder once the copy runs (re-read and re-checked first); what it says. */
+  private dropSource(source: string, name: string, f: AdoptFs): string {
+    // The folder is re-checked as it is now: a junction put in its place since would turn the delete onto another folder.
+    const sandboxes = path.join(this.d.root, 'sandboxes');
+    let real = '';
+    try {
+      real = fs.realpathSync(source);
+    } catch {
+      /* gone */
+    }
+    if (!plainChain(sandboxes, source, f) || !sameRoot(real, fs.realpathSync(sandboxes) + path.sep + path.relative(sandboxes, source), 'win32')) {
+      return `; the files in ${source} were left (its folder is not the plain one it was)`;
+    }
+    const reg = readRegistrationFiles(source, name, f);
+    if (!reg.files) return `; the files in ${source} were left (${reg.why})`;
+    const gone: string[] = [];
+    try {
+      for (const file of reg.files.keys()) {
+        fs.rmSync(path.join(source, file), { force: true });
+        gone.push(file);
+      }
+    } catch (e) {
+      return `; deleting ${source}'s registration stopped at ${(e as Error).message}`;
+    }
+    return `; its registration files in ${source} were deleted (${gone.join(', ')})`;
+  }
+}
+
+export interface RealAdoptInput {
+  machine: string;
+  root: string;
+  appDir: string;
+  procs: () => Promise<Proc[]>;
+  log: (line: string) => void;
+}
+
+/** The daemon's own hands for an adoption on Windows: gh, powershell.exe and schtasks.exe by their full paths, no shell. */
+export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
+  const sys = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
+  const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const schtasks = path.win32.join(sys, 'System32', 'schtasks.exe');
+  const args = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${ADOPT_SCRIPT.repo}/contents/${ADOPT_SCRIPT.path}?ref=${ADOPT_SCRIPT.commit}`];
+  const gh = (token?: string) =>
+    runAsync(trustedGh(o.root, o.appDir), args, { cwd: o.appDir, timeoutMs: 60_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(token ? { GH_TOKEN: token } : {}) } });
+  return {
+    machine: o.machine,
+    root: o.root,
+    async fetchScript(githubToken) {
+      // The machine's gh login, then a GitHub App token the portal gave this daemon, then the person's vault token it sent.
+      let r = await gh();
+      if (r.code !== 0) {
+        const tokens = readGhAppTokens(ghAppPaths(o.appDir).file);
+        const app = appTokenFor(tokens, ADOPT_SCRIPT.repo.toLowerCase(), [...new Set(tokens.map((t) => t.app))], Date.now())?.token;
+        if (app) r = await gh(app);
+      }
+      if (r.code !== 0 && githubToken) r = await gh(githubToken);
+      return r.code === 0 ? { text: r.stdout } : { error: `gh api ${ADOPT_SCRIPT.path}: ${(r.stderr || `exit ${r.code}`).replace(/\s+/g, ' ').trim().slice(0, 200)}` };
+    },
+    async runScript(script, labels, name, env, timeoutMs) {
+      const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, labels, '-Name', name], {
+        cwd: path.dirname(script),
+        timeoutMs,
+        env: { ...steamEnv(process.env), ...env },
+        probe: 'runner-adopt',
+      });
+      return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
+    },
+    async task(verb, name) {
+      const r = await runAsync(schtasks, verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name], { timeoutMs: 30_000 });
+      return { code: r.code, out: `${r.stdout}${r.stderr}` };
+    },
+    async listening(dir) {
+      return runnerCensus(await o.procs()).listeners.some((l) => sameRoot(l.root, dir, 'win32'));
+    },
+    python() {
+      const r = pinnedAgentPythonReady(o.root);
+      return r.ok ? { dir: agentPythonDir(o.root), why: r.why } : { why: r.why };
+    },
+    log: o.log,
+  };
+}

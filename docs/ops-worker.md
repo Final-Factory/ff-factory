@@ -165,6 +165,17 @@ job and runs no command of the caller's: the daemon does one named thing and ans
 started and signed in as whom, refused and why, or failed and what was up). Windows PCs only. What it does and refuses:
 [machines.md](machines.md), "Starting the Steam client".
 
+### Adopting a registered ffu runner on a Windows PC (w7650)
+
+Action **`ffu_runner_adopt`**, with `machine`, `runner` (an ffu runner's name, `ffu-[a-z0-9-]+`) and exactly one
+`work_ids` entry (one of the caller's person's own open requests, as for `steam_start`). It asks that PC's daemon to
+finish the install of a runner a worker registered in its sandbox. The daemon copies the registration into
+`<root>\ffu-runners\<name>`, runs ffu's installer from a pinned commit (checked by SHA-256), writes the machine's fixed
+`.env` extras and starts the scheduled task. Like `steam_start`, it opens no job and runs no command of the caller's,
+and it answers in the same call (adopted, already, refused or failed, and why). It can take up to 25 min on a first
+install. Windows PCs with a profile in `machine/runnerAdopt.ts` only. What it does and refuses:
+[machines.md](machines.md), "Adopting a registered ffu runner".
+
 ## Git and GitHub jobs (w1869)
 
 lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that

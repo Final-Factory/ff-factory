@@ -65,6 +65,8 @@ import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueu
  * `steam_upload_state`, which an older portal drops.
  * Also (w6727, no bump): `steamStart` in the hello and `steam_start`, sent only to a daemon that offered it, answered by
  * `steam_start_result`, which an older portal never asks for.
+ * Also (w7650, no bump): `runnerAdopt` in the hello and `ffu_runner_adopt`, sent only to a daemon that offered it,
+ * answered by `ffu_runner_adopt_result`, which an older portal never asks for.
  */
 export const PROTOCOL_VERSION = 9;
 
@@ -402,6 +404,14 @@ export type ToDaemon =
    * no arguments; `why` is only logged. Answered by steam_start_result. Sent only to a daemon whose hello offered `steamStart`.
    */
   | { type: 'steam_start'; id: string; why?: string }
+  /**
+   * w7650 (machine/runnerAdopt.ts, docs/machines.md "Adopting a registered ffu runner"): a person's named operation
+   * (ops_worker ffu_runner_adopt): finish the install of an ffu runner a worker registered, at the daemon's integrity. It
+   * names only the runner (ffu-[a-z0-9-]+); `why` is only logged; `githubToken`, the person's vault token, only reads the
+   * pinned installer when the machine's gh cannot. Answered by ffu_runner_adopt_result. Sent only to a daemon whose hello
+   * offered `runnerAdopt`.
+   */
+  | { type: 'ffu_runner_adopt'; id: string; name: string; why?: string; githubToken?: string }
   /** GitHub App installation tokens for this machine's runs (w1519, docs/github-apps.md): the whole set, each time it changes. */
   | { type: 'gh_app_tokens'; tokens: GhAppToken[] }
   /**
@@ -485,6 +495,8 @@ export type FromDaemon =
       liveKeep?: boolean;
       /** w6727: it starts the installed Steam client in its desktop session on a person's ask (steam_start). */
       steamStart?: boolean;
+      /** w7650: it adopts a registered ffu runner on a person's ask (ffu_runner_adopt); a Windows machine with a profile. */
+      runnerAdopt?: boolean;
       /**
        * The live views it runs now (w1509): a portal that restarted takes them back, and one whose views are missing here
        * (this daemon restarted) starts them again. An older daemon sends none; an older portal ignores it.
@@ -624,6 +636,8 @@ export type FromDaemon =
   | { type: 'live_result'; id: string; ok: boolean; text: string }
   /** The answer to a `steam_start` (w6727): already running, started, refused or failed, and what the daemon saw. */
   | { type: 'steam_start_result'; id: string; ok: boolean; state: 'already' | 'started' | 'refused' | 'failed'; text: string }
+  /** The answer to an `ffu_runner_adopt` (w7650): adopted, already, refused or failed, and what the daemon did. */
+  | { type: 'ffu_runner_adopt_result'; id: string; ok: boolean; state: 'adopted' | 'already' | 'refused' | 'failed'; text: string }
   /**
    * The machine's own gh login (w1463, machine/ghLogin.ts): the account and its token's scope names, never the token. After
    * each reading (at start, every 30 minutes, when gh's hosts file changes) and after each hello. An older portal drops it.

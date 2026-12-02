@@ -767,6 +767,67 @@ not safe to do blind); ending a Steam that hangs (it may be updating, or be a pe
 would skew the timing, and solo runs need no Steam); and a watcher that restarts Steam whenever it stops (it would restart
 a Steam a person closed on purpose, on their own PC).
 
+### Adopting a registered ffu runner (w7650)
+
+One narrow, named operation of the Windows daemon (`machine/runnerAdopt.ts`). It finishes the install of an ffu CI runner
+that a worker registered. A worker at Low can run `config.cmd`, which needs no admin, but it cannot finish the install.
+The runners' home, `<root>\ffu-runners`, is Medium (`lowIntegrity.ts` CI_CHILDREN), and a scheduled task or Startup
+entry that a Low process makes starts the runner at Low. The daemon runs at Medium as the desktop user, so it can do
+what `install-ffu-runner.ps1` does from a person's shell. The first users were w7643's runners `ffu-lothlaptop-1` and
+`-2`: registered and offline in `V:\ffw\sandboxes\agent-work\agent1\ffu-runners\<name>`.
+
+- **What the caller names.** Only the machine and the runner's name (`^ffu-[a-z0-9-]{1,40}$`). The `ffu_runner_adopt`
+  message carries `id`, `name`, a short `why` and the person's vault GitHub token. Any other field is refused. Nothing
+  from the caller reaches a shell, a command line or the `.env`.
+- **What it adopts.** The one folder `<root>\sandboxes\**\ffu-runners\<name>` that holds a `.runner` registered as
+  `<name>` in the ffu-machines group or Final-Factory/ffu (`runnerPlace.ts` isFfuRunner). The search:
+  - follows no link or junction;
+  - looks at most 4 folders down;
+  - skips project, repo and build folders.
+
+  Two such folders, a runner listening in the source, or an existing `<root>\ffu-runners\<name>` refuse the operation.
+- **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
+  - be a plain file with no other hard link, at most 64 KB;
+  - carry only the fields a registration has;
+  - name GitHub Actions' own hosts (`*.actions.githubusercontent.com`, the broker, `github.com/Final-Factory`), with
+    `_work` as its work folder;
+  - for `.credentials_rsaparams`, be a DPAPI blob or a JSON RSA key.
+
+  The runner's programs come from the official zip, which the script checks by its SHA-256. No registration token is used.
+- **The installer.** ffu's own `tools/ci-runners/install-ffu-runner.ps1` at a pinned commit, fetched with `gh api` (the
+  machine's login, then a GitHub App token, then the person's vault token) and run only when its SHA-256 matches the pin
+  (`ADOPT_SCRIPT`). It runs as `powershell.exe -File <script> <labels> -Name <name>` with:
+  - `FFU_RUNNER_SKIP_CONFIG=1` (ffu#1492: no token and no `config.cmd`);
+  - `FFU_RUNNER_NO_START=1`;
+  - `FFU_RUNNER_TASK_PRIORITY` from the profile;
+  - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
+
+  It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env`, the Startup entry and
+  the scheduled task (no time limit). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
+- **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
+  hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
+  - labels `ffu-windows,ffu-gpu`, priority 7 (BelowNormal);
+  - the NVIDIA card only (`WGPU_ADAPTER_NAME=NVIDIA`, `VK_LOADER_DRIVERS_DISABLE=amd-vulkan64.json`);
+  - one build slot, 4 build jobs, 2 test jobs, a 12 GB target limit;
+  - FF Factory's stamped python first on the runner's PATH when `tools\python`'s stamp checks.
+
+  The `.env`'s TEMP, TMP, TMPDIR, CARGO_HOME and RUSTUP_HOME must all lie inside the root.
+- **Start and clean-up.** The daemon runs `schtasks /run /tn <name>` and waits up to 3 min for a listener in the new
+  folder. Only once the listener is up does it delete the registration files in the worker's folder, after re-checking
+  that folder and the files, so the runner's private key then lives only in the Medium copy.
+  - If the installer or the `.env` fails, it removes the new folder and the task, and the source stays, so it can be
+    asked again.
+  - If the task starts but no listener comes up, it keeps both. Asking again once the runner listens finishes the
+    clean-up and answers `already`.
+- **Known gaps.**
+  - The script's Startup entry starts the runner at Normal priority at logon; only the task carries the profile's
+    priority.
+  - The Startup entry lives in the user's Startup folder on C:.
+  - A failed run leaves that entry pointing at the removed folder, and the next adopt rewrites it.
+- **Who calls it.** Lothsahn's or Ben's own orchestrator, through `ops_worker` action `ffu_runner_adopt` with `machine`,
+  `runner` and one of that person's own open requests in `work_ids` (docs/ops-worker.md). One adoption runs at a time,
+  and it may take up to 25 min on a first install (the toolchain download).
+
 ### Setting up a Windows PC (for its owner)
 
 Once, on the PC, as the user whose desktop the agents should run in. Commands are for an **administrator**

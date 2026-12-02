@@ -1151,6 +1151,21 @@ export class OpsWorker {
   }
 
   /**
+   * w7650: the checks of ops_worker ffu_runner_adopt (finish the install of an ffu runner a worker registered, at the
+   * daemon's integrity, machine/runnerAdopt.ts), on steam_start's footing: Lothsahn's or Ben's own orchestrator, for one of
+   * that person's own open requests, a Windows machine, and a runner name and nothing else. Answers the machine, the name,
+   * who asked (logged by the daemon) and whose vault GitHub token may read the pinned installer.
+   */
+  runnerAdoptCheck(caller: SessionInfo | undefined, o: { machine: string; workId: string; runner: string }): { machine: string; runner: string; why: string; userId: string } {
+    const person = opsAllowedOrchestrator(caller);
+    if (!person || !caller) throw new Error(OPS_REFUSED);
+    const runner = o.runner.trim();
+    if (!/^ffu-[a-z0-9-]{1,40}$/.test(runner)) throw new Error(`runner: an ffu runner's name (ffu-[a-z0-9-]+, up to 44 characters), not "${o.runner.slice(0, 60)}"`);
+    const s = this.steamStartCheck(caller, { machine: o.machine, workId: o.workId });
+    return { machine: s.machine, runner, why: s.why, userId: person.userId };
+  }
+
+  /**
    * A machine update or installer rerun (w855, lothsahn 2026-10-10: "don't ask ben to run installers ... When we say update
    * the machines, do the update, including installers if necessary"). Opens a job in any turn of Lothsahn's or Ben's own
    * orchestrator, a [dispatch] or a timer included, because the gate is the request instead of the turn: it must be one of
