@@ -388,6 +388,59 @@ own daemon.json (`daemonJson`) has no key outside them.
   changed.` (or that daemon.json matches the file, or that none exists yet). It is a report, never a verdict: whatever
   it meets, the run goes on.
 
+## The standard (w7745)
+
+lothsahn asked (w7745): "Is Beast Maine get folder different than the other workers? How do we standardize the workers
+if there's a difference?" `shared/machineStandard.ts` holds the answer: one target value for each daemon feature switch
+and each portal setting that is not sizing, per OS. This stage only warns and changes nothing.
+
+- **list_machines** shows `standard (w7745, warn only): off the <OS> standard: <key> <value> (standard <value>[, needs a go])`.
+- **Every install, update and tools run** prints `WARNING: machine standard (w7745, warn only): ... Nothing was changed.`
+  This covers daemon.json only. The portal's settings appear in list_machines.
+- **The baseline drift check (machines.md, "The machine baseline")** now compares the value a daemon runs by. An unset
+  key counts as its default, so BEAST's unset `readLog` and LothDesktop's explicit `"warn"` are no longer drift.
+  - The check skips a switch on an OS it does not act on (`OS_KEYS`) and a switch that follows the machine's role
+    (`ROLE_KEYS`).
+  - It also skips a helper the daemon has not read yet (`unread`).
+
+### What may differ, and what is drift
+
+| Kind | What | Why it may differ |
+|---|---|---|
+| Sizing | agents, editors, sandboxes, disk thresholds, a cache trim's kept builds | hardware (w6603) |
+| Hardware | sandbox drive: Dev Drive V: on LothDesktop and LothLaptop, ReFS F: on BEAST | the disks each computer has (w6603) |
+| OS | the fences (`workerFence` seatbelt on macOS, `workerIntegrity` low on Windows, `writeLock` on Linux); every key in `OS_KEYS` | each acts on one OS only |
+| Role | `winCiFirst` (acts on LothDesktop only, `WIN_CI_FIRST`); `runnerPriority` (never enforced on BEAST) | the machine's job, not its OS |
+| Drift | everything else | none: the standard decides |
+
+How the Windows machines differed on 2026-12-02, from BEAST's list_machines line:
+
+| Key | BEAST | others | Verdict |
+|---|---|---|---|
+| `editorGitPackages`, `readLog`, `longRuns`, `workerCaps` | unset | `"warn"` on LothDesktop | **not drift**: unset is warn |
+| `machineConfig`, `mediumAgentFolders` | `"warn"`, `"on"` | unset on LothLaptop | **not drift**: unset is the default |
+| `install.*Rules` | ok | `unread` on LothDesktop | **not drift**: the helper read had not answered yet (helperBaselineLine shows it on LothDesktop's own line) |
+| `winCiFirst` | unset | `"enforce"` on LothDesktop | **role** |
+| `hostRestage`, `sharedLock` | off the standard | on on LothDesktop | drift: the standard is on |
+| `runnerEnvHeal`, `updateLock`, `slotClaudeHome`, `workerIntegrityLockGameData`, `workerIsolation` | on the standard | unset on LothLaptop | drift: LothLaptop is behind |
+| `runnerPlace` (`move`), `storeLock` (`on`), `workerTranscriptLabels` (true) | on the standard | unset on LothDesktop and LothLaptop | drift: BEAST is ahead |
+| `portal.belowNormal` | on | off on LothDesktop and LothLaptop | drift: the standard is on |
+| `portal.slotRepos` | `all` | unset on LothDesktop and LothLaptop | drift: BEAST's sandboxes are slot repos (w5614), the others' are worktrees of the main clone |
+| `portal.librarySeed` | set | unset on LothLaptop | drift; no standard value yet (a seed needs its own folder and room) |
+| machine config file | none yet | | every machine: the next update writes it |
+
+### The standard value
+
+The rule for each switch:
+
+- The standard is the furthest stage that already runs on some machine of that OS, plus the end state the w7745 brief
+  named: slot repos on every machine, and the machine config enforced.
+- A switch that no machine turned on stays at its default (`FLAG_DEFAULTS`).
+- Moving a machine to a stronger stage it never ran needs lothsahn's go under his lockout rule. A stronger stage is on,
+  enforce, move, refuse, a fence or an isolation. The line marks it `needs a go`, and an update never makes that move.
+- `portal.slotRepos all` needs no go. The brief asked for it. The conversion (machines.md, "Slot repos (w5614)") takes an
+  idle sandbox only, keeps its branch, index, stash and uncommitted files, and leaves Library warm.
+
 ## How a person changes it (enforce stage)
 
 Through `ops_worker machine_update`, the same as today's settings: with `machine_config enforce` set, the update takes

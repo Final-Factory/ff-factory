@@ -48,7 +48,9 @@ import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
-import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
+import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
+import { standardGaps, standardLine } from '../../shared/machineStandard.ts';
+import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
@@ -3920,6 +3922,23 @@ function machineConfigSay(l: Layout) {
     say(machineConfigUpdateLine(readMachineConfigReport({ configFile: path.join(l.daemon, 'daemon.json'), root: l.root, home: os.homedir() })));
   } catch (e) {
     say(`Machine config (w6949): not read (${(e as Error).message}); nothing was changed.`);
+  }
+  standardSay(l);
+}
+
+/**
+ * Where this machine's daemon.json is off its OS's standard (w7745, warn only; docs/machine-config.md "The standard
+ * (w7745)"): said after an install, update or tools run. Nothing is changed; a stronger stage it never ran says
+ * "needs a go" (lothsahn's lockout rule). The portal's own settings are judged by list_machines, not here.
+ */
+function standardSay(l: Layout) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
+    const os_ = process.platform as MachinePlatform;
+    const line = standardLine(standardGaps(os_, featureFlags(cfg, { root: l.root, home: os.homedir() })));
+    say(line ? `WARNING: machine standard (w7745, warn only): off the ${os_} standard: ${line}. Nothing was changed.` : 'Machine standard (w7745): daemon.json is on the standard.');
+  } catch (e) {
+    say(`Machine standard (w7745): not read (${(e as Error).message}); nothing was changed.`);
   }
 }
 
