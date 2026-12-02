@@ -357,6 +357,11 @@ export interface BlockerFacts {
   /** A pull request's checks: done (none still running, or it merged or closed) and a line saying how. */
   /** w3786: `head`, the commit the gate waits on, when it names one; the reading's `head` is the commit it is of. */
   ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string } | undefined;
+  /**
+   * w7760: GitHub's status page (server/githubStatus.ts): its open Actions or Webhooks incidents, and when this portal last
+   * saw one end; undefined when unknown (not read, unreachable), and a ci wait then behaves as without it (fail open).
+   */
+  github?: { open: GithubIncidentRef[]; resolvedAt?: number };
   /** w907: a pull request's head and mergeability; undefined when it cannot be read. */
   prHealth?: (ref: string) => PrHealth | undefined;
   /** w829: since when (ms) a pull request's checks could not be read, and why; undefined while they can be. */
@@ -376,7 +381,10 @@ export interface BlockerFacts {
  * stuck: the blocker stalled or did not clear in time (the request is stalled with this reason). decide: the blocker
  * closed without delivering, so a person must say whether it is still wanted (the request waits on its requester).
  */
-export type BlockerVerdict = { state: 'open' | 'clear' | 'stuck' | 'decide'; why: string };
+export type BlockerVerdict = { state: 'open' | 'clear' | 'stuck' | 'decide'; why: string; incident?: GithubIncidentRef };
+
+/** w7760: a GitHub incident (githubstatus.com) on Actions or Webhooks: its id, name and link. */
+export type GithubIncidentRef = { id: string; name: string; url: string };
 
 const STATUS_DONE_WORDS: Partial<Record<WorkItem['status'], string>> = { rejected: 'declined', cancelled: 'cancelled' };
 
@@ -538,6 +546,13 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // w3786: the head waited on was pushed no earlier than the wait was set when the pull request still reads another head.
       const pushedAt = h?.headSeenAt === undefined ? undefined : b.head && !sameCommit(h.head, b.head) ? at : h.headSeenAt;
       if (h?.state === 'open' && c?.none && pushedAt !== undefined && f.now - pushedAt >= CI_NO_RUN_MS) {
+        // w7760: GitHub's own incident on Actions or Webhooks explains the missing run: the wait holds while it is open, and
+        // for CI_NO_RUN_MS after it ends (a run created late still wakes it as soon as it appears). Unknown status: as before.
+        const inc = f.github?.open[0];
+        const sha = (b.head ?? h.head ?? '').slice(0, 7);
+        if (inc) return { state: 'open', why: `no CI run for ${prLabel(b.ref)}'s head ${sha} yet: GitHub reports "${inc.name}" (${inc.url}) open, so FF Factory keeps waiting and wakes its worker when a run appears, or ${CI_NO_RUN_MS / 60_000} min after the incident ends with still none`, incident: inc };
+        const ended = f.github?.resolvedAt;
+        if (ended !== undefined && ended > pushedAt && f.now - ended < CI_NO_RUN_MS) return { state: 'open', why: `no CI run for ${prLabel(b.ref)}'s head ${sha} yet: GitHub's Actions/Webhooks incident ended at ${utc(new Date(ended).toISOString(), f.now)}; FF Factory waits ${CI_NO_RUN_MS / 60_000} min after it for a run` };
         return { state: 'clear', why: `no CI run exists for ${prLabel(b.ref)}'s head ${(b.head ?? h.head ?? '').slice(0, 7)} ${Math.round((f.now - pushedAt) / 60_000)} min after it was pushed (${c.text}): check that your push reached it (gh pr view ${b.ref?.split('#')[1]} --json headRefOid), push, and wait again` };
       }
       const u = !c && b.ref ? f.ciUnreadable?.(b.ref) : undefined;
