@@ -1038,13 +1038,15 @@ public static class FFProcEnv {
   }
 }`;
 
-export function winEnvScript(pids: number[], ci = false): string {
+export function winEnvScript(pids: number[], ci = false, unread = false): string {
   const list = pids.filter((p) => Number.isInteger(p) && p > 4).join(',');
   const ciTest = ci ? " -or $b.Contains('GITHUB_ACTIONS=') -or $b.Contains('RUNNER_TRACKING_ID=')" : '';
   const ciField = ci ? "; ci = ($b.Contains('GITHUB_ACTIONS=') -or $b.Contains('RUNNER_TRACKING_ID='))" : '';
+  // w5768: a block that could not be read, of a process that still runs, is named so a caller that ends processes spares it
+  const unreadArm = unread ? " elseif (-not $b -and (Get-Process -Id $id -ErrorAction SilentlyContinue)) { [pscustomobject]@{ pid = [int]$id; unread = $true } }" : '';
   return [
     `Add-Type -TypeDefinition @'\n${WIN_ENV_CS}\n'@`,
-    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField} } } }`,
+    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField} } }${unreadArm} }`,
     `@($out) | ConvertTo-Json -Compress`,
   ].join('\n');
 }
@@ -1052,8 +1054,11 @@ export function winEnvScript(pids: number[], ci = false): string {
 /**
  * The FF variables of each process, as this platform lets them be read. `ci` (Windows only, w6217): also each process
  * whose environment holds GITHUB_ACTIONS or RUNNER_TRACKING_ID, marked `ci`, with or without FF variables.
+ * `unread` (w5768): filled with each pid that still runs but whose environment could not be read (Linux: an error other
+ * than the process being gone, such as EACCES; a Mac: a `ps -E` line with no environment; Windows: a live process whose
+ * block was refused), and with it a failed `ps -E` throws. A caller that ends processes spares those (machine/workerCaps.ts).
  */
-export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { ci?: boolean } = {}): Promise<Map<number, ProcEnv>> {
+export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { ci?: boolean; unread?: Set<number> } = {}): Promise<Map<number, ProcEnv>> {
   const out = new Map<number, ProcEnv>();
   if (!pids.length) return out;
   if (platform === 'linux') {
@@ -1061,8 +1066,10 @@ export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { 
       try {
         const e = envFrom(fs.readFileSync(`/proc/${pid}/environ`, 'latin1').split('\0'));
         if (e.session || e.person) out.set(pid, e);
-      } catch {
-        // gone, or another user's
+      } catch (err) {
+        // gone, or another user's: only a process that is gone (ENOENT, ESRCH) was read as having nothing
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ESRCH') opts.unread?.add(pid);
       }
     }
     return out;
@@ -1070,16 +1077,20 @@ export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { 
   if (platform === 'darwin') {
     const want = new Set(pids);
     const r = await run('ps', ['-x', '-E', '-ww', '-o', 'pid=,command='], { timeoutMs: 30_000 });
+    if (opts.unread && r.code !== 0) throw new Error(`ps -E failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
     for (const line of r.stdout.split('\n')) {
       const x = macEnvLine(line);
       if (x && want.has(x.pid) && (x.env.session || x.env.person)) out.set(x.pid, x.env);
+      // ps shows no environment for a process it may not read: every tool of a worker carries HOME or PATH
+      else if (x && want.has(x.pid) && !/\s(HOME|PATH)=/.test(line)) opts.unread?.add(x.pid);
     }
     return out;
   }
-  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winEnvScript(pids, !!opts.ci)], { timeoutMs: 120_000 });
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winEnvScript(pids, !!opts.ci, !!opts.unread)], { timeoutMs: 120_000 });
   if (r.code !== 0) throw new Error(`reading process environments failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
-  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; person?: string; run?: string; mcp?: string; ci?: boolean }>(r.stdout, 'the Windows process environments')) {
-    if (opts.ci && x.ci) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.root ? { root: x.root } : {}), ci: true });
+  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; person?: string; run?: string; mcp?: string; ci?: boolean; unread?: boolean }>(r.stdout, 'the Windows process environments')) {
+    if (x.unread) opts.unread?.add(Number(x.pid));
+    else if (opts.ci && x.ci) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.root ? { root: x.root } : {}), ci: true });
     else if (x.session || x.person) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.sandbox ? { sandbox: x.sandbox } : {}), ...(x.machine ? { machine: x.machine } : {}), ...(x.root ? { root: x.root } : {}), ...(x.person ? { person: x.person } : {}), ...(x.run ? { run: x.run } : {}), ...(x.mcp ? { mcp: x.mcp } : {}) });
   }
   return out;
