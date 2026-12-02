@@ -375,7 +375,9 @@ function isInside(p: string, dir: string): boolean {
 export function runsAs(root: string, name: string): boolean {
   if (path.basename(root.replace(/[\\/]+$/, '')).toLowerCase() === name) return true;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(root, '.runner'), 'utf8').replace(/^\uFEFF/, '')) as { agentName?: unknown };
+    const file = path.join(root, '.runner');
+    if (fs.statSync(file).size > 64 * 1024) return false; // a registration is a few hundred bytes
+    const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as { agentName?: unknown };
     return typeof j.agentName === 'string' && j.agentName.toLowerCase() === name;
   } catch {
     return false;
@@ -478,9 +480,24 @@ export class RunnerAdopt {
     fs.mkdirSync(target); // not recursive: a folder made since the look above is never written into
     let taskMade = false;
     let started = false;
+    // The task goes first, so nothing starts the folder while it is removed; each step answers for itself, and what one
+    // could not remove is named, since a second ask is refused while either is there (review of #1839).
     const undo = async (text: string): Promise<AdoptResult> => {
-      fs.rmSync(target, { recursive: true, force: true });
-      if (taskMade) await d.task('delete', name);
+      const left: string[] = [];
+      if (taskMade) {
+        try {
+          const del = await d.task('delete', name);
+          if (del.code !== 0) left.push(`its task ${name} (schtasks /delete exit ${del.code})`);
+        } catch (e) {
+          left.push(`its task ${name} (${(e as Error).message.slice(0, 200)})`);
+        }
+      }
+      try {
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+      } catch (e) {
+        left.push(`${target} (${(e as Error).message.slice(0, 200)})`);
+      }
+      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again; the registration stays in ${source}` };
       return { ok: false, state: 'failed', text: `${text}; ${target} was removed${taskMade ? ` and its task deleted` : ''}, and the registration stays in ${source}, so it can be asked again` };
     };
     try {
@@ -515,7 +532,15 @@ export class RunnerAdopt {
       if (outside) return await undo(outside);
       fs.writeFileSync(envFile, text);
       const run = await d.task('run', name);
-      if (run.code !== 0) return await undo(`schtasks /run ${name} failed (${run.code}): ${run.out.trim().slice(0, 200)}`);
+      if (run.code !== 0) {
+        // A timed-out /run (-1) may have started it, and so may one that answered an error late: a runner that may run is
+        // never removed under it; only a /run that failed with no listener there is undone.
+        const maybe = run.code === -1 || (await d.listening(target).catch(() => true));
+        const why = `schtasks /run ${name} failed (${run.code}): ${run.out.trim().slice(0, 200)}`;
+        if (!maybe) return await undo(why);
+        started = true;
+        return { ok: false, state: 'failed', text: `${why}, but the runner may have started: ${target} and its task are kept, and the registration stays in ${source}` };
+      }
       started = true; // from here on the runner may be running: nothing is removed or deleted any more
       const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
       const now = d.now ?? Date.now;

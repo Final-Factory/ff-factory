@@ -830,8 +830,11 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 - **Start and clean-up.** The daemon runs `schtasks /run /tn <name>` and waits up to 3 min for a listener in the new
   folder. Only once the listener is up does it delete the registration files in the worker's folder, after re-checking
   that folder and the files, so the runner's private key then lives only in the Medium copy.
-  - If the installer or the `.env` fails, it removes the new folder and the task, and the source stays, so it can be
-    asked again.
+  - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
+    so it can be asked again. A step of that clean-up that fails is named in the answer ("the clean-up left ..."), to be
+    removed by hand: a second ask is refused while the folder or the task is there.
+  - A `schtasks /run` that timed out, or failed while a listener is up in the new folder, may have started the runner:
+    it answers `failed` and keeps the folder and the task. Only a `/run` that failed with no listener there is undone.
   - If the task starts but no listener comes up, it keeps both. Asking again then answers `already` and changes
     nothing; once the runner listens, the worker deletes its own copy of the registration.
   - Once `schtasks /run` has succeeded nothing is removed or deleted any more: an error after it (the census, the
