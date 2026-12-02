@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
-import { KEEPER_MARK } from '../machine/longRuns.ts';
+import { KEEPER_MARK, MAX_RUN_S } from '../machine/longRuns.ts';
 import { DAEMON_ALIVE, DAEMON_ALIVE_FRESH_S, SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
 
 /**
@@ -192,7 +192,8 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
 export const KEEPER_RX = String.raw`^("[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"|[^" ]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe) -e "/\*${KEEPER_MARK}\*/`;
 
 export const KILL_SET = `
-function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '') {
+function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null) {
+  $script:FFKeeperUnlisted = @()
   $born = @{}
   foreach ($p in $all) { $born[[int]$p.ProcessId] = $p.CreationDate }
   $queue = New-Object System.Collections.Generic.Queue[int]
@@ -201,7 +202,18 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
     $c = [string]$p.CommandLine
     foreach ($m in $marks) { if ($c.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $queue.Enqueue([int]$p.ProcessId) } }
     if (-not $Agents) { foreach ($h in $hosts) { if ($c.IndexOf($h, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $keep.Add([int]$p.ProcessId) } } }
-    if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) { if ($Agents) { $queue.Enqueue([int]$p.ProcessId) } else { $null = $keep.Add([int]$p.ProcessId) } }
+    if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) {
+      if ($Agents) { $queue.Enqueue([int]$p.ProcessId) } else {
+        $null = $keep.Add([int]$p.ProcessId)
+        # w7687 (review w7430 minor 1), warn only: a keeper no live long-runs record names (its pid, started at most 10 min
+        # before the record's startedAt and never after it) is still spared, and named in $script:FFKeeperUnlisted.
+        if ($null -ne $KeeperRuns) {
+          $at = if ($p.CreationDate) { ([DateTime]$p.CreationDate).ToUniversalTime() } else { $null }
+          $listed = @($KeeperRuns | Where-Object { [int]$_.pid -eq [int]$p.ProcessId -and $at -and $at -le $_.at.AddSeconds(5) -and $at -ge $_.at.AddMinutes(-10) }).Count
+          if (-not $listed) { $script:FFKeeperUnlisted += [int]$p.ProcessId }
+        }
+      }
+    }
   }
   $kill = New-Object System.Collections.Generic.List[int]
   while ($queue.Count -gt 0) {
@@ -214,6 +226,20 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
     }
   }
   ,$kill
+}
+# w7687: the long runs the daemon's records name (machine/longRuns.ts, <appDir>\\long-runs\\lr-*.json): pid and start (UTC),
+# within the 20 h limit and its hour of slack. An unreadable record names nothing.
+function Get-FFKeeperRuns {
+  $now = (Get-Date).ToUniversalTime()
+  foreach ($d in @($FFDirs)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $d 'long-runs') -Filter 'lr-*.json' -File -ErrorAction SilentlyContinue)) {
+      try {
+        $r = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+        $at = [DateTime]::Parse([string]$r.startedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        if ([int]$r.pid -gt 0 -and $at -le $now.AddMinutes(5) -and $at -ge $now.AddHours(-${MAX_RUN_S / 3600 + 1})) { [pscustomobject]@{ pid = [int]$r.pid; at = $at } }
+      } catch { }
+    }
+  }
 }`;
 
 /**
@@ -270,7 +296,9 @@ function Stop-FFDaemon([switch]$Agents) {
   foreach ($d in $FFDirs) { $marks += (Join-Path $d 'app\\machine\\daemon.ts'); $marks += (Join-Path $d 'run-daemon.ps1'); $hosts += (Join-Path $d 'app\\machine\\agentHost.ts') }
   if ($Agents) { $marks += $hosts }
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
-  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' # w6367: a long run's keeper outlives the daemon's restart, like an agent host
+  $keeperRuns = @(Get-FFKeeperRuns)
+  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' $keeperRuns # w6367: a long run's keeper outlives the daemon's restart, like an agent host
+  if ($script:FFKeeperUnlisted.Count) { Write-Host "long runs (warn, w7687): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') spared, though no live long-runs record names them; the stronger rule (not on yet) would end them with the daemon" }
   # w7382: each process in the set is followed as the one the list saw (its id AND its start), never by id alone: an agent ends
   # with its host (node puts a plain child in a job that ends it when its parent goes), so its id is free before the kill
   # reaches it, and Windows reuses ids (w906). By id alone a newcomer that drew one would be killed, or waited on and named.
