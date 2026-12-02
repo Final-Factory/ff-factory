@@ -34,7 +34,8 @@
 //   helper's `stat` answers the active count and the peak commit. Linux: the scope has no MemoryMax or TasksMax, and its
 //   anonymous memory (memory.stat's anon, no page cache; w5766) and pids.peak are read. A Mac: the tree watch only reports. The
 //   temp folder (a hard-linked file counted once): reported, not stopped. The worker's note is only a note (capNote) and the
-//   host.log's last line says the peaks seen, so a week of it can set enforce.
+//   host.log's last line says the peaks seen, and the daemon copies it into daemon.log before the host's folder goes
+//   (keepCapsLines, w5768: the folder and its host.log are removed when the session ends), so a week of it can set enforce.
 // - enforce: the limits above, with these safeguards: tools are ended only when the process list proves who the host's claude
 //   is (an empty or host-less list ends nothing, and the helper skips a pid that is no longer in the job); the Unity MCP server
 //   and `ff-leftovers launch` programs are spared, and nothing is ended when their environments cannot be read (w5766); on
@@ -128,6 +129,47 @@ export function capWords(h: Pick<CapHit, 'kind' | 'limit' | 'seen'>): string {
   if (h.kind === 'memory') return `memory cap (${gb(h.limit)} GB for the agent and every tool it runs${seen})`;
   if (h.kind === 'processes') return `process cap (${h.limit} at once${seen})`;
   return `temp-folder cap (${gb(h.limit)} GB${seen})`;
+}
+
+/**
+ * The caps lines of a host's host.log that must outlast its folder (w5768): the mode it started in, its peaks, and each
+ * cap it hit or would have hit. The daemon removes a host's folder when its session ends (agentHost.ts teardown) or 6 h
+ * after a gone host's last write (hostWatch.ts), so without this no peaks were left to read after a week of warn (an ops
+ * read of biscuit, BEAST, LothDesktop and m5 on 2026-12-02 found 0).
+ */
+export const KEPT_CAPS_LINE = /worker caps: (mode |peaks |would have hit |.* hit; )/;
+/** A host.log larger than this is read from its end only: the caps' last lines are what matter. */
+const KEEP_READ_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Copy those lines of `<dir>/host.log` to `log` (the daemon's log), each as `agent host <session id>: <line>`, before the
+ * folder is removed. Never throws: a missing or unreadable host.log keeps nothing.
+ */
+export function keepCapsLines(dir: string, log: (line: string) => void): number {
+  let text: string;
+  try {
+    const file = path.join(dir, 'host.log');
+    const size = fs.statSync(file).size;
+    const fd = fs.openSync(file, 'r');
+    try {
+      const n = Math.min(size, KEEP_READ_BYTES);
+      const buf = Buffer.alloc(n);
+      fs.readSync(fd, buf, 0, n, size - n);
+      text = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return 0;
+  }
+  const id = path.basename(path.resolve(dir));
+  let kept = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (!KEPT_CAPS_LINE.test(line)) continue;
+    log(`agent host ${id}: ${line.trim()}`);
+    kept++;
+  }
+  return kept;
 }
 
 /** The note the worker reads with its next tool result. */
