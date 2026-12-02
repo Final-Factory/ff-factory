@@ -438,7 +438,7 @@ standard needs lothsahn's go.
 | Key | BEAST | LothDesktop | biscuit | m5 | LothLaptop | Standard | Needs a go on |
 |---|---|---|---|---|---|---|---|
 | runnerEnvHeal | enforce | enforce | enforce | enforce | unset | enforce | LothLaptop |
-| updateLock, workerIsolation (home+path), slotClaudeHome | ✓ | ✓ | ✓ | ✓ | unset | as the four | LothLaptop |
+| updateLock, workerIsolation (home+path), slotClaudeHome, workerSsh (refuse) | ✓ | ✓ | ✓ | ✓ | unset | as the four | LothLaptop |
 | sharedLock | unset | on | on | on | unset | on | BEAST, LothLaptop |
 | hostRestage | unset | on | unset | unset | unset | on | BEAST, biscuit, m5, LothLaptop |
 | runnerPlace | move | unset | unset | unset | unset | move | all but BEAST |
@@ -452,7 +452,7 @@ standard needs lothsahn's go.
 The read also found:
 - The fences agree within each OS: low integrity on the Windows machines, seatbelt with workerPrefFence and editorFence
   on m5, and writeLock, transcriptLock and editorTmpdir on biscuit.
-- workerSsh is `refuse` on all four machines read.
+- workerSsh is `refuse` on all four machines read, so `refuse` is its standard.
 - slotFence is warn on biscuit and m5.
 
 ### The standard value

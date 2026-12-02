@@ -67,3 +67,8 @@ test('helperHeal and longRuns are compared on every OS (w7755 review)', () => {
   ]).get('linux') ?? [];
   assert.deepEqual(d.map((x) => x.key), ['flag.helperHeal']);
 });
+
+test('workerSsh refuse is the standard: a machine on it has no gap, and one unset needs a go (w7761 review)', () => {
+  assert.deepEqual(standardGaps('win32', { workerSsh: '"refuse"' }), []);
+  assert.deepEqual(standardGaps('win32', { workerSsh: 'unset' }), [{ key: 'workerSsh', value: '"off"', standard: '"refuse"', needsGo: true }]);
+});

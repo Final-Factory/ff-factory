@@ -128,6 +128,8 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   sharedLock: '"on"',
   hostRestage: '"on"',
   workerIsolation: '"home+path"',
+  // refuse on all four machines read (w7761 review: without it the line told them to drop the protection).
+  workerSsh: '"refuse"',
   workerIntegrityLockGameData: { win32: 'true' },
   // On BEAST only today (storeLock waits for slot repos on every sandbox of a machine, w5614).
   runnerPlace: '"move"',
