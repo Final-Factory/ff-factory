@@ -28,15 +28,18 @@ import { jobName } from '../../machine/osJob.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from '../../server/machineProtocol.ts';
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
 import { macControlScript } from '../../server/machineDeploy.ts';
-import { codeState, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
+import { codeState, daemonLogWatch, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
 import { UpdateLockRefused, takeUpdateLock, updateLockModeOf } from './updateLock.ts';
 import * as win from '../../server/machineDeployWin.ts';
 import { jobSection, settingsOfLog } from '../../server/updateLog.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
 import { sameCommit, withStandardPaths, type UpdateFlags, type WhoAmI } from './worker.ts';
 
-/** How long the code put back gets to be seen online, and when it is restarted once meanwhile. */
-export const PUT_BACK = { waitMs: 3 * 60_000, restartAfterMs: 60_000, pollMs: 3_000 };
+/**
+ * How long the code put back gets to be seen online, and when it is restarted once meanwhile. w7646: a daemon still starting
+ * (JobDeps.busy) is waited for up to busyMs and never restarted meanwhile; a restart throws its start away.
+ */
+export const PUT_BACK = { waitMs: 3 * 60_000, restartAfterMs: 60_000, pollMs: 3_000, busyMs: 20 * 60_000 };
 
 export interface JobDeps {
   say: (line: string) => void;
@@ -58,6 +61,8 @@ export interface JobDeps {
    * the next update only reports; true when there was one. Before the code goes back, so the old daemon starts on it.
    */
   restoreSettings?: () => boolean;
+  /** w7646: the daemon is alive and still starting (its log grows: codeHeal.ts daemonLogWatch); default never. */
+  busy?: () => boolean;
   /** What the portal sees of this machine now (GET /machine/whoami), or undefined when it does not answer. */
   view: () => Promise<Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> | undefined>;
   save: (job: UpdateJob) => void;
@@ -108,11 +113,20 @@ async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boole
   const now = d.now ?? Date.now;
   const start = now();
   let restarted = !restartOnce;
+  let said = false;
   for (;;) {
     const v = await d.view();
     if (v?.online && !v.outdated && sameCommit(v.daemon, commit)) return true;
-    if (now() - start >= PUT_BACK.waitMs) return false;
-    if (!restarted && now() - start >= PUT_BACK.restartAfterMs) {
+    const waited = now() - start;
+    // w7646: a daemon that writes its log is starting (on LothDesktop, 2026-12-02, its slot homes held it 30 min): waited
+    // for, never restarted, up to PUT_BACK.busyMs.
+    const busy = d.busy?.() ?? false;
+    if (waited >= (busy ? PUT_BACK.busyMs : PUT_BACK.waitMs)) return false;
+    if (busy && !said && waited >= PUT_BACK.restartAfterMs) {
+      said = true;
+      d.say(`The portal does not see it yet, but it is writing its log (still starting): waiting for it, up to ${Math.round(PUT_BACK.busyMs / 60_000)} min, without restarting it (w7646).`);
+    }
+    if (!restarted && !busy && waited >= PUT_BACK.restartAfterMs) {
       restarted = true;
       d.say('The portal does not see it yet: restarting it once.');
       await d.restart().catch((e) => d.say(`(the restart failed: ${(e as Error).message})`));
@@ -150,6 +164,16 @@ export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
   // w7121: job.before is unknown when the job began on an app without code; its update's swap then kept the code that
   // ran before (put back by the installer, or found) as app.old, and that is what to put back.
   const prev = job.before ?? (d.mayHeal !== false && has('app.old') ? old : undefined);
+  if (job.commit && job.before && sameCommit(job.before, job.commit) && sameCommit(now, job.commit)) {
+    // w7646: an update to the commit that ran (settings only: job 7ac07d88 on LothDesktop, 2026-12-02, only flag.longRuns)
+    // has no other code to put back; swapping app and app.old only restarts a daemon that may still be starting. It is
+    // waited for, and restarted only when it is not starting (seenOn).
+    d.say(`
+The code is ${job.commit.slice(0, 12)} before and after (a settings update): nothing to put back; waiting for its daemon to come online (w7646)...`);
+    const up = await seenOn(job.commit, d, true);
+    d.say(up ? `The portal sees the daemon online on ${job.commit.slice(0, 12)}.` : `FAILED: the portal does not see the daemon on ${job.commit.slice(0, 12)} online.`);
+    return { ok: false, exit: 1, before: job.before, after: now, note: up ? `the daemon came online on ${job.commit.slice(0, 9)} later than the installer waited (a settings update: no code to put back)` : `a settings update on ${job.commit.slice(0, 9)}: its daemon did not come online within ${Math.round(PUT_BACK.busyMs / 60_000)} min (the machine's daemon log says why); no code to put back` };
+  }
   if (job.commit && sameCommit(now, job.commit) && prev && sameCommit(old, prev)) {
     d.say(`\nPutting ${prev.slice(0, 12)} back (app.old; the new code goes to app.failed) and restarting the daemon; its agents run on...`);
     try {
@@ -277,8 +301,10 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
   const platform = process.platform;
   const svc = { task: job.service, only: true };
   const restart = () => restartDaemon(job.appDir, job.service, platform);
+  const busy = daemonLogWatch(path.join(job.appDir, 'logs', 'daemon.log'));
   return {
     say,
+    busy,
     version: (which) => codeState(job.appDir, which).version,
     hasCode: (which) => codeState(job.appDir, which).good,
     async update(j) {

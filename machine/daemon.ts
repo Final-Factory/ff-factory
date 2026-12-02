@@ -2767,7 +2767,6 @@ export class Daemon {
     }
     this.startGuard();
     this.startSlotFence();
-    this.startSlotHomes();
     this.startWorkerIsolation();
     // w3731: a revoke whose grace timer the daemon before this one held still ends its helper if the helper ignored it.
     if (this.cfg.root) {
@@ -2812,6 +2811,8 @@ export class Daemon {
       void this.tray.start();
       this.timers.push(setInterval(loopLabel('timer trayState', () => this.trayState()), 30_000));
     } else this.pause.setTray(process.platform === 'win32' ? 'off (daemon.json tray)' : 'none (Windows only)');
+    // w7646: after the link to the portal and the tray: the slot homes are filled in the background, never before them.
+    this.startSlotHomes();
     // The machine's gh login and its token's scopes (w1463): read now, every 30 minutes, and when gh's hosts file changes.
     // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
     const pinnedGhExe = this.pinnedGhDecision();
@@ -3216,6 +3217,7 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    this.slotHomesStop.abort();
     this.rpc?.close();
     this.tray?.stop();
     this.pause.stop();
@@ -5037,12 +5039,20 @@ export class Daemon {
     try {
       // w7392: light folders (agentN) too, so the daemon start lists, makes and seeds their homes as it does the sandboxes'.
       const ids = [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting')].map((s) => s.id);
-      const line = startSlotHomes(process.env, slotHomeMode(this.cfg.slotClaudeHome), ids);
-      if (line) log(line);
+      const mode = slotHomeMode(this.cfg.slotClaudeHome);
+      if (mode !== 'off') log(`slot Claude homes (${mode}): filling ${ids.length} slot(s) in the background; a slot not ready yet keeps its agents in the shared home (w7646)`);
+      // w7646: the variable is set before startSlotHomes returns; the slots are filled after, in child processes, so the
+      // daemon is on the portal and its tray runs meanwhile. shutdown() ends the child that runs.
+      void startSlotHomes(process.env, mode, ids, { log: (line) => log(line), signal: this.slotHomesStop.signal }).then(
+        (line) => line && log(line),
+        (e) => log(`slot Claude homes: could not fill: ${(e as Error).message}`),
+      );
     } catch (e) {
       log(`slot Claude homes: could not start: ${(e as Error).message}`);
     }
   }
+  /** w7646: aborted by shutdown(), so the background fill of the slot homes ends its child with the daemon. */
+  private readonly slotHomesStop = new AbortController();
   /**
    * w7343: daemon.json `workerIsolation` at the daemon's start, on its own environment, which the agent hosts inherit
    * (server/launch.ts applies it to each sandbox agent). Every OS.

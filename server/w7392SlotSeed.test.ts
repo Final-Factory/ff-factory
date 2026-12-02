@@ -135,9 +135,9 @@ test('an install path outside the Medium folder is never copied: nothing seeded,
   assert.deepEqual(fs.readdirSync(dir).filter((x) => x.startsWith('plugins.')), []);
 });
 
-test('startSlotHomes seeds and lists a light folder with the sandboxes', () => {
+test('startSlotHomes seeds and lists a light folder with the sandboxes', async () => {
   const w = world();
-  const line = startSlotHomes(w.env, 'on', ['slot1', 'agent1'])!;
+  const line = (await startSlotHomes(w.env, 'on', ['slot1', 'agent1']))!;
   assert.match(line, /slot1 ready; made, .*projects linked to the shared transcripts, plugins seeded from /);
   assert.match(line, /agent1 ready; made, .*plugins seeded from /);
 });

@@ -439,7 +439,7 @@ test('slotHomesIn lists the valid slot folders sorted, not files or ids that can
   assert.deepEqual(slotHomesIn(w.dir), ['agent-work', 'slot10', 'slot2']);
 });
 
-test("startSlotHomes: off clears the variable; a moved Claude folder leaves it unset; warn makes each slot's home and says so", () => {
+test("startSlotHomes: off clears the variable; a moved Claude folder leaves it unset; warn makes each slot's home and says so", async () => {
   const w = world();
   const moved = (): Record<string, string | undefined> => {
     const env: Record<string, string | undefined> = {};
@@ -447,21 +447,22 @@ test("startSlotHomes: off clears the variable; a moved Claude folder leaves it u
     return env;
   };
   const off = { ...moved(), [SLOT_HOME_VAR]: 'on' };
-  assert.equal(startSlotHomes(off, 'off', ['slot1']), undefined);
+  assert.equal(await startSlotHomes(off, 'off', ['slot1']), undefined);
   assert.ok(!(SLOT_HOME_VAR in off), 'removed, not just emptied');
   assert.ok(!fs.existsSync(path.join(w.dir, 'ff-slots')));
 
   const own: Record<string, string | undefined> = { ...moved(), CLAUDE_CONFIG_DIR: '/x/claude-instance' };
-  assert.match(startSlotHomes(own, 'on', ['slot1']) ?? '', /not the worker root's/);
+  assert.match((await startSlotHomes(own, 'on', ['slot1'])) ?? '', /not the worker root's/);
   assert.equal(own[SLOT_HOME_VAR], undefined);
   const none: Record<string, string | undefined> = { CLAUDE_CONFIG_DIR: w.dir };
-  assert.match(startSlotHomes(none, 'on', ['slot1']) ?? '', /not the worker root's/, 'no worker folder remembered');
+  assert.match((await startSlotHomes(none, 'on', ['slot1'])) ?? '', /not the worker root's/, 'no worker folder remembered');
   assert.equal(none[SLOT_HOME_VAR], undefined);
   assert.ok(!fs.existsSync(path.join(w.dir, 'ff-slots')));
 
   const env = moved();
-  const line = startSlotHomes(env, 'warn', ['slot1', 'slot2', 'a/b'])!;
-  assert.equal(env[SLOT_HOME_VAR], 'warn');
+  const started = startSlotHomes(env, 'warn', ['slot1', 'slot2', 'a/b']);
+  assert.equal(env[SLOT_HOME_VAR], 'warn', 'w7646: set before the first slot is filled, so agents started meanwhile read it');
+  const line = (await started)!;
   assert.deepEqual(slotHomesIn(w.dir), ['slot1', 'slot2']);
   for (const s of ['slot1', 'slot2']) {
     assert.match(line, new RegExp(`${s} waits on the agent tools publish for its plugins; made`), s);
@@ -470,7 +471,7 @@ test("startSlotHomes: off clears the variable; a moved Claude folder leaves it u
   assert.match(line, /a\/b \(not a folder name, stays shared\)/);
   assert.match(line, /^slot Claude homes \(warn\): .*no agent moves \(warn\)/);
   // a second start finds them made
-  const again = startSlotHomes(env, 'on', ['slot1'])!;
+  const again = (await startSlotHomes(env, 'on', ['slot1']))!;
   assert.equal(env[SLOT_HOME_VAR], 'on');
   assert.match(again, /slot1 waits on the agent tools publish for its plugins; /);
   assert.ok(!again.includes('; made'));
