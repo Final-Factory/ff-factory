@@ -47,12 +47,19 @@ export function commitWords(c: Pick<NonNullable<HostStats['commit']>, 'committed
   return `commit ${(c.committedBytes / GB).toFixed(1)} of ${(c.limitBytes / GB).toFixed(1)} GB`;
 }
 
-const jobsWords = (n?: number) => (n === undefined ? 'CI jobs unknown' : `${n} CI job${n === 1 ? '' : 's'} running`);
+/**
+ * w7719: a job its ci-park hook holds runs nothing until the exclusive turn ends, yet takes its room once it goes on, so it
+ * counts in the room and is named apart: "2 CI jobs running" read on LothDesktop during w7664's turn while both were parked.
+ */
+export const jobsWords = (n?: number, parked?: number) =>
+  n === undefined ? 'CI jobs unknown' : parked ? `${n} CI job${n === 1 ? '' : 's'} (${n - parked} running, ${parked} parked by the bench hook)` : `${n} CI job${n === 1 ? '' : 's'} running`;
 
 export interface CommitCheckDeps {
   /** The last commit charge read (server/system.ts commitNow); undefined off Windows or when the read failed: RAM only. */
   read(): HostStats['commit'];
   ciJobs(): number | undefined;
+  /** w7719: of ciJobs, those parked by the ci-park hook (machine/benchRunners.ts runningJobs); absent: none named. */
+  ciParked?(): number | undefined;
   mode(): CommitCheckMode;
   log(line: string): void;
   now?(): number;
@@ -98,14 +105,14 @@ export class CommitCheck {
     this.saidNoRead = false;
     const jobs = this.d.ciJobs();
     const v = commitVerdict(c, { editors, ciJobs: jobs });
-    const line = `${commitWords(c)}: ${v.roomGB.toFixed(1)} GB of room, under the ${v.wantGB.toFixed(0)} GB ${what} wants (${editors} editor${editors === 1 ? '' : 's'} x ${EDITOR_COMMIT_GB} GB, ${COMMIT_RESERVE_GB} GB reserve, ${jobsWords(jobs)} x ${CI_JOB_COMMIT_GB} GB)`;
+    const line = `${commitWords(c)}: ${v.roomGB.toFixed(1)} GB of room, under the ${v.wantGB.toFixed(0)} GB ${what} wants (${editors} editor${editors === 1 ? '' : 's'} x ${EDITOR_COMMIT_GB} GB, ${COMMIT_RESERVE_GB} GB reserve, ${jobsWords(jobs, this.d.ciParked?.())} x ${CI_JOB_COMMIT_GB} GB)`;
     // One line a minute per kind of start and verdict (w6414 nit B: the admitted line too): a start retried in a loop says it once.
     const key = `${v.short ? 'short' : 'ok'} ${what.replace(/\s*".*$/, '')}`;
     const at = this.lastSaid.get(key) ?? -Infinity;
     const say = this.now() - at >= 60_000;
     if (say) this.lastSaid.set(key, this.now());
     if (!v.short) {
-      if (say) this.d.log(`commit check: ${what} admitted, ${commitWords(c)} (${v.roomGB.toFixed(1)} GB of room, ${v.wantGB.toFixed(0)} GB wanted, ${jobsWords(jobs)})`);
+      if (say) this.d.log(`commit check: ${what} admitted, ${commitWords(c)} (${v.roomGB.toFixed(1)} GB of room, ${v.wantGB.toFixed(0)} GB wanted, ${jobsWords(jobs, this.d.ciParked?.())})`);
       return undefined;
     }
     if (say) this.d.log(`commit check (warn-only, nothing refused): would refuse ${what}: ${line}`);

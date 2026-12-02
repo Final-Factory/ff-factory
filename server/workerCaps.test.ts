@@ -387,7 +387,7 @@ test('w5766: an enforce temp stop ends the tools but spares the Unity MCP server
         assert.equal(alive(pidOf('person')), true, `the person's program was spared: ${tree()}`);
         assert.equal(alive(claude), true);
         assert.equal(alive(h.proc.pid!), true);
-        assert.ok(logs.some((l) => /spared 2 process\(es\) of UnityMCP or ff-leftovers launch/.test(l)), JSON.stringify(logs));
+        assert.ok(logs.some((l) => /spared 2 process\(es\) of UnityMCP, ff-leftovers launch or an unread environment/.test(l)), JSON.stringify(logs));
       } finally {
         // the mcp and the person's program end with their claude, by its handles (withHost; w7071)
         await stop();
@@ -415,6 +415,34 @@ test('w5766: environments that cannot be read end nothing', { timeout: 60_000 },
     await stop();
   } finally {
     victim.kill('SIGKILL');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w5768: a tool whose own environment could not be read is spared, the others are ended', { timeout: 60_000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-w5768-'));
+  const unreadable = sleeper();
+  const plain = sleeper();
+  try {
+    fs.writeFileSync(path.join(tmp, 'big'), Buffer.alloc(2_000_000));
+    const hits: CapHit[] = [];
+    const logs: string[] = [];
+    const rows: PsRow[] = [{ pid: 7, ppid: 1, rss: 0, start: 'a' }, { pid: 8, ppid: 7, rss: 0, start: 'a' }, { pid: unreadable.pid!, ppid: 8, rss: 0, start: 'a' }, { pid: plain.pid!, ppid: 8, rss: 0, start: 'a' }];
+    // readEnvs names `unreadable` as a process it could not read (EACCES on Linux, no environment from ps -E on a Mac)
+    const readEnvs = async (_p: NodeJS.Platform, _pids: number[], unread: Set<number>) => {
+      unread.add(unreadable.pid!);
+      return new Map();
+    };
+    const stop = await startWorkerCaps({ caps: { memoryBytes: 64 * GiB, processes: 2048, tasks: 5000, tempBytes: 1_000_000 }, mode: 'enforce', platform: 'linux', hostPid: 7, ps: () => rows, readEnvs, tempDir: tmp, appDir: os.tmpdir(), onCap: (x) => hits.push(x), log: (s) => logs.push(s), watch: { POLL_MS: 60_000, TEMP_EVERY_MS: 100 } });
+    const hit = await capHit(hits, 20_000);
+    assert.equal(hit.ended, 1, JSON.stringify({ hit, logs }));
+    assert.ok(await until(() => !alive(plain.pid!), 10_000), 'the plain tool was ended');
+    assert.equal(alive(unreadable.pid!), true, 'the unreadable one was not');
+    assert.ok(logs.some((l) => new RegExp(`spared 1 process\\(es\\) whose environment could not be read: ${unreadable.pid}`).test(l)), JSON.stringify(logs));
+    await stop();
+  } finally {
+    unreadable.kill('SIGKILL');
+    plain.kill('SIGKILL');
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
