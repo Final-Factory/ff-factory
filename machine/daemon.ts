@@ -2720,13 +2720,12 @@ export class Daemon {
         this.send({ type: 'host_health', health: { checkedAt: h.checkedAt, sandboxRoot: h.sandboxRoot, level: h.level, ...(h.detail ? { detail: h.detail } : {}), ...(h.blocked ? { blocked: h.blocked } : {}) } });
       },
       log: (line: string) => log(`host guard: ${line}`),
-      // w5906: an idle agent with a pending check-in or a timed run keeps its sandbox through a grow; any other is stopped
-      // for it through the stop op a pause uses, and waited for (up to 20 s) so the grow runs in the same look.
-      idleHold: (id: string) => {
-        const at = this.wakes.get(id);
-        if (at !== undefined) return `a check-in at ${new Date(at).toISOString()}`;
-        return this.timed?.active().includes(id) ? 'a timed run' : undefined;
-      },
+      // w5906: an idle agent with a timed run keeps its sandbox through a grow; any other is stopped for it through the stop
+      // op a pause uses, and waited for (up to 20 s) so the grow runs in the same look. w7656: a pending check-in (wake_me, or
+      // a blocked_on or CI wait's resume) no longer holds it (lothlaptop's 98 to 137 GB grow waited ~8 min, 2026-12-02, for
+      // agent1 waiting on CI): the check-in is the portal's and outlives the stop, and a resume its daemon refuses while the
+      // drive grows waits in the portal's queue and goes once it is back (server/machines.ts DEV_DRIVE_GROW_REFUSAL).
+      idleHold: (id: string) => (this.timed?.active().includes(id) ? 'a timed run' : undefined),
       stopIdle: async (id: string) => {
         const e = this.entries.get(id);
         if (!e?.s.live) return true;

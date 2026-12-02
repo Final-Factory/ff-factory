@@ -39,7 +39,7 @@ import { sameCommit, withStandardPaths, type UpdateFlags, type WhoAmI } from './
  * How long the code put back gets to be seen online, and when it is restarted once meanwhile. w7646: a daemon still starting
  * (JobDeps.busy) is waited for up to busyMs and never restarted meanwhile; a restart throws its start away.
  */
-export const PUT_BACK = { waitMs: 3 * 60_000, restartAfterMs: 60_000, pollMs: 3_000, busyMs: 20 * 60_000 };
+export const PUT_BACK = { waitMs: 3 * 60_000, restartAfterMs: 60_000, pollMs: 3_000, busyMs: 40 * 60_000 };
 
 export interface JobDeps {
   say: (line: string) => void;
@@ -76,10 +76,11 @@ export interface JobDeps {
  * w5967: a tools job (a marketplace pull, plugin installs, the agents' node and Git) that has not ended in this long is
  * failed with the reason, and the job ends: while it runs, its job.json keeps the machine's update lock (machine/selfUpdate.ts
  * jobInFlight), so every update and tools run sent there is refused. beast's runs took 2 to 12.5 minutes on 2026-11-25/26
- * (the portal's journal); job 442c5638 on 2026-11-26 ran past 15 and held the lock. The portal waits longer
+ * (the portal's journal); job 442c5638 on 2026-11-26 ran past 15 and held the lock. w7646: 30 min before; a tools run seeds
+ * every slot's plugins (about 2 min a slot at a full CPU on LothDesktop, 2026-12-02, ~30 slots), so 90. The portal waits longer
  * (server/machineRollout.ts ROLLOUT_LIMITS.toolsLinkMs), so this job's failed report reaches it.
  */
-export const TOOLS_JOB_MS = 30 * 60_000;
+export const TOOLS_JOB_MS = 90 * 60_000;
 
 /** The note of a tools run stopped at its limit. Exported for tests. */
 export const toolsTimedOut = (ms: number) =>
@@ -301,7 +302,9 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
   const platform = process.platform;
   const svc = { task: job.service, only: true };
   const restart = () => restartDaemon(job.appDir, job.service, platform);
-  const busy = daemonLogWatch(path.join(job.appDir, 'logs', 'daemon.log'));
+  // A start of the daemon's since the job was made counts (a resumed job keeps it); an unreadable time is now.
+  const made = Date.parse(job.createdAt);
+  const busy = daemonLogWatch(path.join(job.appDir, 'logs', 'daemon.log'), Date.now, Number.isFinite(made) ? made : Date.now());
   return {
     say,
     busy,

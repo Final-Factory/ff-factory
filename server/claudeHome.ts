@@ -208,8 +208,12 @@ export interface SlotHomeWork {
   owner?: string;
 }
 
-/** How long an agent launch or a tools publish waits on one slot's child (inSlotHome); the work it got done is kept (w7646). */
-export const SLOT_CHILD_MS = 120_000;
+/**
+ * w7646: how long an agent launch or a tools publish waits on one slot's child (inSlotHome); the work it got done is kept.
+ * 120 s before: on LothDesktop (2026-12-02, CPU at 100% under two CI runners) a slot took about 2 minutes, six slots hit the
+ * limit, and each try left a copy behind. 15 minutes is several times the slowest seen; a slot that ends sooner costs nothing.
+ */
+export const SLOT_CHILD_MS = 15 * 60_000;
 /** w7646: how long the daemon's background fill waits on one slot (startSlotHomes): nothing waits on it, so a slow machine finishes. */
 export const SLOT_BACKGROUND_MS = 30 * 60_000;
 
@@ -586,7 +590,7 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
       if (owner && process.platform === 'win32' && !state.owned) {
         // Before any Low label (state.low false), so no Low process can have planted a junction for /T to walk.
         if (state.low) throw new Error(`${build} was labelled Low before it was given to ${owner}: not given (discarded)`);
-        const r = spawnSync('icacls', [build, '/setowner', owner, '/T', '/C', '/Q'], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+        const r = spawnSync('icacls', [build, '/setowner', owner, '/T', '/C', '/Q'], { encoding: 'utf8', windowsHide: true, timeout: SLOT_CHILD_MS });
         if (r.status !== 0) throw new Error(`giving ${build} to ${owner}: icacls exited ${r.status ?? r.error?.message}`);
         state = { ...state, owned: true };
         save();

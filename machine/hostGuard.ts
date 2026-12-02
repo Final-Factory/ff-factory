@@ -67,8 +67,9 @@ export interface MachineGuardPorts {
    */
   poolFloor?(): { warnGB: number; criticalGB: number } | undefined;
   /**
-   * w5906: why an agent between turns must still hold its sandbox through a grow (its pending check-in, a timed run of its
-   * own), or undefined when nothing of it would lose work. Without stopIdle every idle agent holds, as before.
+   * w5906: why an agent between turns must still hold its sandbox through a grow (a timed run of its own), or undefined
+   * when nothing of it would lose work. A pending check-in is not such a reason (w7656): it outlives the stop. Without
+   * stopIdle every idle agent holds, as before.
    */
   idleHold?(sessionId: string): string | undefined;
   /**
@@ -232,9 +233,10 @@ export class MachineGuard {
    * Grow the Dev Drive to its wanted maximum through ffsb-helper-grow (w1918, lothsahn: "having the daemon drop and recreate
    * the drive when the setting changes and there's no active workers also seems fine"): only when nothing in a sandbox
    * would lose work and the drive is there; new ones wait (blockReason) until it is back. An agent mid-turn, waiting on a
-   * permission, mid-tool, with a pending check-in or a timed run, or an editor up, holds it. An agent between turns with
-   * none of those does not (w5906, lothsahn: "An agent host pid was blocking the grow"): once nothing else holds the grow,
-   * its host is stopped through the daemon's stop op and the grow runs in the same look. Until then it is pending, and says
+   * permission, mid-tool or with a timed run, or an editor up, holds it. An agent between turns with none of those does
+   * not (w5906, lothsahn: "An agent host pid was blocking the grow"), nor does its pending check-in or blocked_on wait
+   * (w7656): once nothing else holds the grow, its host is stopped through the daemon's stop op and the grow runs in the
+   * same look; the check-in is the portal's and resumes it afterwards. Until then it is pending, and says
    * why, again whenever that changes. ReFS cannot shrink, so a smaller maximum is not done here: making the drive again is a
    * reinstall.
    */
