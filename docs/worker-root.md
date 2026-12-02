@@ -1296,7 +1296,8 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `ffu-runners`, its listener started at Low from the Low `bin`, and every job died in 'Set up runner' with the same
   0xC0000022 (run 46378687847). A Low worker could also have planted a file in the staged `bin` before the rename (review
   w7230). The copy is now staged in `<root>\tmp-daemon\runner-place` (`stageDirOf`), the daemon's own temp folder, which no
-  worker fence opens; on Windows the move refuses a staging folder that reads Low (`runnerStageCheck`), and once the copy
+  worker fence opens; on Windows the move refuses a staging folder that reads Low, or that has a Low folder or a link
+  anywhere above it up to the drive root (`runnerStageCheck`, w7768), and once the copy
   is renamed in, before anything starts it, `keepRunnerMedium` labels it `(OI)(CI)medium` if its job exes still read Low
   (Full granted first if denied, as `labelLow`), or removes it and leaves the runner where it was. Anything else moved
   into a Medium folder from a Low one needs the same relabel (`lowDiskImages` says it for WSL disks). A listener already

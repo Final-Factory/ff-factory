@@ -34,13 +34,12 @@ import { isFfuRunner } from './runnerPlace.ts';
 import { runnerCensus } from './benchRunners.ts';
 import { trustedGh } from './evidenceGate.ts';
 import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
-import { steamEnv } from './steamStart.ts';
 import type { Proc } from './unity.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { agentPythonDir, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { run as runAsync } from '../server/proc.ts';
-import { isLabelledBelowMedium, runnerStageCheck, type Exec } from './lowIntegrity.ts';
-import { csHelper } from './csHelper.ts';
+import { folderChainProblem, pickEnv, realFolderFs, runnerStageCheck, type Exec, type FolderFs } from './lowIntegrity.ts';
+import { csHelperAsync, type CscRun } from './csHelper.ts';
 
 /** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
 export const ADOPT_SCRIPT = {
@@ -102,10 +101,13 @@ const LISTEN_POLL_MS = 5_000;
 /** The only fields an ffu_runner_adopt message carries. */
 const MSG_FIELDS = new Set(['type', 'id', 'name', 'why', 'githubToken']);
 
+/** The daemon log's line for a refused ffu_runner_adopt message (w7768 item 2): the text names the caller's keys, so logSafe. */
+export const adoptRefusedLine = (text: string) => logSafe(`runner adopt: refused: ${text}`);
+
 /** Why an ffu_runner_adopt message is refused, or undefined: a runner name, who asked, and the vault's token, nothing else. */
 export function runnerAdoptMsgProblem(msg: Record<string, unknown>): string | undefined {
   const extra = Object.keys(msg).filter((k) => !MSG_FIELDS.has(k));
-  if (extra.length) return `ffu_runner_adopt takes no ${extra.slice(0, 4).join(', ')}: only the runner's name; its folder, script and settings are the daemon's own`;
+  if (extra.length) return `ffu_runner_adopt takes no ${extra.slice(0, 4).map((k) => k.slice(0, 60)).join(', ')}: only the runner's name; its folder, script and settings are the daemon's own`;
   if (typeof msg.name !== 'string' || !ADOPT_NAME.test(msg.name)) return 'ffu_runner_adopt: name is an ffu runner\'s name (ffu-[a-z0-9-]+)';
   if (msg.why !== undefined && (typeof msg.why !== 'string' || msg.why.length > 300)) return 'ffu_runner_adopt: why is a short text';
   if (msg.githubToken !== undefined && typeof msg.githubToken !== 'string') return 'ffu_runner_adopt: githubToken is a string';
@@ -364,62 +366,34 @@ export function lastEnvValue(envText: string, key: string): string | undefined {
 }
 
 /**
- * The installer's PATH (w7725): Windows' own folders and Git for Windows first, then each folder of the daemon's PATH that
- * is drive-rooted, has no `..`, and `keep` passes (keepPathEntry: it exists and icacls does not read it labelled below
- * Medium, so no Low agent can plant a program there that the Medium installer, or the runner whose .path copies this PATH,
- * would run); repeats and the
- * rest are left out, and named. The daemon's own PATH stays the tail so the runner's jobs find what they did before
- * (python, gh, node, cmake).
+ * adoptPath's `problem` on Windows: why the PATH entry `dir` is left out, or undefined to keep it. It must be a folder, and
+ * it and every folder above it up to the drive root no link (the entry itself may be one) and read by icacls as neither Low
+ * nor Untrusted; when the entry is a link or junction, its target's real path and every folder above that are checked the
+ * same way (lowIntegrity.ts folderChainProblem, review of #1850). `cache` shares icacls' answers across one PATH's entries.
  */
-/**
- * adoptPath's `keep` on Windows: `dir` is a folder, and it and every folder above it up to the drive root are no link
- * (the entry itself may be one) and read by icacls as neither Low nor Untrusted (isLabelledBelowMedium). A folder's
- * FILE_DELETE_CHILD lets a Low process rename a Medium child away whatever the child's label (lowIntegrity.ts, w5717;
- * w6101 had a Medium shims folder in a Low one), so one below-Medium folder anywhere above lets it put a folder of its own
- * in the entry's place (review of #1850). When the entry is a link or junction, its target's real path and every folder
- * above that are checked the same way. `cache` shares icacls' answers across one PATH's entries.
- */
-export async function keepPathEntry(
-  dir: string,
-  exec: Exec,
-  fsx: { stat(p: string): { isDirectory(): boolean }; lstat(p: string): { isSymbolicLink(): boolean }; realpath(p: string): string } = {
-    stat: fs.statSync,
-    lstat: fs.lstatSync,
-    realpath: fs.realpathSync.native,
-  },
-  cache = new Map<string, Promise<boolean>>(),
-): Promise<boolean> {
-  // a trailing separator would let lstat follow the link it names: the folder is looked at without one
-  const plain = (p: string) => {
-    const bare = p.replace(/[\\/]+$/, '');
-    return /^[a-z]:$/i.test(bare) ? `${bare}\\` : bare;
-  };
-  dir = plain(dir);
-  if (!fsx.stat(dir).isDirectory()) return false;
-  const medium = (p: string) => {
-    const k = p.toLowerCase();
-    let v = cache.get(k);
-    if (!v) {
-      v = exec('icacls', [p], { timeoutMs: 60_000 }).then((r) => r.code === 0 && !isLabelledBelowMedium(r.stdout));
-      cache.set(k, v);
-    }
-    return v;
-  };
-  const chain = async (from: string, leafMayLink: boolean) => {
-    for (let q = from; ; ) {
-      const up = path.win32.dirname(q);
-      if (up !== q && !(q === from && leafMayLink) && fsx.lstat(q).isSymbolicLink()) return false;
-      if (!(await medium(q))) return false;
-      if (up === q) return true;
-      q = up;
-    }
-  };
-  if (!(await chain(dir, true))) return false;
-  if (fsx.lstat(dir).isSymbolicLink() && !(await chain(plain(fsx.realpath(dir)), false))) return false;
-  return true;
+export function pathEntryProblem(dir: string, exec: Exec, fsx: FolderFs = realFolderFs, cache = new Map<string, Promise<string | undefined>>()): Promise<string | undefined> {
+  return folderChainProblem(dir, exec, { fsx, cache, leafMayLink: true });
 }
 
-export async function adoptPath(o: { sys: string; programFiles: string; daemonPath: string; keep(dir: string): Promise<boolean> }): Promise<{ value: string; dropped: string[] }> {
+/** pathEntryProblem as a yes or no: whether adoptPath keeps the entry. */
+export async function keepPathEntry(dir: string, exec: Exec, fsx: FolderFs = realFolderFs, cache = new Map<string, Promise<string | undefined>>()): Promise<boolean> {
+  return (await pathEntryProblem(dir, exec, fsx, cache)) === undefined;
+}
+
+/**
+ * The installer's PATH (w7725): Windows' own folders and Git for Windows first, then each folder of the daemon's PATH that
+ * is drive-rooted, has no `..`, quote or `%`, and that `problem` passes (pathEntryProblem: it exists and neither it nor a
+ * folder above it is a link or labelled below Medium, so no Low agent can plant a program there that the Medium installer,
+ * or the runner whose .path copies this PATH, would run). The rest are left out, each in `dropped` with why (w7768 item 4);
+ * a repeat of a folder already on it is skipped, since that folder is there once. The daemon's own PATH stays the tail so
+ * the runner's jobs find what they did before (python, gh, node, cmake).
+ */
+export async function adoptPath(o: {
+  sys: string;
+  programFiles: string;
+  daemonPath: string;
+  problem(dir: string): Promise<string | undefined>;
+}): Promise<{ value: string; dropped: { dir: string; why: string }[] }> {
   const core = [
     path.win32.join(o.sys, 'System32'),
     o.sys,
@@ -430,18 +404,58 @@ export async function adoptPath(o: { sys: string; programFiles: string; daemonPa
   const key = (d: string) => d.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
   const seen = new Set(core.map(key));
   const out = [...core];
-  const dropped: string[] = [];
+  const dropped: { dir: string; why: string }[] = [];
   for (const raw of o.daemonPath.split(';')) {
     const dir = raw.trim();
     if (!dir || seen.has(key(dir))) continue;
     seen.add(key(dir));
-    if (!/^[a-z]:[\\/]/i.test(dir) || /(^|[\\/])\.\.([\\/]|$)/.test(dir) || /["%]/.test(dir) || !(await o.keep(dir).catch(() => false))) {
-      dropped.push(dir);
+    const why = !/^[a-z]:[\\/]/i.test(dir)
+      ? 'not a folder on a drive (C:\\...)'
+      : /(^|[\\/])\.\.([\\/]|$)/.test(dir)
+        ? 'it has a .. in it'
+        : /["%]/.test(dir)
+          ? 'it has a quote or a % in it'
+          : await o.problem(dir).then(
+              (w) => w,
+              (e: Error) => `it could not be checked (${e.message.slice(0, 120)})`,
+            );
+    if (why) {
+      dropped.push({ dir, why });
       continue;
     }
     out.push(dir);
   }
   return { value: out.join(';'), dropped };
+}
+
+/**
+ * The daemon's environment variables the installer run gets (w7768 item 6), by name, any case: Windows' own (where it
+ * keeps its programs, the profile, the account and the processor), and nothing else. An allow-list, not steamEnv's
+ * deny-list: the pinned installer reads FFU_RUNNER_OUTSIDE_ROOT, FFU_RUNNER_GROUP and other switches from its environment,
+ * and rustup reads RUSTUP_DIST_SERVER, which a deny-list of secret-looking names passes through from whatever the daemon
+ * was started with. PATH is adoptPath's; TEMP, TMP and the FFU_RUNNER_ switches are the run's own (RunnerAdopt.install);
+ * PSModulePath is not passed on: the run sets it to Windows PowerShell's own modules folder (adoptModulePath; with none,
+ * powershell.exe would build it from the registry, with every folder a program installed modules into, review of #1874).
+ * PSModuleAnalysisCachePath is passed on: where the machine keeps PowerShell's module analysis cache; without it the first
+ * command looked up re-reads every module (20 s and more on GitHub's Windows image, which presets it; runnerAdoptWin.test.ts).
+ */
+export const ADOPT_ENV_KEYS = [
+  'SystemRoot', 'windir', 'SystemDrive', 'ComSpec', 'PATHEXT', 'OS',
+  'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME',
+  'ProgramData', 'ALLUSERSPROFILE', 'PUBLIC', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
+  'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432',
+  'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER', 'PROCESSOR_LEVEL', 'PROCESSOR_REVISION',
+  'PSModuleAnalysisCachePath',
+];
+
+/** The installer run's environment before adoptPath's PATH and the run's own values are added: ADOPT_ENV_KEYS of `env`. */
+export const adoptBaseEnv = (env: NodeJS.ProcessEnv = process.env): Record<string, string> => pickEnv(ADOPT_ENV_KEYS, env);
+
+/** One log line for each PATH entry the installer run leaves out, with why (w7768 item 4), each made safe for the log. */
+export function droppedPathLines(name: string, dropped: { dir: string; why: string }[], most = 40): string[] {
+  const lines = dropped.slice(0, most).map((x) => logSafe(`runner adopt: ${name}: the installer's PATH leaves out ${x.dir.slice(0, 300)}: ${x.why.slice(0, 300)}`));
+  if (dropped.length > most) lines.push(`runner adopt: ${name}: and ${dropped.length - most} more PATH entries left out`);
+  return lines;
 }
 
 /** The .env values that must name folders inside the worker root ("Write only inside the worker install"), and why one is not. */
@@ -481,6 +495,11 @@ export interface RunnerAdoptDeps {
   listening(dir: string): Promise<boolean>;
   /** Throws unless icacls reads `dir` and it is not labelled Low or Untrusted (lowIntegrity.ts runnerStageCheck; w7725). */
   stageCheck(dir: string): Promise<void>;
+  /**
+   * Whether winRunnerAdopt.cs's helper (deleteFiles, and ending a timed-out installer) is built, building it if it is not,
+   * without holding the event loop; adoptOnce refuses before anything is staged when it is not (w7768 item 1).
+   */
+  helperReady(): Promise<boolean>;
   /**
    * Deletes the worker's registration `files` in `dir`, each only if it is a plain file with one link whose final path is
    * in `want` (w7725): on Windows by handle (winDeleteFiles), so the file deleted is the file checked.
@@ -709,6 +728,9 @@ export class RunnerAdopt {
     const reg = readRegistrationFiles(source, name, f);
     if (!reg.files) return refuse(reg.why ?? 'its registration could not be read');
 
+    // The helper that deletes the worker's copy and ends a timed-out installer is built before anything is fetched or
+    // staged (w7768 item 1): a run that could not clean up after itself is not started.
+    if (!(await d.helperReady())) return refuse('the runner adopt helper (machine/winRunnerAdopt.cs) could not be built (the daemon log says why): refused, nothing was installed');
     const fetched = await d.fetchScript(githubToken);
     if (fetched.text === undefined) return { ok: false, state: 'failed', text: `the installer could not be fetched: ${fetched.error ?? 'no text'}` };
     const sha = createHash('sha256').update(Buffer.from(fetched.text, 'utf8')).digest('hex');
@@ -910,9 +932,52 @@ export class RunnerAdopt {
   }
 }
 
-/** machine/winRunnerAdopt.cs's exe, built by csHelper into <appDir>\bin (undefined, after a log line, when it cannot be). */
-export function runnerAdoptHelper(appDir: string, log: (line: string) => void): string | undefined {
-  return csHelper(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log);
+/**
+ * PSModulePath for the installer run: Windows PowerShell's own modules folder (Expand-Archive, Get-FileHash, the
+ * ScheduledTasks cmdlets), in place of the list PowerShell would build from the registry. PowerShell 5.1 may still add
+ * its Program Files and user module folders itself; the daemon's own PSModulePath is never passed on.
+ */
+export const adoptModulePath = (sys: string) => path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
+
+/**
+ * machine/winRunnerAdopt.cs's exe, built by csHelperAsync into <appDir>\bin (undefined, after a log line, when it cannot
+ * be): csc runs as a child the daemon awaits, so its up to 120 s never hold the daemon's event loop (w7768 item 1).
+ * csc started through server/proc.ts's run, so from the spawn thread
+ * (w6077: a start was measured at up to 35.5 s on BEAST) and awaited (review of #1874). csHelper.ts itself imports only
+ * Node's own modules, for the elevated step's copy of it.
+ */
+export function runnerAdoptHelper(appDir: string, log: (line: string) => void): Promise<string | undefined> {
+  return csHelperAsync(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log, undefined, undefined, cscOffThread);
+}
+
+/**
+ * csHelperAsync's runner over proc.ts's run: csc started off the event loop thread, its answer awaited. csc writes its
+ * `error CS...` lines to stdout, and run() fills an empty stderr with Node's "Command failed: ..." message, so stdout
+ * comes first and both are kept (review of #1874: `stderr || stdout` logged only the command line).
+ */
+export const cscOffThread: CscRun = async (csc, args, o) => {
+  const r = await runAsync(csc, args, { cwd: o.cwd, timeoutMs: o.timeoutMs, ...(o.env ? { env: o.env } : {}) });
+  return { status: r.code, out: [r.stdout, r.stderr].filter((s) => s.trim()).join('\n') };
+};
+
+/**
+ * A helper build run once and shared; a build that answered no exe, or threw, is tried again on the next call, never
+ * kept as a lasting failure (review of #1874).
+ */
+export function onceHelper(build: () => Promise<string | undefined>, log: (line: string) => void): () => Promise<string | undefined> {
+  let built: Promise<string | undefined> | undefined;
+  return () =>
+    (built ??= build().then(
+      (exe) => {
+        if (!exe) built = undefined;
+        return exe;
+      },
+      (e: unknown) => {
+        built = undefined;
+        log(logSafe(`runner adopt: the helper build threw: ${String((e as Error)?.message ?? e).slice(0, 400)}`));
+        return undefined;
+      },
+    ));
 }
 
 /**
@@ -938,16 +1003,18 @@ export function parseDeleteAnswer(r: { code: number | null; stdout: string; stde
 }
 
 /**
- * The Windows daemon's deleteFiles (w7725): machine/winRunnerAdopt.cs's delete, built by csHelper, opens each
- * file once with DELETE and no reparse-point following, checks on that handle that it is a plain file with one link whose
- * final path is `want`'s, and deletes through the same handle. Nothing is deleted when the helper cannot be built.
+ * The Windows daemon's deleteFiles (w7725): machine/winRunnerAdopt.cs's delete (always that verb; `delete-old` is the
+ * helper's test of its fallback), built by runnerAdoptHelper, opens each file once with DELETE and no reparse-point
+ * following, checks on that handle that it is a plain file with one link whose final path is `want`'s, and deletes through
+ * the same handle with POSIX semantics, or the old way and then a listing of the folder by handle (w7768 item 5). Nothing is
+ * deleted when the helper cannot be built. `run` is the helper's runner (tests give a fake).
  */
-export function winDeleteFiles(build: () => string | undefined) {
+export function winDeleteFiles(build: () => Promise<string | undefined> | string | undefined, run: typeof runAsync = runAsync) {
   return async (dir: string, want: string, files: string[]): Promise<{ gone: string[]; stopped?: string }> => {
     if (files.length === 0) return { gone: [] };
-    const exe = build();
+    const exe = await build();
     if (!exe) return { gone: [], stopped: 'the delete helper could not be built (the daemon log says why), so nothing was deleted' };
-    return parseDeleteAnswer(await runAsync(exe, ['delete', dir, want, ...files], { timeoutMs: 60_000 }), files);
+    return parseDeleteAnswer(await run(exe, ['delete', dir, want, ...files], { timeoutMs: 60_000 }), files);
   };
 }
 
@@ -966,9 +1033,9 @@ export function parseKillAnswer(r: { code: number | null; stdout: string; stderr
  * one) and its command line names `script`, and runs taskkill /T /F; a pid reused between the listing and the kill is never
  * ended, whatever its command line says.
  */
-export function winKillTree(build: () => string | undefined, script: string, parentPid: number) {
+export function winKillTree(build: () => Promise<string | undefined> | string | undefined, script: string, parentPid: number) {
   return async (pid: number): Promise<{ code: number; why?: string }> => {
-    const exe = build();
+    const exe = await build();
     if (!exe) return { code: -3, why: 'the kill helper could not be built (the daemon log says why), so nothing was ended' };
     return parseKillAnswer(await runAsync(exe, ['kill', String(pid), script, String(parentPid)], { timeoutMs: 90_000 }));
   };
@@ -990,7 +1057,8 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
   const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const schtasks = path.win32.join(sys, 'System32', 'schtasks.exe');
   const icacls = path.win32.join(sys, 'System32', 'icacls.exe');
-  const helper = () => runnerAdoptHelper(o.appDir, o.log);
+  // built once, by a child process the daemon awaits (w7768 item 1); a build that failed is tried again on the next call
+  const helper = onceHelper(() => runnerAdoptHelper(o.appDir, o.log), o.log);
   // runnerStageCheck's icacls by its full path, as every program here (no PATH lookup)
   const exec: Exec = (c, a, x) => runAsync(c === 'icacls' ? icacls : c, a, { timeoutMs: x?.timeoutMs ?? 60_000 });
   const args = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${ADOPT_SCRIPT.repo}/contents/${ADOPT_SCRIPT.path}?ref=${ADOPT_SCRIPT.commit}`];
@@ -1011,17 +1079,17 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return r.code === 0 ? { text: r.stdout } : { error: `gh api ${ADOPT_SCRIPT.path}: ${(r.stderr || `exit ${r.code}`).replace(/\s+/g, ' ').trim().slice(0, 200)}` };
     },
     async runScript(script, labels, name, env, timeoutMs) {
-      const base = steamEnv(process.env);
-      const pathKeys = Object.keys(base).filter((k) => k.toUpperCase() === 'PATH');
-      const keepCache = new Map<string, Promise<boolean>>();
+      // Windows' own variables only (w7768 item 6), then adoptPath's PATH and the run's own values
+      const base = adoptBaseEnv(process.env);
+      const pathKeys = Object.keys(process.env).filter((k) => k.toUpperCase() === 'PATH');
+      const cache = new Map<string, Promise<string | undefined>>();
       const p = await adoptPath({
         sys,
         programFiles: process.env.ProgramFiles || 'C:\\Program Files',
-        daemonPath: pathKeys.map((k) => base[k]).join(';'),
-        keep: (dir) => keepPathEntry(dir, exec, undefined, keepCache),
+        daemonPath: pathKeys.map((k) => process.env[k] ?? '').join(';'),
+        problem: (dir) => pathEntryProblem(dir, exec, undefined, cache),
       });
-      for (const k of pathKeys) delete base[k];
-      if (p.dropped.length) o.log(logSafe(`runner adopt: ${name}: the installer's PATH leaves out ${p.dropped.join('; ').slice(0, 600)} (not drive-rooted, missing, unreadable, labelled below Medium, or a link in such a folder)`));
+      for (const line of droppedPathLines(name, p.dropped)) o.log(line);
       return runKillingTree({
         timeoutMs,
         start: async (signal) => {
@@ -1030,7 +1098,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
             signal,
             // a backstop that always answers (execFile's timeout destroys the pipes), well after runKillingTree's own timeout
             timeoutMs: timeoutMs + 5 * 60_000,
-            env: { ...base, PATH: p.value, ...env },
+            env: { ...base, PATH: p.value, PSModulePath: adoptModulePath(sys), ...env },
             probe: 'runner-adopt',
           });
           return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
@@ -1045,6 +1113,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return { code: r.code, out: schtasksText(`${r.stdout}${r.stderr}`) };
     },
     stageCheck: (dir) => runnerStageCheck(dir, exec),
+    helperReady: async () => (await helper()) !== undefined,
     deleteFiles: winDeleteFiles(helper),
     async listening(dir) {
       return runnerCensus(await o.procs()).listeners.some((l) => sameRoot(l.root, dir, 'win32'));

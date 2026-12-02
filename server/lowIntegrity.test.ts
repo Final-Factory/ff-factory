@@ -276,9 +276,41 @@ test("keepRunnerMedium labels a moved runner folder that came in Low Medium, gra
 
 test('runnerStageCheck refuses a runner move staging folder a Low worker can write, or one icacls cannot read (w7229 review)', async () => {
   const say = (code: number, label: string): Exec => async (_c, args) => ({ code, stdout: `${args[0]} Mandatory Label\\${label} Mandatory Level:(OI)(CI)(NW)`, stderr: code ? 'Access is denied.' : '' });
-  await runnerStageCheck(path.join(R, 'tmp-daemon', 'runner-place'), say(0, 'Medium'));
-  await assert.rejects(runnerStageCheck(path.join(R, 'tmp', 'runner-place'), say(0, 'Low')), /labelled Low/);
-  await assert.rejects(runnerStageCheck(path.join(R, 'tmp-daemon', 'runner-place'), say(5, 'Medium')), /could not read/);
+  const plainFs = { stat: () => ({ isDirectory: () => true }), lstat: () => ({ isSymbolicLink: () => false }), realpath: (p: string) => p };
+  await runnerStageCheck(path.join(R, 'tmp-daemon', 'runner-place'), say(0, 'Medium'), plainFs);
+  await assert.rejects(runnerStageCheck(path.join(R, 'tmp', 'runner-place'), say(0, 'Low'), plainFs), /labelled Low/);
+  await assert.rejects(runnerStageCheck(path.join(R, 'tmp-daemon', 'runner-place'), say(5, 'Medium'), plainFs), /could not read/);
+});
+
+test('runnerStageCheck walks every folder above the stage to the drive root, as keepPathEntry does (w7768 item 3)', async () => {
+  const labels = new Map<string, string>([
+    ['V:\\', 'Medium'],
+    ['V:\\ffw', 'Medium'],
+    ['V:\\ffw\\tmp-daemon', 'Medium'],
+    ['V:\\ffw\\tmp-daemon\\runner-adopt-x', 'Medium'],
+    ['V:\\low', 'Low'],
+    ['V:\\low\\ffw', 'Medium'],
+    ['V:\\low\\ffw\\tmp-daemon', 'Medium'],
+    ['V:\\junction', 'Medium'],
+    ['V:\\junction\\tmp-daemon', 'Medium'],
+  ]);
+  const asked: string[] = [];
+  const exec: Exec = async (_c, args) => {
+    asked.push(args[0]);
+    const l = labels.get(args[0]);
+    return l ? { code: 0, stdout: `${args[0]} BUILTIN\\Administrators:(F)\r\nMandatory Label\\${l} Mandatory Level:(OI)(CI)(NW)`, stderr: '' } : { code: 5, stdout: '', stderr: 'Access is denied.' };
+  };
+  const fsx = { stat: () => ({ isDirectory: () => true }), lstat: (p: string) => ({ isSymbolicLink: () => p === 'V:\\junction' }), realpath: (p: string) => p };
+  await runnerStageCheck('V:\\ffw\\tmp-daemon\\runner-adopt-x', exec, fsx);
+  assert.deepEqual(asked, ['V:\\ffw\\tmp-daemon\\runner-adopt-x', 'V:\\ffw\\tmp-daemon', 'V:\\ffw', 'V:\\']);
+  // a Medium stage in a Medium folder under a Low one: the Low folder can rename the Medium one away
+  await assert.rejects(runnerStageCheck('V:\\low\\ffw\\tmp-daemon', exec, fsx), /not safe from a Low worker: V:\\low is labelled Low/);
+  // a junction on the way: refused, whatever its target's labels
+  await assert.rejects(runnerStageCheck('V:\\junction\\tmp-daemon', exec, fsx), /V:\\junction is a link or junction/);
+  // a folder above that icacls cannot read
+  await assert.rejects(runnerStageCheck('V:\\unread\\tmp-daemon', exec, fsx), /icacls could not read V:\\unread\\tmp-daemon/);
+  // the stage itself a link: refused (only a PATH entry may be one)
+  await assert.rejects(runnerStageCheck('V:\\junction', exec, fsx), /V:\\junction is a link or junction/);
 });
 
 test('labelLow keeps a medium folder Medium only when it inherited Low, and a failure there leaves the fence on (w5377)', async () => {
