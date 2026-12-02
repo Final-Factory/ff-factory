@@ -1363,7 +1363,11 @@ export class PlaceAgain {
     const m = this.d.machine(info.machineId);
     if (!m) return undefined;
     if (!this.d.online(m.id)) return `${m.id} is offline: it is placed again once its daemon is back`;
-    if (this.agentOnly(info)) return this.seat(info, m);
+    // w7787: a release with no branch (the light sweep's, w5924: its folder was deleted with its work over) never had a game
+    // checkout: it resumes as agent-only work does. Sent to a game slot it asked each slot's daemon to switch to branch ''
+    // and was refused ("branch name is empty"), 4 workers through every slot each 10 min on 2026-12-02, each try a placement
+    // change and a durable queue write (a 1.4 s portal block at 20:54:00Z).
+    if (this.agentOnly(info) || !r.branch) return this.seat(info, m);
     const ahead = this.yieldsTo(info, m.id);
     if (ahead && !('room' in ahead)) return `Queued pair run ${ahead.work} (${ahead.priority ?? 'normal'}) starts with the next free sandbox on ${m.id}, so it takes it first (w3588); it is placed again after`;
     if (ahead) return `higher-priority queued work ${ahead.work} (${ahead.priority}) takes the next free sandbox on ${m.id} first (w3507); it is placed again after`;

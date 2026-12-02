@@ -3075,10 +3075,13 @@ function agentsAtWork(m: Machine): { sandboxes: string[][]; machine: string[] } 
     return !!s && (s.kind === 'standing' || agents.agentAtWork(s, false));
   };
   // w7668: one placement pass for every sandbox of the machine (each agentIdsAtWork alone is a pass of its own).
-  const sandboxes = agents.withPlacesOnce(() => (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb)));
-  const placed = new Set(sandboxes.flat());
-  const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
-  return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  // w7787: and for the machine's own list too (atWork > agentAtWork read places once per session outside it).
+  return agents.withPlacesOnce(() => {
+    const sandboxes = (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb));
+    const placed = new Set(sandboxes.flat());
+    const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
+    return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  });
 }
 const atWorkKey = (a: { sandboxes: string[][]; machine: string[] }) => `${a.sandboxes.map((x) => x.join('+')).join(',')};${a.machine.join('+')}`;
 /** w6993: the agents at work each machine was last sent with (broadcast), so a session's change re-sends only a moved one. */
@@ -3116,10 +3119,23 @@ function broadcast(e: ServerEvent) {
 bus.on('event', broadcast);
 // w6993: a session's change can move its machine's agents at work (a new worker's first turn starts, a turn ends with its
 // work over): its machine goes again at once when it moved, not on the next 5 s pass.
+// w7787: once per machine for the session changes of the last AT_WORK_COALESCE_MS, in one placement pass: a daemon's
+// reconnect saves every session it runs, and each save worked out the machine's agents at work again (atWork, live,
+// holdsItsPlace for each of its agents), a 4.5 s block at 20:35:34Z on 2026-12-02 (onMessage > emit > this listener).
+const AT_WORK_COALESCE_MS = 100;
+const atWorkDue = new Set<string>();
+const sendAtWorkMoved = () => {
+  const due = [...atWorkDue];
+  atWorkDue.clear();
+  const moved = agents.withPlacesOnce(() =>
+    agents.placeAgain.withClaimsMemo(() => due.flatMap((id) => store.machines.get(id) ?? []).filter((m) => atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m)))),
+  );
+  for (const m of moved) emit({ type: 'machine', machine: m });
+};
 bus.on('event', (e: ServerEvent) => {
   if (e.type !== 'session' || !e.session.machineId) return;
-  const m = store.machines.get(e.session.machineId);
-  if (m && atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m))) emit({ type: 'machine', machine: m });
+  if (!atWorkDue.size) setTimeout(sendAtWorkMoved, AT_WORK_COALESCE_MS).unref();
+  atWorkDue.add(e.session.machineId);
 });
 // A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {

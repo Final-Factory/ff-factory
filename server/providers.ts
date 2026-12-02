@@ -48,7 +48,7 @@ import type { Provider, ProviderCapacity, ProviderClass, ProviderConversation, P
 import { metricsLine } from '../shared/providerMetrics.ts';
 import { updaterHealth } from '../shared/updaterHealth.ts';
 import { devRequestsHealth } from '../shared/devRequestsHealth.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable, SnapshotFile, stringifyPrettyPieces } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { emptyDevState, type DevLink, type DevRequests, type DevState } from './devRequests.ts';
 import { ffboxTokenHash } from './configMigration.ts';
@@ -530,7 +530,11 @@ export class ProviderManager {
   private link?: Link;
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.maxMessageBytes });
   private readonly failures = new Map<string, number[]>();
-  private saveTimer?: NodeJS.Timeout;
+  /**
+   * w7787: the state file, written in the background: the old 2 s timer stringified and fsynced it on the loop (a 4.8 s portal
+   * block at 19:56:38Z on 2026-12-02, 2.2 s of it writeJsonDurable's own time, and 1.2 s at 21:13:41Z). flush() stays sync.
+   */
+  private readonly snap: SnapshotFile;
   private readonly timer: NodeJS.Timeout;
   private statusDetail?: string;
   /** Tests move the clock, shorten the hello wait and tighten the rate limit. */
@@ -548,6 +552,8 @@ export class ProviderManager {
     this.cfg = cfg;
     this.file = path.join(cfg.dataDir, 'providers', `${this.id}.json`);
     this.data = this.load();
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    this.snap = new SnapshotFile(this.file, () => JSON.stringify(this.data), { delayMs: 2000, intervalMs: 2000, label: `provider ${this.id} state` }, () => stringifyPrettyPieces(this.data));
     this.timer = setInterval(() => this.heartbeat(), PING_MS);
     this.timer.unref();
   }
@@ -621,21 +627,18 @@ export class ProviderManager {
   }
 
   private save() {
-    if (this.saveTimer) return;
-    this.saveTimer = setTimeout(() => this.flush(), 2000);
-    this.saveTimer.unref();
+    this.snap.changed();
   }
 
   /** Write the state now (on shutdown, and in tests). */
   flush() {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = undefined;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
     } catch (e) {
       console.warn(`provider ${this.id}: could not save its state:`, (e as Error).message);
+      return;
     }
+    this.snap.flushSync();
   }
 
   /** The summary the sidebar, the page header and system_status read. */
