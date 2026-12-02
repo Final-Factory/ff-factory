@@ -2,7 +2,7 @@
 // failed read falls back to RAM only, "off" says nothing, and the commit figure goes beside RAM in the wait messages.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CommitCheck, GB, commitVerdict, commitWords, editorStartGate, warnOnly, type CommitCheckMode } from './commitCharge.ts';
+import { CommitCheck, GB, commitVerdict, commitWords, editorStartGate, jobsWords, warnOnly, type CommitCheckMode } from './commitCharge.ts';
 import { parseWinCommit } from '../server/system.ts';
 import { blockReason } from '../server/hostHealth.ts';
 import { assess } from './unitySlots.ts';
@@ -152,4 +152,11 @@ test('w6414 nits: a missing read on Windows is said once until a read works; the
   commit = at(57.6);
   c.check('an editor start');
   assert.equal(lines.length, 5);
+});
+
+test('w7719: jobs parked by the bench hook are named apart from running ones', () => {
+  assert.equal(jobsWords(2, 2), '2 CI jobs (0 running, 2 parked by the bench hook)');
+  assert.equal(jobsWords(2, 0), '2 CI jobs running');
+  assert.equal(jobsWords(1), '1 CI job running');
+  assert.equal(jobsWords(undefined, 1), 'CI jobs unknown');
 });

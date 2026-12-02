@@ -44,7 +44,10 @@ Enforce's safeguards (a lock-out costs more than a miss):
 - **Never the Unity MCP server or a program started for a person** (w5766). A process whose environment has `FF_UNITY_MCP=1`
   (set by `scopedUnityMcp`, `machine/unityMcp.ts`) or `FF_FOR_PERSON` without `FF_SESSION_ID` (`ff-leftovers launch`) is
   spared, with its descendants. The environments are read with `ff-leftovers`' `readEnvs`; if they cannot be read, nothing is
-  ended and `host.log` says so. On Windows the host asks the helper for the job's pids (`pids`), takes the spared ones out
+  ended and `host.log` says so. A single process whose own environment cannot be read is spared too (w5768): on Linux a
+  `/proc/<pid>/environ` read that fails for any reason but the process being gone (EACCES of a setuid tool), on a Mac a
+  `ps -E` that fails (then nothing is ended) or a line with no environment, on Windows a live process whose block the helper
+  could not read. `host.log`: "spared N process(es) whose environment could not be read". A failed read never leads to a kill. On Windows the host asks the helper for the job's pids (`pids`), takes the spared ones out
   and sends `kill-tools <host> <pids...>`: the helper ends only the pids listed. A worker could set either marker on a tool of
   its own to keep it from a temp stop; the kernel and the job's limits still bind it, as for the leftovers sweep.
 - **Linux limits only with `OOMPolicy=continue`.** Without it systemd's default (`stop`) ends the whole scope, the host and its

@@ -122,7 +122,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, brokeredSlotArgs, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotBrokered, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -138,7 +138,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
+import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -488,6 +488,13 @@ export interface DaemonConfig {
    * slot's home once it is ready (server/claudeHome.ts agentClaudeEnv); off or unset: the shared <root>/claude, as before.
    */
   slotClaudeHome?: 'off' | 'warn' | 'on';
+  /**
+   * w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only):
+   * daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the
+   * daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the
+   * worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start.
+   */
+  ffuSlotLease?: 'off' | 'on';
   /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
@@ -1026,7 +1033,7 @@ export class Daemon {
   private lastSlotTick = 0;
   private lastStats?: { stats: HostStats; at: number };
   /** w6411: CI jobs running on this machine's runners, as the Unity slots' last process listing counted them. */
-  private ciJobsSeen?: { n: number; at: number };
+  private ciJobsSeen?: { n: number; parked?: number; at: number };
   /**
    * w6411: the commit-charge check before an editor start and a unity-slot grant (machine/commitCharge.ts). Warn-only:
    * it logs what it would refuse. The pool's commitCheck "off" (add_machine commit_check) turns it off.
@@ -1034,6 +1041,7 @@ export class Daemon {
   private readonly commitCheck = new CommitCheck({
     read: () => commitNow(),
     ciJobs: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.n : undefined),
+    ciParked: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.parked : undefined),
     mode: () => this.currentPool()?.commitCheck ?? 'warn',
     log: (line) => log(line),
   });
@@ -1258,7 +1266,10 @@ export class Daemon {
         const procs = await pd.procs();
         // w6411: the same listing counts the CI jobs the commit check reserves room for (runner workers, as the bench drain
         // does); a bug in the count never fails the listing (w6414)
-        warnOnly('counting CI jobs', () => void (this.ciJobsSeen = { n: runnerCensus(procs).workers.length, at: Date.now() }), log);
+        warnOnly('counting CI jobs', () => {
+          const c = runnerCensus(procs);
+          this.ciJobsSeen = { n: c.workers.length, parked: c.workers.length - runningJobs(c).length, at: Date.now() };
+        }, log);
         return procs;
       },
       alive: isAlive,
@@ -1840,7 +1851,7 @@ export class Daemon {
       },
       setWeights: async (unit, cpu, io) => void (await userctl(['set-property', '--runtime', unit, `CPUWeight=${cpu}`, `IOWeight=${io}`])),
       ...linuxReads,
-      census: async () => runnerCensus(await pd.procs()),
+      census: async () => runningCensus(runnerCensus(await pd.procs())), // w7719: a parked job runs nothing
       log: (line) => log(line),
     });
     // w6599: the worker read log (machine/readLog.ts): what workers open outside the work folder, logged, never refused
@@ -1861,7 +1872,7 @@ export class Daemon {
     this.winCiFirst = new WinCiFirst({
       settings: real && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
       procs: () => pd.procs(),
-      census: (procs) => runnerCensus(procs),
+      census: (procs) => runningCensus(runnerCensus(procs)), // w7719: a parked job runs nothing
       // the host writes its own start to its record (agentHost.ts), so a pid Windows gave to another process started later
       hosts: () => [...this.hostSessions].filter(([, h]) => h.live && h.hostPid).map(([session, h]) => ({ session, pid: h.hostPid!, startedAt: hostStartedAt(h.dir) })),
       priorityOf: (pid) => priorityOf(pid),
@@ -3199,7 +3210,7 @@ export class Daemon {
       key: this.rpcKey,
       infoFile: rpcInfoFile(appDirOfConfig(this.cfg)),
       alsoInfoFile: legacyRpcInfoFile(appDirOfConfig(this.cfg)),
-      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers() },
+      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers() },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
     });
@@ -4891,7 +4902,42 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+  }
+
+  /**
+   * w5616: `ffu/slot`, a sandbox worker's ffu-slot take, release or sweep under daemon.json `ffuSlotLease` "on"
+   * (machine/ffuSlots.ts ffuSlotBrokered): run by the daemon for the caller's session, so only the daemon writes the shared
+   * clone, slots.json and the lock. Registered whatever the setting, so a flip needs no restart: "off" answers 409, and the
+   * worker runs it itself. A take's slot gets its own CARGO_HOME, seeded from the machine's before the answer.
+   */
+  private ffuSlotHandlers(): Record<string, RpcHandler> {
+    const root = this.cfg.root;
+    if (!root) return {};
+    return {
+      'ffu/slot': async (c, b) => {
+        if (this.cfg.ffuSlotLease !== 'on') throw new RpcRefused('ffu/slot: daemon.json ffuSlotLease is off on this machine: ffu-slot runs in your own process', 409);
+        if (!c.sandbox) throw new RpcRefused('ffu/slot: only a sandbox worker leases an ffu slot from the daemon', 403);
+        let argv: string[];
+        try {
+          argv = brokeredSlotArgs(b);
+        } catch (e) {
+          throw new RpcRefused(`ffu/slot: ${(e as Error).message}`, 400);
+        }
+        this.keepCheckoutPin();
+        const base = slotsBase(root);
+        // The control entries this run writes; a slot's own folder is the holder's (slotFence.ts slotOwnedTop skips it under the lease).
+        const owned = ['slots.json', '.lock', '.lock-line', 'repo', 'hooks'].map((n) => path.join(base, n));
+        const a = await this.sharedWrite(() => runFfuSlotBrokered({ root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv, checkoutPin: this.checkoutPinMode() }), owned);
+        if (a.code === 0 && a.slot) {
+          // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
+          const line = await seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, a.slot));
+          if (line) log(`ffu slots: ${a.slot} for ${c.session} in ${c.sandbox}: ${line}`);
+        }
+        log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${a.code}${a.slot ? `, ${a.slot}` : ''}`);
+        return { code: a.code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
+      },
+    };
   }
 
   /**
@@ -5078,7 +5124,7 @@ export class Daemon {
     if (line) log(line);
     if (slotFenceMode(asked) === 'off' || !this.cfg.root || this.stopSlotFenceWatch) return;
     try {
-      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off' };
+      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off', ffuSlotLease: this.cfg.ffuSlotLease === 'on' };
       this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
     } catch (e) {
       log(`slot fence: could not start the watch: ${(e as Error).message}`);
