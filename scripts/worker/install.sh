@@ -25,6 +25,8 @@
 # enforce, repairs the file's permissions first and holds the file if others can still write it; warn is the way back;
 # --machine-standard warn|heal (w7745) sets machineStandard in daemon.json and the machine config file: warn stops the machine
 # standard's heal on this machine (the way back), heal turns it on again;
+# --runner-place warn|move|off (w7019, w7745) sets daemon.json's runnerPlace: move re-makes an idle ffu runner found outside <root>/ffu-runners there; warn (the default) only says it; off neither; a value below move is remembered against the machine standard's heal;
+# --integrity-lock-game-data on|off (w5557, w7745; Windows only: accepted here and written, in effect on Windows) sets daemon.json's workerIntegrityLockGameData; off (the default) is the way back, remembered against the machine standard's heal;
 # --transcript-lock on|off (Linux, w5702) lets each locked worker write only its own conversation's transcript;
 # --store-lock off|warn|on (w5614) makes the main clone read-only to fenced workers once every sandbox is a slot repo;
 # --update-lock warn|enforce (w7121) sets the update lock's mode: enforce refuses an update while another live updater holds the daemon's lock; takes effect from the next update;
@@ -99,6 +101,8 @@ while [ $# -gt 0 ]; do
     --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-standard) case "${2:-}" in warn|heal) MSTANDARD=$2 ;; *) echo "--machine-standard is warn or heal, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-place) case "${2:-}" in warn|move|off) RUNNERPLACE=$2 ;; *) echo "--runner-place is warn, move or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --integrity-lock-game-data) case "${2:-}" in on|off) ILGD=$2 ;; *) echo "--integrity-lock-game-data is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config-writers) case "${2:-}" in warn|enforce) MCWRITERS=$2 ;; *) echo "--machine-config-writers is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -270,6 +274,8 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${MCWRITERS:-}" ] || UARGS+=(--machine-config-writers "$MCWRITERS")
   [ -z "${MSTANDARD:-}" ] || UARGS+=(--machine-standard "$MSTANDARD")
+  [ -z "${RUNNERPLACE:-}" ] || UARGS+=(--runner-place "$RUNNERPLACE")
+  [ -z "${ILGD:-}" ] || UARGS+=(--integrity-lock-game-data "$ILGD")
   [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
   [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
   [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")

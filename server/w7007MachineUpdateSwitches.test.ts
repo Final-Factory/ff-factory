@@ -129,7 +129,9 @@ test('w7007: ops_worker machine_update carries every daemon.json switch the upda
     const link = updateFlagsOf('src', machineUpdateLinkFlags(o)) as Record<string, unknown>;
     for (const k of all.keys()) {
       const c = camel(k);
-      assert.equal(link[c], c === 'devDrive' ? 'on' : (o as Record<string, unknown>)[c], `link: ${c}`);
+      // w7745: the integrity lock's wire value is on/off and worker.ts's flag is daemon.json's own key, a boolean.
+      if (c === 'integrityLockGameData') assert.equal(link.workerIntegrityLockGameData, o.integrityLockGameData === 'on', `link: ${c}`);
+      else assert.equal(link[c], c === 'devDrive' ? 'on' : (o as Record<string, unknown>)[c], `link: ${c}`);
     }
 
     // ssh: install.ps1 -Update on Windows, install.sh --update on macOS and Linux get each one, and nothing they do not take.
@@ -146,6 +148,18 @@ test('w7007: ops_worker machine_update carries every daemon.json switch the upda
       for (const f of flags.match(/--[a-z0-9-]+/g)!) assert.ok(shOptions.has(f), `${platform}: install.sh takes ${f}`);
     }
   });
+});
+
+test('w7745: runner_place and integrity_lock_game_data lowerings reach worker.ts argv on each route, on and off alike', () => {
+  const lowered = { runnerPlace: 'warn', integrityLockGameData: 'off' } as const;
+  // The daemon link: off is the setting false, not an unset flag, so healKeep sees the lowering.
+  assert.deepEqual(updateFlagsOf('src', machineUpdateLinkFlags(lowered)), { source: 'src', runnerPlace: 'warn', workerIntegrityLockGameData: false });
+  assert.deepEqual(updateFlagsOf('src', machineUpdateLinkFlags({ runnerPlace: 'move', integrityLockGameData: 'on' })), { source: 'src', runnerPlace: 'move', workerIntegrityLockGameData: true });
+  assert.deepEqual(updateFlagsOf('src', { runnerPlace: 'bogus', integrityLockGameData: 'maybe' } as never), { source: 'src' }, 'a wire value it does not know is dropped');
+  // ssh: Windows' install.ps1 -Update and macOS and Linux's install.sh --update.
+  assert.deepEqual(machineUpdateSshFlags('win32', lowered), ['-RunnerPlace warn', '-IntegrityLockGameData off']);
+  for (const platform of ['darwin', 'linux']) assert.deepEqual(machineUpdateSshFlags(platform, lowered), ['--runner-place warn', '--integrity-lock-game-data off'], platform);
+  assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'left out: nothing passed');
 });
 
 /** A client connected to a server that registers these tools as FF Factory does (the in-process SDK server, or /mcp's). */

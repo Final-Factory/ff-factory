@@ -504,6 +504,9 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   to the heal. `--machine-config warn` keeps the machine config off enforce the same way.
 - A machine with no machine config enforced is turned on through the w7003 turn-on path: the file takes daemon.json, and
   its `portal` section is refilled from the portal, so a stale file (LothDesktop's 15/10 GB disk guard) moves nothing.
+  The file's old portal section is emptied on disk before the daemon restarts in enforce (`refillTurnOnPortal`), since
+  that daemon reports the file to the portal, which takes a key it has no agreement on from the file (w7783 review 1).
+  This holds for any turn-on, the heal's or `--machine-config enforce`. A file that cannot be emptied holds the turn-on.
 - A turn-on the file holds (its owner, its writers, a Low label, the fence off, a file that is not a config) writes no
   enforce: daemon.json keeps its mode and the run says `the turn-on to enforce is held (...)`. The next update, once the
   hold is gone, is the turn-on again, with the same refill (w7780 review F3). Without this, the held update would have
@@ -517,7 +520,10 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 - **The way back:** `machine_standard warn` on the ops worker's `machine_update` (by ssh or over the daemon's link), or
   `-MachineStandard warn` (install.ps1) / `--machine-standard warn` (install.sh, worker.ts) on an install or update. It is
   kept in daemon.json (`machineStandard`) and the file, so later updates only warn. `heal` turns it back on. One healed
-  switch is turned off with its own flag (`shared_lock off`, ...), and stays off as above.
+  switch is turned off with its own flag, and stays off as above. Every healed switch has one, on every route:
+  `shared_lock`, `store_lock`, `runner_place`, `update_lock`, `runner_env_heal`, `worker_isolation`, `slot_claude_home`,
+  `worker_ssh` and `integrity_lock_game_data` (Windows) on the ops worker; install.ps1, install.sh and worker.ts take the
+  same (docs/ops-worker.md).
 - The code: `machineStandardBefore` in `scripts/worker/worker.ts` (both the install and the update call it), and
   `HEAL`, `healKeep` and `healToStandard` in `shared/machineStandard.ts`. Its tests: `machine/machineStandardHeal.test.ts`.
 

@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { machineConfigAfter, type MachineConfig } from '../shared/machineConfig.ts';
 import { readMachineConfigFile, writeMachineConfigFile } from './machineConfig.ts';
-import { machineStandardBefore } from '../scripts/worker/worker.ts';
+import { machineConfigWrite, machineStandardBefore } from '../scripts/worker/worker.ts';
 
 const P = 'linux' as const; // the fence is writeLock; nothing here reads the OS.
 const trusted = { ownerCheck: async () => undefined, writersCheck: async () => undefined };
@@ -139,4 +139,80 @@ test('w7745 (w7780 review F1): --machine-config warn keeps the heal from turning
     assert.equal(next.turnedOn, false, 'the plain update leaves warn');
     assert.equal(next.mc.converge.mode, 'warn');
   });
+});
+
+test('w7745 (w7783 review 1): a turn-on empties the stale portal section before the restart, and the real write keeps it empty', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ sharedLock: 'off' }, { diskWarnGB: 15, diskCriticalGB: 10 }));
+    const r = await run({ writeLock: true, sharedLock: 'off' }, file);
+    assert.equal(r.turnedOn, true);
+    // Before planUpdate restarts the daemon in enforce, the file on disk reports no stale disk guard to the portal.
+    assert.deepEqual((JSON.parse((readMachineConfigFile(file) as { text: string }).text) as MachineConfig).portal, {}, 'emptied before the restart');
+    assert.ok(r.lines.some((l) => /old portal section \(diskCriticalGB, diskWarnGB\) is emptied/.test(l)), r.lines.join('\n'));
+    // The update's own write after the daemon is online (machineConfigWrite, not a test helper).
+    const out = await machineConfigWrite(file, r.mc.converge, after(r.mc.converge.daemon, r.mcFlags), { ...trusted, repair: async () => [] });
+    assert.ok(out.some((l) => /written from daemon\.json/.test(l)), out.join('\n'));
+    const f = JSON.parse((readMachineConfigFile(file) as { text: string }).text) as MachineConfig;
+    assert.deepEqual(f.portal, {}, 'the stale disk guard does not come back');
+    assert.equal(f.daemon.machineConfig, undefined);
+    assert.equal(f.daemon.sharedLock, 'on');
+  });
+});
+
+test('w7745 (w7783 review 1): a portal value the restarted daemon writes during the update is kept by the write', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({}, { diskWarnGB: 15 }));
+    const r = await run({ writeLock: true }, file);
+    assert.equal(r.turnedOn, true);
+    // The restarted daemon writes the portal's value of today into the file (toFile).
+    const mid = JSON.parse((readMachineConfigFile(file) as { text: string }).text) as MachineConfig;
+    writeMachineConfigFile(file, { ...mid, portal: { diskWarnGB: 40 } });
+    await machineConfigWrite(file, r.mc.converge, after(r.mc.converge.daemon, r.mcFlags), { ...trusted, repair: async () => [] });
+    assert.deepEqual((JSON.parse((readMachineConfigFile(file) as { text: string }).text) as MachineConfig).portal, { diskWarnGB: 40 });
+  });
+});
+
+test('w7745 (w7783 review 1): an explicit --machine-config enforce turn-on refills too', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({}, { diskWarnGB: 15, diskCriticalGB: 10 }));
+    const r = await run({ writeLock: true, machineStandard: 'warn' }, file, { machineConfig: 'enforce' });
+    assert.equal(r.mc.converge.held, undefined, r.mc.converge.held ?? '');
+    assert.ok(r.mc.converge.adopted);
+    assert.deepEqual((JSON.parse((readMachineConfigFile(file) as { text: string }).text) as MachineConfig).portal, {});
+  });
+});
+
+test('w7745 (w7783 review 1): a turn-on whose stale portal section cannot be emptied is held, and writes no enforce', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({}, { diskWarnGB: 15 }));
+    fs.chmodSync(path.dirname(file), 0o555);
+    try {
+      const r = await run({ writeLock: true }, file);
+      assert.equal(r.turnedOn, false);
+      assert.equal(r.mcFlags.machineConfig, undefined);
+      assert.equal(r.mc.converge.daemon.machineConfig, undefined);
+      assert.match(r.mc.converge.held ?? '', /could not be emptied/);
+      assert.deepEqual(await machineConfigWrite(file, r.mc.converge, after(r.mc.converge.daemon, r.mcFlags), { ...trusted, repair: async () => [] }), []);
+      const e = await run({ writeLock: true, machineStandard: 'warn' }, file, { machineConfig: 'enforce' });
+      assert.equal(e.mcFlags.machineConfig, undefined, 'an explicit turn-on is held too');
+      assert.equal(e.mc.converge.daemon.machineConfig, undefined);
+    } finally {
+      fs.chmodSync(path.dirname(file), 0o755);
+    }
+  });
+});
+
+test('w7745 (w7783 review 2): runnerPlace and workerIntegrityLockGameData lowered by their own flags stay lowered', async () => {
+  for (const [platform, key, low] of [['linux', 'runnerPlace', 'warn'], ['win32', 'workerIntegrityLockGameData', false]] as const) {
+    await withFile(async (file) => {
+      writeMachineConfigFile(file, fileOf({}));
+      const flags = { [key]: low };
+      const r = await machineStandardBefore({ writeLock: true, machineConfig: 'enforce' }, {}, flags, 'm9', { testInstall: false, platform, worktrees: () => 0, before: { file, platform: 'linux', ...trusted } });
+      const d1 = after(r.mc.converge.daemon, flags);
+      assert.deepEqual(d1.machineStandardKeep, [key], key);
+      writeBack(file, r.mc.converge.base, d1);
+      const plain = await machineStandardBefore(d1, {}, {}, 'm9', { testInstall: false, platform, worktrees: () => 0, before: { file, platform: 'linux', ...trusted } });
+      assert.equal(plain.mc.converge.daemon[key], low, `${key} stays where its flag put it`);
+    });
+  }
 });

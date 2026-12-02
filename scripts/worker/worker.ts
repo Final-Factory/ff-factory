@@ -2502,6 +2502,10 @@ export interface UpdateFlags {
   machineConfigWriters?: MachineConfigMode;
   /** w7745: daemon.json machineStandard: heal (unset) raises the machine to the switches lothsahn approved (shared/machineStandard.ts HEAL); warn only reports (the way back). */
   machineStandard?: MachineStandardMode;
+  /** w7019, w7745: daemon.json runnerPlace (machine/runnerPlace.ts), every OS: move re-makes an idle ffu runner found outside <root>/ffu-runners there; warn (default) only says it; off neither. Its own flag so machineStandardKeep can remember a lowering. */
+  runnerPlace?: 'warn' | 'move' | 'off';
+  /** w5557, w7745: daemon.json workerIntegrityLockGameData, Windows only (accepted and written on every OS, read on Windows): keeps the owner's own Final Factory game-data folder Medium under the fence. Its own flag so machineStandardKeep can remember a lowering. */
+  workerIntegrityLockGameData?: boolean;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2802,6 +2806,30 @@ export function machineStandardFlag(v: string | undefined): MachineStandardMode 
   return v;
 }
 
+/** `--runner-place warn|move|off` (w7019): anything else is refused, never guessed at. Exported for tests. */
+export function runnerPlaceFlag(v: string | undefined): 'warn' | 'move' | 'off' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'warn' && v !== 'move' && v !== 'off') throw new Error(`--runner-place is warn, move or off, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with runnerPlace set; every platform. Exported for tests. */
+export function applyRunnerPlace(config: Record<string, unknown>, setting: 'warn' | 'move' | 'off' | undefined): Record<string, unknown> {
+  return setting ? { ...config, runnerPlace: setting } : config;
+}
+
+/** `--integrity-lock-game-data on|off` (w5557): on is true, off is false in daemon.json; anything else is refused. Exported for tests. */
+export function integrityLockGameDataFlag(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'on' && v !== 'off') throw new Error(`--integrity-lock-game-data is on or off, not "${v}"`);
+  return v === 'on';
+}
+
+/** daemon.json with workerIntegrityLockGameData set (false is written too, the way back); written on every platform, read on Windows. Exported for tests. */
+export function applyWorkerIntegrityLockGameData(config: Record<string, unknown>, setting: boolean | undefined): Record<string, unknown> {
+  return setting === undefined ? config : { ...config, workerIntegrityLockGameData: setting };
+}
+
 /** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
 export function healExplicit(f: object): string[] {
   return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
@@ -2929,7 +2957,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyFfuSlotLease(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyFfuSlotLease(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3371,6 +3399,8 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.longRuns) say(`long runs: ${f.longRuns}`);
   if (f.runnerEnvHeal) say(`runner env heal: ${f.runnerEnvHeal}`);
   if (f.workerSsh) say(`worker ssh: ${f.workerSsh}`);
+  if (f.runnerPlace) say(`runner place: ${f.runnerPlace}`);
+  if (f.workerIntegrityLockGameData !== undefined) say(`worker integrity lock game data: ${f.workerIntegrityLockGameData ? 'on' : 'off'} (Windows only)`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.workerIsolation) say(`worker isolation: ${f.workerIsolation}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
@@ -3849,8 +3879,24 @@ export async function machineStandardBefore(
   const turnsOn = healTurnsConfigOn(withKeep(config, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
   const mc = await machineConfigBefore(config, turnsOn ? { ...mcFlags, machineConfig: 'enforce' } : mcFlags, id, { platform: o.platform, ...(o.before ?? {}) });
   const lines: string[] = [];
+  // w7783 review 1: any turn-on (the heal's or --machine-config enforce) empties the file's stale portal section NOW, before
+  // the daemon restarts in enforce: that daemon reports the file to the portal, which takes a key it has no agreement on
+  // from the file (portalConfigSync), so an old disk guard left there would come back. Not emptied: the turn-on is held.
+  const turning = mc.converge.adopted !== undefined && !mc.converge.held;
+  const refill = turning ? refillTurnOnPortal(mc.file) : undefined;
+  if (refill?.failed) mc.converge = { ...mc.converge, held: refill.failed, adopted: undefined, base: undefined };
+  else if (refill?.line) lines.push(refill.line);
   let daemon = mc.converge.daemon;
   let out = mcFlags;
+  if (refill?.failed && !turnsOn) {
+    // An explicit --machine-config enforce: the mode stays as it was too.
+    out = { ...mcFlags };
+    delete out.machineConfig;
+    daemon = { ...daemon };
+    if (config.machineConfig === undefined) delete daemon.machineConfig;
+    else daemon.machineConfig = config.machineConfig;
+    lines.push(`Machine config (w7745): the machine config stays ${machineConfigMode(daemon.machineConfig)}: the turn-on to enforce is held (${refill.failed}); the next update tries again.`);
+  }
   const heldOn = turnsOn && !!mc.converge.held;
   if (heldOn) {
     // The file is not trusted, so enforce would act on it at the next update with no refill: the mode stays as it was.
@@ -3868,6 +3914,28 @@ export async function machineStandardBefore(
   lines.push(...healLines(healed, turnsOn && !heldOn));
   if (flag) lines.push(`machine standard: ${flag}`);
   return { mc, mcFlags: out, turnedOn: turnsOn && !heldOn, lines };
+}
+
+/**
+ * w7783 review 1: the turn-on's refill, written before the daemon restarts. The file (already checked: its owner, writers and
+ * id, or the converge would hold it) keeps its daemon section and loses its portal section, so the restarted daemon reports no
+ * stale portal value and the portal's values of today fill it (portalConfigSync toFile). A file whose portal section is already
+ * empty is left alone. `failed`: the file was not emptied, so the turn-on must be held. Exported for tests.
+ */
+export function refillTurnOnPortal(file: string): { line?: string; failed?: string } {
+  const now = readMachineConfigFile(file);
+  if (now.state === 'missing') return {};
+  if (now.state === 'unreadable') return { failed: `its stale portal section could not be emptied: the file could not be read again (${now.reason.split(/\r?\n/)[0]})` };
+  const p = parseMachineConfig(now.text);
+  if (!('config' in p)) return { failed: `its stale portal section could not be emptied: the file does not read now (${p.error})` };
+  const stale = Object.keys(p.config.portal ?? {});
+  if (!stale.length) return {};
+  try {
+    writeMachineConfigFile(file, { ...p.config, portal: {} }, { expect: now.text });
+  } catch (e) {
+    return { failed: `its stale portal section could not be emptied (${(e as Error).message.split(/\r?\n/)[0]})` };
+  }
+  return { line: `Machine config (w7745): turning enforce on, so ${file}'s old portal section (${stale.sort().join(', ')}) is emptied before the daemon restarts; the portal's values of today fill it.` };
 }
 
 /**
@@ -4670,6 +4738,11 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--worker-ssh off|refuse] (w7344, every OS: refuse has this machine's worker sessions refused ssh, scp, sftp and ssh git remotes,
              and their git's ssh program refuses, GitHub ssh URLs going over https; off, the default, is the way back;
              daemon.json workerSsh; default: as daemon.json has it, off if it has none; docs/worker-fence.md)
+            [--runner-place warn|move|off] (w7019, every OS: move re-makes an idle ffu runner this daemon owns, found outside <root>/ffu-runners,
+             there; warn, the default, only says it; off neither; daemon.json runnerPlace; default: as daemon.json has it, warn if it has none)
+            [--integrity-lock-game-data on|off] (w5557, Windows only; accepted and written on every OS, in effect on Windows: on keeps the owner's own
+             Final Factory game-data folder Medium under the worker fence, so a Low worker cannot write there; off, the default, the way back;
+             daemon.json workerIntegrityLockGameData; default: as daemon.json has it, off if it has none)
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
@@ -4862,6 +4935,8 @@ export async function main(argv = process.argv.slice(2)) {
     const longRuns = flags.has('long-runs') ? longRunsFlag('') : longRunsFlag(opts['long-runs']);
     const runnerEnvHeal = flags.has('runner-env-heal') ? runnerEnvHealFlag('') : runnerEnvHealFlag(opts['runner-env-heal']);
     const workerSsh = flags.has('worker-ssh') ? workerSshFlag('') : workerSshFlag(opts['worker-ssh']);
+    const runnerPlace = flags.has('runner-place') ? runnerPlaceFlag('') : runnerPlaceFlag(opts['runner-place']);
+    const workerIntegrityLockGameData = flags.has('integrity-lock-game-data') ? integrityLockGameDataFlag('') : integrityLockGameDataFlag(opts['integrity-lock-game-data']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const workerIsolation = flags.has('worker-isolation') ? workerIsolationFlag('') : workerIsolationFlag(opts['worker-isolation']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
@@ -4901,6 +4976,8 @@ export async function main(argv = process.argv.slice(2)) {
       ...(longRuns ? { longRuns } : {}),
       ...(runnerEnvHeal ? { runnerEnvHeal } : {}),
       ...(workerSsh ? { workerSsh } : {}),
+      ...(runnerPlace ? { runnerPlace } : {}),
+      ...(workerIntegrityLockGameData !== undefined ? { workerIntegrityLockGameData } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(workerIsolation ? { workerIsolation } : {}),
       ...(readLog ? { readLog } : {}),

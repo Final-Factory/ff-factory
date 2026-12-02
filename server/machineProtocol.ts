@@ -169,6 +169,10 @@ export interface LinkUpdateFlags {
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w7344: daemon.json `workerSsh` (server/workerSsh.ts), off or refuse, any OS; unset: carried. A daemon that predates it ignores it. */
   workerSsh?: 'off' | 'refuse';
+  /** w7019, w7745: daemon.json `runnerPlace` (machine/runnerPlace.ts), warn, move or off, any OS; unset: carried. A daemon that predates it ignores it. */
+  runnerPlace?: 'warn' | 'move' | 'off';
+  /** w5557, w7745: daemon.json `workerIntegrityLockGameData` (on is true, off is false); Windows only (taken on any OS, read on Windows); unset: carried. A daemon that predates it ignores it. */
+  integrityLockGameData?: 'on' | 'off';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
   /** w7343: daemon.json `workerIsolation`: off, configs, home, path, configs+path or home+path (server/workerIsolation.ts); any OS; unset: carried. A daemon that predates it ignores it. */
