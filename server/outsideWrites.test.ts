@@ -117,6 +117,7 @@ const KNOWN: Record<string, [number, string]> = {
   'machine/steamClient.ts': [1, 'reads Steam\'s install'],
   'machine/unity.ts': [9, 'reads Unity\'s default log and install paths, and the person\'s Unity prefs to seed a fenced Linux editor\'s home (w5631: it reads them, the copy is written under <root>/home)'],
   'machine/unityMcp.ts': [2, 'reads ~/.unity-mcp and ~/.claude.json'],
+  'machine/portalSshAuditRead.ts': [1, "reads only (w7722, warn only): the account's own authorized_keys under the home folder, for the portal key audit; writes nothing"],
   'machine/unitySlots.ts': [4, 'exception: the Unity slots mailbox ~/.ff-factory/unity-slots (w469); reads only (w7441 foundationHomeEnv): the person\'s home, to leave a run under it as it is'],
   'server/agentAccount.ts': [2, "reads: Claude Code's folder (CLAUDE_CONFIG_DIR, else ~/.claude) named to the agents' launcher (w5598), and the VM's switch file FFF_AGENT_SWITCH names (w5651); writes nothing"],
   'server/agentTools.ts': [3, 'exception: the person\'s ~/.claude plugin marker; reads $HOME to spell ~/.local/bin on the plugin script\'s PATH as the script does (w7004 claudeFirstPath, writes nothing)'],

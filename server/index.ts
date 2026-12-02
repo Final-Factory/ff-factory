@@ -109,7 +109,7 @@ import { appVersion, formatVersion, portalCommit } from './version.ts';
 import { VoiceService } from './voice.ts';
 import { startBaseRefresh } from './baseRefresh.ts';
 import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
-import { portalPublicKey, tailnetAddress } from './machineSsh.ts';
+import { portalPublicKey, portalSshMessage, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
 import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
 import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
@@ -459,6 +459,8 @@ machines.runnerHoldFor = (id) => {
 };
 // w7100: each daemon's checkout pin mode (server/checkoutPin.ts) rides with its clean-up config.
 machines.cleanupFor = (id) => ({ ...(store.machines.get(id)?.local ? { everyMinutes: 0, softFreeGB: 0 } : machineCleanupSettings(cfg, id)), checkoutPin: checkoutPinMode(cfg.checkoutPin, id) });
+// w7722, warn only: what each daemon audits the portal's ssh key against (its key, its tailnet addresses, unused or not)
+machines.portalSshFor = async (id) => portalSshMessage(portalPublicKey(), await tailnetAddresses(runProc), portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh));
 // The activity pause (w1574, docs/machines.md "Pausing a machine"): config machines.activityPause, per machine, off by default.
 machines.activityFor = (id) => machineActivityPause(cfg, id);
 // A person playing Final Factory on a machine (w1894): config machines.personPlay, on at LothDesktop by default.
