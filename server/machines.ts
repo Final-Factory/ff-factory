@@ -172,6 +172,13 @@ export const RESUME_DELAY_MS = { value: 3000 };
  */
 export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)/;
 
+/**
+ * w7656: the daemon's refusal of a start while its host guard grows the Dev Drive (machine/hostGuard.ts blockReason): a wait
+ * of a minute or two for the drive, queued again by the portal like an agent cap, so a check-in or a gate resume that fires
+ * during the grow resumes its worker once the drive is back instead of ending it in error.
+ */
+export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
+
 /** How long a turn the portal sent counts as mid-turn before its daemon reports it (w3597, MachineManager.starting). */
 const START_COUNT_MS = 2 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
@@ -3214,6 +3221,14 @@ export class MachineManager {
           const n = /already (\d+) agents/.exec(msg.error)?.[1] ?? '?';
           this.capRefused?.(id, msg.error);
           this.sessions.requeueRefused(msg.sessionId, m, `${n} agents mid-turn on ${id} by its daemon's count (it refused the start: ${msg.error})`);
+          return;
+        }
+        // w7656: refused while its machine grows its Dev Drive (an idle worker stopped for the grow, whose check-in fired
+        // meanwhile): the message waits for the machine, Blocked on it, and is tried again every CAP_REFUSED_HOLD_MS. Not
+        // worded as a room wait, so it does not move to another computer for a wait of a minute or two.
+        if (sent && DEV_DRIVE_GROW_REFUSAL.test(msg.error)) {
+          const { at: _a, ...m } = sent;
+          this.sessions.requeueRefused(msg.sessionId, m, `${id} is growing its Dev Drive (it refused the start: ${msg.error})`, Date.now(), 'machine');
           return;
         }
         // A refused start is not the agent doing something: its activity time stays (a refused resume made agents
