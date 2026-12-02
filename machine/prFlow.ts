@@ -362,8 +362,8 @@ function prWorkflows(d: Pick<PrDeps, 'run'>, pr: Pr): { files: string[]; names: 
 export function workflowsWithoutRun(d: Pick<PrDeps, 'run'>, pr: Pr, runs: WorkflowRun[]): string[] {
   const w = prWorkflows(d, pr);
   if (typeof w === 'string') return [`the pull request's workflows (${w})`];
-  // GitHub runs the merged workflow files: the head's (one the PR adds or changes), and a base one the head lacks only when
-  // the PR did not delete or rename it (the head is behind the base)
+  // GitHub runs the merge commit's workflow files: the head's copy of one the PR adds or changes, the base's copy of every
+  // other (a head behind its base has stale copies); one the PR deletes or renames away is not run
   const repo = repoOf(pr.url);
   const h = d.run('gh', ['api', `repos/${repo}/contents/.github/workflows?ref=${pr.headRefOid}`, '--jq', '.[] | select(.type == "file") | .name']);
   if (h.code !== 0) return [`the pull request's workflows (the head's workflows could not be listed: ${(h.err || h.out).trim().split('\n').pop()})`];
@@ -375,20 +375,23 @@ export function workflowsWithoutRun(d: Pick<PrDeps, 'run'>, pr: Pr, runs: Workfl
     const r = d.run('gh', ['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/.github/workflows/${name}?ref=${pr.headRefOid}`]);
     return r.code === 0 ? r.out : undefined;
   };
-  const touched = new Set(w.files);
-  const names = [...new Set([...headNames, ...w.names.filter((n) => !headNames.includes(n) && !touched.has(`.github/workflows/${n}`))])];
+  const isTouched = (n: string) => w.files.includes(`.github/workflows/${n}`);
+  const names = [...new Set([...headNames.filter(isTouched), ...w.names.filter((n) => !isTouched(n))])];
   const ran = new Set(runs.map((r) => (r.path ?? '').replace(/^\.github\/workflows\//, '')).filter(Boolean));
   const out: string[] = [];
   for (const name of names) {
     if (ran.has(name)) continue;
-    const yaml = headNames.includes(name) ? loadHead(name) : w.load(name);
+    const yaml = isTouched(name) ? loadHead(name) : w.load(name);
     if (yaml === undefined) {
       out.push(`${name} (could not be read)`);
       continue;
     }
     // over MAX_FILES GitHub reads no path filter (a filtered workflow runs too), while its branch filter still holds
-    if (workflowTrigger(yaml, w.files, pr.baseRefName, w.files.length <= MAX_FILES).kind === 'runs')
-      out.push(`${name} (no run on this head, and the pull request would run it: gh workflow run ${name} --ref ${pr.headRefName ?? '<branch>'})`);
+    if (workflowTrigger(yaml, w.files, pr.baseRefName, w.files.length <= MAX_FILES).kind !== 'runs') continue;
+    // workflow_dispatch starts only a workflow on the default branch: one the PR adds runs only on a pull_request event
+    if (!w.names.includes(name))
+      out.push(`${name} (no run on this head, and the pull request would run it; it is new in this pull request, so gh workflow run cannot start it until it is on the default branch: only a pull_request event runs it, else merge by hand)`);
+    else out.push(`${name} (no run on this head, and the pull request would run it: gh workflow run ${name} --ref ${pr.headRefName ?? '<branch>'})`);
   }
   return out;
 }

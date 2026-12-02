@@ -58,8 +58,9 @@ export interface TmpWriteContext {
   /**
    * w7771: the Windows folder Git Bash's /tmp is mounted on right now (`cygpath -w /tmp`), or undefined when it cannot be
    * read. It is the temp folder of the user's first MSYS process, shared by every bash of the machine (server/gitBashTmp.ts,
-   * w603), so it is asked, not taken from this shell's TMP: at 2026-12-02 18:50Z on LothDesktop a shell with TMP=ffa-7c39a050
-   * had /tmp on another session's ffa-f97ef858. Asked only when a Bash command names /tmp. Undefined: /tmp is judged as /tmp.
+   * w603), so it is asked, not taken from this shell's TMP: at 2026-12-02 18:50Z on Loth2800 (LothDesktop) a shell with TMP=ffa-7c39a050
+   * had /tmp on another session's ffa-f97ef858. Asked only when a Bash command names /tmp. Used only when it is inside the worker root (`root`); else, or undefined, /tmp is
+   * judged as /tmp (refused).
    */
   bashTmp?: () => string | undefined;
 }
@@ -77,7 +78,8 @@ export function gitBashTmpSync(env: Record<string, string | undefined> = process
   try {
     const cygpath = cygpathCandidates(env as NodeJS.ProcessEnv).find((p) => fs.existsSync(p));
     if (cygpath) {
-      const r = spawnSync(cygpath, ['-w', '/tmp'], { encoding: 'utf8', timeout: 5_000, windowsHide: true });
+      // the worker's env: should cygpath be the first MSYS process, the mount it fixes is the worker's temp folder
+      const r = spawnSync(cygpath, ['-w', '/tmp'], { encoding: 'utf8', timeout: 5_000, windowsHide: true, env: { ...process.env, ...env } as NodeJS.ProcessEnv });
       const out = r.status === 0 ? (r.stdout ?? '').trim().split(/\r?\n/).pop()?.trim() : undefined;
       dir = out && /^[a-zA-Z]:\\/.test(out) ? out.replace(/\\+$/, '') : undefined;
     }
@@ -449,7 +451,9 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
   const usertemp = (): string | undefined => {
     if (!posixTmp) return undefined;
     if (mounted === null) mounted = ctx.bashTmp?.()?.replace(/\\/g, '/').replace(/\/+$/, '');
-    return mounted && /^[a-zA-Z]:\//.test(mounted) ? mounted : undefined;
+    // only a mount inside the worker root is mapped: elsewhere (C:\tmp, AppData temp) /tmp stays /tmp and is refused
+    const r = ctx.root ? norm(ctx.root) : undefined;
+    return mounted && /^[a-zA-Z]:\//.test(mounted) && r && inside(norm(mounted), r) ? mounted : undefined;
   };
   const own = [ctx.root, ctx.temp, ctx.sandbox, env.TMPDIR].filter((d): d is string => !!d).map((d) => norm(msys(d, win)));
   let dir: string | undefined = ctx.cwd ? norm(msys(ctx.cwd, win)) : undefined;

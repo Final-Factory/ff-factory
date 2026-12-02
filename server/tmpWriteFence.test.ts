@@ -278,14 +278,15 @@ test("w6050: real temp writes from workers' transcripts (Nov 12-26) are all seen
 test("w7771: in Git Bash on Windows /tmp is judged as the folder its mount names (cygpath -w /tmp): inside ffw it passes, a real system temp folder is still refused", () => {
   let asked = 0;
   const at = (dir: string | undefined): TmpWriteContext => ({ ...WIN, shell: 'Bash', bashTmp: () => (asked++, dir) });
-  // LothDesktop 2026-12-02: the mount is shared by every bash of the machine, on the first MSYS process's ffa-<session>
+  // Loth2800 (LothDesktop) 2026-12-02 18:50Z: the mount is shared by every bash of the machine, on the first MSYS process's ffa-<session>
   const own = at('V:\\ffw\\tmp\\ffa-3');
   const other = at('V:\\ffw\\tmp\\ffa-f97ef858');
   for (const ctx of [own, other])
     for (const cmd of ['rm -f /tmp/x', 'echo hi > /tmp/x', 'mkdir -p /tmp/leg-1 && cp a /tmp/leg-1/', 'rm -f "/tmp"/x.png', 'touch /tmp', 'bash -c "rm -f /tmp/x"'])
       assert.deepEqual(paths(cmd, ctx), [], cmd);
-  // the mount on the user's AppData temp (a first MSYS process started outside ffw): refused under its real path
-  assert.deepEqual(paths('rm -f /tmp/x', at('C:\\Users\\loth\\AppData\\Local\\Temp')), ['c:/users/loth/appdata/local/temp/x']);
+  // the mount outside the worker root (a first MSYS process started outside ffw: AppData temp, or C:\tmp, PowerShell's /tmp): not mapped, refused
+  for (const m of ['C:\\Users\\loth\\AppData\\Local\\Temp', 'C:\\tmp', 'V:\\ffw-other\\tmp'])
+    for (const cmd of ['rm -f /tmp/x', 'cd /tmp && rm -f x', 'bash -c "rm -f /tmp/x"']) assert.notEqual(paths(cmd, at(m)).length, 0, `${m}: ${cmd}`);
   // the mount cannot be read, or reads as no drive path: /tmp is judged as /tmp
   for (const ctx of [at(undefined), at('/tmp'), { ...WIN, shell: 'Bash' }]) assert.notEqual(paths('rm -f /tmp/x', ctx).length, 0);
   // not this shell's TMP: a shell whose TMP is inside ffw while the mount is AppData temp is still refused

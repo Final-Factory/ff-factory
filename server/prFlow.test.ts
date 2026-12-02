@@ -402,10 +402,19 @@ test('w7771: ff-pr merge counts runs gh run list missed (filtered search unindex
   assert.equal(prMain(['merge'], none), 3);
   assert.match(none.said, /no workflow run on this head yet/);
   // runs gh run list found keep the old reading: no workflow-file check
-  // a workflow the PR adds runs on it: required too; one the PR deletes is not; a base one the (older) head lacks still is
-  const added = fake({ ...world('success'), ...at(SHA, { ...yamls, 'new.yml': 'on: pull_request\n' }) });
+  // a workflow the PR adds runs on it: required too (gh workflow run cannot start it, so the message says so); one the PR
+  // deletes is not; a base one the (older) head lacks still is
+  const added = fake({ ...world('success', 'server/x.ts\n.github/workflows/new.yml\n'), ...at(SHA, { ...yamls, 'new.yml': 'on: pull_request\n' }) });
   assert.equal(prMain(['merge'], added), 3, added.said);
-  assert.match(added.said, /new\.yml \(no run on this head/);
+  assert.match(added.said, /new\.yml \(no run on this head, and the pull request would run it; it is new in this pull request, so gh workflow run cannot start it/);
+  // a head behind its base: an untouched workflow is read from the base (the merge commit's copy), not the head's stale one
+  const stale = fake({ ...world('success', 'docs/x.md\n', [12]), ...at(SHA, { ...yamls, 'ci.yml': "on:\n  pull_request:\n    paths: ['src/**']\n" }) });
+  assert.equal(prMain(['merge'], stale), 3, stale.said);
+  assert.match(stale.said, /ci\.yml \(no run on this head/);
+  assert.ok(!stale.ran.some((l) => l.includes(`workflows/ci.yml?ref=${SHA}`)), 'the head copy of an untouched workflow is not read');
+  // a workflow the PR changes is read from the head: narrowed to src/**, a docs-only PR does not run it
+  const narrowed = fake({ ...world('success', 'docs/x.md\n.github/workflows/ci.yml\n', [12]), ...at(SHA, { ...yamls, 'ci.yml': "on:\n  pull_request:\n    paths: ['src/**']\n" }) });
+  assert.equal(prMain(['merge'], narrowed), 0, narrowed.said);
   const { 'windows.yml': _w, ...noWindows } = yamls;
   const deleted = fake({ ...world('success', 'server/x.ts\n.github/workflows/windows.yml\n', [11]), ...at(SHA, noWindows) });
   assert.equal(prMain(['merge'], deleted), 0, deleted.said);
