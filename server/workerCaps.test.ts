@@ -4,7 +4,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CAP_LIMITS, CAP_WATCH, anonBytes, capLedgerLine, capNote, capsFor, capsModeOf, eventCount, ownCgroup, parsePs, sameProcess, sparedByEnv, sparedPids, startWorkerCaps, tempWatch, toolPids, toolsToEnd, treeOf, type CapHit, type PsRow } from '../machine/workerCaps.ts';
+import { CAP_LIMITS, CAP_WATCH, anonBytes, capLedgerLine, capNote, capsFor, capsModeOf, eventCount, keepCapsLines, ownCgroup, parsePs, sameProcess, sparedByEnv, sparedPids, startWorkerCaps, tempWatch, toolPids, toolsToEnd, treeOf, type CapHit, type PsRow } from '../machine/workerCaps.ts';
 import { capNotesHook, pushCapNote } from './workerCapNotes.ts';
 import { EventEmitter } from 'node:events';
 import { HostedSession, hostCommand, workerTempDir, type HostDeps, type HostStart } from '../machine/agentHost.ts';
@@ -841,4 +841,34 @@ test("w5973: a watch of another process's host never takes this process's own sc
   } finally {
     await stop();
   }
+});
+
+test('w5768: a host folder keeps its caps mode, peaks and hits in the daemon log before it goes', () => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'caps-keep-')), 'sess-1234');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(
+    path.join(dir, 'host.log'),
+    [
+      '2026-12-02T16:45:44.767Z worker caps: mode warn (warn-only: nothing is limited or ended, peaks are logged when this host stops)',
+      '2026-12-02T16:45:45.000Z worker caps: in scope ffw-host-1.scope (no limits: warn-only)',
+      '2026-12-02T16:50:00.000Z worker caps: would have hit the memory cap (52 GB for the agent and every tool it runs, 53 GB seen) (warn-only: nothing was stopped)',
+      '2026-12-02T16:51:00.000Z worker caps: process cap (2048 at once, 2050 seen) hit; ended 3 tool processes',
+      '2026-12-02T16:51:00.100Z worker caps: spared 1 process(es) whose environment could not be read: 42',
+      '2026-12-02T16:52:00.000Z claude: turn ended',
+      '2026-12-02T16:59:00.000Z worker caps: peaks (mode warn): 120 tasks at once (cap 16384), 30.1 GB memory (cap 52 GB), 4.2 GB temp (cap 60 GB)',
+      '',
+    ].join('\r\n'),
+  );
+  const logs: string[] = [];
+  assert.equal(keepCapsLines(dir, (l) => logs.push(l)), 4);
+  assert.deepEqual(logs, [
+    'agent host sess-1234: 2026-12-02T16:45:44.767Z worker caps: mode warn (warn-only: nothing is limited or ended, peaks are logged when this host stops)',
+    'agent host sess-1234: 2026-12-02T16:50:00.000Z worker caps: would have hit the memory cap (52 GB for the agent and every tool it runs, 53 GB seen) (warn-only: nothing was stopped)',
+    'agent host sess-1234: 2026-12-02T16:51:00.000Z worker caps: process cap (2048 at once, 2050 seen) hit; ended 3 tool processes',
+    'agent host sess-1234: 2026-12-02T16:59:00.000Z worker caps: peaks (mode warn): 120 tasks at once (cap 16384), 30.1 GB memory (cap 52 GB), 4.2 GB temp (cap 60 GB)',
+  ]);
+  // No host.log (a host that never started): nothing kept, nothing thrown.
+  fs.rmSync(path.join(dir, 'host.log'));
+  assert.equal(keepCapsLines(dir, (l) => logs.push(l)), 0);
+  fs.rmSync(path.dirname(dir), { recursive: true, force: true });
 });

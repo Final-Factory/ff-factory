@@ -40,7 +40,7 @@ import { meterStates } from '../server/meterStates.ts';
 import { sealStore } from '../server/transcriptSeal.ts';
 import { scopeEndCause, scoped } from './linuxScope.ts';
 import { HOST_WATCH, endHostTree, hostIdentity, pidAlive, realHostProcs, removeHostDir, type HostProcs } from './hostWatch.ts';
-import { capNote, capsFor, capsModeOf, startWorkerCaps, type CapHit, type CapsMode } from './workerCaps.ts';
+import { capNote, capsFor, capsModeOf, keepCapsLines, startWorkerCaps, type CapHit, type CapsMode } from './workerCaps.ts';
 import { pushCapNote } from '../server/workerCapNotes.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -1375,6 +1375,8 @@ export class HostedSession implements SessionHandle {
       await this.offsetWrite;
       // So are its last commands (w6695): an append still under way would keep the folder on Windows.
       await this.commandsWritten();
+      // Its caps' mode, peaks and hits outlast the folder, in daemon.log (w5768).
+      keepCapsLines(this.files.dir, (line) => this.deps.log(line));
       const err = await removeHostDir(this.files.dir);
       if (err) this.deps.log(`agent host ${id}: could not remove ${this.files.dir}: ${err}`);
     };
