@@ -444,8 +444,8 @@ line `probe guard: <mode>` says which is in force.
 macOS and Linux together and ends on for every worker; a fix found on one machine goes into the shared code, installer or
 updater, never stays a hand fix there; machines differ only in their config files
 ([the rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)). A standard upgrade reaches a machine only by
-its installer or update (w7777): the ops worker and a person by hand only fix a machine that broke or drifted, never carry a
-standard upgrade or a rollout step.
+its installer or update (w7777): a machine that drifted or lags is brought up by its update, and the ops worker and a person
+by hand only fix a broken machine the update cannot fix now, never carry a standard upgrade or a rollout step.
 
 `add_machine` (orchestrator tool, and a button in the UI) does everything over ssh with this host's
 existing keys: finds node (≥ 22.6) and the FF clone, copies the portal's own code

@@ -104,12 +104,15 @@ it, it should be solved for all workers"): what the ops worker does by hand on o
 the requester hands up the change that builds it into the shared code, installer or updater for every worker
 ([worker-install.md](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
 
-**Standard upgrades are not this worker's job** (w7777; lothsahn, 2026-12-02, w7777: "When you bring LothLaptop up to the other machine protections make sure it's done via the installer.  We need the installer to handle all of this so that we can just install and every machine updates.  No manual or ops worker changes for standard upgrade paths.  The ops worker should only be used to resolve problems"). A switch, protection, tool or
-layout change meant for every worker reaches each machine through its installer and updater (`machine_update`, the update
-after a deploy, or the installer run again), with per-machine values from its config, never through a `send` job that makes
-the change by hand on one machine after another. This worker fixes a machine that broke or drifted. A job that asks it to
-carry a standard upgrade or a feature's rollout step is answered with the installer or updater change that is missing, which
-the requester hands up; the stopgap runs only if a machine is broken now.
+**Standard upgrades come only from the installer or updater, never a hand step** (w7777, lothsahn: "No manual or ops
+worker changes for standard upgrade paths.  The ops worker should only be used to resolve problems"; [the
+rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)). A switch, protection, tool or layout change meant
+for every worker reaches each machine through its installer and updater (`machine_update`, the update after a deploy, or
+the installer run again, which stay this worker's job), with per-machine values from its config, never through a `send`
+job that makes the change by hand on one machine after another. A machine that drifted or lags the others is fixed first
+by its update or installer run. A hand step is only for a broken machine the update cannot fix now, and the installer or
+updater change it shows is missing is reported for the requester to hand up. A job that asks this worker to carry a
+standard upgrade or a feature's rollout step by hand is answered with that missing change instead.
 
 The route has two halves. The dispatcher makes the settings it can (`add_machine` `max_unity`, `max_agents_per_sandbox`,
 `max_sandbox_agents`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.

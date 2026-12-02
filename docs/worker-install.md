@@ -28,14 +28,18 @@ updater (the update over the daemon's link, `ops_worker machine_update`), CI scr
   the rollout is removed, or set the same everywhere, by the plan's last step.
 - **Machines differ only in their config files**: sizing, in `machine.json` ([machine-config.md](machine-config.md)) and the
   values the installer writes from it. Paths, gates, fences, tools and behaviour are the same code on every worker.
-- **Standard upgrades go through the installer and updater only** (w7777; lothsahn, 2026-12-02, w7777: "When you bring LothLaptop up to the other machine protections make sure it's done via the installer.  We need the installer to handle all of this so that we can just install and every machine updates.  No manual or ops worker changes for standard upgrade paths.  The ops worker should only be used to resolve problems").
-  Any switch, protection, tool or layout change meant for every worker machine is built into each OS's installer and
-  updater, with its per-machine values read from the machine's config, so a plain install or update brings the machine to
-  the standard. The ops worker, or a person by hand, only fixes a machine that broke or drifted: neither carries a standard
-  upgrade or a feature's rollout step (an `ops_worker send` job that edits daemon.json, adds a rule or places a tool on
-  machines one by one). Bringing a machine that lags (LothLaptop to the other machines' protections) is the installer or
-  update run there, nothing more; a step that needs a hand, or ops worker, run on any machine is a gap in the installer to
-  build first. Check every rollout plan with: "Does this rollout need an ops-worker or hand step on any machine? If yes,
+- **Standard upgrades go through the installer and updater only** (w7777). lothsahn, 2026-12-02: "When you bring
+  LothLaptop up to the other machine protections make sure it's done via the installer.  We need the installer to
+  handle all of this so that we can just install and every machine updates.  No manual or ops worker changes for
+  standard upgrade paths.  The ops worker should only be used to resolve problems". Any switch, protection, tool or
+  layout change meant for every worker machine is built into each OS's installer and updater, with its per-machine
+  values read from the machine's config, so a plain install or update brings the machine to the standard. The ops
+  worker, or a person by hand, only fixes a machine that broke: neither carries a standard upgrade or a feature's
+  rollout step by hand (an `ops_worker send` job that edits daemon.json, adds a rule or places a tool on machines one
+  by one). Running the installer or update is the standard path, whoever runs it (w855). A machine that drifted or lags
+  the others (LothLaptop missing the other machines' protections) is fixed first by its update or installer run; a hand
+  step only when that cannot fix a broken machine now, and then the installer gap is reported and built (the w6996 rule
+  above). Check every rollout plan with: "Does this rollout need an ops-worker or hand step on any machine? If yes,
   move it into the installer or updater."
 - **A fix found on one machine is built into the shared code, the installer or the updater**, so every worker gets it on its
   next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
