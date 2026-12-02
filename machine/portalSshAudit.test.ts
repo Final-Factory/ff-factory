@@ -144,7 +144,8 @@ test('readPortalSshAudit: missing file is empty, no access is unread, an account
     'C:/ProgramData/ssh/administrators_authorized_keys': Object.assign(new Error('EPERM'), { code: 'EPERM' }),
   };
   const read = (f: string) => {
-    const v = files[f];
+    // path.join gives \r\root.json on Windows (the daily Windows run, review w7741).
+    const v = files[f.replace(/\\/g, '/')];
     if (v === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     if (typeof v !== 'string') throw v;
     return v;
