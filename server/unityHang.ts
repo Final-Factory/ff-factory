@@ -111,6 +111,40 @@ export function addMcpStatusDir(dir: string) {
  */
 const STATUS_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
 const STATUS_MAX_BYTES = 1 << 20;
+/**
+ * w5616 (review w7453 of #1820, P3): an open file's text, read in chunks up to `max` + 1 bytes, else undefined when it holds more
+ * than `max`. The size check at fstat alone let a file a worker keeps appending to after it be read to its end.
+ */
+const STATUS_CHUNK = 64 * 1024;
+export function readCappedSync(fd: number, max: number): string | undefined {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const buf = Buffer.alloc(Math.min(STATUS_CHUNK, max + 1 - total));
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n === 0) break;
+    chunks.push(buf.subarray(0, n));
+    total += n;
+    if (total > max) return undefined;
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+/** readCappedSync off the loop. */
+export async function readCappedAsync(fh: fs.promises.FileHandle, max: number): Promise<string | undefined> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const buf = Buffer.alloc(Math.min(STATUS_CHUNK, max + 1 - total));
+    const { bytesRead: n } = await fh.read(buf, 0, buf.length, null);
+    if (n === 0) break;
+    chunks.push(buf.subarray(0, n));
+    total += n;
+    if (total > max) return undefined;
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
 export function readStatusText(file: string): { text: string; mtimeMs: number } | undefined {
   let fd: number;
   try {
@@ -121,7 +155,8 @@ export function readStatusText(file: string): { text: string; mtimeMs: number } 
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > STATUS_MAX_BYTES) return undefined;
-    return { text: fs.readFileSync(fd, 'utf8').replace(/^﻿/, ''), mtimeMs: st.mtimeMs };
+    const text = readCappedSync(fd, STATUS_MAX_BYTES);
+    return text === undefined ? undefined : { text: text.replace(/^﻿/, ''), mtimeMs: st.mtimeMs };
   } catch {
     return undefined;
   } finally {
@@ -140,7 +175,8 @@ export async function readStatusTextAsync(file: string): Promise<{ text: string;
   try {
     const st = await fh.stat();
     if (!st.isFile() || st.size > STATUS_MAX_BYTES) return undefined;
-    return { text: (await fh.readFile('utf8')).replace(/^﻿/, ''), mtimeMs: st.mtimeMs };
+    const text = await readCappedAsync(fh, STATUS_MAX_BYTES);
+    return text === undefined ? undefined : { text: text.replace(/^﻿/, ''), mtimeMs: st.mtimeMs };
   } catch {
     return undefined;
   } finally {

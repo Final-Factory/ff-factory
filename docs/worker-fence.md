@@ -1221,7 +1221,8 @@ first (lothsahn's lockout rule: log the denials and block nothing, test a recove
 machine, then enforce in a later change once the warn logs are clean).
 
 **Setting.** daemon.json `slotFence`, sent with `ops_worker machine_update slot_fence off|warn|on` (installer:
-`--slot-fence`, `-SlotFence`). Every OS writes it; macOS and Linux act on it, and Windows is stage 4.
+`--slot-fence`, `-SlotFence`). Every OS writes it; macOS and Linux act on it, and Windows ignores it: the per-slot fence is macOS and Linux only
+(lothsahn: "Stop after stage 3 on Windows").
 
 - `off`: unset, and the recovery. Nothing runs.
 - `warn` (this change): nothing is refused, and the daemon watches. See below.
@@ -1394,9 +1395,21 @@ is seeded from the shared `<root>/home`'s plain `prefs` files first (never a lin
 the shared one, whatever the fence switches say: review of #1816, P1), so an editor that ran through a daemon restart, or
 was started before the update, is still found. `slotWriteSet` always holds the slot's editor home, and the warn watch skips `home/editors` as slot-owned (the per-name skip
 of `home/workers` above: a file at the top of `home/editors` is not logged either).
-Left for the enforce stage (review of #1816, P3): a slot can write a status file in its own `.unity-mcp` naming another
-sandbox's project, and the newest file wins in `bridgeInfo`; and `bridgeInfo` reads with `readFileSync`, so a FIFO planted
-in any status folder (the shared ones included, older than this change) stalls the daemon's loop.
+The review of #1816 found two P3s here, and w7451 (ff-factory #1820) fixed both. A status file in a slot's own `.unity-mcp`
+now counts only for that slot's project (`statusTrusted` in `server/unityHang.ts`). Each status read takes only a plain file of
+at most 1 MB, and since w5616's answer to review w7453 the cap counts the bytes actually read (`readCappedSync`), so a file
+that grows after the size check is refused too. Every status folder gets these checks, the shared ones included.
+**Left for the enforce stage** (review w7453 of #1820, P3): the shared status folders are still open to every worker, and
+`statusTrusted` cannot judge a file in them, because the newest file wins there. Slot A's worker can plant a file naming slot
+B's project and redirect B's bridge port. On Linux the shared folder is `<root>/home/.unity-mcp`, outside `slotWriteSet`.
+On macOS it is `~/.unity-mcp`, a named exception every worker gets (`server/workerFence.ts`, the `home('.unity-mcp')` grant),
+which the enforcing macOS profile must drop for sandbox workers, whose fenced editors write their own editor home's
+`.unity-mcp` (#1816). On both, the shared folder is also where a worker's own `unity-slot run` editor writes its status:
+`workerEditorStatusDir(root)` is `<root>/home/.unity-mcp` on Linux (machine/unityMcp.ts), the daemon hands it to every
+sandbox worker as `FF_UNITY_MCP_EDITOR_STATUS_DIR` (machine/daemon.ts) and `unity-slot run` sets it as that editor's
+`UNITY_MCP_STATUS_DIR`. So before `on` closes the folder, the enforcing change must first move worker-started editors'
+status to a per-slot folder (the slot's editor home), or `on` would cut those editors' bridges. Windows keeps the shared
+folder open: it gets no per-slot fence (lothsahn: "Stop after stage 3 on Windows").
 `home/workers` (the agents' homes) and a worker's own `unity-slot run` editor (`FF_UNITY_EDITOR_HOME`, `workerEditorStatusDir`)
 are not moved.
 
