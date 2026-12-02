@@ -519,8 +519,8 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   No file: one is seeded. The rebuild takes the file's daemon section, but its portal section is emptied first as above,
   since a file warn left behind is stale there (w7788 review 1). A fresh install's own `--machine-config enforce` takes
   the file the same way and empties its portal section the same way; not emptied, it is held, takes nothing from the file
-  and writes no enforce (w7795 review 2). A reinstall with a carried warn daemon.json and `--machine-config enforce` is
-  the w7003 turn-on above.
+  and writes no enforce (w7795 review 2). A reinstall with a carried daemon.json and an explicit `--machine-config
+  enforce` over a warn daemon.json is the plain w7001 rebuild and takes the file as it is.
 - A run that ends off enforce (warn) writes nothing else to the file, so it records the way back there: daemon.json's
   `machineStandard` and `machineStandardKeep` go into the file's daemon section when they differ, the rest left as it
   is (`records the way back`). A `--machine-config warn` lowering or a `--machine-standard warn` is so read by a later
