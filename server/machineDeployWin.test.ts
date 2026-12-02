@@ -1108,3 +1108,39 @@ $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; 
   const out = execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs) }, encoding: 'utf8' }).trim();
   assert.equal(out, '748,760', 'the daemon and its shell; not the runner\'s run.cmd, run-helper.cmd, listener, worker, nor the job\'s cargo');
 });
+
+test('windows (real PowerShell): a keeper no live long-runs record names is still spared, and named (w7687 warn only; review w7430 minor 1)', { skip: !powershell && 'no PowerShell here' }, () => {
+  const now = Math.floor(Date.now() / 1000);
+  const procs = [
+    { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\daemon.ts', At: now - 7200 },
+    // listed: its record's startedAt is a second after the keeper started
+    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 3600 },
+    // unlisted: no live record has its pid
+    { ProcessId: 784, ParentProcessId: 748, Name: 'node-123-456-2.exe', CommandLine: `"C:\\ff\\tools\\low\\node-123-456-2.exe" -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 3600 },
+    // a reused pid: a record names 788, but this process started an hour after that record (no keeper of it)
+    { ProcessId: 788, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 1800 },
+  ];
+  const dir = tmpDir('keeper-runs-');
+  const lr = path.join(dir, 'long-runs');
+  fs.mkdirSync(lr, { recursive: true });
+  const iso = (s: number) => new Date(s * 1000).toISOString();
+  fs.writeFileSync(path.join(lr, 'lr-a.json'), JSON.stringify({ id: 'lr-a', pid: 780, startedAt: iso(now - 3599) }));
+  fs.writeFileSync(path.join(lr, 'lr-b.json'), JSON.stringify({ id: 'lr-b', pid: 788, startedAt: iso(now - 5400) }));
+  fs.writeFileSync(path.join(lr, 'lr-old.json'), JSON.stringify({ id: 'lr-old', pid: 784, startedAt: iso(now - 22 * 3600) }));
+  fs.writeFileSync(path.join(lr, 'lr-bad.json'), '{ half');
+  fs.writeFileSync(path.join(lr, 'other.json'), JSON.stringify({ pid: 784, startedAt: iso(now - 3599) }));
+  const run = (agents: boolean, runs: string) => {
+    const script = `${win.KILL_SET}
+$FFDirs = @($env:FF_DIR)
+$procs = ConvertFrom-Json $env:FF_PROCS
+$all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
+${runs}
+$k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}' $runs) -join ','
+"$k|$($script:FFKeeperUnlisted -join ',')|$(@($runs | ForEach-Object { $_.pid }) -join ',')"`;
+    return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs), FF_DIR: dir }, encoding: 'utf8' }).trim();
+  };
+  assert.equal(run(false, '$runs = @(Get-FFKeeperRuns)'), '748|784,788|780,788', 'a record past 21 h, a half-written one and a file of another name name nothing; 784 and the reused 788 are spared and named');
+  assert.equal(run(true, '$runs = @(Get-FFKeeperRuns)'), '748,780,784,788||780,788', 'with -Agents every keeper ends, as before, and none is named');
+  assert.equal(run(false, '$runs = $null'), '748||', 'no records asked (migrate.ts, the old call): nothing named');
+  assert.doesNotMatch(win.KILL_SET, /FFKeeperUnlisted[^\n]*(Enqueue|\$kill\.Add)/, 'warn only: a keeper is never queued for being unlisted');
+});
