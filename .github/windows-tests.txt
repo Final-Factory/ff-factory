@@ -16,6 +16,10 @@ server/machineDialogs.test.ts | server/watchdog.ts, scripts/unity-windows.ps1 | 
 server/republish.test.ts | scripts/republish-public.ps1, scripts/common.ps1 | Windows PowerShell 5.1 with Win32_Process (Get-Supervisor) and .cmd shims
 server/updateSteps.test.ts | scripts/update-steps.ps1 | the portal host's updater under Windows PowerShell 5.1 with the real npm.cmd (Linux runs it under pwsh 7)
 server/machineSandboxesEditors.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS
+server/machineSandboxesWaitLoop.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)
+server/machineSandboxesHandover.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)
+server/machineSandboxesWorktree.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)
+server/machineSandboxesDiskGuard.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)
 server/machineSandboxesLife.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS
 server/machineSandboxesTrim.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS
 server/machineSandboxesSlotRepos.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (slot repos, split out of machineSandboxesTrim.test.ts: w7156)
