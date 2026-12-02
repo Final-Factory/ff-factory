@@ -1378,6 +1378,9 @@ Two costs of this, from review w7445:
   looks at: the branch's when it has one, else every free slot (review w7456).
 - **It isolates less for ffu builds than it seems.** A slot's `ffu-sandboxes/<slot>/target` is still shared by whoever takes
   the slot next, build-script output and rlibs included; that is `ffu-sandboxes`' own route (the table above).
+  That route is the lease (w5616, daemon.json `ffuSlotLease`, docs/ffu-sandboxes.md "The lease"): the daemon takes and
+  releases slots, each slot builds with its own CARGO_HOME (`ffu-sandboxes/slot<N>/cargo`), and a worker will write only the
+  slot it holds.
 
 "on" is not held off by a missing cargo (or dotnet) clone (`sharedLockBlockers`; the tools marked `lateClone` in
 `SLOT_CACHE_TOOLS`, and only a tool with no merge rule may be one, pinned in slotCaches.test.ts): under "on" a sandbox's env names its own

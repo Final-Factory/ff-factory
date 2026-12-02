@@ -526,6 +526,40 @@ dispatcher has it, and since w5929 so does a worker on a disk clean-up request o
 LothDesktop's 9.9 GB `_work\ffu` at 2026-11-24 19:34 and 2026-11-25 03:24 UTC (portal clean-up log); a CI job builds it
 again.
 
+## The lease: the daemon takes and releases (w5616, daemon.json `ffuSlotLease`)
+
+lothsahn, 2026-12-02 (r406): "Lease one ffu slot to an FFU worker when it starts, writable by that worker only." The
+per-slot fence (docs/worker-fence.md) closes `ffu-sandboxes` to workers; a worker may then write only the slot it holds.
+That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_slot_lease`, install `--ffu-slot-lease` /
+`-FfuSlotLease`):
+
+1. **The daemon takes, releases and sweeps** (this stage). With `ffuSlotLease` "on", the daemon puts `FF_FFU_SLOT_LEASE=on`
+   in a sandbox agent's environment, and `ffu-slot take`, `release` and `sweep` ask the daemon (`ffu/slot`,
+   `machine/daemonRpc.ts`; `ffuSlotBrokered` in `machine/ffuSlots.ts`). The daemon checks the body (`brokeredSlotArgs`: only
+   those three, branch and base names, `slot<N>`, a wait of 0 to 240 min) and runs `ffu-slot` itself for the session the
+   call's token names, never one the worker says (`runFfuSlotBrokered`, as its own process like the daemon's sweep, with no
+   kill timer, `FF_FFU_SLOT_LEASE=run`, and no rpc token, Medium mark or pinned Rust of its own). So the shared clone
+   (`repo`), `slots.json`, `.lock`, `.lock-line` and `hooks` are written by the daemon only. The worker prints what the run
+   said and, for a take, writes the same `eval` lines with its own pinned Rust. `where` and `list` write nothing and still
+   run in the worker. The call waits through `take --wait` (over node:http, `rpcCallLong`: fetch drops an answer after
+   300 s). A daemon that cannot be reached, or answers 409 (the lease is off there) or 404 (an older daemon), leaves the
+   command to the worker, said once; a refusal (400, 403) or an answer that did not come (`RpcTimedOut`) is not run again
+   in the worker, and says to look with `ffu-slot where` first. The fence is still warn-only, so nothing a worker could do
+   before is refused yet.
+   **Each slot has its own CARGO_HOME**, `slot<N>/cargo` (`slotLeaseCargoHome`), which `take` and `where` export and
+   `slots.json` records. After a take the daemon seeds it from the machine's (`seedCargoHome`: registry index and cache,
+   git db, config), so the first build downloads nothing. Cargo's fingerprint holds each crate's source path (review
+   w7445), so a slot's target no longer rebuilds its dependencies when a worker from another sandbox takes it, and no
+   holder writes a cargo home another slot builds with. The same-home preference (below) is off under the lease. The
+   slot-fence warn watch skips each `slot<N>` under the lease (`slotOwnedTop`); writes to `repo`, `slots.json` or the lock
+   outside the daemon's run are still logged.
+   One thing to watch on the first machine: the daemon's run fetches the private ffu repo with the daemon's git
+   credentials, as its rescues' pushes already do.
+2. **Each slot its own clone** (next): a commit in a worktree writes the shared bare repo's objects and refs, so each
+   slot gets a clone of its own that borrows the shared objects read-only (alternates).
+3. **The lease at worker start**: the daemon takes a slot for an FFU worker when it starts it, and the slot it holds is
+   in that worker's write set from its next turn (Seatbelt and Landlock are fixed at spawn).
+
 ## Cargo's home on the worker fence
 
 A fenced worker on Windows cannot write the user's `~/.cargo` (on C:): a `cargo fetch` of a crate not yet downloaded
