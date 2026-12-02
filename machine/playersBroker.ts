@@ -134,15 +134,26 @@ export const REUSE_SLACK_MS = 2000;
  * w6549: when the processes with these pids started, from one query (the daemon's start-time lookup for the broker).
  * Windows: Win32_Process CreationDate, which WMI answers for any process, even one the daemon may not open (process.kill
  * answers EPERM for those). Elsewhere: ps lstart. A pid that is gone, or whose time does not parse, is left out.
+ *
+ * w7716: a query that did not answer within `timeoutMs` throws (the broker then counts every lease, as when the OS will
+ * not say). Before, it answered an empty map, like an answer that names none of the pids, so a stalled WMI read as a wrong answer.
  */
-export async function processStartTimes(pids: number[], platform: NodeJS.Platform = process.platform): Promise<Map<number, number>> {
+export async function processStartTimes(
+  pids: number[],
+  platform: NodeJS.Platform = process.platform,
+  timeoutMs: number = START_TIMES_TIMEOUT_MS,
+): Promise<Map<number, number>> {
   const ok = startTimePids(pids);
   if (!ok.length) return new Map();
   // w7143: the query and its parsing are shared with the update lock (machine/processStart.ts); here it runs on the spawn thread.
   const q = startTimesQuery(ok, platform);
-  const r = await run(q.cmd, q.args, { env: q.env, timeoutMs: 30_000, ...(platform === "win32" ? { probe: "player start times" } : {}) });
+  const r = await run(q.cmd, q.args, { env: q.env, timeoutMs, ...(platform === "win32" ? { probe: "player start times" } : {}) });
+  if (r.timedOut) throw new Error(`the start-time query (${q.cmd}) did not answer in ${Math.round(timeoutMs / 1000)} s`);
   return parseStartTimes(r.stdout, platform);
 }
+
+/** How long the daemon waits for the start-time query. Windows' WMI can stall for tens of seconds on a loaded machine (w7716). */
+export const START_TIMES_TIMEOUT_MS = 30_000;
 
 /** The folder to mirror, where it lands under player/, and the entry to start (player_slots.py split_player). */
 export function splitPlayer(player: string): {
@@ -276,6 +287,8 @@ export function playersRpcHandlers(
   };
   /** Leases already logged as a reused pid's, so each is logged once (w6549). */
   const reusedLogged = new Set<string>();
+  /** When the broker last logged a start-time query that failed (w7716): at most once every 10 minutes. */
+  let queryFailLogged = -Infinity;
   /**
    * The slot's live leases (player_slots.py live_leases: a lease whose pid is gone is dead; w6549: so is one whose pid now
    * names a process started after the lease was written). Reads only.
@@ -337,7 +350,12 @@ export function playersRpcHandlers(
     let born: Map<number, number>;
     try {
       born = await d.startedAt(out.filter((l) => written.has(l.file)).map((l) => l.pid));
-    } catch {
+    } catch (e) {
+      // w7716: a stalled WMI shows here, where a slow query matters, not in a unit test's time.
+      if (now() - queryFailLogged > 10 * 60_000) {
+        queryFailLogged = now();
+        d.log(`players broker: the start-time query failed, so every lease with a live pid counts (w6549, w7716): ${(e as Error).message}`);
+      }
       return out; // the OS would not say: every lease counts, as before w6549
     }
     return out.filter((l) => {

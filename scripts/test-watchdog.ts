@@ -8,7 +8,7 @@
  *
  * It sets FF_TEST_INFLIGHT for the reporter when the caller has not.
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -85,16 +85,63 @@ export function inflightLines(tests: InflightTest[], now: number, live?: (f: Inf
   return out;
 }
 
-function listProcs(): Proc[] {
-  if (process.platform === 'win32') {
-    const json = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | Select-Object @{n="pid";e={$_.ProcessId}},@{n="ppid";e={$_.ParentProcessId}},@{n="cmd";e={if ($_.CommandLine) { $_.CommandLine } else { $_.Name }}} | ConvertTo-Json -Compress'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60_000, windowsHide: true });
-    return ([] as Proc[]).concat(JSON.parse(json));
+/**
+ * How long the process list may take at the deadline (w7716). Windows lists through WMI, which on a loaded runner once did
+ * not answer for over 40 s (run 46894100435, shard 4/4): the same stall timed out machine/playersBroker.test.ts's
+ * start-time query at 30 s, and held this list, then bounded at 60 s, past the hung-run test's own time for the run. Each
+ * second spent waiting for it keeps a hung run going.
+ */
+export const LIST_TIMEOUT_MS = 10_000;
+/**
+ * From the deadline, how long the watchdog may take to name what hung and end the run: the list, then taskkill, which may
+ * walk the tree through WMI too. Past it the run is ended without them and the watchdog exits 124 all the same. A program
+ * stuck in a WMI call can outlive its kill by minutes (server/probeGuard.ts), so its answer is not waited for.
+ */
+export const GRACE_MS = 20_000;
+
+/** On Windows, past GRACE_MS: how long the tree's taskkill gets before the runner itself is killed. */
+export const GRACE_KILL_MS = 2_000;
+
+/**
+ * The command that lists every process. For the stall test only: FF_WATCHDOG_LIST_CMD (a JSON array) replaces it, and
+ * FF_WATCHDOG_LIST_TIMEOUT_MS its time, so a list can still be unanswered at GRACE_MS on Windows too, where a timeout
+ * ends a plain program at once but not a PowerShell stuck in WMI.
+ */
+function listCommand(): string[] {
+  const own = process.env.FF_WATCHDOG_LIST_CMD;
+  if (own) {
+    const cmd: unknown = JSON.parse(own);
+    if (!Array.isArray(cmd) || !cmd.length || !cmd.every((a) => typeof a === 'string')) throw new Error('FF_WATCHDOG_LIST_CMD is not a JSON array of strings');
+    return cmd as string[];
   }
-  return execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  return process.platform === 'win32'
+    ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | Select-Object @{n="pid";e={$_.ProcessId}},@{n="ppid";e={$_.ParentProcessId}},@{n="cmd";e={if ($_.CommandLine) { $_.CommandLine } else { $_.Name }}} | ConvertTo-Json -Compress']
+    : ['ps', '-A', '-o', 'pid=,ppid=,args='];
+}
+
+/** listCommand()'s answer: ConvertTo-Json's array (or one object) on Windows, ps lines elsewhere. */
+export function parseProcs(out: string, platform: NodeJS.Platform = process.platform): Proc[] {
+  if (platform === 'win32') return ([] as Proc[]).concat(JSON.parse(out));
+  return out
     .split('\n')
     .map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l))
     .filter((m) => m !== null)
     .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), cmd: m[3] }));
+}
+
+/** Every process, asynchronously so the grace timer still runs while the list waits. */
+function listProcs([cmd, ...args]: string[]): Promise<Proc[]> {
+  const timeout = Number(process.env.FF_WATCHDOG_LIST_TIMEOUT_MS) || LIST_TIMEOUT_MS;
+  return new Promise((resolve, reject) =>
+    execFile(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, windowsHide: true }, (err, stdout) => {
+      if (err) return reject(err.killed ? new Error(`it did not answer in ${timeout / 1000} s`) : err);
+      try {
+        resolve(parseProcs(stdout));
+      } catch (e) {
+        reject(e as Error);
+      }
+    }),
+  );
 }
 
 function readInflight(file: string): InflightTest[] {
@@ -105,10 +152,14 @@ function readInflight(file: string): InflightTest[] {
   }
 }
 
+/** End the run's whole tree: taskkill /T on Windows (it answers when done, or never: GRACE_MS covers that), its process group elsewhere. */
 function endTree(pid: number) {
+  if (process.platform === 'win32') {
+    execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { timeout: GRACE_MS, windowsHide: true }, () => {});
+    return;
+  }
   try {
-    if (process.platform === 'win32') execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 60_000, windowsHide: true });
-    else process.kill(-pid, 'SIGKILL');
+    process.kill(-pid, 'SIGKILL');
   } catch {
     // gone already
   }
@@ -123,6 +174,14 @@ async function main(argv: string[]) {
     console.error('usage: node scripts/test-watchdog.ts --minutes <n> -- <command> [args...]');
     return 2;
   }
+  // Read before the run starts: a bad FF_WATCHDOG_LIST_CMD fails here, not at the deadline with the run still going.
+  let listCmd: string[];
+  try {
+    listCmd = listCommand();
+  } catch (e) {
+    console.error(`test-watchdog: ${(e as Error).message}`);
+    return 2;
+  }
   // w6476: a folder made here for the reporter's file goes when the run ends (one was left in the temp folder per run).
   const own = process.env.FF_TEST_INFLIGHT ? undefined : fs.mkdtempSync(path.join(os.tmpdir(), 'ff-inflight-'));
   const inflight = process.env.FF_TEST_INFLIGHT || path.join(own!, 'inflight.json');
@@ -130,25 +189,67 @@ async function main(argv: string[]) {
   // Its own process group on a Mac or Linux, so the whole tree can be ended; Windows ends a tree by its parent links.
   const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env: { ...process.env, FF_TEST_INFLIGHT: inflight }, detached: process.platform !== 'win32' });
   let hung = false;
-  const timer = setTimeout(() => {
-    hung = true;
-    const now = Date.now();
-    let procs: Proc[] | undefined;
-    let noList = '';
-    try {
-      procs = descendants(listProcs(), child.pid!);
-    } catch (e) {
-      noList = `(no process list: ${(e as Error).message})`;
-    }
+  let hungAt = 0;
+  let atDeadline: InflightTest[] = [];
+  let said = false;
+  let grace: NodeJS.Timeout | undefined;
+  let ended: (code: number) => void = () => {};
+  // What hung, said once: the tests in flight at the deadline (read then, so their ages are as of it), with the processes
+  // under the run when the list answered in time, else with why not.
+  const say = (at: number, procs: Proc[] | undefined, noList: string, head?: string) => {
+    if (said) return;
+    said = true;
     const live = procs && ((f: InflightTest) => procs.some((p) => runsFile(p.cmd, f)));
-    const lines = [`WATCHDOG: the run is still going after ${Math.round((now - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(readInflight(inflight), now, live).map((l) => `  ${l}`)];
+    const lines = [head ?? `WATCHDOG: the run is still going after ${Math.round((at - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(atDeadline, at, live).map((l) => `  ${l}`)];
     if (procs) lines.push('Processes under it:', ...procs.map((p) => `  ${p.pid} (parent ${p.ppid}) ${p.cmd.length > 400 ? `${p.cmd.slice(0, 200)} … ${p.cmd.slice(-200)}` : p.cmd}`));
     else lines.push(noList);
     console.error(lines.join('\n'));
     if (process.env.GITHUB_ACTIONS) console.log(`::error title=Test run hung::${lines.slice(0, 12).join('%0A')}`);
-    endTree(child.pid!);
+  };
+  const timer = setTimeout(() => {
+    hung = true;
+    const at = (hungAt = Date.now());
+    atDeadline = readInflight(inflight);
+    // w7716: the list and taskkill can each wait on a stalled WMI. Past GRACE_MS the run is ended without them.
+    grace = setTimeout(() => {
+      say(at, undefined, `(no process list: it did not answer in ${GRACE_MS / 1000} s)`);
+      console.error(`WATCHDOG: the run was not ended ${GRACE_MS / 1000} s after its deadline; it is ended now, without waiting on the process list (w7716)`);
+      const end = () => {
+        try {
+          if (process.platform === 'win32') child.kill('SIGKILL');
+          else process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          // gone already
+        }
+        ended(124);
+      };
+      if (process.platform !== 'win32') return end();
+      // taskkill /T for the rest of the tree (a grandchild started through cmd or PowerShell is in no job of ours),
+      // detached so it outlives this exit and is not waited for: it may itself wait on WMI. The runner is killed only
+      // GRACE_KILL_MS later, as taskkill finds the tree by its root and a dead root would leave it nothing to walk.
+      try {
+        spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      } catch {
+        // could not start: the runner is still ended below
+      }
+      setTimeout(end, GRACE_KILL_MS);
+    }, GRACE_MS);
+    void listProcs(listCmd).then(
+      (all) => {
+        say(at, descendants(all, child.pid!), '');
+        endTree(child.pid!);
+      },
+      (e: Error) => {
+        say(at, undefined, `(no process list: ${e.message.split('\n')[0]})`);
+        endTree(child.pid!);
+      },
+    ).catch((e: Error) => {
+      console.error(`test-watchdog: ${e.message}`);
+      endTree(child.pid!);
+    });
   }, minutes * 60_000);
   const code = await new Promise<number>((resolve) => {
+    ended = resolve;
     child.on('error', (e) => {
       console.error(`could not start ${cmd[0]}: ${e.message}`);
       resolve(127);
@@ -156,10 +257,33 @@ async function main(argv: string[]) {
     child.on('exit', (c, sig) => resolve(c ?? (sig ? 128 : 1)));
   });
   clearTimeout(timer);
-  if (own) fs.rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  clearTimeout(grace);
+  // The run ended by itself after its deadline but before the list answered: still say what was running (w7716).
+  if (hung)
+    say(
+      hungAt,
+      undefined,
+      '(no process list: the run ended before it answered)',
+      `WATCHDOG: the run outlived its deadline (${minutes} min) and ended by itself ${Math.round((Date.now() - hungAt) / 1000)} s later, before the process list answered. Tests running at the deadline:`,
+    );
+  try {
+    if (own) fs.rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (e) {
+    console.error(`test-watchdog: could not remove ${own}: ${(e as Error).message}`);
+  }
   return hung ? 124 : code;
 }
 
 if (import.meta.filename === process.argv[1] || path.resolve(process.argv[1] ?? '') === import.meta.filename) {
-  process.exitCode = await main(process.argv.slice(2));
+  const code = await main(process.argv.slice(2));
+  // A list or taskkill still stuck in WMI would keep the event loop alive: the run is over, so exit now (w7716).
+  // stderr is written asynchronously to a pipe on a Mac or Linux: exit once it has drained, or after 2 s at most.
+  process.exitCode = code;
+  if (code === 124) {
+    let left = 2;
+    const done = () => --left === 0 && process.exit(code);
+    process.stderr.write('', done);
+    process.stdout.write('', done);
+    setTimeout(() => process.exit(code), 2000).unref();
+  }
 }
