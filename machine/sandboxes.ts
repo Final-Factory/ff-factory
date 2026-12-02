@@ -24,6 +24,7 @@ import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type Tr
 import { checkArray, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
 import { armScriptReimport } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
+import { StoreFetcher } from './storeFetch.ts';
 import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
 import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
@@ -134,6 +135,11 @@ export interface PoolOptions {
   onChange(): void;
   /** w5614: the store lock holds (machine/storeLock.ts): new sandboxes are slot repos even with slot_repos off. */
   storeLocked?: () => boolean;
+  /**
+   * w7744: how often the main clone fetches origin by itself (machine/storeFetch.ts), ms; unset or 0: never (tests). Slot
+   * repos' fetches no longer move the store's refs, so without it the store is fetched only when a sandbox is made.
+   */
+  storeFetchMs?: number;
   /** w7100: what a save's or a record's pin warning does here (server/checkoutPin.ts), from the portal's checkoutPin setting; unset "warn". */
   checkoutPin?: () => CheckoutPinMode;
   /** For the orchestrator: an editor restarted or given up on, the disk guard, an idle editor stopped. */
@@ -518,6 +524,8 @@ export class SandboxPool {
   /** When a conversion at a placement last failed or timed out, per sandbox: placements skip it for CONVERT_BACKOFF_MS (w6086, finding 1). */
   private readonly convertFailedAt = new Map<string, number>();
   private ticking = false;
+  /** w7744: the main clone's own fetch of origin (machine/storeFetch.ts); made at the first tick of a pool with settings. */
+  private storeFetcher?: StoreFetcher;
 
   constructor(o: PoolOptions, d: PoolDeps) {
     this.o = o;
@@ -1731,6 +1739,12 @@ export class SandboxPool {
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
+    // w7744 (w7748's review): first and on its own, so a step below that throws never skips or starves the store's fetch.
+    try {
+      this.fetchStore();
+    } catch (e) {
+      this.o.onEvent({ text: `main clone: the store fetch could not start: ${(e as Error).message}` });
+    }
     try {
       await this.look();
       this.remakeGone();
@@ -1742,6 +1756,30 @@ export class SandboxPool {
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * w7744: start the main clone's fetch of origin when it is due (every storeFetchMs); it runs on behind the tick, under the
+   * main clone's lock, and warns when it fails. Only a machine with a sandbox pool and a main clone on disk.
+   */
+  private fetchStore() {
+    const every = this.o.storeFetchMs ?? 0;
+    if (!(every > 0) || !this.settings || !fs.existsSync(this.o.repoPath)) return;
+    this.storeFetcher ??= new StoreFetcher({
+      git: (args, opts) => this.d.git(args, opts),
+      lock: withBaseRepoLock,
+      now: () => this.d.now(),
+      everyMs: every,
+      log: (line) => this.o.log?.(line),
+      warn: (text) => this.o.onEvent({ text }),
+    });
+    // maybeRun never rejects (its log and warn are guarded); the catch keeps any slip from being an unhandled rejection.
+    void this.storeFetcher.maybeRun()?.catch(() => undefined);
+  }
+
+  /** w7744: the store fetch's timer, for tests. */
+  get storeFetch(): StoreFetcher | undefined {
+    return this.storeFetcher;
   }
 
   private async look() {
