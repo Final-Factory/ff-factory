@@ -139,7 +139,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
+import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -1027,7 +1027,7 @@ export class Daemon {
   private lastSlotTick = 0;
   private lastStats?: { stats: HostStats; at: number };
   /** w6411: CI jobs running on this machine's runners, as the Unity slots' last process listing counted them. */
-  private ciJobsSeen?: { n: number; at: number };
+  private ciJobsSeen?: { n: number; parked?: number; at: number };
   /**
    * w6411: the commit-charge check before an editor start and a unity-slot grant (machine/commitCharge.ts). Warn-only:
    * it logs what it would refuse. The pool's commitCheck "off" (add_machine commit_check) turns it off.
@@ -1035,6 +1035,7 @@ export class Daemon {
   private readonly commitCheck = new CommitCheck({
     read: () => commitNow(),
     ciJobs: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.n : undefined),
+    ciParked: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.parked : undefined),
     mode: () => this.currentPool()?.commitCheck ?? 'warn',
     log: (line) => log(line),
   });
@@ -1259,7 +1260,10 @@ export class Daemon {
         const procs = await pd.procs();
         // w6411: the same listing counts the CI jobs the commit check reserves room for (runner workers, as the bench drain
         // does); a bug in the count never fails the listing (w6414)
-        warnOnly('counting CI jobs', () => void (this.ciJobsSeen = { n: runnerCensus(procs).workers.length, at: Date.now() }), log);
+        warnOnly('counting CI jobs', () => {
+          const c = runnerCensus(procs);
+          this.ciJobsSeen = { n: c.workers.length, parked: c.workers.length - runningJobs(c).length, at: Date.now() };
+        }, log);
         return procs;
       },
       alive: isAlive,
@@ -1841,7 +1845,7 @@ export class Daemon {
       },
       setWeights: async (unit, cpu, io) => void (await userctl(['set-property', '--runtime', unit, `CPUWeight=${cpu}`, `IOWeight=${io}`])),
       ...linuxReads,
-      census: async () => runnerCensus(await pd.procs()),
+      census: async () => runningCensus(runnerCensus(await pd.procs())), // w7719: a parked job runs nothing
       log: (line) => log(line),
     });
     // w6599: the worker read log (machine/readLog.ts): what workers open outside the work folder, logged, never refused
@@ -1862,7 +1866,7 @@ export class Daemon {
     this.winCiFirst = new WinCiFirst({
       settings: real && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
       procs: () => pd.procs(),
-      census: (procs) => runnerCensus(procs),
+      census: (procs) => runningCensus(runnerCensus(procs)), // w7719: a parked job runs nothing
       // the host writes its own start to its record (agentHost.ts), so a pid Windows gave to another process started later
       hosts: () => [...this.hostSessions].filter(([, h]) => h.live && h.hostPid).map(([session, h]) => ({ session, pid: h.hostPid!, startedAt: hostStartedAt(h.dir) })),
       priorityOf: (pid) => priorityOf(pid),

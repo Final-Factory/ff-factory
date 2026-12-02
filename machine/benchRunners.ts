@@ -42,8 +42,30 @@ const flat = (p: string) => p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/
 
 export interface RunnerCensus {
   listeners: { pid: number; root: string; busy: boolean }[];
-  workers: { pid: number; root: string }[];
+  /**
+   * Every job a runner holds. w7719: `parked` when its job-started hook waits in the game repo's `bench_queue.py ci-park`
+   * (w3336): the job runs nothing until no granted exclusive ticket is left, yet its listener holds it (busy, never paused).
+   */
+  workers: { pid: number; root: string; parked?: boolean }[];
   leftovers: { pid: number; root: string; cmd: string }[];
+}
+
+/** w7719: a job's ci-park hook (the game repo's scripts/bench/ci_runner_hook.sh runs `bench_queue.py ci-park`; its _CI_PARK_RE). */
+export const CI_PARK_RE = /bench_queue\.py["']?\s+ci-park(?:\s|$)/;
+
+/**
+ * w7719: the jobs that run now: a parked one (CI_PARK_RE) runs nothing. On LothDesktop on 2026-12-02 the daemon said
+ * "2 CI jobs running" during w7664's exclusive turn (t00001293, 14:35:53-14:38:09Z) while both jobs (143403565994 on
+ * ffu-lothdesktop-2, 143409272357 on ffu-lothdesktop-1) sat in their "Set up runner" step, the hook, from 14:18:06 and
+ * 14:31:41 until 14:59:4x: the worker blamed CI for its frame-time swing.
+ */
+export function runningJobs(c: Pick<RunnerCensus, 'workers'>): RunnerCensus['workers'] {
+  return c.workers.filter((w) => !w.parked);
+}
+
+/** The census with only the running jobs as workers (runningJobs): for what lowers or counts work beside a running job. */
+export function runningCensus(c: RunnerCensus): RunnerCensus {
+  return { ...c, workers: runningJobs(c) };
 }
 
 /**
@@ -61,6 +83,9 @@ export function runnerCensus(procs: Proc[], own?: number): RunnerCensus {
     if (m[2].toLowerCase() === 'listener') listeners.push({ pid: p.pid, root, busy: false });
     else if (!(own && descendsFrom(own, p.pid, procs))) workers.push({ pid: p.pid, root });
   }
+  // w7719: a worker with a ci-park hook below it is parked
+  const parking = procs.filter((p) => CI_PARK_RE.test(p.cmd));
+  for (const w of workers) if (parking.some((p) => descendsFrom(p.pid, w.pid, procs))) w.parked = true;
   for (const l of listeners) l.busy = workers.some((w) => descendsFrom(w.pid, l.pid, procs));
   const roots = [...new Set([...listeners, ...workers].map((r) => r.root))].sort((a, b) => b.length - a.length);
   const leftovers: RunnerCensus['leftovers'] = [];
@@ -240,6 +265,8 @@ export class BenchRunners {
   private heldSaid = new Map<number, string>();
   /** w6837: runner roots whose stale hook copy was warned about this ticket. */
   private hookSaid = new Set<string>();
+  /** w7719: the running and parked jobs last said for this ticket. */
+  private jobsSaid = '';
 
   constructor(d: BenchRunnersDeps) {
     this.d = d;
@@ -286,6 +313,7 @@ export class BenchRunners {
       }
       this.st = { paused: [], ended: [] };
       this.heldSaid.clear();
+      this.jobsSaid = '';
       this.save();
       return;
     }
@@ -295,10 +323,23 @@ export class BenchRunners {
       this.d.log(`bench runners: ${h.ticket} granted: pausing this machine's idle CI runners and ending CI leftovers until it ends (w3112)`);
       this.st = { ticket: h.ticket, paused: this.st.paused, ended: [] };
       this.hookSaid.clear();
+      this.jobsSaid = '';
       changed = true;
     }
     let procs = await this.d.procs();
     let c = runnerCensus(procs, h.ownerPid);
+    // w7719: what CI holds here during the turn, one line each time it changes, a running job and a parked one apart (a
+    // count of both read "2 CI jobs running" while both waited in the hook)
+    const run = runningJobs(c);
+    const park = c.workers.filter((w) => w.parked);
+    const jobs = `${run.map((w) => w.pid).join(',')}|${park.map((w) => w.pid).join(',')}`;
+    if (jobs !== this.jobsSaid) {
+      this.jobsSaid = jobs;
+      const names = (ws: RunnerCensus['workers']) => ws.map((w) => `${w.root.split('/').pop()} worker ${w.pid}`).join(', ');
+      this.d.log(
+        `bench runners: ${h.ticket}: CI jobs here: ${run.length} running${run.length ? ` (${names(run)})` : ''}, ${park.length} parked by the ci-park hook${park.length ? ` (${names(park)}): a parked job runs nothing until no granted exclusive ticket is left` : ''} (w7719)`,
+      );
+    }
     if (this.d.hook) {
       for (const l of c.listeners) {
         if (this.hookSaid.has(l.root) || this.d.opsRunner?.(l.root)) continue;
