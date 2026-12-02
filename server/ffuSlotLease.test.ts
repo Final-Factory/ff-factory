@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import {
   FFU_BROKER_MAX_WAIT_MIN,
   FFU_BROKER_SLACK_MS,
@@ -13,6 +14,9 @@ import {
   FFU_BROKER_LOCK_BUSY,
   abortableSleep,
   killProcessTree,
+  armRunWatchdog,
+  FFU_RUN_LIMIT_VAR,
+  FFU_RUN_LIMIT_MARGIN_MS,
   brokeredDeadlineMs,
   brokeredTake,
   ffuSlotRpcHandler,
@@ -474,6 +478,24 @@ test('review w7747 A, w7766 1: a take that finishes after its caller hung up giv
   assert.equal(kept.code, 0);
   assert.equal(kept.slot, 'slot3');
   assert.match(kept.say, /slot3 stays its own/);
+  // Review w7796 1: a release that is refused (a swept slot came back with its changes) leaves the slot the worker's:
+  // answered 0 with it and seeded, never "given back".
+  const ac3 = new AbortController();
+  const v = handlerProbe({
+    run: async (r) => {
+      v.seen.runs.push({ argv: r.argv, session: r.session });
+      if (r.argv[0] === 'release') return { code: 3, say: 'ffu-slot: slot3 has uncommitted changes; commit or stash them first\n' };
+      ac3.abort();
+      return { code: 0, slot: 'slot3', say: '' };
+    },
+  });
+  const refused = (await v.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'take', wait: 5 }, ac3.signal)) as { code: number; slot?: string; say: string };
+  assert.deepEqual(v.seen.runs.map((r) => r.argv), [['take'], ['release', '--slot', 'slot3']]);
+  assert.equal(refused.code, 0);
+  assert.equal(refused.slot, 'slot3');
+  assert.match(refused.say, /slot3 stays its own, as its release was refused \(slot3 has uncommitted changes/);
+  assert.doesNotMatch(refused.say, /given back/);
+  assert.deepEqual(v.seen.seeded, ['slot3'], 'a slot that stays the worker\'s is seeded');
 });
 
 test('review w7786 2: a busy lock\'s 5 reaches no worker, for a release and a sweep too', async () => {
@@ -594,6 +616,49 @@ test('review w7766 1: a run past its limit is killed with what it started (a git
   const until = Date.now() + 10_000;
   while (alive() && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
   assert.equal(alive(), false, 'the run\'s own child went with it');
+});
+
+test('review w7796 2: a run the daemon no longer stops (a Mac daemon restart) ends at its own limit, with what it started', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  const dir = tmp(t, 'rvW');
+  const kidFile = path.join(dir, 'kid.pid');
+  const script = path.join(dir, 'tree.mjs');
+  const lib = pathToFileURL(path.join(import.meta.dirname, '..', 'machine', 'ffuSlots.ts')).href;
+  // As ffu-slot's entry: the watchdog armed, then a child (as git) and a run that holds the loop (ffuSlotMain is synchronous).
+  fs.writeFileSync(script, `import { spawn } from 'node:child_process'; import fs from 'node:fs'; import { armRunWatchdog } from ${JSON.stringify(lib)};\nif (!armRunWatchdog()) process.exit(9);\nconst k = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 90_000)'], { stdio: 'ignore' });\nfs.writeFileSync(${JSON.stringify(kidFile)}, String(k.pid));\nAtomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);\n`);
+  let kid = 0;
+  t.after(() => {
+    try {
+      if (kid) process.kill(kid, 'SIGKILL');
+    } catch {
+      // gone, as it should be
+    }
+  });
+  const t0 = Date.now();
+  // The daemon's own kill does nothing here (as when the daemon is gone); only the run's watchdog can end it.
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, timeoutMs: 60_000, runLimitMs: 2_000, killTree: async () => undefined });
+  kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  assert.notEqual(a.code, 0);
+  assert.notEqual(a.code, 9, 'the watchdog was armed');
+  assert.ok(Date.now() - t0 < 20_000, `ended by its own limit, not the 60 s run (${Date.now() - t0} ms)`);
+  const alive = () => {
+    try {
+      process.kill(kid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const until = Date.now() + 10_000;
+  while (alive() && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(alive(), false, "the run's own child went with it");
+});
+
+test('review w7796 2: the watchdog is armed only for the daemon\'s run, with a limit, off Windows; the daemon sets the limit a minute past its own', () => {
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'on', [FFU_RUN_LIMIT_VAR]: '1000' }, 'darwin'), 0);
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'run' }, 'linux'), 0);
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'run', [FFU_RUN_LIMIT_VAR]: 'x' }, 'linux'), 0);
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'run', [FFU_RUN_LIMIT_VAR]: '1000' }, 'win32'), 0);
+  assert.equal(FFU_RUN_LIMIT_MARGIN_MS, 60_000);
 });
 
 test('review w7747 D: rpcCallLong reads an answer with no JSON, or one that breaks off, as asked (no fallback) and leaves no timer behind', async (t) => {
