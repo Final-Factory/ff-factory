@@ -35,7 +35,8 @@ import { ghRunner } from './githubTokens.ts';
 import { autoApproveProblem, capProblem, cleanBlock, cleanLine, intakeSettings } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
 import { isOpen } from './work.ts';
-import type { WorkItem, WorkSource, WorkTriage } from '../shared/types.ts';
+import { OPS_PEOPLE } from './opsWorker.ts';
+import type { Requester, WorkItem, WorkSource, WorkTriage } from '../shared/types.ts';
 
 const EVERY_MS = 3 * 60_000;
 /** The job whose log holds the verdict. */
@@ -499,8 +500,8 @@ interface Persisted {
 export interface MasterBatchDeps {
   cfg: Pick<Config, 'dataDir' | 'masterBatch' | 'intake' | 'providers'>;
   store: Pick<Store, 'work'>;
-  identity: Pick<Identity, 'systemPayer'>;
-  orchestrators: Pick<Orchestrators, 'fileIntake' | 'tellMasterBatch'>;
+  identity: Pick<Identity, 'systemPayer' | 'requester'>;
+  orchestrators: Pick<Orchestrators, 'fileIntake' | 'tellMasterBatch' | 'toPeople'>;
   /** The GitHub reads; default gh on the system payer's token. */
   gh?: MasterBatchGh;
   now?: () => number;
@@ -658,6 +659,8 @@ export class MasterBatchWatch {
         looks.push({ run, read: false });
       }
     }
+    const laterGreen = (run: BatchRun) =>
+      finished.some((r) => r.conclusion === 'success' && !this.data.skipped.includes(String(r.id)) && Date.parse(r.createdAt) > Date.parse(run.createdAt));
     for (const { run, v, read } of looks) {
       if (!read) continue;
       if (run.conclusion === 'success') {
@@ -671,6 +674,10 @@ export class MasterBatchWatch {
       }
       if (!v) {
         console.warn(`master batch: run ${run.id} failed with no ${JOB_NAME} verdict line in its log: ${run.url}`);
+        // A red batch that names nothing still leaves master red (w7754, as ffu's post-merge watch does for a culprit job
+        // with no verdict): run 45331613110 failed in 10 minutes, its log is gone, and nobody heard of it. The ops people
+        // are told once, unless a later batch passed (it holds this tip's merges, so the cause is fixed by now).
+        if (!laterGreen(run)) this.toOps(branch, run, `its batch failed and printed no ${JOB_NAME} verdict line (a setup step, the runner or the editor before the suite), so no culprit is named and nothing is filed. Read the run and fix what it shows; a re-run to clear it is not a fix.`, did);
         this.markSeen(run);
         this.save();
         continue;
@@ -684,7 +691,7 @@ export class MasterBatchWatch {
       }
       // A later run that passed contains this tip's merges, so whatever broke it is fixed or reverted by now. A run whose
       // batch job was skipped tested nothing here, and its tip may still hold the culprit.
-      if (finished.some((r) => r.conclusion === 'success' && !this.data.skipped.includes(String(r.id)) && Date.parse(r.createdAt) > Date.parse(run.createdAt))) {
+      if (laterGreen(run)) {
         console.log(`master batch: run ${run.id} was ${v.verdict === 'hung' ? 'hung' : 'red'}, but a later run passed; nothing filed`);
         did.push(`run ${run.id}: ${v.verdict === 'hung' ? 'hung' : 'red'}, superseded by a later green run`);
         this.markSeen(run);
@@ -694,6 +701,16 @@ export class MasterBatchWatch {
       if (await this.fileRun(s, branch, run, v, did)) this.markSeen(run);
       this.save();
     }
+  }
+
+  /** The ops people (OPS_PEOPLE, else the system payer): their orchestrators hear that a person must look (as ffuPostMerge.ts). */
+  private toOps(branch: string, run: BatchRun, what: string, did: string[]) {
+    const people = OPS_PEOPLE.map((id) => this.d.identity.requester(id)).filter((r): r is Requester => !!r);
+    const to = people.length ? people : [this.d.identity.systemPayer()];
+    const text = `[master batch] A person must look: ${branch} run ${run.id} (${run.sha.slice(0, 10)}): ${what} Run: ${run.url}`;
+    console.warn(`master batch: ${text}`);
+    this.d.orchestrators.toPeople(to, text);
+    did.push(`run ${run.id}: no verdict, told ${to.map((r) => r.userId).join(', ')}`);
   }
 
   /** Files what a red run asks for. False when something could not be filed yet (a cap): the run is looked at again. */
