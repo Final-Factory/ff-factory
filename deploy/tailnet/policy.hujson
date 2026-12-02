@@ -1,0 +1,182 @@
+// FF Factory's least-access tailnet policy (w7721, for lothsahn; w5450 findings 6, 9 and 10).
+//
+// Stage B of deploy/tailnet/README.md: paste it whole into the admin console's JSON editor (Access controls) only
+// after stage A (stage-a-tags.hujson) is saved and every machine shows its tags in Machines. Before you paste,
+// replace every REPLACE (three logins on the Users page, two device addresses on the Machines page); the console
+// refuses the file while one is left. They are left out because this repository is public.
+//
+// Roles:
+//   tag:fff-portal          the portal VM "fff" (FF Factory's portal and the ops worker inside it)
+//   tag:fff-worker          the worker machines: beast, Loth2800 (lothdesktop), m3, m5, biscuit, LothLaptop, DESKTOP-COOSEGO
+//   tag:fff-desk            the workers a person also sits at (Loth2800, LothLaptop, DESKTOP-COOSEGO): they keep a
+//                           person's reach to the other workers and the portal
+//   tag:fff-instances       the machine that runs the instance portals (beast: Light Tree 8891, Lens 8892)
+//   tag:fff-instance-worker a machine whose daemon works for an instance portal only (Cassidy's PC, a Lens Scout worker)
+//   group:fff-admins        the owners' logins; their own (untagged) devices reach every machine and the portal
+//   group:fff-guests        people who use an instance portal (Cassidy)
+// Every flow below names its source in deploy/tailnet/README.md, "The flows".
+{
+	"groups": {
+		"group:fff-admins": ["ben@REPLACE", "lothsahn@REPLACE"],
+		"group:fff-guests": ["cassidy@REPLACE"],
+	},
+
+	"tagOwners": {
+		"tag:fff-portal":          ["autogroup:admin"],
+		"tag:fff-worker":          ["autogroup:admin"],
+		"tag:fff-desk":            ["autogroup:admin"],
+		"tag:fff-instances":       ["autogroup:admin"],
+		"tag:fff-instance-worker": ["autogroup:admin"],
+	},
+
+	// Tailnet addresses (IPv4), used by the tests below to name one device. Rules go by tag and login, never by
+	// these, so a device's IPv6 address is covered too. People's own devices are REPLACE: fill them in from Machines.
+	"hosts": {
+		"fff":             "100.124.172.97",
+		"beast":           "100.86.157.116",
+		"lothdesktop":     "100.74.97.12",
+		"m3":              "100.104.235.48",
+		"m5":              "100.80.111.95",
+		"biscuit":         "100.98.100.42",
+		"lothlaptop":      "100.116.130.37",
+		"desktop-coosego": "100.89.5.45",
+		"ben-laptop":      "REPLACE",
+		"cassidy-pc":      "REPLACE",
+	},
+
+	"grants": [
+		// F1. Each daemon dials the portal: the link wss://fff.<tailnet>.ts.net/machine (live view, attachments, updates
+		// over the link), and a new PC's /join. HTTPS through tailscale serve, nothing else.
+		{"src": ["tag:fff-worker"], "dst": ["tag:fff-portal"], "ip": ["tcp:443"]},
+
+		// F2. People: the dashboard and /mcp on 443, ssh into the VM on 22 (the VM's own firewall takes 22 from the
+		// tailnet only).
+		{"src": ["group:fff-admins", "tag:fff-desk"], "dst": ["tag:fff-portal"], "ip": ["tcp:443", "tcp:22"]},
+
+		// F3. The portal and its ops worker ssh into the workers (deploys of pre-w1596 daemons, diagnosis, installer
+		// reruns), and send backups to beast over sftp. Nothing else.
+		{"src": ["tag:fff-portal"], "dst": ["tag:fff-worker"], "ip": ["tcp:22"]},
+
+		// F4. Worker to worker: ssh for cross-machine audits and nightly gates; game players and editors (Unity
+		// Transport, default 7777; the cross-machine railgun audit's 7863; nightly labs 7890-7995 plus lane stride,
+		// and pair_relay's HTTP on its port); ffu-server (7777-7778 on biscuit's shared worlds, --peer-listen 47100+k);
+		// ping (the nightly's remote peer pings the host, with no TCP fallback).
+		{"src": ["tag:fff-worker"], "dst": ["tag:fff-worker"], "ip": [
+			"tcp:22",
+			"tcp:7777-8099", "udp:7777-8099",
+			"tcp:47100-47199",
+			"icmp:*",
+		]},
+
+		// F5. Every worker's daemon and agents reach the instance portals on beast (8891 Light Tree, 8892 Lens; a new
+		// instance takes the next port), and beast's 443 (https://beast.<tailnet>.ts.net, the portal's rollback host).
+		{"src": ["tag:fff-worker"], "dst": ["tag:fff-instances"], "ip": ["tcp:443", "tcp:8890-8899"]},
+
+		// F6. The owners keep everything they use on the machines: ssh, Remote Desktop, Screen Sharing, the game and
+		// ffu worlds, the instance portals, ping. Their own devices also keep Cassidy's PC, which they could reach
+		// before; the desks do not get it (agents run on them, and no flow needs it: w7731).
+		{"src": ["group:fff-admins"], "dst": ["tag:fff-worker", "tag:fff-instance-worker"], "ip": ["*"]},
+		{"src": ["tag:fff-desk"], "dst": ["tag:fff-worker"], "ip": ["*"]},
+
+		// F7. Each person's own untagged devices reach each other, as before.
+		{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]},
+
+		// F8. A guest and an instance-only worker reach Lens on beast (8892, its daemon's link and the web page),
+		// nothing else. Not beast's 443: that is the main portal's rollback host (machine/portalPin.ts:25-27), not Lens.
+		{"src": ["group:fff-guests", "tag:fff-instance-worker"], "dst": ["tag:fff-instances"], "ip": ["tcp:8892"]},
+
+		// F9. Cassidy keeps her own PC from her other devices (tagging it takes it off her login), and the instance
+		// host may ssh into it the way the portal does into the workers (a guess kept open: README, open question 3).
+		{"src": ["group:fff-guests"], "dst": ["tag:fff-instance-worker"], "ip": ["*"]},
+		{"src": ["tag:fff-instances"], "dst": ["tag:fff-instance-worker"], "ip": ["tcp:22"]},
+
+		// Not granted (was allowed by the member-to-member grant): workers to people's devices, workers to the portal
+		// on anything but 443, workers to each other on any other port, guests to anything but Lens and their own PC.
+		// Funnel needs no grant (deploy/vm/RUNBOOK.md section 1, w1420): do not add tag:ingress.
+	],
+
+	// Tailscale SSH: unchanged from the policy in place (no machine of FF Factory runs it; OpenSSH is what F2, F3, F4
+	// and F6 carry).
+	"ssh": [
+		{
+			"action": "check",
+			"src":    ["autogroup:member"],
+			"dst":    ["autogroup:self"],
+			"users":  ["autogroup:nonroot", "root"],
+		},
+	],
+
+	"nodeAttrs": [
+		{"target": ["tag:fff-portal"], "attr": ["funnel"]},
+	],
+
+	// The console runs these on every save and refuses a policy that fails one. Accept lines prove each flow still
+	// works; deny lines prove what was closed. The "Stage A guard" lines start from a named machine; whether the
+	// console checks such a line against that machine's tags is not documented, so check every tag by eye as well.
+	"tests": [
+		// F1 worker -> portal 443 only
+		{"src": "tag:fff-worker", "proto": "tcp", "accept": ["fff:443"], "deny": ["fff:22", "fff:8790", "fff:80"]},
+
+		// F2 people -> portal 443 and 22
+		{"src": "ben@REPLACE", "proto": "tcp", "accept": ["fff:443", "fff:22"], "deny": ["fff:8790"]},
+		{"src": "lothsahn@REPLACE", "proto": "tcp", "accept": ["fff:443", "fff:22"], "deny": ["fff:8790"]},
+		{"src": "tag:fff-desk", "proto": "tcp", "accept": ["fff:443", "fff:22"], "deny": ["fff:8790"]},
+
+		// F3 portal -> every worker on 22, nothing else, and never to people's devices
+		{"src": "tag:fff-portal", "proto": "tcp",
+			"accept": ["beast:22", "lothdesktop:22", "m3:22", "m5:22", "biscuit:22", "lothlaptop:22", "desktop-coosego:22"],
+			"deny":   ["beast:3389", "m5:5900", "biscuit:443", "beast:443", "biscuit:7778", "beast:8891", "lothdesktop:7950", "ben-laptop:22", "cassidy-pc:22"]},
+		{"src": "tag:fff-portal", "proto": "udp", "deny": ["biscuit:7777", "lothdesktop:7950"]},
+
+		// F4 worker <-> worker on the game, ffu and ssh ports only
+		{"src": "tag:fff-worker", "proto": "tcp",
+			"accept": ["biscuit:22", "biscuit:7777", "biscuit:7778", "beast:7863", "lothdesktop:7995", "m5:7890", "beast:8099", "m3:47100"],
+			"deny":   ["beast:3389", "m5:5900", "m3:445", "biscuit:8790", "beast:7776", "m5:8100", "biscuit:9000"]},
+		{"src": "tag:fff-worker", "proto": "udp",
+			"accept": ["m5:7777", "m3:7863", "beast:7950", "lothdesktop:7995", "m3:8099"],
+			"deny":   ["m5:5353", "beast:47100", "biscuit:8100"]},
+
+		// F5 worker -> instance portals on beast
+		{"src": "tag:fff-worker", "proto": "tcp", "accept": ["beast:443", "beast:8891", "beast:8892", "beast:8899"], "deny": ["beast:8900", "m5:443", "biscuit:443"]},
+
+		// workers no longer reach people's devices
+		{"src": "tag:fff-worker", "accept": [], "deny": ["ben-laptop:22", "ben-laptop:5900", "cassidy-pc:22", "cassidy-pc:7777"]},
+
+		// F6 owners -> workers and Cassidy's PC, everything; desks -> workers only
+		{"src": "ben@REPLACE", "proto": "tcp", "accept": ["beast:3389", "m5:5900", "m3:22", "biscuit:7778", "beast:8891", "cassidy-pc:3389"]},
+		{"src": "lothsahn@REPLACE", "proto": "tcp", "accept": ["beast:3389", "lothdesktop:3389", "m5:22", "biscuit:7778", "cassidy-pc:22"]},
+		{"src": "tag:fff-desk", "proto": "tcp", "accept": ["beast:3389", "m5:5900", "biscuit:22", "biscuit:7778", "beast:8892"],
+			"deny": ["cassidy-pc:22", "cassidy-pc:3389"]},
+
+		// F7 Ben's own devices; nobody else's devices reach them
+		{"src": "ben@REPLACE", "proto": "tcp", "accept": ["ben-laptop:22"]},
+		{"src": "lothsahn@REPLACE", "deny": ["ben-laptop:22", "ben-laptop:5900"]},
+
+		// F8 a guest: Lens only, plus her own PC (F9)
+		{"src": "cassidy@REPLACE", "proto": "tcp", "accept": ["beast:8892", "cassidy-pc:3389"],
+			"deny": ["beast:443", "beast:8891", "beast:22", "beast:3389", "m5:22", "biscuit:7778", "fff:443", "fff:22", "ben-laptop:22"]},
+
+		// F8 and F9 the instance-only worker: Lens on beast, nothing else; beast's ssh into it
+		{"src": "tag:fff-instance-worker", "proto": "tcp", "accept": ["beast:8892"],
+			"deny": ["beast:443", "beast:8891", "beast:22", "fff:443", "m5:22", "biscuit:7778", "ben-laptop:22"]},
+		{"src": "tag:fff-instances", "proto": "tcp", "accept": ["cassidy-pc:22"], "deny": ["cassidy-pc:3389"]},
+
+		// Stage A guard: each named worker is tagged (untagged, its owner's login would reach Ben's laptop).
+		{"src": "beast", "deny": ["ben-laptop:22"]},
+		{"src": "lothdesktop", "deny": ["ben-laptop:22"]},
+		{"src": "m3", "deny": ["ben-laptop:22"]},
+		{"src": "m5", "deny": ["ben-laptop:22"]},
+		{"src": "biscuit", "deny": ["ben-laptop:22"]},
+		{"src": "lothlaptop", "deny": ["ben-laptop:22", "fff:8790"]},
+		{"src": "desktop-coosego", "deny": ["ben-laptop:22", "fff:8790"]},
+	],
+
+	// Tailscale SSH: the rule above, checked the same way.
+	"sshTests": [
+		{"src": "ben@REPLACE", "dst": ["ben-laptop"], "check": ["root"]},
+		{"src": "lothsahn@REPLACE", "dst": ["ben-laptop"], "deny": ["root"]},
+		{"src": "cassidy@REPLACE", "dst": ["ben-laptop"], "deny": ["root"]},
+		{"src": "tag:fff-portal", "dst": ["ben-laptop"], "deny": ["root"]},
+		{"src": "tag:fff-worker", "dst": ["ben-laptop"], "deny": ["root"]},
+	],
+}

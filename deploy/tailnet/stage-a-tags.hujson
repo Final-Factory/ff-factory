@@ -1,0 +1,64 @@
+// Stage A of deploy/tailnet/README.md (w7721): the policy in place (deploy/vm/RUNBOOK.md section 1) plus the new tags,
+// each tagged device keeping exactly what it had as a member device. Saving it takes no device's access away; it
+// lets an admin put the tags on, and adds only the portal's ssh (22) to LothLaptop and DESKTOP-COOSEGO (Machines, the device, Edit ACL tags). Stage B (policy.hujson) then narrows.
+// Once a device is tagged, this file (not the policy saved before it) is the way back: a tagged device is no longer
+// a member device, so the old policy would cut it off (Tailscale KB 1068).
+//
+// Before you paste: compare it with the policy you saved to before-w7721.hujson. A rule the live policy has that this
+// file lacks goes in here too, so stage A takes nothing away.
+{
+	"tagOwners": {
+		"tag:fff-portal":    ["autogroup:admin"],
+		"tag:fff-worker":    ["autogroup:admin"],
+		"tag:fff-desk":      ["autogroup:admin"],
+		"tag:fff-instances": ["autogroup:admin"],
+		"tag:fff-instance-worker": ["autogroup:admin"],
+	},
+
+	"hosts": {
+		"fff":             "100.124.172.97",
+		"beast":           "100.86.157.116",
+		"lothdesktop":     "100.74.97.12",
+		"m3":              "100.104.235.48",
+		"m5":              "100.80.111.95",
+		"biscuit":         "100.98.100.42",
+		"lothlaptop":      "100.116.130.37",
+		"desktop-coosego": "100.89.5.45",
+	},
+
+	"grants": [
+		// as in place: every member device reaches every other
+		{"src": ["autogroup:member"], "dst": ["autogroup:member"], "ip": ["*"]},
+		// a tagged worker keeps what a member device had (docs/worker-install.md, "The tailnet")
+		{"src": ["autogroup:member", "tag:fff-worker", "tag:fff-desk", "tag:fff-instances", "tag:fff-instance-worker"], "dst": ["tag:fff-worker", "tag:fff-desk", "tag:fff-instances", "tag:fff-instance-worker"], "ip": ["*"]},
+		{"src": ["tag:fff-worker", "tag:fff-desk", "tag:fff-instances", "tag:fff-instance-worker"], "dst": ["autogroup:member"], "ip": ["*"]},
+		// as in place: people and the machines reach the portal's HTTPS
+		{"src": ["autogroup:member", "tag:fff-worker", "tag:fff-desk", "tag:fff-instance-worker"], "dst": ["tag:fff-portal"], "ip": ["tcp:443"]},
+		// ssh into the VM: RUNBOOK's policy has no such grant (docs/portal-on-ffbox-host.md:271 says "Ben adds it").
+		// Only if your live policy has one, uncomment this line and put the live line's src in it, plus tag:fff-desk,
+		// so the desks keep it once tagged. Left out, stage A adds nothing.
+		// {"src": ["<the live line's src>", "tag:fff-desk"], "dst": ["tag:fff-portal"], "ip": ["tcp:22"]},
+		// as in place: the portal reaches the machines over ssh, and nothing else
+		{"src": ["tag:fff-portal"], "dst": ["beast", "lothdesktop", "m3", "m5", "biscuit", "lothlaptop", "desktop-coosego", "tag:fff-worker"], "ip": ["tcp:22"]},
+	],
+
+	"ssh": [
+		{
+			"action": "check",
+			"src":    ["autogroup:member"],
+			"dst":    ["autogroup:self"],
+			"users":  ["autogroup:nonroot", "root"],
+		},
+	],
+
+	"nodeAttrs": [
+		{"target": ["tag:fff-portal"], "attr": ["funnel"]},
+	],
+
+	"tests": [
+		{"src": "tag:fff-portal", "proto": "tcp", "accept": ["biscuit:22", "beast:22", "m5:22"], "deny": ["biscuit:443"]},
+		{"src": "tag:fff-worker", "proto": "tcp", "accept": ["fff:443", "biscuit:7778", "beast:8891", "m5:22"]},
+		{"src": "tag:fff-desk", "proto": "tcp", "accept": ["fff:443", "beast:3389", "m5:5900"]},
+		{"src": "tag:fff-instance-worker", "proto": "tcp", "accept": ["fff:443", "beast:8892", "m5:22"]},
+	],
+}
