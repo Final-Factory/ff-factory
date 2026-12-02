@@ -1364,13 +1364,20 @@ without one means it is off or failing, worth a person's look.
      GitHub's status page (`server/githubStatus.ts`, Statuspage's `api/v2/incidents/unresolved.json`, chosen over
      `components.json` because it names the incident and its link; cached a minute, 5 s timeout, async fetch). While an
      incident on the Actions or Webhooks component is open, the gate stays Blocked, the request's log says once
-     `waiting on GitHub: … "<incident name>" (<link>) open …`, and the CI reads of that head back off (2, 4, 8, then every
+     `waiting on GitHub incident "<incident name>" (<link>): no CI run for PR #N's head … yet …`, and the CI reads of that head back off (2, 4, 8, then every
      10 minutes, `INCIDENT_READ_MAX_MS`). A run that appears ends the hold and the gate waits on that run as ever; with
      still no run, the log says when the portal saw the incident end and the worker is woken 10 minutes after that. The
      hold never outlasts the ci gate's own 6-hour limit from the push. With no such incident, and when the status page
      cannot be read or answers in another shape (fail open; the last good answer serves up to 5 minutes, so one failed read
      does not wake every held worker at once), the clear comes at 10 minutes as before. The 2026-12-02 "Incident with Webhooks and Actions" (from 16:26Z) woke the workers on ffu#1534,
      ff-factory#1852, ff-factory#1864 and FinalFactory#4593 every 10 minutes before this.
+     **A run started by hand at the head counts as its CI** (w7760): when the pull request's checks list nothing, every
+     Actions run at the head commit is read, any event (a `workflow_dispatch` run included), from the `head_sha` search,
+     else the newest 100 runs unfiltered, else the commit's check suites (w6158): one unfinished holds the gate as running
+     (w3527), and all finished end it as CI's own finish, green or red (`queuedRunsOr`). Before, finished runs left "no
+     checks yet": during that incident ff-factory#1859's run 46934279952 (at 33ac05d) and #1867's run 46934122636 (at
+     9a7a677), both started by hand and both green, were in no pull request's checks and missing from the `head_sha`
+     search, and each woke its worker to push again 10 minutes later.
   5. **Waiting on a deploy frees the sandbox and wakes the worker** (w890, lothsahn: "We should not wait for a worker waiting
      for a deploy ... once the deploy has happened, the worker can get rescheduled by the dispatcher"). `blocked_on` also
      takes `deploys` (`"portal"`, or a machine id for its daemon update): a `deploy` gate, cleared when a different commit

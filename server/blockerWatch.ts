@@ -1440,8 +1440,18 @@ async function queuedRunsOr(none: CiState, ref: string, repo: string, head: stri
   } catch {
     return none;
   }
-  const q = queuedRunsState(await orUnindexedRuns(repo, head, runs, get), ref);
-  return q ? { ...q, head } : none;
+  const at = (await orUnindexedRuns(repo, head, runs, get)).filter((r) => !r.head_sha || sameCommit(r.head_sha, head));
+  const q = queuedRunsState(at, ref);
+  if (q) return { ...q, head };
+  // w7760: finished runs at the head are its CI too. A run started by hand (workflow_dispatch) while GitHub created no
+  // pull_request run for the push is not in the pull request's checks: measured 2026-12-02 on Final-Factory/ff-factory#1859
+  // (run 46934279952 at 33ac05d) and #1867 (run 46934122636 at 9a7a677), both finished green, both absent from the
+  // head_sha filter and found only in the unfiltered list. Read as "no checks yet", each woke its worker to push again.
+  if (at.length) {
+    const s = runsState({ workflow_runs: at }, ref, head);
+    return { ...s, text: `${s.text} (runs at the head; the pull request lists no checks for it)` };
+  }
+  return none;
 }
 
 /**
@@ -1475,7 +1485,7 @@ export async function orUnindexedRuns(repo: string, head: string, runs: (GhRun &
   }
 }
 
-/** w3527: what a head's workflow runs say when its pull request has no check runs yet: pending while any is unfinished; undefined when it has none or all finished (the rollup's "no checks" stands). */
+/** w3527: what a head's workflow runs say when its pull request has no check runs yet: pending while any is unfinished; undefined when it has none or all finished (w7760: finished ones are then read by runsState in queuedRunsOr). */
 export function queuedRunsState(runs: (GhRun & { id?: number })[], ref: string): CiState | undefined {
   const open = runs.filter((r) => (r.status ?? '').toLowerCase() !== 'completed');
   if (!open.length) return undefined;
