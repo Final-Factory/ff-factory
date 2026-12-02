@@ -85,9 +85,19 @@ export function inflightLines(tests: InflightTest[], now: number, live?: (f: Inf
   return out;
 }
 
+/**
+ * How long the process list may take at the deadline before the run is ended without it. Windows lists through WMI, which
+ * on a loaded runner once did not answer for over 40 s (w7716: run 46894100435, shard 4/4; the same stall timed out
+ * machine/playersBroker.test.ts's start-time query at 30 s). Every second spent waiting for it keeps the hung run going,
+ * so the list is bounded well below that and the run is ended either way, its in-flight tests named.
+ */
+export const LIST_TIMEOUT_MS = 20_000;
+/** How long taskkill may take to end the run's tree. */
+export const KILL_TIMEOUT_MS = 60_000;
+
 function listProcs(): Proc[] {
   if (process.platform === 'win32') {
-    const json = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | Select-Object @{n="pid";e={$_.ProcessId}},@{n="ppid";e={$_.ParentProcessId}},@{n="cmd";e={if ($_.CommandLine) { $_.CommandLine } else { $_.Name }}} | ConvertTo-Json -Compress'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60_000, windowsHide: true });
+    const json = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | Select-Object @{n="pid";e={$_.ProcessId}},@{n="ppid";e={$_.ParentProcessId}},@{n="cmd";e={if ($_.CommandLine) { $_.CommandLine } else { $_.Name }}} | ConvertTo-Json -Compress'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: LIST_TIMEOUT_MS, windowsHide: true });
     return ([] as Proc[]).concat(JSON.parse(json));
   }
   return execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
@@ -107,7 +117,7 @@ function readInflight(file: string): InflightTest[] {
 
 function endTree(pid: number) {
   try {
-    if (process.platform === 'win32') execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 60_000, windowsHide: true });
+    if (process.platform === 'win32') execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: KILL_TIMEOUT_MS, windowsHide: true });
     else process.kill(-pid, 'SIGKILL');
   } catch {
     // gone already

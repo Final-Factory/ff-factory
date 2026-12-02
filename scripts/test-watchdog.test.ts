@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { descendants, inflightLines, runsFile } from './test-watchdog.ts';
+import { descendants, inflightLines, LIST_TIMEOUT_MS, runsFile } from './test-watchdog.ts';
 import { failAnnotation, track, type InflightTest } from './test-inflight-reporter.ts';
 
 const WATCHDOG = path.join(import.meta.dirname, 'test-watchdog.ts');
@@ -119,7 +119,11 @@ test('watchdog: the processes below the run, not its siblings', () => {
   assert.deepEqual(descendants(procs, 10).map((p) => p.pid), [11, 12]);
 });
 
-test('watchdog: a hung run is ended at its deadline with exit 124, naming the test that hung', { timeout: 200_000 }, () => {
+// The time each run may take: its deadline, the process list (bounded by LIST_TIMEOUT_MS), then 40 s for two node processes
+// to start and taskkill to end them. Before w7716 it was the deadline and 40 s, under the watchdog's own 60 s list bound: when
+// WMI stalled on a loaded runner (run 46894100435) this test ended the watchdog mid-list at 43 s (status null), a stop the
+// watchdog would have made by itself. Three runs at most: 3 + 15 + 45 s of deadlines and 3 x 60 s.
+test('watchdog: a hung run is ended at its deadline with exit 124, naming the test that hung', { timeout: 280_000 }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-watchdog-'));
   try {
     const file = path.join(dir, 'hang.test.ts');
@@ -133,7 +137,7 @@ test('watchdog: a hung run is ended at its deadline with exit 124, naming the te
       spawnSync(process.execPath, [WATCHDOG, '--minutes', String(minutes), '--', process.execPath, '--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', file], {
         encoding: 'utf8',
         env,
-        timeout: minutes * 60_000 + 40_000,
+        timeout: minutes * 60_000 + LIST_TIMEOUT_MS + 40_000,
       });
     // The run must reach the hanging test before the deadline. Two node processes start first, and on a loaded runner
     // that took longer than 3 s: the file was 1 s old at the deadline, 'waits forever' not yet started (w1758; here 22 of
@@ -142,7 +146,8 @@ test('watchdog: a hung run is ended at its deadline with exit 124, naming the te
     const reached = (stderr: string) => /waits forever: running/.test(stderr);
     let r = run(0.05);
     for (const minutes of [0.25, 0.75]) if (r.status === 124 && !reached(r.stderr)) r = run(minutes);
-    assert.equal(r.status, 124, r.stderr);
+    assert.equal(r.status, 124, r.status === null ? `the watchdog itself did not end in time (${r.signal}); its stderr:
+${r.stderr}` : r.stderr);
     assert.match(r.stderr, /WATCHDOG: the run is still going/);
     assert.match(r.stderr, /hang\.test\.ts: running for \d+ s( \(its process is running\))?\n\s+waits forever: running for \d+ s/);
     assert.doesNotMatch(r.stderr, /quick: running/, 'a finished test is not listed');
