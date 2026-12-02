@@ -231,6 +231,12 @@ export class PendingCalls<T> {
     this.expired.set(id, c);
   }
 
+  /** w6806: whether a call to this machine still waits for its answer (an update job under way, say). */
+  pendingFor(machineId: string): boolean {
+    for (const c of this.calls.values()) if (c.machineId === machineId) return true;
+    return false;
+  }
+
   /** The answer came: true when a call waited for it. */
   settle(id: string, v: T | Error): boolean {
     const c = this.calls.get(id);

@@ -178,6 +178,7 @@ import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './fire
 import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type GhLoginDeps } from './ghLogin.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
+import { RunnerAdopt, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
@@ -965,6 +966,8 @@ export class Daemon {
   private portalUnreachable?: PortalUnreachable;
   /** Starts the installed Steam client in the desktop session: a person's steam_start and the players broker's self-healing (w6727). */
   private steamStarterMade?: SteamStarter;
+  /** Adopts an ffu runner a worker registered, on a person's ask (w7650): Windows, a machine with a profile. */
+  private runnerAdopter?: RunnerAdopt;
   /** Claude Code's own transcripts on this computer, kept free of the secret values this daemon knows (w1688). */
   private cliScrub?: CliScrubber;
   /** The secrets named so far as too short to mask by value (logged once each, by name). */
@@ -1309,6 +1312,9 @@ export class Daemon {
     // What stopped workers left running (w1196, w1197). Only a real daemon (no test session factory, no test pool) ever
     // sees the machine's processes; a test hands it deps.
     const real = !makeSession && !poolDeps && !testRun;
+    if (real && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
+      this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), log: (line) => log(line) }));
+    }
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
     try {
@@ -2766,7 +2772,6 @@ export class Daemon {
     }
     this.startGuard();
     this.startSlotFence();
-    this.startSlotHomes();
     this.startWorkerIsolation();
     // w3731: a revoke whose grace timer the daemon before this one held still ends its helper if the helper ignored it.
     if (this.cfg.root) {
@@ -2811,6 +2816,8 @@ export class Daemon {
       void this.tray.start();
       this.timers.push(setInterval(loopLabel('timer trayState', () => this.trayState()), 30_000));
     } else this.pause.setTray(process.platform === 'win32' ? 'off (daemon.json tray)' : 'none (Windows only)');
+    // w7646: after the link to the portal and the tray: the slot homes are filled in the background, never before them.
+    this.startSlotHomes();
     // The machine's gh login and its token's scopes (w1463): read now, every 30 minutes, and when gh's hosts file changes.
     // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
     const pinnedGhExe = this.pinnedGhDecision();
@@ -3215,6 +3222,7 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    this.slotHomesStop.abort();
     this.rpc?.close();
     this.tray?.stop();
     this.pause.stop();
@@ -3829,6 +3837,8 @@ export class Daemon {
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
       // w6727: it starts the installed Steam client in its desktop session on a person's ask (Windows).
       ...(this.steamStarter() ? { steamStart: true } : {}),
+      // w7650: it adopts a registered ffu runner on a person's ask (machine/runnerAdopt.ts).
+      ...(this.runnerAdopter ? { runnerAdopt: true } : {}),
       // Its owner's pause (w1532): a paused machine is held and its workers hand their requests back.
       pause: this.pause.current(),
       // It updates, restarts and unloads itself on the portal's word over this link (w1596): a worker root install.
@@ -5025,7 +5035,7 @@ export class Daemon {
   private stopSlotFenceWatch?: () => void;
   /**
    * w5616: daemon.json `slotFence` at the daemon's start (machine/slotFence.ts). "warn", and "on" until the enforcing fence
-   * is built, start the watch of the root folders the per-slot fence would close; nothing is refused. Windows: stage 4.
+   * is built, start the watch of the root folders the per-slot fence would close; nothing is refused. Windows: none.
    */
   /**
    * w5616: daemon.json `slotClaudeHome` at the daemon's start (server/claudeHome.ts startSlotHomes): warn and on give each
@@ -5036,12 +5046,20 @@ export class Daemon {
     try {
       // w7392: light folders (agentN) too, so the daemon start lists, makes and seeds their homes as it does the sandboxes'.
       const ids = [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting')].map((s) => s.id);
-      const line = startSlotHomes(process.env, slotHomeMode(this.cfg.slotClaudeHome), ids, (l) => log(l));
-      if (line) log(line);
+      const mode = slotHomeMode(this.cfg.slotClaudeHome);
+      if (mode !== 'off') log(`slot Claude homes (${mode}): filling ${ids.length} slot(s) in the background; a slot not ready yet keeps its agents in the shared home (w7646)`);
+      // w7646: the variable is set before startSlotHomes returns; the slots are filled after, in child processes, so the
+      // daemon is on the portal and its tray runs meanwhile. shutdown() ends the child that runs.
+      void startSlotHomes(process.env, mode, ids, { log: (line) => log(line), signal: this.slotHomesStop.signal }).then(
+        (line) => line && log(line),
+        (e) => log(`slot Claude homes: could not fill: ${(e as Error).message}`),
+      );
     } catch (e) {
       log(`slot Claude homes: could not start: ${(e as Error).message}`);
     }
   }
+  /** w7646: aborted by shutdown(), so the background fill of the slot homes ends its child with the daemon. */
+  private readonly slotHomesStop = new AbortController();
   /**
    * w7343: daemon.json `workerIsolation` at the daemon's start, on its own environment, which the agent hosts inherit
    * (server/launch.ts applies it to each sandbox agent). Every OS.
@@ -6789,6 +6807,21 @@ export class Daemon {
       case 'lab_fixture_upload':
         void this.labFixture(msg);
         return;
+      case 'ffu_runner_adopt': {
+        // w7650 (machine/runnerAdopt.ts): a person's named operation; the message names only the runner.
+        const reply = (ok: boolean, state: 'adopted' | 'already' | 'refused' | 'failed', text: string) => this.send({ type: 'ffu_runner_adopt_result', id: msg.id, ok, state, text });
+        const problem = runnerAdoptMsgProblem(msg as unknown as Record<string, unknown>);
+        if (problem || !this.runnerAdopter) {
+          const text = problem ?? 'this daemon adopts no runner (not a Windows machine with a runner profile)';
+          log(`runner adopt: refused: ${text}`);
+          return reply(false, 'refused', text);
+        }
+        void this.runnerAdopter.adopt(msg.name, String(msg.why ?? 'a person').slice(0, 200), msg.githubToken).then(
+          (r) => reply(r.ok, r.state, r.text),
+          (e) => reply(false, 'failed', (e as Error).message),
+        );
+        return;
+      }
       case 'steam_start': {
         // w6727 (machine/steamStart.ts): a person's named operation; the message names no path and no arguments.
         const reply = (ok: boolean, state: 'already' | 'started' | 'refused' | 'failed', text: string) => this.send({ type: 'steam_start_result', id: msg.id, ok, state, text });

@@ -698,6 +698,22 @@ export async function controlDaemon(host: string, platform: MachinePlatform | un
   return action === 'stop' ? 'unloaded the LaunchAgent (it loads again at the next login)' : action === 'start' ? 'loaded the LaunchAgent' : 'restarted the LaunchAgent';
 }
 
+/**
+ * w6806: the machine's own time and the tail of its daemon's log, read over ssh (read only): the offline backstop asks it
+ * whether a daemon it does not see is still starting (server/daemonStartLog.ts). Throws when ssh fails or no time comes back.
+ */
+export async function daemonLogTail(host: string, platform: MachinePlatform | undefined, appDir?: string): Promise<{ now: number; text: string }> {
+  const pf = platform ?? (await detectPlatform(host));
+  const out =
+    pf === 'win32'
+      ? await mustPs(host, 'reading the daemon log', win.daemonLogTailScript(appDir), { timeoutMs: 60_000 })
+      : await must(host, 'reading the daemon log', `echo "now=$(date -u +%Y-%m-%dT%H:%M:%SZ)"\ntail -n 400 ${appDir ? `'${appDir.replace(/\/+$/, '').replace(/'/g, `'\\''`)}'` : '"$HOME/.ff-factory"'}/logs/daemon.log 2>/dev/null || true\n`, 60_000);
+  const at = /^now=(\S+)\s*$/m.exec(out);
+  const now = at ? Date.parse(at[1]) : NaN;
+  if (!Number.isFinite(now)) throw new Error(`reading the daemon log on ${host}: no time came back`);
+  return { now, text: out.slice(at!.index + at![0].length) };
+}
+
 /** Stop and unload the daemon (its files stay in its folder). */
 export async function undeploy(host: string, platform?: MachinePlatform, appDir?: string, local = false) {
   const pf = local ? 'win32' : (platform ?? (await detectPlatform(host)));

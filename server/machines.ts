@@ -51,6 +51,7 @@ import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
+import { daemonStartingSince } from './daemonStartLog.ts';
 
 const PING_MS = 20_000;
 /** w5916: how often the portal looks whether a machine's hold changed, and how often it repeats a hold that did not. */
@@ -146,10 +147,12 @@ export const OFFLINE_ALERT_MS = { value: 30 * 60_000 };
  * for a fresh daemon (docs/machines.md, "A daemon stuck mid-exit"). BEAST on 2026-11-28 stayed offline from 07:41Z until a
  * person acted. w6806: a daemon that still dials (every 30 to 40 s) is running, and its link fails on the portal's side:
  * on 2026-11-30 the portal's stalled event loop dropped every daemon's link for an hour and warned for LothDesktop and
- * Biscuit, which a restart would not have helped. Warn-only first: 'warn' says what it would do; 'enforce' does it; 'off'.
+ * Biscuit, which a restart would not have helped. It also holds while an update job over the link is under way, and while
+ * the machine's own daemon log (read over ssh) shows a start after the drop that still writes (skewMs allows for the two
+ * clocks): on 2026-12-02 LothDesktop's daemon took 26 min to start under a full CPU (w7646). Warn-only first: 'warn' says what it would do; 'enforce' does it; 'off'.
  * FF_DAEMON_BACKSTOP overrides. Exported for tests.
  */
-export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000, dialMs: 5 * 60_000 };
+export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000, dialMs: 5 * 60_000, skewMs: 2 * 60_000 };
 export function backstopMode(): 'off' | 'warn' | 'enforce' {
   const env = process.env.FF_DAEMON_BACKSTOP;
   return env === 'off' || env === 'warn' || env === 'enforce' ? env : DAEMON_BACKSTOP.mode;
@@ -617,6 +620,8 @@ export class MachineManager {
 
   /** How the portal checks it gets in over ssh (tests replace it). */
   sshCheck: (host: string) => Promise<{ reachable: boolean; detail: string }> = sshCheck;
+  /** w6806: the machine's own time and its daemon log's tail, over ssh (the offline backstop's "still starting" look); tests replace it. */
+  daemonLogTail = async (m: Machine): Promise<{ now: number; text: string }> => (await import('./machineDeploy.ts')).daemonLogTail(m.host, m.platform, m.appDir);
 
   /**
    * A worker installer's ssh registration (POST /machine/ssh, w568): the user and name the portal reaches the machine
@@ -946,6 +951,8 @@ export class MachineManager {
   private lastAutoDeploy = new Map<string, number>();
   /** w6806: when each machine's daemon last dialled the portal (a link opened, or one the tailnet gate refused). */
   private lastDial = new Map<string, number>();
+  /** w6806: why the offline backstop last held for each machine, so the journal says it once. */
+  private backstopHeld = new Map<string, string>();
   /** The outside-watch config for a machine (null: it does not watch; wired by index.ts). */
   outsideWatchFor?: (machineId: string) => OutsideWatchConfig | null;
 
@@ -1445,11 +1452,24 @@ export class MachineManager {
     // No sshd there by design (w4674): the probe would fail on every tick, up to 20 s each in this one-at-a-time loop.
     if (m.noSsh) return;
     if (this.deploying.has(m.id) || m.status === 'deploying') return;
+    // w6806: an update job over its link is under way; the job itself waits for, restarts or rolls back its daemon (w7646).
+    if (this.linkReports.pendingFor(m.id)) return this.backstopHold(m.id, 'its update job is still under way');
     const offline = now - this.offlineSince.get(m.id)!;
     if (offline < DAEMON_BACKSTOP.afterMs || now - (Date.parse(m.backstopAt ?? '') || 0) < DAEMON_BACKSTOP.everyMs) return;
     // w6806: a daemon that dialled lately runs; its link fails on this side (a stalled portal, the tailnet gate).
     if (now - (this.lastDial.get(m.id) ?? 0) < DAEMON_BACKSTOP.dialMs) return;
     if (!(await reachable(m.host))) return;
+    // w6806: a daemon that started after the drop and still writes its log is starting, not stuck: LothDesktop on 2026-12-02
+    // took 26 min to connect under a full CPU, and each restart began its start again (w7646). A daemon stuck mid-exit
+    // (w6784) started before the drop, so it never counts, whatever it still writes. A read that fails leaves the old rule.
+    const dropped = Math.min(this.offlineSince.get(m.id)!, Date.parse(m.lastSeen ?? '') || now);
+    try {
+      const log = await this.daemonLogTail(m);
+      if (daemonStartingSince(log.text, dropped - DAEMON_BACKSTOP.skewMs, log.now)) return this.backstopHold(m.id, 'its daemon started after the drop and still writes its log: it is starting');
+    } catch (e) {
+      console.warn(`[machines] backstop: ${m.id}: could not read its daemon log (${(e as Error).message}); going by the rest`);
+    }
+    this.backstopHeld.delete(m.id);
     this.update(m.id, { backstopAt: new Date(now).toISOString() });
     const mins = Math.round(offline / 60_000);
     if (mode === 'warn') {
@@ -1463,6 +1483,13 @@ export class MachineManager {
     } catch (e) {
       this.report?.(`[machines] backstop (w6784): ${m.id} is offline ${mins} min while ssh reaches it, and machine_daemon restart failed: ${(e as Error).message}`);
     }
+  }
+
+  /** w6806: say once per reason in the journal why the backstop holds for a machine. */
+  private backstopHold(id: string, why: string) {
+    if (this.backstopHeld.get(id) === why) return;
+    this.backstopHeld.set(id, why);
+    console.log(`[machines] backstop: ${id} is offline; holding: ${why}`);
   }
 
   /**
@@ -1506,7 +1533,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2972,6 +2999,12 @@ export class MachineManager {
       this.steamStartCalls.delete(cid);
       c.reject(new Error(`${id} went offline before it answered the Steam start; whether Steam started is unknown (list_machines shows its Steam)`));
     }
+    for (const [cid, c] of this.runnerAdoptCalls) {
+      if (c.machine !== id) continue;
+      clearTimeout(c.timer);
+      this.runnerAdoptCalls.delete(cid);
+      c.reject(new Error(`${id} went offline before it answered the runner adoption; ask again once it is back: a runner adopted already is answered "already"`));
+    }
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     const m = this.store.machines.get(id);
     if (m) {
@@ -3056,7 +3089,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
@@ -3373,6 +3406,18 @@ export class MachineManager {
         if (!h || typeof msg.selfUpdate !== 'number') return;
         h.selfUpdate = msg.selfUpdate;
         console.log(`machine ${id}: its daemon offers updates over its link now (protocol ${msg.selfUpdate}): its install record is readable again`);
+        return;
+      }
+      case 'ffu_runner_adopt_result': {
+        const p = this.runnerAdoptCalls.get(msg.id);
+        if (!p) {
+          console.log(`machine ${id}: runner adoption answered after the portal stopped waiting: ${msg.state}: ${String(msg.text ?? '').slice(0, 400)}`);
+          return;
+        }
+        this.runnerAdoptCalls.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.ok) p.resolve(`${msg.state}: ${String(msg.text ?? '')}`);
+        else p.reject(new Error(`${msg.state}: ${String(msg.text || 'failed')}`));
         return;
       }
       case 'steam_start_result': {
@@ -4109,6 +4154,38 @@ export class MachineManager {
       } catch (e) {
         clearTimeout(timer);
         this.steamStartCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  private readonly runnerAdoptCalls = new Map<string, { machine: string; resolve: (text: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+
+  /** Whether a machine's daemon is online and adopts a registered ffu runner on a person's ask (w7650: its hello offered `runnerAdopt`). */
+  canRunnerAdopt(machineId: string): boolean {
+    return this.isOnline(machineId) && !!this.hellos.get(machineId)?.runnerAdopt;
+  }
+
+  /**
+   * Finish the install of an ffu runner a worker registered, at the daemon's integrity (w7650, machine/runnerAdopt.ts): the
+   * daemon's answer, or its refusal or failure as an error. The message names only the runner; its folder, the installer
+   * and the .env are the daemon's own. `githubToken`, the person's vault token, only reads the pinned installer when the
+   * machine's gh cannot. A first install downloads the runner and a toolchain, so the wait is long.
+   */
+  runnerAdopt(machineId: string, name: string, why: string, githubToken?: string, timeoutMs = 35 * 60_000): Promise<string> {
+    if (!this.canRunnerAdopt(machineId)) return Promise.reject(new Error(`${machineId}'s daemon does not adopt runners (it is offline, has no runner profile, or needs a daemon update)`));
+    return new Promise<string>((resolve, reject) => {
+      const id = randomUUID();
+      const timer = setTimeout(() => {
+        this.runnerAdoptCalls.delete(id);
+        reject(new Error(`machine ${machineId} did not answer the runner adoption in ${Math.round(timeoutMs / 60_000)} min; its daemon log's "runner adopt:" line says how it ended, and asking again answers "already" once it runs`));
+      }, timeoutMs);
+      this.runnerAdoptCalls.set(id, { machine: machineId, resolve, reject, timer });
+      try {
+        this.post(machineId, { type: 'ffu_runner_adopt', id, name, why: why.slice(0, 300), ...(githubToken ? { githubToken } : {}) });
+      } catch (e) {
+        clearTimeout(timer);
+        this.runnerAdoptCalls.delete(id);
         reject(e as Error);
       }
     });

@@ -1221,7 +1221,8 @@ first (lothsahn's lockout rule: log the denials and block nothing, test a recove
 machine, then enforce in a later change once the warn logs are clean).
 
 **Setting.** daemon.json `slotFence`, sent with `ops_worker machine_update slot_fence off|warn|on` (installer:
-`--slot-fence`, `-SlotFence`). Every OS writes it; macOS and Linux act on it, and Windows is stage 4.
+`--slot-fence`, `-SlotFence`). Every OS writes it; macOS and Linux act on it, and Windows ignores it: the per-slot fence is macOS and Linux only
+(lothsahn: "Stop after stage 3 on Windows").
 
 - `off`: unset, and the recovery. Nothing runs.
 - `warn` (this change): nothing is refused, and the daemon watches. See below.
@@ -1233,7 +1234,8 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 
 **One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
 
-- its sandbox
+- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`; the
+  name `agent-work` itself is no slot
 - its editor's temp, `tmp/editor-<slot>`
 - its cache clones, `cache/slots/<slot>` (w5615)
 - its game data, `gamedata/sandboxes/<slot>`
@@ -1394,9 +1396,21 @@ is seeded from the shared `<root>/home`'s plain `prefs` files first (never a lin
 the shared one, whatever the fence switches say: review of #1816, P1), so an editor that ran through a daemon restart, or
 was started before the update, is still found. `slotWriteSet` always holds the slot's editor home, and the warn watch skips `home/editors` as slot-owned (the per-name skip
 of `home/workers` above: a file at the top of `home/editors` is not logged either).
-Left for the enforce stage (review of #1816, P3): a slot can write a status file in its own `.unity-mcp` naming another
-sandbox's project, and the newest file wins in `bridgeInfo`; and `bridgeInfo` reads with `readFileSync`, so a FIFO planted
-in any status folder (the shared ones included, older than this change) stalls the daemon's loop.
+The review of #1816 found two P3s here, and w7451 (ff-factory #1820) fixed both. A status file in a slot's own `.unity-mcp`
+now counts only for that slot's project (`statusTrusted` in `server/unityHang.ts`). Each status read takes only a plain file of
+at most 1 MB, and since w5616's answer to review w7453 the cap counts the bytes actually read (`readCappedSync`), so a file
+that grows after the size check is refused too. Every status folder gets these checks, the shared ones included.
+**Left for the enforce stage** (review w7453 of #1820, P3): the shared status folders are still open to every worker, and
+`statusTrusted` cannot judge a file in them, because the newest file wins there. Slot A's worker can plant a file naming slot
+B's project and redirect B's bridge port. On Linux the shared folder is `<root>/home/.unity-mcp`, outside `slotWriteSet`.
+On macOS it is `~/.unity-mcp`, a named exception every worker gets (`server/workerFence.ts`, the `home('.unity-mcp')` grant),
+which the enforcing macOS profile must drop for sandbox workers, whose fenced editors write their own editor home's
+`.unity-mcp` (#1816). On both, the shared folder is also where a worker's own `unity-slot run` editor writes its status:
+`workerEditorStatusDir(root)` is `<root>/home/.unity-mcp` on Linux (machine/unityMcp.ts), the daemon hands it to every
+sandbox worker as `FF_UNITY_MCP_EDITOR_STATUS_DIR` (machine/daemon.ts) and `unity-slot run` sets it as that editor's
+`UNITY_MCP_STATUS_DIR`. So before `on` closes the folder, the enforcing change must first move worker-started editors'
+status to a per-slot folder (the slot's editor home), or `on` would cut those editors' bridges. Windows keeps the shared
+folder open: it gets no per-slot fence (lothsahn: "Stop after stage 3 on Windows").
 `home/workers` (the agents' homes) and a worker's own `unity-slot run` editor (`FF_UNITY_EDITOR_HOME`, `workerEditorStatusDir`)
 are not moved.
 
@@ -1452,7 +1466,8 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   at the shared folder's own path (`ownFiles`), never through the junction, which the Low worker could swap. Proven by
   `server/transcriptLabels.test.ts` "Windows: a slot's own home" on the Windows CI.
 - **Made by** `ensureSlotHome`: at the daemon's start for every sandbox and every light folder (`agentN`, w7392)
-  (`startSlotHomes`, one `slot Claude homes (<mode>):` line naming each slot's state), and before each sandbox or light
+  (`startSlotHomes`, one `slot Claude homes (<mode>):` line naming each slot's state; w7646: in the background, after the
+  daemon is on the portal and its tray runs, see "Filled in the background" below), and before each sandbox or light
   folder agent's launch (`server/launch.ts`), so a slot added later or a link a worker broke is repaired. It carries `settings.json` once (as `carrySettings`: never `enabledPlugins`,
   `extraKnownMarketplaces` or credential helpers) and relinks `projects`: a link that leads elsewhere (a junction left on
   a root that moved, or one a worker swapped) is removed without following it, an empty folder is removed, anything else
@@ -1476,7 +1491,7 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   cache folders `installed_plugins.json` names and the marketplace checkout `known_marketplaces.json` names, moves their
   paths into the slot's `plugins`, and turns those plugins on in the slot's `settings.json` (`enabledPlugins` and the
   marketplace's `extraKnownMarketplaces` entry, as `claude plugin install` does; without them they load disabled, measured
-  with `claude plugin list`). w7408: it is built in `tools-medium/slot-plugins/<slot>-XXXXXX` (no worker can write
+  with `claude plugin list`). w7408: it is built in `tools-medium/slot-plugins/<slot>.stage` (w7646; was `<slot>-XXXXXX`) (no worker can write
   `tools-medium`, so nothing can be swapped under the copy; on an elevated Windows publish it is given to the daemon's user
   there, then labelled Low bottom-up by `labelTreeSync`) and renamed in by the child held in the home (review w7400). What
   stood at `plugins` is renamed out (a rename never follows a link at its last name; a link is taken away) and kept as the
@@ -1488,6 +1503,22 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   plugins out never says "not seeded" for a slot that was seeded, and always removes its stage folder. About 21 MB and 0.6 s on LothDesktop (measured). Nothing is seeded when the Medium folder is
   not on the shared home's versions, or names a path outside its `plugins`: the home then waits for the publish, and its
   agent starts in the shared home, as before. Every later publish refreshes a seeded home like any other (`slotHomesIn`).
+- **Filled in the background (w7646).** On LothDesktop (2026-12-02, CPU at 100%) the slot step ran before the daemon
+  connected, one slot at a time, each in a child given 120 s: about 2 minutes a slot, 26 minutes off the portal, six slots
+  timed out, and each timed-out child left a `<slot>-XXXXXX` copy behind (79 there). The time is icacls processes: one
+  slot's 194 folders took 960 of them (a read, a `<dir>\*` and a label per folder to Low, then the backup to Medium), and a
+  Windows process start is nearly all of a call's 16-17 ms (measured on BEAST). Now:
+  - the daemon sets `FF_CLAUDE_SLOT_HOMES` at once and fills the homes after connect and the tray, `SLOT_PARALLEL` (4) slots
+    at a time, each child with `SLOT_BACKGROUND_MS` (30 min), never holding its event loop; a slot not ready yet keeps its
+    agents in the shared home, as before. It logs a line per slot with its time;
+  - a fresh stage is labelled with one icacls per folder (`labelTreeSync` `fresh` and `oneCall`: no reads, and `<dir>\*`
+    takes the folders' inheritable label): 380 calls a slot instead of 960. Measured on BEAST (37-54% CPU from other work):
+    one slot 18.2 s to 8.3 s, eight slots 145 s to 27 s;
+  - one stage folder per slot, `<slot>.stage`, with a `state.json` (copied, given, labelled): a child ended part way leaves
+    it, and the next try resumes it; one seed of a slot at a time (`<slot>.lock`, taken over from a gone process);
+  - the daemon sweeps `slot-plugins` after each fill (`sweepSlotStages`, in a child): the `<slot>-XXXXXX` leftovers, stages
+    of slots no longer listed and gone locks older than an hour, each labelled Medium top-down before removal; the backups
+    `<slot>.replaced` stay. Only inside `<root>/tools-medium/slot-plugins`, refused when that is a link.
 - **Never through a worker's link (review w7394).** The worker can write its slot home, and the seed, carrySettings and the
   publish run outside every fence. So a slot's `settings.json` is read only when it is a plain file with one name
   (`readOwnJson`: opened with O_NOFOLLOW and non-blocking on macOS and Linux, checked on the open file); a link, a second

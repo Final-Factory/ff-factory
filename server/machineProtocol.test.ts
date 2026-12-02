@@ -221,7 +221,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w7100 (no bump): cleanup_config's optional `checkoutPin` ("warn" or "enforce", server/checkoutPin.ts); an older daemon keeps
 // it with the rest of the config and reads nothing from it (its saves warn, as w7089), and a daemon given none by an older
 // portal reads "warn".
-const DECIDED = { protocol: 9, fingerprint: 'ed98acc2c4dac8fc' };
+// w7650 (no bump): `ffu_runner_adopt` / `ffu_runner_adopt_result` and `runnerAdopt` in the hello, optional; the portal sends
+// ffu_runner_adopt only to a daemon whose hello offered runnerAdopt, so an older daemon never gets one, and an older portal
+// never sends it (so a daemon never answers it).
+const DECIDED = { protocol: 9, fingerprint: '3af963cf95a3dfe1' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

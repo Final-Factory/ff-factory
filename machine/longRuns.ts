@@ -111,6 +111,8 @@ export interface LongRun {
   pid: number;
   startedAt: string;
   job: boolean;
+  /** The args it was started with (w7687): a retry of the same start by the same session gets this run back. */
+  args?: string[];
 }
 
 /** What the run would be: said in warn, started in on. */
@@ -216,7 +218,12 @@ export function readEnvFile(sandbox: string, file: unknown): Record<string, stri
   }
   fs.closeSync(fd);
   // Only now, and only this name in the sandbox folder (an unlink of a name: a link there is removed, never its target).
-  fs.rmSync(given, { force: true });
+  // A delete that fails is the same refusal, not a 500 (review w6387 nit; w7687): the caller removes the file itself.
+  try {
+    fs.rmSync(given, { force: true });
+  } catch {
+    throw no();
+  }
   let o: unknown;
   try {
     o = JSON.parse(raw);
@@ -239,6 +246,17 @@ export function runEnv(given: Record<string, string>, id: string): Record<string
 
 /** What a call asks for, checked: the plan, or a refusal. Nothing runs here; nothing is read or removed before the gate. */
 export function planOf(d: LongRunsDeps, c: Caller, b: Record<string, unknown>, id: string): LongRunPlan {
+  const { sandbox, args } = checkCall(d, c, b);
+  const script = scriptOf(sandbox);
+  const env = runEnv(readEnvFile(sandbox, b.envFile), id);
+  const base = d.base ?? process.env;
+  const keeperEnv: Record<string, string> = {};
+  for (const k of BASICS) if (typeof base[k] === 'string') keeperEnv[k] = base[k] as string;
+  return { name: 'nightly', exe: d.bash() ?? 'bash.exe', argv: [script, ...args], cwd: sandbox, env, keeperEnv, limitS: MAX_RUN_S };
+}
+
+/** The call's own checks (name, a sandbox worker, a nightly session, its args), before any file is read. */
+function checkCall(d: LongRunsDeps, c: Caller, b: Record<string, unknown>): { sandbox: string; args: string[] } {
   const name = b.name;
   if (typeof name !== 'string' || !Object.hasOwn(SANCTIONED, name)) throw refuse(400, `runs/start: name is one of ${Object.keys(SANCTIONED).join(', ')}`);
   if (!c.sandbox) throw refuse(403, 'runs/start: only a sandbox worker starts a long run');
@@ -247,12 +265,20 @@ export function planOf(d: LongRunsDeps, c: Caller, b: Record<string, unknown>, i
   if (!d.isNightly(c.session)) throw refuse(403, 'runs/start nightly: this session works no nightly-run request (the portal marks none exempt "nightly")');
   const args = b.args ?? [];
   if (!Array.isArray(args) || args.length > MAX_ARGS || !args.every((a) => typeof a === 'string' && a.length <= MAX_ARG && !a.includes('\0'))) throw refuse(400, `runs/start: args is a list of at most ${MAX_ARGS} strings`);
-  const script = scriptOf(sandbox);
-  const env = runEnv(readEnvFile(sandbox, b.envFile), id);
-  const base = d.base ?? process.env;
-  const keeperEnv: Record<string, string> = {};
-  for (const k of BASICS) if (typeof base[k] === 'string') keeperEnv[k] = base[k] as string;
-  return { name: 'nightly', exe: d.bash() ?? 'bash.exe', argv: [script, ...(args as string[])], cwd: sandbox, env, keeperEnv, limitS: MAX_RUN_S };
+  return { sandbox, args: args as string[] };
+}
+
+/**
+ * The live run a retry of this very start gets back (w7687; review w6387): the same session, sandbox, name and args
+ * (the nightly's args name its dated launch log, so one night's tag). long_run.py asks again when its 60 s answer is
+ * lost; without this a second night started beside the first. Checked before the env file is read: the first call
+ * removed it.
+ */
+function sameRun(d: LongRunsDeps, c: Caller, b: Record<string, unknown>): LongRun | undefined {
+  const { args } = checkCall(d, c, b);
+  if (!args.length) return undefined;
+  const key = JSON.stringify(args);
+  return liveRuns(d).find((r) => r.sandbox === c.sandbox && r.session === c.session && r.name === b.name && Array.isArray(r.args) && JSON.stringify(r.args) === key);
 }
 
 /** What stands in the way of starting it now, or undefined. */
@@ -426,6 +452,13 @@ export function longRunsRpcHandlers(d: LongRunsDeps): Record<string, RpcHandler>
     'runs/start': async (c, b) => {
       const mode = d.mode();
       if (mode === 'off') throw refuse(409, 'runs/start: long runs are off on this machine (daemon.json longRuns); start the run yourself');
+      if (mode === 'on') {
+        const again = sameRun(d, c, b);
+        if (again) {
+          d.log(`long runs: ${again.id} (${again.name}) of ${c.sandbox} asked for again by ${c.session} with the same args: answered the live run, keeper pid ${again.pid}; nothing started (w7687)`);
+          return { mode: 'on', started: true, id: again.id, pid: again.pid, job: again.job, again: true };
+        }
+      }
       const id = `lr-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${randomBytes(3).toString('hex')}`;
       const plan = planOf(d, c, b, id);
       const live = liveRuns(d).filter((r) => r.sandbox === c.sandbox);
@@ -445,7 +478,7 @@ export function longRunsRpcHandlers(d: LongRunsDeps): Record<string, RpcHandler>
         throw refuse(503, `runs/start: could not put the run in a job of its own (pid ${keeper.pid}); not started`);
       }
       keeper.go(plan.env);
-      const rec: LongRun = { id, name: plan.name, session: c.session, sandbox: c.sandbox!, pid: keeper.pid, startedAt: new Date().toISOString(), job: true };
+      const rec: LongRun = { id, name: plan.name, session: c.session, sandbox: c.sandbox!, pid: keeper.pid, startedAt: new Date().toISOString(), job: true, args: plan.argv.slice(1) };
       fs.mkdirSync(d.dir, { recursive: true });
       fs.writeFileSync(path.join(d.dir, `${id}.json`), JSON.stringify(rec));
       mine.set(id, { keeper, sandbox: c.sandbox! });

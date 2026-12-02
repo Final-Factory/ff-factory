@@ -55,7 +55,7 @@ const NOT_GIT: Record<string, string> = {
   'server/supervisorWinRig.ts|powershell!': 'the test rig\'s PowerShell (pwsh or powershell.exe, from server/testPowershell.ts) running run-daemon.ps1 for the supervisor tests, never git (w7031 moved it out of supervisorWin.test.ts)',
   'machine/lowIntegrity.ts|cmd': 'icacls (LowCopies execSync, w5838)',
   'machine/ownerSecrets.ts|trustedGh(': 'gh auth status, token and login for the owner gh login move (realGhRun, w5749)',
-  'server/claudeHome.ts|process.execPath': 'node running server/slotHomeChild.ts in the slot home, its writes bound to that folder (inSlotHome, w7392)',
+  'server/claudeHome.ts|process.execPath': 'node running server/slotHomeChild.ts in the slot home, its writes bound to that folder (inSlotHome, w7392; inSlotHomeAsync and the stage sweep in the background, w7646)',
   'machine/timedRunner.ts|process.execPath': 'a node watchdog',
   'machine/timedRunner.ts|e': 'the game player',
   'machine/agentHost.ts|cmd.bin': 'the agent CLI',

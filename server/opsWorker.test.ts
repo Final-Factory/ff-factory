@@ -1016,6 +1016,14 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.steamStartCheck(ben, { machine: 'nope', workId: 'w847' }), /no machine "nope"/);
   assert.throws(() => ops.steamStartCheck(ben, { machine: 'biscuit', workId: 'w847' }), /not a Windows PC/);
   assert.deepEqual(ops.steamStartCheck(ben, { machine: 'BEAST', workId: 'W847' }), { machine: 'beast', why: "Ben's orchestrator for w847" });
+  // w7650: ffu_runner_adopt has steam_start's gates, and takes a runner name and nothing else.
+  assert.throws(() => ops.runnerAdoptCheck(orch('d', undefined, 'dispatcher'), { machine: 'beast', workId: 'w847', runner: 'ffu-beast-9' }), /only from Lothsahn's and Ben's/);
+  assert.throws(() => ops.runnerAdoptCheck(orch('lo', LOTH), { machine: 'beast', workId: 'w847', runner: 'ffu-beast-9' }), /not one of their own requests/);
+  assert.throws(() => ops.runnerAdoptCheck(ben, { machine: 'biscuit', workId: 'w847', runner: 'ffu-beast-9' }), /not a Windows PC/);
+  for (const bad of ['ffu-beast-9 & calc', 'ffu-../x', 'FFU-BEAST', 'beast-9', 'ffu-', `ffu-${'a'.repeat(41)}`, 'ffu-a\\b']) {
+    assert.throws(() => ops.runnerAdoptCheck(ben, { machine: 'beast', workId: 'w847', runner: bad }), /an ffu runner's name/, bad);
+  }
+  assert.deepEqual(ops.runnerAdoptCheck(ben, { machine: 'BEAST', workId: 'W847', runner: ' ffu-beast-9 ' }), { machine: 'beast', runner: 'ffu-beast-9', why: "Ben's orchestrator for w847", userId: ben.requestedBy?.userId });
   assert.doesNotMatch(win.text, /Dev Drive/, 'an update without the flags says nothing of a drive, so the automatic rollout (w887) never makes one');
   // The Dev Drive (w900): Windows only, the flags the installer takes and nothing free-form.
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', devDrive: true }), /Windows feature/);
