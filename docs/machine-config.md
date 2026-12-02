@@ -429,6 +429,32 @@ How the Windows machines differed on 2026-12-02, from BEAST's list_machines line
 | `portal.librarySeed` | set | unset on LothLaptop | drift; no standard value yet (a seed needs its own folder and room) |
 | machine config file | none yet | | every machine: the next update writes it |
 
+### Every machine on 2026-12-02 (the ops worker's read for w7745)
+
+The read covered daemon.json on BEAST, LothDesktop, biscuit (Linux) and m5 (macOS). LothLaptop's column comes from
+list_machines, and m3 was unreachable. A dash means not reported. The last column lists the machines whose move to the
+standard needs lothsahn's go.
+
+| Key | BEAST | LothDesktop | biscuit | m5 | LothLaptop | Standard | Needs a go on |
+|---|---|---|---|---|---|---|---|
+| runnerEnvHeal | enforce | enforce | enforce | enforce | unset | enforce | LothLaptop |
+| updateLock, workerIsolation (home+path), slotClaudeHome | ✓ | ✓ | ✓ | ✓ | unset | as the four | LothLaptop |
+| sharedLock | unset | on | on | on | unset | on | BEAST, LothLaptop |
+| hostRestage | unset | on | unset | unset | unset | on | BEAST, biscuit, m5, LothLaptop |
+| runnerPlace | move | unset | unset | unset | unset | move | all but BEAST |
+| storeLock | on | unset | unset | off | unset | on | all but BEAST (each after slot repos) |
+| workerIntegrityLockGameData | true | true | – | – | unset | true (Windows) | LothLaptop |
+| workerTranscriptLabels | true | unset | – | – | unset | true (Windows) | LothDesktop, LothLaptop |
+| belowNormal | on | off | – | – | off | on (Windows) | LothDesktop, LothLaptop |
+| machineConfig | warn | warn | unset | unset | unset | enforce | every machine |
+| slotRepos (portal) | all | unset | ? | ? | unset | all | none (the brief asked for it) |
+
+The read also found:
+- The fences agree within each OS: low integrity on the Windows machines, seatbelt with workerPrefFence and editorFence
+  on m5, and writeLock, transcriptLock and editorTmpdir on biscuit.
+- workerSsh is `refuse` on all four machines read.
+- slotFence is warn on biscuit and m5.
+
 ### The standard value
 
 The rule for each switch:

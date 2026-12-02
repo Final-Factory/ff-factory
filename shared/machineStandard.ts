@@ -70,6 +70,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   sandboxCacheTrim: 'on',
   unityMcpScopedHome: 'true',
   pinnedClaude: '"on"',
+  ffuSlotLease: '"off"',
 };
 
 /** Switches that act on some OSes only: not compared, and no standard, elsewhere. */
@@ -112,7 +113,13 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   workerFence: { darwin: '"seatbelt"' },
   workerIntegrity: { win32: '"low"' },
   writeLock: { linux: 'true' },
-  // On or enforce on BEAST and LothDesktop already (list_machines, 2026-12-02).
+  // What m5 (macOS) and biscuit (Linux) run today (the ops worker's read for w7745, 2026-12-02; m3 was unreachable).
+  workerPrefFence: { darwin: 'true' },
+  editorFence: { darwin: 'true' },
+  slotFence: { darwin: '"warn"', linux: '"warn"' },
+  transcriptLock: { linux: '"on"' },
+  editorTmpdir: { linux: '"on"' },
+  // On or enforce on some machine already (the same read): BEAST, LothDesktop, biscuit and m5.
   runnerEnvHeal: '"enforce"',
   updateLock: '"enforce"',
   slotClaudeHome: '"on"',
@@ -120,7 +127,7 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   hostRestage: '"on"',
   workerIsolation: '"home+path"',
   workerIntegrityLockGameData: { win32: 'true' },
-  // On BEAST only today.
+  // On BEAST only today (storeLock waits for slot repos on every sandbox of a machine, w5614).
   runnerPlace: '"move"',
   storeLock: '"on"',
   workerTranscriptLabels: { win32: 'true' },
