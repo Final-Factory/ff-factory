@@ -1406,3 +1406,34 @@ test('w7548 EPERM: fileBusy names the Windows errors of a file in use', () => {
   assert.ok(fileBusy(err('EPERM')) && fileBusy(err('EBUSY')) && fileBusy(err('EACCES')));
   assert.ok(!fileBusy(err('ENOENT')) && !fileBusy(new Error('x')));
 });
+
+test('review w7566: an empty ticket ages by its mtime; a dead pid drops it at once; an unreadable one is still aged', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const old = Date.now() - 5 * 60_000;
+  const name = (pid: number, tag: string) => path.join(line, `${String(old).padStart(15, '0')}-${String(pid).padStart(10, '0')}-${tag}`);
+  // A take killed mid-write whose pid runs again (Windows reuse): its empty ticket last changed 5 min ago, so it is dropped.
+  const reused = name(777, 'aaaaaa');
+  fs.writeFileSync(reused, '');
+  fs.utimesSync(reused, old / 1000, old / 1000);
+  // A dead pid's empty ticket, written just now: dropped at once by the pid check.
+  const dead = name(888, 'bbbbbb');
+  fs.writeFileSync(dead, '');
+  // A ticket whose read fails EPERM every time (another account's ACL), stale by mtime: dropped, not kept for good.
+  const locked = name(999, 'cccccc');
+  fs.writeFileSync(locked, 'x');
+  fs.utimesSync(locked, old / 1000, old / 1000);
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (p === locked) throw Object.assign(new Error('EPERM'), { code: 'EPERM', path: locked });
+    return (read as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = (pid) => pid !== 888;
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 0, 'it waited behind none of them');
+  assert.ok(!fs.existsSync(reused) && !fs.existsSync(dead) && !fs.existsSync(locked));
+});
