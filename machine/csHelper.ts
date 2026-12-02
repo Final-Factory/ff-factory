@@ -5,7 +5,7 @@
  * step's admin-owned copy of the code (w7036, scripts/worker/elevatedRun.ts's ELEVATED_CODE) can take it alone; the daemon
  * reaches it through machine/workerCaps.ts.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +17,67 @@ import path from 'node:path';
  * under %SystemRoot%. Undefined, after a line to `log` naming `what`, when it cannot be built.
  */
 export function csHelper(appDir: string, source: string, prefix: string, what: string, log: (s: string) => void = () => undefined, csc = defaultCsc(), env?: NodeJS.ProcessEnv): string | undefined {
+  const job = buildJob(appDir, source, prefix, what, log);
+  if (typeof job !== 'object') return job;
+  try {
+    const r = spawnSync(csc, job.args, { encoding: 'utf8', windowsHide: true, timeout: 120_000, cwd: job.bin, ...(env ? { env } : {}) });
+    return job.settle({ status: r.status, out: r.stderr || r.stdout || String(r.error ?? '') });
+  } catch (e) {
+    return job.fail(e);
+  }
+}
+
+/** What csc answered: its exit code (null when it was killed or could not start) and the text to log when it failed. */
+export interface CscRan {
+  status: number | null;
+  out: string;
+}
+export type CscRun = (csc: string, args: string[], o: { cwd: string; timeoutMs: number; env?: NodeJS.ProcessEnv }) => Promise<CscRan>;
+
+/** execFile, awaited: csc runs as a child and the caller's event loop goes on meanwhile (w7768 item 1). */
+const runCscAsync: CscRun = (csc, args, o) =>
+  new Promise((resolve) => {
+    execFile(csc, args, { encoding: 'utf8', windowsHide: true, timeout: o.timeoutMs, cwd: o.cwd, maxBuffer: 4 * 1024 * 1024, ...(o.env ? { env: o.env } : {}) }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? ((err as unknown as { code: number }).code) : null) : 0;
+      resolve({ status: code, out: stderr || stdout || (err ? err.message : '') });
+    });
+  });
+
+/**
+ * csHelper with csc run as a child process the caller awaits, not spawnSync (w7768 item 1: the daemon's event loop is not
+ * held for up to csc's 120 s). The same exe, name and checks as csHelper; `run` is csc's runner (tests give a fake).
+ */
+export async function csHelperAsync(
+  appDir: string,
+  source: string,
+  prefix: string,
+  what: string,
+  log: (s: string) => void = () => undefined,
+  csc = defaultCsc(),
+  env?: NodeJS.ProcessEnv,
+  run: CscRun = runCscAsync,
+): Promise<string | undefined> {
+  const job = buildJob(appDir, source, prefix, what, log);
+  if (typeof job !== 'object') return job;
+  try {
+    return job.settle(await run(csc, job.args, { cwd: job.bin, timeoutMs: 120_000, env }));
+  } catch (e) {
+    return job.fail(e);
+  }
+}
+
+/**
+ * The steps csHelper and csHelperAsync share: the exe's path from the source's hash (an exe there already is the answer, a
+ * string; no source is undefined after a log line), else a `.part.exe` to build under a name of its own and csc's arguments
+ * for it, then `settle` to rename it into place once csc answered (two hosts starting at once do not see a half-written exe).
+ */
+function buildJob(
+  appDir: string,
+  source: string,
+  prefix: string,
+  what: string,
+  log: (s: string) => void,
+): string | undefined | { bin: string; args: string[]; settle(r: CscRan): string | undefined; fail(e: unknown): undefined } {
   let src: string;
   try {
     src = fs.readFileSync(source, 'utf8');
@@ -27,31 +88,41 @@ export function csHelper(appDir: string, source: string, prefix: string, what: s
   const bin = path.join(appDir, 'bin');
   const exe = path.join(bin, `${prefix}-${createHash('sha256').update(src).digest('hex').slice(0, 12)}.exe`);
   if (fs.existsSync(exe)) return exe;
+  const part = `${exe.slice(0, -4)}.${process.pid}.part.exe`;
+  const cs = `${part}.cs`;
+  const fail = (e: unknown): undefined => {
+    log(`${what}: could not build: ${(e as Error).message}`);
+    fs.rmSync(cs, { force: true });
+    fs.rmSync(part, { force: true });
+    return undefined;
+  };
   try {
     fs.mkdirSync(bin, { recursive: true });
-    // Built under a name of its own, then renamed: two hosts starting at once do not see a half-written exe.
-    const part = `${exe.slice(0, -4)}.${process.pid}.part.exe`;
-    const cs = `${part}.cs`;
     fs.writeFileSync(cs, src);
-    // The references Add-Type gave these sources (System, System.Core), no csc.rsp (/noconfig), optimized as Add-Type's
-    const r = spawnSync(csc, ['/nologo', '/noconfig', '/target:exe', '/optimize+', '/r:System.dll', '/r:System.Core.dll', `/out:${part}`, cs], { encoding: 'utf8', windowsHide: true, timeout: 120_000, cwd: bin, ...(env ? { env } : {}) });
-    fs.rmSync(cs, { force: true });
-    if (r.status !== 0 || !fs.existsSync(part)) {
-      log(`${what}: could not build: ${(r.stderr || r.stdout || String(r.error ?? '')).trim().slice(0, 400)}`);
-      fs.rmSync(part, { force: true });
-      return undefined;
-    }
-    try {
-      fs.renameSync(part, exe);
-    } catch {
-      // another host renamed its own first
-      fs.rmSync(part, { force: true });
-    }
-    return fs.existsSync(exe) ? exe : undefined;
   } catch (e) {
-    log(`${what}: could not build: ${(e as Error).message}`);
-    return undefined;
+    return fail(e);
   }
+  return {
+    bin,
+    // The references Add-Type gave these sources (System, System.Core), no csc.rsp (/noconfig), optimized as Add-Type's
+    args: ['/nologo', '/noconfig', '/target:exe', '/optimize+', '/r:System.dll', '/r:System.Core.dll', `/out:${part}`, cs],
+    settle(r: CscRan) {
+      fs.rmSync(cs, { force: true });
+      if (r.status !== 0 || !fs.existsSync(part)) {
+        log(`${what}: could not build: ${r.out.trim().slice(0, 400)}`);
+        fs.rmSync(part, { force: true });
+        return undefined;
+      }
+      try {
+        fs.renameSync(part, exe);
+      } catch {
+        // another host renamed its own first
+        fs.rmSync(part, { force: true });
+      }
+      return fs.existsSync(exe) ? exe : undefined;
+    },
+    fail,
+  };
 }
 
 /** The .NET Framework 4's csc.exe under %SystemRoot%: Framework64's on a 64-bit Windows, else Framework's. */

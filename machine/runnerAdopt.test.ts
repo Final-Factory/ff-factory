@@ -6,10 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { RUNNER_PRIORITY_ENFORCE } from './runnerPriority.ts';
 import type { Exec } from './lowIntegrity.ts';
+import { csHelperAsync } from './csHelper.ts';
 import {
   ADOPT_PROFILES,
+  ADOPT_ENV_KEYS,
   ADOPT_SCRIPT,
   RunnerAdopt,
+  adoptBaseEnv,
+  adoptRefusedLine,
+  droppedPathLines,
+  pathEntryProblem,
   adoptListenerRoots,
   adoptPath,
   adoptedEnv,
@@ -206,6 +212,8 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck' | 
   runTimedOut?: string;
   /** With runTimedOut: whether the tree's end was confirmed (default true). */
   runEnded?: boolean;
+  /** The helper (winRunnerAdopt.cs) could not be built. */
+  helperFails?: boolean;
 };
 
 /** schtasks /query /fo csv /nh as Windows prints it: a blank line, then one row per task and trigger. */
@@ -274,6 +282,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       clock += ms;
     },
     now: () => clock,
+    helperReady: async () => !o.helperFails,
     deleteFiles: async (dir, want, files) => deleteFinal(dir, want, files),
     ...o,
   };
@@ -934,10 +943,10 @@ test('w7725 item 5: the installer\'s PATH is Windows\' own folders and Git first
       '',
       'V:\\ffw\\tools\\python',
     ].join(';'),
-    keep: async (d) => {
+    problem: async (d) => {
       asked.push(d);
       if (d === 'E:\\throws') throw new Error('icacls');
-      return kept.has(d);
+      return kept.has(d) ? undefined : `${d} is labelled Low`;
     },
   });
   assert.deepEqual(r.value.split(';'), [
@@ -950,7 +959,26 @@ test('w7725 item 5: the installer\'s PATH is Windows\' own folders and Git first
     'C:\\Program Files\\GitHub CLI',
     'V:\\ffw\\tools\\python',
   ]);
-  assert.deepEqual(r.dropped, ['.\\bin', 'bin', '\\\\host\\share', 'V:\\ffw\\tools\\..\\sandboxes', 'V:\\ffw\\tmp\\low', '"C:\\quoted"', '%USERPROFILE%\\bin', 'E:\\throws']);
+  assert.deepEqual(r.dropped.map((x) => x.dir), ['.\\bin', 'bin', '\\\\host\\share', 'V:\\ffw\\tools\\..\\sandboxes', 'V:\\ffw\\tmp\\low', '"C:\\quoted"', '%USERPROFILE%\\bin', 'E:\\throws']);
+  // w7768 item 4: each with why
+  assert.deepEqual(
+    r.dropped.map((x) => x.why),
+    [
+      'not a folder on a drive (C:\\...)',
+      'not a folder on a drive (C:\\...)',
+      'not a folder on a drive (C:\\...)',
+      'it has a .. in it',
+      'V:\\ffw\\tmp\\low is labelled Low',
+      'not a folder on a drive (C:\\...)',
+      'not a folder on a drive (C:\\...)',
+      'it could not be checked (icacls)',
+    ],
+  );
+  const q = await adoptPath({ sys: 'C:\\Windows', programFiles: 'C:\\Program Files', daemonPath: 'C:\\a"b;C:\\100%', problem: async () => undefined });
+  assert.deepEqual(q.dropped, [
+    { dir: 'C:\\a"b', why: 'it has a quote or a % in it' },
+    { dir: 'C:\\100%', why: 'it has a quote or a % in it' },
+  ]);
   // only drive-rooted folders are asked about, each once
   assert.deepEqual(asked, ['D:\\tools\\node', 'V:\\ffw\\tmp\\low', 'C:\\Program Files\\GitHub CLI', 'E:\\throws', 'V:\\ffw\\tools\\python']);
 });
@@ -1126,9 +1154,133 @@ test('review of #1850: a PATH folder below Medium, under one, or a link in or to
   assert.equal(await keep('D:\\safe\\link'), true, 'a link in a Medium chain, to a Medium chain');
   assert.ok(asked.every((x) => x.startsWith('icacls ')));
   // one PATH's entries share icacls' answers
-  const cache = new Map<string, Promise<boolean>>();
+  const cache = new Map<string, Promise<string | undefined>>();
   asked.length = 0;
   await keepPathEntry('D:\\tools\\bin', exec, fsx, cache);
   await keepPathEntry('D:\\tools', exec, fsx, cache);
   assert.deepEqual(asked, ['icacls D:\\tools\\bin', 'icacls D:\\tools', 'icacls D:\\']);
+  // w7768 item 4: why each is left out, for the daemon log
+  const why = (d: string) => pathEntryProblem(d, exec, fsx);
+  assert.equal(await why('D:\\tools\\bin'), undefined);
+  assert.equal(await why('D:\\low\\kept-medium'), 'D:\\low is labelled Low');
+  assert.equal(await why('D:\\untrusted'), 'D:\\untrusted is labelled Untrusted');
+  assert.match((await why('D:\\tools\\unreadable'))!, /^icacls could not read D:\\tools\\unreadable \(exit 5: Access is denied\.\)$/);
+  assert.equal(await why('D:\\tools\\file'), 'D:\\tools\\file is not a folder');
+  assert.equal(await why('D:\\linked\\inner'), 'D:\\linked is a link or junction');
+  assert.equal(await why('D:\\safe\\tolow'), 'it links to D:\\low\\kept-medium, and D:\\low is labelled Low');
+  const gone = { ...fsx, stat: () => { throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }); } };
+  assert.equal(await pathEntryProblem('D:\\gone', exec, gone), 'D:\\gone could not be read (ENOENT)');
+});
+
+test('w7768 item 4: each PATH entry left out is its own log line with why, safe for the log, at most 40', () => {
+  const lines = droppedPathLines(NAME, [
+    { dir: 'D:\\low', why: 'D:\\low is labelled Low' },
+    { dir: 'D:\\x\nfake line', why: 'it could not be checked (a\u2028b)' },
+  ]);
+  assert.deepEqual(lines, [
+    `runner adopt: ${NAME}: the installer's PATH leaves out D:\\low: D:\\low is labelled Low`,
+    `runner adopt: ${NAME}: the installer's PATH leaves out D:\\x fake line: it could not be checked (a b)`,
+  ]);
+  const many = droppedPathLines(NAME, Array.from({ length: 45 }, (_, i) => ({ dir: `D:\\${i}`, why: 'gone' })));
+  assert.equal(many.length, 41);
+  assert.equal(many[40], `runner adopt: ${NAME}: and 5 more PATH entries left out`);
+});
+
+test('w7768 item 2: the daemon logs a refused message through logSafe, so a key with a line break in it stays on one line', () => {
+  const problem = runnerAdoptMsgProblem({ type: 'ffu_runner_adopt', id: 'x', name: NAME, 'a\nrunner adopt: adopted ffu-x': 1 })!;
+  assert.match(problem, /\n/, 'the problem names the key as sent');
+  const line = adoptRefusedLine(problem);
+  assert.doesNotMatch(line, /[\r\n\u2028\u2029]/);
+  assert.match(line, /^runner adopt: refused: ffu_runner_adopt takes no a runner adopt: adopted ffu-x/);
+  // the daemon's ffu_runner_adopt case logs that line, not the raw text
+  const daemon = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
+  assert.ok(daemon.includes('log(adoptRefusedLine(text));'));
+  assert.ok(!daemon.includes('log(`runner adopt: refused: ${text}`)'));
+});
+
+test('w7768 item 6: the installer run gets Windows\' own variables only, never the daemon\'s switches, tokens or PSModulePath', () => {
+  const env = {
+    SYSTEMROOT: 'C:\\Windows',
+    windir: 'C:\\Windows',
+    ProgramFiles: 'C:\\Program Files',
+    'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+    USERPROFILE: 'C:\\Users\\loth',
+    LOCALAPPDATA: 'C:\\Users\\loth\\AppData\\Local',
+    FFU_RUNNER_OUTSIDE_ROOT: '1',
+    FFU_RUNNER_GROUP: 'other',
+    FFU_RUNNER_TOKEN: 'secret',
+    RUSTUP_DIST_SERVER: 'https://example.invalid',
+    CARGO_HOME: 'C:\\cargo',
+    PSModulePath: 'D:\\low\\modules',
+    GH_TOKEN: 'secret',
+    HTTPS_PROXY: 'http://proxy.invalid',
+    Path: 'C:\\Windows',
+    TEMP: 'C:\\tmp',
+    NODE_OPTIONS: '--require x',
+  };
+  assert.deepEqual(adoptBaseEnv(env), {
+    SYSTEMROOT: 'C:\\Windows',
+    windir: 'C:\\Windows',
+    ProgramFiles: 'C:\\Program Files',
+    'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+    USERPROFILE: 'C:\\Users\\loth',
+    LOCALAPPDATA: 'C:\\Users\\loth\\AppData\\Local',
+  });
+  // nothing the installer reads as a switch is on the list
+  for (const k of ADOPT_ENV_KEYS) assert.doesNotMatch(k, /^(FFU_|FF_|CARGO|RUSTUP|PATH$|TEMP$|TMP$|PSModulePath$)/i, k);
+});
+
+test('w7768 item 1: a helper that cannot be built refuses before anything is fetched, staged or written', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { helperFails: true });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w7768', 'vault-token');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /helper .* could not be built .*nothing was installed/);
+    assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [`task list ${NAME}`]);
+    assert.equal(fs.existsSync(path.join(root, 'ffu-runners')), false);
+    assert.equal(fs.existsSync(path.join(root, 'tmp-daemon')), false);
+    assert.equal(fs.existsSync(target), false);
+    assert.ok(fs.existsSync(path.join(source, '.credentials')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7768 item 1: csHelperAsync builds once, by a child the event loop runs beside, and leaves nothing half-built', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cshelper-'));
+  try {
+    const src = path.join(dir, 'x.cs');
+    fs.writeFileSync(src, 'class X {}');
+    const logs: string[] = [];
+    let runs = 0;
+    const ok = async (_csc: string, args: string[]) => {
+      runs++;
+      const out = args.find((a) => a.startsWith('/out:'))!.slice(5);
+      fs.writeFileSync(out, 'MZ');
+      return { status: 0, out: '' };
+    };
+    const exe = await csHelperAsync(dir, src, 'fft', 'test', (l) => logs.push(l), 'csc.exe', undefined, ok);
+    assert.match(path.basename(exe ?? ''), /^fft-[0-9a-f]{12}\.exe$/);
+    assert.equal(await csHelperAsync(dir, src, 'fft', 'test', (l) => logs.push(l), 'csc.exe', undefined, ok), exe);
+    assert.equal(runs, 1, 'an exe there already is not built again');
+    fs.writeFileSync(src, 'class Y {}');
+    const bad = async () => ({ status: 1, out: 'error CS1002: ; expected' });
+    assert.equal(await csHelperAsync(dir, src, 'fft', 'test', (l) => logs.push(l), 'csc.exe', undefined, bad), undefined);
+    assert.match(logs.join('\n'), /test: could not build: error CS1002/);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'bin')), [path.basename(exe!)], 'no .part.exe or .cs left');
+    // the default runner is a child process: timers fire while it runs (spawnSync would hold them until it ended)
+    fs.writeFileSync(src, 'class Z {}');
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 1);
+    try {
+      assert.equal(await csHelperAsync(dir, src, 'fft', 'test', (l) => logs.push(l), process.execPath), undefined);
+    } finally {
+      clearInterval(timer);
+    }
+    assert.ok(ticks > 0, 'the event loop ran while csc did');
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'bin')), [path.basename(exe!)]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
