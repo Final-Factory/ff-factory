@@ -194,6 +194,8 @@ ssh, the portal runs one `machine_daemon restart` at most every 30 minutes (`ser
 `[machines] backstop (w6784, warn-only): ... would run machine_daemon restart` instead. `FF_DAEMON_BACKSTOP=enforce` in
 the portal's environment (or `DAEMON_BACKSTOP.mode`) makes it act, and `off` turns it off. It leaves alone a daemon
 stopped on purpose, relocated or waiting for its installer, a computer ssh does not reach, and a `noSsh` install (w4674).
+It holds while an update job over the daemon's link is under way (that job waits for, restarts or rolls back its own
+daemon, w7646), and while the daemon's own log, read over ssh, shows a start after the drop that still writes (below).
 
 What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
 - **A daemon that still dials is running.** The only two warnings (LothDesktop at 09:17Z and Biscuit at 09:32Z on
@@ -208,6 +210,17 @@ What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
   treats that machine like any other.
 - **The 30 minutes hold across portal restarts.** When it last acted is kept on the machine record (`backstopAt`). Before,
   it was kept in memory, so a portal restart let it act again 10 minutes later.
+- **A daemon that is still starting is not stuck (the second look, 2026-12-01 to 12-02).** The one warning in the first
+  day after #1810 (LothDesktop, 07:42Z on 2026-12-02) was wrong too. A `machine_update` at 07:31Z restarted the daemon,
+  which then spent 26 minutes filling its slot Claude homes under a full CPU before it connected (w7646). It dialled
+  nothing, so the dial hold did not apply. The update job's own restarts at 07:34, 07:39 and 07:42Z each began that
+  start again, and an enforced restart would have done the same. The backstop now reads the tail of the daemon's log over
+  ssh (`daemonLogTail`; on Windows the newest of `daemon.log` and `daemon.held<N>.log`) with the machine's own time, and
+  holds while it shows a start of its own (the probe guard's line) at or after the drop, at most `DAEMON_LOOP_STARTS` (2)
+  of them, with a stamped line under `DAEMON_BUSY_MS` (5 min) old (`server/daemonStartLog.ts`, shared with the update
+  job's `daemonLogWatch`). `skewMs` (2 min) allows for the two clocks. A daemon stuck mid-exit started before the drop,
+  so it never counts, whatever it still writes. A crash loop does not count either, and a log it cannot read leaves the
+  rule as it was. The journal says once per reason why it holds: `[machines] backstop: <id> is offline; holding: ...`.
 - **Agents keep running through a restart because agent hosts are detached (w605), not because of a check.** Measured on
   BEAST on 2026-10-07 ("Why detached" below): node's own job ends only its plain children, and Task Scheduler's stop ends
   only the task's process. `controlDaemon`'s live-agent refusal does not fire for an offline machine (its count is 0).
