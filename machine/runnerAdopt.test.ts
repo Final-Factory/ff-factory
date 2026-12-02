@@ -4,19 +4,25 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { RUNNER_PRIORITY_ENFORCE } from './runnerPriority.ts';
 import {
   ADOPT_PROFILES,
   ADOPT_SCRIPT,
   RunnerAdopt,
+  adoptListenerRoots,
   adoptedEnv,
   envOutsideRoot,
   findSources,
+  lastEnvValue,
+  logSafe,
   plainChain,
   readRegistrationFiles,
   registrationProblem,
   runnerAdoptMsgProblem,
   namesFolder,
+  runKillingTree,
   runsAs,
+  scriptPid,
   taskListed,
   type RunnerAdoptDeps,
 } from './runnerAdopt.ts';
@@ -178,6 +184,10 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots'> & {
   taskMadeByScript?: boolean;
   /** The folder the task's action names (default: the target). */
   taskFolder?: string;
+  /** From this listing on (0-based) a task of the name is listed: one made by hand while the adopt runs. */
+  taskAppearsAt?: number;
+  /** The installer timed out: runScript answers so (its tree ended), after making its task when taskMadeByScript allows. */
+  runTimedOut?: string;
 };
 
 /** schtasks /query /fo csv /nh as Windows prints it: a blank line, then one row per task and trigger. */
@@ -187,6 +197,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
   const calls: string[] = [];
   let looks = 0;
   let made = false;
+  let lists = 0;
   let deletedWhileTarget: boolean | undefined;
   const d: RunnerAdoptDeps = {
     machine: 'lothlaptop',
@@ -204,6 +215,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       made = true;
       const code = o.scriptCode ?? 0;
       if (o.lockHome) fs.chmodSync(path.dirname(dir), 0o555);
+      if (o.runTimedOut) return { code: -1, out: 'rustup: downloading', timedOut: o.runTimedOut };
       return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : 'boom' };
     },
     task: async (verb, name) => {
@@ -212,7 +224,8 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       if (verb === 'list') {
         if (o.taskList) return o.taskList;
         // the installer makes the task: from its run on it is listed, unless it failed before (taskMadeByScript false)
-        const there = o.taskThere || (made && o.taskMadeByScript !== false);
+        const there = o.taskThere || (o.taskAppearsAt !== undefined && lists >= o.taskAppearsAt) || (made && o.taskMadeByScript !== false);
+        lists++;
         return { code: 0, out: there ? `${TASKS}"\\${name.toUpperCase()}","N/A","Ready"\r\n` : TASKS };
       }
       if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d &quot;${o.taskFolder ?? path.join(root, 'ffu-runners', name)}&quot; &amp;&amp; run.cmd</Arguments></Exec>` };
@@ -246,7 +259,7 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      [`task list ${NAME}`, 'fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
+      [`task list ${NAME}`, 'fetch vault-token', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
     );
     assert.deepEqual(fs.readdirSync(target).sort(), ['.credentials', '.credentials_rsaparams', '.env', '.path', '.runner']);
     assert.deepEqual(fs.readFileSync(path.join(target, '.credentials_rsaparams')), DPAPI);
@@ -540,5 +553,163 @@ test('a clean-up that cannot remove the folder still deletes the task first and 
   } finally {
     fs.chmodSync(path.join(root, 'ffu-runners'), 0o755);
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F3: a task that appears before the installer runs stops it, and the undo leaves that task alone', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    // the first listing is clean, the second (just before the installer) lists a task made by hand meanwhile
+    const { d, calls } = fakeDeps(root, { taskAppearsAt: 1, taskFolder: 'V:\\hand\\ffu-lothlaptop-1' });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /appeared while the registration was copied/);
+    const acts = calls.filter((c) => !c.startsWith('log'));
+    assert.deepEqual(acts, [`task list ${NAME}`, 'fetch -', `task list ${NAME}`], 'no installer, no xml look, no delete');
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F3: a second listing that is no answer stops the installer too (fails closed)', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root);
+    let n = 0;
+    const task = d.task;
+    d.task = async (verb, name) => (verb === 'list' && n++ === 1 ? { code: 1, out: 'ERROR: busy' } : task(verb, name));
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /could not be listed again before the installer \(schtasks exit 1\)/);
+    assert.ok(!calls.some((c) => c.startsWith('run ')), 'the installer never ran');
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F4: a Runner.Listener whose command line was not readable makes the census unknown, and the adopt refuses', async () => {
+  const known = { pid: 10, ppid: 1, cmd: '"V:\\ffw\\ffu-runners\\ffu-a\\bin\\Runner.Listener.exe" run --startuptype service', name: 'Runner.Listener.exe' };
+  assert.deepEqual(adoptListenerRoots([known, { pid: 11, ppid: 1, cmd: 'cmd.exe /c x', name: 'cmd.exe' }]), ['V:/ffw/ffu-runners/ffu-a']);
+  // parseWinProcs gives the name as the command line when CIM could not read it (elevated, another user's, a service's)
+  for (const blind of [
+    { pid: 12, ppid: 1, cmd: 'Runner.Listener.exe', name: 'Runner.Listener.exe' },
+    { pid: 13, ppid: 1, cmd: '', name: 'Runner.Listener.exe' },
+    { pid: 14, ppid: 1, cmd: 'Runner.Listener' },
+  ]) {
+    assert.throws(() => adoptListenerRoots([known, blind]), new RegExp(`pid ${blind.pid}.*unknown`));
+  }
+  // a worker or another program naming a listener in its arguments is not a blind listener
+  assert.deepEqual(adoptListenerRoots([known, { pid: 15, ppid: 1, cmd: 'powershell -c Get-Process Runner.Listener', name: 'powershell.exe' }]).length, 1);
+
+  const { root, source } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root);
+    d.listenerRoots = async () => adoptListenerRoots([{ pid: 12, ppid: 1, cmd: 'Runner.Listener.exe', name: 'Runner.Listener.exe' }]);
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /could not be listed .*could not be read.*refused, nothing was changed/);
+    assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [], 'no task call, no fetch, no installer');
+    assert.equal(fs.existsSync(path.join(root, 'ffu-runners', NAME)), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F5: at the timeout the whole tree is ended before the run is aborted, and the answer says so', async () => {
+  const order: string[] = [];
+  const r = await runKillingTree({
+    timeoutMs: 20,
+    start: (signal) =>
+      new Promise((resolve) => {
+        signal.addEventListener('abort', () => {
+          order.push('abort');
+          resolve({ code: 1, out: 'killed' });
+        });
+      }),
+    findPid: async () => {
+      order.push('find');
+      return 4242;
+    },
+    killTree: async (pid) => {
+      order.push(`kill ${pid}`);
+      return { code: 0 };
+    },
+  });
+  assert.deepEqual(order, ['find', 'kill 4242', 'abort']);
+  assert.equal(r.code, -1);
+  assert.match(r.timedOut ?? '', /process tree \(powershell pid 4242\) was ended/);
+
+  // no pid found, or a kill that fails: still aborted, and said
+  const r2 = await runKillingTree({ timeoutMs: 5, start: (s) => new Promise((res) => s.addEventListener('abort', () => res({ code: 1, out: '' }))), findPid: async () => undefined, killTree: async () => ({ code: 0 }) });
+  assert.match(r2.timedOut ?? '', /could not be found, so only the run was aborted/);
+  const r3 = await runKillingTree({ timeoutMs: 5, start: (s) => new Promise((res) => s.addEventListener('abort', () => res({ code: 1, out: '' }))), findPid: async () => 7, killTree: async () => ({ code: 128 }) });
+  assert.match(r3.timedOut ?? '', /taskkill \/T \/F \/PID 7 answered 128/);
+  // a run that ends in time is answered as it is, and nothing is killed
+  let killed = false;
+  const r4 = await runKillingTree({ timeoutMs: 10_000, start: async () => ({ code: 0, out: 'OK: x' }), findPid: async () => 1, killTree: async () => ((killed = true), { code: 0 }) });
+  assert.deepEqual(r4, { code: 0, out: 'OK: x' });
+  assert.equal(killed, false);
+});
+
+test('w7705 F5: scriptPid finds only the daemon\'s own powershell running the staged script', () => {
+  const script = 'V:\\ffw\\tmp-daemon\\runner-adopt\\install-ffu-runner.ps1';
+  const ps = (pid: number, ppid: number, file: string) => ({ pid, ppid, cmd: `"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -File ${file} ffu-windows -Name ffu-x`, name: 'powershell.exe' });
+  assert.equal(scriptPid([ps(5, 99, script), ps(6, 100, script)], script, 100), 6);
+  assert.equal(scriptPid([ps(5, 100, 'V:\\ffw\\sandboxes\\x\\install-ffu-runner.ps1')], script, 100), undefined);
+  assert.equal(scriptPid([ps(6, 100, script.toUpperCase().replace(/\\/g, '/'))], script, 100), 6);
+  assert.equal(scriptPid([{ pid: 7, ppid: 100, cmd: `notepad.exe ${script}`, name: 'notepad.exe' }], script, 100), undefined);
+});
+
+test('w7705 F5: an installer that timed out is undone, and the answer names the timeout and how its tree ended', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { runTimedOut: 'its process tree (powershell pid 9) was ended', taskMadeByScript: false });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /the installer timed out after \d+ min \(its process tree \(powershell pid 9\) was ended\)/);
+    assert.match(r.text, /was removed, and the registration stays/);
+    assert.ok(!calls.includes(`task delete ${NAME}`));
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 nit: envOutsideRoot reads the last value of a key, any case, as the runner does', () => {
+  const ok = ['TEMP', 'TMP', 'TMPDIR'].map((k) => `${k}=V:\\ffw\\ffu-runners\\${NAME}\\_tmp`).concat(['CARGO_HOME=V:\\ffw\\ffu-runners\\cargo', 'RUSTUP_HOME=V:\\ffw\\ffu-runners\\rustup']).join('\r\n');
+  assert.equal(lastEnvValue('TEMP=a\r\ntemp=b\r\nTEMP=c\r\nTemp=d\r\n', 'TEMP'), 'd');
+  assert.equal(lastEnvValue('X=1', 'TEMP'), undefined);
+  // a lone CR ends a line for the runner too, so a value hidden after one is still seen
+  assert.equal(lastEnvValue('TEMP=V:\\ffw\\t\rTEMP=C:\\x', 'TEMP'), 'C:\\x');
+  // a later line (another spelling) that points outside wins, so it is caught
+  assert.match(envOutsideRoot(`${ok}\r\ncargo_home=C:\\Users\\x\\.cargo`, 'V:\\ffw')!, /CARGO_HOME \(C:\\Users/);
+  // an earlier outside value overridden by a later inside one is what the runner uses: fine
+  assert.equal(envOutsideRoot(`Temp=C:\\Temp\r\n${ok}`, 'V:\\ffw'), undefined);
+});
+
+test('w7705 nit: the caller\'s why reaches the daemon log on one line, its control characters as spaces', async () => {
+  assert.equal(logSafe('a\nb\r\x1b[31mc\u2028d\x7f'), 'a b  [31mc d ');
+  const { root } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { taskThere: true });
+    await new RunnerAdopt(d).adopt(NAME, 'w7650\nrunner adopt: ffu-x: adopted: forged');
+    const logs = calls.filter((c) => c.startsWith('log '));
+    assert.equal(logs.length, 1);
+    assert.ok(!/[\r\n]/.test(logs[0]), logs[0]);
+    assert.match(logs[0], /\(w7650 runner adopt: ffu-x: adopted: forged\): already:/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 nit: no adopt profile with a priority other than 4 is on a machine runnerPriority enforces Normal on', () => {
+  for (const [machine, p] of Object.entries(ADOPT_PROFILES)) {
+    if (p.priority !== 4) assert.ok(!RUNNER_PRIORITY_ENFORCE.has(machine), `${machine}'s task runs at ${p.priority}, but runnerPriority.ts would raise it to Normal`);
   }
 });

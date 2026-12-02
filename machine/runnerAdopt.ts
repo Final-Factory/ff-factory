@@ -29,7 +29,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { REGISTRATION_FILES } from './runnerMove.ts';
-import { envFileValues, sameRoot, withEnv } from './runnerEnv.ts';
+import { sameRoot, withEnv } from './runnerEnv.ts';
 import { isFfuRunner } from './runnerPlace.ts';
 import { runnerCensus } from './benchRunners.ts';
 import { trustedGh } from './evidenceGate.ts';
@@ -307,11 +307,24 @@ export function adoptedEnv(envText: string | undefined, dotPath: string, profile
   return withEnv(envText, [...profile.env.map(([k, v]) => [k, v] as [string, string]), ['PATH', pathValue]], 'win32');
 }
 
+/**
+ * The value a .env line last gives `key`, its case ignored: the runner sets each line in turn into a Windows environment,
+ * whose names are case-insensitive, so the last line wins (w7705; envFileValues keeps the first spelling's place).
+ */
+export function lastEnvValue(envText: string, key: string): string | undefined {
+  let v: string | undefined;
+  // File.ReadAllLines, as the listener reads .env, ends a line at CR, LF or CRLF
+  for (const line of envText.split(/\r\n|\r|\n/)) {
+    const i = line.indexOf('=');
+    if (i > 0 && line.slice(0, i).toUpperCase() === key.toUpperCase()) v = line.slice(i + 1);
+  }
+  return v;
+}
+
 /** The .env values that must name folders inside the worker root ("Write only inside the worker install"), and why one is not. */
 export function envOutsideRoot(envText: string, root: string): string | undefined {
-  const have = envFileValues(envText);
   for (const k of ['TEMP', 'TMP', 'TMPDIR', 'CARGO_HOME', 'RUSTUP_HOME']) {
-    const v = [...have].find(([x]) => x.toUpperCase() === k)?.[1];
+    const v = lastEnvValue(envText, k);
     if (v === undefined) return `.env has no ${k}`;
     const under = sameRoot(v, root, 'win32') || v.replace(/\//g, '\\').toLowerCase().startsWith(`${root.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()}\\`);
     if (!under || /(^|[\\/])\.\.([\\/]|$)/.test(v)) return `.env's ${k} (${v}) is outside ${root}`;
@@ -335,7 +348,7 @@ export interface RunnerAdoptDeps {
   /** The installer's text at the pinned commit, with the token the portal sent as the last try; the reason when none could read it. */
   fetchScript(githubToken: string | undefined): Promise<{ text?: string; error?: string }>;
   /** Runs the checked script: powershell.exe -File <script> <labels> -Name <name>, with `env` added to the daemon's (no shell). */
-  runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string }>;
+  runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string; timedOut?: string }>;
   /**
    * schtasks: list every task (/query /fo csv /nh, `name` unused), a task's definition (/query /tn <name> /xml), /run /tn
    * <name>, and /delete when a failed install must not leave the task it made pointing at a removed folder.
@@ -391,6 +404,74 @@ export function runsAs(root: string, name: string): boolean {
   }
 }
 
+/**
+ * The folder of every runner listener in a process list, or a throw when one cannot be placed (w7705): a Runner.Listener
+ * whose command line was not readable (an elevated one, another user's, a service's: parseWinProcs then gives only its
+ * name) is a listener the census does not see, so whether <name> runs already is unknown, and the adopt is refused.
+ */
+export function adoptListenerRoots(procs: Proc[]): string[] {
+  const listeners = runnerCensus(procs).listeners;
+  const seen = new Set(listeners.map((l) => l.pid));
+  const isListener = (p: Proc) => /^runner\.listener(\.exe)?$/i.test(p.name ?? '') || /(^|[\\/"])runner\.listener(\.exe)?"?$/i.test(p.cmd.trim());
+  const blind = procs.filter((p) => isListener(p) && !seen.has(p.pid));
+  if (blind.length > 0) throw new Error(`a runner listener's command line could not be read (pid ${blind.map((p) => p.pid).join(', ')}), so where it runs from is unknown`);
+  return listeners.map((l) => l.root);
+}
+
+/**
+ * The installer's powershell, by the daemon's own child whose command line names the staged script (a daemon-only Medium
+ * path), so a timeout ends its whole tree and not a process of the same name elsewhere (w7705).
+ */
+export function scriptPid(procs: Proc[], script: string, daemonPid: number): number | undefined {
+  const s = script.replace(/\//g, '\\').toLowerCase();
+  return procs.find((p) => p.ppid === daemonPid && /powershell(\.exe)?"?\s/i.test(p.cmd) && p.cmd.replace(/\//g, '\\').toLowerCase().includes(s))?.pid;
+}
+
+/**
+ * Runs the installer with a timeout that ends its whole process tree (w7705): execFile's own timeout kills powershell.exe
+ * only, and rustup-init and its children would keep writing into the folder the undo removes. At the timeout the tree is
+ * ended first (taskkill /T /F), then the run is aborted; the answer says it timed out.
+ */
+export async function runKillingTree(o: {
+  start(signal: AbortSignal): Promise<{ code: number; out: string }>;
+  findPid(): Promise<number | undefined>;
+  killTree(pid: number): Promise<{ code: number }>;
+  timeoutMs: number;
+}): Promise<{ code: number; out: string; timedOut?: string }> {
+  const ac = new AbortController();
+  let timedOut: string | undefined;
+  let ending: Promise<void> | undefined;
+  const timer = setTimeout(() => {
+    ending = (async () => {
+      let how = 'its process tree could not be found, so only the run was aborted';
+      try {
+        const pid = await o.findPid();
+        if (pid) {
+          const k = await o.killTree(pid);
+          how = k.code === 0 ? `its process tree (powershell pid ${pid}) was ended` : `taskkill /T /F /PID ${pid} answered ${k.code}`;
+        }
+      } catch (e) {
+        how = `its process tree could not be ended (${(e as Error).message.slice(0, 120)})`;
+      } finally {
+        timedOut = how;
+        ac.abort();
+      }
+    })();
+  }, o.timeoutMs);
+  try {
+    const r = await o.start(ac.signal);
+    await ending;
+    return timedOut ? { code: -1, out: r.out, timedOut } : r;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A caller's text for one log line: control characters (a line break, an escape) become spaces (w7705). */
+export function logSafe(s: string): string {
+  return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+}
+
 /** The daemon's one adoption at a time. */
 export class RunnerAdopt {
   private running?: string;
@@ -407,13 +488,14 @@ export class RunnerAdopt {
   async adopt(name: string, why: string, githubToken?: string): Promise<AdoptResult> {
     if (this.running) return { ok: false, state: 'refused', text: `an adoption of ${this.running} is under way; ask again when it has answered` };
     this.running = name;
+    const said = logSafe(why);
     try {
       const r = await this.adoptOnce(name, githubToken);
-      this.d.log(`runner adopt: ${name} (${why}): ${r.state}: ${r.text}`);
+      this.d.log(`runner adopt: ${name} (${said}): ${r.state}: ${r.text}`);
       return r;
     } catch (e) {
       const text = `failed: ${(e as Error).message}`;
-      this.d.log(`runner adopt: ${name} (${why}): ${text}`);
+      this.d.log(`runner adopt: ${name} (${said}): ${text}`);
       return { ok: false, state: 'failed', text };
     } finally {
       this.running = undefined;
@@ -533,9 +615,16 @@ export class RunnerAdopt {
         TEMP: tmp,
         TMP: tmp,
       };
-      taskMade = true; // the listing above had no task of this name, so one there now is this run's
+      // Listed again just before the installer, whose schtasks /create /f would replace a task made since the first look (a
+      // person installing by hand meanwhile; w7705): one there now, or a listing that is no answer, stops it here.
+      const again = await d.task('list', name);
+      const t2 = taskListed(again.out, name);
+      if (again.code !== 0 || !t2.listed) return await undo(`the scheduled tasks could not be listed again before the installer (schtasks exit ${again.code})`);
+      if (t2.there) return await undo(`a scheduled task ${name} appeared while the registration was copied; it was left as it is`);
+      taskMade = true; // from here the installer may make the task; the undo deletes it only if its action names the target
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
       const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
+      if (ran.timedOut) return await undo(`the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}`);
       if (ran.code !== 0 || !/^OK: /m.test(ran.out)) return await undo(`the installer failed (exit ${ran.code}): ${tail}`);
       let dotPath: string;
       try {
@@ -625,6 +714,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
   const sys = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
   const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const schtasks = path.win32.join(sys, 'System32', 'schtasks.exe');
+  const taskkill = path.win32.join(sys, 'System32', 'taskkill.exe');
   const args = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${ADOPT_SCRIPT.repo}/contents/${ADOPT_SCRIPT.path}?ref=${ADOPT_SCRIPT.commit}`];
   const gh = (token?: string) =>
     runAsync(trustedGh(o.root, o.appDir), args, { cwd: o.appDir, timeoutMs: 60_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(token ? { GH_TOKEN: token } : {}) } });
@@ -643,13 +733,20 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return r.code === 0 ? { text: r.stdout } : { error: `gh api ${ADOPT_SCRIPT.path}: ${(r.stderr || `exit ${r.code}`).replace(/\s+/g, ' ').trim().slice(0, 200)}` };
     },
     async runScript(script, labels, name, env, timeoutMs) {
-      const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, labels, '-Name', name], {
-        cwd: path.dirname(script),
+      return runKillingTree({
         timeoutMs,
-        env: { ...steamEnv(process.env), ...env },
-        probe: 'runner-adopt',
+        start: async (signal) => {
+          const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, labels, '-Name', name], {
+            cwd: path.dirname(script),
+            signal,
+            env: { ...steamEnv(process.env), ...env },
+            probe: 'runner-adopt',
+          });
+          return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
+        },
+        findPid: async () => scriptPid(await o.procs(), script, process.pid),
+        killTree: (pid) => runAsync(taskkill, ['/T', '/F', '/PID', String(pid)], { timeoutMs: 60_000 }),
       });
-      return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
     },
     async task(verb, name) {
       const args = verb === 'list' ? ['/query', '/fo', 'csv', '/nh'] : verb === 'xml' ? ['/query', '/tn', name, '/xml'] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
@@ -660,7 +757,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return runnerCensus(await o.procs()).listeners.some((l) => sameRoot(l.root, dir, 'win32'));
     },
     async listenerRoots() {
-      return runnerCensus(await o.procs()).listeners.map((l) => l.root);
+      return adoptListenerRoots(await o.procs());
     },
     python() {
       const r = pinnedAgentPythonReady(o.root);

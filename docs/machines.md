@@ -807,7 +807,11 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   folder (the runner census, by folder name or by its `.runner`'s `agentName`): a copy would be a second listener on the
   same registration. A listener in a sandbox is refused as `refused` ("end it first"). Both checks fail closed: a census
   that cannot be read, or a `schtasks /query /fo csv /nh` that exits non-zero or lists no task at all, refuses with
-  nothing changed, so only a listing that came back without `\<name>` counts as "no such task".
+  nothing changed, so only a listing that came back without `\<name>` counts as "no such task". A `Runner.Listener.exe`
+  whose command line cannot be read or parsed (another user's process, a protected one) makes the census unknown too:
+  where it runs from cannot be told, so the adopt is refused (w7705, `adoptListenerRoots`).
+- **What the caller's words become.** The `why` goes into the daemon log with its control characters (line breaks,
+  escapes) turned into spaces, so it cannot forge a second log line (w7705, `logSafe`).
 - **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
   - be a plain file with no other hard link, at most 64 KB;
   - carry only the fields a registration has;
@@ -832,6 +836,18 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env` and the scheduled task
   (no time limit, the profile's priority, started at logon by its own trigger). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
+
+  Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
+  while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
+  is removed. The window from that listing to the installer's `schtasks /create /f`, which comes after the toolchain
+  download, stays open; closing it needs an installer switch that drops `/f`, and with it a new pin. The clean-up's
+  check that the task's action names the new folder still keeps such a task from being deleted.
+
+  The installer gets 25 min (`SCRIPT_TIMEOUT_MS`). On a timeout the daemon finds its `powershell.exe` (its own child
+  whose command line names the staged script) and ends the whole tree with
+  `%SystemRoot%\System32\taskkill.exe /T /F /PID <pid>` (the pid as its own argument) before it aborts the run and
+  cleans up, so no rustup or schtasks child goes on writing into a folder being removed (w7705, `runKillingTree`). The
+  answer says whether the tree was ended, not found, or could not be ended.
 - **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
   hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
   - labels `ffu-windows,ffu-gpu`, priority 7 (BelowNormal);
@@ -839,7 +855,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - one build slot, 4 build jobs, 2 test jobs, a 12 GB target limit;
   - FF Factory's stamped python first on the runner's PATH when `tools\python`'s stamp checks.
 
-  The `.env`'s TEMP, TMP, TMPDIR, CARGO_HOME and RUSTUP_HOME must all lie inside the root.
+  The `.env`'s TEMP, TMP, TMPDIR, CARGO_HOME and RUSTUP_HOME must all lie inside the root. Each is checked by its last
+  value, its name matched in any case, as the runner's listener reads the file (w7705, `lastEnvValue`).
 - **Start and clean-up.** The daemon runs `schtasks /run /tn <name>` and waits up to 3 min for a listener in the new
   folder. Only once the listener is up does it delete the registration files in the worker's folder, after re-checking
   that folder and the files, so the runner's private key then lives only in the Medium copy.
