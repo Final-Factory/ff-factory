@@ -1,6 +1,7 @@
 // w7760: during a GitHub Actions or Webhooks incident (githubstatus.com), a ci gate whose head has no run does not wake its
-// worker every 10 minutes: it keeps waiting with backoff, says so once in the ledger naming the incident, and wakes the worker
-// when a run appears or 10 minutes after the incident ends. With no incident, or the status page unreachable, as before.
+// worker every 10 minutes: it keeps waiting with backoff and says so once in the ledger naming the incident; a run that
+// appears is waited on as ever, and with still none the worker is woken 10 minutes after the incident ends. With no
+// incident, or the status page unreachable, as before.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BLOCKER_STUCK_MS, blockerVerdict, CI_NO_RUN_MS, type BlockerFacts } from '../shared/blockers.ts';
@@ -74,6 +75,14 @@ test('w7760: GithubStatus reads the unresolved incidents once a minute, fails op
   fail = undefined;
   body = '<html>maintenance</html>';
   assert.equal(await s.read(), undefined);
+  // An incident seen open hours ago and gone now is no fresh end: no resolvedAt from a stale memory.
+  let t2 = 0;
+  let b2: unknown = { incidents: [ACTIONS] };
+  const s2 = new GithubStatus({ now: () => t2, fetch: async () => ({ ok: true, status: 200, json: async () => b2 }) });
+  await s2.read();
+  t2 += 3 * 3_600_000;
+  b2 = { incidents: [] };
+  assert.equal((await s2.read())!.resolvedAt, undefined);
   const http = new GithubStatus({ fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
   assert.equal(await http.read(), undefined);
 });
@@ -100,6 +109,9 @@ test('w7760: the no-run verdict holds while an incident is open and for 10 minut
   // The hold never outlasts the ci gate's own limit from the push (6 h): then the worker is woken as before.
   const old: BlockerFacts = { ...f({ open: [INCIDENT] }), prHealth: () => ({ state: 'open', head: 'c0ffee1234', headSeenAt: NOW - BLOCKER_STUCK_MS.ci! }) };
   assert.equal(blockerVerdict(gate, old).state, 'clear');
+  // A restart that saw the head only recently does not reset the cap: the gate's own time (in the ledger) counts too.
+  const restartedLate: BlockerFacts = { ...f({ open: [INCIDENT] }), prHealth: () => ({ state: 'open', head: 'c0ffee1234', headSeenAt: NOW - 20 * 60_000 }) };
+  assert.equal(blockerVerdict({ ...gate, at: new Date(NOW - BLOCKER_STUCK_MS.ci!).toISOString() }, restartedLate).state, 'clear');
   // An incident that ended before the push changes nothing.
   assert.equal(blockerVerdict(gate, f({ open: [], resolvedAt: NOW - 50 * 60_000 })).state, 'clear');
   // No incident, or the status unknown (unreachable): exactly as before.
@@ -200,12 +212,26 @@ test('w7760: end to end with GithubStatus: the incident ends on the status page,
   };
   await step(0);
   assert.equal(await step(11 * 60_000), undefined);
-  // A restart: a new watch (and status reader) over the same ledger writes no second line for the same incident.
-  const again = new BlockerWatch({ store, orchestrators: o, now: () => s.clock, githubStatus: () => gh.read(), ci: async (ref) => ({ done: false, text: `${ref} has no workflow runs yet`, none: true }), prHealth: async () => ({ state: 'open', head: 'c0ffee1234' }) });
-  s.clock += 60_000;
+  // A restart: a new watch over the same ledger sees the head afresh; once it holds (past 10 min) it writes no second line
+  // for the same incident. Negative control: with that line gone from the log, a third new watch writes it again.
+  const restarted = () => new BlockerWatch({ store, orchestrators: o, now: () => s.clock, githubStatus: () => gh.read(), ci: async (ref) => ({ done: false, text: `${ref} has no workflow runs yet`, none: true }), prHealth: async () => ({ state: 'open', head: 'c0ffee1234' }) });
+  const lines = () => store.work.get('w1')!.log.filter((l) => l.includes('waiting on GitHub'));
+  const again = restarted();
+  await again.tick();
+  for (let i = 0; i < 12; i++) {
+    s.clock += 60_000;
+    clock = s.clock;
+    assert.equal((await again.tick()).has('w1'), false);
+  }
+  assert.equal(lines().length, 1, 'no second line after the restart');
+  const w = store.work.get('w1')!;
+  w.log = w.log.filter((l) => !l.includes('waiting on GitHub'));
+  const third = restarted();
+  await third.tick();
+  s.clock += 11 * 60_000;
   clock = s.clock;
-  assert.equal((await again.tick()).has('w1'), false);
-  assert.equal(store.work.get('w1')!.log.filter((l) => l.includes('waiting on GitHub')).length, 1);
+  await third.tick();
+  assert.equal(lines().length, 1, 'control: the line is written when the log lacks it');
   body = { incidents: [] };
   let woke: string | undefined;
   const endedBy = s.clock + 2 * 60_000;

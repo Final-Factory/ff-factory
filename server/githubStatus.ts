@@ -116,7 +116,10 @@ export class GithubStatus {
       const open = ciIncidentsIn(body);
       if (!open) throw new Error('not an incidents list');
       const at = this.now();
-      if ([...this.seenOpen].some((id) => !open.some((i) => i.id === id))) this.resolvedAt = at;
+      // An end is inferred only against a recent read: one seen open hours ago (no head lacked a run since, so the page was
+      // not read) ended at some unknown time, and is no reason to hold a wait now.
+      const recent = !!this.last && at - this.last.at <= STATUS_STALE_MS;
+      if (recent && [...this.seenOpen].some((id) => !open.some((i) => i.id === id))) this.resolvedAt = at;
       this.seenOpen.clear();
       for (const i of open) this.seenOpen.add(i.id);
       this.last = { open, at, ...(this.resolvedAt !== undefined ? { resolvedAt: this.resolvedAt } : {}) };

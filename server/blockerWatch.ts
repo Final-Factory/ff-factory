@@ -763,7 +763,7 @@ export class BlockerWatch {
       if (was === v.incident.id) return;
       this.incidentNoted.set(w.id, v.incident.id);
       if (was === undefined && w.log.some((l) => l.includes('waiting on GitHub') && l.includes(v.incident!.url))) return;
-      this.d.orchestrators.ledgerEdit?.(w.id, `waiting on GitHub: ${v.why} (w7760)`, () => undefined, true);
+      this.d.orchestrators.ledgerEdit?.(w.id, `${v.why} (w7760)`, () => undefined, true);
       return;
     }
     const e = gates.find((x) => x.v.ended)?.v;
