@@ -1435,6 +1435,20 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.equal(asked.length, beforeSch, 'a refused value asks nothing');
   ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', slotClaudeHome: 'warn' });
   assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { slotClaudeHome: 'warn' } }, 'a Windows PC too');
+  // w5616: the ffu slot lease setting alone is a valid update over the link on every OS (off or on and nothing else), and the ssh route carries it too.
+  for (const m of ['off', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: m });
+    assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { ffuSlotLease: m } });
+  }
+  const beforeFsl = asked.length;
+  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuSlotLease: bad as never }), /ffu_slot_lease: off or on/);
+  assert.equal(asked.length, beforeFsl, 'a refused value asks nothing');
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuSlotLease: 'on' });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuSlotLease: 'on' } }, 'a Windows PC too');
+  assert.deepEqual(machineUpdateSshFlags('win32', { ffuSlotLease: 'on' }), ['-FfuSlotLease on']);
+  assert.deepEqual(machineUpdateSshFlags('darwin', { ffuSlotLease: 'off' }), ['--ffu-slot-lease off']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotLease: 'on' }), ['--ffu-slot-lease on'], 'every OS');
+  assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
   // w5833: the editor temp folder alone is a valid update over the link; a value off the list, or a Windows machine, never goes.
   ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', editorTmpdir: 'on' });
   assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { editorTmpdir: 'on' } });
