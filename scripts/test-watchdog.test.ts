@@ -144,8 +144,8 @@ function hangRun(dir: string, minutes: number, extra: NodeJS.ProcessEnv = {}) {
   return { ...r, why: r.status === null ? `the watchdog itself did not end in time (${r.signal}); its stderr:\n${r.stderr}` : r.stderr };
 }
 
-// Three runs at most: 3 + 15 + 45 s of deadlines and 3 x 40 s, 183 s. Only a failing run reaches that; a passing one, even
-// beside a WMI stall, ends within about 3 + 20 s.
+// Three runs at most: 3 + 15 + 45 s of deadlines and 3 x 40 s, 183 s, over the file caps; only a run that keeps ending
+// before its hang began (w1758) goes past the first, and one that reaches its hang ends within its deadline + GRACE_MS.
 test('watchdog: a hung run is ended at its deadline with exit 124, naming the test that hung', { timeout: 200_000 }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-watchdog-'));
   try {
@@ -176,7 +176,7 @@ test('w7716: a process list that never answers, even past its kill (a stalled WM
     assert.equal(r.status, 124, r.why);
     assert.match(r.stderr, /WATCHDOG: the run is still going/);
     assert.match(r.stderr, new RegExp(`\\(no process list: it did not answer in ${GRACE_MS / 1000} s\\)`));
-    assert.match(r.stderr, /it is ended now, without waiting on WMI/);
+    assert.match(r.stderr, /it is ended now, without waiting on the process list/);
     // The hung test's own process is ended with the run, not left behind (it may take a moment to go).
     const pid = Number(fs.readFileSync(pidFile, 'utf8'));
     assert.ok(pid > 0, 'the hung test wrote its pid');
@@ -203,15 +203,20 @@ test('w7716: a run that ends by itself after its deadline, before the process li
       ...process.env,
       NODE_V8_COVERAGE: '',
       FF_TEST_INFLIGHT: path.join(dir, 'inflight.json'),
-      FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 15000)']),
+      FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 18000)']),
       FF_WATCHDOG_LIST_TIMEOUT_MS: '60000',
     };
     delete env.NODE_TEST_CONTEXT;
-    // Deadline 3 s; the run ends by itself (exit 0) at 6 s, while the list's stand-in still has 9 s to go.
-    const r = spawnSync(process.execPath, [WATCHDOG, '--minutes', '0.05', '--', process.execPath, '-e', 'setTimeout(() => {}, 6000)'], { encoding: 'utf8', env, timeout: 50_000 });
+    // Deadline 3 s; the file's one test passes at 8 s and the run ends, while the list's stand-in waits 18 s (under GRACE_MS).
+    const file = path.join(dir, 'late.test.ts');
+    fs.writeFileSync(file, "import { test } from 'node:test';\ntest('slow', () => new Promise((r) => setTimeout(r, 8000)));\n");
+    const r = spawnSync(process.execPath, [WATCHDOG, '--minutes', '0.05', '--', process.execPath, '--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', file], { encoding: 'utf8', env, timeout: 50_000 });
     assert.equal(r.status, 124, r.stderr);
-    assert.match(r.stderr, /WATCHDOG: the run is still going/);
-    assert.match(r.stderr, /\(no process list: the run ended by itself before it answered\)/);
+    assert.match(r.stderr, /WATCHDOG: the run outlived its deadline \(0\.05 min\) and ended by itself \d+ s later, before the process list answered/);
+    assert.match(r.stderr, /\(no process list: the run ended before it answered\)/);
+    // What was running is read at the deadline, not after the run ended: no finished file called a stuck process, no
+    // negative age (both seen when it was read at the end).
+    assert.doesNotMatch(r.stderr, /has not exited|running for -/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }

@@ -288,7 +288,7 @@ export function playersRpcHandlers(
   /** Leases already logged as a reused pid's, so each is logged once (w6549). */
   const reusedLogged = new Set<string>();
   /** When the broker last logged a start-time query that failed (w7716): at most once every 10 minutes. */
-  let queryFailLogged = 0;
+  let queryFailLogged = -Infinity;
   /**
    * The slot's live leases (player_slots.py live_leases: a lease whose pid is gone is dead; w6549: so is one whose pid now
    * names a process started after the lease was written). Reads only.

@@ -187,15 +187,17 @@ async function main(argv: string[]) {
   const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env: { ...process.env, FF_TEST_INFLIGHT: inflight }, detached: process.platform !== 'win32' });
   let hung = false;
   let hungAt = 0;
+  let atDeadline: InflightTest[] = [];
   let said = false;
   let grace: NodeJS.Timeout | undefined;
   let ended: (code: number) => void = () => {};
-  // What hung, said once: with the processes under the run when the list answered in time, else with why not.
-  const say = (at: number, procs: Proc[] | undefined, noList: string) => {
+  // What hung, said once: the tests in flight at the deadline (read then, so their ages are as of it), with the processes
+  // under the run when the list answered in time, else with why not.
+  const say = (at: number, procs: Proc[] | undefined, noList: string, head?: string) => {
     if (said) return;
     said = true;
     const live = procs && ((f: InflightTest) => procs.some((p) => runsFile(p.cmd, f)));
-    const lines = [`WATCHDOG: the run is still going after ${Math.round((at - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(readInflight(inflight), at, live).map((l) => `  ${l}`)];
+    const lines = [head ?? `WATCHDOG: the run is still going after ${Math.round((at - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(atDeadline, at, live).map((l) => `  ${l}`)];
     if (procs) lines.push('Processes under it:', ...procs.map((p) => `  ${p.pid} (parent ${p.ppid}) ${p.cmd.length > 400 ? `${p.cmd.slice(0, 200)} … ${p.cmd.slice(-200)}` : p.cmd}`));
     else lines.push(noList);
     console.error(lines.join('\n'));
@@ -204,13 +206,18 @@ async function main(argv: string[]) {
   const timer = setTimeout(() => {
     hung = true;
     const at = (hungAt = Date.now());
+    atDeadline = readInflight(inflight);
     // w7716: the list and taskkill can each wait on a stalled WMI. Past GRACE_MS the run is ended without them.
     grace = setTimeout(() => {
       say(at, undefined, `(no process list: it did not answer in ${GRACE_MS / 1000} s)`);
-      console.error(`WATCHDOG: the run was not ended ${GRACE_MS / 1000} s after its deadline; it is ended now, without waiting on WMI (w7716)`);
+      console.error(`WATCHDOG: the run was not ended ${GRACE_MS / 1000} s after its deadline; it is ended now, without waiting on the process list (w7716)`);
       try {
-        if (process.platform === 'win32') child.kill('SIGKILL');
-        else process.kill(-child.pid!, 'SIGKILL');
+        if (process.platform === 'win32') {
+          // taskkill /T for the rest of the tree (a grandchild started through cmd or PowerShell is in no job of ours),
+          // detached so it outlives this exit and is not waited for: it may itself wait on WMI.
+          spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+          child.kill('SIGKILL');
+        } else process.kill(-child.pid!, 'SIGKILL');
       } catch {
         // gone already
       }
@@ -225,7 +232,10 @@ async function main(argv: string[]) {
         say(at, undefined, `(no process list: ${e.message.split('\n')[0]})`);
         endTree(child.pid!);
       },
-    );
+    ).catch((e: Error) => {
+      console.error(`test-watchdog: ${e.message}`);
+      endTree(child.pid!);
+    });
   }, minutes * 60_000);
   const code = await new Promise<number>((resolve) => {
     ended = resolve;
@@ -238,7 +248,13 @@ async function main(argv: string[]) {
   clearTimeout(timer);
   clearTimeout(grace);
   // The run ended by itself after its deadline but before the list answered: still say what was running (w7716).
-  if (hung) say(hungAt, undefined, '(no process list: the run ended by itself before it answered)');
+  if (hung)
+    say(
+      hungAt,
+      undefined,
+      '(no process list: the run ended before it answered)',
+      `WATCHDOG: the run outlived its deadline (${minutes} min) and ended by itself ${Math.round((Date.now() - hungAt) / 1000)} s later, before the process list answered. Tests running at the deadline:`,
+    );
   try {
     if (own) fs.rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   } catch (e) {
