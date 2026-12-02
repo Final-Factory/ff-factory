@@ -224,7 +224,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w7650 (no bump): `ffu_runner_adopt` / `ffu_runner_adopt_result` and `runnerAdopt` in the hello, optional; the portal sends
 // ffu_runner_adopt only to a daemon whose hello offered runnerAdopt, so an older daemon never gets one, and an older portal
 // never sends it (so a daemon never answers it).
-const DECIDED = { protocol: 9, fingerprint: '3af963cf95a3dfe1' };
+// w7722 (no bump): `portal_ssh` (portal to daemon, at connect: its key's public base64, its tailnet addresses, warn) and
+// `portal_ssh_audit` (daemon to portal, hourly: one summary line), both new and warn only; an older daemon has no case
+// for portal_ssh and drops it, and an older portal has none for portal_ssh_audit and drops it.
+const DECIDED = { protocol: 9, fingerprint: '427f5f818f42e471' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

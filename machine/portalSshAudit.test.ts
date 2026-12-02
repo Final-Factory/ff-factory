@@ -1,0 +1,153 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { auditLine, auditPortalSsh, fingerprintOf, fromAllows, parseAuthorizedLine, parseSshdLogins } from './portalSshAudit.ts';
+import { keyFiles, loginReadCommand, readPortalSshAudit } from './portalSshAuditRead.ts';
+import { portalSshConfigError, portalSshMessage, portalSshUnused, tailnetAddresses } from '../server/machineSsh.ts';
+
+// A made-up key body (random bytes, not a real key): the audit only compares and hashes it.
+const BLOB = crypto.randomBytes(51).toString('base64');
+const OTHER = crypto.randomBytes(51).toString('base64');
+const PORTAL = ['100.124.172.97', 'fd7a:115c:a1e0::1'];
+const STRICT = `from="100.124.172.97",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ssh-ed25519 ${BLOB} fff-portal@fff-portal`;
+const login = (user: string, addr: string, blob = BLOB) => `sshd[1]: Accepted publickey for ${user} from ${addr} port 50123 ssh2: ED25519 ${fingerprintOf(blob)}`;
+
+test('parseAuthorizedLine: options with quoted commas, the key, comments and junk', () => {
+  const p = parseAuthorizedLine(`from="100.1.2.3,fd7a::1",command="echo a b",no-pty ssh-ed25519 ${BLOB} c`);
+  assert.equal(p?.blob, BLOB);
+  assert.deepEqual(p?.options, [{ name: 'from', value: '100.1.2.3,fd7a::1' }, { name: 'command', value: 'echo a b' }, { name: 'no-pty' }]);
+  assert.deepEqual(parseAuthorizedLine(`ssh-ed25519 ${BLOB}`)?.options, []);
+  assert.equal(parseAuthorizedLine('# ssh-ed25519 x'), undefined);
+  assert.equal(parseAuthorizedLine('garbage'), undefined);
+});
+
+test('fromAllows: exact, glob, CIDR, negation, IPv4-mapped', () => {
+  assert.equal(fromAllows('100.124.172.97', '100.124.172.97'), true);
+  assert.equal(fromAllows('100.124.172.97', '100.124.172.98'), false);
+  assert.equal(fromAllows('100.*', '100.9.9.9'), true);
+  assert.equal(fromAllows('100.64.0.0/10', '100.124.172.97'), true);
+  assert.equal(fromAllows('100.64.0.0/10', '203.0.113.7'), false);
+  assert.equal(fromAllows('100.*,!100.1.1.1', '100.1.1.1'), false);
+  assert.equal(fromAllows('100.124.172.97', '::ffff:100.124.172.97'), true);
+  assert.equal(fromAllows('fd7a:115c:a1e0::1', 'FD7A:115C:A1E0::1'), true);
+});
+
+test('a strict line, logins from the portal: ok, no warnings', () => {
+  const a = auditPortalSsh({ blob: BLOB, portalAddrs: PORTAL, files: [{ file: 'k', text: `ssh-ed25519 ${OTHER} me\n${STRICT}\n` }], logins: { text: login('ben', '100.124.172.97'), source: 'log' } });
+  assert.deepEqual(a.warnings, []);
+  assert.equal(a.loginsOk, 1);
+  assert.match(auditLine(a), /1 key line\(s\).*1 from the portal, 0 from elsewhere\. ok$/);
+});
+
+test('what enforce would change: no from=, missing options, duplicates, a wide from=, logins from elsewhere', () => {
+  const text = [`ssh-ed25519 ${BLOB} hand`, `from="100.*",no-agent-forwarding ssh-ed25519 ${BLOB}`].join('\n');
+  const a = auditPortalSsh({
+    blob: BLOB,
+    portalAddrs: PORTAL,
+    files: [{ file: 'k', text }],
+    logins: { text: [login('ben', '100.124.172.97'), login('ben', 'fd7a:115c:a1e0::1'), login('ben', '100.70.1.2'), login('ben', '100.70.1.2'), login('ben', '100.70.1.2', OTHER)].join('\n'), source: 'log' },
+    sudoNoPassword: true,
+  });
+  const w = a.warnings.join('\n');
+  assert.match(w, /would keep one line: 2 lines/);
+  assert.match(w, /would add from=: k:1/);
+  assert.match(w, /would add no-agent-forwarding, no-port-forwarding, no-X11-forwarding to k:1/);
+  assert.match(w, /would add no-port-forwarding, no-X11-forwarding to k:2/);
+  assert.match(w, /would refuse 2 login\(s\) .* from 100\.70\.1\.2/, 'another key from there is not counted');
+  assert.match(w, /sudo without a password/);
+  assert.equal(a.loginsOk, 2, 'the IPv6 address counts as the portal');
+  assert.doesNotMatch(w, /would narrow/, '100.* stays on the tailnet');
+});
+
+test('a from= that allows the whole internet, or no portal address', () => {
+  const w1 = auditPortalSsh({ blob: BLOB, portalAddrs: PORTAL, files: [{ file: 'k', text: `from="*",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ssh-ed25519 ${BLOB}` }], logins: { text: '', source: 'log' } }).warnings;
+  assert.match(w1.join(), /would narrow from=/);
+  const w2 = auditPortalSsh({ blob: BLOB, portalAddrs: PORTAL, files: [{ file: 'k', text: `from="100.1.1.1" ssh-ed25519 ${BLOB}` }], logins: { text: '', source: 'log' } }).warnings;
+  assert.match(w2.join(), /would rewrite from=/);
+});
+
+test('unused machine: would remove the key, and says so if the portal logged in anyway', () => {
+  const a = auditPortalSsh({ blob: BLOB, portalAddrs: PORTAL, files: [{ file: 'k', text: STRICT }], logins: { text: login('x', '100.124.172.97'), source: 'log' }, unused: true });
+  assert.match(a.warnings.join(), /would remove/);
+  assert.match(a.warnings.join(), /logged in 1 time/);
+  assert.match(auditLine(a, { unused: true, admin: false }), /not an administrator; portal: unused here/);
+});
+
+test('unread files and logins are reported, never as fine', () => {
+  const a = auditPortalSsh({ blob: BLOB, portalAddrs: PORTAL, files: [{ file: 'admin', unread: 'no access' }], logins: { unread: 'denied', source: 'ev' } });
+  const l = auditLine(a);
+  assert.match(l, /unread: admin \(no access\)/);
+  assert.match(l, /logins unread \(ev: denied\)/);
+});
+
+test('the audit line never carries the key or its fingerprint', () => {
+  const a = auditPortalSsh({ blob: BLOB, portalAddrs: PORTAL, files: [{ file: 'k', text: `ssh-ed25519 ${BLOB}` }], logins: { text: login('a', '100.9.9.9'), source: 'log' } });
+  const l = auditLine(a, { admin: true });
+  assert.ok(!l.includes(BLOB) && !l.includes(fingerprintOf(BLOB)) && !l.includes(fingerprintOf(BLOB).slice(7, 20)));
+});
+
+test('parseSshdLogins: macOS unified log and journal lines', () => {
+  const g = parseSshdLogins(`2026-12-02 10:00:00.1 localhost sshd-session[123]: Accepted publickey for benryding from 100.124.172.97 port 51000 ssh2: ED25519 ${fingerprintOf(BLOB)}\nnoise`);
+  assert.deepEqual(g, [{ user: 'benryding', addr: '100.124.172.97', fingerprint: fingerprintOf(BLOB) }]);
+});
+
+test('keyFiles: root.json authorized-key files and the account file, deduplicated; the blob from the note', () => {
+  const root = JSON.stringify({ outside: [{ kind: 'authorized-key', name: '/h/.ssh/authorized_keys', note: BLOB }, { kind: 'other', name: 'x' }] });
+  const r = keyFiles('/r', '/h', (f) => (f.endsWith('root.json') ? root : ''));
+  assert.deepEqual(r.files, ['/h/.ssh/authorized_keys']);
+  assert.equal(r.blob, BLOB);
+  assert.deepEqual(keyFiles(undefined, '/h', () => { throw new Error('none'); }).files, ['/h/.ssh/authorized_keys']);
+});
+
+test('readPortalSshAudit: missing file is empty, no access is unread, journal without rights is unread', async () => {
+  const files: Record<string, string | NodeJS.ErrnoException> = {
+    '/r/root.json': JSON.stringify({ outside: [{ kind: 'authorized-key', name: 'C:/ProgramData/ssh/administrators_authorized_keys', note: BLOB }] }),
+    'C:/ProgramData/ssh/administrators_authorized_keys': Object.assign(new Error('EPERM'), { code: 'EPERM' }),
+  };
+  const read = (f: string) => {
+    const v = files[f];
+    if (v === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    if (typeof v !== 'string') throw v;
+    return v;
+  };
+  const calls: string[] = [];
+  const run = async (cmd: string, args: string[]) => {
+    calls.push([cmd, ...args].join(' '));
+    if (cmd === 'journalctl') return { code: 0, stdout: '', stderr: 'Hint: You are currently not seeing messages from other users and the system.' };
+    if (cmd === 'id') return { code: 0, stdout: 'ben sudo', stderr: '' };
+    return { code: 1, stdout: '', stderr: 'sudo: a password is required' };
+  };
+  const r = await readPortalSshAudit({ cfg: { addrs: PORTAL, mode: 'warn' }, root: '/r', run: run as never, platform: 'linux', home: '/h', read });
+  assert.ok(r);
+  assert.equal(r.admin, true);
+  assert.match(r.audit.unread.join(), /administrators_authorized_keys \(no access as this account/);
+  assert.match(r.audit.loginsUnread ?? '', /journal: Hint/);
+  assert.ok(calls.some((c) => c === 'sudo -n -k true'));
+  assert.ok(!r.audit.warnings.some((w) => /sudo/.test(w)));
+});
+
+test('readPortalSshAudit: no key known means no audit', async () => {
+  const r = await readPortalSshAudit({ cfg: { addrs: [], mode: 'warn' }, run: (async () => ({ code: 0, stdout: '', stderr: '' })) as never, platform: 'darwin', home: '/h', read: () => '' });
+  assert.equal(r, undefined);
+});
+
+test('loginReadCommand: a reader on each OS, read only', () => {
+  for (const p of ['darwin', 'linux', 'win32'] as const) assert.ok(loginReadCommand(p));
+  assert.equal(loginReadCommand('darwin')?.cmd, '/usr/bin/log');
+  assert.match(loginReadCommand('win32')!.args.join(' '), /Get-WinEvent.*OpenSSH\/Operational/);
+});
+
+test('portal side: config validation, unused, message, tailnet addresses', async () => {
+  assert.equal(portalSshConfigError({ unused: ['ffbox', 'm3'] }), undefined);
+  assert.match(portalSshConfigError({ mode: 'enforce' }) ?? '', /no setting "mode"/);
+  assert.match(portalSshConfigError({ unused: ['a b'] }) ?? '', /machine ids/);
+  assert.equal(portalSshUnused(undefined, 'FFBox'), true);
+  assert.equal(portalSshUnused(undefined, 'beast'), false);
+  assert.equal(portalSshUnused(undefined, 'lothlaptop', true), true);
+  assert.equal(portalSshUnused({ unused: [] }, 'ffbox'), false);
+  assert.deepEqual(portalSshMessage(`ssh-ed25519 ${BLOB} fff-portal@fff-portal\n`, PORTAL, false), { type: 'portal_ssh', blob: BLOB, addrs: PORTAL, mode: 'warn' });
+  assert.deepEqual(portalSshMessage(undefined, [], true), { type: 'portal_ssh', addrs: [], mode: 'warn', unused: true });
+  const addrs = await tailnetAddresses(async () => ({ code: 0, stdout: '100.124.172.97\nfd7a:115c:a1e0::9f01:ac61\n' }));
+  assert.deepEqual(addrs, ['100.124.172.97', 'fd7a:115c:a1e0::9f01:ac61']);
+  assert.deepEqual(await tailnetAddresses(async () => ({ code: 1, stdout: '' })), []);
+});

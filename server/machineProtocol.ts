@@ -320,6 +320,12 @@ export type ToDaemon =
    * connect, when it changes and every few minutes (the daemon lets a hold the portal stopped repeating lapse after 12 h).
    */
   | { type: 'runner_hold'; why: string | null }
+  /**
+   * w7722, warn only: the portal's ssh key as this machine should authorize it, for the daemon's hourly audit
+   * (machine/portalSshAudit.ts): the key's base64 (public), the portal's tailnet addresses, the mode (only warn: nothing
+   * is refused or changed), and whether the portal uses this machine's ssh at all. At connect; an older daemon ignores it.
+   */
+  | { type: 'portal_ssh'; blob?: string; addrs: string[]; mode: 'warn'; unused?: boolean }
   /** This machine's activity pause (w1574, config machines.activityPause): at connect and when it changes. */
   | { type: 'activity_config'; config: { enabled: boolean; idleMinutes: number } }
   /** The ledger's facts for the stale-output rules (w459): which requests are open and closed. At connect and every few minutes. */
@@ -550,6 +556,8 @@ export type FromDaemon =
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
   /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */
   | { type: 'baseline'; baseline: unknown }
+  /** w7722: the portal ssh key audit's one line (machine/portalSshAudit.ts auditLine): read, judged, nothing refused. */
+  | { type: 'portal_ssh_audit'; line: string; warnings: number; at: string }
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }
   | { type: 'event'; sessionId: string; event: TranscriptEvent }
