@@ -733,7 +733,10 @@ back to its request.
   `flaky`; `unresolved`; `runs`, each editor run's label, sha, `ran` (false: it gave no results), `hung` and `infra`, the
   reason it gave none, w5413). The log is data: every field is checked, a culprit without a full sha is dropped, a bad PR number
   becomes null, texts are cleaned and cut, and what reaches a brief sits in a fence. Runs that ended cancelled or timed
-  out have no verdict and are skipped.
+  out have no verdict and are skipped. A run that **failed** with no verdict line (a setup step, the runner, the editor
+  before the suite; run 45331613110 failed in 10 minutes and nobody heard of it) tells the ops people (`OPS_PEOPLE`, else
+  the system payer) once, as ffu's post-merge watch does for a culprit job with no verdict (w7754), unless a later batch
+  passed.
 - **A red run, a culprit.** For each culprit merge, **one** request, source `master-batch` (key `master-batch:<merge
   sha>`; a later red run naming the same merge while that request is open adds a line to it, a closed one does not
   swallow it), titled `Master batch red: revert #<pr> (<PR title>)`, **urgent**, triage `regression`, billed to the
