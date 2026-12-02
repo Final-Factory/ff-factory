@@ -99,6 +99,9 @@ export const LIST_TIMEOUT_MS = 10_000;
  */
 export const GRACE_MS = 20_000;
 
+/** On Windows, past GRACE_MS: how long the tree's taskkill gets before the runner itself is killed. */
+export const GRACE_KILL_MS = 2_000;
+
 /**
  * The command that lists every process. For the stall test only: FF_WATCHDOG_LIST_CMD (a JSON array) replaces it, and
  * FF_WATCHDOG_LIST_TIMEOUT_MS its time, so a list can still be unanswered at GRACE_MS on Windows too, where a timeout
@@ -211,17 +214,25 @@ async function main(argv: string[]) {
     grace = setTimeout(() => {
       say(at, undefined, `(no process list: it did not answer in ${GRACE_MS / 1000} s)`);
       console.error(`WATCHDOG: the run was not ended ${GRACE_MS / 1000} s after its deadline; it is ended now, without waiting on the process list (w7716)`);
+      const end = () => {
+        try {
+          if (process.platform === 'win32') child.kill('SIGKILL');
+          else process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          // gone already
+        }
+        ended(124);
+      };
+      if (process.platform !== 'win32') return end();
+      // taskkill /T for the rest of the tree (a grandchild started through cmd or PowerShell is in no job of ours),
+      // detached so it outlives this exit and is not waited for: it may itself wait on WMI. The runner is killed only
+      // GRACE_KILL_MS later, as taskkill finds the tree by its root and a dead root would leave it nothing to walk.
       try {
-        if (process.platform === 'win32') {
-          // taskkill /T for the rest of the tree (a grandchild started through cmd or PowerShell is in no job of ours),
-          // detached so it outlives this exit and is not waited for: it may itself wait on WMI.
-          spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-          child.kill('SIGKILL');
-        } else process.kill(-child.pid!, 'SIGKILL');
+        spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
       } catch {
-        // gone already
+        // could not start: the runner is still ended below
       }
-      ended(124);
+      setTimeout(end, GRACE_KILL_MS);
     }, GRACE_MS);
     void listProcs(listCmd).then(
       (all) => {

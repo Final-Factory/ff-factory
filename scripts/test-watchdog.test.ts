@@ -120,7 +120,9 @@ test('watchdog: the processes below the run, not its siblings', () => {
 });
 
 
-const HANG_TEST = "import { test } from 'node:test';\nimport fs from 'node:fs';\nif (process.env.FF_HANG_PID) fs.writeFileSync(process.env.FF_HANG_PID, String(process.pid));\ntest('quick', () => {});\ntest('waits forever', () => new Promise(() => setInterval(() => {}, 1000)));\n";
+// FF_HANG_PID: the file writes its pid there. FF_HANG_GRANDCHILD: it starts a detached process (in no job of node's, like
+// one PowerShell's Start-Process makes) that lives 60 s, and writes that one's pid there.
+const HANG_TEST = "import { test } from 'node:test';\nimport fs from 'node:fs';\nimport { spawn } from 'node:child_process';\nif (process.env.FF_HANG_PID) fs.writeFileSync(process.env.FF_HANG_PID, String(process.pid));\nif (process.env.FF_HANG_GRANDCHILD) fs.writeFileSync(process.env.FF_HANG_GRANDCHILD, String(spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore' }).pid));\ntest('quick', () => {});\ntest('waits forever', () => new Promise(() => setInterval(() => {}, 1000)));\n";
 
 /**
  * Run the watchdog over a test file that hangs. Its time: the deadline, then GRACE_MS, in which the watchdog names what
@@ -172,7 +174,9 @@ test('w7716: a process list that never answers, even past its kill (a stalled WM
     // PowerShell stuck in WMI, which outlives its timeout's kill (server/probeGuard.ts).
     // hangRun's own time (3 + 20 + 20 s) is under the stand-in's 45 s, so a 124 shows the watchdog did not wait for it.
     const pidFile = path.join(dir, 'hang.pid');
-    const r = hangRun(dir, 0.05, { FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 45000)']), FF_WATCHDOG_LIST_TIMEOUT_MS: '60000', FF_HANG_PID: pidFile });
+    const grandFile = path.join(dir, 'grandchild.pid');
+    const win = process.platform === 'win32';
+    const r = hangRun(dir, 0.05, { FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 45000)']), FF_WATCHDOG_LIST_TIMEOUT_MS: '60000', FF_HANG_PID: pidFile, ...(win ? { FF_HANG_GRANDCHILD: grandFile } : {}) });
     assert.equal(r.status, 124, r.why);
     assert.match(r.stderr, /WATCHDOG: the run is still going/);
     assert.match(r.stderr, new RegExp(`\\(no process list: it did not answer in ${GRACE_MS / 1000} s\\)`));
@@ -188,31 +192,41 @@ test('w7716: a process list that never answers, even past its kill (a stalled WM
         return false;
       }
     };
+    // On Windows also a detached grandchild, which only the grace path's taskkill /T reaches (a Mac or Linux kills the
+    // process group, and the hung test's file is in it).
+    const pids = [pid, ...(win ? [Number(fs.readFileSync(grandFile, 'utf8'))] : [])];
     const until = Date.now() + 10_000;
-    while (alive(pid) && Date.now() < until) spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 200)']);
-    assert.equal(alive(pid), false, `the hung test's process ${pid} is gone`);
+    while (pids.some(alive) && Date.now() < until) spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 200)']);
+    for (const p of pids) assert.equal(alive(p), false, `process ${p} of the hung run is gone (the hung test ${pid})`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
-test('w7716: a run that ends by itself after its deadline, before the process list answers, still says what was running', { timeout: 60_000 }, () => {
+test('w7716: a run that ends by itself after its deadline, before the process list answers, still says what was running', { timeout: 120_000 }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-watchdog-'));
   try {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       NODE_V8_COVERAGE: '',
       FF_TEST_INFLIGHT: path.join(dir, 'inflight.json'),
-      FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 18000)']),
+      FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 15000)']),
       FF_WATCHDOG_LIST_TIMEOUT_MS: '60000',
     };
     delete env.NODE_TEST_CONTEXT;
-    // Deadline 3 s; the file's one test passes at 8 s and the run ends, while the list's stand-in waits 18 s (under GRACE_MS).
+    // The file's one test passes 5 s after the deadline and the run ends, while the list's stand-in, started at the
+    // deadline, waits 15 s (under GRACE_MS). It must be running at the deadline: on a loaded runner node can take longer
+    // than 3 s to start it (w1758), so a run that did not reach it goes again with a 12 s deadline.
     const file = path.join(dir, 'late.test.ts');
-    fs.writeFileSync(file, "import { test } from 'node:test';\ntest('slow', () => new Promise((r) => setTimeout(r, 8000)));\n");
-    const r = spawnSync(process.execPath, [WATCHDOG, '--minutes', '0.05', '--', process.execPath, '--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', file], { encoding: 'utf8', env, timeout: 50_000 });
+    const run = (deadlineS: number) => {
+      fs.writeFileSync(file, `import { test } from 'node:test';\ntest('slow', () => new Promise((r) => setTimeout(r, ${(deadlineS + 5) * 1000})));\n`);
+      return spawnSync(process.execPath, [WATCHDOG, '--minutes', String(deadlineS / 60), '--', process.execPath, '--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', file], { encoding: 'utf8', env, timeout: (deadlineS + 30) * 1000 });
+    };
+    let r = run(3);
+    if (r.status === 124 && !/slow: running/.test(r.stderr)) r = run(12);
     assert.equal(r.status, 124, r.stderr);
-    assert.match(r.stderr, /WATCHDOG: the run outlived its deadline \(0\.05 min\) and ended by itself \d+ s later, before the process list answered/);
+    assert.match(r.stderr, /slow: running for \d+ s/);
+    assert.match(r.stderr, /WATCHDOG: the run outlived its deadline \([\d.]+ min\) and ended by itself \d+ s later, before the process list answered/);
     assert.match(r.stderr, /\(no process list: the run ended before it answered\)/);
     // What was running is read at the deadline, not after the run ended: no finished file called a stuck process, no
     // negative age (both seen when it was read at the end).
