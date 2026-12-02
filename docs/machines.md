@@ -842,8 +842,12 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   Before anything is installed (w7725), with nothing written but an empty `ffu-runners` where there was none:
   - `<root>\ffu-runners` must be a real folder (no link or junction below the root) that `icacls` (by its System32
-    path) reads and does not read labelled Low or Untrusted (`lowIntegrity.ts` runnerStageCheck): a folder a Low agent could write
-    would let it plant a file the Medium installer or runner runs. Else refused.
+    path) reads and does not read labelled Low or Untrusted, and so must every folder above it up to the drive root,
+    none of them a link (`lowIntegrity.ts` runnerStageCheck over `folderChainProblem`, the walk the PATH check below
+    makes; w7768): a folder a Low agent could write would let it plant a file the Medium installer or runner runs, and a
+    Low folder above a Medium one lets a Low process rename the Medium one away and put its own in its place. Else
+    refused, with the folder and the reason. The runner move's staging folder (`<root>\tmp-daemon\runner-place`, w7229)
+    goes through the same check, so a root that lies below a junction is refused there too.
   - The installer is staged in a fresh folder for each run, `<root>\tmp-daemon\runner-adopt-XXXXXX` (`mkdtemp`),
     checked the same way and holding only the script and its `tmp` (the installer's TEMP), so the
     `grant-runner-task.ps1` the installer calls from beside itself is never one a run before, or anyone, left there (it
@@ -854,16 +858,32 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     exists, and that `icacls` reads as neither Low nor Untrusted, with every folder above it up to the drive root no
     link and neither Low nor Untrusted (a link's target and the folders above it checked the same way; `adoptPath`,
     `keepPathEntry`): a Low-labelled folder anywhere above lets a Low process rename the entry away and put its own in
-    its place, whatever the entry's own label (w5717). So a Medium folder kept inside a Low one is left out too. The rest is left out and named once in the daemon log. The
+    its place, whatever the entry's own label (w5717). So a Medium folder kept inside a Low one is left out too. Each
+    entry left out is its own daemon log line with the reason (`runner adopt: <name>: the installer's PATH leaves out
+    <dir>: <why>`, through logSafe, at most 40 and then a count; w7768, `droppedPathLines`). The
     daemon's folders stay as the tail because the installer copies this PATH into the runner's `.path`, and ffu's
     Windows jobs run python, gh, node and cmake from it.
+  - The installer's environment is an allow-list (w7768, `ADOPT_ENV_KEYS`, `adoptBaseEnv`): Windows' own variables
+    (`SystemRoot`, `windir`, `ComSpec`, `PATHEXT`, the profile and `ProgramFiles` folders, the processor's), then that
+    PATH, TEMP and TMP. Not `steamEnv`, the deny-list the daemon starts Steam with: a deny-list passes what it does not
+    name, and the daemon's environment can hold `FFU_RUNNER_OUTSIDE_ROOT` and `FFU_RUNNER_GROUP` (the installer's own
+    switches), `RUSTUP_DIST_SERVER` (where rustup-init downloads the toolchain from) and `PSModulePath` (where
+    PowerShell loads `Compress-Archive` and `Get-FileHash` from). Windows PowerShell finds its own modules without one.
+  - The helper (`machine/winRunnerAdopt.cs`, below) is built first, by `csHelperAsync`: csc runs as a child process the
+    daemon awaits, so its up to 120 s no longer hold the daemon's event loop (w7768; it was `spawnSync`). A helper that
+    cannot be built refuses the adoption before anything is fetched, staged or written, and the daemon log says why.
+  - A refused ask's log line (`runner adopt: refused: ...`) goes through logSafe, so a message key with a line break in
+    it cannot forge a second line (w7768, `adoptRefusedLine`).
 
   Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
   while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
   is removed. The window from that listing to the installer's `schtasks /create /f`, which comes after the toolchain
   download, stays open; closing it needs an installer switch that drops `/f`, and with it a new pin. A task made by
   hand in that window is replaced by the installer's (and then names the new folder, so a failed run's clean-up deletes
-  it): the person's task is lost either way, and nothing here protects it.
+  it): the person's task is lost either way, and nothing here protects it. Rechecked at w7768 after ffu#1492 merged:
+  the pinned installer (97e5e210, `install-ffu-runner.ps1` line 191) still runs `schtasks /create /f ... | Out-Null`
+  and never reads its exit code, so the window stands; the switch (create without `/f`, stop on a non-zero exit) and the
+  re-pin are a follow-up.
 
   The installer gets 25 min (`SCRIPT_TIMEOUT_MS`, w7705 `runKillingTree`). On a timeout the daemon looks up its
   `powershell.exe` in a fresh process listing (its own child whose command line names the staged script), ends the whole
@@ -871,7 +891,7 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   and gives it 1 min (`ABORT_GRACE_MS`) to answer. An abort after powershell has exited does nothing, and the run waits
   for every process that still holds its output, so the daemon never waits on it unbounded; execFile's own timeout, 5
   min later, is the backstop that ends that wait. The kill goes through `machine/winRunnerAdopt.cs` (`kill`, built by
-  `csHelper` into `<app>\bin`): it opens the process by pid, and while it holds that handle Windows gives the pid to no
+  `csHelperAsync` into `<app>\bin`): it opens the process by pid, and while it holds that handle Windows gives the pid to no
   other process; on that handle it reads the parent pid (`NtQueryInformationProcess` class 0), which must be the
   daemon's own, and the command line (class 60), which must still name the staged script, and runs taskkill only then.
   A Low process cannot start a child of the daemon, so it cannot plant a match; a pid that ended and was reused between
@@ -897,9 +917,17 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   checked just before its own delete, and deleted by handle (w7725; lothsahn: "for the delete race, check each file's
   final path just before deleting"): `machine/winRunnerAdopt.cs` (`delete`) opens the file once without following a
   reparse point, checks on that handle that it is a plain file with one link whose final path is in the folder it
-  checked, and marks that same handle for delete. A junction put in place of the folder, or a link in place of a file,
-  stops the deletes there, and the answer names where; one swapped in after the open changes nothing, since the file
-  deleted is the file checked. If the helper cannot be built, nothing is deleted and the answer says so.
+  checked, and deletes it on that same handle with POSIX semantics (w7768: `FileDispositionInfoEx`, `DELETE |
+  POSIX_SEMANTICS`): the name goes at once, even while another program holds the file open, and no other handle can
+  take the delete back. Where the volume answers that it has no POSIX delete (error 1, 50 or 87), the handle is marked
+  for delete the old way (`FileDispositionInfo`) and, once it is closed, the file must be gone from the folder's
+  listing, else the deletes stop there ("is still there after its delete (another program holds it open)"): the old way
+  leaves the name until the last handle closes. Worker roots on Windows are ReFS Dev Drives (`dev-drive.yml`), so which
+  of the two runs there is not measured (the Windows CI test measures the POSIX delete on its runner's temp volume); the
+  answer is correct either way. A
+  junction put in place of the folder, or a link in place of a file, stops the deletes there, and the answer names
+  where; one swapped in after the open changes nothing, since the file deleted is the file checked. If the helper
+  cannot be built, nothing is deleted and the answer says so.
   - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
     so it can be asked again. It deletes a task only if one of that name is listed now and its action
     (`schtasks /query /tn <name> /xml`) names the new folder: the installer makes the task late, so a failed one often

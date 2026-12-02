@@ -9,7 +9,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { deleteFinal, namesFolder, readPlainFile, realRunnerAdoptDeps, runnerAdoptHelper, taskListed, winDeleteFiles, winKillTree } from './runnerAdopt.ts';
+import { ADOPT_ENV_KEYS, adoptBaseEnv, deleteFinal, namesFolder, parseDeleteAnswer, readPlainFile, realRunnerAdoptDeps, runnerAdoptHelper, taskListed, winDeleteFiles, winKillTree } from './runnerAdopt.ts';
+import { run as runAsync } from '../server/proc.ts';
 import { realDeps } from './unity.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -116,7 +117,118 @@ test('windows: icacls passes a fresh stage and refuses one labelled Low (w7725 i
   }
   execFileSync(path.win32.join(sys, 'System32', 'icacls.exe'), [stage, '/setintegritylevel', 'low'], { stdio: 'pipe' });
   await assert.rejects(d.stageCheck(stage), /labelled Low/);
-  await assert.rejects(d.stageCheck(path.join(root, 'missing')), /icacls could not read/);
+  await assert.rejects(d.stageCheck(path.join(root, 'missing')), /missing could not be read \(ENOENT\)/);
+});
+
+test('windows: a Medium stage inside a Low folder is refused, the label read on every folder up to the drive root (w7768 item 3)', { skip }, async (t) => {
+  const root = tmpDir('adopt-stage-up-', t);
+  const d = deps(root);
+  const low = path.join(root, 'low');
+  const stage = path.join(low, 'tmp-daemon', 'runner-adopt-x');
+  fs.mkdirSync(stage, { recursive: true });
+  await d.stageCheck(stage);
+  const icacls = path.win32.join(sys, 'System32', 'icacls.exe');
+  execFileSync(icacls, [low, '/setintegritylevel', '(OI)(CI)low'], { stdio: 'pipe' });
+  // the stage itself explicitly Medium, as a worker cannot change: still refused, for the Low folder two above
+  execFileSync(icacls, [stage, '/setintegritylevel', '(OI)(CI)medium'], { stdio: 'pipe' });
+  assert.match(execFileSync(icacls, [stage], { encoding: 'utf8' }), /Mandatory Label\\Medium Mandatory Level:\(OI\)\(CI\)/);
+  await assert.rejects(d.stageCheck(stage), (e: Error) => e.message.includes(`${low} is labelled Low`));
+});
+
+test('windows: the adopt helper is built off the event loop, once, before an adoption stages anything (w7768 item 1)', { skip }, async (t) => {
+  const root = tmpDir('adopt-helper-', t);
+  const logs: string[] = [];
+  const d = deps(root, logs);
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 5);
+  const t0 = Date.now();
+  try {
+    assert.equal(await d.helperReady(), true, logs.join(' | '));
+  } finally {
+    clearInterval(timer);
+  }
+  const ms = Date.now() - t0;
+  console.log(`csc build: ${ms} ms, ${ticks} timer ticks meanwhile`);
+  assert.ok(ticks > 0, 'timers ran while csc built the helper');
+  assert.equal(fs.readdirSync(path.join(root, 'bin')).filter((f) => /^ffrunneradopt-[0-9a-f]{12}\.exe$/.test(f)).length, 1);
+  const t1 = Date.now();
+  assert.equal(await d.helperReady(), true);
+  assert.ok(Date.now() - t1 < 1_000, 'the second call reuses the build');
+});
+
+test('windows: the helper deletes with POSIX semantics, so the name goes while another handle holds the file (w7768 item 5)', { skip }, async (t) => {
+  const root = tmpDir('adopt-posix-', t);
+  const logs: string[] = [];
+  const exe = await runnerAdoptHelper(root, (l) => logs.push(l));
+  assert.ok(exe, `the helper builds: ${logs.join(' | ')}`);
+  const dir = path.join(root, 'r');
+  fs.mkdirSync(dir);
+  const want = fs.realpathSync.native(dir);
+  const file = path.join(dir, '.credentials');
+  const mk = () => fs.writeFileSync(file, 'secret');
+  const del = (verb: string) => runAsync(exe, [verb, dir, want, '.credentials'], { timeoutMs: 60_000 }).then((r) => parseDeleteAnswer(r, ['.credentials']));
+
+  // POSIX: the name is gone at once, though another program (here Node, which shares DELETE) still holds the file open
+  mk();
+  let held = fs.openSync(file, 'r');
+  try {
+    assert.deepEqual(await del('delete'), { gone: ['.credentials'] });
+    assert.deepEqual(fs.readdirSync(dir), [], 'no delete-pending name is left while the handle is open');
+    fs.writeFileSync(file, 'new');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'new', 'the name can be used again at once');
+  } finally {
+    fs.closeSync(held);
+  }
+  fs.rmSync(file);
+
+  // the old way, the fallback where a volume has no POSIX delete: with the file held open its name stays, and the helper
+  // says so rather than "gone"
+  mk();
+  held = fs.openSync(file, 'r');
+  try {
+    const r = await del('delete-old');
+    assert.deepEqual(r.gone, []);
+    assert.match(r.stopped ?? '', /^\.credentials is still there after its delete \(another program holds it open\)$/, JSON.stringify(r));
+  } finally {
+    fs.closeSync(held);
+  }
+  assert.deepEqual(fs.readdirSync(dir), [], 'it went when the last handle closed');
+  mk();
+  assert.deepEqual(await del('delete-old'), { gone: ['.credentials'] });
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('windows: Windows PowerShell runs the installer\'s archive and hash steps with only the adopt env and PATH (w7768 item 6)', { skip }, async (t) => {
+  const root = tmpDir('adopt-env-', t);
+  const tmp = path.join(root, 'tmp');
+  fs.mkdirSync(tmp);
+  const script = path.join(root, 'probe.ps1');
+  fs.writeFileSync(
+    script,
+    [
+      '$ErrorActionPreference = "Stop"',
+      `$d = '${root}'`,
+      'Set-Content -Path (Join-Path $d "a.txt") -Value "abc"',
+      'Compress-Archive -Path (Join-Path $d "a.txt") -DestinationPath (Join-Path $d "a.zip")',
+      'Expand-Archive -Path (Join-Path $d "a.zip") -DestinationPath (Join-Path $d "out")',
+      '$h = (Get-FileHash -Algorithm SHA256 (Join-Path $d "out\\a.txt")).Hash',
+      'Write-Output "hash $h"',
+      'Write-Output ("psmodulepath " + $env:PSModulePath)',
+      'Write-Output ("switch " + [string]$env:FFU_RUNNER_OUTSIDE_ROOT)',
+      '',
+    ].join('\r\n'),
+  );
+  const core = [path.win32.join(sys, 'System32'), sys, path.win32.join(sys, 'System32', 'Wbem'), path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0')].join(';');
+  const env = { ...adoptBaseEnv({ ...process.env, FFU_RUNNER_OUTSIDE_ROOT: '1', PSModulePath: path.join(root, 'planted') }), PATH: core, TEMP: tmp, TMP: tmp };
+  assert.ok(!Object.keys(env).some((k) => /^PSModulePath$/i.test(k)));
+  assert.ok(Object.keys(env).every((k) => ['PATH', 'TEMP', 'TMP'].includes(k) || ADOPT_ENV_KEYS.some((a) => a.toLowerCase() === k.toLowerCase())), Object.keys(env).join(','));
+  const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { timeoutMs: 120_000, env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stdout, /^hash [0-9A-F]{64}\r?$/m, r.stdout);
+  assert.match(r.stdout, /^switch \r?$/m, 'the daemon\'s FFU_RUNNER_ switches never reach the installer');
+  assert.doesNotMatch(r.stdout, /planted/i, 'nor its PSModulePath');
+  console.log(r.stdout.split(/\r?\n/).find((l) => l.startsWith('psmodulepath')));
 });
 
 test('windows: a registration file reads through its own handle, and a junction swapped in stops the deletes (w7725 items 1 and 2)', { skip }, (t) => {
@@ -145,7 +257,7 @@ test('windows: a registration file reads through its own handle, and a junction 
 test('windows: the helper deletes a registration by handle, and stops at a junction or a hard link (review of #1850)', { skip }, async (t) => {
   const root = tmpDir('adopt-handle-', t);
   const logs: string[] = [];
-  const exe = runnerAdoptHelper(root, (l) => logs.push(l));
+  const exe = await runnerAdoptHelper(root, (l) => logs.push(l));
   assert.ok(exe, `the helper builds: ${logs.join(' | ')}`);
   const del = winDeleteFiles(() => exe);
   const files = ['.runner', '.credentials', '.credentials_rsaparams'];
@@ -188,7 +300,7 @@ test('windows: the helper deletes a registration by handle, and stops at a junct
 test('windows: the helper ends a tree only when the pid is still the installer\'s (review of #1850)', { skip }, async (t) => {
   const root = tmpDir('adopt-pin-', t);
   const logs: string[] = [];
-  const exe = runnerAdoptHelper(root, (l) => logs.push(l));
+  const exe = await runnerAdoptHelper(root, (l) => logs.push(l));
   assert.ok(exe, `the helper builds: ${logs.join(' | ')}`);
   const ping = path.win32.join(sys, 'System32', 'PING.EXE');
   const live: number[] = [];
