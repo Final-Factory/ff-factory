@@ -1816,9 +1816,29 @@ export class Agents {
     // w6336: within withPlacesOnce too, built again once a request is saved or dropped (Store.workRev).
     const pass = this.placesPass;
     if (!pass) return this.store.work.values();
-    if (pass.byWorker?.rev !== this.store.workRev) pass.byWorker = { rev: this.store.workRev, of: workByWorker(this.store.work.values()) };
+    if (pass.byWorker?.rev !== this.store.workRev) pass.byWorker = this.byWorkerNow();
     return pass.byWorker.of.get(id) ?? [];
   }
+
+  /**
+   * w7668: workByWorker of the ledger, kept from one placement pass to the next while no request was saved or dropped
+   * (Store.workRev), as holdsIndex is within a page build (pageKept). Built per pass, it was built once per sandbox: each
+   * agentIdsAtWork is a pass of its own, and every session event (index.ts agentsAtWork) and machine broadcast asks every
+   * sandbox of its machine. On 2026-12-02 (10:31-10:33Z) the stall profiles showed workByWorker 17.6-19.3 s of own time in
+   * a minute's 60 s CPU, the loop blocked 2-3 s every ~11 s, and the daemons' 8 s handshakes timing out.
+   */
+  private byWorkerNow(): { rev: number; of: Map<string, WorkItem[]> } {
+    const rev = this.store.workRev;
+    if (this.byWorkerKept?.rev !== rev) {
+      this.byWorkerKept = { rev, of: workByWorker(this.store.work.values()) };
+      this.byWorkerMade++;
+    }
+    return this.byWorkerKept;
+  }
+  /** w7668: the last workByWorker index (byWorkerNow) and the ledger rev it was built at. */
+  private byWorkerKept?: { rev: number; of: Map<string, WorkItem[]> };
+  /** How many times byWorkerNow built the index (w7668 tests: once per ledger rev, however many sandboxes ask). */
+  byWorkerMade = 0;
 
   /** Why an idle worker's process should go (w384), or undefined: its requests are closed, handed to another worker, or it has been idle an hour. */
   reapWhy(s: SessionHandle, now = Date.now()): string | undefined {

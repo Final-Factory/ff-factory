@@ -13,9 +13,26 @@ export const SOCKET_CONNECT_TIMEOUT_MS = 10_000;
  */
 export const SOCKET_SPARE_MAX_MS = SOCKET_CONNECT_TIMEOUT_MS * 3;
 
-/** Whether a kept slow attempt that started at `spareAt` has had its time (SOCKET_SPARE_MAX_MS) and goes. */
-export function socketSpareExpired(spareAt: number, now: number): boolean {
-  return now - spareAt >= SOCKET_SPARE_MAX_MS;
+/** Whether a kept slow attempt that started at `spareAt` has had its time (`maxMs`, SOCKET_SPARE_MAX_MS by default) and goes. */
+export function socketSpareExpired(spareAt: number, now: number, maxMs = SOCKET_SPARE_MAX_MS): boolean {
+  return now - spareAt >= maxMs;
+}
+
+/**
+ * w7668: the longest an attempt may take to open before another is tried. On 2026-12-02 the portal's loop was blocked
+ * 2-66 s at a time and an upgrade reached it 19.5 s after the page began; every attempt timed out at 10 s, the page tried
+ * again, and the server built a whole 4.5 MB state for each attempt that got through, the page having moved on: three
+ * pages opened 343 sockets in 35 minutes (335 why=timeout) and kept the portal blocked.
+ */
+export const SOCKET_CONNECT_TIMEOUT_MAX_MS = 60_000;
+
+/**
+ * w7668: an attempt's own timeout after `slow` attempts in a row timed out: 10 s, then 20, 40 and 60 s, with a ±25% jitter
+ * (`rand` in [0, 1)) so pages that timed out together do not try again together. A slow portal gets the time it needs.
+ */
+export function socketConnectTimeoutMs(slow: number, rand: number): number {
+  if (slow <= 0) return SOCKET_CONNECT_TIMEOUT_MS;
+  return Math.min(SOCKET_CONNECT_TIMEOUT_MAX_MS, SOCKET_CONNECT_TIMEOUT_MS * 2 ** Math.min(slow, 6)) * (0.75 + rand * 0.5);
 }
 
 /** The state fetch a failed attempt makes (is this login still good?) gives up after this: it carries the whole state. */
@@ -29,9 +46,22 @@ export const SOCKET_STATE_REFRESH_MS = 5_000;
  */
 export const SOCKET_MAX_BACKOFF_MS = 2_000;
 
-/** The wait before attempt `attempt` (0 first), with `rand` in [0, 1) for a ±25% jitter. */
-export function socketBackoffMs(attempt: number, rand: number): number {
-  return Math.min(SOCKET_MAX_BACKOFF_MS, 500 * 2 ** Math.min(attempt, 30)) * (0.75 + rand * 0.5);
+/**
+ * w7668: the longest wait between attempts once they keep timing out (a portal that is up but slow, not one that is down).
+ * An attempt that is refused (a portal restarting) costs the portal nothing and keeps SOCKET_MAX_BACKOFF_MS; one that
+ * timed out may have cost it a whole state build, so the page waits longer each time: 4, 8, 16, then 30 s.
+ */
+export const SOCKET_SLOW_BACKOFF_MS = 30_000;
+
+/**
+ * The wait before attempt `attempt` (0 first), with `rand` in [0, 1) for the jitter: ±25%, and ±50% once `slow` attempts
+ * in a row timed out (w7668: SOCKET_SLOW_BACKOFF_MS), so pages stalled together spread out.
+ */
+export function socketBackoffMs(attempt: number, rand: number, slow = 0): number {
+  const base = 500 * 2 ** Math.min(attempt, 30);
+  if (slow < 2) return Math.min(SOCKET_MAX_BACKOFF_MS, base) * (0.75 + rand * 0.5);
+  const cap = Math.min(SOCKET_SLOW_BACKOFF_MS, SOCKET_MAX_BACKOFF_MS * 2 ** Math.min(slow - 1, 10));
+  return Math.min(cap, base) * (0.5 + rand);
 }
 
 export interface SocketLook {
@@ -44,6 +74,8 @@ export interface SocketLook {
   now: number;
   /** Silence after which an open socket counts as dead (SOCKET_STALE_MS). */
   staleMs: number;
+  /** w7668: this attempt's own timeout (socketConnectTimeoutMs); SOCKET_CONNECT_TIMEOUT_MS when absent. */
+  connectMs?: number;
 }
 
 /**
@@ -52,6 +84,6 @@ export interface SocketLook {
  */
 export function socketVerdict(s: SocketLook): 'keep' | 'stale' | 'timeout' {
   if (s.state === 'open') return s.now - s.heard >= s.staleMs ? 'stale' : 'keep';
-  if (s.state === 'connecting') return s.now - s.startedAt >= SOCKET_CONNECT_TIMEOUT_MS ? 'timeout' : 'keep';
+  if (s.state === 'connecting') return s.now - s.startedAt >= (s.connectMs ?? SOCKET_CONNECT_TIMEOUT_MS) ? 'timeout' : 'keep';
   return 'keep';
 }
