@@ -759,13 +759,16 @@ export function releaseSeedLock(workerDir: string, slot: string, pid: number): v
 /** w7646: how old a leftover in slotStageDir must be before the sweep removes it (a seed of code before w7646 may still run). */
 export const SWEEP_AFTER_MS = 60 * 60_000;
 
+/** w7646: a slot's one backup of its former plugins in slotStageDir, `<slot>.replaced`. */
+const REPLACED_SUFFIX = '.replaced';
+
 /**
  * w7646: slotStageDir swept, by the daemon after its slots are filled (startSlotHomes), only inside the worker install
  * (slotStageDir is <root>/tools-medium/slot-plugins, checked to be no link): the `<slot>-XXXXXX` stage folders that seeds
  * before w7646 left when they were ended part way (79 on LothDesktop, 2026-12-02), a `<slot>.stage` of a slot that is no
  * longer in `slots` (a light folder deleted), and locks whose process is gone; each untouched for SWEEP_AFTER_MS, and never
- * one a live seed holds. A listed slot's `<slot>.stage` stays: the next seed resumes it. `<slot>.replaced` (the one backup)
- * stays. Answers what it removed, for the log.
+ * one a live seed holds. A listed slot's `<slot>.stage` stays: the next seed resumes it. A listed slot's `<slot>.replaced` (the
+ * one backup) stays; a gone slot's goes, under the same rules (5 of 30 on BEAST, 21 MB each, 2026-12-02). Answers what it removed, for the log.
  */
 export function sweepSlotStages(workerDir: string, slots: string[], now = Date.now(), labels = stageLabels()): string[] {
   const parent = slotStageDir(workerDir);
@@ -791,8 +794,12 @@ export function sweepSlotStages(workerDir: string, slots: string[], now = Date.n
       }
       continue;
     }
-    if (e.name.endsWith('.replaced')) continue;
-    if (e.name.endsWith(STAGE_SUFFIX)) {
+    if (e.name.endsWith(REPLACED_SUFFIX)) {
+      // A listed slot's one backup stays; a gone slot's (a light folder deleted) has no home to go back to: removed.
+      const slot = e.name.slice(0, -REPLACED_SUFFIX.length);
+      if (listed.has(slot) || held(slot) || !old(p)) continue;
+      discardStage(p, labels, true);
+    } else if (e.name.endsWith(STAGE_SUFFIX)) {
       const slot = e.name.slice(0, -STAGE_SUFFIX.length);
       if (listed.has(slot) || held(slot) || !old(p)) continue;
       discardStage(p, labels, readStageState(path.join(p, STAGE_STATE))?.low !== false);

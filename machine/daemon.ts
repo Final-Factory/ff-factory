@@ -84,6 +84,8 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, helperReadInFlight, pinnedClaude, pinnedClaudePathDir, probeBaseline } from './baseline.ts';
+import { auditLine } from './portalSshAudit.ts';
+import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
 import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
@@ -180,7 +182,7 @@ import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './fire
 import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type GhLoginDeps } from './ghLogin.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
-import { RunnerAdopt, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
+import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
@@ -3263,6 +3265,7 @@ export class Daemon {
     clearTimeout(this.usageTimer);
     clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
+    if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
     this.readLog.stop();
     this.loopWatch?.stop();
     this.stallProfiler?.stop();
@@ -3568,6 +3571,33 @@ export class Daemon {
   private baselineRereading = false;
   /** w7093 review: the last baseline resendBaseline sent, so a reconnect hello that read its probes before it does not send an older one. */
   private resentBaseline?: { at: number; baseline: MachineBaseline };
+
+  /** w7722, warn only: what the portal last said its ssh key and addresses are (ToDaemon portal_ssh). */
+  private portalSshCfg?: PortalSshConfig;
+  private portalSshTimer?: NodeJS.Timeout;
+  private portalSshFirst?: NodeJS.Timeout;
+  private portalSshAuditing = false;
+
+  /**
+   * w7722, warn only: audit how the portal's ssh key is authorized here, and what sshd let in from where, then log the
+   * line and send it to the portal. Every read is unelevated and changes nothing; nothing is refused or removed.
+   */
+  private async auditPortalSshKey(): Promise<void> {
+    const cfg = this.portalSshCfg;
+    if (!cfg || this.portalSshAuditing) return;
+    this.portalSshAuditing = true;
+    try {
+      const r = await readPortalSshAudit({ cfg, root: this.cfg.root, run });
+      if (!r) return;
+      const line = auditLine(r.audit, { ...(r.admin !== undefined ? { admin: r.admin } : {}), ...(cfg.unused ? { unused: true } : {}) });
+      log(`portal ssh key (w7722, warn only, nothing refused): ${line}`);
+      this.send({ type: 'portal_ssh_audit', line, warnings: r.audit.warnings.length, at: new Date().toISOString() });
+    } catch (e) {
+      log(`portal ssh key audit (w7722): ${(e as Error).message}`);
+    } finally {
+      this.portalSshAuditing = false;
+    }
+  }
 
   /**
    * w7093: read the baseline again and send it as a 'baseline' message. The portal kept the hello's, and a daemon says
@@ -6824,6 +6854,19 @@ export class Daemon {
         // w5916: a person's hold on this machine (placement.hold or a drain): its CI runners drain, and start again on the lift
         void this.loadGate.setHold(typeof msg.why === 'string' && msg.why.trim() ? msg.why.trim() : undefined).then(() => this.sendRunnerHold());
         return;
+      case 'portal_ssh': {
+        // w7722, warn only: the portal's key and addresses; the audit runs 3 minutes on (after the connect's own work),
+        // then hourly. A reconnect replaces the settings; the hourly timer is set once.
+        this.portalSshCfg = { addrs: Array.isArray(msg.addrs) ? msg.addrs.filter((x) => typeof x === 'string') : [], mode: 'warn', ...(typeof msg.blob === 'string' && msg.blob ? { blob: msg.blob } : {}), ...(msg.unused ? { unused: true } : {}) };
+        // One pending first audit: a reconnect replaces it rather than adding another timer (w7729).
+        if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
+        this.portalSshFirst = setTimeout(loopLabel('timer portalSshAudit.first', () => void this.auditPortalSshKey()), 3 * 60_000).unref();
+        if (!this.portalSshTimer) {
+          this.portalSshTimer = setInterval(loopLabel('timer portalSshAudit', () => void this.auditPortalSshKey()), 60 * 60_000);
+          this.timers.push(this.portalSshTimer);
+        }
+        return;
+      }
       case 'cleanup_config': {
         this.cleanupSettings = { ...msg.config };
         this.keepCheckoutPin();
@@ -6883,7 +6926,7 @@ export class Daemon {
         const problem = runnerAdoptMsgProblem(msg as unknown as Record<string, unknown>);
         if (problem || !this.runnerAdopter) {
           const text = problem ?? 'this daemon adopts no runner (not a Windows machine with a runner profile)';
-          log(`runner adopt: refused: ${text}`);
+          log(adoptRefusedLine(text));
           return reply(false, 'refused', text);
         }
         void this.runnerAdopter.adopt(msg.name, String(msg.why ?? 'a person').slice(0, 200), msg.githubToken).then(

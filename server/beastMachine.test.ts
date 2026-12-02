@@ -27,6 +27,7 @@ import { readGitStatus } from './gitStatus.ts';
 import type { Config } from './config.ts';
 import type { ImageInput, Machine, PermissionMode, Sandbox, SandboxPoolSettings, SessionInfo, SystemStats } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
+import './testLocalRemotes.ts'; // w7773: provision now guards the store's origin; this test's origin is a temp bare repo
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
 process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');

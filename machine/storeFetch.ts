@@ -1,4 +1,5 @@
 import type { RunResult } from '../server/proc.ts';
+import { guardRemote } from '../server/remoteGuard.ts';
 
 /**
  * w7744: the machine's shared store (the main clone, `repoPath`) fetches origin by itself on a timer.
@@ -26,6 +27,24 @@ const SLOW = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=60'];
 /** Named on the command line, so a store cloned bare (no remote.origin.fetch) still moves refs/remotes/origin. */
 const REFSPEC = '+refs/heads/*:refs/remotes/origin/*';
 
+/**
+ * w7773 (w7748's review of #1861): the w6099 check before the daemon fetches the store. While the store lock is off or warn
+ * a worker can write the store's config; a remote.origin.url, or a url.<x>.insteadOf that rewrites it, pointing at a bare
+ * repository on the disk would make the daemon's fetch run that repository's git-upload-pack in the daemon's own, unfenced
+ * process. `git remote get-url` applies insteadOf, so both are seen. Returns the refusal, or undefined to go on.
+ */
+export async function guardStoreOrigin(git: Git, what: string, signal?: AbortSignal): Promise<string | undefined> {
+  // A read git refused says why (the git fence, w5573, refuses every call in a repository whose own config sets
+  // url.<x>.insteadOf): that reason goes with the refusal, so the warning names what to remove.
+  let why: string | undefined;
+  const refused = await guardRemote(async (args) => {
+    const r = await git(args, { signal, timeoutMs: 60_000 });
+    if (r.code !== 0) why ??= short(r);
+    return r.code === 0 ? r.stdout : undefined;
+  }, what);
+  return refused && why ? `${refused} (git said: ${why})` : refused;
+}
+
 const short = (r: RunResult) => (r.stderr || r.stdout).trim().split('\n').slice(-3).join(' | ').slice(0, 400) || `exit ${r.code}`;
 
 export interface StoreFetchResult {
@@ -40,6 +59,8 @@ export interface StoreFetchResult {
  * commits origin lacks (one keepSlotBranches kept) is never moved.
  */
 export async function fetchStore(git: Git, signal?: AbortSignal): Promise<StoreFetchResult> {
+  const refused = await guardStoreOrigin(git, "the main clone's own fetch of origin", signal);
+  if (refused) return { ok: false, line: `no fetch: ${refused}` };
   const before = (await git(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD'], { signal })).stdout.trim();
   const fetched = await git([...SLOW, 'fetch', '--prune', '--quiet', '--no-tags', 'origin', REFSPEC], { timeoutMs: 10 * 60_000, signal });
   if (fetched.code !== 0) return { ok: false, line: `git fetch origin failed (${fetched.code}): ${short(fetched)}` };
