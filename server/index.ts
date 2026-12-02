@@ -131,6 +131,7 @@ import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch } from './loopWatch.ts';
 import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectTiming.ts';
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
+import { PageOpenQueue } from './pageOpenQueue.ts';
 import { costMark, costSince } from './placeCost.ts';
 import { pageAllStats } from './ffuSlotsView.ts';
 import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
@@ -2833,6 +2834,8 @@ auth.onSessionEnded = (key) => {
 };
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();
+/** w7668: page sockets waiting for their first state, built one per turn of the loop. */
+const pageOpens = new PageOpenQueue();
 /** Pages watching a live view (w1398): binary JPEG frames, never compressed (they do not compress). */
 const liveWss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
 
@@ -2906,7 +2909,6 @@ server.on('upgrade', (req, socket, head) => {
   // w6762: the server's clock when the page's upgrade arrived, set beside the page's own on its ready line.
   const arrivedAt = Date.now();
   wss.handleUpgrade(req, socket, head, (ws) => {
-    clients.set(ws, user);
     if (pageKey) socketSession.set(ws, pageKey);
     alive.add(ws);
     ws.on('pong', () => alive.add(ws));
@@ -2925,41 +2927,56 @@ server.on('upgrade', (req, socket, head) => {
     ws.on('message', (data, isBinary) => {
       if (!isBinary) pageSockets.ready(ws, data.toString());
     });
-    const t0 = performance.now();
-    // w6762: the CPU and the thread pool over this connect's handoff (connectTiming.ts), for the sent and ready lines.
-    const cpuAtOpen = cpuSampler.sample();
-    probePool((lag) => pageSockets.pool(ws, lag));
-    const q = new URL(req.url ?? '/', 'http://x').searchParams;
-    // w6336: a reconnecting page's parts it holds unchanged are left out (shared/pageParts.ts).
-    const phases: [string, number][] = [];
-    // w6428: what placement cost within this build (free, places, claims), for the line's 'place' part.
-    const marks = [costMark(agents.placeCost.free), costMark(agents.placeCost.places), costMark(agents.placeAgain.claimsCost)] as const;
-    // w6763: a fresh load's rev and hashes come from the page's saved copy, taken only when it is this person's.
-    const own = holdsOwnCopy(q.get('u'), user);
-    const whole = appState(user, own ? q.get('have') : null, phases);
-    const place = `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`.trim();
-    const tKeep = performance.now();
-    const state = dropKeptParts(whole, own ? q.get('parts') : null);
-    const t1 = performance.now();
-    phases.push(['kept', t1 - tKeep]);
-    // w6382: a slow build is named function by function in the journal at the profile window's end (stallProfile.ts noteSpan).
-    stallProfiler?.noteSpan('state build', t1 - t0);
-    const first = JSON.stringify({ type: 'state', state } satisfies ServerEvent);
-    const built = performance.now() - t0;
-    firstStateUntil.set(ws, Date.now() + FIRST_STATE_GRACE_MS);
-    // w5861: the log says how long the first state took to build and to hand to the network (on a slow path the last
-    // of it waits for the page to take what came before), so a slow open shows where its seconds went.
-    const deflate = first.length >= PAGE_DEFLATE_THRESHOLD ? timeNextDeflate(ws) : {};
-    ws.send(first, () => {
-      const sentPerf = performance.now();
-      pageSockets.cpu(ws, cpuSampler.between(cpuAtOpen, cpuSampler.sample()));
-      pageSockets.sent(ws, sentPerf - t0, sentPerf);
-    });
-    pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids.length } : undefined, phases, place }, { arrivedAt, deflate });
-    if (Date.now() - lastSizesAt >= 3_600_000) {
-      lastSizesAt = Date.now();
-      setImmediate(() => console.log(`page state sizes: ${stateSizes(state)}`));
-    }
+    // w7668: the first state is built on a turn of the loop of its own (server/pageOpenQueue.ts), after the machine links'
+    // and other sockets' I/O that came in meanwhile, and not at all for a socket the page already closed. The page joins
+    // the broadcasts (clients) only with it, so no event reaches it before its state.
+    pageOpens.add(
+      () => ws.readyState === ws.OPEN,
+      (queuedMs) => {
+        try {
+          clients.set(ws, user);
+          const t0 = performance.now();
+          // w6762: the CPU and the thread pool over this connect's handoff (connectTiming.ts), for the sent and ready lines.
+          const cpuAtOpen = cpuSampler.sample();
+          probePool((lag) => pageSockets.pool(ws, lag));
+          const q = new URL(req.url ?? '/', 'http://x').searchParams;
+          // w6336: a reconnecting page's parts it holds unchanged are left out (shared/pageParts.ts).
+          const phases: [string, number][] = [];
+          // w6428: what placement cost within this build (free, places, claims), for the line's 'place' part.
+          const marks = [costMark(agents.placeCost.free), costMark(agents.placeCost.places), costMark(agents.placeAgain.claimsCost)] as const;
+          // w6763: a fresh load's rev and hashes come from the page's saved copy, taken only when it is this person's.
+          const own = holdsOwnCopy(q.get('u'), user);
+          const whole = appState(user, own ? q.get('have') : null, phases);
+          const place = `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`.trim();
+          const tKeep = performance.now();
+          const state = dropKeptParts(whole, own ? q.get('parts') : null);
+          const t1 = performance.now();
+          phases.push(['kept', t1 - tKeep]);
+          // w6382: a slow build is named function by function in the journal at the profile window's end (stallProfile.ts noteSpan).
+          stallProfiler?.noteSpan('state build', t1 - t0);
+          const first = JSON.stringify({ type: 'state', state } satisfies ServerEvent);
+          const built = performance.now() - t0;
+          firstStateUntil.set(ws, Date.now() + FIRST_STATE_GRACE_MS);
+          // w5861: the log says how long the first state took to build and to hand to the network (on a slow path the last
+          // of it waits for the page to take what came before), so a slow open shows where its seconds went.
+          const deflate = first.length >= PAGE_DEFLATE_THRESHOLD ? timeNextDeflate(ws) : {};
+          ws.send(first, () => {
+            const sentPerf = performance.now();
+            pageSockets.cpu(ws, cpuSampler.between(cpuAtOpen, cpuSampler.sample()));
+            pageSockets.sent(ws, sentPerf - t0, sentPerf);
+          });
+          pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids.length } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
+          if (Date.now() - lastSizesAt >= 3_600_000) {
+            lastSizesAt = Date.now();
+            setImmediate(() => console.log(`page state sizes: ${stateSizes(state)}`));
+          }
+        } catch (e) {
+          ws.close(1011, 'state build failed');
+          throw e;
+        }
+      },
+      (queuedMs) => console.log(`page socket closed before its first state: ${user}, after ${Math.round(queuedMs)}ms queued (${pageOpens.size} queued)`),
+    );
   });
 });
 
@@ -3036,7 +3053,8 @@ function agentsAtWork(m: Machine): { sandboxes: string[][]; machine: string[] } 
     const s = store.sessions.get(id);
     return !!s && (s.kind === 'standing' || agents.agentAtWork(s, false));
   };
-  const sandboxes = (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb));
+  // w7668: one placement pass for every sandbox of the machine (each agentIdsAtWork alone is a pass of its own).
+  const sandboxes = agents.withPlacesOnce(() => (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb)));
   const placed = new Set(sandboxes.flat());
   const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
   return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
@@ -3054,7 +3072,8 @@ const freeSent = new Map<string, string>();
 const freeKey = (v: Machine) => `${(v.sandboxes ?? []).map((sb) => `${sb.id}:${sb.free ? 1 : 0}:${sb.sessionIds.join('+')}`).join(',')};${v.sessionIds.join('+')}`;
 setInterval(() => {
   // w6381: every machine's FREE read in one claims memo, then the moved ones sent (each send builds its own view).
-  const moved = agents.placeAgain.withClaimsMemo(() => machines.list().filter((m) => freeSent.get(m.id) !== freeKey(machineView(m))));
+  // w7668: and in one placement pass, not one per sandbox of every machine.
+  const moved = agents.withPlacesOnce(() => agents.placeAgain.withClaimsMemo(() => machines.list().filter((m) => freeSent.get(m.id) !== freeKey(machineView(m)))));
   for (const m of moved) emit({ type: 'machine', machine: m });
 }, 5_000).unref();
 function broadcast(e: ServerEvent) {
