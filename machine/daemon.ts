@@ -3233,6 +3233,7 @@ export class Daemon {
     clearTimeout(this.usageTimer);
     clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
+    if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
     this.readLog.stop();
     this.loopWatch?.stop();
     this.stallProfiler?.stop();
@@ -3541,6 +3542,7 @@ export class Daemon {
   /** w7722, warn only: what the portal last said its ssh key and addresses are (ToDaemon portal_ssh). */
   private portalSshCfg?: PortalSshConfig;
   private portalSshTimer?: NodeJS.Timeout;
+  private portalSshFirst?: NodeJS.Timeout;
   private portalSshAuditing = false;
 
   /**
@@ -6786,7 +6788,9 @@ export class Daemon {
         // w7722, warn only: the portal's key and addresses; the audit runs 3 minutes on (after the connect's own work),
         // then hourly. A reconnect replaces the settings; the hourly timer is set once.
         this.portalSshCfg = { addrs: Array.isArray(msg.addrs) ? msg.addrs.filter((x) => typeof x === 'string') : [], mode: 'warn', ...(typeof msg.blob === 'string' && msg.blob ? { blob: msg.blob } : {}), ...(msg.unused ? { unused: true } : {}) };
-        this.timers.push(setTimeout(loopLabel('timer portalSshAudit.first', () => void this.auditPortalSshKey()), 3 * 60_000).unref());
+        // One pending first audit: a reconnect replaces it rather than adding another timer (w7729).
+        if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
+        this.portalSshFirst = setTimeout(loopLabel('timer portalSshAudit.first', () => void this.auditPortalSshKey()), 3 * 60_000).unref();
         if (!this.portalSshTimer) {
           this.portalSshTimer = setInterval(loopLabel('timer portalSshAudit', () => void this.auditPortalSshKey()), 60 * 60_000);
           this.timers.push(this.portalSshTimer);
