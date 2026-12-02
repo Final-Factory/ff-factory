@@ -87,6 +87,8 @@ const LOCK_POLL_MS = 250;
  * LOCK_POLL_MS, and writes it again if another dropped it.
  */
 const TICKET_FRESH_MS = 60_000;
+/** Review w7566: how many lock-file errors in a row `take --wait` rides out before it says them as a real problem. */
+const LOCK_FILE_RETRIES = 5;
 /**
  * w7548: a take that found no slot fetches the shared clone at most this often. Every take fetched under the lock, so on
  * LothDesktop (2026-12-01, CPU at 100%, nine workers polling `take --wait` every 30 s for its four held slots) the lock was
@@ -503,6 +505,12 @@ function lockOwnerPid(lock: string): number | undefined {
  * and only the oldest whose process runs tries for it, so a repeat taker never jumps ahead (w7548: w7539's take waited out
  * LOCK_WAIT_MS while others kept retaking it).
  */
+/** w7548: the Windows file errors of a file another process has open or is deleting, which pass in a moment. */
+export function fileBusy(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
 function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
   const lock = path.join(slotsBase(d.root), '.lock');
   const line = path.join(slotsBase(d.root), '.lock-line');
@@ -510,8 +518,17 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
   const pid = d.pid ?? process.pid;
   const runs = d.pidRuns ?? pidRuns;
   const ticket = path.join(line, `${String(d.now()).padStart(15, '0')}-${String(pid).padStart(10, '0')}-${Math.random().toString(36).slice(2, 8)}`);
-  const stamp = () => fs.writeFileSync(ticket, `${d.session} pid=${pid} seen=${d.now()}\n`);
-  stamp();
+  // w7548 (EPERM on LothDesktop): on Windows a ticket another contender is deleting stays "delete pending" while anyone has
+  // it open, and opening it then fails EPERM; a stamp that hits that (or EBUSY/EACCES from an antivirus or indexer) is skipped,
+  // and the next one writes the ticket again under the same name, so the place in line is kept.
+  const stamp = (first = false) => {
+    try {
+      fs.writeFileSync(ticket, `${d.session} pid=${pid} seen=${d.now()}\n`);
+    } catch (e) {
+      if (first || !fileBusy(e)) throw e;
+    }
+  };
+  stamp(true);
   const until = d.now() + LOCK_WAIT_MS;
   let told = false;
   let held = false;
@@ -526,13 +543,33 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
           if (full === ticket) return true;
           const m = /^(\d+)-(\d+)-/.exec(t);
           let seen = m ? Number(m[1]) : 0;
+          let at: string | undefined;
           try {
-            seen = Number(/seen=(\d+)/.exec(fs.readFileSync(full, 'utf8'))?.[1] ?? seen);
-          } catch {
-            return false; // gone between the list and the read
+            at = /seen=(\d+)/.exec(fs.readFileSync(full, 'utf8'))?.[1];
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false; // gone between the list and the read
+            if (!fileBusy(e)) throw e;
+          }
+          if (at !== undefined) seen = Number(at);
+          else {
+            // An empty read is a ticket caught mid-rewrite (writeFileSync truncates first), and an unreadable one is being
+            // written or deleted: both are aged by when the file last changed, so a live waiter reads as just stamped and a
+            // dead one still ages out (review w7566). Falling back to the time in its name dropped live waiters of over a
+            // minute, whose next stamp then failed EPERM on Windows (w7548).
+            try {
+              const st = fs.statSync(full, { throwIfNoEntry: false });
+              if (!st) return false;
+              seen = st.mtimeMs;
+            } catch (e) {
+              if (!fileBusy(e)) throw e;
+            }
           }
           if (!m || !runs(Number(m[2])) || d.now() - seen > TICKET_FRESH_MS) {
-            fs.rmSync(full, { force: true });
+            try {
+              fs.rmSync(full, { force: true });
+            } catch (e) {
+              if (!fileBusy(e)) throw e;
+            }
             return false;
           }
           return true;
@@ -544,8 +581,9 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
           held = true;
           break;
         } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-          const st = fs.statSync(lock, { throwIfNoEntry: false });
+          // Review w7566: on Windows a lock folder another contender just removed can stay delete-pending for a moment.
+          if ((e as NodeJS.ErrnoException).code !== 'EEXIST' && !fileBusy(e)) throw e;
+          const st = fileBusy(e) ? undefined : fs.statSync(lock, { throwIfNoEntry: false });
           const owner = lockOwnerPid(lock);
           if (st && (d.now() - st.mtimeMs > LOCK_STALE_MS || (owner !== undefined && !runs(owner)))) {
             d.say(`ffu-slot: took over the slots' lock: ${owner !== undefined && !runs(owner) ? `its owner (process ${owner}) no longer runs` : `held over ${LOCK_STALE_MS / 60_000} min`}\n`);
@@ -561,7 +599,11 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
       stamp();
     }
   } finally {
-    fs.rmSync(ticket, { force: true });
+    try {
+      fs.rmSync(ticket, { force: true });
+    } catch (e) {
+      if (!fileBusy(e)) throw e; // another contender reading it; it drops it once this pid is gone or it goes stale
+    }
   }
   try {
     return fn();
@@ -1240,12 +1282,25 @@ function tellAndKeep(d: FfuSlotDeps, st: FfuSlotState): void {
 export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number): string {
   const until = d.now() + minutes * 60_000;
   let told = false;
+  let fileErrors = 0;
   for (;;) {
     try {
       return takeSlot(d, o);
     } catch (e) {
       // w7548: a lock held past LOCK_WAIT_MS is looked at again like a held slot, within the wait's own limit.
-      if (!(e instanceof NoFreeSlot || e instanceof LockBusy) || d.now() + WAIT_POLL_MS > until) throw e;
+      // A Windows file error on the lock or its line (another contender deleting or reading a ticket, an antivirus) is too,
+      // a few times in a row: one that keeps coming is a real permissions problem, and is said as one (review w7566).
+      const lockFile = fileBusy(e) && /[\\/]\.lock(-line)?([\\/]|$)/.test(String((e as NodeJS.ErrnoException).path ?? ''));
+      fileErrors = lockFile ? fileErrors + 1 : 0;
+      if (lockFile && fileErrors > LOCK_FILE_RETRIES) {
+        throw new Error(`the ffu slots' lock files failed ${fileErrors} times in a row: ${(e as Error).message} (check that folder's permissions)`);
+      }
+      if (!(e instanceof NoFreeSlot || e instanceof LockBusy || lockFile) || d.now() + WAIT_POLL_MS > until) throw e;
+      if (lockFile) {
+        d.say(`ffu-slot: a file error on the slots' lock (${(e as Error).message}); trying again\n`);
+        d.sleep(LOCK_POLL_MS);
+        continue;
+      }
       if (!told) d.say(`ffu-slot: no slot is free; waiting up to ${minutes} min for one (${(e as Error).message.replace(/\. Wait for one:.*$/s, '')})\n`);
       told = true;
       d.sleep(WAIT_POLL_MS);

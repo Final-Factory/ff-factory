@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -1381,4 +1381,59 @@ test('review w7552 P2-2: a lock ticket nobody rewrote for a minute is dropped ev
   assert.equal(takeSlot(a, { remote }), 'slot1');
   assert.equal(slept, 0, 'it did not wait behind the stale ticket');
   assert.ok(!fs.existsSync(reused));
+});
+
+test('w7548 EPERM: a live ticket caught mid-rewrite (empty) is kept, not dropped as stale', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const old = Date.now() - 5 * 60_000;
+  const live = path.join(line, `${String(old).padStart(15, '0')}-${String(777).padStart(10, '0')}-aaaaaa`);
+  fs.writeFileSync(live, ''); // the waiter's writeFileSync has truncated it and not yet written
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = () => true;
+  let slept = 0;
+  a.sleep = () => {
+    slept++;
+    if (slept === 2) fs.rmSync(live); // the waiter ahead goes
+  };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.ok(slept >= 2, 'it waited behind the live ticket');
+});
+
+test('w7548 EPERM: fileBusy names the Windows errors of a file in use', () => {
+  const err = (code: string) => Object.assign(new Error(code), { code });
+  assert.ok(fileBusy(err('EPERM')) && fileBusy(err('EBUSY')) && fileBusy(err('EACCES')));
+  assert.ok(!fileBusy(err('ENOENT')) && !fileBusy(new Error('x')));
+});
+
+test('review w7566: an empty ticket ages by its mtime; a dead pid drops it at once; an unreadable one is still aged', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const old = Date.now() - 5 * 60_000;
+  const name = (pid: number, tag: string) => path.join(line, `${String(old).padStart(15, '0')}-${String(pid).padStart(10, '0')}-${tag}`);
+  // A take killed mid-write whose pid runs again (Windows reuse): its empty ticket last changed 5 min ago, so it is dropped.
+  const reused = name(777, 'aaaaaa');
+  fs.writeFileSync(reused, '');
+  fs.utimesSync(reused, old / 1000, old / 1000);
+  // A dead pid's empty ticket, written just now: dropped at once by the pid check.
+  const dead = name(888, 'bbbbbb');
+  fs.writeFileSync(dead, '');
+  // A ticket whose read fails EPERM every time (another account's ACL), stale by mtime: dropped, not kept for good.
+  const locked = name(999, 'cccccc');
+  fs.writeFileSync(locked, 'x');
+  fs.utimesSync(locked, old / 1000, old / 1000);
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (p === locked) throw Object.assign(new Error('EPERM'), { code: 'EPERM', path: locked });
+    return (read as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = (pid) => pid !== 888;
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 0, 'it waited behind none of them');
+  assert.ok(!fs.existsSync(reused) && !fs.existsSync(dead) && !fs.existsSync(locked));
 });
