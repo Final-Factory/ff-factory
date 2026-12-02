@@ -63,8 +63,14 @@ Enforce's safeguards (a lock-out costs more than a miss):
 machine itself: `worker update --worker-caps off|warn|enforce`.
 
 **Enforce waits on a week of warn data and the owner's go.** Nothing sets `enforce` by default or by itself. Read the
-`peaks` lines in the workers' `host.log`s and the "would have hit" ledger lines for a week of real work first, and then the
-owner decides.
+`peaks` lines and the "would have hit" lines for a week of real work first, and then the owner decides.
+
+**Where the peaks are kept (w5768).** A host writes its `peaks` line only when it stops, and the daemon removes the host's
+folder, `host.log` with it, when its session ends (or 6 h after a gone host's last write). So before it removes a folder the
+daemon copies that host's `worker caps:` mode, peaks, "would have hit" and hit lines into its own `logs/daemon.log` (rolled
+to `.gz` copies), each as `agent host <session id>: <the host.log line>`: `grep 'worker caps: peaks'` over daemon.log and
+its rolled copies on each machine. Before w5768 nothing kept them: an ops read on 2026-12-02 found no peaks line on any
+machine. A host ended without closing (hung, orphaned) never wrote its peaks line; its mode and hit lines are still kept.
 
 ## The caps
 
