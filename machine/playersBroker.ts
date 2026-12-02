@@ -352,8 +352,8 @@ export function playersRpcHandlers(
       born = await d.startedAt(out.filter((l) => written.has(l.file)).map((l) => l.pid));
     } catch (e) {
       // w7716: a stalled WMI shows here, where a slow query matters, not in a unit test's time.
-      if (Date.now() - queryFailLogged > 10 * 60_000) {
-        queryFailLogged = Date.now();
+      if (now() - queryFailLogged > 10 * 60_000) {
+        queryFailLogged = now();
         d.log(`players broker: the start-time query failed, so every lease with a live pid counts (w6549, w7716): ${(e as Error).message}`);
       }
       return out; // the OS would not say: every lease counts, as before w6549

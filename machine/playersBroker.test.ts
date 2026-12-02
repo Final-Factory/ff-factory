@@ -13,6 +13,7 @@ import {
   logDirOf,
   playersRpcHandlers,
   processStartTimes,
+  START_TIMES_TIMEOUT_MS,
   splitPlayer,
   type BrokerLaunch,
   type PlayersBrokerDeps,
@@ -552,10 +553,14 @@ test("w6549 (w6561's review): a player_slots.py lease is judged by its holder's 
 // not answer the daemon's 30 s bound (run 46894100435, shard 4/4: 30063 ms; 0.8 to 6.8 s in 28 other runs), and the same
 // stall held scripts/test-watchdog.test.ts's process list. So the query gets 120 s here (inside the 180 s Windows file
 // cap); the daemon's bound, and what a query that does not answer in it means (every lease counts, and the daemon's log
-// says so), are the startedAt tests above and the w7716 test below. A query slower than 30 s shows in the daemon's log.
-test("w6549: processStartTimes names this process's start, before now, and leaves a gone pid out", { timeout: 140_000 }, async () => {
+// say so), are the startedAt tests above and the w7716 test below. A query slower than the daemon's bound is still noted
+// here, as a diagnostic in the test's output.
+test("w6549: processStartTimes names this process's start, before now, and leaves a gone pid out", { timeout: 140_000 }, async (t) => {
   const before = Date.now() - process.uptime() * 1000;
+  const t0 = Date.now();
   const m = await processStartTimes([process.pid, 2_000_000_000], process.platform, 120_000);
+  const took = Date.now() - t0;
+  if (took > START_TIMES_TIMEOUT_MS) t.diagnostic(`w7716: the start-time query took ${took} ms, past the daemon's ${START_TIMES_TIMEOUT_MS} ms bound`);
   const mine = m.get(process.pid);
   assert.ok(mine !== undefined, `a start time for ${process.pid}`);
   // ps lstart has whole seconds; the clock and the OS's view may differ a little

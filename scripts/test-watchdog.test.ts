@@ -120,7 +120,7 @@ test('watchdog: the processes below the run, not its siblings', () => {
 });
 
 
-const HANG_TEST = "import { test } from 'node:test';\ntest('quick', () => {});\ntest('waits forever', () => new Promise(() => setInterval(() => {}, 1000)));\n";
+const HANG_TEST = "import { test } from 'node:test';\nimport fs from 'node:fs';\nif (process.env.FF_HANG_PID) fs.writeFileSync(process.env.FF_HANG_PID, String(process.pid));\ntest('quick', () => {});\ntest('waits forever', () => new Promise(() => setInterval(() => {}, 1000)));\n";
 
 /**
  * Run the watchdog over a test file that hangs. Its time: the deadline, then GRACE_MS, in which the watchdog names what
@@ -144,7 +144,8 @@ function hangRun(dir: string, minutes: number, extra: NodeJS.ProcessEnv = {}) {
   return { ...r, why: r.status === null ? `the watchdog itself did not end in time (${r.signal}); its stderr:\n${r.stderr}` : r.stderr };
 }
 
-// Three runs at most: 3 + 15 + 45 s of deadlines and 3 x 40 s.
+// Three runs at most: 3 + 15 + 45 s of deadlines and 3 x 40 s, 183 s. Only a failing run reaches that; a passing one, even
+// beside a WMI stall, ends within about 3 + 20 s.
 test('watchdog: a hung run is ended at its deadline with exit 124, naming the test that hung', { timeout: 200_000 }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-watchdog-'));
   try {
@@ -169,18 +170,57 @@ test('w7716: a process list that never answers, even past its kill (a stalled WM
   try {
     // The list's stand-in answers nothing for 45 s and its own time is longer, so it is still unanswered at GRACE_MS: like a
     // PowerShell stuck in WMI, which outlives its timeout's kill (server/probeGuard.ts).
-    const t0 = Date.now();
-    const r = hangRun(dir, 0.05, { FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 45000)']), FF_WATCHDOG_LIST_TIMEOUT_MS: '60000' });
-    const took = Date.now() - t0;
+    // hangRun's own time (3 + 20 + 20 s) is under the stand-in's 45 s, so a 124 shows the watchdog did not wait for it.
+    const pidFile = path.join(dir, 'hang.pid');
+    const r = hangRun(dir, 0.05, { FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 45000)']), FF_WATCHDOG_LIST_TIMEOUT_MS: '60000', FF_HANG_PID: pidFile });
     assert.equal(r.status, 124, r.why);
     assert.match(r.stderr, /WATCHDOG: the run is still going/);
     assert.match(r.stderr, new RegExp(`\\(no process list: it did not answer in ${GRACE_MS / 1000} s\\)`));
     assert.match(r.stderr, /it is ended now, without waiting on WMI/);
-    // Not a timing check: the list's stand-in lives 45 s, so an end before it shows the watchdog did not wait for it.
-    assert.ok(took < 45_000, `ended after ${took} ms, not waiting for the list`);
+    // The hung test's own process is ended with the run, not left behind (it may take a moment to go).
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(pid > 0, 'the hung test wrote its pid');
+    const alive = (p: number) => {
+      try {
+        process.kill(p, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const until = Date.now() + 10_000;
+    while (alive(pid) && Date.now() < until) spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 200)']);
+    assert.equal(alive(pid), false, `the hung test's process ${pid} is gone`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
+});
+
+test('w7716: a run that ends by itself after its deadline, before the process list answers, still says what was running', { timeout: 60_000 }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-watchdog-'));
+  try {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_V8_COVERAGE: '',
+      FF_TEST_INFLIGHT: path.join(dir, 'inflight.json'),
+      FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 15000)']),
+      FF_WATCHDOG_LIST_TIMEOUT_MS: '60000',
+    };
+    delete env.NODE_TEST_CONTEXT;
+    // Deadline 3 s; the run ends by itself (exit 0) at 6 s, while the list's stand-in still has 9 s to go.
+    const r = spawnSync(process.execPath, [WATCHDOG, '--minutes', '0.05', '--', process.execPath, '-e', 'setTimeout(() => {}, 6000)'], { encoding: 'utf8', env, timeout: 50_000 });
+    assert.equal(r.status, 124, r.stderr);
+    assert.match(r.stderr, /WATCHDOG: the run is still going/);
+    assert.match(r.stderr, /\(no process list: the run ended by itself before it answered\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('watchdog: a bad FF_WATCHDOG_LIST_CMD is refused before the run starts, not at its deadline', () => {
+  const r = spawnSync(process.execPath, [WATCHDOG, '--minutes', '1', '--', process.execPath, '-e', 'process.exit(0)'], { encoding: 'utf8', env: { ...process.env, FF_WATCHDOG_LIST_CMD: 'not json' }, timeout: 30_000 });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /test-watchdog: /);
 });
 
 test('watchdog: a run inside its deadline keeps its own exit code', () => {
