@@ -259,6 +259,7 @@ function setup(t: { after: (fn: () => void) => void }, masterBatch: Config['mast
   const work = new Map<string, WorkItem>();
   const filed: IntakeFiling[] = [];
   const told: { id: string; mark: string; line: string; text: string }[] = [];
+  const toPeople: { to: string[]; text: string }[] = [];
   let seq = 900;
   let skip: string | undefined;
   const orchestrators = {
@@ -273,13 +274,14 @@ function setup(t: { after: (fn: () => void) => void }, masterBatch: Config['mast
       told.push({ id, ...a });
       return true;
     },
+    toPeople: (to: Requester[], text: string) => void toPeople.push({ to: to.map((r) => r.userId), text }),
   };
   const gh = new FakeGh();
-  const make = () => new MasterBatchWatch({ cfg, store: { work }, identity: { systemPayer: () => BEN }, orchestrators, gh, now: () => NOW });
+  const make = () => new MasterBatchWatch({ cfg, store: { work }, identity: { systemPayer: () => BEN, requester: () => undefined }, orchestrators, gh, now: () => NOW });
   const linked = (id: string, o: Partial<WorkItem> = {}) => {
     work.set(id, { id, title: `Request ${id}`, status: 'active', requesters: [LOTH], prs: [{ repo: REPO, number: 1234, state: 'merged' }], ...o } as WorkItem);
   };
-  return { dir, cfg, work, filed, told, gh, make, linked, skip: (why?: string) => (skip = why), state: () => JSON.parse(fs.readFileSync(path.join(dir, 'master-batch.json'), 'utf8')) };
+  return { dir, cfg, work, filed, told, toPeople, gh, make, linked, skip: (why?: string) => (skip = why), state: () => JSON.parse(fs.readFileSync(path.join(dir, 'master-batch.json'), 'utf8')) };
 }
 
 const quiet = async <T>(f: () => Promise<T>): Promise<{ out: T; warned: string[] }> => {
@@ -616,8 +618,13 @@ test('w1180: cancelled and old runs, and a failed run with no verdict line, file
   const { out, warned } = await quiet(() => w.tick());
   assert.equal(s.filed.length, 0);
   assert.ok(out.includes('run 102: finished more than 48 hours ago, not acted on'));
-  assert.equal(warned.length, 1);
-  assert.ok(warned[0].includes(`run 103 failed with no ${JOB_NAME} verdict line`));
+  assert.equal(warned.filter((l) => l.includes(`run 103 failed with no ${JOB_NAME} verdict line`)).length, 1);
+  // w7754: a red batch that names nothing is told to the ops people once (the system payer when none is known).
+  assert.equal(s.toPeople.length, 1);
+  assert.deepEqual(s.toPeople[0].to, [BEN.userId]);
+  assert.ok(s.toPeople[0].text.includes('master run 103') && s.toPeople[0].text.includes('printed no'));
+  await quiet(() => w.tick());
+  assert.equal(s.toPeople.length, 1, 'once');
   assert.ok(!s.gh.calls.includes('log 102') && !s.gh.calls.includes('log 104') && !s.gh.calls.includes('log 101'), 'nothing to read for them');
 });
 
@@ -962,4 +969,17 @@ test('w6457: a state from before w6457 keeps master baselined and records pre-1.
   assert.deepEqual(r.out, ['recorded 1 finished runs without filing']);
   assert.ok(r.warned.some((x) => x.includes('runs of Final-Factory/FinalFactory on pre-1.0') && x.includes('HTTP 502')), r.warned.join('; '));
   assert.deepEqual(s2.state().baselinedOn, ['master']);
+});
+
+test('w7754: a failed batch with no verdict line tells nobody when a later batch passed', async (t) => {
+  const s = setup(t);
+  s.gh.list = [run(100, 'success')];
+  const w = s.make();
+  await w.tick();
+  s.gh.list = [run(102, 'success'), run(101, 'failure'), run(100, 'success')];
+  s.gh.logs.set(101, `${ts} setup failed\n`);
+  s.gh.logs.set(102, logOf(verdict({ verdict: 'green', culprits: [] })));
+  await quiet(() => w.tick());
+  assert.equal(s.toPeople.length, 0);
+  assert.equal(s.filed.length, 0);
 });
