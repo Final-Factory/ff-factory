@@ -19,6 +19,7 @@ import {
   JOB_SKIPPED,
   MasterBatchWatch,
   culpritDraft,
+  revertBody,
   ghMasterBatch,
   masterBatchSettings,
   noResultsDraft,
@@ -31,6 +32,7 @@ import {
   type MasterBatchGh,
   type PrFacts,
 } from './masterBatch.ts';
+import type { RevertOpened } from './batchRevert.ts';
 import type { Requester, UserInfo, WorkItem } from '../shared/types.ts';
 
 // The integration test at the end starts orchestrators on the real Agents with the scripted fake SDK.
@@ -982,4 +984,41 @@ test('w7754: a failed batch with no verdict line tells nobody when a later batch
   await quiet(() => w.tick());
   assert.equal(s.toPeople.length, 0);
   assert.equal(s.filed.length, 0);
+});
+
+// ---------------------------------------------------------------- w7754: FF Factory opens the culprit's revert itself
+
+test('w7754: with reverts, a red verdict opens the revert PR once and the request re-lands the fix instead of reverting', async (t) => {
+  const s = setup(t);
+  s.linked('w700', { prs: [{ repo: REPO, number: 1234, state: 'merged' }] });
+  const asked: { repo: string; pr: number; body: string; by: string }[] = [];
+  const reverts = {
+    open: async (a: { repo: string; pr: number; body: string; by: string }): Promise<RevertOpened> => {
+      asked.push(a);
+      return { ok: true, number: 4600, url: `https://github.com/${REPO}/pull/4600`, repeat: asked.length > 1 };
+    },
+  };
+  const make = () => new MasterBatchWatch({ cfg: s.cfg, store: { work: s.work }, identity: { systemPayer: () => BEN, requester: () => undefined }, orchestrators: { fileIntake: (f: IntakeFiling) => { s.filed.push(f); const item = { id: `w${900 + s.filed.length}`, title: f.title, status: 'new' } as WorkItem; s.work.set(item.id, item); return { item }; }, tellMasterBatch: (id: string, a: { mark: string; line: string; text: string }) => { s.told.push({ id, ...a }); return true; }, toPeople: () => {} }, gh: s.gh, reverts, now: () => NOW });
+  s.gh.list = [run(100, 'success')];
+  const w = make();
+  await w.tick();
+  s.gh.list = [run(101, 'failure'), run(100, 'success')];
+  s.gh.logs.set(101, logOf(verdict()));
+  const did = await w.tick();
+  assert.equal(asked.length, 1);
+  assert.deepEqual([asked[0].repo, asked[0].pr, asked[0].by], [REPO, 1234, 'the master batch run 101']);
+  assert.ok(asked[0].body.startsWith('Reverts #1234.\n') && asked[0].body.includes(MERGE) && asked[0].body.includes('Tests.Belts.MergeOrder'), asked[0].body);
+  assert.ok(did.some((d) => d.includes('opened revert PR #4600 of PR #1234')), did.join('; '));
+  const f = s.filed[0];
+  assert.equal(f.title, 'Master batch red: re-land #1234 (FF Factory reverts it in #4600) (Fix belt merge order)');
+  assert.ok(f.brief.includes('1. Do NOT revert it yourself: FF Factory opened the revert, PR #4600') && f.brief.includes("git revert -m 1 <the revert's merge commit>"), f.brief);
+  assert.equal(s.told[0].text, `Your PR #1234 (w700) broke master's batch: Tests.Belts.MergeOrder, Tests.Belts.SplitterLeft. FF Factory opened its revert, PR #4600, and merges it on green; w901 lands the fix again. Run: https://github.com/${REPO}/actions/runs/101`);
+});
+
+test('w7754: a revert FF Factory could not open leaves the request reverting by hand, with the reason', async () => {
+  const c = verdict().culprits[0];
+  const d = culpritDraft({ repo: REPO, run: run(101, 'failure'), v: parseVerdict(logOf(verdict()))!, c, linked: [], revert: { ok: false, why: 'GitHub: cannot be reverted automatically' } });
+  assert.equal(d.title, 'Master batch red: revert #1234 (Fix belt merge order)');
+  assert.ok(d.brief.includes('1. Revert first (FF Factory could not open the revert itself: GitHub: cannot be reverted automatically)'), d.brief);
+  assert.ok(revertBody({ repo: REPO, run: run(101, 'failure'), v: parseVerdict(logOf(verdict()))!, c }).startsWith('Reverts #1234.\n\nMaster batch run 101'));
 });

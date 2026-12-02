@@ -35,6 +35,7 @@ import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
+import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
@@ -1223,13 +1224,25 @@ runWaitsMigration({
   tell: (text) => agents.orchestrators.toDispatcher(text),
 });
 blockerWatch.start();
-// A red master batch of the game repo goes back to the culprit PR's request as an urgent revert request (w1180, docs/intake.md).
-const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators }).start();
+// w7754: a batch culprit's revert, in the game repo and ffu alike, is a pull request FF Factory opens and merges on green
+// (server/batchRevert.ts, docs/intake.md "Reverting a batch culprit"); what it cannot merge goes to the ops people.
+const batchReverts = new BatchReverts({
+  dataDir: cfg.dataDir,
+  person: () => identity.systemPayer().userId,
+  toOps: (text) => {
+    const people = OPS_PEOPLE.map((id) => identity.requester(id)).filter((r): r is Requester => !!r);
+    console.warn(text);
+    agents.orchestrators.toPeople(people.length ? people : [identity.systemPayer()], text);
+  },
+}).start();
+// A red master batch of the game repo goes back to the culprit PR's request as an urgent request to land the fix again,
+// after FF Factory opened the revert (w1180, w7754, docs/intake.md).
+const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
 // w5914: a worker's "no other route" for a shell command files a request to build that route, and the waiting cards are
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
 // ffu's post-merge revert verdicts to the reverted PR's request (w4930).
-const ffuPostMerge = new FfuPostMergeWatch({ cfg, store, identity, orchestrators: agents.orchestrators }).start();
+const ffuPostMerge = new FfuPostMergeWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
 const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) }).start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) }).start();
 
@@ -3199,6 +3212,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   blockerWatch.close();
   masterBatch.close();
   ffuPostMerge.close();
+  batchReverts.close();
   testHistoryCi.close();
   gateTuning.close();
   agents.rollout.close();

@@ -739,9 +739,13 @@ back to its request.
   passed.
 - **A red run, a culprit.** For each culprit merge, **one** request, source `master-batch` (key `master-batch:<merge
   sha>`; a later red run naming the same merge while that request is open adds a line to it, a closed one does not
-  swallow it), titled `Master batch red: revert #<pr> (<PR title>)`, **urgent**, triage `regression`, billed to the
+  swallow it), titled `Master batch red: revert #<pr> (<PR title>)` (since w7754 `Master batch red: re-land #<pr> (FF
+  Factory reverts it in #<revert>) (<PR title>)` when FF Factory opened the revert, next section), **urgent**, triage `regression`, billed to the
   system payer, with the constraint "Do not touch Steam branches or the release lane." The brief has the run, the tip, the
-  merge and PR link, the failing tests (20 shown), the unresolved ones, the linked request(s), and the method in order:
+  merge and PR link, the failing tests (20 shown), the unresolved ones, the linked request(s), and the method in order.
+  With FF Factory's revert open: do not revert it yourself, and once the revert is on the branch re-land the fix (a branch
+  from it, `git revert -m 1 <the revert's merge commit>`, the fix, a new PR); by hand only if the ops people are told the
+  revert could not merge. Without one (no PR number, or GitHub refused it, the reason in the brief):
   revert first (`git revert -m 1 <merge sha>` on a `revert-<pr>` branch, a PR whose description carries `Part of: <this
   request>` and `Reverts #<pr>`, merged on a green Test in editmode), then re-land the fix on a new PR with the failing tests
   green locally, or hand it back to the linked request's worker; never loosen or skip the failing test. The worker rules
@@ -764,7 +768,8 @@ back to its request.
   game repo (`requestsForPr`: the repo is checked, PR numbers repeat across repos); with none, the requests named by
   `Request:` / `Part of:` lines in the PR's description (`gh pr view`). Each gets one log line (`Orchestrators.tellMasterBatch`), a
   worker busy on it is told, and its person's orchestrator hears "Your PR #N (wNNN) broke master's batch: <tests>. Filed
-  wMMM to revert it first." A closed request is only logged and told: nothing reopens it. A request nobody asked for by
+  wMMM to revert it first." (with FF Factory's revert open: "FF Factory opened its revert, PR #R, and merges it on green;
+  wMMM lands the fix again."). A closed request is only logged and told: nothing reopens it. A request nobody asked for by
   name (an intake one) tells no person.
 - **Auto-approve.** `masterBatch.autoApprove` (default on, 10 a day). The culprit's own request is in flight on the same
   words, so the usual "strong overlap in flight" rule is not applied to these requests, only the daily count (and 20 filed in
@@ -785,6 +790,31 @@ back to its request.
   config.json only. A dry run polls nothing. The read failing (no token, the workflow absent) is logged at the start and every
   30 minutes.
 
+## Reverting a batch culprit
+
+lothsahn, 2026-12-02 (w7754): "Do what you think is best. Be consistent for FF1 and FFU." When a post-merge batch names the
+merge that broke a branch, in the game repo (master batch, above) or ffu (post-merge, below), **FF Factory opens the revert
+as a pull request and merges it once its checks pass** (`server/batchRevert.ts`, `BatchReverts`, shared by both watches).
+Before w7754 the game repo filed an urgent request whose worker reverted by hand (median 20 minutes from red to revert
+merged, worst 48), and ffu's culprit job pushed its own revert straight to `main` (its revert of #994 broke main itself). A
+pull request runs the same required checks any merge does, and opening it needs no worker.
+
+- **Open.** GitHub's own revert (GraphQL `revertPullRequest` on the culprit PR's node id, the PR must be MERGED), on the
+  system payer's token, with a body that says `Reverts #<pr>.`, which run named it and why, and "Do not merge another revert
+  beside it". Once per repo and culprit PR, ever (`<dataDir>/batch-reverts.json`, the last 400): a later run naming the same
+  PR while the revert is open only adds a line; after it closed, nothing is opened again (a person reads it). A culprit with
+  no PR number, a dry run or a refusal (a revert that does not apply) opens nothing: the master batch's request reverts by
+  hand with the reason in its brief, and ffu's run goes to the ops people.
+- **Merge.** Every 2 minutes each open revert is read (`gh pr view`: state, head, mergeable) and its checks at that head
+  (`ghChecks`). Green: `gh pr merge --merge --match-head-commit <head>`, a plain merge and not the Evidence-gated one, since a
+  revert restores the trunk before the culprit and has no still to show. Merged by a person: dropped.
+- **A person must look.** Red, closed, conflicting, a refused merge, or checks still pending after 3 hours: the ops people
+  (`OPS_PEOPLE`) get `[batch revert] A person must look: …` once, and it is never merged by FF Factory. The game repo's
+  request reverts by hand then; in ffu a person does.
+- **ffu.** ffu's `culprit` job runs `postmerge_culprit.py --name-only` (ffu PR for w7754, after the w7742 pause), so CI pushes
+  nothing to `main` and prints verdict `named`; the watch opens the revert from that. Until ffu's change merges, its job
+  still pushes its own revert (`reverted`, below) and nothing is opened twice.
+
 ## ffu post-merge reverts
 
 lothsahn, 2026-11-20 (w4923): "Run crosscompare and the mac-only checks after merge, reverting on red". ffu's `ci.yml`
@@ -799,7 +829,11 @@ master batch, the revert is done already: what is left is landing the fix again.
   each finished run attempt not seen before, the `culprit` job's log; a run without that job, or with it skipped (the checks
   were green), is only recorded. The **last** `POSTMERGE_VERDICT` line is read (`parsePostMergeVerdict`): the tip must be a
   full sha, a bad culprit, revert or PR number becomes null, texts are cleaned and cut. The log is data.
-- **reverted.** The reverted PR's request: one log line and a note (its next worker's brief) saying to land the fix again
+- **named** (w7754). FF Factory opens the culprit's revert PR ("Reverting a batch culprit" above), and the culprit PR's
+  request is told the same way as for `reverted`, with mark `ffu post-merge revert PR #R of PR #N`: do not revert it
+  yourself; once the revert is on `main`, land the fix again (`git revert -m 1 <the revert's merge commit>` on a new branch,
+  the fix, a new PR). No PR number, no revert module, or a revert GitHub refused: the ops people.
+- **reverted.** (Before w7754: the job pushed the revert itself.) The reverted PR's request: one log line and a note (its next worker's brief) saying to land the fix again
   (a new branch from `origin/main`, `git revert <revert sha>` to start from the change, fix what the run's check shows, a
   new PR). A **done** request is **reopened** (its earlier DONEs and the reverted PR no longer count, w731) and the dispatcher
   told; an open one keeps its state and a worker busy on it is told; its people hear it (`Orchestrators.tellPostMergeRevert`,
