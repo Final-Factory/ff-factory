@@ -3868,7 +3868,7 @@ export async function machineConfigBefore(
  * replace them for planUpdate. `flags`: every switch flag of the run. Exported for tests.
  */
 export async function machineStandardBefore(
-  config: Record<string, unknown>,
+  given0: Record<string, unknown>,
   mcFlags: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode },
   given: object,
   id: string,
@@ -3878,10 +3878,11 @@ export async function machineStandardBefore(
   const flag = flags.machineStandard as MachineStandardMode | undefined;
   // w7785 review 1: a fresh install decides the turn-on with the way back a file this machine already has holds
   // (machineStandard warn, a remembered machineConfig), so it never turns enforce on over a file that said no.
-  const ref = o.fresh ? { ...freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id), ...config } : config;
-  const keepBefore = healKeep(ref, flags);
-  const healPre = machineStandardMode(flag ?? ref.machineStandard) === 'heal' && !o.testInstall;
-  const turnsOn = healTurnsConfigOn(withKeep(ref, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
+  // w7788 review 2: and the daemon.json it writes carries that way back, so the next plain update keeps it too.
+  const config = o.fresh ? { ...freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id), ...given0 } : given0;
+  const keepBefore = healKeep(config, flags);
+  const healPre = machineStandardMode(flag ?? config.machineStandard) === 'heal' && !o.testInstall;
+  const turnsOn = healTurnsConfigOn(withKeep(config, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
   // w7785 review 1: a fresh install (no daemon.json carried) has no settings of its own to keep, so the heal's enforce is
   // the w7001 rebuild, never the w7003 turn-on: a file this machine already has is taken (its machineStandard warn, its
   // remembered lowerings, its choices), not overwritten by the new daemon.json; no file: seeded, as before.
@@ -3891,10 +3892,15 @@ export async function machineStandardBefore(
   // w7783 review 1: any turn-on (the heal's or --machine-config enforce) empties the file's stale portal section NOW, before
   // the daemon restarts in enforce: that daemon reports the file to the portal, which takes a key it has no agreement on
   // from the file (portalConfigSync), so an old disk guard left there would come back. Not emptied: the turn-on is held.
-  const turning = mc.converge.adopted !== undefined && !mc.converge.held;
+  // w7788 review 1: a fresh install's rebuild turns enforce on too, over a file warn left stale, so it is emptied the same way.
+  const turning = (mc.converge.adopted !== undefined || rebuild) && !mc.converge.held;
   const refill = turning ? await refillTurnOnPortal(mc.file, { owner: o.owner, platform: o.platform }) : undefined;
-  if (refill?.failed) mc.converge = { ...mc.converge, held: refill.failed, adopted: undefined, base: undefined };
-  else if (refill?.line) lines.push(refill.line);
+  if (refill?.failed) {
+    // Held as convergeDaemonConfig holds: the daemon.json it was given, nothing from the file.
+    mc.converge = rebuild
+      ? { mode: mc.converge.mode, daemon: { ...config, machineConfig: 'enforce' }, changed: [], held: refill.failed }
+      : { ...mc.converge, held: refill.failed, adopted: undefined, base: undefined };
+  } else if (refill?.line) lines.push(refill.line);
   let daemon = mc.converge.daemon;
   let out = mcFlags;
   if (refill?.failed && !turnsOn) {
@@ -3922,7 +3928,42 @@ export async function machineStandardBefore(
   mc.converge = { ...mc.converge, daemon: { ...healed.daemon, ...(flag ? { machineStandard: flag } : {}) } };
   lines.push(...healLines(healed, turnsOn && !heldOn));
   if (flag) lines.push(`machine standard: ${flag}`);
+  // w7788 review 2: a run that ends off enforce writes nothing to the file (machineConfigWrite), so the way back it holds
+  // (machineStandard, machineStandardKeep: a --machine-config warn lowering) is recorded in the file now, where a later
+  // fresh install reads it (freshFileStandard) instead of turning enforce on again.
+  const ends = machineConfigMode(out.machineConfig ?? mc.converge.daemon.machineConfig);
+  if (ends !== 'enforce' && !mc.converge.held && !o.testInstall) {
+    const way = await recordWayBack(mc.file, id, mc.converge.daemon, { owner: o.owner, platform: o.platform });
+    if (way) lines.push(way);
+  }
   return { mc, mcFlags: out, turnedOn: turnsOn && !heldOn, lines };
+}
+
+/**
+ * w7788 review 2: the way back daemon.json holds (machineStandard, machineStandardKeep) written into this machine's file's
+ * daemon section when it differs there, the rest of the file as it is; no file, another machine's or one that does not read:
+ * nothing. The line to say, if any. Exported for tests.
+ */
+export async function recordWayBack(file: string, id: string, daemon: Record<string, unknown>, o: { owner?: string; platform?: NodeJS.Platform; give?: typeof giveMachineConfigFile } = {}): Promise<string | undefined> {
+  const now = readMachineConfigFile(file);
+  if (now.state !== 'read') return undefined;
+  const p = parseMachineConfig(now.text);
+  if (!('config' in p) || p.config.id.toLowerCase() !== id.toLowerCase()) return undefined;
+  const d = { ...(p.config.daemon as Record<string, unknown>) };
+  const keys = ['machineStandard', 'machineStandardKeep'];
+  if (keys.every((k) => JSON.stringify(d[k]) === JSON.stringify(daemon[k]))) return undefined;
+  for (const k of keys) {
+    if (daemon[k] === undefined) delete d[k];
+    else d[k] = daemon[k];
+  }
+  try {
+    writeMachineConfigFile(file, { ...p.config, daemon: d }, { expect: now.text });
+  } catch (e) {
+    return `WARNING: machine standard (w7745): ${file} could not record the way back (${(e as Error).message.split(/\r?\n/)[0]}), so a later fresh install may turn enforce on again.`;
+  }
+  const gave = await (o.give ?? giveMachineConfigFile)(file, o.owner, o.platform ?? process.platform);
+  const said = keys.map((k) => `${k} ${daemon[k] === undefined ? 'unset' : JSON.stringify(daemon[k])}`).join(', ');
+  return `Machine standard (w7745): ${file} records the way back (${said}), so a later fresh install keeps it${gave.length ? `; WARNING: ${gave.join('; ')}` : ''}.`;
 }
 
 /** w7785 review 1: the way back a machine config file for this machine holds (machineStandard, machineStandardKeep), for a fresh install's turn-on; nothing when there is no such file. Only these two keys are read, and they can only keep the heal from turning enforce on. */

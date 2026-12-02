@@ -502,12 +502,17 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
     const warn = await run({ workerFence: 'on', machineStandard: 'warn' });
     assert.equal(warn.mc.converge.mode, 'warn');
     assert.equal(warn.j.sandboxIdleStopMinutes, undefined, 'warn only reports');
+    // w7788 review 2: a run that ends on warn records its way back in the file, so a plain fresh install after it stays warn.
+    assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { daemon: Record<string, unknown> }).daemon.machineStandard, 'warn');
+    const plainAfterWarn = await run({ workerFence: 'on' });
+    assert.equal(plainAfterWarn.mc.converge.mode, 'warn');
+    assert.equal(plainAfterWarn.j.machineStandard, 'warn', 'the new daemon.json carries the way back');
     // w7745: a plain install heals, so it turns enforce on; a fresh install has nothing of its own to keep, so that is the
     // w7001 rebuild from the file this machine has, never the w7003 turn-on that overwrote it (w7785 review 1).
     // A fenced Windows worker's own Low-labelled temp folder holds the file (lowHere): then the turn-on writes no enforce
     // (w7780 review F3), and the next update tries again.
     const low = P === 'win32' && !process.env.CI && /Low or Untrusted/.test((await machineConfigOwnerProblem(file, { platform: P })) ?? '');
-    const healed = await run({ workerFence: 'on' });
+    const healed = await run({ workerFence: 'on', machineStandard: 'heal' });
     if (low) {
       assert.match(healed.mc.converge.held ?? '', /Low or Untrusted/);
       assert.equal(healed.j.machineConfig, undefined, 'a held turn-on writes no enforce');

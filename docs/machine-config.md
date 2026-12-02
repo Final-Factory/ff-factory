@@ -506,14 +506,22 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   its `portal` section is refilled from the portal, so a stale file (LothDesktop's 15/10 GB disk guard) moves nothing.
   The file's old portal section is emptied on disk before the daemon restarts in enforce (`refillTurnOnPortal`), since
   that daemon reports the file to the portal, which takes a key it has no agreement on from the file (w7783 review 1).
-  This holds for every w7003 turn-on, the heal's or an update's `--machine-config enforce`. On a Windows elevated run the
+  This holds for every turn-on the heal or a flag makes: the w7003 turn-on (the heal's or an update's
+  `--machine-config enforce`) and a fresh install's rebuild below (w7788 review 1). On a Windows elevated run the
   emptied file goes back to the daemon's user at once (`giveMachineConfigFile`, as the final write does), so a turn-on
   that is not seen through never leaves a file its daemon cannot write. A file that cannot be emptied or given back holds
   the turn-on.
 - A fresh install (no daemon.json carried) has nothing of its own to keep, so its enforce is the w7001 rebuild, never the
   turn-on: a file this machine already has is taken, with its own choices and remembered lowerings, and is not
   overwritten; a file whose `machineStandard` is `warn`, or that remembers `machineConfig`, keeps the install on warn and
-  untouched (w7785 review 1). No file: one is seeded. A rebuild takes the file as it is, its portal section included.
+  untouched (w7785 review 1), and the daemon.json it writes carries that way back, so the next plain update keeps it too.
+  No file: one is seeded. The rebuild takes the file's daemon section, but its portal section is emptied first as above,
+  since a file warn left behind is stale there (w7788 review 1). A reinstall with a carried daemon.json and an explicit
+  `--machine-config enforce` over a warn daemon.json is the plain w7001 rebuild and takes the file as it is.
+- A run that ends off enforce (warn) writes nothing else to the file, so it records the way back there: daemon.json's
+  `machineStandard` and `machineStandardKeep` go into the file's daemon section when they differ, the rest left as it
+  is (`records the way back`). A `--machine-config warn` lowering or a `--machine-standard warn` is so read by a later
+  fresh install, which stays warn instead of turning enforce on again (w7788 review 2). A held file is not written.
 - A turn-on the file holds (its owner, its writers, a Low label, the fence off, a file that is not a config) writes no
   enforce: daemon.json keeps its mode and the run says `the turn-on to enforce is held (...)`. The next update, once the
   hold is gone, is the turn-on again, with the same refill (w7780 review F3). Without this, the held update would have

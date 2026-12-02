@@ -281,3 +281,65 @@ test('w7745 (w7785 review 2): the refill gives the file back to the daemon\'s us
     assert.match(bad.failed ?? '', /could not be given/);
   });
 });
+
+test('w7745 (w7788 review 1): a fresh install that turns enforce on over a stale file empties its portal section, and the real write keeps it empty', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ sandboxIdleStopMinutes: 7 }, { diskWarnGB: 15, diskCriticalGB: 10 }));
+    const r = await fresh(file);
+    assert.equal(r.turnedOn, true);
+    assert.equal(r.mc.converge.adopted, undefined, 'the w7001 rebuild');
+    assert.deepEqual((JSON.parse(textOf(file)) as MachineConfig).portal, {}, 'emptied before the daemon restarts');
+    assert.ok(r.lines.some((l) => /old portal section \(diskCriticalGB, diskWarnGB\) is emptied/.test(l)), r.lines.join('\n'));
+    await machineConfigWrite(file, r.mc.converge, after(r.mc.converge.daemon, r.mcFlags), { ...trusted, repair: async () => [] });
+    const f = JSON.parse(textOf(file)) as MachineConfig;
+    assert.deepEqual(f.portal, {}, 'the stale disk guard does not come back');
+    assert.equal(f.daemon.sandboxIdleStopMinutes, 7, 'the rebuild still takes the file\'s own choices');
+  });
+});
+
+test('w7745 (w7788 review 1): a fresh install whose stale portal section cannot be emptied takes nothing from the file and writes no enforce', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ sandboxIdleStopMinutes: 7 }, { diskWarnGB: 15 }));
+    fs.chmodSync(path.dirname(file), 0o555);
+    try {
+      const r = await fresh(file);
+      assert.equal(r.turnedOn, false);
+      assert.equal(r.mcFlags.machineConfig, undefined);
+      assert.match(r.mc.converge.held ?? '', /could not be emptied/);
+      assert.equal(r.mc.converge.daemon.machineConfig, undefined);
+      assert.equal(r.mc.converge.daemon.sandboxIdleStopMinutes, undefined, 'nothing taken from a file that is held');
+    } finally {
+      fs.chmodSync(path.dirname(file), 0o755);
+    }
+  });
+});
+
+test('w7745 (w7788 review 2): a --machine-config warn lowering is recorded in the file, so a later fresh install stays warn', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({}));
+    const flags = { machineConfig: 'warn' };
+    const r = await run({ writeLock: true, machineConfig: 'enforce' }, file, flags);
+    assert.deepEqual(fileDaemon(file).machineStandardKeep, ['machineConfig'], 'warn writes nothing else, so the way back is written now');
+    assert.ok(r.lines.some((l) => /records the way back/.test(l)), r.lines.join('\n'));
+    // A machine rebuilt later: no daemon.json carried.
+    const f = await fresh(file);
+    assert.equal(f.turnedOn, false);
+    assert.equal(f.mc.converge.mode, 'warn');
+    assert.deepEqual(f.mc.converge.daemon.machineStandardKeep, ['machineConfig'], 'and the new daemon.json carries it, for the next plain update');
+    const next = await run(f.mc.converge.daemon, file);
+    assert.equal(next.turnedOn, false);
+  });
+});
+
+test('w7745 (w7788 review 2): --machine-standard warn on a warn machine is recorded in the file too, and heal gives it back', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ sharedLock: 'off' }));
+    const r = await run({ writeLock: true, machineStandard: 'warn', sharedLock: 'off' }, file, { machineStandard: 'warn' });
+    assert.equal(r.turnedOn, false);
+    assert.equal(fileDaemon(file).machineStandard, 'warn');
+    assert.equal(fileDaemon(file).sharedLock, 'off', 'the rest of the file is left as it is');
+    assert.equal((await fresh(file)).turnedOn, false);
+    const back = await fresh(file, { machineStandard: 'heal' });
+    assert.equal(back.turnedOn, true, 'its own flag still wins on a fresh install');
+  });
+});
