@@ -2,12 +2,17 @@ import './testLocalRemotes.ts'; // w6099: these checkouts' origins are bare repo
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   FFU_BROKER_MAX_WAIT_MIN,
   FFU_BROKER_SLACK_MS,
+  FFU_SLOT_RPC_OWNED,
+  brokeredDeadlineMs,
+  ffuSlotRpcHandler,
+  whereCargoHome,
   FFU_SLOT_LEASE_VAR,
   brokeredSlotArgs,
   brokerWanted,
@@ -28,6 +33,7 @@ import {
 } from '../machine/ffuSlots.ts';
 import { DaemonRpc, RPC_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, TOKEN_ENV, loadRpcKey, makeToken, rpcCallLong } from '../machine/daemonRpc.ts';
 import { slotOwnedTop } from '../machine/slotFence.ts';
+import { DaemonWrites } from '../machine/slotCaches.ts';
 import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
 
 // w5616 (lothsahn: "Lease one ffu slot to an FFU worker when it starts, writable by that worker only"), its first stage:
@@ -253,17 +259,21 @@ test("w5616: a worker's release goes through the daemon's ffu/slot end to end (t
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'aaaa1111', usedAt: new Date().toISOString() }] }));
   const key = loadRpcKey(path.join(dir, 'secrets', 'daemon-rpc.key'));
   const calls: { session: string; argv: string[] }[] = [];
+  // Review w7747 E: the daemon's own handler (ffuSlotRpcHandler, which machine/daemon.ts registers), not a copy of it.
   const rpc = new DaemonRpc({
     key,
     infoFile: path.join(dir, 'rpc', 'rpc.json'),
     handlers: {
-      'ffu/slot': async (c, b) => {
-        if (!c.sandbox) throw new RpcRefused('only a sandbox worker', 403);
-        const argv = brokeredSlotArgs(b);
-        calls.push({ session: c.session, argv });
-        const a = await runFfuSlotBrokered({ root, factsFile: path.join(dir, 'no-facts.json'), max: 2, session: c.session, argv });
-        return { code: a.code, say: a.say };
-      },
+      'ffu/slot': ffuSlotRpcHandler({
+        root,
+        leaseOn: () => true,
+        factsFile: () => path.join(dir, 'no-facts.json'),
+        checkoutPin: () => 'warn',
+        sharedWrite: (f) => f(),
+        seed: async () => '',
+        log: () => {},
+        run: (o) => (calls.push({ session: o.session, argv: o.argv }), runFfuSlotBrokered({ ...o, max: 2 })),
+      }),
     },
   });
   await rpc.start();
@@ -322,4 +332,137 @@ test("w5616: under the lease the warn watch skips each slot's own folder in ffu-
   }
   for (const n of ['repo', 'slots.json', '.lock', '.lock-line', 'hooks', 'slot1x', 'slot']) assert.equal(on(top, n), false, n);
   assert.equal(on(path.join(root, 'cache'), 'slot1'), false, 'only in ffu-sandboxes');
+});
+
+// ---------------------------------------------------------------- review w7747 of #1855 (findings A to E)
+
+/** The daemon's ffu/slot handler with recording fakes around it. */
+function handlerProbe(o: { leaseOn?: boolean; run?: Parameters<typeof ffuSlotRpcHandler>[0]['run']; seed?: (id: string) => Promise<string> } = {}) {
+  const seen = { folders: [] as string[][], seeded: [] as string[], logs: [] as string[], runs: [] as { argv: string[]; session: string; timeoutMs?: number; signal?: AbortSignal }[] };
+  const h = ffuSlotRpcHandler({
+    root: path.resolve('/w'),
+    leaseOn: () => o.leaseOn ?? true,
+    factsFile: () => '/w/facts.json',
+    checkoutPin: () => 'warn',
+    sharedWrite: (f, folders) => (seen.folders.push(folders), f()),
+    seed: o.seed ?? (async (id) => (seen.seeded.push(id), `seeded ${id}`)),
+    log: (l) => void seen.logs.push(l),
+    run:
+      o.run ??
+      (async (r) => {
+        seen.runs.push({ argv: r.argv, session: r.session, timeoutMs: r.timeoutMs, signal: r.signal });
+        return { code: 0, ...(r.argv[0] === 'take' ? { slot: 'slot3' } : {}), say: 'ok\n' };
+      }),
+  });
+  return { h, seen };
+}
+
+test('review w7747 E: the daemon handler answers 409 while the lease is off (before any 403), 403 to no sandbox, 400 to a bad body, and seeds a taken slot', async () => {
+  const off = handlerProbe({ leaseOn: false });
+  await assert.rejects(Promise.resolve(off.h({ session: 'aaaa1111' }, { cmd: 'take' })), (e: unknown) => e instanceof RpcRefused && e.status === 409);
+  assert.equal(off.seen.runs.length, 0);
+  const p = handlerProbe();
+  await assert.rejects(Promise.resolve(p.h({ session: 'aaaa1111' }, { cmd: 'take' })), (e: unknown) => e instanceof RpcRefused && e.status === 403);
+  await assert.rejects(Promise.resolve(p.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'list' })), (e: unknown) => e instanceof RpcRefused && e.status === 400);
+  assert.equal(p.seen.runs.length, 0, 'nothing ran for a refused call');
+  const out = await p.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'take', branch: 'feat', wait: 5 });
+  assert.deepEqual(out, { code: 0, slot: 'slot3', say: 'ok\n' });
+  assert.deepEqual(p.seen.runs[0].argv, ['take', '--branch', 'feat', '--wait', '5']);
+  assert.equal(p.seen.runs[0].session, 'aaaa1111');
+  assert.equal(p.seen.runs[0].timeoutMs, brokeredDeadlineMs(5), 'the run is killed when the worker stops waiting');
+  assert.deepEqual(p.seen.seeded, ['slot3']);
+  assert.deepEqual(p.seen.folders[0], FFU_SLOT_RPC_OWNED.map((n) => path.join(path.resolve('/w'), 'ffu-sandboxes', n)));
+  await p.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'release' });
+  assert.deepEqual(p.seen.seeded, ['slot3'], 'a release seeds nothing');
+  assert.equal(p.seen.runs[1].timeoutMs, FFU_BROKER_SLACK_MS);
+  // A seed that throws still answers the take (cargo downloads what it needs).
+  const bad = handlerProbe({ seed: async () => { throw new Error('disk full'); } });
+  assert.deepEqual(await bad.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'take' }), { code: 0, slot: 'slot3', say: 'ok\n' });
+  assert.match(bad.seen.logs.join('\n'), /could not seed its cargo home \(disk full\)/);
+});
+
+test("review w7747 B: the daemon's own-files list covers slots.json.tmp and the native hooks' .build folders, and no slot's own folder", async () => {
+  const base = path.join(path.resolve('/w'), 'ffu-sandboxes');
+  const w = new DaemonWrites({ graceMs: 1 });
+  const seen: Record<string, boolean> = {};
+  await w.run(FFU_SLOT_RPC_OWNED.map((n) => path.join(base, n)), () => {
+    // ensureNativeSlotHooks builds in nativeSlotHooksBase, ffu-sandboxes/hooks.
+    for (const f of ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', 'repo/objects/pack/x', `hooks/.build-123-${Date.now()}/reference-transaction`, 'hooks/0123456789ab/reference-transaction', 'slot1/ffu/a.rs', 'slot1/cargo/config.toml'])
+      seen[f.split('/')[0].replace(/-\d+$/, '')] = w.owns(path.join(base, f));
+  });
+  assert.deepEqual(seen, { 'slots.json': true, 'slots.json.tmp': true, '.lock': true, '.lock-line': true, repo: true, hooks: true, slot1: false });
+});
+
+test('review w7747 C: a fallback under the lease runs with the machine CARGO_HOME, and where exports the home the take recorded', async (t) => {
+  const root = tmp(t, 'rvC');
+  const d = deps(root, 'aaaa1111', { lease: true });
+  let home: string | undefined;
+  let leased: boolean | undefined;
+  const code = await ffuSlotBrokered(['take'], d, async () => { throw new RpcUnavailable('daemon restarting'); }, (dd) => ((home = cargoHomeFor(dd, 'slot1')), (leased = dd.lease), 0));
+  assert.equal(code, 0);
+  assert.equal(leased, false);
+  assert.equal(home, d.cargoHome, 'the machine home, not the slot home only the daemon seeds');
+  const slotHome = slotLeaseCargoHome(root, 'slot1').replace(/\\/g, '/');
+  assert.equal(whereCargoHome(d, { id: 'slot1', cargoHome: '/m/cache/cargo' }), '/m/cache/cargo', 'a slot taken by a fallback');
+  assert.equal(whereCargoHome(d, { id: 'slot1', cargoHome: slotHome }), slotHome, 'a slot the daemon took');
+  assert.equal(whereCargoHome(d, { id: 'slot1' }), slotLeaseCargoHome(root, 'slot1'));
+  assert.equal(whereCargoHome({ ...d, lease: false }, { id: 'slot1', cargoHome: slotHome }), d.cargoHome, 'off: the machine home, as before');
+});
+
+test('review w7747 A: a caller that hangs up stops the daemon run, and a run past its deadline is killed', async (t) => {
+  const dir = tmp(t, 'rvA');
+  const key = loadRpcKey(path.join(dir, 'secrets', 'daemon-rpc.key'));
+  let ended: (() => void) | undefined;
+  const done = new Promise<void>((r) => (ended = r));
+  let got: { signal?: AbortSignal; timeoutMs?: number } = {};
+  const { h } = handlerProbe({
+    run: async (o) => {
+      got = { signal: o.signal, timeoutMs: o.timeoutMs };
+      await new Promise((r) => o.signal?.addEventListener('abort', r));
+      ended?.();
+      return { code: 3, say: '' };
+    },
+  });
+  const rpc = new DaemonRpc({ key, infoFile: path.join(dir, 'rpc.json'), handlers: { 'ffu/slot': h } });
+  await rpc.start();
+  t.after(() => rpc.close());
+  const env = { [RPC_ENV]: path.join(dir, 'rpc.json'), [TOKEN_ENV]: makeToken(key, { session: 'aaaa1111', sandbox: 'slot2' }) };
+  await assert.rejects(rpcCallLong('ffu/slot', { cmd: 'take', wait: 1 }, env, 150), RpcTimedOut);
+  await Promise.race([done, new Promise((_, no) => setTimeout(() => no(new Error('the run was never told the caller left')), 3_000))]);
+  assert.equal(got.signal?.aborted, true);
+  assert.equal(got.timeoutMs, brokeredDeadlineMs(1));
+
+  // The real run: a child that would wait for ever is killed by the abort, and by its time limit.
+  const script = path.join(dir, 'forever.mjs');
+  fs.writeFileSync(script, 'process.stderr.write("ffu-slot: waiting\\n"); setTimeout(() => {}, 90_000);\n');
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 300);
+  const t0 = Date.now();
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take', '--wait', '9'], script, signal: ac.signal });
+  assert.equal(a.code, 3);
+  assert.match(a.say, /hung up/);
+  const b = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, timeoutMs: 300 });
+  assert.equal(b.code, 3);
+  assert.match(b.say, /limit/);
+  assert.ok(Date.now() - t0 < 20_000, 'both ended long before the child would have');
+});
+
+test('review w7747 D: rpcCallLong reads an answer with no JSON, or one that breaks off, as asked (no fallback) and leaves no timer behind', async (t) => {
+  const dir = tmp(t, 'rvD');
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url?.endsWith('/nojson')) return void res.end('<html>proxy</html>');
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' });
+      res.write('{"ok":');
+      setTimeout(() => res.destroy(), 50);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  t.after(() => server.close());
+  fs.writeFileSync(path.join(dir, 'rpc.json'), JSON.stringify({ v: 1, port: (server.address() as { port: number }).port }));
+  const env = { [RPC_ENV]: path.join(dir, 'rpc.json'), [TOKEN_ENV]: 't' };
+  // An hour's timer each: a timer left armed would keep this file's process alive past the run's own timeout.
+  await assert.rejects(rpcCallLong('ffu/nojson', {}, env, 3_600_000), RpcTimedOut);
+  await assert.rejects(rpcCallLong('ffu/broken', {}, env, 3_600_000), RpcTimedOut);
 });
