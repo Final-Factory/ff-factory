@@ -1394,9 +1394,17 @@ is seeded from the shared `<root>/home`'s plain `prefs` files first (never a lin
 the shared one, whatever the fence switches say: review of #1816, P1), so an editor that ran through a daemon restart, or
 was started before the update, is still found. `slotWriteSet` always holds the slot's editor home, and the warn watch skips `home/editors` as slot-owned (the per-name skip
 of `home/workers` above: a file at the top of `home/editors` is not logged either).
-Left for the enforce stage (review of #1816, P3): a slot can write a status file in its own `.unity-mcp` naming another
-sandbox's project, and the newest file wins in `bridgeInfo`; and `bridgeInfo` reads with `readFileSync`, so a FIFO planted
-in any status folder (the shared ones included, older than this change) stalls the daemon's loop.
+The review of #1816 found two P3s here, and w7451 (ff-factory #1820) fixed both. A status file in a slot's own `.unity-mcp`
+now counts only for that slot's project (`statusTrusted` in `server/unityHang.ts`). Each status read takes only a plain file of
+at most 1 MB, and since w5616's answer to review w7453 the cap counts the bytes actually read (`readCappedSync`), so a file
+that grows after the size check is refused too. Every status folder gets these checks, the shared ones included.
+**Left for the enforce stage** (review w7453 of #1820, P3): the shared status folders are still open to every worker, and
+`statusTrusted` cannot judge a file in them, because the newest file wins there. Slot A's worker can plant a file naming slot
+B's project and redirect B's bridge port. On Linux and Windows the shared folder is `<root>/home/.unity-mcp`. It is outside
+`slotWriteSet`, so `on` closes it. On macOS it is `~/.unity-mcp`, a named exception every worker gets
+(`server/workerFence.ts`, the `home('.unity-mcp')` grant). The enforcing macOS profile must drop that grant for sandbox
+workers, whose fenced editors write their own editor home's `.unity-mcp` (#1816). Before it does, check that no worker
+`unity-slot run` editor still writes there (`workerEditorStatusDir`).
 `home/workers` (the agents' homes) and a worker's own `unity-slot run` editor (`FF_UNITY_EDITOR_HOME`, `workerEditorStatusDir`)
 are not moved.
 

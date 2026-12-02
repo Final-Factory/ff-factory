@@ -440,7 +440,7 @@ test('buildOptions: under refuse a worker gets the barrier first on PATH and CLA
     // A daemon's PATH never holds the barrier; this test's may, run by a worker under refuse (w5616: it failed there, on biscuit).
     const daemonPath = (process.env.PATH ?? '').split(path.delimiter).filter((p) => !p.includes('ssh-refuse')).join(path.delimiter);
     const daemonEnv = { PATH: daemonPath } as NodeJS.ProcessEnv;
-    const on =buildOptions(withRoot({ [WORKER_SSH_VAR]: 'refuse' }), {}, daemonEnv).env ?? {};
+    const on = buildOptions(withRoot({ [WORKER_SSH_VAR]: 'refuse' }), {}, daemonEnv).env ?? {};
     const pathKey = Object.keys(on).find((k) => k.toUpperCase() === 'PATH')!;
     assert.equal(on[pathKey]!.split(path.delimiter)[0], sshRefuseDir(root));
     assert.equal(path.dirname(on.CLAUDE_ENV_FILE!), sshRefuseDir(root));
