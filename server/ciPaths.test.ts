@@ -77,7 +77,27 @@ test('globRegex follows GitHub filter patterns: * stops at /, ** crosses it, **/
   assert.ok(globRegex('docs/**')!.test('docs/a/b.md'));
   assert.ok(!globRegex('docs/*')!.test('docs/a/b.md'));
   assert.ok(globRegex('**/*.md')!.test('README.md'));
-  assert.ok(globRegex('*.m?')!.test('x.md'));
   assert.ok(!globRegex('a.b')!.test('axb'));
-  for (const p of ['!docs/**', 'docs/[ab]', 'docs/+', '{a,b}', '']) assert.equal(globRegex(p), undefined, p);
+  // w7771: `?` too (GitHub: zero or one of the character before it)
+  for (const p of ['!docs/**', 'docs/[ab]', 'docs/+', '{a,b}', '', '*.m?']) assert.equal(globRegex(p), undefined, p);
+});
+
+test("w7771: with the PR's base, a branches or branches-ignore filter is read; without it, not (w5017 stays fail-closed)", () => {
+  const vm = "on:\n  pull_request:\n    branches: [main]\n    paths: ['deploy/vm/**']\n";
+  assert.equal(workflowTrigger(vm, ['server/x.ts']).kind, 'runs', 'no base: branches not read');
+  assert.equal(workflowTrigger(vm, ['server/x.ts'], 'main').kind, 'skips');
+  assert.equal(workflowTrigger(vm, ['deploy/vm/a.sh'], 'main').kind, 'runs');
+  assert.equal(workflowTrigger(vm, ['deploy/vm/a.sh'], 'release/1.0').kind, 'skips', 'a PR into another branch does not run it');
+  const ign = 'on:\n  pull_request:\n    branches-ignore: [release/*]\n';
+  assert.equal(workflowTrigger(ign, ['a'], 'release/1.0').kind, 'skips');
+  assert.equal(workflowTrigger(ign, ['a'], 'main').kind, 'runs');
+  assert.equal(workflowTrigger('on:\n  pull_request:\n    branches: [main]\n', ['a'], 'main').kind, 'runs');
+  // a filter it cannot read still counts as running
+  assert.equal(workflowTrigger('on:\n  pull_request:\n    branches: [main]\n    types: [opened]\n', ['a'], 'main').kind, 'runs');
+  // an empty base is no base
+  assert.equal(workflowTrigger(vm, ['deploy/vm/a.sh'], '').kind, 'runs');
+  // readPaths false (over MAX_FILES): path filters are not read, the branch filter still is, and a workflow with no PR trigger stays none
+  assert.equal(workflowTrigger(vm, ['server/x.ts'], 'main', false).kind, 'runs');
+  assert.equal(workflowTrigger(vm, ['server/x.ts'], 'release/1.0', false).kind, 'skips');
+  assert.equal(workflowTrigger('on:\n  push:\n    tags: [v*]\n', ['a'], 'main', false).kind, 'none');
 });

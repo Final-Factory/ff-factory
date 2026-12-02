@@ -7,7 +7,7 @@ import { checkGitBashPathInPowerShell } from './gitBashPath.ts';
 import { daemonShell, daemonToolProblem, type DaemonReads } from './daemonReads.ts';
 import { readTargets } from './secretGuard.ts';
 import { checkOffDriveScan, checkOutsideRootDelete } from './rootFence.ts';
-import { checkSystemTempWrite } from './tmpWriteFence.ts';
+import { checkSystemTempWrite, gitBashTmpSync } from './tmpWriteFence.ts';
 import { junctionRmLogLine, junctionRmMessage, junctionRmScan } from './junctionRmWarn.ts';
 import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
@@ -133,6 +133,8 @@ export function sandboxGuard(opts: {
    * hook in server/sessions.ts still warns). Set from the tmpWriteFence config key, whose "warn" is the recovery switch.
    */
   tmpWriteEnforce?: boolean;
+  /** w7771: where Git Bash's /tmp is mounted (tmpWriteFence.ts bashTmp). Default: gitBashTmpSync (cygpath -w /tmp, Windows only). */
+  gitBashTmp?: () => string | undefined;
   /**
    * w6266: on Windows, a Bash `rm -r` whose target folder holds a link (a junction Git Bash's rm deletes through) is logged
    * and the agent warned; the command still runs (server/junctionRmWarn.ts). Absent: the platform decides (on for win32).
@@ -363,7 +365,7 @@ export function sandboxGuard(opts: {
         // command run: a bug in the fence must not lock a worker out of its shell.
         let tmp: string | undefined;
         try {
-          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env });
+          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: tool, bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
         } catch {
           tmp = undefined;
         }
