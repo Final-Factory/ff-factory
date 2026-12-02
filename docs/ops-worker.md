@@ -109,9 +109,10 @@ worker changes for standard upgrade paths.  The ops worker should only be used t
 rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)). A switch, protection, tool or layout change meant
 for every worker reaches each machine through its installer and updater (`machine_update`, the update after a deploy, or
 the installer run again, which stay this worker's job), with per-machine values from its config, never through a `send`
-job that makes the change by hand on one machine after another. A machine that drifted or lags the others is fixed first
-by its update or installer run. A hand step is only for a broken machine the update cannot fix now, and the installer or
-updater change it shows is missing is reported for the requester to hand up. A job that asks this worker to carry a
+job that makes the change by hand on one machine after another. A machine that drifted or lags the others is brought up
+by its update or installer run; drift the update cannot clear is an installer gap, not a broken machine, and is reported,
+not fixed by hand. A hand step is only for a broken machine that needs working now, and the installer or updater change
+it shows is missing is reported for the requester to hand up. A job that asks this worker to carry a
 standard upgrade or a feature's rollout step by hand is answered with that missing change instead.
 
 The route has two halves. The dispatcher makes the settings it can (`add_machine` `max_unity`, `max_agents_per_sandbox`,

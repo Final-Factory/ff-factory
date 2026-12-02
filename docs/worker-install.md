@@ -37,9 +37,10 @@ updater (the update over the daemon's link, `ops_worker machine_update`), CI scr
   worker, or a person by hand, only fixes a machine that broke: neither carries a standard upgrade or a feature's
   rollout step by hand (an `ops_worker send` job that edits daemon.json, adds a rule or places a tool on machines one
   by one). Running the installer or update is the standard path, whoever runs it (w855). A machine that drifted or lags
-  the others (LothLaptop missing the other machines' protections) is fixed first by its update or installer run; a hand
-  step only when that cannot fix a broken machine now, and then the installer gap is reported and built (the w6996 rule
-  above). Check every rollout plan with: "Does this rollout need an ops-worker or hand step on any machine? If yes,
+  the others (LothLaptop missing the other machines' protections) is brought up by its update or installer run. Drift the
+  update cannot clear is an installer gap, not a broken machine: fix the installer, not the machine. A hand step is
+  only for a broken machine that needs working now, and then the installer gap it shows is reported and built (the
+  w6996 rule above). Check every rollout plan with: "Does this rollout need an ops-worker or hand step on any machine? If yes,
   move it into the installer or updater."
 - **A fix found on one machine is built into the shared code, the installer or the updater**, so every worker gets it on its
   next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
