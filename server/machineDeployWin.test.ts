@@ -7,7 +7,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
 import * as win from './machineDeployWin.ts';
-import { KEEPER_MARK } from '../machine/longRuns.ts';
+import { KEEPER_MARK, KEEPER_RUNS_TAG, keeperScript } from '../machine/longRuns.ts';
 import { bundle, daemonConfig, macControlScript, parseWinProbe, pickRepo, platformOfUname, probeSlug, TASK_ALREADY_RUNNING, winControlAnswer } from './machineDeploy.ts';
 import { SSH_REACHABLE_ARGS, daemonLogPath, machineForPath } from './machines.ts';
 import { checkShell } from './guard.ts';
@@ -1115,15 +1115,15 @@ test('windows (real PowerShell): a keeper no live long-runs record names ends wi
   const procs = [
     { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\daemon.ts', At: now - 7200 },
     // listed: its record's startedAt is a second after the keeper started
-    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 3600 },
+    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}{RUNS}*/x" bash.exe`, At: now - 3600 },
     // unlisted: no live record has its pid
-    { ProcessId: 784, ParentProcessId: 748, Name: 'node-123-456-2.exe', CommandLine: `"C:\\ff\\tools\\low\\node-123-456-2.exe" -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 3600 },
+    { ProcessId: 784, ParentProcessId: 748, Name: 'node-123-456-2.exe', CommandLine: `"C:\\ff\\tools\\low\\node-123-456-2.exe" -e "/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}{RUNS}*/x" bash.exe`, At: now - 3600 },
     // a reused pid: a record names 788, but this process started an hour after that record (no keeper of it)
-    { ProcessId: 788, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 1800 },
+    { ProcessId: 788, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}{RUNS}*/x" bash.exe`, At: now - 1800 },
     // the night under the unlisted keeper 784 goes with it under enforce
     { ProcessId: 789, ParentProcessId: 784, Name: 'bash.exe', CommandLine: 'bash.exe nightly_run.sh', At: now - 3590 },
     // young: started 30 s ago, before its record is written; spared and not named, under either rule
-    { ProcessId: 796, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 30 },
+    { ProcessId: 796, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}{RUNS}*/x" bash.exe`, At: now - 30 },
   ];
   const dir = tmpDir('keeper-runs-');
   const lr = path.join(dir, 'long-runs');
@@ -1138,9 +1138,9 @@ test('windows (real PowerShell): a keeper no live long-runs record names ends wi
     const script = `${win.KILL_SET}
 $FFDirs = @($env:FF_DIR)
 $procs = ConvertFrom-Json $env:FF_PROCS
-$all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
+$all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine.Replace('{RUNS}', (Join-Path $env:FF_DIR 'long-runs')); CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
 ${runs}
-$k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}' $runs ${rule}) -join ','
+$k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}' $runs ${rule} -KeeperDirs @(Get-FFKeeperDirs)) -join ','
 "$k|$($script:FFKeeperUnlisted -join ',')|$(@($runs | ForEach-Object { $_.pid }) -join ',')"`;
     const e: Record<string, string | undefined> = { ...process.env, FF_PROCS: JSON.stringify(procs), FF_DIR: dir, ...env };
     if (!('FF_KEEPER_RULE' in env)) delete e.FF_KEEPER_RULE;
@@ -1165,37 +1165,43 @@ $k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\ma
 });
 
 test('windows (real PowerShell): a stop in the middle of a live long run spares its keeper and ends an unlisted one, read from the live process list (w7724)', { skip: (process.platform !== 'win32' && 'Get-CimInstance Win32_Process is Windows only') || (!powershell && 'no PowerShell here') }, async () => {
-  // Real keepers of KEEPER_RX's form (node.exe -e "/*mark*/ ..."), seen through Get-CimInstance as Stop-FFDaemon sees them.
-  // The listed one stands for lr-20261202T081341-96fa03, the night that survived two daemon restarts on 2026-12-02.
-  const start = () => spawn(process.execPath, ['-e', `/*${KEEPER_MARK}*/ setTimeout(() => {}, 120000)`], { stdio: 'ignore', windowsHide: true });
-  const listed = start();
-  const unlisted = start();
+  // Real keepers started as machine/longRuns.ts starts them (node -e keeperScript(<long-runs folder>) ..., the folder with a
+  // space in it), seen through Get-CimInstance as Stop-FFDaemon sees them. The listed one stands for
+  // lr-20261202T081341-96fa03, the night that survived two daemon restarts on 2026-12-02. A third names no folder (a keeper
+  // started before w7724): spared under enforce too (review w7775 finding 1).
+  const dir = tmpDir('keeper live-');
+  const lr = path.join(dir, 'long-runs');
+  fs.mkdirSync(lr);
+  // Without "go" a keeper waits a minute on its open stdin, then exits: long enough for the stop to read it.
+  const start = (script: string) => spawn(process.execPath, ['-e', script, process.execPath, dir, '[]', '60'], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+  const listed = start(keeperScript(lr));
+  const unlisted = start(keeperScript(lr));
+  const untagged = start(keeperScript(undefined));
   try {
     await new Promise((r) => setTimeout(r, 1500));
-    const dir = tmpDir('keeper-live-');
-    fs.mkdirSync(path.join(dir, 'long-runs'));
-    fs.writeFileSync(path.join(dir, 'long-runs', 'lr-20261202T081341-96fa03.json'), JSON.stringify({ id: 'lr-20261202T081341-96fa03', pid: listed.pid, startedAt: new Date().toISOString() }));
+    fs.writeFileSync(path.join(lr, 'lr-20261202T081341-96fa03.json'), JSON.stringify({ id: 'lr-20261202T081341-96fa03', pid: listed.pid, startedAt: new Date().toISOString() }));
     const script = `${win.KILL_SET}
 $FFDirs = @($env:FF_DIR)
 $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
 $runs = @(Get-FFKeeperRuns)
-$ids = @(${listed.pid}, ${unlisted.pid})
+$ids = @(${listed.pid}, ${unlisted.pid}, ${untagged.pid})
 $mine = @($all | Where-Object { $ids -contains [int]$_.ProcessId } | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = $_.CreationDate.AddMinutes(-5) } })
-$k = (Get-FFKillSet $mine @('C:\\nothing\\daemon.ts') @() $false '${win.KEEPER_RX}' $runs 'enforce')
-"$($k -join ',')|$($script:FFKeeperUnlisted -join ',')"`;
+$k = (Get-FFKillSet $mine @('C:\\nothing\\daemon.ts') @() $false '${win.KEEPER_RX}' $runs 'enforce' @(Get-FFKeeperDirs))
+"$($k -join ',')|$($script:FFKeeperUnlisted -join ',')|$($script:FFKeeperForeign -join ',')|$($mine.Count)"`;
     const env: Record<string, string | undefined> = { ...process.env, FF_DIR: dir };
     delete env.FF_KEEPER_RULE;
     const out = execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env, encoding: 'utf8' }).trim();
-    assert.equal(out, `${unlisted.pid}|${unlisted.pid}`, `only the unlisted keeper (${unlisted.pid}) is queued and named; the night's keeper (${listed.pid}) is spared`);
+    assert.equal(out, `${unlisted.pid}|${unlisted.pid}|${untagged.pid}|3`, `only the unlisted keeper (${unlisted.pid}) is queued and named; the night's keeper (${listed.pid}) and the untagged ${untagged.pid} are spared`);
   } finally {
     listed.kill();
     unlisted.kill();
+    untagged.kill();
   }
 });
 
 test('windows (real PowerShell): Stop-FFDaemon itself ends an unlisted keeper under enforce, warns when the long-runs folder cannot be listed or is missing, and a moved folder keeps its night once the deploy carries the records (w7724, review w7769)', { skip: !powershell && 'no PowerShell here' }, () => {
   const now = Math.floor(Date.now() / 1000);
-  const keeper = `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`;
+  const keeper = `C:\\low\\node.exe -e "/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}{RUNS}*/x" bash.exe`;
   const procs = [
     { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: '{DAEMON}', At: now - 7200 },
     // the night's keeper: lr-20261202T081341-96fa03 names it
@@ -1212,15 +1218,17 @@ test('windows (real PowerShell): Stop-FFDaemon itself ends an unlisted keeper un
   // Stop-FFDaemon's own code (stopFns), run as an update's stop runs it, with the process list, the task and the kill faked:
   // Stop-Process records the ids it was asked to end, and Get-Process answers for each until it is "ended". `pre` runs
   // first (a fault, or the deploy's carry); `agents` is the stop's -Agents.
-  const stop = (dir: string, o: { pre?: string; agents?: boolean; env?: Record<string, string> } = {}) => {
+  // `runs` is the long-runs folder the keepers name ({RUNS}; by default the stopping daemon's own); `procs` the process list.
+  const stop = (dir: string, o: { pre?: string; agents?: boolean; env?: Record<string, string>; runs?: string; procs?: typeof procs } = {}) => {
     const script = `$ErrorActionPreference = 'Stop'
 ${win.stopFns('ff-test-no-such-task')}
 ${win.MOVE_KEEPER_RUNS}
 $F = $env:FF_DIR
 $FFDirs = @($F)
 $daemon = 'node ' + (Join-Path $F 'app\\machine\\daemon.ts')
+$runsDir = if ($env:FF_RUNS) { $env:FF_RUNS } else { Join-Path $F 'long-runs' }
 $procs = ConvertFrom-Json $env:FF_PROCS
-$script:Fake = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine.Replace('{DAEMON}', $daemon); CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
+$script:Fake = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine.Replace('{DAEMON}', $daemon).Replace('{RUNS}', $runsDir); CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
 $script:Ended = New-Object System.Collections.Generic.HashSet[int]
 function Get-ScheduledTask { }
 function Get-CimInstance { $script:Fake }
@@ -1229,7 +1237,7 @@ function Get-Process { param($Id) $p = @($script:Fake | Where-Object { [int]$_.P
 ${o.pre ?? ''}
 $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
 "ended=$(@($script:Ended | Sort-Object) -join ',')"`;
-    const e: Record<string, string | undefined> = { ...process.env, FF_PROCS: JSON.stringify(procs), FF_DIR: dir, ...o.env };
+    const e: Record<string, string | undefined> = { ...process.env, FF_PROCS: JSON.stringify(o.procs ?? procs), FF_DIR: dir, FF_RUNS: o.runs ?? '', ...o.env };
     if (!o.env?.FF_KEEPER_RULE) delete e.FF_KEEPER_RULE;
     return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: e, encoding: 'utf8' }).trim();
   };
@@ -1253,25 +1261,58 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   assert.match(out, /long-runs folder could not be listed, so no keeper is ended/);
   assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 780, 784 spared/);
 
-  // review w7769: the deploy moved the daemon's folder during the night, and the records stayed in the old one. With no
-  // long-runs folder in the new one the stop falls back to warn ...
+  // review w7769: the deploy moved the daemon's folder during the night, and the records stayed in the old one. The keepers
+  // name the old folder, so the new folder's stop spares them as not its own (review w7775) ...
   const old = withRecord(tmpDir('keeper-old-'));
+  const oldRuns = path.join(old, 'long-runs');
   const moved = tmpDir('keeper-new-');
+  out = stop(moved, { runs: oldRuns });
+  assert.equal(ended(out), '748', `keepers of the old folder are not the new folder's to end: ${out}`);
+  assert.match(out, /long runs \(w7724\): keeper pid\(s\) 780, 784 spared: no live record of this daemon names them/);
+  // ... and a keeper naming this folder, with no long-runs folder there at all, falls back to warn
   out = stop(moved);
   assert.equal(ended(out), '748', `a daemon folder with no long-runs folder ends no keeper: ${out}`);
-  assert.match(out, /784 spared, though no live long-runs record names them \(no long-runs folder in the daemon folders/);
-  // ... and the install's carry (Move-FFKeeperRuns $F $FFDirs, the old folder among $FFDirs) moves the record across, so the
-  // next stop, from the new folder alone, spares the night and enforces on the rest
-  out = stop(moved, { pre: `Move-FFKeeperRuns $F @($F, ${win.psq(old)})` });
-  assert.match(out, /carried lr-20261202T081341-96fa03\.json from/);
+  assert.match(out, /780, 784 spared, though no live long-runs record names them \(no long-runs folder in the daemon folders/);
+  // The install's own stop has the old folder among $FFDirs (head()), so the old folder's keepers are its own: it spares
+  // the night and ends the unlisted one; then its carry (Move-FFKeeperRuns $F $FFDirs) moves the record across ...
+  out = stop(moved, { runs: oldRuns, pre: `$FFDirs = @($F, ${win.psq(old)})` });
   assert.equal(ended(out), '748,784', out);
+  out = stop(moved, { runs: oldRuns, pre: `Move-FFKeeperRuns $F @($F, ${win.psq(old)})` });
+  assert.match(out, /carried lr-20261202T081341-96fa03\.json from/);
   assert.ok(fs.existsSync(path.join(moved, 'long-runs', 'lr-20261202T081341-96fa03.json')), 'the record is in the new folder');
   assert.ok(!fs.existsSync(path.join(old, 'long-runs', 'lr-20261202T081341-96fa03.json')), 'and no longer in the old one');
+  // ... so the next stop, from the new folder alone, finds the night's record (780 listed, not named) and spares 784 as the
+  // old folder's, never ending a night for want of a record
+  assert.equal(ended(out), '748', out);
+  assert.match(out, /keeper pid\(s\) 784 spared: no live record of this daemon names them/);
+  // a keeper started from the new folder after the move is its own: unlisted, it ends
+  out = stop(moved);
+  assert.equal(ended(out), '748,784', out);
   // a record of the same name already in the new folder is kept
   fs.writeFileSync(path.join(old, 'long-runs', 'lr-20261202T081341-96fa03.json'), '{ "other": true }');
   out = stop(moved, { pre: `Move-FFKeeperRuns $F @($F, ${win.psq(old)})` });
   assert.doesNotMatch(out, /carried/);
   assert.equal(fs.readFileSync(path.join(moved, 'long-runs', 'lr-20261202T081341-96fa03.json'), 'utf8'), record);
+
+  // review w7775 finding 1: a second FF Factory install on this PC (docs/worker-install.md, w14). Install A runs the night
+  // (its record names 780) and an unlisted keeper 784, both naming A's long-runs folder. B, which has had long runs of its
+  // own (an empty long-runs folder), is stopped: it ends neither, under enforce, and says why.
+  const a = withRecord(tmpDir('keeper-a-'));
+  const b = tmpDir('keeper-b-');
+  fs.mkdirSync(path.join(b, 'long-runs'));
+  out = stop(b, { runs: path.join(a, 'long-runs') });
+  assert.equal(ended(out), '748', `B's stop ends none of A's keepers: ${out}`);
+  assert.doesNotMatch(out, /enforce, w7724/);
+  assert.match(out, /keeper pid\(s\) 780, 784 spared: no live record of this daemon names them, and they name no long-runs folder of this daemon/);
+  // A's own stop still enforces on A's unlisted keeper, the folder named in another case and with a trailing slash
+  assert.equal(ended(stop(a, { runs: path.join(a.toUpperCase(), 'long-runs') + '\\' })), '748,784');
+  // a keeper started before w7724 names no folder: spared under enforce, and named
+  const bare = procs.map((p) => ({ ...p, CommandLine: p.CommandLine.replace(`/*${KEEPER_RUNS_TAG}{RUNS}*/`, '') }));
+  out = stop(a, { procs: bare });
+  assert.equal(ended(out), '748', out);
+  assert.match(out, /keeper pid\(s\) 784 spared: no live record of this daemon names them/);
+  // with -Agents (an uninstall, a migrate) every keeper still ends
+  assert.equal(ended(stop(b, { runs: path.join(a, 'long-runs'), agents: true })), '748,780,784');
 });
 
 test('windows: the install carries the long runs\' records into its folder after the stop; a migrate\'s stop ends every keeper (-Agents), so it has no night to carry (w7724, review w7769)', () => {

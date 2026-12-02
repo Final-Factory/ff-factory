@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { DROPPED_ENV, KEEPER_MARK, KEEPER_SCRIPT, adoptSurvivors, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
+import { DROPPED_ENV, KEEPER_MARK, KEEPER_RUNS_TAG, KEEPER_SCRIPT, adoptSurvivors, keeperScript, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
 import { RpcRefused } from './daemonRpc.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -377,10 +377,16 @@ test('the keeper\'s command line carries KEEPER_MARK, which Stop-FFDaemon spares
   assert.ok(KEEPER_SCRIPT.startsWith(`/*${KEEPER_MARK}*/`));
 });
 
+test('the keeper names its long-runs folder right after the mark, so a stop enforces only on its own install\'s keepers (w7724, review w7775)', () => {
+  const lr = 'D:\\work\\ffw daemon\\long-runs';
+  assert.equal(keeperScript(lr), `/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}${lr}*/${KEEPER_SCRIPT.slice(`/*${KEEPER_MARK}*/`.length)}`);
+  for (const bad of [undefined, '', 'D:\\a*/x', 'D:\\a"b', 'D:\\a\nb']) assert.equal(keeperScript(bad), KEEPER_SCRIPT, `no folder named for ${JSON.stringify(bad)}`);
+});
+
 /** The real keeper: `input` is written to its stdin, then stdin closes. */
 function keeper(args: string[], input?: string, limitS = 60, cwd = os.tmpdir()): Promise<number | null> {
   return new Promise((resolve) => {
-    const c = spawn(process.execPath, ['-e', KEEPER_SCRIPT, process.execPath, cwd, JSON.stringify(args), String(limitS)], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const c = spawn(process.execPath, ['-e', keeperScript(path.join(os.tmpdir(), 'ff daemon', 'long-runs')), process.execPath, cwd, JSON.stringify(args), String(limitS)], { stdio: ['pipe', 'ignore', 'ignore'] });
     c.on('exit', (code) => resolve(code));
     if (input !== undefined) c.stdin.end(input);
   });

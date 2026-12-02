@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
-import { KEEPER_MARK, MAX_RUN_S } from '../machine/longRuns.ts';
+import { KEEPER_MARK, KEEPER_RUNS_TAG, MAX_RUN_S } from '../machine/longRuns.ts';
 import { DAEMON_ALIVE, DAEMON_ALIVE_FRESH_S, SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
 
 /**
@@ -192,8 +192,9 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
 export const KEEPER_RX = String.raw`^("[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"|[^" ]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe) -e "/\*${KEEPER_MARK}\*/`;
 
 export const KILL_SET = `
-function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null, [string]$KeeperRule = 'warn') {
+function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null, [string]$KeeperRule = 'warn', $KeeperDirs = $null) {
   $script:FFKeeperUnlisted = @()
+  $script:FFKeeperForeign = @()
   $born = @{}
   foreach ($p in $all) { $born[[int]$p.ProcessId] = $p.CreationDate }
   $queue = New-Object System.Collections.Generic.Queue[int]
@@ -208,12 +209,21 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
         # record's startedAt and never after it) is named in $script:FFKeeperUnlisted. With -KeeperRule enforce (w7724) it
         # ends with the daemon, its night with it; with warn it is spared. A keeper under 2 min old is always spared: its
         # record is written just after it starts. No records asked ($null: migrate.ts, an older call) spares every keeper.
+        # Only this install's keeper can be unlisted (review w7775 finding 1): its command line names one of $KeeperDirs
+        # (machine/longRuns.ts keeperScript, /*${KEEPER_RUNS_TAG}<folder>*/ after the mark). A keeper that names another
+        # install's folder, or none (started before w7724), is spared under either rule and named in $script:FFKeeperForeign.
         $unlisted = $false
         if ($null -ne $KeeperRuns) {
           $at = if ($p.CreationDate) { ([DateTime]$p.CreationDate).ToUniversalTime() } else { $null }
           $young = $at -and $at -ge [DateTime]::UtcNow.AddMinutes(-2)
           $listed = @($KeeperRuns | Where-Object { [int]$_.pid -eq [int]$p.ProcessId -and $at -and $at -le $_.at.AddSeconds(5) -and $at -ge $_.at.AddMinutes(-10) }).Count
-          if (-not $listed -and -not $young) { $unlisted = $true; $script:FFKeeperUnlisted += [int]$p.ProcessId }
+          $own = $false
+          if ($c -cmatch '-e "/\\*${KEEPER_MARK}\\*//\\*${KEEPER_RUNS_TAG}([^*"]*)\\*/') {
+            try { $tag = [IO.Path]::GetFullPath($Matches[1]).TrimEnd('\\', '/'); $own = @(@($KeeperDirs) | Where-Object { [string]$_ -ieq $tag }).Count -gt 0 } catch { }
+          }
+          if (-not $listed -and -not $young) {
+            if ($own) { $unlisted = $true; $script:FFKeeperUnlisted += [int]$p.ProcessId } else { $script:FFKeeperForeign += [int]$p.ProcessId }
+          }
         }
         if ($unlisted -and $KeeperRule -eq 'enforce') { $queue.Enqueue([int]$p.ProcessId) } else { $null = $keep.Add([int]$p.ProcessId) }
       }
@@ -256,8 +266,14 @@ function Get-FFKeeperRuns {
     }
   }
 }
+# The long-runs folders that are this daemon's (review w7775 finding 1): a keeper naming one of them is this install's.
+function Get-FFKeeperDirs {
+  foreach ($d in @($FFDirs)) { try { [IO.Path]::GetFullPath((Join-Path $d 'long-runs')).TrimEnd('\\', '/') } catch { } }
+}
 # w7724: enforce ends an unlisted keeper with the daemon. The way back is warn: FF_KEEPER_RULE=warn in this process's
-# environment or in a daemon folder's daemon.json env (machine_update env). Anything else, or none, is enforce.
+# environment, or in the "env" of daemon.json in a daemon folder, edited by hand (no machine_update setting carries it;
+# later installs keep daemon.json's env). An update's stop reads the daemon.json already there, before the update writes
+# its own. Anything else, or none, is enforce.
 function Get-FFKeeperRule {
   if ([string]$env:FF_KEEPER_RULE -eq 'warn') { return 'warn' }
   foreach ($d in @($FFDirs)) {
@@ -328,11 +344,12 @@ function Stop-FFDaemon([switch]$Agents) {
   $keeperWhy = ''
   if ($script:FFKeeperRunsUnread) { $keeperRule = 'warn'; Write-Host "long runs (w7724): the long-runs folder could not be listed, so no keeper is ended for want of a record" }
   elseif ($script:FFKeeperRunsNone -and $keeperRule -eq 'enforce') { $keeperRule = 'warn'; $keeperWhy = ' (no long-runs folder in the daemon folders, so enforce falls back to warn)' }
-  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' $keeperRuns $keeperRule # w6367: a long run's keeper outlives the daemon's restart, like an agent host
+  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' $keeperRuns $keeperRule @(Get-FFKeeperDirs) # w6367: a long run's keeper outlives the daemon's restart, like an agent host
   if ($script:FFKeeperUnlisted.Count) {
     if ($keeperRule -eq 'enforce') { Write-Host "long runs (enforce, w7724): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') ended with the daemon: no live long-runs record names them (FF_KEEPER_RULE=warn spares them)" }
     else { Write-Host "long runs (warn, w7687): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') spared, though no live long-runs record names them$keeperWhy; enforce (w7724) would end them with the daemon" }
   }
+  if ($script:FFKeeperForeign.Count) { Write-Host "long runs (w7724): keeper pid(s) $($script:FFKeeperForeign -join ', ') spared: no live record of this daemon names them, and they name no long-runs folder of this daemon (another install's, or started before w7724)" }
   # w7382: each process in the set is followed as the one the list saw (its id AND its start), never by id alone: an agent ends
   # with its host (node puts a plain child in a job that ends it when its parent goes), so its id is free before the kill
   # reaches it, and Windows reuses ids (w906). By id alone a newcomer that drew one would be killed, or waited on and named.
