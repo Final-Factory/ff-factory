@@ -71,6 +71,7 @@ import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } fro
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
+import { STORE_FETCH_MS } from './storeFetch.ts';
 import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
 import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, withPinnedUvx, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
 import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
@@ -78,7 +79,7 @@ import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecre
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
 import { ISOLATION_VALUES, ISOLATION_VAR, isolationSetting } from '../server/workerIsolation.ts';
-import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
+import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
@@ -122,7 +123,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, brokeredSlotArgs, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotBrokered, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -138,6 +139,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
+import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -437,6 +439,12 @@ export interface DaemonConfig {
    * unmanaged, with nobody at the machine. Read at the daemon's start.
    */
   runnerOwnership?: 'warn' | 'enforce';
+  /**
+   * w7737: what an exclusive timing turn does with other agent sessions' build tools (cargo, rustc, linkers, ffu*,
+   * machine/benchQuiet.ts): "warn" (the default when unset) logs what it would suspend, "off" looks at nothing. Read at the
+   * daemon's start.
+   */
+  benchQuiet?: 'off' | 'warn';
   /**
    * w6547: what the low first step of a clean-up does with an idle FFU runner's settled job folders (server/installLeftovers.ts
    * runnerFirstMode): "on" (the default when unset) takes them, "warn" only lists them in the log, "off" leaves them to the
@@ -923,6 +931,7 @@ export class Daemon {
   readonly benchTurn: BenchTurn;
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
   readonly benchRunners: BenchRunners;
+  readonly benchQuiet: BenchQuiet;
   readonly loadGate: LoadGate;
   readonly runnerUnits: RunnerUnits;
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
@@ -1523,6 +1532,14 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
+    // w7737: other agent sessions' build tools beside a timed run (stage 1: warn-only, lothsahn's lockout rule)
+    this.benchQuiet = new BenchQuiet({
+      mode: !real || cfg.benchQuiet === 'off' ? 'off' : 'warn',
+      holder: () => this.timedHolderHere(),
+      procs: () => pd.procs(),
+      envOf: (pids) => readEnvs(platform, pids, { ci: true }),
+      log: (line) => log(line),
+    });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     this.loadGate = new LoadGate({
@@ -1915,6 +1932,8 @@ export class Daemon {
         liveAgents: (id) => this.liveIn(id),
         // w5614: while the store lock holds, a new sandbox is a slot repo whatever slot_repos says (a worktree's git data is in the store).
         storeLocked: () => this.storeLockMemo?.locked === true,
+        // w7744: slot repos' fetches no longer move the store's refs: the store fetches origin itself and warns when it cannot.
+        storeFetchMs: STORE_FETCH_MS,
         checkoutPin: () => this.checkoutPinMode(),
         trim: cfg.sandboxCacheTrim,
         // w1668: urgent releases build in slot1 of a build computer (placement.build's default list): its caches stay warm.
@@ -2957,6 +2976,7 @@ export class Daemon {
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
     this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
+    this.timers.push(setInterval(loopLabel('timer benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
@@ -3345,6 +3365,7 @@ export class Daemon {
       this.downSince = 0;
       this.lastPong = Date.now();
       log(`connected to ${url}`);
+      this.slotHomesLinked?.();
       // A relocation is settled by the first portal that answers: the new URL, or the one before after the fallback.
       if (this.cfg.previousPortalUrl) this.settleRelocation(base);
       void this.hello();
@@ -4915,28 +4936,19 @@ export class Daemon {
     const root = this.cfg.root;
     if (!root) return {};
     return {
-      'ffu/slot': async (c, b) => {
-        if (this.cfg.ffuSlotLease !== 'on') throw new RpcRefused('ffu/slot: daemon.json ffuSlotLease is off on this machine: ffu-slot runs in your own process', 409);
-        if (!c.sandbox) throw new RpcRefused('ffu/slot: only a sandbox worker leases an ffu slot from the daemon', 403);
-        let argv: string[];
-        try {
-          argv = brokeredSlotArgs(b);
-        } catch (e) {
-          throw new RpcRefused(`ffu/slot: ${(e as Error).message}`, 400);
-        }
-        this.keepCheckoutPin();
-        const base = slotsBase(root);
-        // The control entries this run writes; a slot's own folder is the holder's (slotFence.ts slotOwnedTop skips it under the lease).
-        const owned = ['slots.json', '.lock', '.lock-line', 'repo', 'hooks'].map((n) => path.join(base, n));
-        const a = await this.sharedWrite(() => runFfuSlotBrokered({ root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv, checkoutPin: this.checkoutPinMode() }), owned);
-        if (a.code === 0 && a.slot) {
-          // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
-          const line = await seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, a.slot));
-          if (line) log(`ffu slots: ${a.slot} for ${c.session} in ${c.sandbox}: ${line}`);
-        }
-        log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${a.code}${a.slot ? `, ${a.slot}` : ''}`);
-        return { code: a.code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
-      },
+      'ffu/slot': ffuSlotRpcHandler({
+        root,
+        leaseOn: () => this.cfg.ffuSlotLease === 'on',
+        factsFile: () => cleanupFactsFile(appDirOfConfig(this.cfg)),
+        checkoutPin: () => {
+          this.keepCheckoutPin();
+          return this.checkoutPinMode();
+        },
+        sharedWrite: (f, folders) => this.sharedWrite(f, folders),
+        // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
+        seed: (id) => seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, id)),
+        log,
+      }),
     };
   }
 
@@ -5093,10 +5105,19 @@ export class Daemon {
       // w7392: light folders (agentN) too, so the daemon start lists, makes and seeds their homes as it does the sandboxes'.
       const ids = [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting')].map((s) => s.id);
       const mode = slotHomeMode(this.cfg.slotClaudeHome);
-      if (mode !== 'off') log(`slot Claude homes (${mode}): filling ${ids.length} slot(s) in the background; a slot not ready yet keeps its agents in the shared home (w7646)`);
+      if (mode !== 'off') log(`slot Claude homes (${mode}): filling ${ids.length} slot(s) in the background once the daemon is on the portal; a slot not ready yet keeps its agents in the shared home (w7646)`);
       // w7646: the variable is set before startSlotHomes returns; the slots are filled after, in child processes, so the
       // daemon is on the portal and its tray runs meanwhile. shutdown() ends the child that runs.
-      void startSlotHomes(process.env, mode, ids, { log: (line) => log(line), signal: this.slotHomesStop.signal }).then(
+      // The fill waits for the first link to the portal and SLOT_FILL_SETTLE_MS more, or SLOT_FILL_FALLBACK_MS without one:
+      // on BEAST (2026-12-02) a fill beside the start steps slowed their synchronous ones and put the link off by 16-29 s.
+      const after = new Promise<void>((resolve) => {
+        this.slotHomesLinked = () => {
+          this.slotHomesLinked = undefined;
+          setTimeout(resolve, SLOT_FILL_SETTLE_MS).unref();
+        };
+        setTimeout(resolve, SLOT_FILL_FALLBACK_MS).unref();
+      });
+      void startSlotHomes(process.env, mode, ids, { log: (line) => log(line), signal: this.slotHomesStop.signal, after }).then(
         (line) => line && log(line),
         (e) => log(`slot Claude homes: could not fill: ${(e as Error).message}`),
       );
@@ -5106,6 +5127,8 @@ export class Daemon {
   }
   /** w7646: aborted by shutdown(), so the background fill of the slot homes ends its child with the daemon. */
   private readonly slotHomesStop = new AbortController();
+  /** w7646: called by the first link to the portal that opens; the slot homes' fill starts SLOT_FILL_SETTLE_MS after it. */
+  private slotHomesLinked: (() => void) | undefined;
   /**
    * w7343: daemon.json `workerIsolation` at the daemon's start, on its own environment, which the agent hosts inherit
    * (server/launch.ts applies it to each sandbox agent). Every OS.

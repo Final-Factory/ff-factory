@@ -32,6 +32,7 @@ import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './
 import { DEPLOY_NOTICE_LIMITS, DeployNotice, prsInRelease } from './deployNotice.ts';
 import { run as runProc } from './proc.ts';
 import { portalPrEvidence } from '../machine/evidenceGate.ts';
+import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
 import { RouteRequests } from './routeRequests.ts';
@@ -1103,6 +1104,7 @@ const ledgerSweep = new LedgerSweep({
 }).start();
 // Blocked requests (w643, docs/orchestrators.md "Waiting, Queued, Blocked"): each starts by itself when its blocker clears.
 let nightlyAt: number | undefined;
+const githubStatus = new GithubStatus();
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
@@ -1134,6 +1136,8 @@ const blockerWatch = new BlockerWatch({
   evidenceScript: () => portalPrEvidence({ dataDir: cfg.dataDir, run: runProc }),
   // w4925: a pair run of a commit whose CI failed to compile ends with the errors before its legs run players.
   compile: (repo, sha, person) => ghCompileVerdict(repo, sha, ghRunner(person, `the compile of ${sha.slice(0, 10)}`)),
+  // w7760: an open GitHub Actions or Webhooks incident holds the "no CI run after 10 min" wake (cached a minute, fail open).
+  githubStatus: () => githubStatus.read(),
 });
 // w6381: the board check's concepts made in slices soon after a start, before FFBox's first board_check needs them all at once.
 setTimeout(() => void agents.orchestrators.boardWarmed(intake.settings.lookbackDays), 5_000).unref();
@@ -2965,7 +2969,7 @@ server.on('upgrade', (req, socket, head) => {
             pageSockets.cpu(ws, cpuSampler.between(cpuAtOpen, cpuSampler.sample()));
             pageSockets.sent(ws, sentPerf - t0, sentPerf);
           });
-          pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids.length } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
+          pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids?.length ?? whole.work?.length ?? 0 } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
           if (Date.now() - lastSizesAt >= 3_600_000) {
             lastSizesAt = Date.now();
             setImmediate(() => console.log(`page state sizes: ${stateSizes(state)}`));

@@ -266,6 +266,49 @@ test('w3527: a workflow run queued for a runner with zero check runs is CI that 
   assert.equal(queuedRunsState([{ name: 'ci', status: 'completed', conclusion: 'success' }], ref), undefined);
 });
 
+test('w7760: a hand-started (workflow_dispatch) run at the head counts as the pull request CI though its checks list nothing', async () => {
+  // Measured 2026-12-02: ff-factory#1859's run 46934279952 (workflow_dispatch, head 33ac05d, green) was absent from the
+  // head_sha filter and from the pull request's checks; the unfiltered list had it. It woke its worker every 10 minutes.
+  const ref = 'Final-Factory/ff-factory#1859';
+  const head = '33ac05d147ee5db8bd482af0b76bb6be13c64aa0';
+  const other = '9a7a67785e884f770c49252bc0807f1e4ab1d263';
+  const gh = (status: string, conclusion: string | null) =>
+    fakeGh([
+      { match: /--json state,statusCheckRollup,headRefOid$/, out: { state: 'OPEN', statusCheckRollup: [], headRefOid: head } },
+      { match: /actions\/runs\?head_sha=/, out: { total_count: 0, workflow_runs: [] } },
+      { match: /actions\/runs\?per_page=100$/, out: { workflow_runs: [
+        { id: 46934279952, name: 'CI', event: 'workflow_dispatch', status, conclusion, head_sha: head },
+        { id: 46934122636, name: 'CI', event: 'workflow_dispatch', status: 'completed', conclusion: 'failure', head_sha: other },
+      ] } },
+    ]);
+  const green = await ghChecks(ref, gh('completed', 'success').run);
+  assert.equal(green.none, undefined, 'not "no CI run"');
+  assert.equal(green.done, true);
+  assert.equal(green.failed, undefined, 'only the run at this head counts (the other head failed)');
+  assert.equal(green.green, undefined, 'finished, but not green: merge on green does not merge on a hand-started run');
+  assert.equal(green.head, head);
+  const red = await ghChecks(ref, gh('completed', 'failure').run);
+  assert.equal(red.done, true);
+  assert.equal(red.green, undefined);
+  assert.match(red.failed ?? '', /CI: failure/);
+  const running = await ghChecks(ref, gh('in_progress', null).run);
+  assert.equal(running.done, false);
+  assert.equal(running.none, undefined);
+  // The gate it feeds: green ends the wait as CI's finish, never the 10-minute "no CI run" clear; running holds it.
+  const ci = block({ kind: 'ci', ref, what: 'CI on #1859', at: new Date(NOW - 20 * 60_000).toISOString() });
+  const at20 = (s: typeof green) => facts([], { ci: () => s, prHealth: () => ({ state: 'open', head, headSeenAt: NOW - 20 * 60_000 }) });
+  assert.doesNotMatch(blockerVerdict(ci, at20(green)).why, /no CI run exists/);
+  assert.equal(blockerVerdict(ci, at20(running)).state, 'open');
+  // No run at this head in any list: "no checks yet" stands, as before.
+  const none = fakeGh([
+    { match: /--json state,statusCheckRollup,headRefOid$/, out: { state: 'OPEN', statusCheckRollup: [], headRefOid: head } },
+    { match: /actions\/runs\?head_sha=/, out: { workflow_runs: [] } },
+    { match: /actions\/runs\?per_page=100$/, out: { workflow_runs: [{ id: 1, name: 'CI', status: 'completed', conclusion: 'success', head_sha: other }] } },
+    { match: /check-suites/, out: { check_suites: [] } },
+  ]);
+  assert.equal((await ghChecks(ref, none.run)).none, true);
+});
+
 /** What gh says when a fine-grained token reads a check run (representative; GitHub gives those tokens no Checks permission). */
 const REFUSED = 'GraphQL: Resource not accessible by personal access token (repository.pullRequest.commits.nodes.0.commit.statusCheckRollup.contexts.nodes.0)';
 

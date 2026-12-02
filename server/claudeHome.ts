@@ -216,6 +216,10 @@ export interface SlotHomeWork {
 export const SLOT_CHILD_MS = 15 * 60_000;
 /** w7646: how long the daemon's background fill waits on one slot (startSlotHomes): nothing waits on it, so a slow machine finishes. */
 export const SLOT_BACKGROUND_MS = 30 * 60_000;
+/** w7646: the daemon starts the fill this long after its first link to the portal opens, once its first answers are out. */
+export const SLOT_FILL_SETTLE_MS = 10_000;
+/** w7646: and this long after its start when no link opens (the portal down, the network not up yet), so the slots still fill. */
+export const SLOT_FILL_FALLBACK_MS = 2 * 60_000;
 
 const childArgs = (o: object): string[] => [...process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a)), path.join(import.meta.dirname, 'slotHomeChild.ts'), JSON.stringify(o)];
 
@@ -888,13 +892,19 @@ export const SLOT_PARALLEL = 4;
  * off the portal and its tray for half an hour, and every restart meanwhile began them again. A slot not ready yet keeps its
  * agents in the shared home (agentClaudeEnv), as before. `log` gets a line per slot as it ends, with its time; the answer is
  * the summary, with the stale stage folders swept (sweepSlotStagesAsync) unless `sweep` is false.
+ *
+ * `after`: the fill waits for it (the variable is set before). The daemon passes its first link to the portal (or a minute or
+ * two without one): on BEAST (2026-12-02) the fill, started beside the daemon's start steps, slowed their synchronous ones
+ * (the pinned python's SHA-256 stamp check of 3786 files, 1.7 s alone) to 17.5 s and 30 s, and the link opened 21-34 s after
+ * the start instead of 5 s.
  */
-export async function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[], o: { log?: (line: string) => void; signal?: AbortSignal; timeoutMs?: number; sweep?: boolean; parallel?: number } = {}): Promise<string | undefined> {
+export async function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[], o: { log?: (line: string) => void; signal?: AbortSignal; timeoutMs?: number; sweep?: boolean; parallel?: number; after?: Promise<unknown> } = {}): Promise<string | undefined> {
   delete env[SLOT_HOME_VAR];
   if (mode === 'off') return undefined;
   const worker = env[WORKER_VAR];
   if (!worker || env.CLAUDE_CONFIG_DIR !== worker) return `slot Claude homes (${mode}): the agents' Claude Code folder is not the worker root's (FF_CLAUDE_HOME legacy, or an instance's own), so every sandbox agent stays where it is`;
   env[SLOT_HOME_VAR] = mode;
+  if (o.after) await o.after.catch(() => undefined);
   const started = Date.now();
   const each: string[] = new Array<string>(slots.length);
   let next = 0;
