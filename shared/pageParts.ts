@@ -6,14 +6,17 @@
 // w7720: a ledger too long for a hash per request (4.27 MB, thousands of requests, on 2026-12-02: every reconnect got it
 // whole) goes as hashes of hashes instead (`workb`): each request falls in one of up to 256 buckets by its id, a bucket's
 // hash is of its requests' ids and hashes, and the server resends only the requests of the buckets that differ, and not
-// even the list of ids when the page's order hash says it holds the same requests in the same order (workDelta.same).
+// even the list of ids when the page's order hash says it holds the same requests in the same order (workDelta.order).
 import type { AppState, WorkItem } from './types.ts';
 
 /** The whole parts a page may keep: the biggest after sessions and work (server/pageState.ts stateSizes). */
 export const KEPT_PARTS = ['reports', 'machines', 'delegations', 'accounts', 'standingAgents'] as const;
 export type KeptPart = (typeof KEPT_PARTS)[number];
 
-/** The longest `parts` a server reads: 100 requests at about 18 characters each, and the whole parts. */
+/**
+ * The longest `parts` a server reads: the whole parts' hashes, and a hash per request for up to about 100 requests
+ * (about 18 characters each) or, past that, an order hash and up to 256 bucket hashes (w7720, about 3,100 characters).
+ */
 export const PARTS_HAVE_MAX = 4096;
 
 /**
@@ -32,14 +35,27 @@ export function bucketOf(id: string, n: number): number {
   return (h >>> 0) % n;
 }
 
-/** Each bucket's hash of its requests' ids and hashes, in id order (so the ledger's order does not move it). */
-export function bucketHashes(work: readonly WorkItem[], n: number): string[] {
+/** Each bucket's hash of its requests' `id=hash` lines, in id order (so the ledger's order does not move it). */
+function bucketsOf(lines: readonly { id: string; line: string }[], n: number): string[] {
   const buckets: string[][] = Array.from({ length: n }, () => []);
-  for (const w of work) buckets[bucketOf(w.id, n)].push(`${w.id}=${hashOf(w)}`);
+  for (const { id, line } of lines) buckets[bucketOf(id, n)].push(line);
   return buckets.map((b) => hashText(b.sort().join('\n')));
 }
+const linesOf = (work: readonly WorkItem[]) => work.map((w) => ({ id: w.id, line: `${w.id}=${hashOf(w)}` }));
+export function bucketHashes(work: readonly WorkItem[], n: number): string[] {
+  return bucketsOf(linesOf(work), n);
+}
 
-/** The hash of the requests' ids in order: equal, the page lays the changed ones on its own list as it stands. */
+/**
+ * The page's requests in the server's order (server/orchestrators.ts workForPage: newest change first, a stable sort).
+ * The page lays live `work` events where they fall (an update in place, a new request last), so its own order drifts
+ * from the server's after any event; the order hash is taken of this order instead, which is the server's again.
+ */
+export function pageOrder(work: readonly WorkItem[]): WorkItem[] {
+  return [...work].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+}
+
+/** The hash of the requests' ids in order (pageOrder's on the page, the state's own on the server). */
 export function orderHash(work: readonly WorkItem[]): string {
   return hashText(work.map((w) => w.id).join(','));
 }
@@ -91,12 +107,13 @@ export function partsHave(app: AppState | null | undefined): string | undefined 
   // A hash per request while they fit; else (w7720) the order hash and the buckets' hashes, the most buckets that fit.
   if (app.work?.length) {
     const used = out.join(';').length + 1;
-    const work = `work:${app.work.map((w) => `${w.id}=${hashOf(w)}`).join(',')}`;
+    const lines = linesOf(app.work);
+    const work = `work:${lines.map((l) => l.line).join(',')}`;
     if (used + work.length < PARTS_HAVE_MAX) out.push(work);
     else {
-      const order = orderHash(app.work);
+      const order = orderHash(pageOrder(app.work));
       for (const n of WORK_BUCKETS) {
-        const workb = `workb:${order},${bucketHashes(app.work, n).join(',')}`;
+        const workb = `workb:${order},${bucketsOf(lines, n).join(',')}`;
         if (used + workb.length < PARTS_HAVE_MAX) {
           out.push(workb);
           break;
@@ -142,7 +159,7 @@ export function readPartsHave(raw: string | null | undefined): PartsHave {
  * The server's side: `state` (built whole) less what the page said it holds unchanged. Kept parts are deleted from it
  * and named in `partsKept`; unchanged requests are left out of `work`, and `workDelta.ids` lists every request in order.
  * w7720: from buckets, `work` holds every request of each bucket whose hash differs (the server cannot tell which of
- * them changed), and `workDelta` is `{ same: true }` in place of the ids when the page's order hash is the server's.
+ * them changed), and `workDelta` is `{ order }` in place of the ids when the page's order hash is the server's.
  */
 export function dropKeptParts(state: AppState, raw: string | null | undefined): AppState {
   const have = readPartsHave(raw);
@@ -169,7 +186,7 @@ export function dropKeptParts(state: AppState, raw: string | null | undefined): 
     const changed = state.work.filter((w) => differ[bucketOf(w.id, hashes.length)]);
     if (changed.length < state.work.length) {
       out.work = changed;
-      out.workDelta = orderHash(state.work) === order ? { same: true } : { ids: state.work.map((w) => w.id) };
+      out.workDelta = orderHash(state.work) === order ? { order } : { ids: state.work.map((w) => w.id) };
     }
   }
   return out;
@@ -192,8 +209,13 @@ export function fillKeptParts(had: AppState | null | undefined, next: AppState):
     const byId = new Map<string, WorkItem>((had.work ?? []).map((w) => [w.id, w]));
     for (const w of next.work ?? []) byId.set(w.id, w);
     const work: WorkItem[] = [];
-    // w7720: `same`: the page's own requests, in its order (the server matched its order hash).
-    const ids = next.workDelta.ids ?? (next.workDelta.same ? (had.work ?? []).map((w) => w.id) : undefined);
+    // w7720: `order`: the page's own requests in pageOrder, which the server matched by this hash. Checked again here: a
+    // whole state fetched while the socket opened may have replaced the copy the page hashed.
+    let ids = next.workDelta.ids;
+    if (!ids && next.workDelta.order !== undefined) {
+      const mine = pageOrder(had.work ?? []);
+      if (orderHash(mine) === next.workDelta.order) ids = mine.map((w) => w.id);
+    }
     if (!ids) return undefined;
     for (const id of ids) {
       const w = byId.get(id);
