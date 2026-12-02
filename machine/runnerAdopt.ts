@@ -337,10 +337,10 @@ export interface RunnerAdoptDeps {
   /** Runs the checked script: powershell.exe -File <script> <labels> -Name <name>, with `env` added to the daemon's (no shell). */
   runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string }>;
   /**
-   * schtasks: list every task (/query /fo csv /nh, `name` unused), /run /tn <name>, and /delete when a failed run must not
-   * leave a task it made pointing at a removed folder.
+   * schtasks: list every task (/query /fo csv /nh, `name` unused), a task's definition (/query /tn <name> /xml), /run /tn
+   * <name>, and /delete when a failed install must not leave the task it made pointing at a removed folder.
    */
-  task(verb: 'list' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
+  task(verb: 'list' | 'xml' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
   /** Whether a runner listener runs from this folder now. */
   listening(dir: string): Promise<boolean>;
   /** The folder of every runner listener running now (benchRunners.ts runnerCensus); throws when the processes cannot be read. */
@@ -361,6 +361,13 @@ export interface RunnerAdoptDeps {
 export function taskListed(out: string, name: string): { listed: boolean; there: boolean } {
   const rows = out.split(/\r?\n/).map((l) => l.trim().toLowerCase()).filter((l) => l.startsWith('"\\'));
   return { listed: rows.length > 0, there: rows.some((l) => l.startsWith(`"\\${name.toLowerCase()}",`)) };
+}
+
+/** Whether a task's XML definition names `dir` (the installer's action is `cmd.exe /c cd /d "<dir>" && run.cmd`). */
+export function namesFolder(xml: string, dir: string): boolean {
+  const norm = (x: string) => x.replace(/\//g, '\\').toLowerCase();
+  const d = norm(dir).replace(/\\$/, '');
+  return d.length > 3 && new RegExp(`${d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\\\)?(&quot;|"|\\s|$)`).test(norm(xml));
 }
 
 /** Whether `p` is `dir` or inside it, compared as Windows paths (either slash, any case). */
@@ -484,12 +491,24 @@ export class RunnerAdopt {
     // could not remove is named, since a second ask is refused while either is there (review of #1839).
     const undo = async (text: string): Promise<AdoptResult> => {
       const left: string[] = [];
+      let deleted = false;
       if (taskMade) {
+        // The installer makes the task late (after the toolchain), so a failed one often made none; and a task of this name
+        // that is not this install's (made by hand meanwhile) is never deleted: only one whose action names the target.
         try {
-          const del = await d.task('delete', name);
-          if (del.code !== 0) left.push(`its task ${name} (schtasks /delete exit ${del.code})`);
+          const t = taskListed((await d.task('list', name)).out, name);
+          if (!t.listed) left.push(`perhaps a task ${name} (the tasks could not be listed)`);
+          else if (t.there) {
+            const xml = await d.task('xml', name);
+            if (xml.code !== 0 || !namesFolder(xml.out, target)) left.push(`a task ${name} that does not name ${target} (not this install's, so not deleted)`);
+            else {
+              const del = await d.task('delete', name);
+              if (del.code !== 0 && taskListed((await d.task('list', name)).out, name).there !== false) left.push(`its task ${name} (schtasks /delete exit ${del.code})`);
+              else deleted = true;
+            }
+          }
         } catch (e) {
-          left.push(`its task ${name} (${(e as Error).message.slice(0, 200)})`);
+          left.push(`perhaps its task ${name} (${(e as Error).message.slice(0, 200)})`);
         }
       }
       try {
@@ -498,7 +517,7 @@ export class RunnerAdopt {
         left.push(`${target} (${(e as Error).message.slice(0, 200)})`);
       }
       if (left.length > 0) return { ok: false, state: 'failed', text: `${text}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again; the registration stays in ${source}` };
-      return { ok: false, state: 'failed', text: `${text}; ${target} was removed${taskMade ? ` and its task deleted` : ''}, and the registration stays in ${source}, so it can be asked again` };
+      return { ok: false, state: 'failed', text: `${text}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}, so it can be asked again` };
     };
     try {
       for (const [file, bytes] of reg.files) fs.writeFileSync(path.join(target, file), bytes, { flag: 'wx' });
@@ -531,17 +550,11 @@ export class RunnerAdopt {
       const outside = envOutsideRoot(text, d.root);
       if (outside) return await undo(outside);
       fs.writeFileSync(envFile, text);
+      // From the /run on the runner may be running, whatever it answers (a timeout, an error after the start; a listener
+      // takes seconds to show and the process list is cached): nothing is removed or deleted any more (review of #1839).
+      started = true;
       const run = await d.task('run', name);
-      if (run.code !== 0) {
-        // A timed-out /run (-1) may have started it, and so may one that answered an error late: a runner that may run is
-        // never removed under it; only a /run that failed with no listener there is undone.
-        const maybe = run.code === -1 || (await d.listening(target).catch(() => true));
-        const why = `schtasks /run ${name} failed (${run.code}): ${run.out.trim().slice(0, 200)}`;
-        if (!maybe) return await undo(why);
-        started = true;
-        return { ok: false, state: 'failed', text: `${why}, but the runner may have started: ${target} and its task are kept, and the registration stays in ${source}` };
-      }
-      started = true; // from here on the runner may be running: nothing is removed or deleted any more
+      if (run.code !== 0) return { ok: false, state: 'failed', text: `schtasks /run ${name} failed (${run.code}): ${run.out.trim().slice(0, 200)}; the runner may have started anyway, so ${target} and its task are kept, and the registration stays in ${source}` };
       const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
       const now = d.now ?? Date.now;
       const until = now() + LISTEN_WAIT_MS;
@@ -639,7 +652,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
     },
     async task(verb, name) {
-      const args = verb === 'list' ? ['/query', '/fo', 'csv', '/nh'] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
+      const args = verb === 'list' ? ['/query', '/fo', 'csv', '/nh'] : verb === 'xml' ? ['/query', '/tn', name, '/xml'] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
       const r = await runAsync(schtasks, args, { timeoutMs: 30_000 });
       return { code: r.code, out: `${r.stdout}${r.stderr}` };
     },

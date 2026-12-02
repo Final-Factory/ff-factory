@@ -15,6 +15,7 @@ import {
   readRegistrationFiles,
   registrationProblem,
   runnerAdoptMsgProblem,
+  namesFolder,
   runsAs,
   taskListed,
   type RunnerAdoptDeps,
@@ -173,6 +174,10 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots'> & {
   runAnswer?: { code: number; out: string };
   /** After the installer: make <root>/ffu-runners read-only, so removing the new folder fails. */
   lockHome?: boolean;
+  /** false: the installer failed before it made the task, so the listing never shows it. */
+  taskMadeByScript?: boolean;
+  /** The folder the task's action names (default: the target). */
+  taskFolder?: string;
 };
 
 /** schtasks /query /fo csv /nh as Windows prints it: a blank line, then one row per task and trigger. */
@@ -181,6 +186,8 @@ const TASKS = ['', '"\\FF Factory daemon","N/A","Running"', '"\\Microsoft\\Windo
 function fakeDeps(root: string, o: FakeOpts = {}) {
   const calls: string[] = [];
   let looks = 0;
+  let made = false;
+  let deletedWhileTarget: boolean | undefined;
   const d: RunnerAdoptDeps = {
     machine: 'lothlaptop',
     root,
@@ -194,6 +201,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       const dir = path.join(env.FF_WORKER_ROOT, 'ffu-runners', name);
       fs.writeFileSync(path.join(dir, '.path'), `${env.CARGO_HOME}\\bin;C:\\Program Files\\Git\\bin;C:\\Windows`);
       fs.writeFileSync(path.join(dir, '.env'), [`CARGO_HOME=${env.CARGO_HOME}`, `RUSTUP_HOME=${env.RUSTUP_HOME}`, ...['TEMP', 'TMP', 'TMPDIR'].map((k) => `${k}=${dir}\\_tmp`), 'DOTNET_EnableDiagnostics=0', ''].join('\r\n'));
+      made = true;
       const code = o.scriptCode ?? 0;
       if (o.lockHome) fs.chmodSync(path.dirname(dir), 0o555);
       return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : 'boom' };
@@ -201,7 +209,14 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
     task: async (verb, name) => {
       calls.push(`task ${verb} ${name}`);
       if (verb === 'run' && o.runAnswer) return o.runAnswer;
-      if (verb === 'list') return o.taskList ?? { code: 0, out: o.taskThere ? `${TASKS}"\\${name.toUpperCase()}","N/A","Ready"\r\n` : TASKS };
+      if (verb === 'list') {
+        if (o.taskList) return o.taskList;
+        // the installer makes the task: from its run on it is listed, unless it failed before (taskMadeByScript false)
+        const there = o.taskThere || (made && o.taskMadeByScript !== false);
+        return { code: 0, out: there ? `${TASKS}"\\${name.toUpperCase()}","N/A","Ready"\r\n` : TASKS };
+      }
+      if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d &quot;${o.taskFolder ?? path.join(root, 'ffu-runners', name)}&quot; &amp;&amp; run.cmd</Arguments></Exec>` };
+      if (verb === 'delete') deletedWhileTarget = fs.existsSync(path.join(root, 'ffu-runners', name));
       return { code: 0, out: '' };
     },
     listening: async (dir) => {
@@ -219,7 +234,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
     sleep: async () => {},
     ...o,
   };
-  return { d, calls };
+  return { d, calls, deletedWhileTarget: () => deletedWhileTarget };
 }
 
 test('adopt copies only the registration, runs the pinned installer, writes the profile .env, starts it, then drops the source registration', async () => {
@@ -461,27 +476,55 @@ test('taskListed reads schtasks CSV rows, any case, and calls an empty listing n
   assert.deepEqual(taskListed('', NAME), { listed: false, there: false });
 });
 
-test('a /run that timed out, or failed with a listener up, keeps the folder and the task; one that failed with none is undone', async () => {
-  for (const [answer, listen, kept] of [
-    [{ code: -1, out: 'timed out' }, false, true],
-    [{ code: 1, out: 'ERROR: late' }, true, true],
-    [{ code: 1, out: 'ERROR: The task image is corrupt' }, false, false],
-  ] as const) {
+test('a /run that answers an error or times out keeps the folder and the task (the runner may have started)', async () => {
+  for (const answer of [{ code: -1, out: 'timed out' }, { code: 1, out: 'ERROR: late' }]) {
     const { root, source, target } = makeRoot();
     try {
-      const { d, calls } = fakeDeps(root, { runAnswer: answer, listeningIn: listen ? [target] : [] });
-      // listeningIn would also make the census see the target: start the census empty, as before the run
-      d.listenerRoots = async () => [];
+      // no listener ever shows: the process list may be stale and a listener takes seconds, so this is still kept
+      const { d, calls } = fakeDeps(root, { runAnswer: answer });
       const r = await new RunnerAdopt(d).adopt(NAME, 'w', 'vault-token');
       assert.equal(r.state, 'failed', r.text);
-      assert.equal(fs.existsSync(path.join(target, '.runner')), kept, r.text);
-      assert.equal(calls.includes(`task delete ${NAME}`), !kept, r.text);
-      assert.match(r.text, kept ? /may have started: .* kept/ : /was removed and its task deleted/);
+      assert.ok(fs.existsSync(path.join(target, '.runner')), r.text);
+      assert.ok(!calls.includes(`task delete ${NAME}`), r.text);
+      assert.match(r.text, /may have started anyway, so .* kept/);
       assert.equal(fs.readdirSync(source).length, 4);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
+});
+
+test('the undo deletes only a task that is there and names the target, before the folder, and says so honestly', async () => {
+  const cases: { o: FakeOpts; del: boolean; text: RegExp }[] = [
+    { o: { scriptCode: 1 }, del: true, text: /was removed and its task deleted/ },
+    { o: { scriptCode: 2, taskMadeByScript: false }, del: false, text: /was removed, and the registration stays/ },
+    { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /clean-up left a task .* does not name .*not this install's/ },
+    { o: { scriptCode: 1, taskFolder: 'X' }, del: false, text: /not this install's/ },
+  ];
+  for (const c of cases) {
+    const { root, source, target } = makeRoot();
+    try {
+      const o: FakeOpts = c.o.taskFolder === 'X' ? { ...c.o, taskFolder: `${path.join(root, 'ffu-runners', NAME)}-old` } : c.o;
+      const { d, calls, deletedWhileTarget } = fakeDeps(root, o);
+      const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+      assert.equal(r.state, 'failed');
+      assert.equal(calls.includes(`task delete ${NAME}`), c.del, r.text);
+      if (c.del) assert.equal(deletedWhileTarget(), true, 'the task goes before the folder');
+      assert.match(r.text, c.text);
+      assert.equal(fs.existsSync(target), false);
+      assert.equal(fs.readdirSync(source).length, 4);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('namesFolder finds the folder in a task action, any case and slash, and not a longer folder', () => {
+  const xml = '<Arguments>--headless cmd.exe /c cd /d &quot;V:\\ffw\\ffu-runners\\ffu-x&quot; &amp;&amp; run.cmd</Arguments>';
+  assert.equal(namesFolder(xml, 'v:/ffw/ffu-runners/ffu-x'), true);
+  assert.equal(namesFolder(xml, 'V:\\ffw\\ffu-runners\\ffu'), false);
+  assert.equal(namesFolder(xml.replace('ffu-x&quot;', 'ffu-x-old&quot;'), 'V:\\ffw\\ffu-runners\\ffu-x'), false);
+  assert.equal(namesFolder('', 'V:\\'), false);
 });
 
 test('a clean-up that cannot remove the folder still deletes the task first and names what it left', { skip: process.getuid?.() === 0 }, async () => {
