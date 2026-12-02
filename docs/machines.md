@@ -443,7 +443,10 @@ line `probe guard: <mode>` says which is in force.
 **Every worker gets the same build** (w6996): a change to the daemon, the installers or the update is built for Windows,
 macOS and Linux together and ends on for every worker; a fix found on one machine goes into the shared code, installer or
 updater, never stays a hand fix there; machines differ only in their config files
-([the rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
+([the rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)). A standard upgrade reaches a machine only by
+its installer or update (w7777): a machine that drifted or lags is brought up by its update (drift it cannot clear is an
+installer gap), and the ops worker, or a person by hand, only fixes a broken machine that needs working now, never
+carries a standard upgrade or a rollout step.
 
 `add_machine` (orchestrator tool, and a button in the UI) does everything over ssh with this host's
 existing keys: finds node (≥ 22.6) and the FF clone, copies the portal's own code
