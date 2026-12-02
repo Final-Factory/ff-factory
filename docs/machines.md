@@ -233,10 +233,17 @@ else its program, arguments and folder. One whose answer has not come 3 minutes 
 it has exited, so it is still there past its kill) lingers (w6807: it was 10 s, but on BEAST under load 52 probes took
 longer to exit after their kill, up to 81 s, and every one did exit), and the daemon log says `probe guard: <probe> (pid N), started ...,
 has not ended ... it lingers`. While one of a kind lingers, `FF_PROBE_GUARD` (in the daemon's environment) decides what a new
-one of that kind does: `warn` (the default now) starts it and says once per 10 minutes per kind that it would not be under
-enforce; `enforce` answers its caller at once with code -1 and why, lets one retry through every 15 minutes while fewer
-than 3 of it linger, and answers the caller of a probe that lingers as timed out; `off` tracks nothing. The daemon's start
-line `probe guard: <mode>` says which is in force.
+one of that kind does: `enforce` (the default since w6807) answers its caller at once with code -1 and why, lets one retry
+through every 15 minutes while fewer than 3 of it linger, and answers the caller of a probe that lingers as timed out; `warn`
+(the default from w6784 until w6807) starts it and says once per 10 minutes per kind that it would not be under enforce;
+`off` tracks nothing. The daemon's start line `probe guard: <mode>` says which is in force. Why enforce (w6807): with the
+3-minute bar, two days of warn-only on BEAST and LothDesktop (11-29 16:41Z to 12-01 12:07Z) logged lingering probes only in
+one machine-wide stall on BEAST (12-01 07:15Z to 07:41Z, 39 probes of every kind, each ended by itself, the longest after
+601 s); every probe started in it also hung past its timeout, so enforce would have answered those callers the same timeout
+at once. New starts of a kind stop once its first probe lingers (its timeout plus 3 minutes after it started); the ones
+started before that can still hang, so a stall can still leave more than 3 of a kind (about 4 to 6 of a 60 s probe on a
+60 s timer), but fewer than warn's 9 Win32_Process PowerShells there. To go back to warn on one computer, set `FF_PROBE_GUARD=warn` in its
+daemon.json `"env"`.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
@@ -443,7 +450,10 @@ line `probe guard: <mode>` says which is in force.
 **Every worker gets the same build** (w6996): a change to the daemon, the installers or the update is built for Windows,
 macOS and Linux together and ends on for every worker; a fix found on one machine goes into the shared code, installer or
 updater, never stays a hand fix there; machines differ only in their config files
-([the rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
+([the rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)). A standard upgrade reaches a machine only by
+its installer or update (w7777): a machine that drifted or lags is brought up by its update (drift it cannot clear is an
+installer gap), and the ops worker, or a person by hand, only fixes a broken machine that needs working now, never
+carries a standard upgrade or a rollout step.
 
 `add_machine` (orchestrator tool, and a button in the UI) does everything over ssh with this host's
 existing keys: finds node (≥ 22.6) and the FF clone, copies the portal's own code

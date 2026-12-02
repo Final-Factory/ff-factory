@@ -35,6 +35,7 @@ import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
+import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
@@ -108,7 +109,7 @@ import { appVersion, formatVersion, portalCommit } from './version.ts';
 import { VoiceService } from './voice.ts';
 import { startBaseRefresh } from './baseRefresh.ts';
 import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
-import { portalPublicKey, tailnetAddress } from './machineSsh.ts';
+import { portalPublicKey, portalSshMessage, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
 import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
 import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
@@ -458,6 +459,8 @@ machines.runnerHoldFor = (id) => {
 };
 // w7100: each daemon's checkout pin mode (server/checkoutPin.ts) rides with its clean-up config.
 machines.cleanupFor = (id) => ({ ...(store.machines.get(id)?.local ? { everyMinutes: 0, softFreeGB: 0 } : machineCleanupSettings(cfg, id)), checkoutPin: checkoutPinMode(cfg.checkoutPin, id) });
+// w7722, warn only: what each daemon audits the portal's ssh key against (its key, its tailnet addresses, unused or not)
+machines.portalSshFor = async (id) => portalSshMessage(portalPublicKey(), await tailnetAddresses(runProc), portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh));
 // The activity pause (w1574, docs/machines.md "Pausing a machine"): config machines.activityPause, per machine, off by default.
 machines.activityFor = (id) => machineActivityPause(cfg, id);
 // A person playing Final Factory on a machine (w1894): config machines.personPlay, on at LothDesktop by default.
@@ -1223,13 +1226,27 @@ runWaitsMigration({
   tell: (text) => agents.orchestrators.toDispatcher(text),
 });
 blockerWatch.start();
-// A red master batch of the game repo goes back to the culprit PR's request as an urgent revert request (w1180, docs/intake.md).
-const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators }).start();
+// w7754: a batch culprit's revert, in the game repo and ffu alike, is a pull request FF Factory opens and merges on green
+// (server/batchRevert.ts, docs/intake.md "Reverting a batch culprit"); what it cannot merge goes to the ops people.
+const batchReverts = new BatchReverts({
+  dataDir: cfg.dataDir,
+  person: () => identity.systemPayer().userId,
+  toOps: (text) => {
+    const people = OPS_PEOPLE.map((id) => identity.requester(id)).filter((r): r is Requester => !!r);
+    console.warn(text);
+    agents.orchestrators.toPeople(people.length ? people : [identity.systemPayer()], text);
+  },
+  // The culprit's request hears a revert FF Factory cannot merge and reverts by hand (w7779's review).
+  toRequest: (id, a) => agents.orchestrators.revertFailed(id, a),
+}).start();
+// A red master batch of the game repo goes back to the culprit PR's request as an urgent request to land the fix again,
+// after FF Factory opened the revert (w1180, w7754, docs/intake.md).
+const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
 // w5914: a worker's "no other route" for a shell command files a request to build that route, and the waiting cards are
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
 // ffu's post-merge revert verdicts to the reverted PR's request (w4930).
-const ffuPostMerge = new FfuPostMergeWatch({ cfg, store, identity, orchestrators: agents.orchestrators }).start();
+const ffuPostMerge = new FfuPostMergeWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
 const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) }).start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) }).start();
 
@@ -3058,10 +3075,13 @@ function agentsAtWork(m: Machine): { sandboxes: string[][]; machine: string[] } 
     return !!s && (s.kind === 'standing' || agents.agentAtWork(s, false));
   };
   // w7668: one placement pass for every sandbox of the machine (each agentIdsAtWork alone is a pass of its own).
-  const sandboxes = agents.withPlacesOnce(() => (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb)));
-  const placed = new Set(sandboxes.flat());
-  const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
-  return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  // w7787: and for the machine's own list too (atWork > agentAtWork read places once per session outside it).
+  return agents.withPlacesOnce(() => {
+    const sandboxes = (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb));
+    const placed = new Set(sandboxes.flat());
+    const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
+    return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  });
 }
 const atWorkKey = (a: { sandboxes: string[][]; machine: string[] }) => `${a.sandboxes.map((x) => x.join('+')).join(',')};${a.machine.join('+')}`;
 /** w6993: the agents at work each machine was last sent with (broadcast), so a session's change re-sends only a moved one. */
@@ -3099,10 +3119,23 @@ function broadcast(e: ServerEvent) {
 bus.on('event', broadcast);
 // w6993: a session's change can move its machine's agents at work (a new worker's first turn starts, a turn ends with its
 // work over): its machine goes again at once when it moved, not on the next 5 s pass.
+// w7787: once per machine for the session changes of the last AT_WORK_COALESCE_MS, in one placement pass: a daemon's
+// reconnect saves every session it runs, and each save worked out the machine's agents at work again (atWork, live,
+// holdsItsPlace for each of its agents), a 4.5 s block at 20:35:34Z on 2026-12-02 (onMessage > emit > this listener).
+const AT_WORK_COALESCE_MS = 100;
+const atWorkDue = new Set<string>();
+const sendAtWorkMoved = () => {
+  const due = [...atWorkDue];
+  atWorkDue.clear();
+  const moved = agents.withPlacesOnce(() =>
+    agents.placeAgain.withClaimsMemo(() => due.flatMap((id) => store.machines.get(id) ?? []).filter((m) => atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m)))),
+  );
+  for (const m of moved) emit({ type: 'machine', machine: m });
+};
 bus.on('event', (e: ServerEvent) => {
   if (e.type !== 'session' || !e.session.machineId) return;
-  const m = store.machines.get(e.session.machineId);
-  if (m && atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m))) emit({ type: 'machine', machine: m });
+  if (!atWorkDue.size) setTimeout(sendAtWorkMoved, AT_WORK_COALESCE_MS).unref();
+  atWorkDue.add(e.session.machineId);
 });
 // A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {
@@ -3199,6 +3232,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   blockerWatch.close();
   masterBatch.close();
   ffuPostMerge.close();
+  batchReverts.close();
   testHistoryCi.close();
   gateTuning.close();
   agents.rollout.close();

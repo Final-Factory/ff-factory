@@ -117,3 +117,45 @@ export async function tailnetAddress(run: (cmd: string, args: string[], o: { tim
   const ip = r?.code === 0 ? r.stdout.trim().split(/\s+/)[0] : undefined;
   return ip && /^100\.(\d{1,3}\.){2}\d{1,3}$/.test(ip) ? ip : undefined;
 }
+
+/** The portal's own tailnet addresses, IPv4 and IPv6 (`tailscale ip`): every address its ssh may come from. */
+export async function tailnetAddresses(run: (cmd: string, args: string[], o: { timeoutMs: number }) => Promise<{ code: number | null; stdout: string }>): Promise<string[]> {
+  const r = await run('tailscale', ['ip'], { timeoutMs: 5000 }).catch(() => undefined);
+  if (r?.code !== 0) return [];
+  return r.stdout
+    .split(/\s+/)
+    .filter((a) => /^100\.(\d{1,3}\.){2}\d{1,3}$/.test(a) || /^fd7a:115c:a1e0:[0-9a-f:]+$/i.test(a));
+}
+
+/**
+ * w7722: the portal's ssh setting (app config `portalSsh`): which machines' ssh it never uses, so their audit says the key
+ * would be removed there. Unset: FFBox only, the portal VM's own host, which the VM's firewall keeps it from reaching
+ * (docs/portal-on-ffbox-host.md, "the VM cannot reach its host"). The mode is warn only until the enforce stage.
+ */
+export interface PortalSshConfig {
+  unused?: string[];
+}
+export const DEFAULT_PORTAL_SSH_UNUSED = ['ffbox'];
+
+/** Whether `v` is a valid portalSsh setting; a string is the reason it is not. */
+export function portalSshConfigError(v: unknown): string | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'portalSsh must be an object: { "unused": ["<machine id>", ...] }';
+  const keys = Object.keys(v);
+  const bad = keys.find((k) => k !== 'unused');
+  if (bad) return `portalSsh has no setting "${bad}" (only "unused")`;
+  const u = (v as PortalSshConfig).unused;
+  if (u !== undefined && (!Array.isArray(u) || u.some((x) => typeof x !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(x)))) return 'portalSsh.unused must be a list of machine ids';
+  return undefined;
+}
+
+/** Whether the portal never uses machine `id`'s ssh: listed unused, or it joined without ssh (w4674 noSsh). */
+export function portalSshUnused(c: PortalSshConfig | undefined, id: string, noSsh?: boolean): boolean {
+  const list = (c?.unused ?? DEFAULT_PORTAL_SSH_UNUSED).map((x) => x.toLowerCase());
+  return !!noSsh || list.includes(id.toLowerCase());
+}
+
+/** The ToDaemon portal_ssh message for a machine: the key's base64 (public), the addresses, warn mode, unused. */
+export function portalSshMessage(publicKey: string | undefined, addrs: string[], unused: boolean): { type: 'portal_ssh'; blob?: string; addrs: string[]; mode: 'warn'; unused?: boolean } {
+  const blob = publicKey?.trim().split(/\s+/)[1];
+  return { type: 'portal_ssh', ...(blob ? { blob } : {}), addrs, mode: 'warn', ...(unused ? { unused: true } : {}) };
+}

@@ -1921,3 +1921,25 @@ test('w1094: the backstop: a request still Blocked on CI that finished over 5 mi
     console.warn = warn;
   }
 });
+
+test('w7754: revertFailed unblocks a request blocked on its revert PR, so its worker resumes and reverts by hand; once per mark', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, o } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1' }, { id: 'w2' }]);
+  const a = await startedFor(env, 'w1');
+  await a.h.blocked_on!({ request: 'w1', prs: ['Final-Factory/FinalFactory#4600'], what: "FF Factory's revert PR #4600 merging" });
+  assert.equal(store.work.get('w1')!.status, 'blocked');
+  const say = { mark: 'batch revert PR #4600 of PR #1234 not merged', line: 'batch revert PR #4600 of PR #1234 not merged: it went red; revert PR #1234 by hand', text: 'FF Factory will not merge it, so revert PR #1234 by hand now.' };
+  assert.equal(o.revertFailed('w1', say), 'unblocked');
+  const w = store.work.get('w1')!;
+  assert.equal(w.status, 'active', w.log.slice(-2).join(' | '));
+  assert.match(w.log.at(-1)!, new RegExp(`its worker ${a.id} resumes`));
+  assert.ok(w.log.some((l) => l.includes(say.mark)));
+  assert.equal(w.notes?.at(-1)?.text, say.text);
+  assert.equal(o.revertFailed('w1', say), 'already');
+  // Not blocked: told as a post-merge revert is (a done one reopened).
+  store.work.get('w2')!.status = 'done';
+  assert.equal(o.revertFailed('w2', { ...say, mark: 'batch revert PR #4601 of PR #5 not merged' }), 'reopened');
+  assert.equal(o.revertFailed('w9', say), false);
+});
