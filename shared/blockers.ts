@@ -381,7 +381,7 @@ export interface BlockerFacts {
  * stuck: the blocker stalled or did not clear in time (the request is stalled with this reason). decide: the blocker
  * closed without delivering, so a person must say whether it is still wanted (the request waits on its requester).
  */
-export type BlockerVerdict = { state: 'open' | 'clear' | 'stuck' | 'decide'; why: string; incident?: GithubIncidentRef };
+export type BlockerVerdict = { state: 'open' | 'clear' | 'stuck' | 'decide'; why: string; incident?: GithubIncidentRef; ended?: true };
 
 /** w7760: a GitHub incident (githubstatus.com) on Actions or Webhooks: its id, name and link. */
 export type GithubIncidentRef = { id: string; name: string; url: string };
@@ -547,12 +547,14 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       const pushedAt = h?.headSeenAt === undefined ? undefined : b.head && !sameCommit(h.head, b.head) ? at : h.headSeenAt;
       if (h?.state === 'open' && c?.none && pushedAt !== undefined && f.now - pushedAt >= CI_NO_RUN_MS) {
         // w7760: GitHub's own incident on Actions or Webhooks explains the missing run: the wait holds while it is open, and
-        // for CI_NO_RUN_MS after it ends (a run created late still wakes it as soon as it appears). Unknown status: as before.
+        // for CI_NO_RUN_MS after it ends; a run that appears meanwhile is waited on as ever. Unknown status: as before. The
+        // hold ends at the ci gate's own limit (BLOCKER_STUCK_MS.ci, 6 h from the push), so a long incident still wakes it.
         const inc = f.github?.open[0];
         const sha = (b.head ?? h.head ?? '').slice(0, 7);
-        if (inc) return { state: 'open', why: `no CI run for ${prLabel(b.ref)}'s head ${sha} yet: GitHub reports "${inc.name}" (${inc.url}) open, so FF Factory keeps waiting and wakes its worker when a run appears, or ${CI_NO_RUN_MS / 60_000} min after the incident ends with still none`, incident: inc };
+        const capped = f.now - pushedAt >= BLOCKER_STUCK_MS.ci!;
+        if (inc && !capped) return { state: 'open', why: `no CI run for ${prLabel(b.ref)}'s head ${sha} yet: GitHub reports "${inc.name}" (${inc.url}) open, so FF Factory keeps waiting: a run that appears is waited on as ever, and with still none its worker is woken ${CI_NO_RUN_MS / 60_000} min after the incident ends`, incident: inc };
         const ended = f.github?.resolvedAt;
-        if (ended !== undefined && ended > pushedAt && f.now - ended < CI_NO_RUN_MS) return { state: 'open', why: `no CI run for ${prLabel(b.ref)}'s head ${sha} yet: GitHub's Actions/Webhooks incident ended at ${utc(new Date(ended).toISOString(), f.now)}; FF Factory waits ${CI_NO_RUN_MS / 60_000} min after it for a run` };
+        if (ended !== undefined && ended > pushedAt && f.now - ended < CI_NO_RUN_MS && !capped) return { state: 'open', why: `GitHub's Actions/Webhooks incident ended at ${utc(new Date(ended).toISOString(), f.now)}; with still no CI run for ${prLabel(b.ref)}'s head ${sha} ${CI_NO_RUN_MS / 60_000} min after that, its worker is woken`, ended: true };
         return { state: 'clear', why: `no CI run exists for ${prLabel(b.ref)}'s head ${(b.head ?? h.head ?? '').slice(0, 7)} ${Math.round((f.now - pushedAt) / 60_000)} min after it was pushed (${c.text}): check that your push reached it (gh pr view ${b.ref?.split('#')[1]} --json headRefOid), push, and wait again` };
       }
       const u = !c && b.ref ? f.ciUnreadable?.(b.ref) : undefined;

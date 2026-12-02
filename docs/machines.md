@@ -3118,8 +3118,8 @@ LothDesktop and Beast, not just when BEAST is full").
       against the hour lost. It needs the checks to be readable to tell "no run" from "unread" (the w829 15-minute
       clock still covers unreadable ones). While githubstatus.com reports an open Actions or Webhooks incident, this
       clear holds (w7760): the request's log names the incident and its link once, the head's CI reads back off to every
-      10 minutes, and the worker is woken when a run appears or 10 minutes after the incident ends; a status page that
-      cannot be read changes nothing ([orchestrators.md](orchestrators.md), the `ci:` wait, item 6). It is then placed again like any released worker: its own sandbox if it is
+      10 minutes; a run that appears is waited on as ever, and with still none the worker is woken 10 minutes after the
+      incident ends (6 hours from the push at most); a status page that cannot be read changes nothing ([orchestrators.md](orchestrators.md), the `ci:` wait, item 6). It is then placed again like any released worker: its own sandbox if it is
       still free, else another free one **on the same machine**, switched to its branch, so red CI gets it a sandbox to
       fix in. Never another machine: its conversation lives there (the Claude Code session file), and placement rules
       are not touched;

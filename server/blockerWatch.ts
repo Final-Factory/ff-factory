@@ -381,6 +381,8 @@ export class BlockerWatch {
       }
       const facts = this.facts(ci, pr, health);
       for (const [id, why] of this.oneWakePerPr(blocked, facts)) did.set(id, why);
+      // w7760: a request that left Blocked by any route forgets the incident its log named.
+      for (const id of this.incidentNoted.keys()) if (!blocked.some((w) => w.id === id)) this.incidentNoted.delete(id);
       for (const w of blocked) {
         // One request that throws does not hold up the others (w1094: a throw ended the whole look).
         try {
@@ -750,8 +752,9 @@ export class BlockerWatch {
   }
 
   /**
-   * w7760: a request held by a GitHub incident says so in its log, once per incident: its name and link. When the incident
-   * ends with the request still waiting, it says that too, once.
+   * w7760: a request held by a GitHub incident says so in its log, once per incident: its name and link (a line its log
+   * holds already, from before a portal restart, is not written again). When the incident ends with still no run, the hold
+   * after it says so once. A run that appears, or a gate that clears, writes nothing here: the gate's own words stand.
    */
   private noteIncident(w: WorkItem, gates: { g: WorkBlocker; v: BlockerVerdict }[]) {
     const v = gates.find((x) => x.v.incident)?.v;
@@ -759,13 +762,17 @@ export class BlockerWatch {
     if (v?.incident) {
       if (was === v.incident.id) return;
       this.incidentNoted.set(w.id, v.incident.id);
+      if (was === undefined && w.log.some((l) => l.includes('waiting on GitHub') && l.includes(v.incident!.url))) return;
       this.d.orchestrators.ledgerEdit?.(w.id, `waiting on GitHub: ${v.why} (w7760)`, () => undefined, true);
       return;
     }
-    if (was === undefined) return;
-    this.incidentNoted.delete(w.id);
-    // Said only while the wait still holds: a gate cleared now (a run appeared) says its own words when it wakes the worker.
-    if (gates.some((x) => x.g.kind === 'ci' && x.v.state === 'open')) this.d.orchestrators.ledgerEdit?.(w.id, `GitHub's incident is over; with still no CI run ${CI_NO_RUN_MS / 60_000} min after it ended, its worker is woken (w7760)`, () => undefined, true);
+    const e = gates.find((x) => x.v.ended)?.v;
+    if (e && was !== undefined && !was.startsWith('ended:')) {
+      this.incidentNoted.set(w.id, `ended:${was}`);
+      this.d.orchestrators.ledgerEdit?.(w.id, `${e.why} (w7760)`, () => undefined, true);
+      return;
+    }
+    if (!e) this.incidentNoted.delete(w.id);
   }
 
   /**

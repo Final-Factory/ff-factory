@@ -13,6 +13,11 @@
 export const GITHUB_STATUS_URL = 'https://www.githubstatus.com/api/v2/incidents/unresolved.json';
 /** How long one answer serves every wait (many gates, one read a minute at most). */
 export const STATUS_CACHE_MS = 60_000;
+/**
+ * How old the last good answer may be and still serve when a read fails: one failed read during an incident does not wake
+ * every held worker at once. Past it, unknown: fail open.
+ */
+export const STATUS_STALE_MS = 5 * 60_000;
 /** How long a read may take before it counts as unreachable (fail open). */
 export const STATUS_TIMEOUT_MS = 5_000;
 /** The components whose incidents stop GitHub creating workflow runs for a push. */
@@ -85,17 +90,30 @@ export class GithubStatus {
     const ttl = this.d.cacheMs ?? STATUS_CACHE_MS;
     if (this.last && now - this.last.at < ttl) return this.last;
     // A failed read is not tried again for the same span: an unreachable page costs one timeout a minute, not one per gate.
-    if (this.failedAt !== undefined && now - this.failedAt < ttl) return undefined;
+    if (this.failedAt !== undefined && now - this.failedAt < ttl) return this.stale(now);
     this.inFlight ??= this.fetchOnce().finally(() => (this.inFlight = undefined));
     return this.inFlight;
   }
 
   private async fetchOnce(): Promise<GithubStatusRead | undefined> {
     const get = this.d.fetch ?? ((url, init) => fetch(url, init));
+    const ms = this.d.timeoutMs ?? STATUS_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The signal ends the fetch; the race ends the wait even for a fetch that ignored it (the watch awaits this read).
+    const late = new Promise<never>((_, no) => {
+      timer = setTimeout(() => no(new Error(`no answer in ${ms} ms`)), ms + 500);
+      timer.unref?.();
+    });
     try {
-      const r = await get(GITHUB_STATUS_URL, { signal: AbortSignal.timeout(this.d.timeoutMs ?? STATUS_TIMEOUT_MS), headers: { accept: 'application/json' } });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const open = ciIncidentsIn(await r.json());
+      const body = await Promise.race([
+        (async () => {
+          const r = await get(GITHUB_STATUS_URL, { signal: AbortSignal.timeout(ms), headers: { accept: 'application/json' } });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })(),
+        late,
+      ]);
+      const open = ciIncidentsIn(body);
       if (!open) throw new Error('not an incidents list');
       const at = this.now();
       if ([...this.seenOpen].some((id) => !open.some((i) => i.id === id))) this.resolvedAt = at;
@@ -107,8 +125,14 @@ export class GithubStatus {
     } catch (e) {
       if (this.failedAt === undefined) console.warn(`github status: cannot read ${GITHUB_STATUS_URL} (${(e as Error).message}); CI waits wake as without it`);
       this.failedAt = this.now();
-      this.last = undefined;
-      return undefined;
+      return this.stale(this.failedAt);
+    } finally {
+      clearTimeout(timer);
     }
+  }
+
+  /** The last good answer while it is under STATUS_STALE_MS old, else undefined (fail open). */
+  private stale(now: number): GithubStatusRead | undefined {
+    return this.last && now - this.last.at < STATUS_STALE_MS ? this.last : undefined;
   }
 }

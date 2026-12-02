@@ -3,9 +3,9 @@
 // when a run appears or 10 minutes after the incident ends. With no incident, or the status page unreachable, as before.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { blockerVerdict, CI_NO_RUN_MS, type BlockerFacts } from '../shared/blockers.ts';
+import { BLOCKER_STUCK_MS, blockerVerdict, CI_NO_RUN_MS, type BlockerFacts } from '../shared/blockers.ts';
 import type { WorkBlocker } from '../shared/types.ts';
-import { ciIncidentsIn, GithubStatus, GITHUB_STATUS_URL, type GithubStatusRead } from './githubStatus.ts';
+import { ciIncidentsIn, GithubStatus, GITHUB_STATUS_URL, STATUS_STALE_MS, type GithubStatusRead } from './githubStatus.ts';
 import { BlockerWatch, INCIDENT_READ_MAX_MS } from './blockerWatch.ts';
 import { agentsRoom, putRequests, setupOnMachine, startedFor } from './orchestratorsTestKit.ts';
 
@@ -59,13 +59,17 @@ test('w7760: GithubStatus reads the unresolved incidents once a minute, fails op
   now += 31_000;
   body = { incidents: [COPILOT] };
   assert.deepEqual(await s.read(), { open: [], resolvedAt: now, at: now });
-  // Unreachable, or another shape: undefined (fail open), and not tried again within the minute.
+  // A failed read within 5 min of the last good one serves that answer (one blip does not wake every held worker).
+  const good = await s.read();
   now += 61_000;
   fail = new Error('The operation was aborted due to timeout');
+  assert.equal(await s.read(), good, 'a blip: the last good answer, 61 s old');
+  // Unreachable past STATUS_STALE_MS, or another shape: undefined (fail open), and not tried again within the minute.
+  now += STATUS_STALE_MS;
   assert.equal(await s.read(), undefined);
   now += 10_000;
   assert.equal(await s.read(), undefined);
-  assert.equal(urls.length, 3, 'a failed read is not repeated within the minute');
+  assert.equal(urls.length, 4, 'a failed read is not repeated within the minute');
   now += 61_000;
   fail = undefined;
   body = '<html>maintenance</html>';
@@ -92,6 +96,10 @@ test('w7760: the no-run verdict holds while an incident is open and for 10 minut
   // Ended 4 minutes ago: still waiting; ended 10 minutes ago: the worker is woken with today's words.
   assert.equal(blockerVerdict(gate, f({ open: [], resolvedAt: NOW - 4 * 60_000 })).state, 'open');
   assert.match(blockerVerdict(gate, f({ open: [], resolvedAt: NOW - CI_NO_RUN_MS })).why, /^no CI run exists for PR #1864's head c0ffee1 30 min after it was pushed/);
+  assert.equal(blockerVerdict(gate, f({ open: [], resolvedAt: NOW - 4 * 60_000 })).ended, true);
+  // The hold never outlasts the ci gate's own limit from the push (6 h): then the worker is woken as before.
+  const old: BlockerFacts = { ...f({ open: [INCIDENT] }), prHealth: () => ({ state: 'open', head: 'c0ffee1234', headSeenAt: NOW - BLOCKER_STUCK_MS.ci! }) };
+  assert.equal(blockerVerdict(gate, old).state, 'clear');
   // An incident that ended before the push changes nothing.
   assert.equal(blockerVerdict(gate, f({ open: [], resolvedAt: NOW - 50 * 60_000 })).state, 'clear');
   // No incident, or the status unknown (unreachable): exactly as before.
@@ -151,7 +159,7 @@ test('w7760: an open GitHub Actions incident holds the no-run wake, logs it once
   endedAt = s.clock;
   s.clock += 60_000;
   await watch.tick();
-  assert.ok(store.work.get('w1')!.log.some((l) => l.includes("GitHub's incident is over")));
+  assert.equal(store.work.get('w1')!.log.filter((l) => l.includes("GitHub's Actions/Webhooks incident ended at")).length, 1);
   let woke: string | undefined;
   for (let i = 0; i < 20 && !woke; i++) {
     s.clock += 60_000;
@@ -173,8 +181,44 @@ test('w7760: during an incident, a run that appears ends the no-run wait (the ga
     s.clock += 60_000;
     await watch.tick();
   }
-  const g = store.work.get('w1')!.blocked!;
-  assert.match(g.read?.text ?? '', /still running/, 'the run is read within the backed-off interval');
+  const w = store.work.get('w1')!;
+  assert.match(w.blocked!.read?.text ?? '', /still running/, 'the run is read within the backed-off interval');
+  assert.equal(w.status, 'blocked', 'it waits on the run, not woken');
+  assert.equal(w.log.filter((l) => l.includes('(w7760)')).length, 1, 'only the incident line: no "ended" line while it is open');
+});
+
+test('w7760: end to end with GithubStatus: the incident ends on the status page, the worker is woken 10 min later; a portal restart does not log it twice', async (t) => {
+  let body: unknown = { incidents: [ACTIONS] };
+  let clock = 0;
+  const gh = new GithubStatus({ now: () => clock, fetch: async () => ({ ok: true, status: 200, json: async () => body }) });
+  const { store, s, watch, o } = await gated(t, () => gh.read());
+  clock = s.clock;
+  const step = async (ms: number) => {
+    s.clock += ms;
+    clock = s.clock;
+    return (await watch.tick()).get('w1');
+  };
+  await step(0);
+  assert.equal(await step(11 * 60_000), undefined);
+  // A restart: a new watch (and status reader) over the same ledger writes no second line for the same incident.
+  const again = new BlockerWatch({ store, orchestrators: o, now: () => s.clock, githubStatus: () => gh.read(), ci: async (ref) => ({ done: false, text: `${ref} has no workflow runs yet`, none: true }), prHealth: async () => ({ state: 'open', head: 'c0ffee1234' }) });
+  s.clock += 60_000;
+  clock = s.clock;
+  assert.equal((await again.tick()).has('w1'), false);
+  assert.equal(store.work.get('w1')!.log.filter((l) => l.includes('waiting on GitHub')).length, 1);
+  body = { incidents: [] };
+  let woke: string | undefined;
+  const endedBy = s.clock + 2 * 60_000;
+  for (let i = 0; i < 25 && !woke; i++) woke = await step(60_000);
+  assert.match(woke ?? '', /^clear: no CI run exists for PR #1864/);
+  assert.ok(s.clock - endedBy >= CI_NO_RUN_MS - 60_000, `woken ${(s.clock - endedBy) / 60_000} min after the end`);
+});
+
+test('w7760: a status read that hangs past its timeout gives up (fail open) instead of holding the watch', async () => {
+  const s = new GithubStatus({ timeoutMs: 50, fetch: () => new Promise(() => undefined) });
+  const t0 = Date.now();
+  assert.equal(await s.read(), undefined);
+  assert.ok(Date.now() - t0 < 2_000, `${Date.now() - t0} ms`);
 });
 
 test('w7760: with no incident open, or the status page unreachable, the no-run wake comes at 10 min exactly as before', async (t) => {

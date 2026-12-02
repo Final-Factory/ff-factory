@@ -1365,10 +1365,11 @@ without one means it is off or failing, worth a person's look.
      `components.json` because it names the incident and its link; cached a minute, 5 s timeout, async fetch). While an
      incident on the Actions or Webhooks component is open, the gate stays Blocked, the request's log says once
      `waiting on GitHub: … "<incident name>" (<link>) open …`, and the CI reads of that head back off (2, 4, 8, then every
-     10 minutes, `INCIDENT_READ_MAX_MS`). The worker is woken when a run appears (the gate then waits on it as ever) or,
-     with still no run, 10 minutes after the portal saw the incident end (the log says when it ended). With no such incident,
-     and whenever the status page cannot be read or answers in another shape (fail open), the clear comes at 10 minutes as
-     before. The 2026-12-02 "Incident with Webhooks and Actions" (from 16:26Z) woke the workers on ffu#1534,
+     10 minutes, `INCIDENT_READ_MAX_MS`). A run that appears ends the hold and the gate waits on that run as ever; with
+     still no run, the log says when the portal saw the incident end and the worker is woken 10 minutes after that. The
+     hold never outlasts the ci gate's own 6-hour limit from the push. With no such incident, and when the status page
+     cannot be read or answers in another shape (fail open; the last good answer serves up to 5 minutes, so one failed read
+     does not wake every held worker at once), the clear comes at 10 minutes as before. The 2026-12-02 "Incident with Webhooks and Actions" (from 16:26Z) woke the workers on ffu#1534,
      ff-factory#1852, ff-factory#1864 and FinalFactory#4593 every 10 minutes before this.
   5. **Waiting on a deploy frees the sandbox and wakes the worker** (w890, lothsahn: "We should not wait for a worker waiting
      for a deploy ... once the deploy has happened, the worker can get rescheduled by the dispatcher"). `blocked_on` also
