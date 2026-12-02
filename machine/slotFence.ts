@@ -125,6 +125,8 @@ export interface SlotFenceWatchInput {
   lockStore?: boolean;
   /** The shared lock is warn or on: its folders are watched (or locked) by stage 2 already. */
   sharedLock?: boolean;
+  /** w5616: daemon.json `ffuSlotLease` is on: each ffu slot (`ffu-sandboxes/slot<N>`) is its holder's own, and the daemon writes the rest. */
+  ffuSlotLease?: boolean;
 }
 
 /**
@@ -152,7 +154,8 @@ export function slotFenceWatched(i: SlotFenceWatchInput): string[] {
  * slot's own spool folder (a valid sandbox name, w5616: testHistorySpool.ts testHistorySlotDir), not a spool file written
  * at the top (`*.json`), which stays logged; `home`: `workers` and `editors`, which hold only each slot's own agent home
  * (w7343, workerIsolation.ts workerHomeDir) and editor home (w5616, editorHome.ts), not the shared home entries beside
- * them (`.config`, `.unity-mcp`).
+ * them (`.config`, `.unity-mcp`); `ffu-sandboxes`, under daemon.json `ffuSlotLease` on: each `slot<N>`, its holder's own
+ * (w5616, machine/ffuSlots.ts), not the shared clone, slots.json or the lock, which only the daemon writes then.
  */
 export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string) => boolean {
   const root = path.resolve(i.root);
@@ -170,6 +173,8 @@ export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string
     if (t === path.join(root, 'claude')) return name === 'projects' || name === SLOT_HOMES_CHILD;
     if (t === path.join(root, 'home')) return name === WORKER_HOMES_CHILD || name === EDITOR_HOMES_CHILD;
     if (t === path.join(root, ROOT_SPOOL_DIR)) return testHistorySlotDir(root, name) !== undefined && !name.endsWith('.json');
+    // ffuSlots.ts FFU_SLOTS_DIR (not imported: that module starts git and the spawn thread).
+    if (i.ffuSlotLease && t === path.join(root, 'ffu-sandboxes')) return /^slot\d+$/.test(name);
     return false;
   };
 }
