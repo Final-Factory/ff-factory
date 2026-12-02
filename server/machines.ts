@@ -172,6 +172,13 @@ export const RESUME_DELAY_MS = { value: 3000 };
  */
 export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)/;
 
+/**
+ * w7656: the daemon's refusal of a start while its host guard grows the Dev Drive (machine/hostGuard.ts blockReason): a wait
+ * of a minute or two for the drive, queued again by the portal like an agent cap, so a check-in or a gate resume that fires
+ * during the grow resumes its worker once the drive is back instead of ending it in error.
+ */
+export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
+
 /** How long a turn the portal sent counts as mid-turn before its daemon reports it (w3597, MachineManager.starting). */
 const START_COUNT_MS = 2 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
@@ -417,6 +424,13 @@ export function parseSandboxRef(ref: string): { machine: string; sandbox: string
   const m = /^\s*([A-Za-z0-9][A-Za-z0-9-]*)\s*[/:]\s*([A-Za-z0-9][A-Za-z0-9 _.-]*?)\s*$/.exec(ref);
   return m ? { machine: m[1].toLowerCase(), sandbox: slugify(m[2]) } : undefined;
 }
+
+/**
+ * How long the portal waits for an update job's report over a daemon's link (w1596). w7646: 25 min before; the job now waits
+ * up to 40 min for a daemon still starting (scripts/worker/worker.ts UPDATE_WAIT) and as long again for one put back
+ * (linkJob.ts PUT_BACK.busyMs), so its own report, with its log, comes first.
+ */
+export const LINK_UPDATE_MS = 90 * 60_000;
 
 /** A session whose process runs on a machine; the daemon there runs the real AgentSession. */
 export class RemoteSession implements SessionHandle {
@@ -1696,7 +1710,7 @@ export class MachineManager {
     this.bundles.offer(id, b);
     const callId = randomUUID();
     const form = o.form ?? 'update';
-    const report = this.linkReports.wait(callId, id, o.timeoutMs ?? (o.flags?.moveToDevDrive ? 4 * 3_600_000 : 25 * 60_000), `its ${form} job`);
+    const report = this.linkReports.wait(callId, id, o.timeoutMs ?? (o.flags?.moveToDevDrive ? 4 * 3_600_000 : LINK_UPDATE_MS), `its ${form} job`);
     report.catch(() => undefined);
     // Longer than the daemon's own limits before it answers (the bundle's download, machine/selfUpdate.ts DOWNLOAD.totalMs,
     // then git), so its refusal arrives while this still waits (w1641: beast's came 16 s after a 5-minute wait).
@@ -3214,6 +3228,14 @@ export class MachineManager {
           const n = /already (\d+) agents/.exec(msg.error)?.[1] ?? '?';
           this.capRefused?.(id, msg.error);
           this.sessions.requeueRefused(msg.sessionId, m, `${n} agents mid-turn on ${id} by its daemon's count (it refused the start: ${msg.error})`);
+          return;
+        }
+        // w7656: refused while its machine grows its Dev Drive (an idle worker stopped for the grow, whose check-in fired
+        // meanwhile): the message waits for the machine, Blocked on it, and is tried again every CAP_REFUSED_HOLD_MS. Not
+        // worded as a room wait, so it does not move to another computer for a wait of a minute or two.
+        if (sent && DEV_DRIVE_GROW_REFUSAL.test(msg.error)) {
+          const { at: _a, ...m } = sent;
+          this.sessions.requeueRefused(msg.sessionId, m, `${id} is growing its Dev Drive (it refused the start: ${msg.error})`, Date.now(), 'machine');
           return;
         }
         // A refused start is not the agent doing something: its activity time stays (a refused resume made agents

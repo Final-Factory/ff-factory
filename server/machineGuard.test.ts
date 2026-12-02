@@ -12,7 +12,7 @@ import { MachineGuard, machineGuardConfig, runnerRestartScript, type MachineGuar
 import { HostHealthMonitor, type HostDeps } from './hostHealth.ts';
 import { Store } from './store.ts';
 import { SessionManager, type SessionHandle } from './sessions.ts';
-import { MachineManager, convertMachineRecord, guardSettingsOf } from './machines.ts';
+import { DEV_DRIVE_GROW_REFUSAL, MachineManager, convertMachineRecord, guardSettingsOf } from './machines.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import type { DeployOptions } from './machineDeploy.ts';
 import type { Config } from './config.ts';
@@ -544,14 +544,14 @@ test('w5906: an idle agent between turns with no check-in does not hold a pendin
   assert.ok(w.reports.includes('Dev Drive: grown'));
 });
 
-test('w5906: an agent mid-turn, waiting on a permission, mid-tool or with a pending check-in holds the grow, and no idle agent is stopped meanwhile', async () => {
+test('w5906: an agent mid-turn, waiting on a permission, mid-tool or with a timed run holds the grow, and no idle agent is stopped meanwhile', async () => {
   for (const [s, why] of [
     [{ id: 'a1', kind: 'worker', status: 'running', sandboxId: 'slot1' }, /slot1: running/],
     [{ id: 'a1', kind: 'worker', status: 'waiting_permission', sandboxId: 'slot1' }, /slot1: waiting_permission/],
     [{ id: 'a1', kind: 'worker', status: 'idle', sandboxId: 'slot1', activeTool: { id: 't', name: 'Bash', since: '2026-10-05T21:59:00Z' } }, /slot1: mid-tool, Bash/],
-    [{ id: 'a1', kind: 'worker', status: 'idle', sandboxId: 'slot1' }, /slot1: a check-in at 2026-10-05T22:20:00/],
+    [{ id: 'a1', kind: 'worker', status: 'idle', sandboxId: 'slot1' }, /slot1: a timed run/],
   ] as [Partial<SessionInfo>, RegExp][]) {
-    const { g, said, stopped, grows } = idleGrowWorld([s, { id: 'a2', kind: 'worker', status: 'idle', sandboxId: 'slot2' }], { holds: { a1: 'a check-in at 2026-10-05T22:20:00.000Z' } });
+    const { g, said, stopped, grows } = idleGrowWorld([s, { id: 'a2', kind: 'worker', status: 'idle', sandboxId: 'slot2' }], { holds: { a1: 'a timed run' } });
     await g.tick();
     await g.tick();
     assert.equal(grows(), 0, `${s.status} holds it`);
@@ -609,7 +609,7 @@ test('w5906: the "grow pending" reason is said again when its blockers change (l
   assert.equal(grows(), 1);
 });
 
-test("w5906: the daemon's own ports: an idle agent with a pending check-in or a timed run holds its sandbox; any other is stopped through its stop op", async (t) => {
+test("w5906, w7656: the daemon's own ports: an idle agent with a timed run holds its sandbox; any other, one with a pending check-in included, is stopped through its stop op and its check-in left alone", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-mguard-idle-'));
   const drive = path.join(tmp, 'V');
   fs.mkdirSync(drive);
@@ -634,13 +634,31 @@ test("w5906: the daemon's own ports: an idle agent with a pending check-in or a 
   inner.startGuard();
   const ports = (d.guard as unknown as { ports: MachineGuardPorts }).ports;
   assert.equal(ports.idleHold!('slot2'), undefined);
-  assert.equal(ports.idleHold!('slot4'), 'a check-in at 2026-11-26T05:30:00.000Z');
+  // w7656: lothlaptop, 2026-12-02 08:03:38Z, "agent1: a check-in at 2026-12-02T08:02:18.992Z" held a 98 to 137 GB grow ~8 min
+  assert.equal(ports.idleHold!('slot4'), undefined, 'a pending check-in no longer holds the grow (w7656)');
   assert.equal(ports.idleHold!('slot5'), 'a timed run');
   assert.equal(await ports.stopIdle!('slot2'), true, 'its host ended');
   assert.equal(free.stops, 1);
   assert.equal(checkIn.stops, 0);
   assert.equal(await ports.stopIdle!('slot2'), true, 'one already gone is not stopped again');
   assert.equal(free.stops, 1);
+  assert.equal(await ports.stopIdle!('slot4'), true, 'the one with a check-in is stopped too (w7656)');
+  assert.equal(checkIn.stops, 1);
+  assert.equal(inner.wakes.get('slot4'), Date.parse('2026-11-26T05:30:00Z'), 'and its check-in stays for the portal to fire');
+});
+
+test("w7656: a grow goes ahead with an idle agent whose only pending thing is a check-in; while it grows the guard refuses starts in the words the portal queues again", async () => {
+  // The daemon's idleHold after w7656 answers nothing for a check-in (the test above): here, as the guard sees it.
+  const { g, stopped, grows, logged } = idleGrowWorld([{ id: 'agent1-aaaa', kind: 'worker', status: 'idle', sandboxId: 'agent1' }]);
+  let during: string | undefined;
+  const fx = (g as unknown as { fx: MachineGuardEffects }).fx;
+  const run = fx.runHelper;
+  fx.runHelper = async (a) => ((during = g.blockReason('agent')), run(a));
+  await g.tick();
+  assert.deepEqual(stopped, ['agent1-aaaa'], logged.join('\n'));
+  assert.equal(grows(), 1, 'grown in the same look');
+  assert.match(during ?? '', DEV_DRIVE_GROW_REFUSAL, "a resume refused while it grows is queued again by the portal (server/w7656GrowCheckIn.test.ts)");
+  assert.equal(g.blockReason('agent'), undefined, 'and starts go again once it is grown');
 });
 
 test('w5916: listeners a Dev Drive grow ended while the machine is held are left for the hold to start on its lift', async () => {
