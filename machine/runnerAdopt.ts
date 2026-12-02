@@ -336,10 +336,15 @@ export interface RunnerAdoptDeps {
   fetchScript(githubToken: string | undefined): Promise<{ text?: string; error?: string }>;
   /** Runs the checked script: powershell.exe -File <script> <labels> -Name <name>, with `env` added to the daemon's (no shell). */
   runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string }>;
-  /** schtasks /run /tn <name>, and /delete when a failed run must not leave a task pointing at a removed folder. */
-  task(verb: 'query' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
+  /**
+   * schtasks: list every task (/query /fo csv /nh, `name` unused), /run /tn <name>, and /delete when a failed run must not
+   * leave a task it made pointing at a removed folder.
+   */
+  task(verb: 'list' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
   /** Whether a runner listener runs from this folder now. */
   listening(dir: string): Promise<boolean>;
+  /** The folder of every runner listener running now (benchRunners.ts runnerCensus); throws when the processes cannot be read. */
+  listenerRoots(): Promise<string[]>;
   /** <root>\tools\python when its stamp checks (agentPython.ts pinnedAgentPythonReady), else the reason it is left out. */
   python(): { dir?: string; why: string };
   log(line: string): void;
@@ -347,6 +352,34 @@ export interface RunnerAdoptDeps {
   now?(): number;
   /** Tests only: the SHA-256 the fetched installer must have in place of ADOPT_SCRIPT.sha256 (the daemon never sets it). */
   expectSha?: string;
+}
+
+/**
+ * Whether schtasks /query /fo csv /nh lists a task <name> in the root folder ("\\<name>" as the first field). A listing that
+ * has no task row at all is no answer (listed: false), so a failed or empty query never reads as "no such task".
+ */
+export function taskListed(out: string, name: string): { listed: boolean; there: boolean } {
+  const rows = out.split(/\r?\n/).map((l) => l.trim().toLowerCase()).filter((l) => l.startsWith('"\\'));
+  return { listed: rows.length > 0, there: rows.some((l) => l.startsWith(`"\\${name.toLowerCase()}",`)) };
+}
+
+/** Whether `p` is `dir` or inside it, compared as Windows paths (either slash, any case). */
+function isInside(p: string, dir: string): boolean {
+  const norm = (x: string) => x.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase();
+  const a = norm(p);
+  const b = norm(dir);
+  return a === b || a.startsWith(`${b}/`);
+}
+
+/** Whether the runner listening from `root` is <name>: its folder is named so, or its .runner's agentName is <name>. */
+export function runsAs(root: string, name: string): boolean {
+  if (path.basename(root.replace(/[\\/]+$/, '')).toLowerCase() === name) return true;
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(root, '.runner'), 'utf8').replace(/^\uFEFF/, '')) as { agentName?: unknown };
+    return typeof j.agentName === 'string' && j.agentName.toLowerCase() === name;
+  } catch {
+    return false;
+  }
 }
 
 /** The daemon's one adoption at a time. */
@@ -405,10 +438,24 @@ export class RunnerAdopt {
           : `${target} exists already and no runner listens there: refused, nothing was changed`,
       };
     }
+    // A runner of that name listening from any folder (installed by hand somewhere else): a copy would be a second listener
+    // with the same credentials (review of #1839). Refused, nothing changed; so is a census that cannot be read.
+    let roots: string[];
+    try {
+      roots = await d.listenerRoots();
+    } catch (e) {
+      return refuse(`the running runners could not be listed (${(e as Error).message.slice(0, 200)}): refused, nothing was changed`);
+    }
+    const runs = roots.find((r) => runsAs(r, name));
+    if (runs && isInside(runs, sandboxes)) return refuse(`a runner ${name} listens in ${runs}: end it first (it would take jobs beside the copy); nothing was changed`);
+    if (runs) return { ok: false, state: 'already', text: `a runner ${name} listens from ${runs} already: refused, nothing was changed` };
     // A task of that name starts some runner already (installed by hand, from another folder): the installer's schtasks
-    // /create /f would replace it, and a failed run's undo would delete it (review of #1839). Refused, nothing changed.
-    const query = await d.task('query', name);
-    if (query.code === 0) return { ok: false, state: 'already', text: `a scheduled task ${name} exists already (it starts a runner from another folder): refused, nothing was changed` };
+    // /create /f would replace it, and a failed run's undo would delete it (review of #1839). Only a listing that came back
+    // with tasks in it says there is none; anything else is refused, nothing changed.
+    const listed = await d.task('list', name);
+    const t = taskListed(listed.out, name);
+    if (listed.code !== 0 || !t.listed) return refuse(`the scheduled tasks could not be listed (schtasks exit ${listed.code}), so whether a task ${name} exists is unknown: refused, nothing was changed`);
+    if (t.there) return { ok: false, state: 'already', text: `a scheduled task ${name} exists already (it starts a runner from another folder): refused, nothing was changed` };
     const sources = findSources(sandboxes, name, f).filter((s) => plainChain(sandboxes, s, f));
     if (sources.length === 0) return refuse(`no registered ${name} in ${sandboxes}\\**\\ffu-runners\\${name} (a link or junction on the way is not followed)`);
     if (sources.length > 1) return refuse(`${sources.length} folders hold a ${name} (${sources.join(', ')}); one must be removed first`);
@@ -430,6 +477,7 @@ export class RunnerAdopt {
     fs.mkdirSync(home, { recursive: true });
     fs.mkdirSync(target); // not recursive: a folder made since the look above is never written into
     let taskMade = false;
+    let started = false;
     const undo = async (text: string): Promise<AdoptResult> => {
       fs.rmSync(target, { recursive: true, force: true });
       if (taskMade) await d.task('delete', name);
@@ -449,7 +497,7 @@ export class RunnerAdopt {
         TEMP: tmp,
         TMP: tmp,
       };
-      taskMade = true; // no task of this name existed before (queried above), so one there now is this run's
+      taskMade = true; // the listing above had no task of this name, so one there now is this run's
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
       const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
       if (ran.code !== 0 || !/^OK: /m.test(ran.out)) return await undo(`the installer failed (exit ${ran.code}): ${tail}`);
@@ -466,8 +514,9 @@ export class RunnerAdopt {
       const outside = envOutsideRoot(text, d.root);
       if (outside) return await undo(outside);
       fs.writeFileSync(envFile, text);
-      const started = await d.task('run', name);
-      if (started.code !== 0) return await undo(`schtasks /run ${name} failed (${started.code}): ${started.out.trim().slice(0, 200)}`);
+      const run = await d.task('run', name);
+      if (run.code !== 0) return await undo(`schtasks /run ${name} failed (${run.code}): ${run.out.trim().slice(0, 200)}`);
+      started = true; // from here on the runner may be running: nothing is removed or deleted any more
       const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
       const now = d.now ?? Date.now;
       const until = now() + LISTEN_WAIT_MS;
@@ -483,12 +532,22 @@ export class RunnerAdopt {
       }
       return { ok: true, state: 'adopted', text: `${did}; it listens now${this.dropSource(source, name, f)}` };
     } catch (e) {
-      return await undo(`failed: ${(e as Error).message}`);
+      const msg = (e as Error).message;
+      if (started) return { ok: false, state: 'failed', text: `${name}'s task started from ${target}, then: ${msg}; the folder and the task are kept, and the registration stays in ${source}` };
+      return await undo(`failed: ${msg}`);
     }
   }
 
   /** Deletes the registration files in the worker's folder once the copy runs (re-read and re-checked first); what it says. */
   private dropSource(source: string, name: string, f: AdoptFs): string {
+    try {
+      return this.dropSourceOnce(source, name, f);
+    } catch (e) {
+      return `; the files in ${source} were left (${(e as Error).message.slice(0, 200)})`;
+    }
+  }
+
+  private dropSourceOnce(source: string, name: string, f: AdoptFs): string {
     // The folder is re-checked as it is now: a junction put in its place since would turn the delete onto another folder.
     const sandboxes = path.join(this.d.root, 'sandboxes');
     let real = '';
@@ -555,12 +614,15 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
     },
     async task(verb, name) {
-      const args = verb === 'query' ? ['/query', '/tn', name] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
+      const args = verb === 'list' ? ['/query', '/fo', 'csv', '/nh'] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
       const r = await runAsync(schtasks, args, { timeoutMs: 30_000 });
       return { code: r.code, out: `${r.stdout}${r.stderr}` };
     },
     async listening(dir) {
       return runnerCensus(await o.procs()).listeners.some((l) => sameRoot(l.root, dir, 'win32'));
+    },
+    async listenerRoots() {
+      return runnerCensus(await o.procs()).listeners.map((l) => l.root);
     },
     python() {
       const r = pinnedAgentPythonReady(o.root);

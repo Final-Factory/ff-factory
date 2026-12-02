@@ -15,6 +15,8 @@ import {
   readRegistrationFiles,
   registrationProblem,
   runnerAdoptMsgProblem,
+  runsAs,
+  taskListed,
   type RunnerAdoptDeps,
 } from './runnerAdopt.ts';
 
@@ -156,7 +158,23 @@ const SCRIPT = '# the installer\r\n';
 const sha = (t: string) => createHash('sha256').update(Buffer.from(t, 'utf8')).digest('hex');
 
 /** Fake hands: the "script" writes .path and .env into the target as the real one does; calls are recorded. */
-function fakeDeps(root: string, o: Partial<RunnerAdoptDeps> & { listenAfter?: number; scriptCode?: number; listeningIn?: string[]; taskThere?: boolean } = {}) {
+type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots'> & {
+  listenAfter?: number;
+  scriptCode?: number;
+  listeningIn?: string[];
+  taskThere?: boolean;
+  /** schtasks' listing: its exit code and output, instead of the usual list. */
+  taskList?: { code: number; out: string };
+  /** More listener folders for the census (listeningIn's are in it too); 'throw' when the processes cannot be read. */
+  roots?: string[] | 'throw';
+  /** listening() throws from this look on (0-based), as a census error after the task started. */
+  listeningThrowsAt?: number;
+};
+
+/** schtasks /query /fo csv /nh as Windows prints it: a blank line, then one row per task and trigger. */
+const TASKS = ['', '"\\FF Factory daemon","N/A","Running"', '"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag","N/A","Ready"', ''].join('\r\n');
+
+function fakeDeps(root: string, o: FakeOpts = {}) {
   const calls: string[] = [];
   let looks = 0;
   const d: RunnerAdoptDeps = {
@@ -177,13 +195,18 @@ function fakeDeps(root: string, o: Partial<RunnerAdoptDeps> & { listenAfter?: nu
     },
     task: async (verb, name) => {
       calls.push(`task ${verb} ${name}`);
-      if (verb === 'query') return o.taskThere ? { code: 0, out: `${name}  Ready` } : { code: 1, out: 'ERROR: The system cannot find the file specified.' };
+      if (verb === 'list') return o.taskList ?? { code: 0, out: o.taskThere ? `${TASKS}"\\${name.toUpperCase()}","N/A","Ready"\r\n` : TASKS };
       return { code: 0, out: '' };
     },
     listening: async (dir) => {
       if ((o.listeningIn ?? []).includes(dir)) return true;
       if (!dir.startsWith(path.join(root, 'ffu-runners'))) return false;
+      if (o.listeningThrowsAt !== undefined && looks >= o.listeningThrowsAt) throw new Error('process census failed');
       return o.listenAfter !== undefined && looks++ >= o.listenAfter;
+    },
+    listenerRoots: async () => {
+      if (o.roots === 'throw') throw new Error('Get-CimInstance failed');
+      return [...(o.listeningIn ?? []), ...(o.roots ?? [])].map((r) => r.replaceAll('\\', '/'));
     },
     python: () => ({ dir: path.join(root, 'tools', 'python'), why: 'stamped' }),
     log: (l) => calls.push(`log ${l}`),
@@ -202,7 +225,7 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      [`task query ${NAME}`, 'fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
+      [`task list ${NAME}`, 'fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
     );
     assert.deepEqual(fs.readdirSync(target).sort(), ['.credentials', '.credentials_rsaparams', '.env', '.path', '.runner']);
     assert.deepEqual(fs.readFileSync(path.join(target, '.credentials_rsaparams')), DPAPI);
@@ -273,7 +296,7 @@ test('no listener after the wait keeps the new folder and the source registratio
 test('refusals: no profile, a listener in the source, a target nobody runs, no registration, a bad registration', async () => {
   const { root, source, target } = makeRoot();
   try {
-    const run = async (o: Parameters<typeof fakeDeps>[1]) => {
+    const run = async (o: FakeOpts) => {
       const { d, calls } = fakeDeps(root, o);
       const r = await new RunnerAdopt(d).adopt(NAME, 'w');
       assert.ok(!calls.some((c) => c.startsWith('fetch') || c.startsWith('run ')), r.text);
@@ -283,7 +306,9 @@ test('refusals: no profile, a listener in the source, a target nobody runs, no r
     assert.equal(RunnerAdopt.offered('beast'), false);
     assert.equal(RunnerAdopt.offered('lothlaptop'), true);
     assert.equal(RunnerAdopt.offered('constructor'), false);
-    assert.match((await run({ listeningIn: [source] })).text, /listens in/);
+    const inSource = await run({ listeningIn: [source] });
+    assert.equal(inSource.state, 'refused');
+    assert.match(inSource.text, /listens in .*end it first/);
     const bad = await new RunnerAdopt(fakeDeps(root).d).adopt('ffu-x;calc', 'w');
     assert.equal(bad.state, 'refused');
 
@@ -349,10 +374,83 @@ test("a scheduled task of the runner's name that exists already (a runner from a
     assert.equal(r.ok, false);
     assert.equal(r.state, 'already');
     assert.match(r.text, /scheduled task ffu-lothlaptop-1 exists already .*: refused, nothing was changed/);
-    assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [`task query ${NAME}`], 'no fetch, no installer, no delete');
+    assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [`task list ${NAME}`], 'no fetch, no installer, no delete');
     assert.equal(fs.existsSync(target), false);
     assert.deepEqual(snapshot(source), before);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a runner of that name listening from a third folder (by folder name or by its .runner) is refused before anything is made', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const before = snapshot(source);
+    const byName = path.join(root, 'elsewhere', NAME);
+    const byRunner = path.join(root, 'elsewhere', 'actions-runner');
+    fs.mkdirSync(byRunner, { recursive: true });
+    fs.writeFileSync(path.join(byRunner, '.runner'), runnerJson()); // with the BOM the runner writes
+    const other = path.join(root, 'elsewhere', 'ffu-other');
+    for (const r of [byName, byRunner]) {
+      const { d, calls } = fakeDeps(root, { roots: [other, r] });
+      const res = await new RunnerAdopt(d).adopt(NAME, 'w', 'vault-token');
+      assert.equal(res.ok, false);
+      assert.equal(res.state, 'already', res.text);
+      assert.match(res.text, /listens from .*elsewhere.* already: refused, nothing was changed/);
+      assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [], 'no task call, no fetch, no installer');
+    }
+    assert.equal(fs.existsSync(target), false);
+    assert.deepEqual(snapshot(source), before);
+    assert.equal(runsAs(other, NAME), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a census or a task listing that cannot be read refuses (fails closed), nothing made', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const cases: FakeOpts[] = [
+      { roots: 'throw' },
+      { taskList: { code: 1, out: 'ERROR: Access is denied.' } },
+      { taskList: { code: -1, out: 'timed out' } },
+      { taskList: { code: 0, out: '' } },
+      { taskList: { code: 0, out: 'INFO: There are no scheduled tasks presently available at your access level.' } },
+    ];
+    for (const o of cases) {
+      const { d, calls } = fakeDeps(root, o);
+      const r = await new RunnerAdopt(d).adopt(NAME, 'w', 'vault-token');
+      assert.equal(r.state, 'refused', JSON.stringify(o));
+      assert.match(r.text, /could not be listed.*refused, nothing was changed/);
+      assert.ok(!calls.some((c) => c.startsWith('fetch') || c.startsWith('run ') || c.startsWith('task run') || c.startsWith('task delete')), r.text);
+      assert.equal(fs.existsSync(target), false);
+    }
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an error after the task started keeps the folder and the task (no undo once a runner may run)', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { listeningThrowsAt: 0 });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w', 'vault-token');
+    assert.equal(r.state, 'failed');
+    assert.match(r.text, /started .*process census failed; the folder and the task are kept/);
+    assert.ok(calls.includes(`task run ${NAME}`));
+    assert.ok(!calls.includes(`task delete ${NAME}`));
+    assert.ok(fs.existsSync(path.join(target, '.runner')));
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('taskListed reads schtasks CSV rows, any case, and calls an empty listing no answer', () => {
+  assert.deepEqual(taskListed(`${TASKS}"\\Ffu-Lothlaptop-1","N/A","Ready"`, NAME), { listed: true, there: true });
+  assert.deepEqual(taskListed(TASKS, NAME), { listed: true, there: false });
+  assert.deepEqual(taskListed(`${TASKS}"\\${NAME}-old","N/A","Ready"`, NAME), { listed: true, there: false });
+  assert.deepEqual(taskListed(`${TASKS}"\\sub\\${NAME}","N/A","Ready"`, NAME), { listed: true, there: false });
+  assert.deepEqual(taskListed('', NAME), { listed: false, there: false });
 });

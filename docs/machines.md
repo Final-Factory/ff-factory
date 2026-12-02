@@ -789,8 +789,12 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   refuses it first, before any search, with state `already` and a word on whether a runner listens there: nothing is
   read beyond that, written, deleted, stopped or started (lothsahn installed LothLaptop's two by hand on 2026-12-02, and
   they run jobs; an adopt must never touch a runner that is installed already). A scheduled task named `<name>` that
-  exists already (a runner started from another folder) is refused the same way (`schtasks /query`): the installer's
-  `schtasks /create /f` would replace it, and a failed run's clean-up would delete it.
+  exists already (a runner started from another folder) is refused the same way: the installer's `schtasks /create /f`
+  would replace it, and a failed run's clean-up would delete it. So is a runner of that name listening from any other
+  folder (the runner census, by folder name or by its `.runner`'s `agentName`): a copy would be a second listener on the
+  same registration. A listener in a sandbox is refused as `refused` ("end it first"). Both checks fail closed: a census
+  that cannot be read, or a `schtasks /query /fo csv /nh` that exits non-zero or lists no task at all, refuses with
+  nothing changed, so only a listing that came back without `\<name>` counts as "no such task".
 - **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
   - be a plain file with no other hard link, at most 64 KB;
   - carry only the fields a registration has;
@@ -830,12 +834,16 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     asked again.
   - If the task starts but no listener comes up, it keeps both. Asking again then answers `already` and changes
     nothing; once the runner listens, the worker deletes its own copy of the registration.
+  - Once `schtasks /run` has succeeded nothing is removed or deleted any more: an error after it (the census, the
+    clean-up of the worker's copy) answers `failed` and keeps the folder, the task and the source registration.
 - **Known gaps.**
   - The runner starts 2 minutes after the user's logon, not at boot: the task runs with the user's interactive token
     (`schtasks /it`), which exists only once they log on. A root that attaches later than that misses the start, until
     the next logon or a `schtasks /run`.
   - `runnerStart.ts` finds no Startup entry for an adopted runner and says so once in the daemon log (`no logon start
     entry found`); it changes nothing.
+  - The task runs at priority 7. `runnerPriority.ts` enforces Normal only on LothDesktop; on LothLaptop it is in `warn`
+    mode and logs the 7 once, changing nothing.
 - **Who calls it.** Lothsahn's or Ben's own orchestrator, through `ops_worker` action `ffu_runner_adopt` with `machine`,
   `runner` and one of that person's own open requests in `work_ids` (docs/ops-worker.md). One adoption runs at a time,
   and it may take up to 25 min on a first install (the toolchain download).
