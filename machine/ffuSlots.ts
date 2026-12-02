@@ -1335,7 +1335,7 @@ export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number)
         const me = lineOf(d, readSlotState(d.root)).find((w) => w.session === d.session);
         if (me && d.now() - (Date.parse(me.since) || d.now()) >= FFU_MOVE_AFTER_MS) {
           toldMove = true;
-          d.say(`ffu-slot: you have waited ${Math.round((d.now() - Date.parse(me.since)) / 60_000)} min in line here; FF Factory can move you to a computer with a free ffu slot, but only while you are between turns. Commit and push your branch, then run this wait in the background (or end your turn with a wake_me check-in): your place in line here is kept meanwhile (w7581)\n`);
+          d.say(`ffu-slot: you have waited ${Math.round((d.now() - Date.parse(me.since)) / 60_000)} min in line here; FF Factory can move you to a computer with a free ffu slot, but only while you are between turns. Commit and push your branch, start this wait again in the background and end your turn (or end your turn with a wake_me check-in instead): your place in line here is kept meanwhile (w7581)\n`);
         }
       }
       d.sleep(WAIT_POLL_MS);

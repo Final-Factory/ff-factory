@@ -140,8 +140,8 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuMoveOffers, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
-import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
+import { cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
 import { BUILD_PLAN_DOC, BuildPlans, NOT_RELEASE, type BuildPlan, type SeatResult } from './buildPlans.ts';
@@ -6337,36 +6337,22 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** w7581: when each waiting worker was last offered a move (session to ms), so the dispatcher is told once per FFU_MOVE_AFTER_MS. */
   private readonly ffuMoveTold = new Map<string, number>();
 
-  /**
-   * w7581: offer the dispatcher the move of a worker that has waited FFU_MOVE_AFTER_MS or more in an ffu slot line while another
-   * computer with room has a slot to take (shared/capacity.ts ffuMoveOffers, from each daemon's slot report). The move itself is
-   * stop_agent move_to (moveWorker): it saves and pushes the worker's work, hands its requests back Queued for the computer named,
-   * and a new session goes on there; it never touches a slot holder (an offer holds none). Only a worker between turns is offered
-   * (moveWorker refuses one mid-turn); one still waiting is offered again after FFU_MOVE_AFTER_MS.
-   */
+  /** w7581: offer the dispatcher the move of a long ffu slot waiter to a computer with a free slot (server/ffuMove.ts). */
   ffuMovePass(now: number): string[] {
-    const places = this.placesNow();
-    const offers = ffuMoveOffers(
-      places.map((p) => ({ id: p.id, online: p.online, room: hasRoom(p), ...(p.ffuSlotFree ? { ffuSlotFree: true } : {}), ...(this.machines.statsOf(p.id)?.ffuSlots ? { report: this.machines.statsOf(p.id)!.ffuSlots } : {}) })),
+    return ffuMovePass(
+      {
+        places: this.placesNow(),
+        statsOf: (id) => this.machines.statsOf(id),
+        session: (id) => this.sessions.sessions.get(id)?.info,
+        openWork: (info) => this.openWorkOf(info),
+        told: this.ffuMoveTold,
+        report: (text) => {
+          console.log(text);
+          this.machines.report?.(text);
+        },
+      },
       now,
     );
-    for (const sid of [...this.ffuMoveTold.keys()]) if (!offers.some((o) => o.session === sid)) this.ffuMoveTold.delete(sid);
-    const told: string[] = [];
-    for (const o of offers) {
-      if (now - (this.ffuMoveTold.get(o.session) ?? -Infinity) < FFU_MOVE_AFTER_MS) continue;
-      const info = this.sessions.sessions.get(o.session)?.info;
-      if (!info || info.kind !== 'worker' || !info.machineId || !info.machineSandbox || placeId(info.machineId) !== placeId(o.from)) continue;
-      if (isMidTurn(info) || info.pendingPermissions.length) continue;
-      const reqs = this.openWorkOf(info);
-      if (!reqs.length) continue;
-      this.ffuMoveTold.set(o.session, now);
-      const mins = Math.round((now - Date.parse(o.since)) / 60_000);
-      const text = `[machines] ffu move offer (w7581): worker ${o.session} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => `${w.id} "${w.title.slice(0, 60)}"`).join(', ')}) has waited ${mins} min in line for an ffu build slot there and holds none, while ${o.to.join(', ')} ${o.to.length === 1 ? 'has' : 'have'} one to take. stop_agent ${o.session} with move_to "${o.to[0]}" moves it: its work is saved and pushed on its branch${o.branch ? ` (${o.branch})` : ''}, its requests are Queued for ${o.to[0]}, and a new worker there takes a slot at once. Leave it if its work must stay on ${info.machineId}.`;
-      console.log(text);
-      this.machines.report?.(text);
-      told.push(o.session);
-    }
-    return told;
   }
 
   /**
