@@ -1137,17 +1137,32 @@ export class OpsWorker {
    * person's own open requests. Answers the machine id and who asked (logged by the daemon); the portal sends the daemon
    * nothing else, no path and no arguments.
    */
-  steamStartCheck(caller: SessionInfo | undefined, o: { machine: string; workId: string }): { machine: string; why: string } {
+  steamStartCheck(caller: SessionInfo | undefined, o: { machine: string; workId: string }, op = { name: 'steam_start', runs: 'a Steam start' }): { machine: string; why: string } {
     const person = opsAllowedOrchestrator(caller);
     if (!person || !caller) throw new Error(OPS_REFUSED);
     const id = o.workId.trim().toLowerCase();
     if (!/^w\d+$/.test(id)) throw new Error(`work_id: a request id like "w847", not "${o.workId}"`);
     const own = this.d.ownRequestProblem ? this.d.ownRequestProblem(id, person.userId) : 'this portal does not link ops jobs to requests';
-    if (own) throw new Error(`work_id: ${own} (a Steam start runs for an open request of ${person.displayName}'s own, which is their approval of it)`);
+    if (own) throw new Error(`work_id: ${own} (${op.runs} runs for an open request of ${person.displayName}'s own, which is their approval of it)`);
     const m = this.d.machine?.(o.machine.trim().toLowerCase());
     if (!m) throw new Error(`machine: no machine "${o.machine}"`);
-    if (m.platform && m.platform !== 'win32') throw new Error(`machine: ${m.id} is not a Windows PC; steam_start is a Windows daemon operation`);
+    if (m.platform && m.platform !== 'win32') throw new Error(`machine: ${m.id} is not a Windows PC; ${op.name} is a Windows daemon operation`);
     return { machine: m.id, why: `${person.displayName}'s orchestrator for ${id}` };
+  }
+
+  /**
+   * w7650: the checks of ops_worker ffu_runner_adopt (finish the install of an ffu runner a worker registered, at the
+   * daemon's integrity, machine/runnerAdopt.ts), on steam_start's footing: Lothsahn's or Ben's own orchestrator, for one of
+   * that person's own open requests, a Windows machine, and a runner name and nothing else. Answers the machine, the name,
+   * who asked (logged by the daemon) and whose vault GitHub token may read the pinned installer.
+   */
+  runnerAdoptCheck(caller: SessionInfo | undefined, o: { machine: string; workId: string; runner: string }): { machine: string; runner: string; why: string; userId: string } {
+    const person = opsAllowedOrchestrator(caller);
+    if (!person || !caller) throw new Error(OPS_REFUSED);
+    const runner = o.runner.trim();
+    if (!/^ffu-[a-z0-9-]{1,40}$/.test(runner)) throw new Error(`runner: an ffu runner's name (ffu-[a-z0-9-]+, up to 44 characters), not "${o.runner.slice(0, 60)}"`);
+    const s = this.steamStartCheck(caller, { machine: o.machine, workId: o.workId }, { name: 'ffu_runner_adopt', runs: 'a runner adoption' });
+    return { machine: s.machine, runner, why: s.why, userId: person.userId };
   }
 
   /**
