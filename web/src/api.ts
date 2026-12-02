@@ -1,5 +1,5 @@
 import { SOCKET_PING_MS } from '../../shared/types';
-import { SOCKET_CONNECT_TIMEOUT_MS, socketBackoffMs, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
+import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
 import type {
   Report,
   ReportHit,
@@ -362,6 +362,8 @@ export function connectSocket(h: SocketHandlers): () => void {
   let attempt = 0;
   let everOpened = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** When the wait in `timer` (retryLater) ends; 0 while no wait is pending (w7668, review note 1). */
+  let retryAt = 0;
   /** When the open socket last delivered anything. */
   let heard = 0;
   /** When the attempt in `ws` started, and whether it has opened. */
@@ -382,6 +384,15 @@ export function connectSocket(h: SocketHandlers): () => void {
   let lostAt = 0;
   /** Attempts that failed since the page last had an open socket (w5318: the log then says how hard it tried). */
   let tries = 0;
+  /**
+   * w7668: attempts in a row that timed out (still connecting past their timeout): the portal is up but slow. Each one
+   * gives the next attempt longer to open (socketConnectTimeoutMs) and waits longer before it (socketBackoffMs), so a
+   * stalled portal is not handed a new socket, and a new whole-state build, every 10 s by every page.
+   */
+  let slow = 0;
+  /** This attempt's own timeout, and the spare's (w7668). */
+  let connectMs = SOCKET_CONNECT_TIMEOUT_MS;
+  let spareMaxMs = SOCKET_SPARE_MAX_MS;
 
   const base = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`;
   const url = () => {
@@ -402,17 +413,20 @@ export function connectSocket(h: SocketHandlers): () => void {
 
   const retryLater = () => {
     clearTimeout(timer);
-    const delay = socketBackoffMs(attempt, Math.random());
+    const delay = socketBackoffMs(attempt, Math.random(), slow);
     attempt++;
+    retryAt = Date.now() + delay;
     timer = setTimeout(open, delay);
   };
 
   const open = () => {
     if (stopped) return;
     clearTimeout(timer);
+    retryAt = 0;
     h.onStatus('connecting');
     opened = false;
     startedAt = Date.now();
+    connectMs = socketConnectTimeoutMs(slow, Math.random());
     const sock = new WebSocket(url());
     ws = sock;
     // w6336: this attempt's phases (performance.now()), told to the server once its first state is on screen.
@@ -424,7 +438,7 @@ export function connectSocket(h: SocketHandlers): () => void {
     // A hung attempt (w5318: a failing Funnel takes the connection and never answers) fires no close for minutes.
     const hung = setTimeout(() => {
       if (ws === sock && sock.readyState === WebSocket.CONNECTING) abandon('timeout', false);
-    }, SOCKET_CONNECT_TIMEOUT_MS);
+    }, connectMs);
     sock.onopen = () => {
       clearTimeout(hung);
       if (sock === spare) {
@@ -443,6 +457,7 @@ export function connectSocket(h: SocketHandlers): () => void {
       openEpoch = Date.now();
       attempt = 0;
       tries = 0;
+      slow = 0;
       heard = Date.now();
       h.onStatus('open');
       if (everOpened) h.onReconnect();
@@ -469,8 +484,15 @@ export function connectSocket(h: SocketHandlers): () => void {
     sock.onclose = async (e) => {
       clearTimeout(hung);
       if (sock === spare) {
-        // The kept slow attempt failed after all: the attempt beside it carries on.
+        // The kept slow attempt failed after all: the attempt beside it carries on. If none is in flight and the page is
+        // waiting out a backoff, the far end closed it (a portal restart drops every connection): try once soon rather
+        // than sitting out a wait of up to 45 s (w7668, review note 1).
         spare = null;
+        const left = retryAt - Date.now();
+        if (!ws && !stopped && left > 0) {
+          clearTimeout(timer);
+          timer = setTimeout(open, socketRetryAfterSpareClosedMs(left, Math.random()));
+        }
         return;
       }
       if (ws !== sock) return;
@@ -480,7 +502,11 @@ export function connectSocket(h: SocketHandlers): () => void {
       why = wasOpen ? 'closed' : 'error';
       lastCode = e.code;
       if (wasOpen) lostAt = Date.now();
-      else tries++;
+      else {
+        tries++;
+        // Refused at once (a portal down or restarting), not hung by a slow one: the slow waits start again (w7668).
+        slow = socketSlowAfterFailure(slow, Date.now() - startedAt);
+      }
       h.onStatus('closed');
       if (!wasOpen) {
         const keepGoing = await h.onFailure().catch(() => true);
@@ -539,8 +565,10 @@ export function connectSocket(h: SocketHandlers): () => void {
       if (spare) drop(spare);
       spare = dead;
       spareAt = startedAt;
+      spareMaxMs = connectMs * 3;
       why = 'timeout';
       tries++;
+      slow++;
       h.onStatus('closed');
     }
     if (now) {
@@ -556,6 +584,7 @@ export function connectSocket(h: SocketHandlers): () => void {
       heard,
       now: Date.now(),
       staleMs: SOCKET_STALE_MS,
+      connectMs,
     });
 
   // A socket that died without a close (a laptop asleep, a phone that suspended the tab, a dropped
@@ -578,7 +607,7 @@ export function connectSocket(h: SocketHandlers): () => void {
   window.addEventListener('online', wake);
   const watchdog = setInterval(() => {
     // A spare that has had two timeouts' time and still not opened has hung (w5318): it goes.
-    if (spare && socketSpareExpired(spareAt, Date.now())) {
+    if (spare && socketSpareExpired(spareAt, Date.now(), spareMaxMs)) {
       drop(spare);
       spare = null;
     }

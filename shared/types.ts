@@ -3787,8 +3787,12 @@ export interface AppState {
    * page keeps its own. Absent: every part is here.
    */
   partsKept?: ('reports' | 'machines' | 'delegations' | 'accounts' | 'standingAgents')[];
-  /** w6336: set when `work` holds only the requests changed since the page's copy; `ids` are all of them, in order. */
-  workDelta?: { ids: string[] };
+  /**
+   * w6336: set when `work` holds only the requests changed since the page's copy; `ids` are all of them, in order.
+   * w7720: `order` in place of `ids` when they are the page's own in shared/pageParts.ts pageOrder, whose order hash
+   * this is (only to a page that sent `workb`).
+   */
+  workDelta?: { ids?: string[]; order?: string };
   /** How many finished sessions older than the page's window the server left out (a view asks for one by id). */
   olderSessions?: number;
   standingAgents: StandingAgent[];

@@ -1205,7 +1205,11 @@ without one means it is off or failing, worth a person's look.
       again once 2 h after the hand-up (`HAND_UP_RESEND_MS`), saying what happens at 12 h. Until then the request's live
       state (`handUpLive` in `shared/workState.ts`) is Working on "<Name>'s orchestrator" (`orchestrator` and `backlog`
       set; w6581): the orchestrator has it, so it is on nobody's Waiting on input tab. Until w6581 it read Waiting on
-      input, and lothsahn asked why w6534's row did when "it's yours".
+      input, and lothsahn asked why w6534's row did when "it's yours". A request the dispatcher Blocked on a gate (another
+      request, a pull request, CI, a deploy) stays **Blocked** on that gate while its follow-ups wait to be filed, and the
+      Blocked line adds "meanwhile N follow-up requests ... <Name>'s orchestrator has them to file or drop" (w7751,
+      lothsahn: "Why do a bunch of blocked tasks show under the working category?"; w7744 read "Working on lothsahn's
+      orchestrator" while its worker sat stopped on CI for ff-factory PR #1861). The 12 h card below still wins over a gate.
     - **A hand-up never files itself: after 12 h it is its person's card** (w5577, rogue-worker audit w5451 item 19;
       lothsahn: "File it: after 12 h an unfiled hand-up becomes a card for me, never files itself"). From w4352 until
       w5577, FF Factory filed a hand-up left unfiled 12 h by itself (`autoFileHandUps`), so a hijacked or careless worker

@@ -821,6 +821,11 @@ function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: nu
   return { state: 'blocked', why: `${hold}${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${ci}`, waitsOn: gates.map((g) => gatesName([g], now)) };
 }
 
+/** w7751: a gate's Blocked line, with the follow-ups its worker handed up that still wait to be filed. */
+function withHandUp(live: WorkLive, handUp: WorkLive | undefined): WorkLive {
+  return handUp ? { ...live, why: `${live.why}; meanwhile ${handUp.why}` } : live;
+}
+
 /** Waiting on someone outside the team (w1841 (b)): the reporter or a player, through FFBox and Discord. */
 /** w2870: Waiting on input on the requester's orchestrator, for a step only an orchestrator can take. */
 const orchestratorLive = (w: Pick<WorkItem, 'requestedBy'>, worker: string, line: string): WorkLive => ({
@@ -1171,9 +1176,12 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
 
   // w4352: follow-up requests its worker handed up wait for the requester's orchestrator to file or drop them (w2969):
   // Working, on that orchestrator, as its backlog, not on a person (w6581); 12 h after the hand-up they become that
-  // person's card (w5577), Waiting on input on them.
+  // person's card (w5577), Waiting on input on them. w7751 (lothsahn: "Why do a bunch of blocked tasks show under the
+  // working category?"): a request the dispatcher Blocked on a gate stays Blocked on it while its follow-ups wait to be
+  // filed (w7744 read "Working on lothsahn's orchestrator" while its worker sat stopped on CI for ff-factory PR #1861); the
+  // gate's line names them. The card still wins: it is a person's to answer.
   const handUp = handUpLive(w, f.now);
-  if (handUp) return handUp;
+  if (handUp && (handUp.state !== 'working' || !(w.status === 'blocked' && gatesOf(w).length))) return handUp;
 
   // Blocked on its machine (w691): a worker's message found no agent host to run in. Nothing runs for it, whatever its
   // status says; it unblocks when a host starts (its first event), and the dispatcher is told it failed.
@@ -1288,7 +1296,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // Blocked on its gates (w754): a request that waits on other requests or pull requests is Blocked, whatever check-ins its
   // worker left behind (w750 showed "Working" for an hour while its worker polled gh every 20 minutes). Nothing a worker
   // polls moves a gate. A job it runs meanwhile (CI, a build) is still work.
-  if (w.status === 'blocked' && gates.length && !(coming && coming.a.kind === 'job')) return blockedLive(gates, f.now);
+  if (w.status === 'blocked' && gates.length && !(coming && coming.a.kind === 'job')) return withHandUp(blockedLive(gates, f.now), handUp);
 
   // w6768: its worker's own check-in came due and nothing could deliver it (the worker gone, or its computer away past the
   // grace): Stalled with that reason, not Sleeping, "stopped until its check-in" or "Merged, follow-up pending", until a

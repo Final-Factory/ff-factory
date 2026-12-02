@@ -71,6 +71,7 @@ import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } fro
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
+import { STORE_FETCH_MS } from './storeFetch.ts';
 import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
 import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, withPinnedUvx, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
 import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
@@ -122,7 +123,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -138,7 +139,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
+import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -178,6 +179,7 @@ import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './fire
 import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type GhLoginDeps } from './ghLogin.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
+import { RunnerAdopt, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
@@ -487,6 +489,13 @@ export interface DaemonConfig {
    * slot's home once it is ready (server/claudeHome.ts agentClaudeEnv); off or unset: the shared <root>/claude, as before.
    */
   slotClaudeHome?: 'off' | 'warn' | 'on';
+  /**
+   * w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only):
+   * daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the
+   * daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the
+   * worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start.
+   */
+  ffuSlotLease?: 'off' | 'on';
   /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
@@ -965,6 +974,8 @@ export class Daemon {
   private portalUnreachable?: PortalUnreachable;
   /** Starts the installed Steam client in the desktop session: a person's steam_start and the players broker's self-healing (w6727). */
   private steamStarterMade?: SteamStarter;
+  /** Adopts an ffu runner a worker registered, on a person's ask (w7650): Windows, a machine with a profile. */
+  private runnerAdopter?: RunnerAdopt;
   /** Claude Code's own transcripts on this computer, kept free of the secret values this daemon knows (w1688). */
   private cliScrub?: CliScrubber;
   /** The secrets named so far as too short to mask by value (logged once each, by name). */
@@ -1023,7 +1034,7 @@ export class Daemon {
   private lastSlotTick = 0;
   private lastStats?: { stats: HostStats; at: number };
   /** w6411: CI jobs running on this machine's runners, as the Unity slots' last process listing counted them. */
-  private ciJobsSeen?: { n: number; at: number };
+  private ciJobsSeen?: { n: number; parked?: number; at: number };
   /**
    * w6411: the commit-charge check before an editor start and a unity-slot grant (machine/commitCharge.ts). Warn-only:
    * it logs what it would refuse. The pool's commitCheck "off" (add_machine commit_check) turns it off.
@@ -1031,6 +1042,7 @@ export class Daemon {
   private readonly commitCheck = new CommitCheck({
     read: () => commitNow(),
     ciJobs: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.n : undefined),
+    ciParked: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.parked : undefined),
     mode: () => this.currentPool()?.commitCheck ?? 'warn',
     log: (line) => log(line),
   });
@@ -1255,7 +1267,10 @@ export class Daemon {
         const procs = await pd.procs();
         // w6411: the same listing counts the CI jobs the commit check reserves room for (runner workers, as the bench drain
         // does); a bug in the count never fails the listing (w6414)
-        warnOnly('counting CI jobs', () => void (this.ciJobsSeen = { n: runnerCensus(procs).workers.length, at: Date.now() }), log);
+        warnOnly('counting CI jobs', () => {
+          const c = runnerCensus(procs);
+          this.ciJobsSeen = { n: c.workers.length, parked: c.workers.length - runningJobs(c).length, at: Date.now() };
+        }, log);
         return procs;
       },
       alive: isAlive,
@@ -1309,6 +1324,9 @@ export class Daemon {
     // What stopped workers left running (w1196, w1197). Only a real daemon (no test session factory, no test pool) ever
     // sees the machine's processes; a test hands it deps.
     const real = !makeSession && !poolDeps && !testRun;
+    if (real && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
+      this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), log: (line) => log(line) }));
+    }
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
     try {
@@ -1834,7 +1852,7 @@ export class Daemon {
       },
       setWeights: async (unit, cpu, io) => void (await userctl(['set-property', '--runtime', unit, `CPUWeight=${cpu}`, `IOWeight=${io}`])),
       ...linuxReads,
-      census: async () => runnerCensus(await pd.procs()),
+      census: async () => runningCensus(runnerCensus(await pd.procs())), // w7719: a parked job runs nothing
       log: (line) => log(line),
     });
     // w6599: the worker read log (machine/readLog.ts): what workers open outside the work folder, logged, never refused
@@ -1855,7 +1873,7 @@ export class Daemon {
     this.winCiFirst = new WinCiFirst({
       settings: real && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
       procs: () => pd.procs(),
-      census: (procs) => runnerCensus(procs),
+      census: (procs) => runningCensus(runnerCensus(procs)), // w7719: a parked job runs nothing
       // the host writes its own start to its record (agentHost.ts), so a pid Windows gave to another process started later
       hosts: () => [...this.hostSessions].filter(([, h]) => h.live && h.hostPid).map(([session, h]) => ({ session, pid: h.hostPid!, startedAt: hostStartedAt(h.dir) })),
       priorityOf: (pid) => priorityOf(pid),
@@ -1898,6 +1916,8 @@ export class Daemon {
         liveAgents: (id) => this.liveIn(id),
         // w5614: while the store lock holds, a new sandbox is a slot repo whatever slot_repos says (a worktree's git data is in the store).
         storeLocked: () => this.storeLockMemo?.locked === true,
+        // w7744: slot repos' fetches no longer move the store's refs: the store fetches origin itself and warns when it cannot.
+        storeFetchMs: STORE_FETCH_MS,
         checkoutPin: () => this.checkoutPinMode(),
         trim: cfg.sandboxCacheTrim,
         // w1668: urgent releases build in slot1 of a build computer (placement.build's default list): its caches stay warm.
@@ -3193,7 +3213,7 @@ export class Daemon {
       key: this.rpcKey,
       infoFile: rpcInfoFile(appDirOfConfig(this.cfg)),
       alsoInfoFile: legacyRpcInfoFile(appDirOfConfig(this.cfg)),
-      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers() },
+      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers() },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
     });
@@ -3831,6 +3851,8 @@ export class Daemon {
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
       // w6727: it starts the installed Steam client in its desktop session on a person's ask (Windows).
       ...(this.steamStarter() ? { steamStart: true } : {}),
+      // w7650: it adopts a registered ffu runner on a person's ask (machine/runnerAdopt.ts).
+      ...(this.runnerAdopter ? { runnerAdopt: true } : {}),
       // Its owner's pause (w1532): a paused machine is held and its workers hand their requests back.
       pause: this.pause.current(),
       // It updates, restarts and unloads itself on the portal's word over this link (w1596): a worker root install.
@@ -4883,7 +4905,33 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+  }
+
+  /**
+   * w5616: `ffu/slot`, a sandbox worker's ffu-slot take, release or sweep under daemon.json `ffuSlotLease` "on"
+   * (machine/ffuSlots.ts ffuSlotBrokered): run by the daemon for the caller's session, so only the daemon writes the shared
+   * clone, slots.json and the lock. Registered whatever the setting, so a flip needs no restart: "off" answers 409, and the
+   * worker runs it itself. A take's slot gets its own CARGO_HOME, seeded from the machine's before the answer.
+   */
+  private ffuSlotHandlers(): Record<string, RpcHandler> {
+    const root = this.cfg.root;
+    if (!root) return {};
+    return {
+      'ffu/slot': ffuSlotRpcHandler({
+        root,
+        leaseOn: () => this.cfg.ffuSlotLease === 'on',
+        factsFile: () => cleanupFactsFile(appDirOfConfig(this.cfg)),
+        checkoutPin: () => {
+          this.keepCheckoutPin();
+          return this.checkoutPinMode();
+        },
+        sharedWrite: (f, folders) => this.sharedWrite(f, folders),
+        // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
+        seed: (id) => seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, id)),
+        log,
+      }),
+    };
   }
 
   /**
@@ -5070,7 +5118,7 @@ export class Daemon {
     if (line) log(line);
     if (slotFenceMode(asked) === 'off' || !this.cfg.root || this.stopSlotFenceWatch) return;
     try {
-      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off' };
+      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off', ffuSlotLease: this.cfg.ffuSlotLease === 'on' };
       this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
     } catch (e) {
       log(`slot fence: could not start the watch: ${(e as Error).message}`);
@@ -6799,6 +6847,21 @@ export class Daemon {
       case 'lab_fixture_upload':
         void this.labFixture(msg);
         return;
+      case 'ffu_runner_adopt': {
+        // w7650 (machine/runnerAdopt.ts): a person's named operation; the message names only the runner.
+        const reply = (ok: boolean, state: 'adopted' | 'already' | 'refused' | 'failed', text: string) => this.send({ type: 'ffu_runner_adopt_result', id: msg.id, ok, state, text });
+        const problem = runnerAdoptMsgProblem(msg as unknown as Record<string, unknown>);
+        if (problem || !this.runnerAdopter) {
+          const text = problem ?? 'this daemon adopts no runner (not a Windows machine with a runner profile)';
+          log(`runner adopt: refused: ${text}`);
+          return reply(false, 'refused', text);
+        }
+        void this.runnerAdopter.adopt(msg.name, String(msg.why ?? 'a person').slice(0, 200), msg.githubToken).then(
+          (r) => reply(r.ok, r.state, r.text),
+          (e) => reply(false, 'failed', (e as Error).message),
+        );
+        return;
+      }
       case 'steam_start': {
         // w6727 (machine/steamStart.ts): a person's named operation; the message names no path and no arguments.
         const reply = (ok: boolean, state: 'already' | 'started' | 'refused' | 'failed', text: string) => this.send({ type: 'steam_start_result', id: msg.id, ok, state, text });

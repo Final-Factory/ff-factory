@@ -20,6 +20,7 @@ import path from 'node:path';
 import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
 import { sessionTempDir } from '../server/cleanup.ts';
 import { editorHomeDir, EDITOR_HOMES_CHILD } from './editorHome.ts';
+import { isLightId, LIGHT_DIR } from './lightFolders.ts';
 import { sandboxGameDataDir } from './gameData.ts';
 import { openChildren } from './lowIntegrity.ts';
 import { procsMailbox } from './procsBroker.ts';
@@ -84,6 +85,10 @@ export interface SlotWriteSetInput {
  * w5616: and, always, the slot's own agent home `home/workers/<slot>` (w7343, server/workerIsolation.ts workerHomeDir): with
  * worker isolation on, its agents' HOME and per-worker configs. The daemon's warn watch saw it made on biscuit
  * (2026-12-01: `home/workers/slot1`, `home/workers/agent3`).
+ *
+ * w5616: a light agent folder's worker (`agentN`, machine/lightFolders.ts, w5924) works in `<sandboxRoot>/agent-work/agentN`,
+ * not `<sandboxRoot>/agentN`: that is its folder in the set. The name `agent-work` itself is no slot, so it never gets the
+ * folder holding every light folder.
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const root = path.resolve(i.root);
@@ -94,8 +99,10 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const history = testHistorySlotDir(root, i.sandbox);
   const home = workerHomeDir(root, i.sandbox);
   const editorHome = editorHomeDir(root, i.sandbox);
+  const sandboxes = path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes'));
+  const own = isLightId(i.sandbox) ? path.join(sandboxes, LIGHT_DIR, i.sandbox) : i.sandbox === LIGHT_DIR ? undefined : path.join(sandboxes, i.sandbox);
   return [
-    path.join(path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes')), i.sandbox),
+    ...(own ? [own] : []),
     path.join(root, 'tmp', `editor-${i.sandbox}`),
     slotCacheDir(root, i.sandbox),
     sandboxGameDataDir(path.resolve(i.gameDataBase ?? path.join(root, 'gamedata')), i.sandbox),
@@ -118,6 +125,8 @@ export interface SlotFenceWatchInput {
   lockStore?: boolean;
   /** The shared lock is warn or on: its folders are watched (or locked) by stage 2 already. */
   sharedLock?: boolean;
+  /** w5616: daemon.json `ffuSlotLease` is on: each ffu slot (`ffu-sandboxes/slot<N>`) is its holder's own, and the daemon writes the rest. */
+  ffuSlotLease?: boolean;
 }
 
 /**
@@ -145,7 +154,8 @@ export function slotFenceWatched(i: SlotFenceWatchInput): string[] {
  * slot's own spool folder (a valid sandbox name, w5616: testHistorySpool.ts testHistorySlotDir), not a spool file written
  * at the top (`*.json`), which stays logged; `home`: `workers` and `editors`, which hold only each slot's own agent home
  * (w7343, workerIsolation.ts workerHomeDir) and editor home (w5616, editorHome.ts), not the shared home entries beside
- * them (`.config`, `.unity-mcp`).
+ * them (`.config`, `.unity-mcp`); `ffu-sandboxes`, under daemon.json `ffuSlotLease` on: each `slot<N>`, its holder's own
+ * (w5616, machine/ffuSlots.ts), not the shared clone, slots.json or the lock, which only the daemon writes then.
  */
 export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string) => boolean {
   const root = path.resolve(i.root);
@@ -163,6 +173,8 @@ export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string
     if (t === path.join(root, 'claude')) return name === 'projects' || name === SLOT_HOMES_CHILD;
     if (t === path.join(root, 'home')) return name === WORKER_HOMES_CHILD || name === EDITOR_HOMES_CHILD;
     if (t === path.join(root, ROOT_SPOOL_DIR)) return testHistorySlotDir(root, name) !== undefined && !name.endsWith('.json');
+    // ffuSlots.ts FFU_SLOTS_DIR (not imported: that module starts git and the spawn thread).
+    if (i.ffuSlotLease && t === path.join(root, 'ffu-sandboxes')) return /^slot\d+$/.test(name);
     return false;
   };
 }

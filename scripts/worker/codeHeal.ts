@@ -16,6 +16,7 @@ import path from 'node:path';
 import { macControlScript } from '../../server/machineDeploy.ts';
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
 import * as win from '../../server/machineDeployWin.ts';
+import { DAEMON_BUSY_MS, DAEMON_LOOP_STARTS, DAEMON_START, DAEMON_STAMPED } from '../../server/daemonStartLog.ts';
 import { linuxCodeFolder, swapBackLinuxCode } from './linuxCode.ts';
 
 export type CodeFolder = 'app' | 'app.old';
@@ -65,13 +66,10 @@ export async function script(what: string, platform: NodeJS.Platform, text: stri
   return r.out;
 }
 
-/** w7646: how recent a daemon's own log line must be for it to count as alive and still starting (daemonLogWatch). */
-export const DAEMON_BUSY_MS = 5 * 60_000;
-/** w7646: more new daemon starts than this seen by one watch is a daemon that keeps dying at start (a crash loop), not a slow one. */
-export const DAEMON_LOOP_STARTS = 2;
-/** The daemon's own lines start with its ISO time (machine/daemon.ts log); each start writes the probe guard's line first (w6784). */
-const STAMPED = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) (.*)$/;
-const START = /^probe guard: /;
+/** w7646: DAEMON_BUSY_MS, DAEMON_LOOP_STARTS and the line shapes are shared with the portal's backstop (w6806). */
+export { DAEMON_BUSY_MS, DAEMON_LOOP_STARTS };
+const STAMPED = DAEMON_STAMPED;
+const START = DAEMON_START;
 const WATCH_TAIL = 256 << 10;
 
 function logTailText(file: string): string | undefined {

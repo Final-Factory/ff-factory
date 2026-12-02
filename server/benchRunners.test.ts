@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { BenchRunners, holdsJob, RELEASE_LOOKS, STALE_JOB_MS, isOpsRunner, listenerLog, OPS_RUNNER_MARK, readListenerLog, runnerCensus, SETTLE_MS, staleHook, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
+import { BenchRunners, holdsJob, RELEASE_LOOKS, runningJobs, STALE_JOB_MS, isOpsRunner, listenerLog, OPS_RUNNER_MARK, readListenerLog, runnerCensus, SETTLE_MS, staleHook, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
 import type { Proc } from '../machine/unity.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -521,4 +521,47 @@ test('w6845: the fresh listing is read only after a listener that took a job as 
   await r.tick();
   assert.deepEqual(order, ['fresh after SIGSTOP 501,SIGSTOP 502,SIGSTOP 503,SIGCONT 501']);
   assert.deepEqual(r.paused().map((p) => p.pid), [502, 503]);
+});
+
+/**
+ * w7719: on LothDesktop on 2026-12-02 the daemon said "2 CI jobs running" during w7664's exclusive turn (t00001293) while
+ * both jobs waited in their ci-park hook (the game repo's `bench_queue.py ci-park`, w3336) and ran nothing. A parked job
+ * holds its listener (busy, never paused) but is no running job.
+ */
+const PARKED: Proc[] = [
+  { pid: 610, ppid: 502, cmd: `${H}/ffu-runner/bin/Runner.Worker spawnclient 118 121` },
+  { pid: 611, ppid: 610, cmd: `/bin/bash ${H}/ffu-runner/bench-hook/ci_runner_hook.sh` },
+  { pid: 612, ppid: 611, cmd: `/usr/bin/python3 ${H}/ffu-runner/bench-hook/bench_queue.py ci-park` },
+];
+
+test('w7719: a job waiting in its ci-park hook is parked: no running job, its listener still busy, nothing of it a leftover', () => {
+  const c = runnerCensus([...LISTENERS, ...PARKED, ...OTHER]);
+  assert.deepEqual(c.workers, [{ pid: 610, root: `${H}/ffu-runner`, parked: true }]);
+  assert.deepEqual(runningJobs(c), []);
+  assert.equal(c.listeners.find((l) => l.pid === 502)?.busy, true, 'its listener renews the job: never paused');
+  assert.deepEqual(c.leftovers, []);
+  // once the hook lets it go the same worker runs its steps: a running job again
+  const going = runnerCensus([...LISTENERS, ...JOB, ...OTHER]);
+  assert.deepEqual(runningJobs(going).map((w) => w.pid), [610]);
+  assert.equal(going.workers[0].parked, undefined);
+});
+
+test('w7719: an exclusive grant leaves no runner job running: idle listeners paused, a parked job left parked, and the log tells them apart', async () => {
+  const { s, r } = harness({});
+  s.procs = [...LISTENERS, ...PARKED, ...OTHER];
+  s.holder = { ticket: 't00001293' };
+  await r.tick();
+  assert.deepEqual(s.signals.sort(), ['SIGSTOP 501', 'SIGSTOP 503'], 'every idle listener paused; the parked job\'s listener left alone');
+  assert.deepEqual(r.paused().map((p) => p.pid).sort(), [501, 503]);
+  const c = runnerCensus(s.procs);
+  assert.equal(runningJobs(c).length, 0, 'no runner job runs under the grant');
+  assert.ok(c.listeners.every((l) => r.paused().some((p) => p.pid === l.pid) || c.workers.some((w) => w.parked && w.root === l.root)), 'each listener is paused or holds a parked job');
+  assert.ok(s.log.some((l) => l.includes('t00001293: CI jobs here: 0 running, 1 parked by the ci-park hook (ffu-runner worker 610)')), s.log.join('\n'));
+  // the line is said once, not every look
+  await r.tick();
+  assert.equal(s.log.filter((l) => l.includes('CI jobs here')).length, 1);
+  // a job that runs beside the turn (no hook parked it) is named as running
+  s.procs = [...LISTENERS, ...JOB, ...OTHER];
+  await r.tick();
+  assert.ok(s.log.some((l) => l.includes('t00001293: CI jobs here: 1 running (ffu-runner worker 610), 0 parked')), s.log.join('\n'));
 });
