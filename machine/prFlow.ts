@@ -375,7 +375,7 @@ export function workflowsWithoutRun(d: Pick<PrDeps, 'run'>, pr: Pr, runs: Workfl
       continue;
     }
     // over MAX_FILES GitHub reads no path filter, so a filtered workflow runs too: workflowTrigger is asked only within it
-    if (w.files.length > MAX_FILES || workflowTrigger(yaml, w.files).kind === 'runs')
+    if (w.files.length > MAX_FILES || workflowTrigger(yaml, w.files, pr.baseRefName).kind === 'runs')
       out.push(`${name} (no run on this head, and the pull request would run it: gh workflow run ${name} --ref ${pr.headRefName ?? '<branch>'})`);
   }
   return out;

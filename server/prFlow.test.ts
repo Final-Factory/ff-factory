@@ -355,7 +355,7 @@ test('w7771: ff-pr merge counts runs gh run list missed (filtered search unindex
     [`gh api ${R}/contents/.github/workflows?ref=main`]: ok('ci.yml\nwindows.yml\nvm-scripts.yml\nrelease.yml\n'),
     [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/ci.yml?ref=main`]: ok('on:\n  pull_request:\n  push:\n    branches: [main]\n'),
     [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/windows.yml?ref=main`]: ok('on: [pull_request, workflow_dispatch]\n'),
-    [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/vm-scripts.yml?ref=main`]: ok("on:\n  pull_request:\n    paths: ['vm/**']\n"),
+    [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/vm-scripts.yml?ref=main`]: ok("on:\n  pull_request:\n    branches: [main]\n    paths: ['vm/**']\n"),
     [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/release.yml?ref=main`]: ok('on:\n  push:\n    tags: [v*]\n'),
   };
   const world = (conclusion: string, files = 'server/x.ts\n', ids = [11, 12, 13]) => ({

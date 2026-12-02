@@ -83,8 +83,11 @@ export function globRegex(p: string): RegExp | undefined {
   return new RegExp(`^${re}$`);
 }
 
-/** One event's settings block (the `paths-ignore:` and the rest under `pull_request:`) against the files. */
-function eventTrigger(ls: Line[], at: number, event: string, files: string[]): Trigger {
+/**
+ * One event's settings block (the `paths-ignore:` and the rest under `pull_request:`) against the files. w7771: with `base`
+ * (the PR's base branch), a `branches` or `branches-ignore` filter is read against it too; without, it is not read (w5017).
+ */
+function eventTrigger(ls: Line[], at: number, event: string, files: string[], base?: string): Trigger {
   const v = valueOf(ls, at);
   if (v.inline && !/^(?:\{\s*\}|null|~)$/.test(v.inline)) return { kind: 'runs', why: `${event}: ${v.inline} is not read here` };
   const filters: Record<string, string[]> = {};
@@ -96,6 +99,17 @@ function eventTrigger(ls: Line[], at: number, event: string, files: string[]): T
     const list = kv.list ?? flowList(kv.inline) ?? (kv.inline ? [unquote(kv.inline)] : undefined);
     if (!list) return { kind: 'runs', why: `${event}.${k} is not read here` };
     filters[k] = list;
+  }
+  if (base !== undefined) {
+    const br = filters.branches ?? filters['branches-ignore'];
+    if (br) {
+      const res = br.map(globRegex);
+      if (res.some((r) => !r)) return { kind: 'runs', why: `${event} has a branch pattern not read here (${br.join(', ')})` };
+      const hit = res.some((r) => r!.test(base));
+      if (filters.branches ? !hit : hit) return { kind: 'skips', why: `${event} ${filters.branches ? 'branches' : 'branches-ignore'} [${br.join(', ')}] leaves out ${base}` };
+      delete filters.branches;
+      delete filters['branches-ignore'];
+    }
   }
   const other = Object.keys(filters).filter((k) => k !== 'paths' && k !== 'paths-ignore');
   if (other.length) return { kind: 'runs', why: `${event} has ${other.join(', ')} (not read here)` };
@@ -112,8 +126,8 @@ function eventTrigger(ls: Line[], at: number, event: string, files: string[]): T
   return inside.length ? { kind: 'runs', why: `${inside[0]} is in ${event} paths [${pats.join(', ')}]` } : { kind: 'skips', why: `${event} paths [${pats.join(', ')}]` };
 }
 
-/** How one workflow file's pull_request triggers meet the changed files. */
-export function workflowTrigger(yaml: string, files: string[]): Trigger {
+/** How one workflow file's pull_request triggers meet the changed files (and, w7771, with `base`, the PR's base branch). */
+export function workflowTrigger(yaml: string, files: string[], base?: string): Trigger {
   const ls = linesOf(yaml);
   const on = ls.findIndex((l) => l.indent === 0 && /^(['"]?)on\1\s*:/.test(l.text));
   if (on < 0) return { kind: 'runs', why: 'no on: found' };
@@ -130,7 +144,7 @@ export function workflowTrigger(yaml: string, files: string[]): Trigger {
     const k = keyOf(ls[j].text);
     if (!k) return { kind: 'runs', why: `on: "${ls[j].text}" is not read here` };
     if (!PR_EVENTS.includes(k)) continue;
-    const t = eventTrigger(ls, j, k, files);
+    const t = eventTrigger(ls, j, k, files, base);
     if (t.kind === 'runs') return t;
     if (t.kind === 'skips') skips.push(t.why);
   }
