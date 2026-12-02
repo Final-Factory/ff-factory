@@ -215,7 +215,10 @@ message:
   browser's network came back), `timeout` (an attempt still connecting after 10 s: the path took it and
   passed nothing back, as a failing Funnel does, w5318; since w7545 that attempt is kept beside the new one, up to 30 s
   in all, and whichever opens first is the page's socket, so a slow attempt's own `page socket open` line can follow the
-  `timeout` one); `why=?` is a page from before w4723. `gap` is how long the page
+  `timeout` one; since w7668 each attempt after one that timed out gets longer to open, 20, 40, then at most 60 s, ±25%,
+  and after two timeouts in a row the page waits 4, 8, 16, then at most 30 s between attempts, ±50%, so pages that
+  timed out together come back apart; a refused attempt, as a portal restart gives, still tries again within about 2 s,
+  w6336; shared/socketPolicy.ts); `why=?` is a page from before w4723. `gap` is how long the page
   was without a live socket; `tries` (w5318) how many attempts failed since its last open socket, so a long `gap` with a
   few `tries` is a page that waited on hung attempts or a sleeping tab, and many `tries` a path that kept refusing.
   `state` is what building the first full state took and its size in JSON; the page's "open" waits on it, and since
@@ -235,6 +238,12 @@ message:
   (`SessionRevs.since`). A page copy that gains or loses its last report with no change to its session (3 days idle, or
   a shown request naming it) is a new rev too (`SessionRevs.pageCopy`, saved in `session-revs.json`), so the delta
   still lands where a fresh load does.
+- `, queued <ms>` before `(<n> open)` (w7668): how long the open waited for its turn. Each open's first state is built on
+  a turn of the event loop of its own, in arrival order (server/pageOpenQueue.ts), so the machine links' handshakes and
+  the other sockets are served between two pages' builds. Before w7668, opens that arrived together were built back to
+  back in their upgrades' callbacks, 0.2-1 s and 4.5 MB each, while the daemons' 8 s handshakes waited behind them.
+- `page socket closed before its first state: <login>, after <ms>ms queued (<n> queued)` (w7668): the page gave up on
+  that attempt (or left) while it waited for its turn, so no state was built for it.
 - `page socket first state sent: <login> via <path>, <ms>ms after the open` (w5861): only when handing the first state to
   the network took a second or more, which on a slow path means the page was still taking it in.
 - `page socket ready: <login> via <via>, <ms>ms: open <ms>, first state <ms>, parse <ms>, render <ms>, server build <ms> <KB>; <ms>ms since the page began loading[, script at <ms>ms][, saved copy on screen at <ms>ms]`
