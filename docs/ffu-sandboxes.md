@@ -124,7 +124,7 @@ needs it (not for a running holder that used its slot recently); contenders for 
 minute is dropped too (Windows soon reuses a pid, review w7552), but an empty or unreadable ticket, one caught mid-rewrite, is aged by
 when the file last changed (w7548: dropping those made the waiter's next rewrite fail EPERM on Windows, where a file being deleted
 cannot be opened); a ticket write, read or delete that fails EPERM, EBUSY or EACCES is tried again on the next poll; and `take --wait`
-looks again after such an error on the lock or its line (5 in a row end it, said as a permissions problem), and
+looks again after such an error on the lock or its line (5 in a row end it, said as a permissions problem; a lock folder that fails so for 20 polls in a row, 5 s, ends the take naming the code, and a lock whose owner file could not be written is removed at once, w7571), and
 treats a lock still held after 10 min like a held slot and looks again within its own limit. A refused worker goes in
 line (`slots.json` `waiters`, by when it first asked): while it still asks (within 3 min, as `take --wait` does every
 30 s), a freed slot goes to it before anyone who asked later (each waiter ahead is set aside one slot it could take, never one it

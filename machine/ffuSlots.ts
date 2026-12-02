@@ -89,6 +89,8 @@ const LOCK_POLL_MS = 250;
 const TICKET_FRESH_MS = 60_000;
 /** Review w7566: how many lock-file errors in a row `take --wait` rides out before it says them as a real problem. */
 const LOCK_FILE_RETRIES = 5;
+/** Review w7568: how many polls in a row the lock folder may fail EPERM/EBUSY/EACCES (a delete-pending folder) before that is a real error (5 s). */
+const LOCK_BUSY_TRIES = 20;
 /**
  * w7548: a take that found no slot fetches the shared clone at most this often. Every take fetched under the lock, so on
  * LothDesktop (2026-12-01, CPU at 100%, nine workers polling `take --wait` every 30 s for its four held slots) the lock was
@@ -532,6 +534,7 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
   const until = d.now() + LOCK_WAIT_MS;
   let told = false;
   let held = false;
+  let busyTries = 0;
   try {
     for (;;) {
       // The oldest ticket whose process runs goes first; a gone process's ticket (or one older than any wait could be) is dropped.
@@ -575,14 +578,31 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
           return true;
         });
       if (first === undefined || path.join(line, first) === ticket) {
+        let made = false;
         try {
           fs.mkdirSync(lock);
+          made = true;
           fs.writeFileSync(path.join(lock, 'owner'), `${d.session} ${new Date(d.now()).toISOString()} pid=${pid}\n`);
           held = true;
           break;
         } catch (e) {
-          // Review w7566: on Windows a lock folder another contender just removed can stay delete-pending for a moment.
-          if ((e as NodeJS.ErrnoException).code !== 'EEXIST' && !fileBusy(e)) throw e;
+          const code = (e as NodeJS.ErrnoException).code;
+          if (made) {
+            // Review w7568: the owner file could not be written. The lock is ours but names nobody, so this take (and everyone
+            // after it) would wait behind it until it went stale: remove it, and try again on the next poll if that was busy.
+            try {
+              fs.rmSync(lock, { recursive: true, force: true });
+            } catch (r) {
+              if (!fileBusy(r)) throw r;
+            }
+            if (!fileBusy(e)) throw e;
+          } else if (code !== 'EEXIST' && !fileBusy(e)) throw e;
+          // Review w7566: on Windows a lock folder another contender just removed can stay delete-pending for a moment; one
+          // that keeps failing is a real permissions problem, said with its code (review w7568), not as a held lock.
+          busyTries = fileBusy(e) ? busyTries + 1 : 0;
+          if (busyTries >= LOCK_BUSY_TRIES) {
+            throw new Error(`the ffu slots' lock ${lock} could not be made: ${code} ${busyTries} times in a row (check that folder's permissions)`);
+          }
           const st = fileBusy(e) ? undefined : fs.statSync(lock, { throwIfNoEntry: false });
           const owner = lockOwnerPid(lock);
           if (st && (d.now() - st.mtimeMs > LOCK_STALE_MS || (owner !== undefined && !runs(owner)))) {

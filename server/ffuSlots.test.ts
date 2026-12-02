@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -1436,4 +1436,78 @@ test('review w7566: an empty ticket ages by its mtime; a dead pid drops it at on
   assert.equal(takeSlot(a, { remote }), 'slot1');
   assert.equal(slept, 0, 'it waited behind none of them');
   assert.ok(!fs.existsSync(reused) && !fs.existsSync(dead) && !fs.existsSync(locked));
+});
+
+const busy = (code: string, p: string) => Object.assign(new Error(`${code}, busy: '${p}'`), { code, path: p });
+
+test('review w7568: a lock folder that fails busy a few times is polled, and one that keeps failing is said with its code', (t) => {
+  const { root, remote } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  const mkdir = fs.mkdirSync;
+  let fails = 2;
+  t.mock.method(fs, 'mkdirSync', (p: fs.PathLike, ...rest: unknown[]) => {
+    if (p === lock && fails > 0) {
+      fails--;
+      throw busy('EPERM', lock);
+    }
+    return (mkdir as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 2, 'it polled past the delete-pending folder');
+  // A folder that fails every time: the take ends within seconds of polls, naming the code, not after 10 min as a held lock.
+  fails = Infinity;
+  const b = deps(root, 'bbbb2222');
+  slept = 0;
+  b.sleep = () => void slept++;
+  assert.throws(() => takeSlot(b, { remote }), /could not be made: EPERM 20 times in a row/);
+  assert.equal(slept, 19);
+});
+
+test('review w7568: an owner file that cannot be written leaves no ownerless lock behind', (t) => {
+  const { root, remote } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  const owner = path.join(lock, 'owner');
+  const write = fs.writeFileSync;
+  let fails = 1;
+  t.mock.method(fs, 'writeFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (p === owner && fails > 0) {
+      fails--;
+      throw busy('EBUSY', owner);
+    }
+    return (write as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  let slept = 0;
+  a.sleep = () => {
+    slept++;
+    assert.ok(!fs.existsSync(lock), 'the ownerless lock was removed before the next poll');
+  };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 1, 'one poll, not a 10 min wait behind itself');
+  // Any other owner-file error is thrown, and the lock is still removed.
+  t.mock.method(fs, 'writeFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (p === owner) throw busy('ENOSPC', owner);
+    return (write as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  assert.throws(() => takeSlot(deps(root, 'bbbb2222'), { remote }), /ENOSPC/);
+  assert.ok(!fs.existsSync(lock));
+});
+
+test('review w7568: take --wait rides out 5 lock-file errors in a row, then names a permissions problem', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (typeof p === 'string' && path.dirname(p) === line) throw busy('EACCES', p);
+    return (write as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.throws(() => takeSlotWaiting(a, { remote }, 9), /failed 6 times in a row: EACCES.*permissions/s);
+  assert.equal(slept, 5);
+  assert.equal(a.said.filter((s) => /a file error on the slots' lock/.test(s)).length, 5);
 });
