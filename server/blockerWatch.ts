@@ -376,11 +376,12 @@ export class BlockerWatch {
       }
       const facts = this.facts(ci, pr, health);
       for (const [id, why] of this.oneWakePerPr(blocked, facts)) did.set(id, why);
-      const judge = async (w: WorkItem) => {
+      // Returns whether it acted on the request (a gate cleared, stuck or to decide).
+      const judge = async (w: WorkItem): Promise<boolean> => {
         // One request that throws does not hold up the others (w1094: a throw ended the whole look).
         try {
           const live = this.d.store.work.get(w.id);
-          if (!live || live.status !== 'blocked' || !live.blocked) return;
+          if (!live || live.status !== 'blocked' || !live.blocked) return false;
           // Every gate (w754): the request starts only when all have cleared. One that is stuck or closed without delivering
           // decides it at once; the cleared ones are dropped as they clear.
           const gates = gatesOf(live).map((g) => ({ g, v: blockerVerdict(g, facts, live.id) }));
@@ -390,18 +391,32 @@ export class BlockerWatch {
           else if (bad) this.d.orchestrators.blockerDecide(live.id, bad.v.why, bad.g);
           else if (cleared.length === gates.length) await this.clearAll(live, gates.map((x) => x.g), cleared.map((x) => x.v.why).join('; '), ci);
           else if (cleared.length) await this.clearSome(live, gates, cleared, ci);
-          else return;
+          else return false;
           const was = bad ?? cleared[0];
           did.set(live.id, `${bad ? was.v.state : 'clear'}: ${(bad ? [bad] : cleared).map((x) => x.v.why).join('; ')}`);
+          return true;
         } catch (e) {
           console.warn(`blocker watch: ${w.id}: ${(e as Error).message}`);
+          return false;
         }
       };
-      for (const w of blocked) await judge(w);
+      const seenAt = new Map<string, number>();
+      for (const w of blocked) {
+        seenAt.set(w.id, this.mergedThisLook.size);
+        await judge(w);
+      }
       // w7730: a request judged before the merge-on-green pilot merged the PR it waits on, in this same look, is judged again
       // on the merge (w7631 on ffu#1474, which w7603's gate merged at 15:53Z on 2026-12-02).
-      if (this.mergedThisLook.size)
-        for (const w of blocked) if (!did.has(w.id) && gatesOf(w).some((g) => g.kind === 'pr' && g.ref && this.mergedThisLook.has(g.ref.toLowerCase()))) await judge(w);
+      // Only the requests judged before a merge they wait on (seenAt: how many merges there were when each was judged); a
+      // request with other gates that cleared at its first judging (clearSome) is judged again too, on what is left.
+      if (this.mergedThisLook.size) {
+        const after = (w: WorkItem) => [...this.mergedThisLook.keys()].slice(seenAt.get(w.id) ?? 0);
+        for (const w of blocked) {
+          const late = after(w);
+          const live = this.d.store.work.get(w.id);
+          if (late.length && live && gatesOf(live).some((g) => g.kind === 'pr' && g.ref && late.includes(g.ref.toLowerCase()))) await judge(w);
+        }
+      }
       // w2357: a wait cycle (A Blocked on B, B Blocked on A) clears by itself never: the side that can act is resumed, and it
       // is logged. w2335 and its timed leg w2338 waited on each other until the 4-hourly unjam sweep found them.
       for (const cycle of waitCycles(this.d.store.work.values(), (w) => this.saysWaitsOn(w))) {
@@ -457,7 +472,7 @@ export class BlockerWatch {
       // Conditional decisions (w830): a person's "close it once #1314 merges", carried out or dropped when the fact is met.
       const decided = [...this.d.store.work.values()].filter((w) => w.conditional?.length);
       for (const w of decided) for (const c of w.conditional!) if (c.when.kind !== 'request_done' && !pr.has(c.when.ref)) pr.set(c.when.ref, await this.prOf(c.when.ref));
-      const cfacts = { now: this.now(), work: (id: string) => this.d.store.work.get(id.toLowerCase()), pr: (ref: string) => pr.get(ref) };
+      const cfacts = { now: this.now(), work: (id: string) => this.d.store.work.get(id.toLowerCase()), pr: (ref: string) => this.mergedThisLook.get(ref.toLowerCase()) ?? pr.get(ref) };
       for (const w of decided) {
         for (const c of [...(this.d.store.work.get(w.id)?.conditional ?? [])]) {
           const v = conditionalVerdict(c, cfacts);
@@ -569,7 +584,7 @@ export class BlockerWatch {
     }
     // Merged: the PR's state is read fresh next time.
     this.mergeTries.delete(`${w.id} ${g.ref}`);
-    this.noteMerged(g.ref!);
+    await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
     this.d.orchestrators.mergedOnGreen(w.id, why);
   }
 
@@ -642,7 +657,7 @@ export class BlockerWatch {
         continue;
       }
       this.mergeTries.delete(`${w.id} ${g.ref}`);
-      this.noteMerged(g.ref!);
+      await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
       this.d.orchestrators.mergedOnGreen!(w.id, x.v.why, g);
     }
     if (rest.length) this.d.orchestrators.gatesCleared(w.id, rest.map((x) => x.g), rest.map((x) => x.v.why).join('; '));
@@ -821,7 +836,7 @@ export class BlockerWatch {
       if (h?.state !== 'open' || !h.conflict) continue;
       const key = `${ref}@${h.head ?? ''}`;
       if (this.conflictTold.has(key)) continue;
-      const gated = (w: WorkItem) => w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'pr' && g.ref === ref);
+      const gated = (w: WorkItem) => w.status === 'blocked' && gatesOf(w).some((g) => (g.kind === 'pr' || g.kind === 'ci') && g.ref === ref);
       const waiters = all.filter((w) => gated(w) && !ownsPr(w, ref, h)).map((w) => w.id);
       if (!waiters.length) continue;
       const owners = all.filter((w) => isOpen(w) && ownsPr(w, ref, h));
@@ -898,13 +913,14 @@ export class BlockerWatch {
   }
 
   /**
-   * w7730: FF Factory merged `ref` on green: every gate on it in this look, and the reads after it, take it as merged (a pr
-   * gate clears; GitHub is not asked again until the cache period ends).
+   * w7730: FF Factory merged `ref` on green: its state is read again now, and once GitHub says merged every pr gate on it is
+   * judged on that in this look.
    */
-  private noteMerged(ref: string) {
-    const state: PrState = { state: 'merged', text: `${ref} merged (FF Factory merged it on green)` };
-    this.mergedThisLook.set(ref.toLowerCase(), state);
-    this.prSeen.set(ref.toLowerCase(), { at: this.now(), state });
+  private async noteMerged(ref: string, person?: string) {
+    // Read back, not assumed: on a branch with a merge queue, gh pr merge exiting 0 can mean queued, not merged.
+    this.prSeen.delete(ref.toLowerCase());
+    const state = await this.prOf(ref, person);
+    if (state?.state === 'merged') this.mergedThisLook.set(ref.toLowerCase(), state);
   }
 
   /**
