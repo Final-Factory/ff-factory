@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SOCKET_CONNECT_TIMEOUT_MAX_MS, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_MAX_BACKOFF_MS, SOCKET_SLOW_BACKOFF_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketSpareExpired, socketVerdict } from '../shared/socketPolicy.ts';
+import { SOCKET_CONNECT_TIMEOUT_MAX_MS, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_MAX_BACKOFF_MS, SOCKET_SLOW_BACKOFF_MS, SOCKET_REFUSED_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../shared/socketPolicy.ts';
 
 // The rules behind web/src/api.ts connectSocket (w5318): when the page's live socket gives up on an attempt.
 
@@ -81,4 +81,26 @@ test('w7668: attempts that keep timing out get longer to open and wait longer be
     t += socketConnectTimeoutMs(slow, 0) + socketBackoffMs(attempt, 0, slow + 1);
   }
   assert.ok(n <= 45, `${n} attempts in 35 min`);
+});
+
+test('w7668 review note 1: after a portal restart a page that had timed out looks again within about 2 s, not 15-45 s', () => {
+  // A page that timed out twice waits 4 s (±50%) and up; at five in a row, 15-45 s.
+  assert.ok(socketBackoffMs(10, 0, 5) >= 15_000);
+  // An attempt refused at once (the portal down or restarting) starts the slow count again, so the next wait is the
+  // usual one of at most 2 s (±25%).
+  assert.equal(socketSlowAfterFailure(5, 30), 0);
+  assert.equal(socketSlowAfterFailure(5, SOCKET_REFUSED_MS - 1), 0);
+  assert.ok(socketBackoffMs(10, 0.999, socketSlowAfterFailure(5, 30)) <= SOCKET_MAX_BACKOFF_MS * 1.25);
+  // One that failed late was not refused: a stalled portal keeps its long waits.
+  assert.equal(socketSlowAfterFailure(5, SOCKET_REFUSED_MS), 5);
+  assert.equal(socketSlowAfterFailure(5, SOCKET_CONNECT_TIMEOUT_MS), 5);
+  assert.ok(SOCKET_REFUSED_MS < SOCKET_CONNECT_TIMEOUT_MS / 2);
+  // The held slow attempt closed by the far end (a restart drops it) while the page waits 30 s: try again in about 0.5 s,
+  // never later than the wait it replaces, and never at once.
+  const soon = socketRetryAfterSpareClosedMs(30_000, 0.5);
+  assert.equal(soon, 500);
+  assert.ok(socketRetryAfterSpareClosedMs(30_000, 0) >= 375);
+  assert.ok(socketRetryAfterSpareClosedMs(30_000, 0.999) < 625);
+  assert.equal(socketRetryAfterSpareClosedMs(200, 0.5), 200);
+  assert.equal(socketRetryAfterSpareClosedMs(-5, 0.5), 0);
 });
