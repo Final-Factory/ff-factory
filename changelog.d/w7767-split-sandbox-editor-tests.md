@@ -1,0 +1,1 @@
+- Windows CI: server/machineSandboxesEditors.test.ts is split into five files by theme (WaitLoop, Handover, Editors, Worktree, DiskGuard), each well under the shard's 180 s cap, so one slow-disk runner no longer breaks a shard (w7767).
