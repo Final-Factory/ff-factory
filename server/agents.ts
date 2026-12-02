@@ -158,6 +158,7 @@ import { TITLE_HELP, TITLE_MAX, jobTitle } from './jobTitle.ts';
 import { workerGitIdentity } from './publicGit.ts';
 import { statsLine, systemStats } from './system.ts';
 import { commandLine, launchIndependent, run } from './proc.ts';
+import { fetchBaseClone } from './baseFetch.ts';
 import { type HostHealthMonitor } from './hostHealth.ts';
 import { describeCleanup, describeCleanupItems, describeCleanupLog } from './cleanup.ts';
 import type { BenchTicketGlance, PairPlayer, BuildHold, HostHealth, TimedVerdict } from '../shared/types.ts';
@@ -9391,7 +9392,8 @@ ${w.repo ?? ''}
           wrap(async ({ filter }) => {
             // Same lock as sandbox provisioning: concurrent fetches on one clone race on ref locks.
             const r = await withBaseRepoLock(async () => {
-              await run('git', ['-C', this.cfg.repo.basePath, 'fetch', '--prune', 'origin'], { timeoutMs: 5 * 60_000 });
+              // w7790: origin checked, and its approved URL fetched in the portal's own git folder (server/baseFetch.ts).
+              await fetchBaseClone({ basePath: this.cfg.repo.basePath, dataDir: this.cfg.dataDir, what: 'list_branches', timeoutMs: 5 * 60_000 });
               return run('git', ['-C', this.cfg.repo.basePath, 'branch', '-r', '--sort=-committerdate', '--format=%(refname:short)  %(committerdate:relative)']);
             });
             const rows = r.stdout.split('\n').filter((l) => l && (!filter || l.toLowerCase().includes(filter.toLowerCase())));
