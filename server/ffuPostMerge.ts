@@ -4,7 +4,11 @@
 // merge that broke them on main, tells its pull request, and prints one log line, POSTMERGE_VERDICT {json}. Every 3 minutes
 // this reads the newest runs on main, and for a finished one whose culprit job ran:
 //
-// - "reverted": the request the reverted pull request belongs to (it lists the PR, or the PR's `Request:` / `Part of:` line
+// - "named" (w7754: the job runs --name-only, so CI pushes nothing to main): FF Factory opens the culprit's revert as a pull
+//   request and merges it once its checks pass (batchRevert.ts, the same for the game repo's master batch), and the request
+//   the culprit belongs to is told to land the fix again; one it cannot open (a revert that does not apply, no pull request
+//   in the verdict) goes to the ops people;
+// - "reverted" (the job pushed the revert itself, before w7754): the request the reverted pull request belongs to (it lists the PR, or the PR's `Request:` / `Part of:` line
 //   names it) must land its fix again. A done request is reopened and the dispatcher told; an open one is told
 //   (Orchestrators.tellPostMergeRevert). The revert itself is done already, so nothing is filed;
 // - "not reverted", "no culprit", a job that printed no verdict or one this does not know, and a revert whose pull request
@@ -30,6 +34,7 @@ import { cleanLine } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
 import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh } from './masterBatch.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
+import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
 
 const EVERY_MS = 3 * 60_000;
@@ -68,7 +73,7 @@ export function ffuPostMergeSettings(cfg: Pick<Config, 'ffuPostMerge'>): FfuPost
 // ---------------------------------------------------------------- the verdict line
 
 /** The verdicts postmerge_culprit.py prints (its finish() calls). */
-export const VERDICTS = ['reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert'] as const;
+export const VERDICTS = ['named', 'reverted', 'not reverted', 'no culprit', 'not reproduced', 'already reverted', 'would revert'] as const;
 export type PostMergeVerdictKind = (typeof VERDICTS)[number];
 
 export interface PostMergeVerdict {
@@ -143,6 +148,8 @@ export interface FfuPostMergeDeps {
   orchestrators: Pick<Orchestrators, 'tellPostMergeRevert' | 'toPeople'>;
   /** The GitHub reads; default gh on the system payer's token, the culprit job of ci.yml on main. */
   gh?: MasterBatchGh;
+  /** w7754: opens a named culprit's revert as a pull request and merges it on green (batchRevert.ts). */
+  reverts?: Pick<BatchReverts, 'open'> & Partial<Pick<BatchReverts, 'attach'>>;
   now?: () => number;
 }
 
@@ -275,6 +282,8 @@ export class FfuPostMergeWatch {
     }
     const what = `${v.culprit ? short(v.culprit) : 'the culprit'}${v.pr ? ` (PR #${v.pr})` : ''}`;
     switch (v.verdict) {
+      case 'named':
+        return this.revertNamed(s, run, v, did);
       case 'reverted':
         return this.handBack(s, run, v, did);
       case 'not reproduced':
@@ -293,6 +302,59 @@ export class FfuPostMergeWatch {
         this.toOps(run, `its ${CULPRIT_JOB} job printed a verdict FF Factory does not know ("${v.said}"): ${v.why || 'no reason given'}. A person must look, and server/ffuPostMerge.ts learn it.`, did);
         return true;
     }
+  }
+
+  /**
+   * w7754: a named culprit (--name-only): FF Factory opens its revert as a pull request (merged on green by batchRevert.ts),
+   * and the request its pull request belongs to lands the fix again; anything it cannot do goes to the ops people.
+   */
+  private async revertNamed(s: FfuPostMergeSettings, run: BatchRun, v: PostMergeVerdict, did: string[]): Promise<boolean> {
+    const culprit = v.culprit ? short(v.culprit) : 'the culprit';
+    if (!v.pr) {
+      this.toOps(run, `its post-merge checks were red and the ${CULPRIT_JOB} job named ${culprit} but no pull request, so FF Factory opened no revert. Main is still red: a person reverts it.`, did);
+      return true;
+    }
+    if (!this.d.reverts) {
+      this.toOps(run, `its post-merge checks were red and the ${CULPRIT_JOB} job named PR #${v.pr} (${culprit}), but this portal opens no reverts. Main is still red: a person reverts it.`, did);
+      return true;
+    }
+    const linked = await this.linkedTo(s, v.pr);
+    if (!linked) return false;
+    const body = [
+      `Reverts #${v.pr}.`,
+      '',
+      `ffu's post-merge checks on ${BRANCH}${run.url ? ` (${run.url})` : ''} went red, and the ${CULPRIT_JOB} job's bisect named this merge, ${v.culprit ?? culprit}, as the culprit: ${cleanLine(v.why || 'the bisect blamed it', 400)}.`,
+      '',
+      `FF Factory opened this revert and merges it by itself once its checks pass (w7754; ff-factory docs/intake.md, "Reverting a batch culprit"). The culprit's request lands the fix again on a new pull request. Do not merge another revert of #${v.pr} beside it.`,
+    ].join('\n');
+    const r = await this.d.reverts.open({ repo: s.repo, pr: v.pr, body, by: `ffu's post-merge run ${run.id}` });
+    if (!r.ok) {
+      this.toOps(run, `its post-merge checks were red and the ${CULPRIT_JOB} job named PR #${v.pr} (${culprit}), but FF Factory did not open its revert: ${r.why}. Main may still be red: a person reverts it.`, did);
+      return true;
+    }
+    if (r.repeat) {
+      did.push(`run ${run.id}: PR #${v.pr} named again; its revert PR #${r.number} is open already`);
+      return true;
+    }
+    const mark = `ffu post-merge revert PR #${r.number} of PR #${v.pr}`;
+    const text = `ffu's post-merge checks failed at ${culprit}, the merge of PR #${v.pr} (https://github.com/${s.repo}/pull/${v.pr}), and passed before it: ${v.why || 'the bisect blamed it'}.${run.url ? ` Run: ${run.url}` : ''} FF Factory opened its revert, PR #${r.number} (${r.url}), and merges it by itself once its checks pass: do not revert it yourself. Only if FF Factory tells this request it could not merge it (red, closed, conflicting, a merge GitHub refused), revert PR #${v.pr} by hand: fix PR #${r.number} so its checks pass, or close it and open your own revert (a branch from origin/${BRANCH}, \`git revert -m 1 <PR #${v.pr}'s merge commit>\`), merged on green. Once the revert is on ${BRANCH}, land the fix again: a new branch from origin/${BRANCH}, \`git revert -m 1 <the revert's merge commit>\` there to start from the original change, fix what the run's failing check shows, and open a new pull request.`;
+    const told: string[] = [];
+    for (const w of linked) {
+      try {
+        const t = this.d.orchestrators.tellPostMergeRevert(w.id, { mark, line: `${mark}: PR #${v.pr} broke ffu main's post-merge checks; FF Factory reverts it, land the fix again`, text });
+        if (t) told.push(`${w.id} (${t})`);
+      } catch (e) {
+        console.warn(`ffu post-merge: could not tell ${w.id}: ${(e as Error).message}`);
+      }
+    }
+    if (told.length) {
+      this.d.reverts.attach?.(s.repo, v.pr, told.map((x) => x.split(' ')[0]));
+      did.push(`run ${run.id}: opened revert PR #${r.number} of PR #${v.pr}, told ${told.join(', ')}`);
+      return true;
+    }
+    const why = linked.length ? `its request${linked.length > 1 ? 's' : ''} ${linked.map((w) => `${w.id} (${w.status})`).join(', ')} cannot take it (closed without a DONE: cancelled or rejected)` : 'no request lists it and its description names none (no `Request: wNNN` line)';
+    this.toOps(run, `its post-merge checks were red at PR #${v.pr} (${culprit}); FF Factory opened its revert, PR #${r.number}, and merges it on green, but ${why}. A person decides who lands the fix again.`, did);
+    return true;
   }
 
   /** A reverted culprit: the request its pull request belongs to lands the fix again; with none, the ops people hear. */

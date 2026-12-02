@@ -8460,19 +8460,36 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w7754 (w7779's review): FF Factory's revert of this request's culprit PR cannot merge (server/batchRevert.ts), so its
+   * worker reverts by hand. Once per `mark`. A request blocked (on the revert PR, as its brief says) is unblocked, so its
+   * worker resumes with `text`; any other is told as tellPostMergeRevert tells (a done one reopened).
+   */
+  revertFailed(id: string, a: { mark: string; line: string; text: string }): 'unblocked' | 'reopened' | 'told' | 'already' | false {
+    const w = this.store.work.get(id);
+    if (!w) return false;
+    if (w.log.some((l) => l.includes(a.mark))) return 'already';
+    if (w.status !== 'blocked' || !w.blocked) return this.tellPostMergeRevert(id, a, 'FF Factory (batch revert)');
+    w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: 'FF Factory (batch revert)', text: a.text.slice(0, 2000) }].slice(-20);
+    this.stamp(w, a.line);
+    this.store.putWork(w);
+    this.unblock(id, a.text);
+    return 'unblocked';
+  }
+
+  /**
    * ffu's post-merge checks reverted a pull request of this request on main (w4930, server/ffuPostMerge.ts): its fix must
    * land again. Once per `mark`. A done request is reopened (its reverted PR no longer counts, w731) and the dispatcher told,
    * so a worker re-lands it; an open one keeps its state and a worker busy on it is told. `text` goes into its notes, for
    * the next worker's brief, and to its people. Answers what was done ('already' when the mark is on it), or false when it
    * is missing or closed another way (cancelled, rejected): then nobody re-lands it here, and the caller tells the ops people.
    */
-  tellPostMergeRevert(id: string, a: { mark: string; line: string; text: string }): 'reopened' | 'told' | 'already' | false {
+  tellPostMergeRevert(id: string, a: { mark: string; line: string; text: string }, by = 'FF Factory (ffu post-merge checks)'): 'reopened' | 'told' | 'already' | false {
     const w = this.store.work.get(id);
     if (!w) return false;
     if (w.log.some((l) => l.includes(a.mark))) return 'already';
     if (!isOpen(w) && w.status !== 'done') return false;
     const reopen = w.status === 'done';
-    w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: 'FF Factory (ffu post-merge checks)', text: a.text.slice(0, 2000) }].slice(-20);
+    w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by, text: a.text.slice(0, 2000) }].slice(-20);
     if (reopen) {
       const words = this.reopened(w);
       w.status = reopenedStatus(w);

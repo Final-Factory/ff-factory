@@ -14,6 +14,7 @@ import type { Config } from './config.ts';
 import { JOB_SKIPPED, ghMasterBatch, type BatchRun, type MasterBatchGh, type PrFacts } from './masterBatch.ts';
 import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict } from './ffuPostMerge.ts';
 import type { RunResult } from './proc.ts';
+import type { RevertOpened } from './batchRevert.ts';
 import type { Requester, UserInfo, WorkItem } from '../shared/types.ts';
 
 // The end-to-end test starts orchestrators on the real Agents with the scripted fake SDK.
@@ -149,7 +150,7 @@ function setup(t: { after: (fn: () => void) => void }) {
   const known = new Map([BEN, LOTH].map((r) => [r.userId, r]));
   const identity = { systemPayer: () => BEN, requester: (id?: string) => (id ? known.get(id) : undefined) };
   const gh = new FakeGh();
-  const make = () => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, now: () => NOW });
+  const make = (reverts?: FakeReverts) => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, now: () => NOW });
   return { dir, work, told, people, answer, gh, make };
 }
 
@@ -316,4 +317,68 @@ test('w4930: end to end on the real ledger: a done request is reopened with the 
   // The same mark again changes nothing.
   assert.equal(o.tellPostMergeRevert('w50', { mark: 'ffu post-merge run 100 reverted bbbbbbbbbb', line: 'again', text: 't' }), 'already');
   assert.equal(store.work.get('w50')!.log.filter((l) => l.includes('ffu post-merge run 100')).length, 1);
+});
+
+// ---------------------------------------------------------------- w7754: a named culprit's revert is a pull request
+
+class FakeReverts {
+  asked: { repo: string; pr: number; body: string; by: string }[] = [];
+  answer: RevertOpened = { ok: true, number: 1601, url: `https://github.com/${REPO}/pull/1601`, repeat: false };
+  async open(a: { repo: string; pr: number; title?: string; body: string; by: string }): Promise<RevertOpened> {
+    this.asked.push({ repo: a.repo, pr: a.pr, body: a.body, by: a.by });
+    return this.answer;
+  }
+  attached: string[] = [];
+  attach(repo: string, pr: number, ids: readonly string[]) {
+    this.attached.push(`${repo}#${pr} ${ids.join(',')}`);
+  }
+}
+
+test('w7754: a named culprit gets FF Factory revert PR, and its request is told to land the fix again, not to revert', async (t) => {
+  const { work, told, people, gh, make } = setup(t);
+  work.set('w900', item('w900', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  gh.list = [run(50)];
+  gh.logs.set(50, logOf(verdict({ verdict: 'named', revert: null, why: 'bbbbbbbbbb is the first failing commit after dddddddddd' })));
+  const reverts = new FakeReverts();
+  const w = make(reverts);
+  await w.tick();
+  assert.equal(reverts.asked.length, 1);
+  assert.deepEqual([reverts.asked[0].repo, reverts.asked[0].pr, reverts.asked[0].by], [REPO, 921, "ffu's post-merge run 50"]);
+  assert.ok(reverts.asked[0].body.startsWith('Reverts #921.\n') && reverts.asked[0].body.includes('first failing commit'));
+  assert.deepEqual(told.map((x) => [x.id, x.mark]), [['w900', 'ffu post-merge revert PR #1601 of PR #921']]);
+  assert.ok(told[0].text.includes('do not revert it yourself') && told[0].text.includes('PR #1601'), told[0].text);
+  assert.ok(told[0].text.includes('Only if FF Factory tells this request it could not merge it') && told[0].text.includes('revert PR #921 by hand'), told[0].text);
+  assert.deepEqual(reverts.attached, [`${REPO}#921 w900`], 'told if the revert cannot merge');
+  assert.deepEqual(people, []);
+  await w.tick();
+  await make(reverts).tick();
+  assert.equal(reverts.asked.length, 1, 'each run once');
+});
+
+test('w7754: a named culprit FF Factory cannot revert goes to the ops people; a repeat tells nobody', async (t) => {
+  const { work, told, people, gh, make } = setup(t);
+  work.set('w900', item('w900', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  const named = (o: Record<string, unknown> = {}) => logOf(verdict({ verdict: 'named', revert: null, ...o }));
+  gh.list = [run(60), run(61)];
+  gh.logs.set(60, named({ pr: null }));
+  gh.logs.set(61, named());
+  const reverts = new FakeReverts();
+  reverts.answer = { ok: false, why: 'GitHub: This pull request cannot be reverted automatically' };
+  await make(reverts).tick();
+  assert.equal(people.length, 2, people.map((p) => p.text).join('\n'));
+  assert.match(people[0].text, /run 60 .*no pull request, so FF Factory opened no revert/);
+  assert.match(people[1].text, /run 61 .*did not open its revert: GitHub: This pull request cannot be reverted automatically/);
+  assert.deepEqual(told, []);
+  // No reverts at all (a portal without the module): the ops people, never a silent drop.
+  gh.list.push(run(62));
+  gh.logs.set(62, named());
+  await make().tick();
+  assert.match(people[2].text, /run 62 .*this portal opens no reverts/);
+  // The same PR named again by a later run while its revert is open: a did line only.
+  reverts.answer = { ok: true, number: 1601, url: '', repeat: true };
+  gh.list.push(run(63));
+  gh.logs.set(63, named());
+  await make(reverts).tick();
+  assert.equal(people.length, 3);
+  assert.deepEqual(told, []);
 });

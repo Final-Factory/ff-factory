@@ -180,7 +180,7 @@ import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './fire
 import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type GhLoginDeps } from './ghLogin.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
-import { RunnerAdopt, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
+import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
@@ -6887,7 +6887,7 @@ export class Daemon {
         const problem = runnerAdoptMsgProblem(msg as unknown as Record<string, unknown>);
         if (problem || !this.runnerAdopter) {
           const text = problem ?? 'this daemon adopts no runner (not a Windows machine with a runner profile)';
-          log(`runner adopt: refused: ${text}`);
+          log(adoptRefusedLine(text));
           return reply(false, 'refused', text);
         }
         void this.runnerAdopter.adopt(msg.name, String(msg.why ?? 'a person').slice(0, 200), msg.githubToken).then(
