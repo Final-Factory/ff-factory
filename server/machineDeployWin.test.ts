@@ -1109,7 +1109,7 @@ $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; 
   assert.equal(out, '748,760', 'the daemon and its shell; not the runner\'s run.cmd, run-helper.cmd, listener, worker, nor the job\'s cargo');
 });
 
-test('windows (real PowerShell): a keeper no live long-runs record names is still spared, and named (w7687 warn only; review w7430 minor 1)', { skip: !powershell && 'no PowerShell here' }, () => {
+test('windows (real PowerShell): a keeper no live long-runs record names ends with the daemon under enforce, and is spared under warn (w7724; w7687, review w7430 minor 1)', { skip: !powershell && 'no PowerShell here' }, () => {
   const now = Math.floor(Date.now() / 1000);
   const procs = [
     { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\daemon.ts', At: now - 7200 },
@@ -1119,6 +1119,10 @@ test('windows (real PowerShell): a keeper no live long-runs record names is stil
     { ProcessId: 784, ParentProcessId: 748, Name: 'node-123-456-2.exe', CommandLine: `"C:\\ff\\tools\\low\\node-123-456-2.exe" -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 3600 },
     // a reused pid: a record names 788, but this process started an hour after that record (no keeper of it)
     { ProcessId: 788, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 1800 },
+    // the night under the unlisted keeper 784 goes with it under enforce
+    { ProcessId: 789, ParentProcessId: 784, Name: 'bash.exe', CommandLine: 'bash.exe nightly_run.sh', At: now - 3590 },
+    // young: started 30 s ago, before its record is written; spared and not named, under either rule
+    { ProcessId: 796, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 30 },
   ];
   const dir = tmpDir('keeper-runs-');
   const lr = path.join(dir, 'long-runs');
@@ -1129,18 +1133,61 @@ test('windows (real PowerShell): a keeper no live long-runs record names is stil
   fs.writeFileSync(path.join(lr, 'lr-old.json'), JSON.stringify({ id: 'lr-old', pid: 784, startedAt: iso(now - 22 * 3600) }));
   fs.writeFileSync(path.join(lr, 'lr-bad.json'), '{ half');
   fs.writeFileSync(path.join(lr, 'other.json'), JSON.stringify({ pid: 784, startedAt: iso(now - 3599) }));
-  const run = (agents: boolean, runs: string) => {
+  const run = (agents: boolean, runs: string, rule = '', env: Record<string, string> = {}) => {
     const script = `${win.KILL_SET}
 $FFDirs = @($env:FF_DIR)
 $procs = ConvertFrom-Json $env:FF_PROCS
 $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
 ${runs}
-$k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}' $runs) -join ','
+$k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}' $runs ${rule}) -join ','
 "$k|$($script:FFKeeperUnlisted -join ',')|$(@($runs | ForEach-Object { $_.pid }) -join ',')"`;
-    return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs), FF_DIR: dir }, encoding: 'utf8' }).trim();
+    const e: Record<string, string | undefined> = { ...process.env, FF_PROCS: JSON.stringify(procs), FF_DIR: dir, ...env };
+    if (!('FF_KEEPER_RULE' in env)) delete e.FF_KEEPER_RULE;
+    return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: e, encoding: 'utf8' }).trim();
   };
-  assert.equal(run(false, '$runs = @(Get-FFKeeperRuns)'), '748|784,788|780,788', 'a record past 21 h, a half-written one and a file of another name name nothing; 784 and the reused 788 are spared and named');
-  assert.equal(run(true, '$runs = @(Get-FFKeeperRuns)'), '748,780,784,788||780,788', 'with -Agents every keeper ends, as before, and none is named');
-  assert.equal(run(false, '$runs = $null'), '748||', 'no records asked (migrate.ts, the old call): nothing named');
-  assert.doesNotMatch(win.KILL_SET, /FFKeeperUnlisted[^\n]*(Enqueue|\$kill\.Add)/, 'warn only: a keeper is never queued for being unlisted');
+  const records = '$runs = @(Get-FFKeeperRuns)';
+  // enforce, as Stop-FFDaemon passes it by default (Get-FFKeeperRule)
+  assert.equal(run(false, records, '(Get-FFKeeperRule)'), '748,784,788,789|784,788|780,788', 'enforce: the unlisted 784 (its only record is past 21 h) and the reused 788 end with the daemon, 784\'s night with it; the listed 780 and the 30 s old 796 are spared');
+  assert.equal(run(false, records, "'enforce'"), '748,784,788,789|784,788|780,788', 'enforce named outright: the same');
+  // the way back to warn: FF_KEEPER_RULE=warn in the environment or in daemon.json's env
+  assert.equal(run(false, records, '(Get-FFKeeperRule)', { FF_KEEPER_RULE: 'warn' }), '748|784,788|780,788', 'FF_KEEPER_RULE=warn: every keeper is spared and the unlisted ones are named, as #1847 did');
+  fs.writeFileSync(path.join(dir, 'daemon.json'), JSON.stringify({ env: { FF_KEEPER_RULE: 'warn' } }));
+  assert.equal(run(false, records, '(Get-FFKeeperRule)'), '748|784,788|780,788', 'daemon.json env FF_KEEPER_RULE=warn: the same');
+  fs.writeFileSync(path.join(dir, 'daemon.json'), JSON.stringify({ env: { FF_KEEPER_RULE: 'enforce' } }));
+  assert.equal(run(false, records, '(Get-FFKeeperRule)'), '748,784,788,789|784,788|780,788', 'any other value is enforce');
+  fs.writeFileSync(path.join(dir, 'daemon.json'), '{ half');
+  assert.equal(run(false, records, '(Get-FFKeeperRule)'), '748,784,788,789|784,788|780,788', 'an unreadable daemon.json is enforce');
+  // no rule passed (an older caller): warn
+  assert.equal(run(false, records), '748|784,788|780,788', 'no rule passed: warn, as before');
+  assert.equal(run(true, records, "'enforce'"), '748,780,784,788,796,789||780,788', 'with -Agents every keeper ends, as before, and none is named');
+  assert.equal(run(false, '$runs = $null', "'enforce'"), '748||', 'no records asked (migrate.ts, the old call): every keeper spared, nothing named, even under enforce');
+});
+
+test('windows (real PowerShell): a stop in the middle of a live long run spares its keeper and ends an unlisted one, read from the live process list (w7724)', { skip: !powershell && 'no PowerShell here' }, async () => {
+  // Real keepers of KEEPER_RX's form (node.exe -e "/*mark*/ ..."), seen through Get-CimInstance as Stop-FFDaemon sees them.
+  // The listed one stands for lr-20261202T081341-96fa03, the night that survived two daemon restarts on 2026-12-02.
+  const start = () => spawn(process.execPath, ['-e', `/*${KEEPER_MARK}*/ setTimeout(() => {}, 120000)`], { stdio: 'ignore', windowsHide: true });
+  const listed = start();
+  const unlisted = start();
+  try {
+    await new Promise((r) => setTimeout(r, 1500));
+    const dir = tmpDir('keeper-live-');
+    fs.mkdirSync(path.join(dir, 'long-runs'));
+    fs.writeFileSync(path.join(dir, 'long-runs', 'lr-20261202T081341-96fa03.json'), JSON.stringify({ id: 'lr-20261202T081341-96fa03', pid: listed.pid, startedAt: new Date().toISOString() }));
+    const script = `${win.KILL_SET}
+$FFDirs = @($env:FF_DIR)
+$all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
+$runs = @(Get-FFKeeperRuns)
+$ids = @(${listed.pid}, ${unlisted.pid})
+$mine = @($all | Where-Object { $ids -contains [int]$_.ProcessId } | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = $_.CreationDate.AddMinutes(-5) } })
+$k = (Get-FFKillSet $mine @('C:\\nothing\\daemon.ts') @() $false '${win.KEEPER_RX}' $runs 'enforce')
+"$($k -join ',')|$($script:FFKeeperUnlisted -join ',')"`;
+    const env: Record<string, string | undefined> = { ...process.env, FF_DIR: dir };
+    delete env.FF_KEEPER_RULE;
+    const out = execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env, encoding: 'utf8' }).trim();
+    assert.equal(out, `${unlisted.pid}|${unlisted.pid}`, `only the unlisted keeper (${unlisted.pid}) is queued and named; the night's keeper (${listed.pid}) is spared`);
+  } finally {
+    listed.kill();
+    unlisted.kill();
+  }
 });

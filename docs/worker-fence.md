@@ -179,6 +179,16 @@ worker:
   live run of the caller's own sandbox sooner: the daemon writes "stop" to that keeper's stdin, which only the daemon
   process that started it holds, so a stop never reaches a process that reused the pid (review w6379 finding 7). A run
   from before the daemon's last start can no longer be stopped this way and ends at its limit.
+- **Outlives the daemon only when listed** (w7724; w7687 warned first): a daemon stop or update (Stop-FFDaemon,
+  server/machineDeployWin.ts) spares a keeper only if a live `<appDir>/long-runs/lr-*.json` record names its pid. The
+  record's `startedAt` must fall within 10 minutes after the keeper started, and the record must be under 21 hours old.
+  - **Unlisted keepers:** an unlisted keeper and its night end with the daemon, and the stop prints
+    "long runs (enforce, w7724): keeper pid(s) ... ended".
+  - **Exceptions:** a keeper under 2 minutes old is always spared, since its record is written just after it starts. A
+    long-runs folder that cannot be listed falls back to warn.
+  - **The way back to warn:** `FF_KEEPER_RULE=warn` in daemon.json's env (machine_update env) or in the stop's
+    environment. Every keeper is then spared, and the unlisted ones are named, as #1847 did.
+  - **With -Agents** (a stop or an uninstall), every keeper ends, as before.
 - **Only one route**, a sandbox worker's only, at most 2 live per sandbox: `nightly` runs the game repo's
   `scripts/nightly/nightly_run.sh` in the caller's own sandbox, as a plain file there (no link out; junctions included, through
   `fs.realpathSync.native`, since the JS realpath leaves a Windows junction unresolved, review w6379 finding 6). It is allowed only for
