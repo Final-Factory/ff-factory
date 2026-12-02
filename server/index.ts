@@ -2965,7 +2965,7 @@ server.on('upgrade', (req, socket, head) => {
             pageSockets.cpu(ws, cpuSampler.between(cpuAtOpen, cpuSampler.sample()));
             pageSockets.sent(ws, sentPerf - t0, sentPerf);
           });
-          pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids.length } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
+          pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids?.length ?? whole.work?.length ?? 0 } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
           if (Date.now() - lastSizesAt >= 3_600_000) {
             lastSizesAt = Date.now();
             setImmediate(() => console.log(`page state sizes: ${stateSizes(state)}`));

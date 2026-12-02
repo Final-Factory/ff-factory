@@ -3,6 +3,10 @@
 // The page sends a hash of each part it holds, and of each request in `work` (`parts` on /ws); the server leaves out
 // every part, and every request, whose JSON hashes the same now, and says which (AppState.partsKept, workDelta). The
 // hash is of the page's own copy as it stands, the live events laid on it, so a part the events left behind is sent.
+// w7720: a ledger too long for a hash per request (4.27 MB, thousands of requests, on 2026-12-02: every reconnect got it
+// whole) goes as hashes of hashes instead (`workb`): each request falls in one of up to 256 buckets by its id, a bucket's
+// hash is of its requests' ids and hashes, and the server resends only the requests of the buckets that differ, and not
+// even the list of ids when the page's order hash says it holds the same requests in the same order (workDelta.same).
 import type { AppState, WorkItem } from './types.ts';
 
 /** The whole parts a page may keep: the biggest after sessions and work (server/pageState.ts stateSizes). */
@@ -11,6 +15,34 @@ export type KeptPart = (typeof KEPT_PARTS)[number];
 
 /** The longest `parts` a server reads: 100 requests at about 18 characters each, and the whole parts. */
 export const PARTS_HAVE_MAX = 4096;
+
+/**
+ * w7720: how many buckets a long ledger's hashes go in (`workb`), the first that fits: 256 hashes of up to 11 characters
+ * fit PARTS_HAVE_MAX with the whole parts, and a reconnect after one request changed resends that request's bucket, about
+ * 1/256 of the ledger (about 24 KB of a 4.46 MB test ledger; 60 KB more for the ids when the order moved). A server
+ * reads any count from 1 to WORK_BUCKETS_MAX.
+ */
+export const WORK_BUCKETS = [256, 128, 64] as const;
+export const WORK_BUCKETS_MAX = 1024;
+
+/** Which of `n` buckets a request falls in, by its id (FNV-1a): the same on the page and the server. */
+export function bucketOf(id: string, n: number): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 0x01000193);
+  return (h >>> 0) % n;
+}
+
+/** Each bucket's hash of its requests' ids and hashes, in id order (so the ledger's order does not move it). */
+export function bucketHashes(work: readonly WorkItem[], n: number): string[] {
+  const buckets: string[][] = Array.from({ length: n }, () => []);
+  for (const w of work) buckets[bucketOf(w.id, n)].push(`${w.id}=${hashOf(w)}`);
+  return buckets.map((b) => hashText(b.sort().join('\n')));
+}
+
+/** The hash of the requests' ids in order: equal, the page lays the changed ones on its own list as it stands. */
+export function orderHash(work: readonly WorkItem[]): string {
+  return hashText(work.map((w) => w.id).join(','));
+}
 
 /** A 53-bit hash of a string (cyrb53), in base 36: the same on the page and the server for the same JSON. */
 export function hashText(s: string): string {
@@ -34,7 +66,8 @@ export function hashText(s: string): string {
  */
 const hashMemo = new Map<string, string>();
 let hashMemoChars = 0;
-export const HASH_MEMO_CHARS = 4_000_000;
+// w7720: more than the whole ledger (4.27 MB on 2026-12-02), or each reconnect emptied it partway and hashed it all again.
+export const HASH_MEMO_CHARS = 12_000_000;
 export function hashOf(v: unknown): string {
   const s = JSON.stringify(v ?? null);
   let h = hashMemo.get(s);
@@ -55,16 +88,36 @@ export function partsHave(app: AppState | null | undefined): string | undefined 
   if (!app) return undefined;
   const out: string[] = [];
   for (const k of KEPT_PARTS) if (app[k] !== undefined) out.push(`${k}:${hashOf(app[k])}`);
-  // The requests only while they fit (a page that gathered many from events then gets them all).
-  const work = app.work?.length ? `work:${app.work.map((w) => `${w.id}=${hashOf(w)}`).join(',')}` : '';
-  if (work && out.join(';').length + work.length < PARTS_HAVE_MAX) out.push(work);
+  // A hash per request while they fit; else (w7720) the order hash and the buckets' hashes, the most buckets that fit.
+  if (app.work?.length) {
+    const used = out.join(';').length + 1;
+    const work = `work:${app.work.map((w) => `${w.id}=${hashOf(w)}`).join(',')}`;
+    if (used + work.length < PARTS_HAVE_MAX) out.push(work);
+    else {
+      const order = orderHash(app.work);
+      for (const n of WORK_BUCKETS) {
+        const workb = `workb:${order},${bucketHashes(app.work, n).join(',')}`;
+        if (used + workb.length < PARTS_HAVE_MAX) {
+          out.push(workb);
+          break;
+        }
+      }
+    }
+  }
   return out.length ? out.join(';') : undefined;
 }
 
 /** A page's `parts`, read: the whole parts' hashes and the requests'. Anything malformed is left out (it is then sent). */
-export function readPartsHave(raw: string | null | undefined): { parts: Map<string, string>; work: Map<string, string> } {
+export interface PartsHave {
+  parts: Map<string, string>;
+  work: Map<string, string>;
+  /** w7720: the page's order hash and its buckets' hashes (`workb`), when it sent them. */
+  buckets?: { order: string; hashes: string[] };
+}
+export function readPartsHave(raw: string | null | undefined): PartsHave {
   const parts = new Map<string, string>();
   const work = new Map<string, string>();
+  let buckets: PartsHave['buckets'];
   if (!raw || raw.length > PARTS_HAVE_MAX) return { parts, work };
   for (const piece of raw.split(';')) {
     const i = piece.indexOf(':');
@@ -76,18 +129,24 @@ export function readPartsHave(raw: string | null | undefined): { parts: Map<stri
         const m = /^([\w-]{1,40})=([a-z0-9]{1,12})$/.exec(pair);
         if (m) work.set(m[1], m[2]);
       }
+    } else if (k === 'workb') {
+      const [order, ...hashes] = v.split(',');
+      const ok = (h: string) => /^[a-z0-9]{1,12}$/.test(h);
+      if (ok(order) && hashes.length >= 1 && hashes.length <= WORK_BUCKETS_MAX && hashes.every(ok)) buckets = { order, hashes };
     } else if ((KEPT_PARTS as readonly string[]).includes(k) && /^[a-z0-9]{1,12}$/.test(v)) parts.set(k, v);
   }
-  return { parts, work };
+  return buckets ? { parts, work, buckets } : { parts, work };
 }
 
 /**
  * The server's side: `state` (built whole) less what the page said it holds unchanged. Kept parts are deleted from it
  * and named in `partsKept`; unchanged requests are left out of `work`, and `workDelta.ids` lists every request in order.
+ * w7720: from buckets, `work` holds every request of each bucket whose hash differs (the server cannot tell which of
+ * them changed), and `workDelta` is `{ same: true }` in place of the ids when the page's order hash is the server's.
  */
 export function dropKeptParts(state: AppState, raw: string | null | undefined): AppState {
   const have = readPartsHave(raw);
-  if (!have.parts.size && !have.work.size) return state;
+  if (!have.parts.size && !have.work.size && !have.buckets) return state;
   const out: AppState = { ...state };
   const kept: KeptPart[] = [];
   for (const k of KEPT_PARTS) {
@@ -103,6 +162,14 @@ export function dropKeptParts(state: AppState, raw: string | null | undefined): 
     if (changed.length < state.work.length) {
       out.work = changed;
       out.workDelta = { ids: state.work.map((w) => w.id) };
+    }
+  } else if (have.buckets && state.work) {
+    const { order, hashes } = have.buckets;
+    const differ = bucketHashes(state.work, hashes.length).map((h, i) => h !== hashes[i]);
+    const changed = state.work.filter((w) => differ[bucketOf(w.id, hashes.length)]);
+    if (changed.length < state.work.length) {
+      out.work = changed;
+      out.workDelta = orderHash(state.work) === order ? { same: true } : { ids: state.work.map((w) => w.id) };
     }
   }
   return out;
@@ -125,7 +192,10 @@ export function fillKeptParts(had: AppState | null | undefined, next: AppState):
     const byId = new Map<string, WorkItem>((had.work ?? []).map((w) => [w.id, w]));
     for (const w of next.work ?? []) byId.set(w.id, w);
     const work: WorkItem[] = [];
-    for (const id of next.workDelta.ids) {
+    // w7720: `same`: the page's own requests, in its order (the server matched its order hash).
+    const ids = next.workDelta.ids ?? (next.workDelta.same ? (had.work ?? []).map((w) => w.id) : undefined);
+    if (!ids) return undefined;
+    for (const id of ids) {
       const w = byId.get(id);
       if (!w) return undefined;
       work.push(w);

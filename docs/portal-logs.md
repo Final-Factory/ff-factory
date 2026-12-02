@@ -238,6 +238,13 @@ message:
   (`SessionRevs.since`). A page copy that gains or loses its last report with no change to its session (3 days idle, or
   a shown request naming it) is a new rev too (`SessionRevs.pageCopy`, saved in `session-revs.json`), so the delta
   still lands where a fresh load does.
+- `, kept <parts>, <n> of <m> requests changed` (w6336, w7720): what a reconnect did not resend. `kept` names the whole
+  parts the page held unchanged; `<n> of <m>` is how many requests (ledger items) went of all. A small ledger is compared
+  request by request; one too long for that (the live one, about 7,700 requests and 4.3 MB on 2026-12-02) is compared in
+  256 buckets by request id (shared/pageParts.ts `workb`), so `<n>` is every request of each bucket that changed, about
+  30-40 per changed request. With nothing changed `<n>` is 0, and the line's `<KB>` is then mostly sessions and the parts
+  not kept: a few tens of KB, where before w7720 every reconnect showed about 4,400 KB. A line with `<KB>` in the
+  thousands and no `requests changed` is a first load, a page from before w7720, or a page whose own copy was empty.
 - `, queued <ms>` before `(<n> open)` (w7668): how long the open waited for its turn. Each open's first state is built on
   a turn of the event loop of its own, in arrival order (server/pageOpenQueue.ts), so the machine links' handshakes and
   the other sockets are served between two pages' builds. Before w7668, opens that arrived together were built back to

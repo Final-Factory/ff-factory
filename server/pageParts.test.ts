@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AppState } from '../shared/types.ts';
-import { dropKeptParts, fillKeptParts, HASH_MEMO_CHARS, hashOf, hashText, partsHave, PARTS_HAVE_MAX, readPartsHave } from '../shared/pageParts.ts';
+import { bucketHashes, dropKeptParts, fillKeptParts, HASH_MEMO_CHARS, hashOf, hashText, orderHash, partsHave, PARTS_HAVE_MAX, readPartsHave } from '../shared/pageParts.ts';
 
 /** A state with the parts a reconnect may keep, as plain JSON values (what the page parses). */
 function stateOf(work: { id: string; title: string }[], machineNote = 'up'): AppState {
@@ -102,4 +102,72 @@ test('w6382: a part hashed again gives what its JSON hashes to, before and after
   const big = 'x'.repeat(HASH_MEMO_CHARS / 2 + 1);
   for (const v of [big, `${big}y`, big]) assert.equal(hashOf(v), hashText(JSON.stringify(v)));
   assert.equal(hashOf(a), hashText(JSON.stringify(a)));
+});
+
+/** w7720: a ledger like the live one on 2026-12-02: about 4.3 MB of JSON in thousands of requests. */
+function bigLedger(n = 7700): { id: string; title: string }[] {
+  return Array.from({ length: n }, (_, i) => ({ id: `w${i + 1}`, title: `request ${i + 1} ${'x'.repeat(540)}` }));
+}
+const workBytes = (s: AppState) => JSON.stringify({ work: s.work, workDelta: s.workDelta }).length;
+
+test('w7720: a reconnect holding an unchanged long ledger gets under 200 KB of work, and no list of ids', () => {
+  const now = stateOf(bigLedger());
+  assert.ok(JSON.stringify(now.work).length > 4_000_000, 'the ledger is as big as the live one');
+  const have = partsHave(wire(now));
+  assert.ok(have && have.length < PARTS_HAVE_MAX && have.includes('workb:') && !have.includes(';work:'), `parts ${have?.length}`);
+  const { got, sent } = reconnect(wire(now), now);
+  assert.deepEqual(sent.work, []);
+  assert.deepEqual(sent.workDelta, { same: true });
+  assert.ok(workBytes(sent) < 200_000, `work part ${workBytes(sent)} bytes`);
+  assert.deepEqual(wire(got), wire(now));
+});
+
+test('w7720: one request changed in a long ledger: only its bucket is resent', () => {
+  const before = stateOf(bigLedger());
+  const page = wire(before);
+  const now = wire(before);
+  now.work![4321] = { ...now.work![4321], title: 'edited' };
+  const { got, sent } = reconnect(page, now);
+  assert.ok(sent.work!.some((w) => w.id === 'w4322'), 'the changed request is sent');
+  assert.ok(sent.work!.length < 7700 / 100, `${sent.work!.length} requests sent`);
+  assert.deepEqual(sent.workDelta, { same: true });
+  assert.ok(workBytes(sent) < 200_000, `work part ${workBytes(sent)} bytes`);
+  assert.deepEqual(wire(got), wire(now));
+});
+
+test('w7720: a long ledger that gained, lost and reordered requests: the ids go with the changed buckets', () => {
+  const page = wire(stateOf(bigLedger()));
+  const work = bigLedger();
+  work.splice(10, 1); // w11 gone
+  work.unshift({ id: 'w9001', title: 'new' }); // a new one first
+  [work[100], work[200]] = [work[200], work[100]]; // two swapped, unchanged
+  const now = stateOf(work);
+  const { got, sent } = reconnect(page, now);
+  assert.deepEqual(sent.workDelta?.ids, work.map((w) => w.id));
+  assert.ok(sent.work!.some((w) => w.id === 'w9001'));
+  assert.ok(sent.work!.length < 7700 / 50, `${sent.work!.length} requests sent`);
+  assert.deepEqual(wire(got), wire(now));
+});
+
+test('w7720: a request the live events left stale on the page is resent from a long ledger', () => {
+  const now = stateOf(bigLedger());
+  const page = wire(now);
+  page.work![77] = { ...page.work![77], title: 'stale' };
+  const { got, sent } = reconnect(page, now);
+  assert.ok(sent.work!.some((w) => w.id === 'w78'));
+  assert.deepEqual(wire(got), wire(now));
+});
+
+test('w7720: malformed buckets are ignored (the whole ledger goes), and a server answers any bucket count', () => {
+  const now = stateOf(bigLedger(300));
+  for (const raw of ['workb:', 'workb:abc', 'workb:abc,NOT-HASH', `workb:a,${Array(1025).fill('b').join(',')}`]) {
+    assert.equal(dropKeptParts(now, raw), now, raw.slice(0, 20));
+  }
+  for (const n of [1, 7, 64]) {
+    const raw = `workb:${orderHash(now.work!)},${bucketHashes(now.work!, n).join(',')}`;
+    const sent = wire(dropKeptParts(now, raw));
+    assert.deepEqual(sent.work, [], `${n} buckets`);
+    assert.deepEqual(fillKeptParts(wire(now), sent)?.work, wire(now.work));
+  }
+  assert.equal(fillKeptParts(stateOf([]), { ...stateOf([]), workDelta: {} }), undefined, 'neither ids nor same');
 });
