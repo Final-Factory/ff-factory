@@ -118,3 +118,14 @@ test('w7581 ffuMovePass: one free slot is offered to one waiter per pass', () =>
   const two = world({ waiters: [waiting('a', 60), waiting('b', 50)], m5Free: 2, sessions: [worker('a'), worker('b')] });
   assert.deepEqual(ffuMovePass(two.d, NOW), ['a', 'b']);
 });
+
+test('w7622 ffuMovePass: FFU workers placed on the target since its slot report count against the slots offered', () => {
+  // m5 reports 2 free slots, but 1 FFU worker was placed there since that report: only one waiter is offered this pass.
+  const one = world({ waiters: [waiting('a', 60), waiting('b', 50)], m5Free: 2, m5: { ffuPlaced: 1 }, sessions: [worker('a'), worker('b')] });
+  assert.deepEqual(ffuMovePass(one.d, NOW), ['a']);
+  assert.match(one.said[0]!, /a new worker there can take a slot/);
+  // 2 placed since a report of 2 free: none offered.
+  const none = world({ waiters: [waiting('a', 60)], m5Free: 2, m5: { ffuPlaced: 2 }, sessions: [worker('a')] });
+  assert.deepEqual(ffuMovePass(none.d, NOW), []);
+  assert.equal(none.said.length, 0);
+});
