@@ -283,3 +283,15 @@ test("slotWriteSet: the slot's own editor home (w5616), and none for an id that 
   assert.ok(!own('/w/home', '.unity-mcp') && !own('/w/home', '.config') && !own('/w/home', 'AppData'), 'the shared home\'s own entries stay logged');
   assert.ok(!own('/w/tmp', 'editors'), 'only in home');
 });
+
+test("w5616: a light agent folder's set holds <sandboxRoot>/agent-work/agentN, never <sandboxRoot>/agentN or the folder of every light folder", () => {
+  const root = '/w';
+  const light = slotWriteSet({ root, sandbox: 'agent7', sandboxRoot: '/w/sandboxes' });
+  assert.ok(light.includes(path.resolve('/w/sandboxes/agent-work/agent7')), 'its own light folder');
+  assert.ok(!light.includes(path.resolve('/w/sandboxes/agent7')), 'not a game sandbox path that is not its folder');
+  assert.ok(!light.includes(path.resolve('/w/sandboxes/agent-work')), 'never every light folder');
+  assert.ok(slotWriteSet({ root, sandbox: 'slot2' }).includes(path.resolve('/w/sandboxes/slot2')), 'a game sandbox as before');
+  const named = slotWriteSet({ root, sandbox: 'agent-work' });
+  assert.ok(!named.some((p) => p === path.resolve('/w/sandboxes/agent-work')), 'the light folders\' parent is no slot');
+});
+

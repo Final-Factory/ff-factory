@@ -1234,7 +1234,8 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 
 **One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
 
-- its sandbox
+- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`; the
+  name `agent-work` itself is no slot
 - its editor's temp, `tmp/editor-<slot>`
 - its cache clones, `cache/slots/<slot>` (w5615)
 - its game data, `gamedata/sandboxes/<slot>`
