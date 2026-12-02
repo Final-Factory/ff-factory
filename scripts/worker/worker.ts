@@ -2484,6 +2484,8 @@ export interface UpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. Every OS (docs/worker-fence.md "Per-slot Claude Code home"). */
   slotClaudeHome?: 'off' | 'warn' | 'on';
+  /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
+  ffuSlotLease?: 'off' | 'on';
   /** w6913: daemon.json helperHeal: on (unset) is the heal, an unattended update that finds the machine off the installer's helper baseline (firewall rules, slot config, the portal's key) makes them again in one administrator prompt, asked again after a decline only when something new is missing; warn only reports, on every update and tools run; off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json machineConfig: warn (unset) reports where daemon.json is off the machine config; enforce has every update take the file's chosen keys (docs/machine-config.md). */
@@ -2769,6 +2771,13 @@ export function slotClaudeHomeFlag(v: string | undefined): 'off' | 'warn' | 'on'
   return v;
 }
 
+/** `--ffu-slot-lease off|on` (w5616): anything else is refused, never guessed at. Exported for tests. */
+export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'on') throw new Error(`--ffu-slot-lease is off or on, not "${v}"`);
+  return v;
+}
+
 /** `--helper-heal off|warn|on` (w6913): anything else is refused, never guessed at. Exported for tests. */
 export function helperHealFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
@@ -2803,6 +2812,11 @@ export function applySlotFence(config: Record<string, unknown>, setting: 'off' |
 /** daemon.json with slotClaudeHome set (w5616); every platform. Exported for tests. */
 export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, slotClaudeHome: setting } : config;
+}
+
+/** daemon.json with ffuSlotLease set (w5616); every platform. Exported for tests. */
+export function applyFfuSlotLease(config: Record<string, unknown>, setting: 'off' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, ffuSlotLease: setting } : config;
 }
 
 /** `--runner-priority off|warn|enforce` (w6163): anything else is refused, never guessed at. Exported for tests. */
@@ -2883,7 +2897,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyFfuSlotLease(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3323,6 +3337,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
+  if (f.ffuSlotLease) say(`ffu slot lease: ${f.ffuSlotLease}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   if (f.machineConfig) say(`machine config: ${f.machineConfig}`);
   if (f.machineConfigWriters) say(`machine config writers: ${f.machineConfigWriters}`);
@@ -4588,6 +4603,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home; daemon.json
              slotClaudeHome; send on only after warn shows each slot ready;
              default: as daemon.json has it, off if it has none)
+            [--ffu-slot-lease off|on] (w5616, every OS: on has the daemon run ffu-slot take and release for the caller's
+             session (the daemon writes the slot table, lock and shared clone) and each slot build with its own cargo home; off, the
+             default and the way back, has the worker's ffu-slot write them itself; daemon.json ffuSlotLease; takes effect at the daemon's
+             next start; default: as daemon.json has it, off if it has none)
             [--helper-heal off|warn|on] (w6913, Windows: warn reports where the machine is off the installer's helper baseline
              (firewall rules with the agent node tailnet only, the slot config, the portal's key where an sshd runs) and changes nothing;
              on (the default) is the heal: an unattended update that finds it off makes them again in one administrator prompt on
@@ -4751,6 +4770,7 @@ export async function main(argv = process.argv.slice(2)) {
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
+    const ffuSlotLease = flags.has('ffu-slot-lease') ? ffuSlotLeaseFlag('') : ffuSlotLeaseFlag(opts['ffu-slot-lease']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     const machineConfigWriters = flags.has('machine-config-writers') ? machineConfigWritersFlag('') : machineConfigWritersFlag(opts['machine-config-writers']);
@@ -4788,6 +4808,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),
       ...(slotClaudeHome ? { slotClaudeHome } : {}),
+      ...(ffuSlotLease ? { ffuSlotLease } : {}),
       ...(helperHeal ? { helperHeal } : {}),
       ...(machineConfig ? { machineConfig } : {}),
       ...(machineConfigWriters ? { machineConfigWriters } : {}),

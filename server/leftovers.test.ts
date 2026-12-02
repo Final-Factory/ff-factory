@@ -4,7 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LEFTOVER, LeftoverReaper, forPerson, personStarted, launchForPerson, personEnv, waitLoop, callerPids, envFrom, installLeftoversShim, kindOf, macEnvLine, orphanVerdict, ownLeftovers, personGames, pathlessGame, confirmPersons, readEnvs, readLeases, realInspect, sameRoot, sessionVerdict, sessionTempRoot, msysParents, slotOf, tempSessionInArgs, tempSessionOf, type LeftoverDeps, type PlayerLease, type ProcEnv } from '../machine/leftovers.ts';
+import { LEFTOVER, LeftoverReaper, forPerson, personStarted, launchForPerson, personEnv, waitLoop, callerPids, envFrom, installLeftoversShim, kindOf, macEnvLine, orphanVerdict, ownLeftovers, personGames, pathlessGame, confirmPersons, readEnvs, readLeases, realInspect, sameRoot, sessionVerdict, sessionTempRoot, msysParents, slotOf, tempSessionInArgs, tempSessionOf, winEnvScript, type LeftoverDeps, type PlayerLease, type ProcEnv } from '../machine/leftovers.ts';
 import { realDeps as realUnityDeps, type Proc, type UnityPlatform } from '../machine/unity.ts';
 import { playerText, unitySlotsLine } from '../shared/fleet.ts';
 import { tmpDir } from './testTmp.ts';
@@ -563,6 +563,20 @@ test('readEnvs on this machine finds the session of a process started with it, a
     a.kill('SIGKILL');
     b.kill('SIGKILL');
   }
+});
+
+test('w5768: on Linux readEnvs names a live process it may not read (root\'s pid 1) in unread, and a gone one not', { skip: process.platform !== 'linux' ? 'Linux only' : process.getuid?.() === 0 ? 'runs as root' : false }, async () => {
+  const gone = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await new Promise((r) => gone.on('exit', r));
+  const unread = new Set<number>();
+  const got = await readEnvs('linux', [1, gone.pid!], { unread });
+  assert.equal(got.size, 0);
+  assert.deepEqual([...unread], [1]);
+});
+
+test('w5768: the Windows environment script names a live process whose block it could not read only when asked', () => {
+  assert.match(winEnvScript([1234], false, true), /elseif \(-not \$b -and \(Get-Process -Id \$id -ErrorAction SilentlyContinue\)\) \{ \[pscustomobject\]@\{ pid = \[int\]\$id; unread = \$true \} \}/);
+  assert.doesNotMatch(winEnvScript([1234]), /unread/);
 });
 
 // Git Bash on Windows (not WSL's System32\bash.exe), bash elsewhere. The agents' own Git Bash first (w5915): a Low-integrity
