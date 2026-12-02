@@ -518,6 +518,10 @@ test('worker install: a supervisor this session cannot read is counted from the 
   assert.match(script, /GetRunningTasks\(1\)/);
   assert.match(script, /\(another command line, not shown\)/);
   assert.doesNotMatch(script, /"seen=[^\n]*\$c\b/);
+  // w7695: every powershell.exe is listed, also when one named the supervisor, and one naming it otherwise is told apart.
+  assert.doesNotMatch(script, /if \(-not \$mine\.Count\)/);
+  assert.match(script, /\(a command line naming the supervisor \$\(if/);
+  assert.match(script, /EndsWith\(\$s, /);
   assert.ok(/^[\x00-\x7f]*$/.test(script));
   assert.doesNotMatch(script, /Stop-|Remove-|Set-|Register-|Start-/);
 });

@@ -1,0 +1,1 @@
+- Windows CI: server/machineSandboxesLife, SlotRepos and Trim test files are split by theme into ten files (Life, Remake, SwitchBranch, UnitySlots; SlotRepos, SlotConvert, SlotPlacement; Trim, HandBack, FarCheckIn), each about 45 s or less on a normal Windows runner, so a slow-disk runner no longer pushes one past the shard's 180 s cap (w7770).

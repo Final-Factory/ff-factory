@@ -21,8 +21,15 @@ server/machineSandboxesHandover.test.ts | server/proc.ts, machine/sandboxes.ts |
 server/machineSandboxesWorktree.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)
 server/machineSandboxesDiskGuard.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)
 server/machineSandboxesLife.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS
+server/machineSandboxesRemake.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesLife.test.ts: w7770)
+server/machineSandboxesSwitchBranch.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesLife.test.ts: w7770)
+server/machineSandboxesUnitySlots.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesLife.test.ts: w7770)
 server/machineSandboxesTrim.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS
+server/machineSandboxesHandBack.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesTrim.test.ts: w7770)
+server/machineSandboxesFarCheckIn.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesTrim.test.ts: w7770)
 server/machineSandboxesSlotRepos.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (slot repos, split out of machineSandboxesTrim.test.ts: w7156)
+server/machineSandboxesSlotConvert.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesSlotRepos.test.ts: w7770)
+server/machineSandboxesSlotPlacement.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesSlotRepos.test.ts: w7770)
 server/copyTree.test.ts | server/proc.ts | copyTree's robocopy /XD and Copy-Item branches
 server/hostWatch.test.ts | machine/hostWatch.ts | taskkill /T /F, and Windows locking a live process's folder
 machine/runnerAdoptWin.test.ts | machine/runnerAdopt.ts, machine/lowIntegrity.ts, machine/winRunnerAdopt.cs, machine/csHelper.ts | ffu_runner_adopt's hands for real (w7725): schtasks' CSV and /xml output read through the daemon's runAsync (UTF-16 or not, printed), the installer's fixed PATH, its tree ended by the pid-pinned helper, icacls by its full path refusing a stage labelled Low, NTFS file ids, and by-handle deletes stopping at a junction or a hard link
