@@ -158,3 +158,29 @@ test('StoreFetcher reports a fetch that threw as a failure, and one fetch at a t
   assert.equal(r?.ok, false);
   assert.match(warns[0], /the fetch threw: spawn git ENOENT/);
 });
+
+test('StoreFetcher never rejects when its log or warning throws, and fetches again when due', async () => {
+  let now = 0;
+  let fetches = 0;
+  const f = new StoreFetcher({
+    git: async (args) => {
+      if (args.includes('fetch')) fetches += 1;
+      return { code: 128, stdout: '', stderr: 'fatal: nope' };
+    },
+    lock: (fn) => fn(),
+    now: () => now,
+    log: () => {
+      throw new Error('log is gone');
+    },
+    warn: () => {
+      throw new Error('portal is gone');
+    },
+    firstMs: 0,
+    everyMs: 10,
+  });
+  const r = await f.maybeRun();
+  assert.equal(r?.ok, false);
+  now = 10;
+  await f.maybeRun();
+  assert.equal(fetches, 2);
+});

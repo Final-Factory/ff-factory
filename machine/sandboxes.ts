@@ -1739,13 +1739,18 @@ export class SandboxPool {
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
+    // w7744 (w7748's review): first and on its own, so a step below that throws never skips or starves the store's fetch.
+    try {
+      this.fetchStore();
+    } catch (e) {
+      this.o.onEvent({ text: `main clone: the store fetch could not start: ${(e as Error).message}` });
+    }
     try {
       await this.look();
       this.remakeGone();
       this.trimReleased();
       await this.reseedIdle();
       await this.convertIdle();
-      this.fetchStore();
     } catch (e) {
       this.o.onEvent({ text: `sandbox pool look failed: ${(e as Error).message}` });
     } finally {
@@ -1768,7 +1773,8 @@ export class SandboxPool {
       log: (line) => this.o.log?.(line),
       warn: (text) => this.o.onEvent({ text }),
     });
-    void this.storeFetcher.maybeRun();
+    // maybeRun never rejects (its log and warn are guarded); the catch keeps any slip from being an unhandled rejection.
+    void this.storeFetcher.maybeRun()?.catch(() => undefined);
   }
 
   /** w7744: the store fetch's timer, for tests. */

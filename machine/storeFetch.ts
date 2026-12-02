@@ -106,7 +106,13 @@ export class StoreFetcher {
       .lock(() => fetchStore(this.o.git))
       .catch((e: Error): StoreFetchResult => ({ ok: false, line: `the fetch threw: ${e.message}` }))
       .then((res) => {
-        this.done(res);
+        // A log or portal warning that throws must not reject this promise (nothing awaits it: an unhandled rejection can
+        // end the daemon, w7748's review) nor stop the next fetch.
+        try {
+          this.done(res);
+        } catch {
+          /* the result stands; only its report was lost */
+        }
         return res;
       })
       .finally(() => {
