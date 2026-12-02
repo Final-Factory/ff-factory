@@ -223,6 +223,10 @@ test('w7754: a merge refusal that passes is tried again, up to MERGE_TRIES, befo
   assert.match(s.ops[0], new RegExp(`refused the merge ${MERGE_TRIES} times: HTTP 502`));
   assert.ok(passingRefusal('Required status check "Test in editmode" is expected.'));
   assert.ok(!passingRefusal('Pull request is not mergeable: the merge commit cannot be cleanly created.'));
+  // gh's line for a blocked merge state (a required check not reported yet), w7781's review.
+  assert.ok(passingRefusal('X Pull request Final-Factory/FinalFactory#4600 is not mergeable: the base branch policy prohibits the merge.'));
+  // A PR number like #503 is not a 503.
+  assert.ok(!passingRefusal('X Pull request Final-Factory/FinalFactory#503 is not mergeable: the merge commit cannot be cleanly created.'));
 });
 
 test('w7754: a revert FF Factory will not merge tells the culprit requests attach() named to revert by hand; a late one does not', async (t) => {
@@ -247,5 +251,35 @@ test('w7754: a revert FF Factory will not merge tells the culprit requests attac
   assert.equal(s.told[0].mark, 'batch revert PR #5000 of PR #46 not merged');
   assert.match(s.told[0].text, /PR #5000 .* went red, so it was not merged: Test in editmode\. FF Factory will not merge it, so revert PR #46 by hand now/);
   assert.match(s.ops[2], /w901, w700 were told to revert it by hand\.$/);
-  assert.match(s.ops[3], /No culprit request was named to it, so a person reverts it\.$/);
+  assert.match(s.ops[3], /No culprit request takes it, so a person reverts it\.$/);
+});
+
+test('w7754: the ops line says who was really told; a revert that cannot be read reaches the ops people once it is PENDING_MS old', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-br-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const gh = new FakeGh();
+  const ops: string[] = [];
+  let now = NOW;
+  const r = new BatchReverts({ dataDir: dir, person: () => 'ben', toOps: (x) => void ops.push(x), toRequest: (id) => (id === 'w2' ? false : 'unblocked'), gh, now: () => now });
+  await quiet(async () => {
+    await r.open({ repo: REPO, pr: 50, body: 'b', by: 'run' });
+    await r.open({ repo: REPO, pr: 51, body: 'b', by: 'run' });
+  });
+  r.attach(REPO, 50, ['w1', 'w2']);
+  r.attach(REPO, 51, ['w2']);
+  gh.ci.set(5000, { done: true, failed: 'Test in editmode', text: 'red' });
+  gh.ci.set(5001, { done: true, failed: 'Test in editmode', text: 'red' });
+  await quiet(() => r.tick());
+  assert.match(ops[0], /w1 \(unblocked\) was told to revert it by hand\. w2 could not be told \(closed another way, or gone\)\.$/);
+  assert.match(ops[1], /w2 could not be told \(closed another way, or gone\)\. No culprit request takes it, so a person reverts it\.$/);
+  // Unreadable: quiet until PENDING_MS, then the ops people once, and it keeps waiting.
+  await quiet(() => r.open({ repo: REPO, pr: 52, body: 'b', by: 'run' }));
+  gh.views.set(5002, new Error('HTTP 502: Bad Gateway'));
+  assert.deepEqual(await quiet(() => r.tick()), []);
+  now += PENDING_MS + 1000;
+  assert.deepEqual(await quiet(() => r.tick()), [`${REPO}#5002: unreadable, ops told`]);
+  assert.deepEqual(await quiet(() => r.tick()), []);
+  assert.equal(ops.length, 3);
+  assert.match(ops[2], /could not be read for over 3 hours \(HTTP 502: Bad Gateway\)\. The culprit's request is not told yet/);
+  assert.equal(r.pending().length, 1);
 });

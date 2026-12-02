@@ -31,8 +31,12 @@ export const PENDING_MS = 3 * 60 * 60_000;
 const KEEP_OPENED = 400;
 /** A merge refusal that passes is tried again on this many ticks in all (2 minutes apart) before a person hears. */
 export const MERGE_TRIES = 5;
-/** What GitHub says when a merge fails for now, not for good (gh's own words; review of w7754 by w7779). */
-const PASSING = /required status checks? .*(expected|pending|in progress)|base branch was modified|HTTP 5\d\d|\b50[234]\b|timed? ?out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|something went wrong|try again|secondary rate limit|abuse detection/i;
+/**
+ * What GitHub says when a merge fails for now, not for good (gh's own words; reviews of w7754 by w7779, w7781). "the base
+ * branch policy prohibits the merge" is gh's line for a blocked merge state: mostly a required check not reported yet, but
+ * also a review a person must give, which MERGE_TRIES ends.
+ */
+const PASSING = /required status checks? .*(expected|pending|in progress)|base branch policy prohibits the merge|base branch was modified|HTTP 5\d\d|timed? ?out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|something went wrong|try again|secondary rate limit|abuse detection/i;
 export const passingRefusal = (said: string) => PASSING.test(said);
 
 export interface RevertGh {
@@ -203,21 +207,43 @@ export class BatchReverts {
 
   /** The ops people hear it; `final` (it is dropped, FF Factory will not merge it): the culprit's requests too. */
   private ops(p: PendingRevert, what: string, final = true) {
-    const tell = final ? (p.tell ?? []) : [];
-    const who = tell.length ? `${tell.join(', ')} ${tell.length > 1 ? 'were' : 'was'} told to revert it by hand.` : final ? 'No culprit request was named to it, so a person reverts it.' : 'The culprit\'s request is not told yet: it may still merge.';
-    this.d.toOps(`[batch revert] A person must look: ${p.repo}#${p.revert} (${p.url}), FF Factory's revert of PR #${p.culprit}, which ${p.by} named as the culprit, ${what} ${who}`);
+    const tell = final && this.d.toRequest ? (p.tell ?? []) : [];
+    const told: string[] = [];
+    const not: string[] = [];
     for (const id of tell) {
       const mark = `batch revert PR #${p.revert} of PR #${p.culprit} not merged`;
       try {
-        this.d.toRequest?.(id, {
+        const r = this.d.toRequest!(id, {
           mark,
           line: `${mark}: it ${what.replace(/\.$/, '')}; revert PR #${p.culprit} by hand`,
           text: `FF Factory's revert of PR #${p.culprit}, PR #${p.revert} (${p.url}), ${what} FF Factory will not merge it, so revert PR #${p.culprit} by hand now: fix PR #${p.revert} so its checks pass, or close it and open your own revert of PR #${p.culprit} (a branch from the base, \`git revert -m 1 <PR #${p.culprit}'s merge commit>\`), and merge it on green. Then land the fix again as your brief says.`,
         });
+        // Orchestrators.revertFailed: false when the request is gone or closed another way (cancelled, rejected).
+        (r === false ? not : told).push(r === false || r === undefined || r === true ? id : `${id} (${String(r)})`);
       } catch (e) {
+        not.push(id);
         console.warn(`batch reverts: could not tell ${id} about ${p.repo}#${p.revert}: ${said(e)}`);
       }
     }
+    const who = !final
+      ? 'The culprit\'s request is not told yet: it may still merge.'
+      : [
+          told.length ? `${told.join(', ')} ${told.length > 1 ? 'were' : 'was'} told to revert it by hand.` : '',
+          not.length ? `${not.join(', ')} could not be told (closed another way, or gone).` : '',
+          told.length ? '' : 'No culprit request takes it, so a person reverts it.',
+        ]
+          .filter(Boolean)
+          .join(' ');
+    this.d.toOps(`[batch revert] A person must look: ${p.repo}#${p.revert} (${p.url}), FF Factory's revert of PR #${p.culprit}, which ${p.by} named as the culprit, ${what} ${who}`);
+  }
+
+  /** A read of the revert that keeps failing still reaches the ops people once it is PENDING_MS old (w7779's review). */
+  private readFailed(p: PendingRevert, ref: string, what: string, e: unknown): string | undefined {
+    console.warn(`batch reverts: could not read ${what}${ref}: ${said(e)}`);
+    if (p.late || this.now() - Date.parse(p.opened) <= PENDING_MS) return undefined;
+    p.late = true;
+    this.ops(p, `could not be read for over ${PENDING_MS / 3_600_000} hours (${said(e)}).`, false);
+    return `${ref}: unreadable, ops told`;
   }
 
   private async one(p: PendingRevert): Promise<string | undefined> {
@@ -226,8 +252,7 @@ export class BatchReverts {
     try {
       v = await this.gh.view(p.repo, p.revert);
     } catch (e) {
-      console.warn(`batch reverts: could not read ${ref}: ${said(e)}`);
-      return undefined;
+      return this.readFailed(p, ref, '', e);
     }
     if (v.state === 'MERGED') {
       this.drop(p);
@@ -247,8 +272,7 @@ export class BatchReverts {
     try {
       ci = await this.gh.checks(ref, v.head);
     } catch (e) {
-      console.warn(`batch reverts: could not read the checks of ${ref}: ${said(e)}`);
-      return undefined;
+      return this.readFailed(p, ref, 'the checks of ', e);
     }
     if (!ci.done) {
       if (!p.late && this.now() - Date.parse(p.opened) > PENDING_MS) {
