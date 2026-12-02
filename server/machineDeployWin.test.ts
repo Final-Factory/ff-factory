@@ -1163,7 +1163,7 @@ $k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\ma
   assert.equal(run(false, '$runs = $null', "'enforce'"), '748||', 'no records asked (migrate.ts, the old call): every keeper spared, nothing named, even under enforce');
 });
 
-test('windows (real PowerShell): a stop in the middle of a live long run spares its keeper and ends an unlisted one, read from the live process list (w7724)', { skip: !powershell && 'no PowerShell here' }, async () => {
+test('windows (real PowerShell): a stop in the middle of a live long run spares its keeper and ends an unlisted one, read from the live process list (w7724)', { skip: (process.platform !== 'win32' && 'Get-CimInstance Win32_Process is Windows only') || (!powershell && 'no PowerShell here') }, async () => {
   // Real keepers of KEEPER_RX's form (node.exe -e "/*mark*/ ..."), seen through Get-CimInstance as Stop-FFDaemon sees them.
   // The listed one stands for lr-20261202T081341-96fa03, the night that survived two daemon restarts on 2026-12-02.
   const start = () => spawn(process.execPath, ['-e', `/*${KEEPER_MARK}*/ setTimeout(() => {}, 120000)`], { stdio: 'ignore', windowsHide: true });
