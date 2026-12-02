@@ -872,8 +872,10 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   for every process that still holds its output, so the daemon never waits on it unbounded; execFile's own timeout, 5
   min later, is the backstop that ends that wait. The kill goes through `machine/winRunnerAdopt.cs` (`kill`, built by
   `csHelper` into `<app>\bin`): it opens the process by pid, and while it holds that handle Windows gives the pid to no
-  other process; it reads the command line on that handle, and runs taskkill only if it still names the staged script.
-  A pid that ended and was reused between the listing and the kill is answered "nothing was ended" (review of #1850).
+  other process; on that handle it reads the parent pid (`NtQueryInformationProcess` class 0), which must be the
+  daemon's own, and the command line (class 60), which must still name the staged script, and runs taskkill only then.
+  A Low process cannot start a child of the daemon, so it cannot plant a match; a pid that ended and was reused between
+  the listing and the kill is answered "nothing was ended" (reviews of #1850).
   - Only when taskkill answered 0 and the run then answered does the clean-up above remove the folder (and a task that
     names it).
   - Otherwise (no pid found, taskkill failed, or no answer after the abort) something of the install may still run and
@@ -929,10 +931,11 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - A Low process can block adoptions: a `Runner.Listener.exe` it starts with a relative path (or one whose command
     line cannot be read) makes every adopt refuse, naming the pid, until it ends.
   - `taskkill /T` ends the installer's descendants by parent pid, so a process whose parent already exited (re-parented)
-    is missed. Then the run's pipes stay open, the run does not answer in the grace, and the folder and task are kept
-    with an answer that says so.
+    is missed. If it still holds the run's pipes, the run does not answer in the grace, and the folder and task are kept
+    with an answer that says so. If it holds none, the run answers, the answer is "ended", and the folder is removed
+    while that process may still run.
   - The installer's PATH checks folders, not files: a single file labelled Low inside a kept PATH folder (a `git.cmd`
-    a Low process could rewrite) is not looked for. Only the daemon or an administrator can put one in a Medium folder.
+    a Low process could rewrite) is not looked for. Only a process at Medium or above can put one in a Medium folder.
   - The timeout kill holds the installer's process open while it checks that its parent is the daemon and its command
     line names the staged script; a process the installer started that is not its child any more is not looked at.
   - schtasks' output is read as UTF-8 text with NULs and a leading BOM dropped (`schtasksText`), so a listing or
