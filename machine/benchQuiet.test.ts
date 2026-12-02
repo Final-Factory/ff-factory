@@ -107,3 +107,27 @@ test('BenchQuiet logs what it would suspend once per change, and nothing without
   const off = new BenchQuiet({ mode: 'off', holder: () => H, procs: async () => assert.fail('read'), envOf: async () => assert.fail('read'), log: () => assert.fail('log') });
   await off.tick();
 });
+
+test('a turn whose build tools are the holder\'s own or CI\'s reads no environment, and each process is read once (w7749 F1)', async () => {
+  const asks: number[][] = [];
+  let procs = PROCS.filter((p) => p.pid <= 102 || p.pid >= 500);
+  const q = new BenchQuiet({
+    mode: 'warn',
+    holder: () => H,
+    procs: async () => procs,
+    envOf: async (pids) => (asks.push(pids), ENVS),
+    log: () => undefined,
+  });
+  // the holder's cargo and rustc are below ownerPid, the CI cargo below a Runner.Worker; the timed run's ffu-bench is read once
+  await q.tick();
+  await q.tick();
+  assert.deepEqual(asks, [[600]]);
+  procs = procs.filter((p) => p.pid !== 600);
+  await q.tick();
+  assert.equal(asks.length, 1);
+  // another session's cargo shows up: only it is read, and only once
+  procs = [...procs, ...PROCS.filter((p) => p.pid === 202)];
+  await q.tick();
+  await q.tick();
+  assert.deepEqual(asks, [[600], [202]]);
+});

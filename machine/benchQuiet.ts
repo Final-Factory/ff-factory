@@ -11,7 +11,8 @@
 // It never picks:
 // - the holder's own session, or anything below the holder's process (ownerPid);
 // - a process with no FF session (a person's own work), or one started for a person (FF_FOR_PERSON);
-// - a CI job's process (GITHUB_ACTIONS / RUNNER_TRACKING_ID, or below a Runner.Worker): runners have their own pause;
+// - a CI job's process (below a Runner.Worker on every OS; also GITHUB_ACTIONS / RUNNER_TRACKING_ID, read on Windows only):
+//   runners have their own pause;
 // - the daemon's timed run (FF_TIMED_RUN) or a Unity MCP server (FF_UNITY_MCP);
 // - the agent host, claude, node, the daemon, Unity, shells, python or git, whose names are not build tools;
 // - ffu-mcp and ffu-slot, an agent's own tool bridge and slot tool.
@@ -61,13 +62,18 @@ export interface QuietPick {
 }
 
 /** The build-tool processes `tick` would hold under holder `h`: other agent sessions' only (see the file's head). */
-export function quietPicks(procs: Proc[], envs: Map<number, ProcEnv>, h: QuietHolder): QuietPick[] {
+/**
+ * The build tools whose environment is worth reading: neither below the holder's process nor below a CI job (w7749 F1: a
+ * turn whose only build tools are the holder's own reads no environment).
+ */
+export function quietCandidates(procs: Proc[], h: QuietHolder): Proc[] {
   const jobs = runnerCensus(procs).workers.map((w) => w.pid);
+  return procs.filter((p) => isBuildTool(p) && !descendsFrom(p.pid, h.ownerPid, procs) && !jobs.some((w) => descendsFrom(p.pid, w, procs)));
+}
+
+export function quietPicks(procs: Proc[], envs: Map<number, ProcEnv>, h: QuietHolder): QuietPick[] {
   const out: QuietPick[] = [];
-  for (const p of procs) {
-    if (!isBuildTool(p)) continue;
-    if (descendsFrom(p.pid, h.ownerPid, procs)) continue;
-    if (jobs.some((w) => descendsFrom(p.pid, w, procs))) continue;
+  for (const p of quietCandidates(procs, h)) {
     const e = envs.get(p.pid);
     if (!e?.session || e.person || e.ci || e.run || e.mcp) continue;
     if (h.session && e.session === h.session) continue;
@@ -89,6 +95,9 @@ export interface BenchQuietDeps {
 export class BenchQuiet {
   private said = '';
   private busy = false;
+  /** w7749 F1: environments read this ticket, by pid and command line (a process's environment does not change). */
+  private envs = new Map<string, ProcEnv | null>();
+  private envTicket = '';
   private readonly d: BenchQuietDeps;
   constructor(d: BenchQuietDeps) {
     this.d = d;
@@ -99,13 +108,32 @@ export class BenchQuiet {
     const h = this.d.holder();
     if (!h) {
       this.said = '';
+      this.envs.clear();
+      this.envTicket = '';
       return;
     }
     this.busy = true;
     try {
       const procs = await this.d.procs();
-      const tools = procs.filter(isBuildTool).map((p) => p.pid);
-      const picks = tools.length ? quietPicks(procs, await this.d.envOf(tools), h) : [];
+      if (this.envTicket !== h.ticket) {
+        this.envTicket = h.ticket;
+        this.envs.clear();
+      }
+      const cands = quietCandidates(procs, h);
+      const keyOf = (p: Proc) => `${p.pid} ${p.cmd}`;
+      const unread = cands.filter((p) => !this.envs.has(keyOf(p)));
+      if (unread.length) {
+        const got = await this.d.envOf(unread.map((p) => p.pid));
+        for (const p of unread) this.envs.set(keyOf(p), got.get(p.pid) ?? null);
+      }
+      const live = new Set(cands.map(keyOf));
+      for (const k of this.envs.keys()) if (!live.has(k)) this.envs.delete(k);
+      const envs = new Map<number, ProcEnv>();
+      for (const p of cands) {
+        const e = this.envs.get(keyOf(p));
+        if (e) envs.set(p.pid, e);
+      }
+      const picks = cands.length ? quietPicks(procs, envs, h) : [];
       const key = `${h.ticket}:${picks.map((p) => p.pid).join(',')}`;
       if (key === this.said) return;
       const first = !this.said.startsWith(`${h.ticket}:`);
