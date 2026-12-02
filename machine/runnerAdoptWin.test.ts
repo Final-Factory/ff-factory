@@ -214,15 +214,19 @@ test('windows: the helper ends a tree only when the pid is still the installer\'
     }
   };
   const theirs = start();
-  const refused = await winKillTree(() => exe, path.join(root, 'install-ffu-runner.ps1'))(theirs);
+  const refused = await winKillTree(() => exe, path.join(root, 'install-ffu-runner.ps1'), process.pid)(theirs);
   assert.equal(refused.code, -2, JSON.stringify(refused));
   assert.match(refused.why ?? '', /^nothing was ended: pid \d+ is another program now: .*ping/i);
   assert.equal(alive(theirs), true, 'a process that does not name the script is left running');
   const ours = start();
-  const k = await winKillTree(() => exe, '127.0.0.1')(ours);
+  const stranger = await winKillTree(() => exe, '127.0.0.1', 4)(ours);
+  assert.equal(stranger.code, -2, JSON.stringify(stranger));
+  assert.match(stranger.why ?? '', /was started by pid \d+, not by 4/);
+  assert.equal(alive(ours), true, 'a process whose parent is not the given one is left running');
+  const k = await winKillTree(() => exe, '127.0.0.1', process.pid)(ours);
   assert.deepEqual(k, { code: 0 });
   for (let i = 0; i < 20 && alive(ours); i++) await new Promise((res) => setTimeout(res, 250));
   assert.equal(alive(ours), false, 'the matching process was ended');
-  const gone = await winKillTree(() => exe, 'no-such-script.ps1')(ours);
+  const gone = await winKillTree(() => exe, 'no-such-script.ps1', process.pid)(ours);
   assert.equal(gone.code, -2, `a pid that ended is not killed: ${JSON.stringify(gone)}`);
 });

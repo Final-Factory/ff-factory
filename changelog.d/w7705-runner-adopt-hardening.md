@@ -14,9 +14,10 @@
   - (w7725) stages the installer in a fresh folder for each run, removed after it, and refuses when that folder or
     `<root>\ffu-runners` is a link or labelled Low;
   - (w7725) gives the installer a fixed PATH (System32, PowerShell, Git) followed only by the daemon's PATH folders that
-    exist and are not labelled Low or Untrusted (a link only in a folder that is neither), and reads schtasks output
+    exist and, with every folder above them (and above a link's target), are no link and neither Low nor Untrusted,
+    and reads schtasks output
     that comes as UTF-16;
-  - ends a timed-out installer's tree only while it holds the process open and its command line still names the staged
-    script, so a reused pid is never ended.
+  - ends a timed-out installer's tree only while it holds the process open and it is still the daemon's child whose
+    command line names the staged script, so a reused pid is never ended.
 
   Needs a portal deploy and the Windows machines' daemon update (docs/machines.md, "Adopting a registered ffu runner").

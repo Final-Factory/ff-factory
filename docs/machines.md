@@ -851,7 +851,10 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     confirmed (below), when the answer names it.
   - The installer's PATH is fixed first: `System32`, the Windows folder, `Wbem`, Windows PowerShell and
     `%ProgramFiles%\Git\cmd`, then each folder of the daemon's own PATH that is drive-rooted, has no `..`, `%` or quote,
-    exists, and `icacls` does not read Low (`adoptPath`). The rest is left out and named once in the daemon log. The
+    exists, and that `icacls` reads as neither Low nor Untrusted, with every folder above it up to the drive root no
+    link and neither Low nor Untrusted (a link's target and the folders above it checked the same way; `adoptPath`,
+    `keepPathEntry`): a Low-labelled folder anywhere above lets a Low process rename the entry away and put its own in
+    its place, whatever the entry's own label (w5717). So a Medium folder kept inside a Low one is left out too. The rest is left out and named once in the daemon log. The
     daemon's folders stay as the tail because the installer copies this PATH into the runner's `.path`, and ffu's
     Windows jobs run python, gh, node and cmake from it.
 
@@ -923,13 +926,15 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
       CARGO_HOME and RUSTUP_HOME inside the root;
     - Windows PowerShell's module analysis cache under `%LOCALAPPDATA%\Microsoft\Windows\PowerShell`, which every
       `powershell.exe` run updates.
-  - A Low process can block adoptions, never steer one: a `Runner.Listener.exe` it starts with a relative path (or one
-    whose command line cannot be read) makes every adopt refuse, naming the pid, until it ends.
+  - A Low process can block adoptions: a `Runner.Listener.exe` it starts with a relative path (or one whose command
+    line cannot be read) makes every adopt refuse, naming the pid, until it ends.
   - `taskkill /T` ends the installer's descendants by parent pid, so a process whose parent already exited (re-parented)
     is missed. Then the run's pipes stay open, the run does not answer in the grace, and the folder and task are kept
     with an answer that says so.
-  - The installer's PATH keeps a daemon PATH folder that is a link or junction only when the folder it sits in is not a
-    link and not below Medium; folders further up are not checked (a Low process can rename none it cannot write).
+  - The installer's PATH checks folders, not files: a single file labelled Low inside a kept PATH folder (a `git.cmd`
+    a Low process could rewrite) is not looked for. Only the daemon or an administrator can put one in a Medium folder.
+  - The timeout kill holds the installer's process open while it checks that its parent is the daemon and its command
+    line names the staged script; a process the installer started that is not its child any more is not looked at.
   - schtasks' output is read as UTF-8 text with NULs and a leading BOM dropped (`schtasksText`), so a listing or
     definition that comes as UTF-16 reads too; a task name or folder that is not ASCII would still read wrong, and then
     matches nothing (a folder not named is "not this install's", so its task is kept). `machine/runnerAdoptWin.test.ts`

@@ -1062,7 +1062,7 @@ test('review of #1850: the Windows helper\'s delete and kill answers are read st
   assert.equal(parseKillAnswer({ code: 1, stdout: 'killed 0', stderr: '' }).code, -3);
   assert.deepEqual(await winDeleteFiles(() => undefined)('d', 'w', files), { gone: [], stopped: 'the delete helper could not be built (the daemon log says why), so nothing was deleted' });
   assert.deepEqual(await winDeleteFiles(() => { throw new Error('never built for no files'); })('d', 'w', []), { gone: [] });
-  const k = await winKillTree(() => undefined, 'x.ps1')(9);
+  const k = await winKillTree(() => undefined, 'x.ps1', 1)(9);
   assert.equal(k.code, -3);
   // runKillingTree names the helper's why, and a kill that was not proved is never "ended"
   const onAbort = (signal: AbortSignal) => new Promise<{ code: number; out: string }>((res) => signal.addEventListener('abort', () => res({ code: 1, out: '' })));
@@ -1071,18 +1071,33 @@ test('review of #1850: the Windows helper\'s delete and kill answers are read st
   assert.equal(r.ended, false);
 });
 
-test('review of #1850: a PATH folder below Medium, or a link in a folder a Low process may write, is left out', async () => {
+test('review of #1850: a PATH folder below Medium, under one, or a link in or to such a place, is left out', async () => {
+  const med = 'BUILTIN\\Administrators:(F)';
   const low = 'X Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)';
-  const untrusted = 'X Mandatory Label\\Untrusted Mandatory Level:(OI)(CI)(NW)';
   const labels = new Map<string, string>([
-    ['D:\\tools', 'BUILTIN\\Administrators:(F)'],
+    ['D:\\', med],
+    ['D:\\tools', med],
+    ['D:\\tools\\bin', med],
     ['D:\\low', low],
-    ['D:\\untrusted', untrusted],
-    ['D:\\low\\link', 'BUILTIN\\Administrators:(F)'],
-    ['D:\\safe\\link', 'BUILTIN\\Administrators:(F)'],
-    ['D:\\safe', 'BUILTIN\\Administrators:(F)'],
-    ['D:\\linked\\inner', 'BUILTIN\\Administrators:(F)'],
-    ['D:\\linked', 'BUILTIN\\Administrators:(F)'],
+    ['D:\\low\\kept-medium', med],
+    ['D:\\untrusted', 'X Mandatory Label\\Untrusted Mandatory Level:(OI)(CI)(NW)'],
+    ['D:\\low\\link', med],
+    ['D:\\safe', med],
+    ['D:\\safe\\link', med],
+    ['D:\\safe\\tolow', med],
+    ['D:\\lowgp', low],
+    ['D:\\lowgp\\p', med],
+    ['D:\\lowgp\\p\\link', med],
+    ['D:\\linked', med],
+    ['D:\\linked\\inner', med],
+  ]);
+  const real = new Map<string, string>([
+    ['D:\\low\\link', 'D:\\tools\\bin'],
+    ['D:\\safe\\link', 'D:\\tools\\bin'],
+    ['D:\\safe\\tolow', 'D:\\low\\kept-medium'],
+    ['D:\\lowgp\\p\\link', 'D:\\tools\\bin'],
+    ['D:\\linked\\inner', 'D:\\tools\\bin'],
+    ['D:\\linked', 'D:\\tools'],
   ]);
   const asked: string[] = [];
   const exec: Exec = async (c, a) => {
@@ -1090,16 +1105,30 @@ test('review of #1850: a PATH folder below Medium, or a link in a folder a Low p
     const out = labels.get(a[0]);
     return out === undefined ? { code: 5, stdout: '', stderr: 'Access is denied.' } : { code: 0, stdout: out, stderr: '' };
   };
-  const links = new Set(['D:\\low\\link', 'D:\\safe\\link', 'D:\\linked\\inner', 'D:\\linked']);
-  const fsx = { stat: (p: string) => ({ isDirectory: () => p !== 'D:\\file' }), lstat: (p: string) => ({ isSymbolicLink: () => links.has(p) }) };
-  assert.equal(await keepPathEntry('D:\\tools', exec, fsx), true);
-  assert.equal(await keepPathEntry('D:\\low', exec, fsx), false, 'Low');
-  assert.equal(await keepPathEntry('D:\\untrusted', exec, fsx), false, 'Untrusted');
-  assert.equal(await keepPathEntry('D:\\unreadable', exec, fsx), false, 'icacls cannot read it');
-  assert.equal(await keepPathEntry('D:\\file', exec, fsx), false, 'not a folder');
-  assert.equal(await keepPathEntry('D:\\low\\link', exec, fsx), false, 'a link in a Low folder can be retargeted');
-  assert.equal(await keepPathEntry('D:\\linked\\inner', exec, fsx), false, 'a link in a linked folder');
-  assert.equal(await keepPathEntry('D:\\low\\link\\', exec, fsx), false, 'a trailing slash is the same link');
-  assert.equal(await keepPathEntry('D:\\safe\\link', exec, fsx), true, 'a link in a Medium folder, to a Medium folder');
+  const fsx = {
+    stat: (p: string) => ({ isDirectory: () => p !== 'D:\\tools\\file' }),
+    lstat: (p: string) => ({ isSymbolicLink: () => real.has(p) }),
+    realpath: (p: string) => real.get(p) ?? p,
+  };
+  const keep = (d: string) => keepPathEntry(d, exec, fsx);
+  assert.equal(await keep('D:\\tools\\bin'), true);
+  assert.equal(await keep('D:\\'), true, 'a drive root');
+  assert.equal(await keep('D:\\low'), false, 'Low');
+  assert.equal(await keep('D:\\untrusted'), false, 'Untrusted');
+  assert.equal(await keep('D:\\low\\kept-medium'), false, 'a Medium folder in a Low one can be renamed away (w6101)');
+  assert.equal(await keep('D:\\tools\\unreadable'), false, 'icacls cannot read it');
+  assert.equal(await keep('D:\\tools\\file'), false, 'not a folder');
+  assert.equal(await keep('D:\\low\\link'), false, 'a link in a Low folder can be retargeted');
+  assert.equal(await keep('D:\\low\\link\\'), false, 'a trailing slash is the same link');
+  assert.equal(await keep('D:\\lowgp\\p\\link'), false, 'a link whose grandparent is Low');
+  assert.equal(await keep('D:\\linked\\inner'), false, 'a link in a linked folder');
+  assert.equal(await keep('D:\\safe\\tolow'), false, 'a link to a Medium folder inside a Low one');
+  assert.equal(await keep('D:\\safe\\link'), true, 'a link in a Medium chain, to a Medium chain');
   assert.ok(asked.every((x) => x.startsWith('icacls ')));
+  // one PATH's entries share icacls' answers
+  const cache = new Map<string, Promise<boolean>>();
+  asked.length = 0;
+  await keepPathEntry('D:\\tools\\bin', exec, fsx, cache);
+  await keepPathEntry('D:\\tools', exec, fsx, cache);
+  assert.deepEqual(asked, ['icacls D:\\tools\\bin', 'icacls D:\\tools', 'icacls D:\\']);
 });

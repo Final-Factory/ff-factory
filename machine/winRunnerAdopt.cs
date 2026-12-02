@@ -9,11 +9,12 @@
 // file checked. One swapped in before the open is seen by the check.
 // stdout, one line per file in order: "gone <file>", or "stopped <file>: <why>" and nothing after it.
 //
-//   ffrunneradopt.exe kill <pid> <script>
+//   ffrunneradopt.exe kill <pid> <script> <parent pid>
 // The timed-out installer's process tree, ended without a pid reused meanwhile (review of #1850): the process is opened by
-// pid, and while that handle is held Windows gives the pid to no other process; its command line, read on the handle, must
-// name <script> (the run's own staged installer, in a folder made for that run); then taskkill /T /F /PID runs, by
-// System32's path, before the handle is closed.
+// pid, and while that handle is held Windows gives the pid to no other process; read on the handle, its parent must be
+// <parent pid> (the daemon, alive while it asks, and a Medium process no Low one can start a child of) and its command
+// line must name <script> (the run's own staged installer); then taskkill /T /F /PID runs, by System32's path, before the
+// handle is closed.
 // stdout: "killed <taskkill's exit code>", or "notours <why>" when nothing was ended.
 //
 // Exit 0; 2 on bad usage.
@@ -36,6 +37,7 @@ static class RunnerAdopt {
   const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
   const uint SYNCHRONIZE = 0x00100000;
   const int ProcessCommandLineInformation = 60;
+  const int ProcessBasicInformation = 0;
 
   [StructLayout(LayoutKind.Sequential)]
   struct ByHandleFileInformation {
@@ -136,6 +138,19 @@ static class RunnerAdopt {
     }
   }
 
+  // The pid of the process that started the one `h` is open on (PROCESS_BASIC_INFORMATION's InheritedFromUniqueProcessId,
+  // the sixth pointer-sized field), or -1.
+  static long ParentOf(IntPtr h) {
+    int size = 6 * IntPtr.Size, got;
+    IntPtr buf = Marshal.AllocHGlobal(size);
+    try {
+      if (NtQueryInformationProcess(h, ProcessBasicInformation, buf, size, out got) != 0) return -1;
+      return Marshal.ReadIntPtr(buf, 5 * IntPtr.Size).ToInt64();
+    } finally {
+      Marshal.FreeHGlobal(buf);
+    }
+  }
+
   static string Norm(string s) {
     return s.Replace('/', '\\').ToLowerInvariant();
   }
@@ -152,6 +167,11 @@ static class RunnerAdopt {
       return 0;
     }
     try {
+      long parent = ParentOf(h);
+      if (parent.ToString() != args[3]) {
+        Console.Out.WriteLine("notours pid " + pid + " was started by pid " + parent + ", not by " + OneLine(args[3]));
+        return 0;
+      }
       string cmd = CommandLineOf(h);
       if (cmd == null) {
         Console.Out.WriteLine("notours pid " + pid + "'s command line could not be read");
@@ -167,8 +187,11 @@ static class RunnerAdopt {
       start.RedirectStandardOutput = true;
       start.RedirectStandardError = true;
       using (Process p = Process.Start(start)) {
-        p.StandardOutput.ReadToEnd();
-        p.StandardError.ReadToEnd();
+        // read asynchronously, so the wait below can time out
+        p.OutputDataReceived += (o, e) => { };
+        p.ErrorDataReceived += (o, e) => { };
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
         if (!p.WaitForExit(60000)) {
           Console.Out.WriteLine("killed -1");
           return 0;
@@ -183,8 +206,8 @@ static class RunnerAdopt {
 
   static int Main(string[] args) {
     if (args.Length >= 4 && args[0] == "delete") return Delete(args);
-    if (args.Length == 3 && args[0] == "kill") return Kill(args);
-    Console.Error.WriteLine("usage: ffrunneradopt.exe delete <dir> <want> <file>... | kill <pid> <script>");
+    if (args.Length == 4 && args[0] == "kill") return Kill(args);
+    Console.Error.WriteLine("usage: ffrunneradopt.exe delete <dir> <want> <file>... | kill <pid> <script> <parent pid>");
     return 2;
   }
 }

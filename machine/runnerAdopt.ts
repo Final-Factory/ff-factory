@@ -372,30 +372,51 @@ export function lastEnvValue(envText: string, key: string): string | undefined {
  * (python, gh, node, cmake).
  */
 /**
- * adoptPath's `keep` on Windows: `dir` is a folder that icacls reads and does not label Low or Untrusted (isLabelledBelowMedium;
- * a Low process may relabel a folder it owns as Untrusted). A link or junction is kept only when the folder it sits in is no
- * link and is not below Medium either, so no Low process can retarget it (review of #1850); its target is the folder checked
- * (icacls follows it). Folders further up are not looked at: a Low process can rename none of them unless it may write them,
- * and a writable one would be its own PATH entry's problem, not this one's.
+ * adoptPath's `keep` on Windows: `dir` is a folder, and it and every folder above it up to the drive root are no link
+ * (the entry itself may be one) and read by icacls as neither Low nor Untrusted (isLabelledBelowMedium). A folder's
+ * FILE_DELETE_CHILD lets a Low process rename a Medium child away whatever the child's label (lowIntegrity.ts, w5717;
+ * w6101 had a Medium shims folder in a Low one), so one below-Medium folder anywhere above lets it put a folder of its own
+ * in the entry's place (review of #1850). When the entry is a link or junction, its target's real path and every folder
+ * above that are checked the same way. `cache` shares icacls' answers across one PATH's entries.
  */
 export async function keepPathEntry(
   dir: string,
   exec: Exec,
-  fsx: { stat(p: string): { isDirectory(): boolean }; lstat(p: string): { isSymbolicLink(): boolean } } = { stat: fs.statSync, lstat: fs.lstatSync },
+  fsx: { stat(p: string): { isDirectory(): boolean }; lstat(p: string): { isSymbolicLink(): boolean }; realpath(p: string): string } = {
+    stat: fs.statSync,
+    lstat: fs.lstatSync,
+    realpath: fs.realpathSync.native,
+  },
+  cache = new Map<string, Promise<boolean>>(),
 ): Promise<boolean> {
   // a trailing separator would let lstat follow the link it names: the folder is looked at without one
-  const bare = dir.replace(/[\\/]+$/, '');
-  dir = /^[a-z]:$/i.test(bare) ? `${bare}\\` : bare;
-  if (!fsx.stat(dir).isDirectory()) return false;
-  const below = async (p: string) => {
-    const r = await exec('icacls', [p], { timeoutMs: 60_000 });
-    return r.code !== 0 || isLabelledBelowMedium(r.stdout);
+  const plain = (p: string) => {
+    const bare = p.replace(/[\\/]+$/, '');
+    return /^[a-z]:$/i.test(bare) ? `${bare}\\` : bare;
   };
-  if (fsx.lstat(dir).isSymbolicLink()) {
-    const parent = path.win32.dirname(dir);
-    if (parent === dir || fsx.lstat(parent).isSymbolicLink() || (await below(parent))) return false;
-  }
-  return !(await below(dir));
+  dir = plain(dir);
+  if (!fsx.stat(dir).isDirectory()) return false;
+  const medium = (p: string) => {
+    const k = p.toLowerCase();
+    let v = cache.get(k);
+    if (!v) {
+      v = exec('icacls', [p], { timeoutMs: 60_000 }).then((r) => r.code === 0 && !isLabelledBelowMedium(r.stdout));
+      cache.set(k, v);
+    }
+    return v;
+  };
+  const chain = async (from: string, leafMayLink: boolean) => {
+    for (let q = from; ; ) {
+      const up = path.win32.dirname(q);
+      if (up !== q && !(q === from && leafMayLink) && fsx.lstat(q).isSymbolicLink()) return false;
+      if (!(await medium(q))) return false;
+      if (up === q) return true;
+      q = up;
+    }
+  };
+  if (!(await chain(dir, true))) return false;
+  if (fsx.lstat(dir).isSymbolicLink() && !(await chain(plain(fsx.realpath(dir)), false))) return false;
+  return true;
 }
 
 export async function adoptPath(o: { sys: string; programFiles: string; daemonPath: string; keep(dir: string): Promise<boolean> }): Promise<{ value: string; dropped: string[] }> {
@@ -941,14 +962,15 @@ export function parseKillAnswer(r: { code: number | null; stdout: string; stderr
 
 /**
  * The Windows daemon's killTree (review of #1850): winRunnerAdopt.cs's kill opens the process, so its pid cannot be given to
- * another program while it checks that the command line names `script` and runs taskkill /T /F; a pid reused between the
- * listing and the kill is never ended.
+ * another program while it checks that its parent is `parentPid` (the daemon: no Low process can start a child of a Medium
+ * one) and its command line names `script`, and runs taskkill /T /F; a pid reused between the listing and the kill is never
+ * ended, whatever its command line says.
  */
-export function winKillTree(build: () => string | undefined, script: string) {
+export function winKillTree(build: () => string | undefined, script: string, parentPid: number) {
   return async (pid: number): Promise<{ code: number; why?: string }> => {
     const exe = build();
     if (!exe) return { code: -3, why: 'the kill helper could not be built (the daemon log says why), so nothing was ended' };
-    return parseKillAnswer(await runAsync(exe, ['kill', String(pid), script], { timeoutMs: 90_000 }));
+    return parseKillAnswer(await runAsync(exe, ['kill', String(pid), script, String(parentPid)], { timeoutMs: 90_000 }));
   };
 }
 
@@ -991,11 +1013,12 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
     async runScript(script, labels, name, env, timeoutMs) {
       const base = steamEnv(process.env);
       const pathKeys = Object.keys(base).filter((k) => k.toUpperCase() === 'PATH');
+      const keepCache = new Map<string, Promise<boolean>>();
       const p = await adoptPath({
         sys,
         programFiles: process.env.ProgramFiles || 'C:\\Program Files',
         daemonPath: pathKeys.map((k) => base[k]).join(';'),
-        keep: (dir) => keepPathEntry(dir, exec),
+        keep: (dir) => keepPathEntry(dir, exec, undefined, keepCache),
       });
       for (const k of pathKeys) delete base[k];
       if (p.dropped.length) o.log(logSafe(`runner adopt: ${name}: the installer's PATH leaves out ${p.dropped.join('; ').slice(0, 600)} (not drive-rooted, missing, unreadable, labelled below Medium, or a link in such a folder)`));
@@ -1013,7 +1036,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
           return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
         },
         findPid: async () => scriptPid(await o.freshProcs(), script, process.pid),
-        killTree: winKillTree(helper, script),
+        killTree: winKillTree(helper, script, process.pid),
       });
     },
     async task(verb, name) {
