@@ -179,10 +179,11 @@ test('w6784 (w6785\'s review): a probe the host probe thread cannot take ends it
   }
 });
 
-test('w6807: a probe lingers only 3 minutes past its timeout, and the guard stays warn-only by default', () => {
+test('w6807: a probe lingers only 3 minutes past its timeout, and the guard enforces by default', () => {
   // BEAST under load (2026-11-28/29): 52 probes still there 10 s after their kill all exited by themselves, the slowest 81 s
   // after its timeout. The bar stays over twice that so normal load is not taken for a pile-up.
   assert.equal(LINGER_MS, 3 * 60_000);
   assert.ok(LINGER_MS >= 2 * 81_000);
-  assert.equal(PROBE_GUARD_DEFAULT, 'warn');
+  // Warn-only first (w6784 stage 1, lothsahn's lockout rule), then enforce once its lines read right (w6807).
+  assert.equal(PROBE_GUARD_DEFAULT, 'enforce');
 });

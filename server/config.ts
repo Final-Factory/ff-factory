@@ -1,5 +1,6 @@
 import type { MoveRescueConfig } from './moveRescue.ts';
 import type { CheckoutPinConfig } from './checkoutPin.ts';
+import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
@@ -360,6 +361,8 @@ export interface Config {
    * (refused, the work left where it is). Unset: lothdesktop "enforce", the rest "warn". Pushed with the clean-up config.
    */
   checkoutPin?: CheckoutPinConfig;
+  /** w7722: the portal's ssh key audit (server/machineSsh.ts PortalSshConfig). */
+  portalSsh?: PortalSshConfig;
   /**
    * w6768 (Agents.resumeLost): a request whose worker's own check-in came due with nothing to deliver it (WorkItem.lostCheckIn).
    * "on" (unset) resumes it elsewhere with the check-in's note: a worker on a computer away past the grace moves as a stopped

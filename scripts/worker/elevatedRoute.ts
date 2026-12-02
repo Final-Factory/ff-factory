@@ -33,6 +33,8 @@ export const ELEVATED_CODE = [
   'scripts/worker/elevatedRun.ts',
   'scripts/worker/elevatedCheck.ts',
   'scripts/worker/portalSsh.ts',
+  // w7722: portalSsh.ts's admin probe (a PowerShell string and a regex, no imports), moved to machine/ so the daemon has it
+  'machine/adminProbe.ts',
   // w6599: the read log step (its code imports only node's modules and these; readLogTask.test.ts)
   'scripts/worker/readLogTask.ts',
   'machine/readLogNames.ts',

@@ -69,13 +69,8 @@ export const inAdministrators = (whoamiGroupsCsv: string) => /"S-1-5-32-544"/.te
  * this logon is a member sshd sees at its next logon but not on this token, and a nested domain group is no direct
  * member. Measured on BEAST (2026-10-06): both halves say admin=True for rydin.
  */
-export const ADMIN_PROBE_PS = `$ErrorActionPreference = 'SilentlyContinue'
-$me = [Security.Principal.WindowsIdentity]::GetCurrent()
-$member = [bool](@(Get-LocalGroupMember -SID 'S-1-5-32-544') | Where-Object { $_.SID.Value -eq $me.User.Value })
-$token = [bool](& (Join-Path $env:SystemRoot 'System32\\whoami.exe') /groups /fo csv | Select-String -SimpleMatch '"S-1-5-32-544"')
-"admin=$($member -or $token)"`;
-
-export const adminFromProbe = (out: string) => /^admin=True\s*$/m.test(out);
+// The probe lives in machine/ so the daemon, which ships machine/ but not scripts/worker/, can run it too (w7722).
+export { ADMIN_PROBE_PS, adminFromProbe } from '../../machine/adminProbe.ts';
 
 /** The host keys in ssh-keyscan's output, `<type> <base64>`, ed25519 first. */
 export function parseKeyscan(out: string): string[] {

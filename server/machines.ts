@@ -1180,6 +1180,10 @@ export class MachineManager {
 
   /** A machine's clean-up settings (config machines.cleanup; wired by index.ts). */
   cleanupFor?: (machineId: string) => { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: CheckoutPinMode };
+  /** w7722: what a machine's daemon audits the portal's ssh key against (ToDaemon portal_ssh), or undefined: no audit. */
+  portalSshFor?: (machineId: string) => Promise<Extract<ToDaemon, { type: 'portal_ssh' }> | undefined>;
+  /** w7722: each machine's last audit line, so the portal logs a line only when it changes (and every 24 h). */
+  private portalSshAudits = new Map<string, { line: string; at: number }>();
   /** The ledger's facts for the stale-output rules (w459; wired by index.ts): sent at connect, every few minutes and before a pass asked for. */
   cleanupContext?: () => StaleContext;
   /** A machine's clean-up pass, in full (what it removed, planned and listed, with why): kept on the portal (wired by index.ts). */
@@ -2963,6 +2967,12 @@ export class MachineManager {
     if (cleanup) ws.send(JSON.stringify({ type: 'cleanup_config', config: cleanup } satisfies ToDaemon));
     const activity = this.activityFor?.(id);
     if (activity) ws.send(JSON.stringify({ type: 'activity_config', config: activity } satisfies ToDaemon));
+    // w7722, warn only: the portal's key and addresses for the daemon's ssh key audit (it reads and reports, nothing more)
+    void this.portalSshFor?.(id)
+      .then((c) => {
+        if (c && this.links.get(id)?.ws === ws) ws.send(JSON.stringify(c satisfies ToDaemon));
+      })
+      .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
     if (this.runnerHoldFor) {
       const why = this.runnerHoldFor(id) ?? null;
@@ -3390,6 +3400,16 @@ export class MachineManager {
         m.info = { ...m.info, machineConfig };
         this.store.putMachine(m);
         if (this.syncMachineConfig(m)) this.links.get(id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
+        return;
+      }
+      case 'portal_ssh_audit': {
+        // w7722, warn only: the daemon's audit of how the portal's ssh key is authorized there. Logged when it changes,
+        // and at least once a day, so the journal (portal_logs) is the warn-mode evidence for every machine.
+        const line = String(msg.line ?? '').replace(/[\r\n]+/g, ' ').slice(0, 2000);
+        const last = this.portalSshAudits.get(id);
+        if (!line || (last?.line === line && Date.now() - last.at < 24 * 3600_000)) return;
+        this.portalSshAudits.set(id, { line, at: Date.now() });
+        console.log(`machine ${id}: portal ssh key (w7722, warn only, nothing refused): ${line}`);
         return;
       }
       case 'baseline': {
