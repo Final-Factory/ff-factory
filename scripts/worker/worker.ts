@@ -3374,9 +3374,11 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   // updates"): the machine standard's heal turns the machine config to enforce (the w7003 turn-on, so daemon.json is kept
   // and the file takes it), and after the converge raises each switch he approved (shared/machineStandard.ts HEAL) where
   // this machine runs a weaker stage. This run's own flags still win; machineStandard warn and a test install heal nothing.
-  const ms = await machineStandardBefore(config, f, f, m.machineId, { testInstall: isTestInstall(m, config), platform: process.platform, worktrees: () => mainCloneWorktrees(l.repo).length, before: { trustedSids: trusted } });
+  const ms = await machineStandardBefore(config, f, f, m.machineId, { testInstall: isTestInstall(m, config), platform: process.platform, worktrees: () => mainCloneWorktrees(l.repo).length, before: { trustedSids: trusted }, ...(owner ? { owner } : {}) });
   const mc = ms.mc;
   const fc: UpdateFlags = { ...f, ...ms.mcFlags };
+  // w7785 review: a held turn-on drops the run's --machine-config enforce, so it is not printed as set either.
+  if (!('machineConfig' in ms.mcFlags)) delete fc.machineConfig;
   for (const line of machineConfigBeforeLines(mc)) say(line);
   if (machineConfigKeepsBefore(mc.converge)) keepDaemonJsonBefore(configFile);
   for (const line of ms.lines) say(line);
@@ -3870,20 +3872,27 @@ export async function machineStandardBefore(
   mcFlags: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode },
   given: object,
   id: string,
-  o: { testInstall: boolean; platform: NodeJS.Platform; worktrees: () => number; before?: Parameters<typeof machineConfigBefore>[3] },
+  o: { testInstall: boolean; platform: NodeJS.Platform; worktrees: () => number; before?: Parameters<typeof machineConfigBefore>[3]; fresh?: boolean; owner?: string },
 ): Promise<{ mc: Awaited<ReturnType<typeof machineConfigBefore>>; mcFlags: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode }; turnedOn: boolean; lines: string[] }> {
   const flags = given as Record<string, unknown>;
   const flag = flags.machineStandard as MachineStandardMode | undefined;
-  const keepBefore = healKeep(config, flags);
-  const healPre = machineStandardMode(flag ?? config.machineStandard) === 'heal' && !o.testInstall;
-  const turnsOn = healTurnsConfigOn(withKeep(config, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
-  const mc = await machineConfigBefore(config, turnsOn ? { ...mcFlags, machineConfig: 'enforce' } : mcFlags, id, { platform: o.platform, ...(o.before ?? {}) });
+  // w7785 review 1: a fresh install decides the turn-on with the way back a file this machine already has holds
+  // (machineStandard warn, a remembered machineConfig), so it never turns enforce on over a file that said no.
+  const ref = o.fresh ? { ...freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id), ...config } : config;
+  const keepBefore = healKeep(ref, flags);
+  const healPre = machineStandardMode(flag ?? ref.machineStandard) === 'heal' && !o.testInstall;
+  const turnsOn = healTurnsConfigOn(withKeep(ref, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
+  // w7785 review 1: a fresh install (no daemon.json carried) has no settings of its own to keep, so the heal's enforce is
+  // the w7001 rebuild, never the w7003 turn-on: a file this machine already has is taken (its machineStandard warn, its
+  // remembered lowerings, its choices), not overwritten by the new daemon.json; no file: seeded, as before.
+  const rebuild = turnsOn && !!o.fresh;
+  const mc = await machineConfigBefore(rebuild ? { ...config, machineConfig: 'enforce' } : config, turnsOn ? { ...mcFlags, machineConfig: 'enforce' } : mcFlags, id, { platform: o.platform, ...(o.before ?? {}) });
   const lines: string[] = [];
   // w7783 review 1: any turn-on (the heal's or --machine-config enforce) empties the file's stale portal section NOW, before
   // the daemon restarts in enforce: that daemon reports the file to the portal, which takes a key it has no agreement on
   // from the file (portalConfigSync), so an old disk guard left there would come back. Not emptied: the turn-on is held.
   const turning = mc.converge.adopted !== undefined && !mc.converge.held;
-  const refill = turning ? refillTurnOnPortal(mc.file) : undefined;
+  const refill = turning ? await refillTurnOnPortal(mc.file, { owner: o.owner, platform: o.platform }) : undefined;
   if (refill?.failed) mc.converge = { ...mc.converge, held: refill.failed, adopted: undefined, base: undefined };
   else if (refill?.line) lines.push(refill.line);
   let daemon = mc.converge.daemon;
@@ -3916,13 +3925,31 @@ export async function machineStandardBefore(
   return { mc, mcFlags: out, turnedOn: turnsOn && !heldOn, lines };
 }
 
+/** w7785 review 1: the way back a machine config file for this machine holds (machineStandard, machineStandardKeep), for a fresh install's turn-on; nothing when there is no such file. Only these two keys are read, and they can only keep the heal from turning enforce on. */
+function freshFileStandard(file: string, id: string): Record<string, unknown> {
+  const r = readMachineConfigFile(file);
+  if (r.state !== 'read') return {};
+  const p = parseMachineConfig(r.text);
+  if (!('config' in p) || p.config.id.toLowerCase() !== id.toLowerCase()) return {};
+  const d = p.config.daemon as Record<string, unknown>;
+  return { ...(d.machineStandard !== undefined ? { machineStandard: d.machineStandard } : {}), ...(d.machineStandardKeep !== undefined ? { machineStandardKeep: d.machineStandardKeep } : {}) };
+}
+
+/** w7002 re-review P1-A: the machine config file given to the daemon's task user (owner and Modify), Windows with an owner only; the problems, none when it was given. Exported for tests. */
+export async function giveMachineConfigFile(file: string, owner: string | undefined, platform: NodeJS.Platform): Promise<string[]> {
+  if (!owner || platform !== 'win32') return [];
+  const r = await exec('icacls', [file, '/setowner', owner, '/C', '/Q']);
+  const g = r.code === 0 ? await exec('icacls', [file, '/grant', `${owner}:(M)`, '/C', '/Q']) : r;
+  return g.code === 0 ? [] : [`${file} could not be given to ${owner} (${(g.stderr || g.stdout).trim().split(/\r?\n/)[0]}), so its daemon cannot write the portal's values into it`];
+}
+
 /**
  * w7783 review 1: the turn-on's refill, written before the daemon restarts. The file (already checked: its owner, writers and
  * id, or the converge would hold it) keeps its daemon section and loses its portal section, so the restarted daemon reports no
  * stale portal value and the portal's values of today fill it (portalConfigSync toFile). A file whose portal section is already
  * empty is left alone. `failed`: the file was not emptied, so the turn-on must be held. Exported for tests.
  */
-export function refillTurnOnPortal(file: string): { line?: string; failed?: string } {
+export async function refillTurnOnPortal(file: string, o: { owner?: string; platform?: NodeJS.Platform; give?: typeof giveMachineConfigFile } = {}): Promise<{ line?: string; failed?: string; gave?: string[] }> {
   const now = readMachineConfigFile(file);
   if (now.state === 'missing') return {};
   if (now.state === 'unreadable') return { failed: `its stale portal section could not be emptied: the file could not be read again (${now.reason.split(/\r?\n/)[0]})` };
@@ -3935,6 +3962,10 @@ export function refillTurnOnPortal(file: string): { line?: string; failed?: stri
   } catch (e) {
     return { failed: `its stale portal section could not be emptied (${(e as Error).message.split(/\r?\n/)[0]})` };
   }
+  // w7785 review 2: an elevated Windows run made the file Administrators'; it goes back to the daemon's user at once, as the
+  // final write does, so a turn-on that is not seen through never leaves a file its daemon and the next update cannot write.
+  const gave = await (o.give ?? giveMachineConfigFile)(file, o.owner, o.platform ?? process.platform);
+  if (gave.length) return { failed: `its stale portal section was emptied, but ${gave.join('; ')}`, gave };
   return { line: `Machine config (w7745): turning enforce on, so ${file}'s old portal section (${stale.sort().join(', ')}) is emptied before the daemon restarts; the portal's values of today fill it.` };
 }
 
@@ -3949,7 +3980,7 @@ export async function installMachineConfig(o: InstallOptions, id: string, x: { p
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}), ...(o.machineConfigWriters ? { machineConfigWriters: o.machineConfigWriters } : {}) }, o.workerFence, platform);
   // w7745: an install heals as an update does (machineStandardBefore), so a plain install brings a machine to the standard.
-  const ms = await machineStandardBefore(plain, o.machineConfig ? { machineConfig: o.machineConfig } : {}, o, id, { testInstall: !!o.noCleanup, platform, worktrees: () => mainCloneWorktrees(x.l.repo).length, before: { trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) } });
+  const ms = await machineStandardBefore(plain, o.machineConfig ? { machineConfig: o.machineConfig } : {}, o, id, { testInstall: !!o.noCleanup, platform, worktrees: () => mainCloneWorktrees(x.l.repo).length, before: { trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) }, fresh: !o.carry, ...(o.owner ? { owner: o.owner } : {}) });
   const mc = ms.mc;
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
   for (const line of ms.lines) say(line);
@@ -4078,11 +4109,7 @@ async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, af
   // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file
   // there, no delete-child (measured on BEAST), so the daemon could never replace it with a person's portal change: the
   // task's user gets it, and Modify on it, as giveTo does for the rest of what an elevated run makes.
-  if (o.owner && (o.platform ?? process.platform) === 'win32') {
-    const r = await exec('icacls', [file, '/setowner', o.owner, '/C', '/Q']);
-    const g = r.code === 0 ? await exec('icacls', [file, '/grant', `${o.owner}:(M)`, '/C', '/Q']) : r;
-    if (g.code !== 0) out.push(`WARNING: machine config (w7002): ${file} could not be given to ${o.owner} (${(g.stderr || g.stdout).trim().split(/\r?\n/)[0]}), so its daemon cannot write the portal's values into it.`);
-  }
+  for (const w of await giveMachineConfigFile(file, o.owner, o.platform ?? process.platform)) out.push(`WARNING: machine config (w7002): ${w}.`);
   if (secretOnly.length) out.push(`Machine config (w6949): ${secretOnly.join(', ')} hold(s) a secret-looking key, so they stay in daemon.json only (secrets never go in the file).`);
   return out;
 }

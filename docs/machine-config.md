@@ -506,7 +506,14 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   its `portal` section is refilled from the portal, so a stale file (LothDesktop's 15/10 GB disk guard) moves nothing.
   The file's old portal section is emptied on disk before the daemon restarts in enforce (`refillTurnOnPortal`), since
   that daemon reports the file to the portal, which takes a key it has no agreement on from the file (w7783 review 1).
-  This holds for any turn-on, the heal's or `--machine-config enforce`. A file that cannot be emptied holds the turn-on.
+  This holds for every w7003 turn-on, the heal's or an update's `--machine-config enforce`. On a Windows elevated run the
+  emptied file goes back to the daemon's user at once (`giveMachineConfigFile`, as the final write does), so a turn-on
+  that is not seen through never leaves a file its daemon cannot write. A file that cannot be emptied or given back holds
+  the turn-on.
+- A fresh install (no daemon.json carried) has nothing of its own to keep, so its enforce is the w7001 rebuild, never the
+  turn-on: a file this machine already has is taken, with its own choices and remembered lowerings, and is not
+  overwritten; a file whose `machineStandard` is `warn`, or that remembers `machineConfig`, keeps the install on warn and
+  untouched (w7785 review 1). No file: one is seeded. A rebuild takes the file as it is, its portal section included.
 - A turn-on the file holds (its owner, its writers, a Low label, the fence off, a file that is not a config) writes no
   enforce: daemon.json keeps its mode and the run says `the turn-on to enforce is held (...)`. The next update, once the
   hold is gone, is the turn-on again, with the same refill (w7780 review F3). Without this, the held update would have

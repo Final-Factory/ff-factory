@@ -502,7 +502,8 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
     const warn = await run({ workerFence: 'on', machineStandard: 'warn' });
     assert.equal(warn.mc.converge.mode, 'warn');
     assert.equal(warn.j.sandboxIdleStopMinutes, undefined, 'warn only reports');
-    // w7745: a plain install heals, so it turns enforce on (the w7003 turn-on): what it writes is kept and the file takes it.
+    // w7745: a plain install heals, so it turns enforce on; a fresh install has nothing of its own to keep, so that is the
+    // w7001 rebuild from the file this machine has, never the w7003 turn-on that overwrote it (w7785 review 1).
     // A fenced Windows worker's own Low-labelled temp folder holds the file (lowHere): then the turn-on writes no enforce
     // (w7780 review F3), and the next update tries again.
     const low = P === 'win32' && !process.env.CI && /Low or Untrusted/.test((await machineConfigOwnerProblem(file, { platform: P })) ?? '');
@@ -513,9 +514,9 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
     } else {
       assert.equal(healed.mc.converge.mode, 'enforce');
       assert.equal(healed.j.machineConfig, 'enforce');
-      assert.ok(healed.mc.converge.adopted, 'the turn-on: the file takes daemon.json');
+      assert.equal(healed.mc.converge.adopted, undefined, 'not the turn-on: the file is not overwritten');
+      assert.equal(healed.j.sandboxIdleStopMinutes, 7, 'the fresh install is rebuilt from the file');
     }
-    assert.equal(healed.j.sandboxIdleStopMinutes, undefined, 'turning on never takes the file\'s values');
     const unfenced = await run({ machineConfig: 'enforce' });
     assert.match(unfenced.mc.converge.held ?? '', /fence is off/);
     assert.equal(unfenced.j.sandboxIdleStopMinutes, undefined);

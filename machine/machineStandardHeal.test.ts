@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { machineConfigAfter, type MachineConfig } from '../shared/machineConfig.ts';
 import { readMachineConfigFile, writeMachineConfigFile } from './machineConfig.ts';
-import { machineConfigWrite, machineStandardBefore } from '../scripts/worker/worker.ts';
+import { machineConfigWrite, machineStandardBefore, refillTurnOnPortal } from '../scripts/worker/worker.ts';
 
 const P = 'linux' as const; // the fence is writeLock; nothing here reads the OS.
 const trusted = { ownerCheck: async () => undefined, writersCheck: async () => undefined };
@@ -215,4 +215,69 @@ test('w7745 (w7783 review 2): runnerPlace and workerIntegrityLockGameData lowere
       assert.equal(plain.mc.converge.daemon[key], low, `${key} stays where its flag put it`);
     });
   }
+});
+
+const fresh = (file: string, flags: Record<string, unknown> = {}) =>
+  machineStandardBefore({ writeLock: true }, {}, flags, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted }, fresh: true });
+const textOf = (file: string) => (readMachineConfigFile(file) as { text: string }).text;
+
+test('w7745 (w7785 review 1): a fresh install over a file that says machineStandard warn turns nothing on and leaves the file as it is', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ machineStandard: 'warn', machineStandardKeep: ['sharedLock'], sharedLock: 'off', sandboxIdleStopMinutes: 7 }));
+    const before = textOf(file);
+    const r = await fresh(file);
+    assert.equal(r.turnedOn, false);
+    assert.equal(r.mc.converge.mode, 'warn');
+    assert.deepEqual(await machineConfigWrite(file, r.mc.converge, after(r.mc.converge.daemon, r.mcFlags), { ...trusted, repair: async () => [] }), []);
+    assert.equal(textOf(file), before, 'the file, its way back and its choices, untouched');
+  });
+});
+
+test('w7745 (w7785 review 1): a fresh install over a file that remembers machineConfig warn stays warn', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ machineStandardKeep: ['machineConfig'] }));
+    const r = await fresh(file);
+    assert.equal(r.turnedOn, false);
+    assert.equal(r.mc.converge.mode, 'warn');
+  });
+});
+
+test('w7745 (w7785 review 1): a fresh install over a file for this machine rebuilds from it (w7001), never overwrites it', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ machineStandardKeep: ['sharedLock'], sharedLock: 'off', workerSsh: 'off', sandboxIdleStopMinutes: 7 }));
+    const r = await fresh(file);
+    assert.equal(r.mc.converge.held, undefined, r.mc.converge.held ?? '');
+    assert.equal(r.mc.converge.adopted, undefined, 'not the w7003 turn-on');
+    const d = r.mc.converge.daemon;
+    assert.equal(d.sandboxIdleStopMinutes, 7, 'the file\'s own choice is taken');
+    assert.equal(d.sharedLock, 'off', 'the remembered lowering is kept');
+    assert.equal(d.workerSsh, 'refuse', 'the rest is healed');
+    await machineConfigWrite(file, r.mc.converge, after(d, r.mcFlags), { ...trusted, repair: async () => [] });
+    const f = JSON.parse(textOf(file)) as MachineConfig;
+    assert.equal(f.daemon.sandboxIdleStopMinutes, 7);
+    assert.deepEqual(f.daemon.machineStandardKeep, ['sharedLock']);
+    assert.equal(f.daemon.sharedLock, 'off');
+  });
+});
+
+test('w7745 (w7785 review 1): a fresh install with no file seeds one, as before', async () => {
+  await withFile(async (file) => {
+    const r = await fresh(file);
+    assert.equal(r.turnedOn, true);
+    assert.equal(r.mc.converge.seeded, true);
+    assert.equal(r.mc.converge.daemon.sharedLock, 'on');
+  });
+});
+
+test('w7745 (w7785 review 2): the refill gives the file back to the daemon\'s user on Windows, and a give that fails holds the turn-on', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({}, { diskWarnGB: 15 }));
+    const calls: unknown[][] = [];
+    const ok = await refillTurnOnPortal(file, { owner: 'BOX\\daemonuser', platform: 'win32', give: async (...a) => (calls.push(a), []) });
+    assert.equal(ok.failed, undefined);
+    assert.deepEqual(calls, [[file, 'BOX\\daemonuser', 'win32']]);
+    writeMachineConfigFile(file, fileOf({}, { diskWarnGB: 15 }));
+    const bad = await refillTurnOnPortal(file, { owner: 'BOX\\daemonuser', platform: 'win32', give: async () => ['it could not be given to BOX\\daemonuser (access denied)'] });
+    assert.match(bad.failed ?? '', /could not be given/);
+  });
 });
