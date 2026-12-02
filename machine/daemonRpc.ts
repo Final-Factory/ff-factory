@@ -97,7 +97,11 @@ export class RpcRefused extends Error {
   }
 }
 
-export type RpcHandler = (caller: Caller, body: Record<string, unknown>) => unknown;
+/**
+ * One call's handler. `signal` aborts when the caller hangs up before the answer is sent (review w7747 A: a worker's tool
+ * timeout, Ctrl-C or a stopped session), so a long call (ffu/slot take --wait) can stop the work it does for nobody.
+ */
+export type RpcHandler = (caller: Caller, body: Record<string, unknown>, signal?: AbortSignal) => unknown;
 
 export interface DaemonRpcOptions {
   key: Buffer;
@@ -170,7 +174,12 @@ export class DaemonRpc {
       }
       const body = raw ? (JSON.parse(raw) as unknown) : {};
       if (!body || typeof body !== 'object' || Array.isArray(body)) return answer(400, { ok: false, error: 'the body is a JSON object' });
-      const out = await loopRun(`rpc ${m![1]}`, () => handler(caller, body as Record<string, unknown>));
+      // The response closes before it is finished only when the caller hung up (Node's req 'close' fires once the body is read).
+      const gone = new AbortController();
+      res.on('close', () => {
+        if (!res.writableFinished) gone.abort();
+      });
+      const out = await loopRun(`rpc ${m![1]}`, () => handler(caller, body as Record<string, unknown>, gone.signal));
       answer(200, { ok: true, ...(out && typeof out === 'object' ? out : {}) });
     } catch (e) {
       const err = e as Error;
@@ -228,7 +237,7 @@ export class RpcTimedOut extends Error {}
  * w5616: one call whose answer may take longer than fetch waits (undici's headersTimeout drops an answer after 300 s), such as
  * `ffu-slot take --wait`, run by the daemon (machine/ffuSlots.ts). node:http with no timeout of its own but `timeoutMs`.
  * Throws RpcUnavailable when the daemon cannot be reached (nothing was asked of it), RpcTimedOut when it was asked and did
- * not answer in time, RpcRefused when it says no.
+ * not answer in time or answered no JSON (it may have acted), RpcRefused when it says no.
  */
 export function rpcCallLong<T = Record<string, unknown>>(op: string, body: Record<string, unknown>, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<T> {
   const info = readRpcInfo(env);
@@ -242,14 +251,18 @@ export function rpcCallLong<T = Record<string, unknown>>(op: string, body: Recor
         let raw = '';
         res.setEncoding('utf8');
         res.on('data', (c: string) => (raw += c));
-        res.on('error', (e) => reject(new RpcTimedOut(`the daemon's answer broke off: ${e.message}`)));
+        res.on('error', (e) => {
+          clearTimeout(t);
+          reject(new RpcTimedOut(`the daemon's answer broke off: ${e.message}`));
+        });
         res.on('end', () => {
           clearTimeout(t);
           let j: { ok?: boolean; error?: string } & Record<string, unknown>;
           try {
             j = JSON.parse(raw) as typeof j;
           } catch {
-            return reject(new RpcUnavailable(`the daemon answered ${res.statusCode} with no JSON`));
+            // Review w7747 D: the daemon was asked and may have acted, so the caller must not run it again itself.
+            return reject(new RpcTimedOut(`the daemon answered ${res.statusCode} with no JSON`));
           }
           if (!j.ok) return reject(new RpcRefused(j.error ?? `refused (${res.statusCode})`, res.statusCode ?? 500));
           resolve(j as T);

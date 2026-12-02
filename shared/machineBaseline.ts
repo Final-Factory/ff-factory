@@ -7,6 +7,7 @@
 // other key on which two machines of one OS disagree).
 
 import type { MachinePlatform } from './types.ts';
+import { comparedOn, effectiveFlag } from './machineStandard.ts';
 
 /** What one daemon reports (its hello's info.baseline). Values are short strings; "unset" where a key has no value. */
 export interface MachineBaseline {
@@ -45,6 +46,7 @@ export const FEATURE_KEYS = [
   'runnerPriority',
   'runnerOwnership',
   'runnerFirstMode',
+  'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',
   'ciHookRestart',
@@ -162,7 +164,9 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
     for (const m of ms) {
       for (const [k, v] of Object.entries(m.baseline?.tools ?? {})) add(`tool.${k}`, v, m.id);
       // A heal's declined date (w6913) is a machine's own history, not a setting: never compared across machines.
-      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) if (k !== 'install.healDeclined') add(`flag.${k}`, v, m.id);
+      // w7745: a key is compared by the value the daemon runs by (unset counts as its default), never on an OS it does
+      // not act on or where it follows the machine's role, and a helper not read yet is no value.
+      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) if (k !== 'install.healDeclined' && comparedOn(os, k, v)) add(`flag.${k}`, effectiveFlag(os, k, v), m.id);
       for (const [k, v] of Object.entries(m.portal ?? {})) add(`portal.${k}`, v, m.id);
     }
     const drifts: Drift[] = [];

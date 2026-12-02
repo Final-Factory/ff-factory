@@ -1,5 +1,6 @@
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
+import { standardGaps, standardLine } from '../shared/machineStandard.ts';
 import { helperBaselineLine } from '../machine/helperBaseline.ts';
 import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
@@ -9643,6 +9644,8 @@ ${w.repo ?? ''}
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
       // w6603: where it differs from the other machines of its OS (warn only).
       ...(this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
+      // w7745: where it is off its OS's standard (docs/machine-config.md "The standard (w7745)"), warn only.
+      ...(this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
       ...(this.runnerHoldLine(m) ? [`  CI runners (w5916): ${this.runnerHoldLine(m)}`] : []),
       ...(detail ? [`  folders: ${describeDirs(m)}${m.protectedPaths?.length ? `; protected: ${m.protectedPaths.join(', ')}` : ''}`] : []),
       // The portal hosts its daemon follows (w5576): online machines only.
@@ -9676,6 +9679,12 @@ ${w.repo ?? ''}
       machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts), this.machines.mcSyncs.get(m.id)),
     ].filter(Boolean);
     return parts.length ? parts.join('; ') : undefined;
+  }
+
+  /** Where a machine is off its OS's standard (w7745): its reported daemon flags and the portal's settings. */
+  private standardText(m: Machine): string | undefined {
+    if (!m.info?.baseline) return undefined;
+    return standardLine(standardGaps(m.platform, m.info.baseline.flags, portalSettings(poolSettingsOf(m))));
   }
 
   /** "  placement: reserved for urgent work only (placement.minPriority urgent) ..." for list_machines (w1643), or undefined. */

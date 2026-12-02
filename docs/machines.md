@@ -807,9 +807,16 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   folder (the runner census, by folder name or by its `.runner`'s `agentName`): a copy would be a second listener on the
   same registration. A listener in a sandbox is refused as `refused` ("end it first"). Both checks fail closed: a census
   that cannot be read, or a `schtasks /query /fo csv /nh` that exits non-zero or lists no task at all, refuses with
-  nothing changed, so only a listing that came back without `\<name>` counts as "no such task".
+  nothing changed, so only a listing that came back without `\<name>` counts as "no such task". A `Runner.Listener.exe`
+  whose command line cannot be read or parsed (another user's process, a protected one), or whose folder is not a
+  drive-rooted path (started by hand as `bin\Runner.Listener.exe`, a `\\?\` or UNC path), makes the census unknown
+  too: where it runs from cannot be told, so the adopt is refused (w7705, `adoptListenerRoots`).
+- **The daemon log.** The line it writes for an adoption, the caller's `why` and the answer's text both, has its control
+  characters (line breaks, a lone CR, escapes) turned into spaces, so neither can forge a second log line (w7705,
+  `logSafe`).
 - **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
-  - be a plain file with no other hard link, at most 64 KB;
+  - be a plain file with no other hard link, at most 64 KB, read through one handle whose volume and file id match the
+    look before it (w7725, `readPlainFile`), so a link or another file swapped in before the open is refused, not read;
   - carry only the fields a registration has;
   - name GitHub Actions' own hosts (`*.actions.githubusercontent.com`, the broker, `github.com/Final-Factory`), with
     `_work` as its work folder;
@@ -832,6 +839,49 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env` and the scheduled task
   (no time limit, the profile's priority, started at logon by its own trigger). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
+
+  Before anything is installed (w7725), with nothing written but an empty `ffu-runners` where there was none:
+  - `<root>\ffu-runners` must be a real folder (no link or junction below the root) that `icacls` (by its System32
+    path) reads and does not read labelled Low or Untrusted (`lowIntegrity.ts` runnerStageCheck): a folder a Low agent could write
+    would let it plant a file the Medium installer or runner runs. Else refused.
+  - The installer is staged in a fresh folder for each run, `<root>\tmp-daemon\runner-adopt-XXXXXX` (`mkdtemp`),
+    checked the same way and holding only the script and its `tmp` (the installer's TEMP), so the
+    `grant-runner-task.ps1` the installer calls from beside itself is never one a run before, or anyone, left there (it
+    is absent, and the installer only notes that). It is removed after the run, except after a timeout whose end is not
+    confirmed (below), when the answer names it.
+  - The installer's PATH is fixed first: `System32`, the Windows folder, `Wbem`, Windows PowerShell and
+    `%ProgramFiles%\Git\cmd`, then each folder of the daemon's own PATH that is drive-rooted, has no `..`, `%` or quote,
+    exists, and that `icacls` reads as neither Low nor Untrusted, with every folder above it up to the drive root no
+    link and neither Low nor Untrusted (a link's target and the folders above it checked the same way; `adoptPath`,
+    `keepPathEntry`): a Low-labelled folder anywhere above lets a Low process rename the entry away and put its own in
+    its place, whatever the entry's own label (w5717). So a Medium folder kept inside a Low one is left out too. The rest is left out and named once in the daemon log. The
+    daemon's folders stay as the tail because the installer copies this PATH into the runner's `.path`, and ffu's
+    Windows jobs run python, gh, node and cmake from it.
+
+  Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
+  while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
+  is removed. The window from that listing to the installer's `schtasks /create /f`, which comes after the toolchain
+  download, stays open; closing it needs an installer switch that drops `/f`, and with it a new pin. A task made by
+  hand in that window is replaced by the installer's (and then names the new folder, so a failed run's clean-up deletes
+  it): the person's task is lost either way, and nothing here protects it.
+
+  The installer gets 25 min (`SCRIPT_TIMEOUT_MS`, w7705 `runKillingTree`). On a timeout the daemon looks up its
+  `powershell.exe` in a fresh process listing (its own child whose command line names the staged script), ends the whole
+  tree with `%SystemRoot%\System32\taskkill.exe /T /F /PID <pid>` (the pid as its own argument), then aborts the run
+  and gives it 1 min (`ABORT_GRACE_MS`) to answer. An abort after powershell has exited does nothing, and the run waits
+  for every process that still holds its output, so the daemon never waits on it unbounded; execFile's own timeout, 5
+  min later, is the backstop that ends that wait. The kill goes through `machine/winRunnerAdopt.cs` (`kill`, built by
+  `csHelper` into `<app>\bin`): it opens the process by pid, and while it holds that handle Windows gives the pid to no
+  other process; on that handle it reads the parent pid (`NtQueryInformationProcess` class 0), which must be the
+  daemon's own, and the command line (class 60), which must still name the staged script, and runs taskkill only then.
+  A Low process cannot start a child of the daemon, so it cannot plant a match; a pid that ended and was reused between
+  the listing and the kill is answered "nothing was ended" (reviews of #1850).
+  - Only when taskkill answered 0 and the run then answered does the clean-up above remove the folder (and a task that
+    names it).
+  - Otherwise (no pid found, taskkill failed, or no answer after the abort) something of the install may still run and
+    write, so the folder and any task are kept, and the answer says so: end it and remove them by hand before asking
+    again.
+  - An installer that ends by itself while its pid is looked up is answered as it is, and nothing is killed.
 - **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
   hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
   - labels `ffu-windows,ffu-gpu`, priority 7 (BelowNormal);
@@ -839,10 +889,17 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - one build slot, 4 build jobs, 2 test jobs, a 12 GB target limit;
   - FF Factory's stamped python first on the runner's PATH when `tools\python`'s stamp checks.
 
-  The `.env`'s TEMP, TMP, TMPDIR, CARGO_HOME and RUSTUP_HOME must all lie inside the root.
+  The `.env`'s TEMP, TMP, TMPDIR, CARGO_HOME and RUSTUP_HOME must all lie inside the root. Each is checked by its last
+  value, its name matched in any case, as the runner's listener reads the file (w7705, `lastEnvValue`).
 - **Start and clean-up.** The daemon runs `schtasks /run /tn <name>` and waits up to 3 min for a listener in the new
   folder. Only once the listener is up does it delete the registration files in the worker's folder, after re-checking
-  that folder and the files, so the runner's private key then lives only in the Medium copy.
+  that folder and the files, so the runner's private key then lives only in the Medium copy. Each file's final path is
+  checked just before its own delete, and deleted by handle (w7725; lothsahn: "for the delete race, check each file's
+  final path just before deleting"): `machine/winRunnerAdopt.cs` (`delete`) opens the file once without following a
+  reparse point, checks on that handle that it is a plain file with one link whose final path is in the folder it
+  checked, and marks that same handle for delete. A junction put in place of the folder, or a link in place of a file,
+  stops the deletes there, and the answer names where; one swapped in after the open changes nothing, since the file
+  deleted is the file checked. If the helper cannot be built, nothing is deleted and the answer says so.
   - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
     so it can be asked again. It deletes a task only if one of that name is listed now and its action
     (`schtasks /query /tn <name> /xml`) names the new folder: the installer makes the task late, so a failed one often
@@ -864,6 +921,27 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     entry found`); it changes nothing.
   - The task runs at priority 7. `runnerPriority.ts` enforces Normal only on LothDesktop; on LothLaptop it is in `warn`
     mode and logs the 7 once, changing nothing.
+  - Writes outside ffw (lothsahn: "Anything outside ffw on a worker machine shouldn't be written by our tooling"). The
+    daemon's own writes stay in the root, but the adoption makes three outside it that it cannot move:
+    - the scheduled task itself, in the Task Scheduler's store (`%SystemRoot%\System32\Tasks` and the registry);
+    - rustup-init's entry under `HKCU` (`Software\Microsoft\Windows\CurrentVersion\Uninstall\Rustup`), with
+      CARGO_HOME and RUSTUP_HOME inside the root;
+    - Windows PowerShell's module analysis cache under `%LOCALAPPDATA%\Microsoft\Windows\PowerShell`, which every
+      `powershell.exe` run updates.
+  - A Low process can block adoptions: a `Runner.Listener.exe` it starts with a relative path (or one whose command
+    line cannot be read) makes every adopt refuse, naming the pid, until it ends.
+  - `taskkill /T` ends the installer's descendants by parent pid, so a process whose parent already exited (re-parented)
+    is missed. If it still holds the run's pipes, the run does not answer in the grace, and the folder and task are kept
+    with an answer that says so. If it holds none, the run answers, the answer is "ended", and the folder is removed
+    while that process may still run.
+  - The installer's PATH checks folders, not files: a single file labelled Low inside a kept PATH folder (a `git.cmd`
+    a Low process could rewrite) is not looked for. Only a process at Medium or above can put one in a Medium folder.
+  - The timeout kill holds the installer's process open while it checks that its parent is the daemon and its command
+    line names the staged script; a process the installer started that is not its child any more is not looked at.
+  - schtasks' output is read as UTF-8 text with NULs and a leading BOM dropped (`schtasksText`), so a listing or
+    definition that comes as UTF-16 reads too; a task name or folder that is not ASCII would still read wrong, and then
+    matches nothing (a folder not named is "not this install's", so its task is kept). `machine/runnerAdoptWin.test.ts`
+    reads real output on Windows CI and prints whether it came as UTF-16.
 - **Who calls it.** Lothsahn's or Ben's own orchestrator, through `ops_worker` action `ffu_runner_adopt` with `machine`,
   `runner` and one of that person's own open requests in `work_ids` (docs/ops-worker.md). One adoption runs at a time,
   and it may take up to 25 min on a first install (the toolchain download).
@@ -3116,7 +3194,12 @@ LothDesktop and Beast, not just when BEAST is full").
       checks or Actions read) `CI_NO_RUN_MS` = **10 minutes** after the portal first saw that head: the run for #283 was
       created 18:30:39Z for a push made seconds before (measured), so ten minutes is far past any start-up and short
       against the hour lost. It needs the checks to be readable to tell "no run" from "unread" (the w829 15-minute
-      clock still covers unreadable ones). It is then placed again like any released worker: its own sandbox if it is
+      clock still covers unreadable ones). While githubstatus.com reports an open Actions or Webhooks incident, this
+      clear holds (w7760): the request's log names the incident and its link once, the head's CI reads back off to every
+      10 minutes; a run that appears is waited on as ever, and with still none the worker is woken 10 minutes after the
+      incident ends (6 hours from the push at most); a status page that cannot be read changes nothing. A run at the head
+      that the pull request's checks do not list, such as one started by hand (`workflow_dispatch`), is that head's CI,
+      running or finished (never green for merge on green: the worker merges) ([orchestrators.md](orchestrators.md), the `ci:` wait, item 6). It is then placed again like any released worker: its own sandbox if it is
       still free, else another free one **on the same machine**, switched to its branch, so red CI gets it a sandbox to
       fix in. Never another machine: its conversation lives there (the Claude Code session file), and placement rules
       are not touched;

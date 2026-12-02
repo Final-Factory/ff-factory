@@ -216,6 +216,10 @@ export interface SlotHomeWork {
 export const SLOT_CHILD_MS = 15 * 60_000;
 /** w7646: how long the daemon's background fill waits on one slot (startSlotHomes): nothing waits on it, so a slow machine finishes. */
 export const SLOT_BACKGROUND_MS = 30 * 60_000;
+/** w7646: the daemon starts the fill this long after its first link to the portal opens, once its first answers are out. */
+export const SLOT_FILL_SETTLE_MS = 10_000;
+/** w7646: and this long after its start when no link opens (the portal down, the network not up yet), so the slots still fill. */
+export const SLOT_FILL_FALLBACK_MS = 2 * 60_000;
 
 const childArgs = (o: object): string[] => [...process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a)), path.join(import.meta.dirname, 'slotHomeChild.ts'), JSON.stringify(o)];
 
@@ -755,13 +759,16 @@ export function releaseSeedLock(workerDir: string, slot: string, pid: number): v
 /** w7646: how old a leftover in slotStageDir must be before the sweep removes it (a seed of code before w7646 may still run). */
 export const SWEEP_AFTER_MS = 60 * 60_000;
 
+/** w7646: a slot's one backup of its former plugins in slotStageDir, `<slot>.replaced`. */
+const REPLACED_SUFFIX = '.replaced';
+
 /**
  * w7646: slotStageDir swept, by the daemon after its slots are filled (startSlotHomes), only inside the worker install
  * (slotStageDir is <root>/tools-medium/slot-plugins, checked to be no link): the `<slot>-XXXXXX` stage folders that seeds
  * before w7646 left when they were ended part way (79 on LothDesktop, 2026-12-02), a `<slot>.stage` of a slot that is no
  * longer in `slots` (a light folder deleted), and locks whose process is gone; each untouched for SWEEP_AFTER_MS, and never
- * one a live seed holds. A listed slot's `<slot>.stage` stays: the next seed resumes it. `<slot>.replaced` (the one backup)
- * stays. Answers what it removed, for the log.
+ * one a live seed holds. A listed slot's `<slot>.stage` stays: the next seed resumes it. A listed slot's `<slot>.replaced` (the
+ * one backup) stays; a gone slot's goes, under the same rules (5 of 30 on BEAST, 21 MB each, 2026-12-02). Answers what it removed, for the log.
  */
 export function sweepSlotStages(workerDir: string, slots: string[], now = Date.now(), labels = stageLabels()): string[] {
   const parent = slotStageDir(workerDir);
@@ -787,8 +794,12 @@ export function sweepSlotStages(workerDir: string, slots: string[], now = Date.n
       }
       continue;
     }
-    if (e.name.endsWith('.replaced')) continue;
-    if (e.name.endsWith(STAGE_SUFFIX)) {
+    if (e.name.endsWith(REPLACED_SUFFIX)) {
+      // A listed slot's one backup stays; a gone slot's (a light folder deleted) has no home to go back to: removed.
+      const slot = e.name.slice(0, -REPLACED_SUFFIX.length);
+      if (listed.has(slot) || held(slot) || !old(p)) continue;
+      discardStage(p, labels, true);
+    } else if (e.name.endsWith(STAGE_SUFFIX)) {
       const slot = e.name.slice(0, -STAGE_SUFFIX.length);
       if (listed.has(slot) || held(slot) || !old(p)) continue;
       discardStage(p, labels, readStageState(path.join(p, STAGE_STATE))?.low !== false);
@@ -888,13 +899,19 @@ export const SLOT_PARALLEL = 4;
  * off the portal and its tray for half an hour, and every restart meanwhile began them again. A slot not ready yet keeps its
  * agents in the shared home (agentClaudeEnv), as before. `log` gets a line per slot as it ends, with its time; the answer is
  * the summary, with the stale stage folders swept (sweepSlotStagesAsync) unless `sweep` is false.
+ *
+ * `after`: the fill waits for it (the variable is set before). The daemon passes its first link to the portal (or a minute or
+ * two without one): on BEAST (2026-12-02) the fill, started beside the daemon's start steps, slowed their synchronous ones
+ * (the pinned python's SHA-256 stamp check of 3786 files, 1.7 s alone) to 17.5 s and 30 s, and the link opened 21-34 s after
+ * the start instead of 5 s.
  */
-export async function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[], o: { log?: (line: string) => void; signal?: AbortSignal; timeoutMs?: number; sweep?: boolean; parallel?: number } = {}): Promise<string | undefined> {
+export async function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[], o: { log?: (line: string) => void; signal?: AbortSignal; timeoutMs?: number; sweep?: boolean; parallel?: number; after?: Promise<unknown> } = {}): Promise<string | undefined> {
   delete env[SLOT_HOME_VAR];
   if (mode === 'off') return undefined;
   const worker = env[WORKER_VAR];
   if (!worker || env.CLAUDE_CONFIG_DIR !== worker) return `slot Claude homes (${mode}): the agents' Claude Code folder is not the worker root's (FF_CLAUDE_HOME legacy, or an instance's own), so every sandbox agent stays where it is`;
   env[SLOT_HOME_VAR] = mode;
+  if (o.after) await o.after.catch(() => undefined);
   const started = Date.now();
   const each: string[] = new Array<string>(slots.length);
   let next = 0;

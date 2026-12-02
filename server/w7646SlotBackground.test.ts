@@ -135,23 +135,23 @@ test('a seed ended after its copy leaves <slot>.stage, and the next try resumes 
   assert.ok(!fs.existsSync(path.join(dir, 'plugins', 'resumed-mark')));
 });
 
-test("sweepSlotStages: removes old leftovers of ended seeds and gone locks, keeps a listed slot's stage, the backups and what a live seed holds", () => {
+test("sweepSlotStages: removes old leftovers of ended seeds and gone locks, keeps a listed slot's stage and backup and what a live seed holds; a gone slot's old backup goes", () => {
   const w = world();
   const parent = slotStageDir(w.shared);
   fs.mkdirSync(parent, { recursive: true });
   const old = (Date.now() - SWEEP_AFTER_MS - 60_000) / 1000;
-  const dirs = ['slot1-AbC123', 'slot1-XyZ789', 'agent9.stage', 'slot1.stage', 'slot1.replaced', 'slot3-Qq1Ww2', 'agent-work'];
+  const dirs = ['slot1-AbC123', 'slot1-XyZ789', 'agent9.stage', 'slot1.stage', 'slot1.replaced', 'agent9.replaced', 'agent8.replaced', 'slot3-Qq1Ww2', 'agent-work'];
   for (const d of dirs) {
     fs.mkdirSync(path.join(parent, d, 'plugins', 'cache'), { recursive: true });
     fs.writeFileSync(path.join(parent, d, 'plugins', 'cache', 'f'), 'x');
   }
   fs.writeFileSync(path.join(parent, 'slot2.lock'), JSON.stringify({ pid: GONE_PID, at: Date.now() }));
   fs.writeFileSync(path.join(parent, 'slot3.lock'), JSON.stringify({ pid: process.pid, at: Date.now() }));
-  for (const d of dirs.filter((d) => d !== 'slot1-XyZ789')) fs.utimesSync(path.join(parent, d), old, old);
+  for (const d of dirs.filter((d) => d !== 'slot1-XyZ789' && d !== 'agent8.replaced')) fs.utimesSync(path.join(parent, d), old, old);
   // The real labels need Windows' icacls; what is removed is the same without them.
   const removed = sweepSlotStages(w.shared, ['slot1', 'slot2', 'slot3'], Date.now(), undefined);
-  assert.deepEqual(removed.sort(), ['agent9.stage', 'slot1-AbC123', 'slot2.lock']);
-  assert.deepEqual(fs.readdirSync(parent).sort(), ['agent-work', 'slot1-XyZ789', 'slot1.replaced', 'slot1.stage', 'slot3-Qq1Ww2', 'slot3.lock'], 'a fresh leftover, a listed stage, the backup, a held slot and an unknown name stay');
+  assert.deepEqual(removed.sort(), ['agent9.replaced', 'agent9.stage', 'slot1-AbC123', 'slot2.lock']);
+  assert.deepEqual(fs.readdirSync(parent).sort(), ['agent-work', 'agent8.replaced', 'slot1-XyZ789', 'slot1.replaced', 'slot1.stage', 'slot3-Qq1Ww2', 'slot3.lock'], "a fresh leftover, a listed stage, a listed slot's backup, a gone slot's fresh backup, a held slot and an unknown name stay");
 });
 
 test('sweepSlotStages refuses a slot-plugins folder that is a link: nothing is removed where it leads', () => {
@@ -186,6 +186,20 @@ test('startSlotHomes sets the variable at once and fills the slots in the backgr
   assert.match(lines.find((l) => l.startsWith('slot Claude homes: slot1 '))!, /^slot Claude homes: slot1 ready; made, .*plugins seeded from /);
   assert.match(line, /filled in the background in \d+\.\d s \(w5616, w7646\)$/);
   for (const s of ['slot1', 'agent1']) assert.equal(slotHomeReady(path.join(w.shared, 'ff-slots', s), w.shared), true, s);
+});
+
+test('startSlotHomes with `after` sets the variable at once and fills nothing until it settles (the daemon: its first link to the portal)', async () => {
+  const w = world();
+  let go!: () => void;
+  const after = new Promise<void>((r) => (go = r));
+  const p = startSlotHomes(w.env, 'on', ['slot1'], { after });
+  assert.equal(w.env[SLOT_HOME_VAR], 'on', 'set before the link opens, so agent hosts started meanwhile inherit it');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.ok(!fs.existsSync(path.join(w.shared, 'ff-slots', 'slot1')), 'no slot touched before the link');
+  go();
+  const line = (await p)!;
+  assert.match(line, /slot1 ready/);
+  assert.equal(slotHomeReady(path.join(w.shared, 'ff-slots', 'slot1'), w.shared), true);
 });
 
 test('a stopping daemon fills nothing more: an aborted signal ends the step before it starts, and the slots stay as they were', async () => {
