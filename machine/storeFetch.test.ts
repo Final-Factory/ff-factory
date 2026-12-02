@@ -280,6 +280,30 @@ test('w7773: a real store whose origin is a bare repository on the disk is refus
   }
 });
 
+test('w7773 (review w7778): a planted pushurl, or an origin only in a .git/remotes file, is refused with no fetch', async () => {
+  for (const plant of ['pushurl', 'remotes file'] as const) {
+    const f = fixture(false);
+    try {
+      f.commit('two');
+      const local = f.origin.replace(/\\/g, '/');
+      if (plant === 'pushurl') {
+        sh(f.store, 'remote', 'set-url', 'origin', GITHUB);
+        sh(f.store, 'config', 'remote.origin.pushurl', local);
+      } else {
+        sh(f.store, 'remote', 'remove', 'origin');
+        fs.mkdirSync(path.join(f.store, 'remotes'), { recursive: true });
+        fs.writeFileSync(path.join(f.store, 'remotes', 'origin'), `URL: ${local}\nPull: +refs/heads/*:refs/remotes/origin/*\n`);
+      }
+      const res = await fetchStore(f.git);
+      assert.equal(res.ok, false, `${plant}: ${res.line}`);
+      assert.match(res.line, /^no fetch: refused by FF Factory/, plant);
+      assert.equal(sh(f.store, 'rev-parse', 'refs/remotes/origin/master'), f.first, `${plant}: no fetch ran`);
+    } finally {
+      fs.rmSync(f.dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('w7773: a url.<x>.insteadOf that turns the GitHub origin into a path on the disk is refused', async () => {
   const f = fixture(false);
   try {
@@ -290,7 +314,8 @@ test('w7773: a url.<x>.insteadOf that turns the GitHub origin into a path on the
     assert.equal(res.ok, false, res.line);
     // The git fence (w5573) already refuses every git call in a repository whose own config sets insteadOf; the guard's
     // refusal carries that reason, and no fetch runs.
-    assert.match(res.line, /^no fetch: refused by FF Factory: could not read origin's URL.*git said: .*insteadof/is);
+    // review w7778: the guard also refuses the rewritten origin by itself ("origin points at") if the fence ever lets it by.
+    assert.match(res.line, /^no fetch: refused by FF Factory: (could not read origin's URL.*git said: .*insteadof|origin points at)/is);
     assert.equal(sh(f.store, 'rev-parse', 'refs/remotes/origin/master'), f.first, 'no fetch ran');
   } finally {
     fs.rmSync(f.dir, { recursive: true, force: true });
