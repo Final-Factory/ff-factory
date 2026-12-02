@@ -174,6 +174,7 @@ const CENSUS: Record<string, [number, string]> = {
   'server/testHistoryCi.ts': [2, 'the portal\'s test history download: its data folder, os.tmpdir() only when that is missing (portal VM)'],
   'server/testMachine.ts': [3, 'test kit: the test run\'s TMPDIR'],
   'server/testTmp.ts': [2, 'test kit: a test\'s own folder in the test run\'s TMPDIR, removed when it is done (w6476)'],
+  'server/tmpWriteFence.ts': [2, 'the temp-write fence: asks cygpath where Git Bash maps /tmp, and names it in a comment; it writes nothing there (w7771)'],
   'server/testPorts.ts': [1, 'test kit: port lock files in the test run\'s TMPDIR'],
 };
 
