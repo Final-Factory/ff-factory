@@ -933,14 +933,16 @@ export class RunnerAdopt {
 }
 
 /**
- * machine/winRunnerAdopt.cs's exe, built by csHelperAsync into <appDir>\bin (undefined, after a log line, when it cannot
- * be): csc runs as a child the daemon awaits, so its up to 120 s never holds the daemon's event loop (w7768 item 1).
+ * PSModulePath for the installer run: Windows PowerShell's own modules folder (Expand-Archive, Get-FileHash, the
+ * ScheduledTasks cmdlets), in place of the list PowerShell would build from the registry. PowerShell 5.1 may still add
+ * its Program Files and user module folders itself; the daemon's own PSModulePath is never passed on.
  */
-/** PSModulePath for the installer run: Windows PowerShell's own modules (Expand-Archive, Get-FileHash), no other folder. */
 export const adoptModulePath = (sys: string) => path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
 
 /**
- * Builds machine/winRunnerAdopt.cs (csHelperAsync), csc started through server/proc.ts's run, so from the spawn thread
+ * machine/winRunnerAdopt.cs's exe, built by csHelperAsync into <appDir>\bin (undefined, after a log line, when it cannot
+ * be): csc runs as a child the daemon awaits, so its up to 120 s never hold the daemon's event loop (w7768 item 1).
+ * csc started through server/proc.ts's run, so from the spawn thread
  * (w6077: a start was measured at up to 35.5 s on BEAST) and awaited (review of #1874). csHelper.ts itself imports only
  * Node's own modules, for the elevated step's copy of it.
  */
@@ -948,11 +950,35 @@ export function runnerAdoptHelper(appDir: string, log: (line: string) => void): 
   return csHelperAsync(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log, undefined, undefined, cscOffThread);
 }
 
-/** csHelperAsync's runner over proc.ts's run: csc started off the event loop thread, its answer awaited. */
+/**
+ * csHelperAsync's runner over proc.ts's run: csc started off the event loop thread, its answer awaited. csc writes its
+ * `error CS...` lines to stdout, and run() fills an empty stderr with Node's "Command failed: ..." message, so stdout
+ * comes first and both are kept (review of #1874: `stderr || stdout` logged only the command line).
+ */
 export const cscOffThread: CscRun = async (csc, args, o) => {
   const r = await runAsync(csc, args, { cwd: o.cwd, timeoutMs: o.timeoutMs, ...(o.env ? { env: o.env } : {}) });
-  return { status: r.code, out: r.stderr || r.stdout };
+  return { status: r.code, out: [r.stdout, r.stderr].filter((s) => s.trim()).join('\n') };
 };
+
+/**
+ * A helper build run once and shared; a build that answered no exe, or threw, is tried again on the next call, never
+ * kept as a lasting failure (review of #1874).
+ */
+export function onceHelper(build: () => Promise<string | undefined>, log: (line: string) => void): () => Promise<string | undefined> {
+  let built: Promise<string | undefined> | undefined;
+  return () =>
+    (built ??= build().then(
+      (exe) => {
+        if (!exe) built = undefined;
+        return exe;
+      },
+      (e: unknown) => {
+        built = undefined;
+        log(logSafe(`runner adopt: the helper build threw: ${String((e as Error)?.message ?? e).slice(0, 400)}`));
+        return undefined;
+      },
+    ));
+}
 
 /**
  * What winRunnerAdopt.cs's delete answered for `files`, in order: each "gone <file>" line, then a "stopped <file>: <why>" line if
@@ -1032,12 +1058,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
   const schtasks = path.win32.join(sys, 'System32', 'schtasks.exe');
   const icacls = path.win32.join(sys, 'System32', 'icacls.exe');
   // built once, by a child process the daemon awaits (w7768 item 1); a build that failed is tried again on the next call
-  let built: Promise<string | undefined> | undefined;
-  const helper = () =>
-    (built ??= runnerAdoptHelper(o.appDir, o.log).then((exe) => {
-      if (!exe) built = undefined;
-      return exe;
-    }));
+  const helper = onceHelper(() => runnerAdoptHelper(o.appDir, o.log), o.log);
   // runnerStageCheck's icacls by its full path, as every program here (no PATH lookup)
   const exec: Exec = (c, a, x) => runAsync(c === 'icacls' ? icacls : c, a, { timeoutMs: x?.timeoutMs ?? 60_000 });
   const args = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${ADOPT_SCRIPT.repo}/contents/${ADOPT_SCRIPT.path}?ref=${ADOPT_SCRIPT.commit}`];

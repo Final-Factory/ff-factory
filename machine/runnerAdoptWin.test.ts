@@ -225,6 +225,9 @@ test('windows: Windows PowerShell runs the installer\'s archive and hash steps w
       'Expand-Archive -Path (Join-Path $d "a.zip") -DestinationPath (Join-Path $d "out")',
       '$h = (Get-FileHash -Algorithm SHA256 (Join-Path $d "out\\a.txt")).Hash',
       'Write-Output "hash $h"',
+      // review of #1874: the installer's ScheduledTasks cmdlets load from the same module path
+      '$null = Get-Command Get-ScheduledTask,New-ScheduledTaskTrigger,Set-ScheduledTask -ErrorAction Stop',
+      'Write-Output "tasks ok"',
       'Write-Output ("psmodulepath " + $env:PSModulePath)',
       'Write-Output ("switch " + [string]$env:FFU_RUNNER_OUTSIDE_ROOT)',
       '',
@@ -244,6 +247,7 @@ test('windows: Windows PowerShell runs the installer\'s archive and hash steps w
   assert.match(r.stdout, /^hash [0-9A-F]{64}\r?$/m, r.stdout);
   assert.match(r.stdout, /^switch \r?$/m, 'the daemon\'s FFU_RUNNER_ switches never reach the installer');
   assert.doesNotMatch(r.stdout, /planted/i, 'nor its PSModulePath');
+  assert.match(r.stdout, /^tasks ok\r?$/m, r.stdout);
   assert.doesNotMatch(r.stdout, /\\Modules\\az_/i, 'nor the registry\'s module folders');
   console.log(r.stdout.split(/\r?\n/).find((l) => l.startsWith('psmodulepath')));
 });

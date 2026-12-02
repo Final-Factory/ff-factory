@@ -14,6 +14,8 @@ import {
   RunnerAdopt,
   adoptBaseEnv,
   adoptModulePath,
+  cscOffThread,
+  onceHelper,
   adoptRefusedLine,
   droppedPathLines,
   pathEntryProblem,
@@ -1252,6 +1254,36 @@ test('w7768 item 5: the daemon always asks the helper for its POSIX delete, neve
     gone: [],
     stopped: 'the delete helper could not be built (the daemon log says why), so nothing was deleted',
   });
+});
+
+test('w7768 item 1 (review of #1874): a csc that fails with its errors on stdout has them in the answer', { skip: process.platform === 'win32' }, async () => {
+  const r = await cscOffThread('/bin/sh', ['-c', 'echo "x.cs(1,10): error CS1002: ; expected"; exit 1'], { cwd: os.tmpdir(), timeoutMs: 30_000 });
+  assert.equal(r.status, 1);
+  assert.match(r.out, /error CS1002/, r.out);
+  const both = await cscOffThread('/bin/sh', ['-c', 'echo out-line; echo err-line >&2; exit 2'], { cwd: os.tmpdir(), timeoutMs: 30_000 });
+  assert.equal(both.status, 2);
+  assert.match(both.out, /out-line[\s\S]*err-line/, both.out);
+});
+
+test('w7768 item 1 (review of #1874): a helper build that throws is not kept, and the next call builds again', async () => {
+  const lines: string[] = [];
+  let calls = 0;
+  const answers: Array<() => Promise<string | undefined>> = [
+    async () => {
+      throw new Error('rm failed\nforged line');
+    },
+    async () => undefined,
+    async () => 'C:\\ffw\\app\\bin\\ffrunneradopt-1.exe',
+  ];
+  const helper = onceHelper(() => answers[calls++](), (l) => lines.push(l));
+  assert.equal(await helper(), undefined);
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes('\n'), lines[0]);
+  assert.match(lines[0], /the helper build threw: rm failed/);
+  assert.equal(await helper(), undefined);
+  assert.equal(await helper(), 'C:\\ffw\\app\\bin\\ffrunneradopt-1.exe');
+  assert.equal(await helper(), 'C:\\ffw\\app\\bin\\ffrunneradopt-1.exe');
+  assert.equal(calls, 3, 'a built exe is reused');
 });
 
 test('w7768 item 1: a helper that cannot be built refuses before anything is fetched, staged or written', async () => {
