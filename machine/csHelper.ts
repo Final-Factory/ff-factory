@@ -90,10 +90,17 @@ function buildJob(
   if (fs.existsSync(exe)) return exe;
   const part = `${exe.slice(0, -4)}.${process.pid}.part.exe`;
   const cs = `${part}.cs`;
+  // review of #1874: a remove that fails here (a scanner holding the .part.exe) is logged, never thrown: csHelper answered
+  // undefined for every failure before buildJob, and its callers rely on that
   const fail = (e: unknown): undefined => {
     log(`${what}: could not build: ${(e as Error).message}`);
-    fs.rmSync(cs, { force: true });
-    fs.rmSync(part, { force: true });
+    for (const f of [cs, part]) {
+      try {
+        fs.rmSync(f, { force: true });
+      } catch (x) {
+        log(`${what}: could not remove ${f}: ${(x as Error).message}`);
+      }
+    }
     return undefined;
   };
   try {

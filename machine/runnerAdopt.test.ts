@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RUNNER_PRIORITY_ENFORCE } from './runnerPriority.ts';
-import type { Exec } from './lowIntegrity.ts';
-import { csHelperAsync } from './csHelper.ts';
+import { runnerStageCheck, type Exec } from './lowIntegrity.ts';
+import { csHelper, csHelperAsync } from './csHelper.ts';
 import {
   ADOPT_PROFILES,
   ADOPT_ENV_KEYS,
@@ -1284,6 +1284,57 @@ test('w7768 item 1 (review of #1874): a helper build that throws is not kept, an
   assert.equal(await helper(), 'C:\\ffw\\app\\bin\\ffrunneradopt-1.exe');
   assert.equal(await helper(), 'C:\\ffw\\app\\bin\\ffrunneradopt-1.exe');
   assert.equal(calls, 3, 'a built exe is reused');
+});
+
+test('w7768 item 1 (review of #1874): a failed build whose .part.exe cannot be removed answers undefined, never throws', { skip: process.platform === 'win32' }, async () => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'cshelper-fail-'));
+  try {
+    const src = path.join(app, 'h.cs');
+    fs.writeFileSync(src, 'class P { static void Main() {} }');
+    const hash = createHash('sha256').update(fs.readFileSync(src, 'utf8')).digest('hex').slice(0, 12);
+    const part = path.join(app, 'bin', `h-${hash}.${process.pid}.part.exe`);
+    // a folder in the .part.exe's place: rmSync without recursive throws on it, as on a file a scanner holds
+    fs.mkdirSync(path.join(part, 'held'), { recursive: true });
+    const lines: string[] = [];
+    assert.equal(csHelper(app, src, 'h', 'test helper', (l) => lines.push(l), '/bin/false'), undefined);
+    assert.ok(lines.some((l) => l.startsWith('test helper: could not remove')), lines.join('\n'));
+    const fails = async () => ({ status: 1, out: 'x.cs(1,1): error CS0000' });
+    assert.equal(await csHelperAsync(app, src, 'h', 'test helper', (l) => lines.push(l), 'csc', undefined, fails), undefined);
+  } finally {
+    fs.rmSync(app, { recursive: true, force: true });
+  }
+});
+
+test('w7768 item 3: the folders adopt checks are refused for a Low folder or a junction anywhere above them, up to the drive root', async () => {
+  const labels = new Map<string, string>([
+    ['V:\\', 'Medium'],
+    ['V:\\ffw', 'Medium'],
+    ['V:\\ffw\\ffu-runners', 'Medium'],
+    ['V:\\ffw\\tmp-daemon', 'Medium'],
+    ['V:\\ffw\\tmp-daemon\\runner-adopt-a1b2c3', 'Medium'],
+    ['V:\\low', 'Low'],
+    ['V:\\low\\ffw', 'Medium'],
+    ['V:\\low\\ffw\\ffu-runners', 'Medium'],
+    ['V:\\low\\ffw\\tmp-daemon', 'Medium'],
+    ['V:\\low\\ffw\\tmp-daemon\\runner-adopt-a1b2c3', 'Medium'],
+    ['V:\\j', 'Medium'],
+    ['V:\\j\\ffw', 'Medium'],
+    ['V:\\j\\ffw\\tmp-daemon', 'Medium'],
+    ['V:\\j\\ffw\\tmp-daemon\\runner-adopt-a1b2c3', 'Medium'],
+  ]);
+  const exec: Exec = async (_c, args) => {
+    const l = labels.get(args[0]);
+    return l ? { code: 0, stdout: `${args[0]} BUILTIN\\Administrators:(F)\r\nMandatory Label\\${l} Mandatory Level:(OI)(CI)(NW)`, stderr: '' } : { code: 5, stdout: '', stderr: 'Access is denied.' };
+  };
+  const fsx = { stat: () => ({ isDirectory: () => true }), lstat: (p: string) => ({ isSymbolicLink: () => p === 'V:\\j' }), realpath: (p: string) => p };
+  // the two folders adoptOnce checks (<root>\ffu-runners and its mkdtemp stage), under a clean root
+  await runnerStageCheck('V:\\ffw\\ffu-runners', exec, fsx);
+  await runnerStageCheck('V:\\ffw\\tmp-daemon\\runner-adopt-a1b2c3', exec, fsx);
+  // a root under a Low folder: both refused, naming the Low folder, though every folder below it reads Medium
+  await assert.rejects(runnerStageCheck('V:\\low\\ffw\\ffu-runners', exec, fsx), /V:\\low is labelled Low/);
+  await assert.rejects(runnerStageCheck('V:\\low\\ffw\\tmp-daemon\\runner-adopt-a1b2c3', exec, fsx), /V:\\low is labelled Low/);
+  // a root under a junction: refused, naming it
+  await assert.rejects(runnerStageCheck('V:\\j\\ffw\\tmp-daemon\\runner-adopt-a1b2c3', exec, fsx), /V:\\j/);
 });
 
 test('w7768 item 1: a helper that cannot be built refuses before anything is fetched, staged or written', async () => {
