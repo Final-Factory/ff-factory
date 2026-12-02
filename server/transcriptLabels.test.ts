@@ -651,3 +651,30 @@ test("Windows: a slot's own home (w5616) is Low, its projects a junction to the 
   assert.equal(fs.readFileSync(path.join(slug, `${sid2}.jsonl`), 'utf8'), USER, 'its own transcript is in the shared projects');
   assert.equal(fs.readFileSync(other, 'utf8'), '{"type":"user"}\n');
 });
+
+test('w7646: a fresh slot stage is labelled Low with one icacls per folder: no reads, and sub-folders take their label in <dir>\\* (OI)(CI)', () => {
+  const tree = path.join(tmp(), 'plugins');
+  for (const d of ['a/b', 'a/c', 'd']) fs.mkdirSync(path.join(tree, d), { recursive: true });
+  for (const f of ['x.json', 'a/y.md', 'a/b/z.js', 'a/c/w.js', 'd/v.txt']) fs.writeFileSync(path.join(tree, f), 'x');
+  const calls = (level: 'low' | 'medium', opts?: { fresh?: boolean; oneCall?: boolean }) => {
+    const list: string[][] = [];
+    labelTreeSync(tree, level, (a) => { list.push(a); return { code: 0, out: 'Mandatory Label\\Medium Mandatory Level' }; }, 'HOST\\me', undefined, undefined, opts);
+    return list;
+  };
+  const before = calls('low');
+  const after = calls('low', { fresh: true, oneCall: true });
+  // 5 folders: before a read, a <dir>\* and a label of each (the empty-inside ones have no <dir>\*); after only the <dir>\*s and the root.
+  assert.equal(before.filter((a) => a.length === 1).length, 5);
+  assert.equal(after.filter((a) => a.length === 1).length, 0, 'no reads on a fresh tree');
+  assert.ok(after.length < before.length / 2, `${after.length} calls, was ${before.length}`);
+  assert.ok(after.filter((a) => a[0].endsWith('*')).every((a) => a[2] === '(OI)(CI)low'), 'one call labels the files and the sub-folders');
+  // Bottom up still: b and c (in a) are labelled by a\*, after their own insides; a by the root's \*, after a\*.
+  const idx = (p: string) => after.findIndex((a) => a[0] === path.join(tree, p, '*'));
+  assert.ok(idx('a/b') < idx('a') && idx('a/c') < idx('a') && idx('a') < idx('.'), JSON.stringify(after.map((a) => a[0])));
+  assert.deepEqual(after.at(-1), [tree, '/setintegritylevel', '(OI)(CI)low'], 'the root last');
+  // To Medium: top down, a folder labelled (by its parent's \*) before its entries are read; half the calls.
+  const med = calls('medium', { oneCall: true });
+  assert.equal(med[0][0], tree);
+  assert.equal(med[1][0], path.join(tree, '*'));
+  assert.ok(med.length < calls('medium').length);
+});

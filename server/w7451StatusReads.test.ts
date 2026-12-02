@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { bridgeInfo, bridgeUpSince, readStatusText, statusDirSandbox, statusTrusted } from './unityHang.ts';
+import { bridgeInfo, bridgeUpSince, readCappedAsync, readCappedSync, readStatusText, readStatusTextAsync, statusDirSandbox, statusTrusted } from './unityHang.ts';
 import { readStatusFiles, readStatusFilesAsync } from './unityMcp.ts';
 
 // w7451 (review w7444 of ff-factory#1816): the daemon's bridge status readers read only plain files, and a sandbox's own
@@ -111,4 +111,68 @@ test('w7451: a status file in slot A\'s own folder naming slot B\'s project is i
   const names = (fs: { name: string }[]) => fs.map((f) => f.name).sort();
   assert.deepEqual(names(readStatusFiles(dirs)), ['unity-mcp-status-a.json', 'unity-mcp-status-b.json', 'unity-mcp-status-old.json']);
   assert.deepEqual(names(await readStatusFilesAsync(dirs)), ['unity-mcp-status-a.json', 'unity-mcp-status-b.json', 'unity-mcp-status-old.json']);
+});
+
+test('w5616 (w7453 P3): the cap is on the bytes read, so a file that grows past it after the size check is refused, sync and async', async (t) => {
+  const root = tmp(t);
+  const file = path.join(root, 'unity-mcp-status-grow.json');
+  const capSync = (max: number) => {
+    const fd = fs.openSync(file, 'r');
+    try {
+      return readCappedSync(fd, max);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  fs.writeFileSync(file, 'x'.repeat(10));
+  assert.equal(capSync(15), 'x'.repeat(10), 'under the cap: read whole');
+  // The race the review named: opened and checked at 10 bytes, then a worker appends before the read.
+  const fd = fs.openSync(file, 'r');
+  const fh = await fs.promises.open(file, 'r');
+  try {
+    assert.equal(fs.fstatSync(fd).size, 10, 'small at the check');
+    assert.equal((await fh.stat()).size, 10);
+    fs.appendFileSync(file, 'y'.repeat(10));
+    assert.equal(readCappedSync(fd, 15), undefined, 'grown past the cap after the check: refused (sync)');
+    assert.equal(await readCappedAsync(fh, 15), undefined, 'and async');
+  } finally {
+    fs.closeSync(fd);
+    await fh.close();
+  }
+  assert.equal(capSync(20), 'x'.repeat(10) + 'y'.repeat(10), 'exactly the cap: read whole');
+  assert.equal(capSync(19), undefined, 'one byte over: refused');
+});
+
+test('w5616 (w7671 P3): readStatusText and readStatusTextAsync use the capped read, so a file that grows past 1 MB after their size check is refused', async (t) => {
+  const root = tmp(t);
+  const file = path.join(root, 'unity-mcp-status-grow.json');
+  const body = JSON.stringify({ project_path: '/p/Assets', unity_port: 1 });
+  const grow = () => fs.appendFileSync(file, ' '.repeat(1024 * 1024 + 10));
+  fs.writeFileSync(file, '﻿' + body);
+  assert.equal(readStatusText(file)?.text, body, 'a small file is read whole, its byte order mark stripped');
+  assert.equal((await readStatusTextAsync(file))?.text, body);
+  // Grow the file right after the reader's own size check, as a worker appending to it would.
+  const fstatSync = fs.fstatSync;
+  t.after(() => { fs.fstatSync = fstatSync; });
+  fs.fstatSync = ((fd: number, ...rest: unknown[]) => {
+    const st = (fstatSync as (...a: unknown[]) => fs.Stats)(fd, ...rest);
+    grow();
+    return st;
+  }) as typeof fs.fstatSync;
+  assert.equal(readStatusText(file), undefined, 'grown past 1 MB after the check: refused (sync)');
+  fs.fstatSync = fstatSync;
+  fs.writeFileSync(file, body);
+  const open = fs.promises.open;
+  t.after(() => { fs.promises.open = open; });
+  fs.promises.open = (async (...a: Parameters<typeof open>) => {
+    const fh = await open(...a);
+    const stat = fh.stat.bind(fh);
+    fh.stat = (async (...s: unknown[]) => {
+      const st = await (stat as (...x: unknown[]) => Promise<fs.Stats>)(...s);
+      grow();
+      return st;
+    }) as typeof fh.stat;
+    return fh;
+  }) as typeof open;
+  assert.equal(await readStatusTextAsync(file), undefined, 'and async');
 });

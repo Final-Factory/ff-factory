@@ -1857,7 +1857,8 @@ older daemon ignores it and keeps making worktrees.
 - **The ffu CI runners at Normal priority** (w6163, machine/runnerPriority.ts): `ops_worker` `machine_update` `runner_priority` (`off`, `warn` or `enforce`, Windows only) writes daemon.json `runnerPriority`;
   the daemon restarts with it. `enforce` sets the runners' scheduled tasks to priority 4 and raises their listeners to Normal; `warn` (the default everywhere but the machines in `RUNNER_PRIORITY_ENFORCE`, and the recovery) only logs what it reads; `off` stops it. Unset leaves it as it is.
 - **Not yet**: a sandbox can still write another sandbox's `.git` (`sandboxes` is one open folder); stage 3 (w5616,
-  per-slot fences on macOS and Linux) and stage 4 (Windows) close that.
+  per-slot fences on macOS and Linux) closes that there. Windows stops at stage 3 (lothsahn: "Stop after stage 3 on Windows"),
+  so it keeps the shared folder.
 
 ### Git in a worker's checkout runs no program the worker named (w5541)
 

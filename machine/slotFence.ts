@@ -7,7 +7,8 @@
  * daemon.json `slotFence` (`ops_worker machine_update slot_fence`): "off" (unset, and the recovery) does nothing; "warn"
  * watches the root folders the per-slot fence would close to every worker (slotFenceWatched) and logs each change there,
  * refusing nothing (lothsahn's lockout rule: warn-only first); "on" is the enforcing fence, a later change: until it lands
- * this build runs "on" as "warn" and says so. Windows is stage 4 (w5544): the setting does nothing there yet.
+ * this build runs "on" as "warn" and says so. Windows gets no per-slot fence (lothsahn: "Stop after stage 3 on
+ * Windows"): the setting does nothing there.
  *
  * What the warn watch can and cannot tell: Linux gives an unprivileged reader no writer for a file event (inotify names
  * no process; fanotify's pid needs CAP_SYS_ADMIN), so a line means "this changed", whoever wrote it: a worker, an editor
@@ -37,7 +38,7 @@ export function slotFenceSetting(v: unknown): SlotFenceSetting {
   return v === 'warn' || v === 'on' ? v : 'off';
 }
 
-/** What this build runs for the asked setting: "on" is not built yet and runs as "warn"; Windows runs nothing (stage 4). */
+/** What this build runs for the asked setting: "on" is not built yet and runs as "warn"; Windows runs nothing (macOS and Linux only). */
 export function slotFenceMode(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): 'off' | 'warn' {
   if (asked === 'off' || platform === 'win32') return 'off';
   return 'warn';
@@ -46,7 +47,7 @@ export function slotFenceMode(asked: SlotFenceSetting, platform: NodeJS.Platform
 /** The daemon's start line for the setting; undefined when off. */
 export function slotFenceLine(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): string | undefined {
   if (asked === 'off') return undefined;
-  if (platform === 'win32') return `slot fence: ${asked} asked, but the per-slot fence is macOS and Linux only (Windows is stage 4 of w5544); nothing is watched`;
+  if (platform === 'win32') return `slot fence: ${asked} asked, but the per-slot fence is macOS and Linux only (Windows has none); nothing is watched`;
   const held = asked === 'on' ? 'on asked, but the enforcing fence is not built yet (a later change of w5616), so it runs as warn: ' : 'warn only (w5616): ';
   return `slot fence: ${held}nothing is refused; each change in the root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts) is logged once an hour per folder (at a watched folder's top, once an hour per name, at most ${TOP_NAMES_PER_HOUR} names an hour). The watch cannot tell who wrote it (a worker, an unfenced editor or the daemon). Undo: slot_fence off and a daemon restart`;
 }
