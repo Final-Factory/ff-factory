@@ -345,3 +345,28 @@ test("w6038: push and merge refuse in an ffu slot another session holds, naming 
   assert.equal(prMain(['push'], a), 0, a.said);
   assert.ok(a.ran.includes('git push -u origin HEAD:refs/heads/w1478-x'));
 });
+
+test('w7771: ff-pr merge counts runs gh run list missed (filtered search unindexed), workflow_dispatch ones included, read through the check runs', () => {
+  const cr = (ids: number[]) => ok(JSON.stringify({ check_runs: ids.flatMap((id) => [{ details_url: `https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}1` }, { details_url: `https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}2` }]) }));
+  const run = (id: number, name: string, conclusion: string, head = SHA) => ok(JSON.stringify({ id, name, event: 'workflow_dispatch', status: 'completed', conclusion, head_sha: head }));
+  const world = (conclusion: string) => ({
+    'gh pr view': [ok(pr()), ok(pr({ state: 'MERGED' }))],
+    'gh run list': ok('[]'),
+    [`gh api repos/Final-Factory/ff-factory/commits/${SHA}/check-runs`]: cr([11, 12, 13]),
+    'gh api repos/Final-Factory/ff-factory/actions/runs/11': run(11, 'CI', conclusion),
+    'gh api repos/Final-Factory/ff-factory/actions/runs/12': run(12, 'Windows tests', 'success'),
+    // a check run pointing at a run of another commit does not count
+    'gh api repos/Final-Factory/ff-factory/actions/runs/13': run(13, 'Stale', 'failure', OLD),
+  });
+  const green = fake(world('success'));
+  assert.equal(prMain(['merge'], green), 0, green.said);
+  assert.ok(green.ran.includes(`gh pr merge 7 --merge --match-head-commit ${SHA}`), green.ran.join('\n'));
+  assert.ok(green.ran.filter((l) => l.startsWith('gh api repos/Final-Factory/ff-factory/actions/runs/11')).length === 1, 'each run is read once');
+  const red = fake(world('failure'));
+  assert.equal(prMain(['merge'], red), 1);
+  assert.match(red.said, /red: CI \(failure, run 11\)/);
+  // check runs unreadable: still "none", as before
+  const none = fake({ 'gh pr view': ok(pr()), 'gh run list': ok('[]'), [`gh api repos/Final-Factory/ff-factory/commits/${SHA}/check-runs`]: fail('HTTP 403') });
+  assert.equal(prMain(['merge'], none), 3);
+  assert.match(none.said, /no workflow run on this head yet/);
+});

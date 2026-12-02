@@ -274,3 +274,34 @@ test("w6050: real temp writes from workers' transcripts (Nov 12-26) are all seen
   ])
     assert.deepEqual(paths(cmd, LINUX), [], cmd);
 });
+
+test("w7771: in Git Bash on Windows /tmp is the shell's own temp folder (the usertemp mount), so a write or delete there passes; a real system temp folder is still refused", () => {
+  const bash: TmpWriteContext = { ...WIN, shell: 'Bash' };
+  // LothDesktop 2026-12-02: TMPDIR=/tmp in the shell, cygpath -w /tmp/x = V:\ffw\tmp\ffa-<session>\x
+  for (const cmd of ['rm -f /tmp/x', 'echo hi > /tmp/x', 'mkdir -p /tmp/leg-1 && cp a /tmp/leg-1/', 'rm -f "/tmp"/x.png', 'touch /tmp']) assert.deepEqual(paths(cmd, bash), [], cmd);
+  // PowerShell's /tmp is <drive>:\tmp, not the mount: still refused, as before
+  assert.notEqual(paths('Remove-Item /tmp/x', { ...WIN, shell: 'PowerShell' }).length, 0);
+  assert.notEqual(paths('rm -f /tmp/x', WIN).length, 0, 'no shell named: unchanged');
+  // a shell whose TMP/TEMP is the user's AppData temp: /tmp is that system folder, refused under its real path
+  const sys: TmpWriteContext = { ...bash, env: { ...WIN.env, TEMP: 'C:\\Users\\loth\\AppData\\Local\\Temp', TMP: 'C:\\Users\\loth\\AppData\\Local\\Temp' } };
+  assert.deepEqual(paths('rm -f /tmp/x', sys), ['c:/users/loth/appdata/local/temp/x']);
+  // no TMP or TEMP: nothing to map, /tmp is judged as /tmp
+  assert.notEqual(paths('rm -f /tmp/x', { ...bash, env: { TMPDIR: WIN.env!.TMPDIR } }).length, 0);
+  // the other system temp folders stay refused in Git Bash, and Linux and macOS /tmp are unchanged
+  for (const cmd of ['rm -f /var/tmp/x', 'echo > C:/Windows/Temp/x', 'rm -f C:/Users/loth/AppData/Local/Temp/x', 'rm -f /tmpfoo/x/../../tmp/y']) assert.notEqual(paths(cmd, bash).length, 0, cmd);
+  assert.notEqual(paths('rm -f /tmp/x', { ...LINUX, shell: 'Bash' }).length, 0);
+  assert.notEqual(paths('rm -f /tmp/x', { ...MAC, shell: 'Bash' }).length, 0);
+});
+
+test('w7771: the PreToolUse guard on Windows lets Bash delete in /tmp (its own temp folder) and still refuses PowerShell /tmp and AppData temp', async () => {
+  const run = async (command: string, tool = 'Bash') => {
+    const g = sandboxGuard({ sandboxId: 'slot5', sandboxPath: WIN.sandbox!, protectedPaths: ['V:\\ffw\\repo'], workerRoot: WIN.root, env: WIN.env, home: WIN.home, tmpWriteEnforce: true, platform: 'win32' });
+    const r = (await g({ hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, tool_use_id: 'x', session_id: 's', transcript_path: '', cwd: WIN.cwd } as never, 'x', { signal: new AbortController().signal })) as {
+      hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+    };
+    return r.hookSpecificOutput?.permissionDecisionReason ?? '';
+  };
+  for (const cmd of ['rm -f /tmp/x', 'echo hi > /tmp/leg-1/out.txt', 'cd /tmp && rm -f x.png']) assert.equal(await run(cmd), '', cmd);
+  assert.match(await run('Remove-Item /tmp/x', 'PowerShell'), /system temp folder/);
+  assert.match(await run('echo hi > C:/Users/loth/AppData/Local/Temp/x'), /system temp folder/);
+});

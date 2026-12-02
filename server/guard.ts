@@ -363,7 +363,7 @@ export function sandboxGuard(opts: {
         // command run: a bug in the fence must not lock a worker out of its shell.
         let tmp: string | undefined;
         try {
-          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env });
+          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: tool });
         } catch {
           tmp = undefined;
         }

@@ -45,6 +45,13 @@ export interface TmpWriteContext {
   home?: string;
   /** Windows rules for MSYS paths (/c/Users/...). Default: the root (or temp) is a drive path. */
   win?: boolean;
+  /**
+   * w7771: the shell that runs the command. In Git Bash on Windows, /tmp is a mount of the shell's own temp folder (Git for
+   * Windows' /etc/fstab: `none /tmp usertemp`, the Windows temp of the process, %TMP% then %TEMP%), so `/tmp/x` there is
+   * judged as the path it names, the worker's ffa-<session> folder when its TMP points there, and a real system temp folder
+   * still when it does not. PowerShell (or absent): /tmp stays /tmp (in PowerShell it is <drive>:/tmp, outside ffw).
+   */
+  shell?: string;
 }
 
 /** One write the fence saw: the path as written and as it resolved. */
@@ -402,12 +409,15 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
   const env = ctx.env ?? {};
   const home = (ctx.home ?? env.HOME ?? env.USERPROFILE ?? os.homedir()).replace(/\\/g, '/');
   const win = ctx.win ?? /^[a-zA-Z]:[\\/]/.test(ctx.root ?? ctx.temp ?? '');
+  const usertemp = win && ctx.shell === 'Bash' ? (env.TMP || env.TEMP)?.replace(/\\/g, '/').replace(/\/+$/, '') : undefined;
   const own = [ctx.root, ctx.temp, ctx.sandbox, env.TMPDIR].filter((d): d is string => !!d).map((d) => norm(msys(d, win)));
   let dir: string | undefined = ctx.cwd ? norm(msys(ctx.cwd, win)) : undefined;
   const found: TempWrite[] = [];
 
   function msys(p: string, w: boolean): string {
-    const s = p.replace(/\\/g, '/');
+    let s = p.replace(/\\/g, '/');
+    // w7771: Git Bash's /tmp is the shell's Windows temp folder (its usertemp mount), the path cygpath -w gives
+    if (usertemp && /^[a-zA-Z]:\//.test(usertemp) && /^\/tmp(?:\/|$)/.test(s)) s = usertemp + s.slice(4);
     return w ? s.replace(/^\/cygdrive\/([a-zA-Z])(?=\/|$)/, '$1:').replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:') : s;
   }
   const resolve = (raw: string): string | undefined => {
@@ -505,7 +515,7 @@ export function tmpWriteHook(o: TmpWriteHookOpts): HookCallback {
     if (typeof cmd !== 'string') return {};
     let writes: TempWrite[];
     try {
-      writes = systemTempWrites(cmd, { root: o.root, temp: o.temp, sandbox: o.sandbox, env: o.env, cwd: input.cwd || o.sandbox });
+      writes = systemTempWrites(cmd, { root: o.root, temp: o.temp, sandbox: o.sandbox, env: o.env, cwd: input.cwd || o.sandbox, shell: input.tool_name });
     } catch {
       return {};
     }

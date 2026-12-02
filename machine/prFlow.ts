@@ -220,7 +220,43 @@ function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string
   } catch {
     return 'gh run list answered no JSON';
   }
+  if (!runs.length && repo && !repo.startsWith('<')) runs = unindexedHeadRuns(d, repo, sha);
   if (repo) settleAwayRuns(d, repo, runs);
+  return runs;
+}
+
+/**
+ * w7771: a head's workflow runs when `gh run list --commit` found none. That list is GitHub's filtered run search, which
+ * can miss runs for hours (w6158, server/blockerWatch.ts orUnindexedRuns): measured 2026-12-02 on ff-factory#1870, head
+ * 5ad45658, its four runs (two pull_request, two workflow_dispatch started by hand, all green) were absent from
+ * `actions/runs?head_sha=` and `?branch=` while each read fine by id and the commit's check runs named them. So the commit's
+ * check runs give the run ids (details_url .../actions/runs/<id>/job/<job>), and each run is read by id: any event counts
+ * (pull_request, workflow_dispatch, push). Nothing readable: none, as before.
+ */
+export function unindexedHeadRuns(d: Pick<PrDeps, 'run'>, repo: string, sha: string): WorkflowRun[] {
+  const c = d.run('gh', ['api', `repos/${repo}/commits/${sha}/check-runs?per_page=100`]);
+  if (c.code !== 0) return [];
+  const ids = new Set<number>();
+  try {
+    for (const r of (JSON.parse(c.out) as { check_runs?: { details_url?: string; html_url?: string }[] }).check_runs ?? []) {
+      const m = /\/actions\/runs\/(\d+)/.exec(r.details_url || r.html_url || '');
+      if (m) ids.add(Number(m[1]));
+    }
+  } catch {
+    return [];
+  }
+  const runs: WorkflowRun[] = [];
+  for (const id of ids) {
+    const r = d.run('gh', ['api', `repos/${repo}/actions/runs/${id}`]);
+    if (r.code !== 0) continue;
+    try {
+      const w = JSON.parse(r.out) as { id?: number; name?: string; status?: string; conclusion?: string | null; head_sha?: string };
+      if (w.head_sha && w.head_sha.toLowerCase() !== sha.toLowerCase()) continue;
+      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined });
+    } catch {
+      /* unreadable: skipped */
+    }
+  }
   return runs;
 }
 
