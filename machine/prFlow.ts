@@ -19,7 +19,7 @@ import { ghEnvFor, readGhAppTokens, remotesOf } from './ghApp.ts';
 import { gitFenceSync, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 import { slotWriteRefusal } from './ffuSlots.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
-import { noPrCi } from './ciPaths.ts';
+import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { pinnedClaude } from './baseline.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateLocalPlugin } from './evidenceGate.ts';
@@ -57,6 +57,10 @@ export interface WorkflowRun {
   workflowName?: string;
   status: string;
   conclusion?: string;
+  /** w7771: its workflow file (.github/workflows/ci.yml), on a run read by id. */
+  path?: string;
+  /** w7771: found through the commit's check runs, not gh run list (unindexedHeadRuns). */
+  unindexed?: boolean;
 }
 
 export interface CiVerdict {
@@ -250,9 +254,9 @@ export function unindexedHeadRuns(d: Pick<PrDeps, 'run'>, repo: string, sha: str
     const r = d.run('gh', ['api', `repos/${repo}/actions/runs/${id}`]);
     if (r.code !== 0) continue;
     try {
-      const w = JSON.parse(r.out) as { id?: number; name?: string; status?: string; conclusion?: string | null; head_sha?: string };
+      const w = JSON.parse(r.out) as { id?: number; name?: string; path?: string; status?: string; conclusion?: string | null; head_sha?: string };
       if (w.head_sha && w.head_sha.toLowerCase() !== sha.toLowerCase()) continue;
-      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined });
+      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined, path: w.path, unindexed: true });
     } catch {
       /* unreadable: skipped */
     }
@@ -326,13 +330,20 @@ function ciLine(v: CiVerdict): string {
  * at the PR's base, leave out every file it changes (ffu's ci.yml ignores docs/**). Anything it cannot read says no.
  */
 export function prSkipsCi(d: Pick<PrDeps, 'run'>, pr: Pr): { skips: boolean; why: string } {
+  const w = prWorkflows(d, pr);
+  if (typeof w === 'string') return { skips: false, why: w };
+  return noPrCi(w.names, w.load, w.files);
+}
+
+/** The PR's changed files and its base's workflow files (names, and a loader of each one's text), or why they could not be read. */
+function prWorkflows(d: Pick<PrDeps, 'run'>, pr: Pr): { files: string[]; names: string[]; load: (name: string) => string | undefined } | string {
   const repo = repoOf(pr.url);
   const ref = pr.baseRefOid || pr.baseRefName;
   const f = d.run('gh', ['api', `repos/${repo}/pulls/${pr.number}/files`, '--paginate', '--jq', '.[] | .filename, (.previous_filename // empty)']);
-  if (f.code !== 0) return { skips: false, why: `its changed files could not be read: ${(f.err || f.out).trim().split('\n').pop()}` };
+  if (f.code !== 0) return `its changed files could not be read: ${(f.err || f.out).trim().split('\n').pop()}`;
   const files = [...new Set(f.out.split('\n').map((l) => l.trim()).filter(Boolean))];
   const l = d.run('gh', ['api', `repos/${repo}/contents/.github/workflows?ref=${ref}`, '--jq', '.[] | select(.type == "file") | .name']);
-  if (l.code !== 0) return { skips: false, why: `the base's workflows could not be listed: ${(l.err || l.out).trim().split('\n').pop()}` };
+  if (l.code !== 0) return `the base's workflows could not be listed: ${(l.err || l.out).trim().split('\n').pop()}`;
   const names = l.out
     .split('\n')
     .map((n) => n.trim())
@@ -341,7 +352,33 @@ export function prSkipsCi(d: Pick<PrDeps, 'run'>, pr: Pr): { skips: boolean; why
     const r = d.run('gh', ['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/.github/workflows/${name}?ref=${ref}`]);
     return r.code === 0 ? r.out : undefined;
   };
-  return noPrCi(names, load, files);
+  return { files, names, load };
+}
+
+/**
+ * w7771: when the head's runs were found only through its check runs (unindexedHeadRuns: GitHub's run search missed them, as
+ * it does while pull_request events are dropped and CI is started by hand), each base workflow whose pull_request trigger
+ * matches the PR's files must have one of them, or the head is not green yet: a hand start may have left out a path-filtered
+ * workflow (vm-scripts.yml) that the pull request would have run (w7760's caution). Each one missing, or a list that cannot be
+ * read, is named as still to run, with the command that starts it.
+ */
+export function workflowsWithoutRun(d: Pick<PrDeps, 'run'>, pr: Pr, runs: WorkflowRun[]): string[] {
+  const w = prWorkflows(d, pr);
+  if (typeof w === 'string') return [`the pull request's workflows (${w})`];
+  const ran = new Set(runs.map((r) => (r.path ?? '').replace(/^\.github\/workflows\//, '')).filter(Boolean));
+  const out: string[] = [];
+  for (const name of w.names) {
+    if (ran.has(name)) continue;
+    const yaml = w.load(name);
+    if (yaml === undefined) {
+      out.push(`${name} (could not be read)`);
+      continue;
+    }
+    // over MAX_FILES GitHub reads no path filter, so a filtered workflow runs too: workflowTrigger is asked only within it
+    if (w.files.length > MAX_FILES || workflowTrigger(yaml, w.files).kind === 'runs')
+      out.push(`${name} (no run on this head, and the pull request would run it: gh workflow run ${name} --ref ${pr.headRefName ?? '<branch>'})`);
+  }
+  return out;
 }
 
 function noCiLine(pr: Pr, why: string): string {
@@ -536,7 +573,12 @@ function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict } | number {
     d.write(`ff-pr: ${pr.url}: could not read its CI: ${runs}\n`);
     return 1;
   }
-  return { pr, v: ciVerdict(runs) };
+  const v = ciVerdict(runs);
+  if (pr.state === 'OPEN' && runs.some((r) => r.unindexed)) {
+    const missing = workflowsWithoutRun(d, pr, runs);
+    if (missing.length) return { pr, v: { ...v, state: v.state === 'red' ? 'red' : 'pending', pending: [...v.pending, ...missing] } };
+  }
+  return { pr, v };
 }
 
 export function status(d: PrDeps, o: Opts): number {
