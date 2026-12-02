@@ -57,3 +57,13 @@ test('a move to a weaker stage needs no go', () => {
   const gaps = standardGaps('linux', { workerCaps: '"enforce"' });
   assert.deepEqual(gaps, [{ key: 'workerCaps', value: '"enforce"', standard: '"warn"', needsGo: false }]);
 });
+
+test('helperHeal and longRuns are compared on every OS (w7755 review)', () => {
+  const gaps = standardGaps('darwin', { helperHeal: '"off"', longRuns: '"off"' });
+  assert.deepEqual(gaps.map((g) => g.key), ['helperHeal', 'longRuns']);
+  const d = baselineDrift([
+    { id: 'a', platform: 'linux', baseline: { tools: {}, flags: { helperHeal: '"off"' } } },
+    { id: 'b', platform: 'linux', baseline: { tools: {}, flags: { helperHeal: 'unset' } } },
+  ]).get('linux') ?? [];
+  assert.deepEqual(d.map((x) => x.key), ['flag.helperHeal']);
+});

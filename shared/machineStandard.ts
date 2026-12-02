@@ -23,7 +23,8 @@ const ALL: readonly Os[] = ['win32', 'darwin', 'linux'];
 
 /**
  * What the daemon runs by when the key is unset, as `flagValue` writes it (JSON), so "unset" and its default compare equal.
- * The source of each default is cited in the w7745 table (docs/machine-config.md); a per-OS object where it differs.
+ * Each was checked against the code that reads it by the independent review of PR #1866 (w7755); a per-OS object where
+ * it differs. editorFence has none: unset is on for Windows, warn on macOS and off on Linux, with no value that writes warn.
  */
 export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>> = {
   workerPrefFence: 'false',
@@ -86,14 +87,15 @@ export const OS_KEYS: Record<string, readonly Os[]> = {
   toolsDiskLock: ['win32'],
   winCiFirst: ['win32'],
   runnerPriority: ['win32'],
-  helperHeal: ['win32'],
-  longRuns: ['win32'],
+  // helperHeal and longRuns act on every OS (the portal's ssh key on a Mac or Linux; longRuns off refuses everywhere).
+  unityMcpScopedHome: ['win32'],
   writeLock: ['linux'],
   writeLockExtra: ['linux'],
   transcriptLock: ['linux'],
   editorTmpdir: ['darwin', 'linux'],
   ciHookRestart: ['darwin', 'linux'],
-  licenseClientHeal: ['darwin', 'linux'],
+  // macOS only logs a stale licensing client; Linux ends it (licenseHeal.ts).
+  licenseClientHeal: ['linux'],
   pathFence: ['darwin', 'linux'],
   slotFence: ['darwin', 'linux'],
 };
