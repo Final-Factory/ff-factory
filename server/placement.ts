@@ -90,6 +90,8 @@ export interface Computer {
   ffuSlotsFull?: string;
   /** w7548 (ffuSlotFreeOf): its daemon reports an ffu build slot to take, or room to make one. */
   ffuSlotFree?: boolean;
+  /** w7622 (ffuPlacedSince): FFU workers started here since its last ffu slot report that hold no slot yet; absent when none. */
+  ffuPlaced?: number;
   /**
    * The legs requests hold for it in the ledger (w1863, WorkItem.legs), by priority then oldest: work already promised the
    * next place there, so they count as its queued timed work and the Capacity block names them.

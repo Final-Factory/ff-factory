@@ -23,7 +23,7 @@ export interface FfuMoveDeps {
  * slot holder (an offer holds none). Only a worker between turns, with no pending permission and with open work, still on the
  * computer it waits on, is offered (moveWorker refuses one mid-turn). Each worker is offered at most once per FFU_MOVE_AFTER_MS:
  * a mark is pruned only by age, so room flipping for a tick does not repeat the offer (review w7587). One pass offers each free
- * slot to one waiter only. Returns the sessions offered.
+ * slot to one waiter only, and a slot an FFU worker placed there since the report will take is not offered. Returns the sessions offered.
  */
 export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
   const reports = new Map(d.places.map((p) => [p.id, d.statsOf(p.id)?.ffuSlots] as const));
@@ -35,9 +35,13 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
     now,
   );
   for (const [sid, at] of [...d.told]) if (now - at >= FFU_MOVE_AFTER_MS) d.told.delete(sid);
-  // Free slots left to offer this pass, per computer.
+  // Free slots left to offer this pass, per computer: those its report shows, less the FFU workers placed there since that
+  // report that hold none yet (Computer.ffuPlaced, ffuPlacedSince; w7622).
   const left = new Map<string, number>();
-  for (const [id, r] of reports) if (r) left.set(id, ffuSlotsToTake(r));
+  for (const p of d.places) {
+    const r = reports.get(p.id);
+    if (r) left.set(p.id, Math.max(0, ffuSlotsToTake(r) - (p.ffuPlaced ?? 0)));
+  }
   const told: string[] = [];
   for (const o of offers) {
     if (d.told.has(o.session)) continue;
@@ -52,7 +56,7 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
     left.set(to[0]!, (left.get(to[0]!) ?? 1) - 1);
     const mins = Math.round((now - Date.parse(o.since)) / 60_000);
     d.report(
-      `[machines] ffu move offer (w7581): worker ${o.session} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => `${w.id} "${w.title.slice(0, 60)}"`).join(', ')}) has waited ${mins} min in line for an ffu build slot there and holds none, while ${to.join(', ')} ${to.length === 1 ? 'has' : 'have'} one to take. stop_agent ${o.session} with move_to "${to[0]}" moves it: its work is saved and pushed on its branch${o.branch ? ` (${o.branch})` : ''}, its requests are Queued for ${to[0]}, and a new worker there takes a slot at once. Leave it if its work must stay on ${info.machineId}.`,
+      `[machines] ffu move offer (w7581): worker ${o.session} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => `${w.id} "${w.title.slice(0, 60)}"`).join(', ')}) has waited ${mins} min in line for an ffu build slot there and holds none, while ${to.join(', ')} ${to.length === 1 ? 'has' : 'have'} one to take. stop_agent ${o.session} with move_to "${to[0]}" moves it: its work is saved and pushed on its branch${o.branch ? ` (${o.branch})` : ''}, its requests are Queued for ${to[0]}, and a new worker there can take a slot. Leave it if its work must stay on ${info.machineId}.`,
     );
     told.push(o.session);
   }

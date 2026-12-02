@@ -142,9 +142,10 @@ the request), seen within 30 min, holding no slot on any computer, whose worker 
 open work and is still on the computer it waits on, while another online computer with an agent slot free (FFU work
 needs no editor) reports a free ffu slot (every install pins the same Rust, so any computer that reports
 slots has the toolchain). It then tells the dispatcher once per 20 min per worker (the mark goes only by age, so room flipping for a minute
-does not repeat it, review w7587), each free slot to one waiter per pass, naming `stop_agent <worker> move_to
+does not repeat it, review w7587), each free slot to one waiter per pass (less the FFU workers placed there since its last report that hold none yet, w7622), naming `stop_agent <worker> move_to
 "<computer>"`: that route (moveWorker) saves and pushes the branch, queues the requests there, and a new worker takes a
-slot at once. Nothing is moved without the dispatcher, and a slot holder is never offered. A worker mid-turn cannot be
+slot (once the computer has an agent seat for it: w7595's new worker on m5 waited about 8 min for one, w7622). Nothing is moved without the dispatcher, and a slot holder is never offered. A waiter the dispatcher leaves where it is gets the offer again every 20 min while it still waits (at most 3 lines an
+hour per waiter, w7622). A worker mid-turn cannot be
 moved, so `take --wait` says once, after 20 min in line, to push its branch, start the wait again in the background
 and end its turn, or end it with a wake_me check-in (its place is kept meanwhile).
 

@@ -6346,10 +6346,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         session: (id) => this.sessions.sessions.get(id)?.info,
         openWork: (info) => this.openWorkOf(info),
         told: this.ffuMoveTold,
-        report: (text) => {
-          console.log(text);
-          this.machines.report?.(text);
-        },
+        // machines.report logs the line itself (server/index.ts), so no console.log here (w7622: it showed twice).
+        report: (text) => this.machines.report?.(text),
       },
       now,
     );
@@ -8181,6 +8179,7 @@ A report is for a person who asked for one, and people want very few. File one w
         // does not all go to the one computer with a free slot while the report (every 2 min) still shows it free.
         ...(ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotsFull: ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) } : {}),
         ...(ffuSlotFreeOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotFree: true } : {}),
+        ...(ffuPlaced ? { ffuPlaced } : {}),
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
         ...(this.machines.cpuOf(m.id) !== undefined ? { cpuPct: this.machines.cpuOf(m.id) } : {}),
         ...(legsHere.length ? { legs: legsHere } : {}),
