@@ -1192,13 +1192,13 @@ try {
   "running=$($mine.Count)"
   "unreadable=$(@($all | Where-Object { -not $_.CommandLine }).Count)"
   "taskProcs=$(@($all | Where-Object { $engine -contains [int]$_.ParentProcessId }).Count)"
-  if (-not $mine.Count) {
-    foreach ($p in $all) {
-      # Only a supervisor's own form is shown (w6669's review): any other command line may carry a person's secret.
-      $c = ([string]$p.CommandLine) -replace '\\s+', ' '
-      $shown = if (-not $c) { '(command line not readable)' } elseif ($c -match '(?i)-File "([A-Za-z]:\\\\[^"]*\\\\run-daemon\\.ps1)"\\s*$') { "a supervisor running $($Matches[1])" } else { '(another command line, not shown)' }
-      "seen=pid $($p.ProcessId) (parent $($p.ParentProcessId)): $shown"
-    }
+  # w7695: every powershell.exe it saw, also when one named the supervisor: its form and parent say whether it is the
+  # task's own instance or another (a supervisor started by hand, a script that names the path).
+  foreach ($p in $all) {
+    # Only a supervisor's own form is shown (w6669's review): any other command line may carry a person's secret.
+    $c = ([string]$p.CommandLine) -replace '\\s+', ' '
+    $shown = if (-not $c) { '(command line not readable)' } elseif ($c -match '(?i)-File "([A-Za-z]:\\\\[^"]*\\\\run-daemon\\.ps1)"\\s*$') { "a supervisor running $($Matches[1])" } elseif ($c.IndexOf($s, [StringComparison]::OrdinalIgnoreCase) -ge 0) { '(another command line naming the supervisor, not shown)' } else { '(another command line, not shown)' }
+    "seen=pid $($p.ProcessId) (parent $($p.ParentProcessId)): $shown"
   }
 } catch { "running=0"; "cimError=$($_.Exception.Message -replace '\\s+', ' ')" }
 `;
@@ -1241,7 +1241,8 @@ async function requireSupervisor(l: Layout, service: string, started: boolean): 
     if (!problems.length) break;
     await new Promise((r) => setTimeout(r, 1000));
   }
-  if (isWin && facts && (problems.length || (started && !facts.running))) say(`The supervisor check saw (w6662): ${supervisorSeen(facts)}.`);
+  // w7695: also when it read one by command line, so a run that counted one that way says which.
+  if (isWin && facts && (problems.length || started)) say(`The supervisor check saw (w6662): ${supervisorSeen(facts)}.`);
   if (problems.length) throw new Error(`the daemon's supervisor is not in place: ${problems.join('; ')}. Re-run the installer${isWin ? ' from an administrator PowerShell' : ''} to repair it`);
   say(`Supervisor: ${isWin ? `the ${service} task runs ${path.win32.join(win.winDir(l.daemon), 'run-daemon.ps1')}, which starts the daemon again whenever it exits` : isLinux ? 'systemd starts the daemon again whenever it exits (Restart=always)' : `launchd starts the daemon again whenever it exits (KeepAlive)`}${started ? ', running' : ''}.`);
 }

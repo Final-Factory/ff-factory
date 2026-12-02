@@ -247,9 +247,14 @@ try {
   // w6662: the job runs on the daemon's Medium-labelled node, under a supervisor this UAC-off runner runs High, so the
   // supervisor check cannot read its command line and counts it from the task's own instance, saying so. An older daemon
   // (FROM) runs the job on the runner's node, at High, where the command line reads and no such line is printed.
+  // w7695: read from the job's own log, not only its report: the report keeps the last 12,000 characters of the job's
+  // section (linkJob.ts jobLog), and the line, printed mid-install, fell before them in run 46881815084 ('(no line)').
   if (isWin) {
-    const saw = /The supervisor check saw \(w6662\): [^\n]*/.exec(up.report?.log ?? '')?.[0];
-    console.log(saw ?? 'the update printed no "supervisor check saw (w6662)" line');
+    const report = up.report?.log ?? '';
+    const inReport = /The supervisor check saw \(w6662\): [^\n]*/.exec(report)?.[0];
+    const saw = inReport ?? [...jobLog().matchAll(/The supervisor check saw \(w6662\): [^\n]*/g)].pop()?.[0]?.trimEnd();
+    const where = inReport ? 'in the report' : `in the job's log only; the report's ${report.length} characters start after it`;
+    console.log(saw ? `${saw} (${where})` : `the update printed no "supervisor check saw (w6662)" line: ${(jobLog().match(/Supervisor: [^\n]*/g) ?? []).pop() ?? 'nor a "Supervisor:" line'}`);
     if (!FROM && process.env.GITHUB_ACTIONS) check(!!saw && /runs at Medium/.test(saw) && /with [1-9]\d* powershell\.exe under it/.test(saw), "the job's supervisor check ran at Medium and counted the supervisor from its task (w6662)", saw ?? '(no line)');
   }
   check(await waitFor("the job's registration to go", async () => !jobRegistered(), 60_000), `the job's ${registration} is removed once reported`);
