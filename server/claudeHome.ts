@@ -190,10 +190,17 @@ export interface SlotHomeWork {
   owner?: string;
 }
 
+/**
+ * w7646: how long one slot's home step (its child, and the icacls in it) may run. 120 s before: on LothDesktop
+ * (2026-12-02, CPU at 100% under two CI runners) a slot took about 2 minutes, six slots hit the limit, and each try left a
+ * copy behind. 15 minutes is several times the slowest seen; a slot that ends sooner costs nothing more.
+ */
+export const SLOT_CHILD_MS = 15 * 60_000;
+
 /** The child process that runs fillSlotHome in the home (slotHomeChild.ts), as the agent host is started (agentHost.ts). */
 export function inSlotHome(o: SlotHomeWork): string[] {
   const args = process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a));
-  const r = spawnSync(process.execPath, [...args, path.join(import.meta.dirname, 'slotHomeChild.ts'), JSON.stringify(o)], { cwd: o.abs, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+  const r = spawnSync(process.execPath, [...args, path.join(import.meta.dirname, 'slotHomeChild.ts'), JSON.stringify(o)], { cwd: o.abs, encoding: 'utf8', timeout: SLOT_CHILD_MS, windowsHide: true });
   const line = (r.stdout ?? '').trim().split('\n').pop() ?? '';
   let got: { did?: string[]; error?: string } = {};
   try {
@@ -450,7 +457,7 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
       fs.writeFileSync(path.join(build, 'installed_plugins.json'), JSON.stringify(movePaths(installed, from, toAbs), null, 2), { flag: 'wx' });
       if (known) fs.writeFileSync(path.join(build, 'known_marketplaces.json'), JSON.stringify(movePaths(known, from, toAbs), null, 2), { flag: 'wx' });
       if (owner && process.platform === 'win32') {
-        const r = spawnSync('icacls', [build, '/setowner', owner, '/T', '/C', '/Q'], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+        const r = spawnSync('icacls', [build, '/setowner', owner, '/T', '/C', '/Q'], { encoding: 'utf8', windowsHide: true, timeout: SLOT_CHILD_MS });
         if (r.status !== 0) throw new Error(`giving ${build} to ${owner}: icacls exited ${r.status ?? r.error?.message}`);
       }
       labels?.low(build);
@@ -565,21 +572,32 @@ export function slotHomesIn(workerDir: string): string[] {
  * undefined for off. Every OS: on Windows a home inherits the Low label of `claude` (machine/lowIntegrity.ts), as the shared
  * home's files do, and its `projects` is a junction.
  */
-export function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[]): string | undefined {
+export function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[], log?: (line: string) => void): string | undefined {
   delete env[SLOT_HOME_VAR];
   if (mode === 'off') return undefined;
   const worker = env[WORKER_VAR];
   if (!worker || env.CLAUDE_CONFIG_DIR !== worker) return `slot Claude homes (${mode}): the agents' Claude Code folder is not the worker root's (FF_CLAUDE_HOME legacy, or an instance's own), so every sandbox agent stays where it is`;
   env[SLOT_HOME_VAR] = mode;
-  const each = slots.map((s) => {
+  // w7646: a line per slot as it starts and ends, with its time: the daemon's log moves while the slots are filled, so an
+  // update waiting for the daemon sees it is starting (scripts/worker/codeHeal.ts daemonLogWatch) and does not restart it.
+  const each = slots.map((s, i) => {
+    const t0 = Date.now();
+    log?.(`slot Claude homes: ${s} (${i + 1} of ${slots.length})...`);
+    let line: string;
     try {
       const made = ensureSlotHome(worker, s, env[LEGACY_VAR], Date.now(), env[MEDIUM_VAR]);
-      if (!made) return `${s} (not a folder name, stays shared)`;
-      const did = made.did.length ? `; ${made.did.join(', ')}` : '';
-      return `${s} ${slotHomeReady(made.dir, worker) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
+      if (!made) line = `${s} (not a folder name, stays shared)`;
+      else {
+        const did = made.did.length ? `; ${made.did.join(', ')}` : '';
+        line = `${s} ${slotHomeReady(made.dir, worker) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
+      }
     } catch (e) {
-      return `${s} could not be made (${(e as Error).message}), stays shared`;
+      line = `${s} could not be made (${(e as Error).message}), stays shared`;
     }
+    const secs = (Date.now() - t0) / 1000;
+    if (secs >= 1) line += ` (${secs.toFixed(1)} s)`;
+    log?.(`slot Claude homes: ${line}`);
+    return line;
   });
   const what = mode === 'on' ? `sandbox agents start in their slot's home once it is ready, else in ${worker} as before` : 'no agent moves (warn); on starts them there';
   return `slot Claude homes (${mode}): each slot's own Claude Code home in ${path.join(worker, SLOT_HOMES_CHILD)}: ${each.join('; ') || 'no slots'}; ${what} (w5616)`;
