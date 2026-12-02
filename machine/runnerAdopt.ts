@@ -348,7 +348,7 @@ export interface RunnerAdoptDeps {
   /** The installer's text at the pinned commit, with the token the portal sent as the last try; the reason when none could read it. */
   fetchScript(githubToken: string | undefined): Promise<{ text?: string; error?: string }>;
   /** Runs the checked script: powershell.exe -File <script> <labels> -Name <name>, with `env` added to the daemon's (no shell). */
-  runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string; timedOut?: string }>;
+  runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string; timedOut?: string; ended?: boolean }>;
   /**
    * schtasks: list every task (/query /fo csv /nh, `name` unused), a task's definition (/query /tn <name> /xml), /run /tn
    * <name>, and /delete when a failed install must not leave the task it made pointing at a removed folder.
@@ -413,7 +413,10 @@ export function adoptListenerRoots(procs: Proc[]): string[] {
   const listeners = runnerCensus(procs).listeners;
   const seen = new Set(listeners.map((l) => l.pid));
   const isListener = (p: Proc) => /^runner\.listener(\.exe)?$/i.test(p.name ?? '') || /(^|[\\/"])runner\.listener(\.exe)?"?$/i.test(p.cmd.trim());
-  const blind = procs.filter((p) => isListener(p) && !seen.has(p.pid));
+  // a root the census read from a relative or \\?\ command line (a listener started by hand as bin\Runner.Listener.exe) cannot be placed either
+  // (the census folds a UNC path's leading \\ into one /, so only a drive-rooted folder is placed; a runner on a share is refused)
+  const placed = (root: string) => /^[a-z]:\//i.test(root);
+  const blind = procs.filter((p) => isListener(p) && !seen.has(p.pid)).concat(listeners.filter((l) => !placed(l.root)).map((l) => ({ pid: l.pid }) as Proc));
   if (blind.length > 0) throw new Error(`a runner listener's command line could not be read (pid ${blind.map((p) => p.pid).join(', ')}), so where it runs from is unknown`);
   return listeners.map((l) => l.root);
 }
@@ -427,47 +430,59 @@ export function scriptPid(procs: Proc[], script: string, daemonPid: number): num
   return procs.find((p) => p.ppid === daemonPid && /powershell(\.exe)?"?\s/i.test(p.cmd) && p.cmd.replace(/\//g, '\\').toLowerCase().includes(s))?.pid;
 }
 
+/** How long, after the tree was ended and the run aborted, the run has to answer before the daemon stops waiting for it. */
+export const ABORT_GRACE_MS = 60_000;
+
 /**
  * Runs the installer with a timeout that ends its whole process tree (w7705): execFile's own timeout kills powershell.exe
  * only, and rustup-init and its children would keep writing into the folder the undo removes. At the timeout the tree is
- * ended first (taskkill /T /F), then the run is aborted; the answer says it timed out.
+ * ended first (taskkill /T /F, by a fresh listing), then the run is aborted, and the run has `graceMs` to answer: an abort
+ * that comes after powershell exited does nothing, and execFile waits for every holder of its pipes (review of #1850), so
+ * this never waits on it unbounded. `ended` is true only when taskkill answered 0 and the run then answered, the one case
+ * in which nothing of the install is known to still run; a run that ends by itself before the kill is a plain answer.
  */
 export async function runKillingTree(o: {
   start(signal: AbortSignal): Promise<{ code: number; out: string }>;
   findPid(): Promise<number | undefined>;
   killTree(pid: number): Promise<{ code: number }>;
   timeoutMs: number;
-}): Promise<{ code: number; out: string; timedOut?: string }> {
+  graceMs?: number;
+}): Promise<{ code: number; out: string; timedOut?: string; ended?: boolean }> {
   const ac = new AbortController();
-  let timedOut: string | undefined;
-  let ending: Promise<void> | undefined;
-  const timer = setTimeout(() => {
-    ending = (async () => {
-      let how = 'its process tree could not be found, so only the run was aborted';
-      try {
-        const pid = await o.findPid();
-        if (pid) {
-          const k = await o.killTree(pid);
-          how = k.code === 0 ? `its process tree (powershell pid ${pid}) was ended` : `taskkill /T /F /PID ${pid} answered ${k.code}`;
-        }
-      } catch (e) {
-        how = `its process tree could not be ended (${(e as Error).message.slice(0, 120)})`;
-      } finally {
-        timedOut = how;
-        ac.abort();
-      }
-    })();
-  }, o.timeoutMs);
+  let settled = false;
+  const run = o.start(ac.signal).finally(() => {
+    settled = true;
+  });
+  run.catch(() => undefined); // answered below or let go after the grace; never an unhandled rejection
+  const timers: NodeJS.Timeout[] = [];
+  const after = <T>(ms: number, v: T) => new Promise<T>((res) => timers.push(setTimeout(() => res(v), ms)));
   try {
-    const r = await o.start(ac.signal);
-    await ending;
-    return timedOut ? { code: -1, out: r.out, timedOut } : r;
+    const first = await Promise.race([run, after(o.timeoutMs, 'timeout' as const)]);
+    if (first !== 'timeout') return first;
+    let how = 'its process tree could not be found';
+    let killed = false;
+    try {
+      const pid = await o.findPid();
+      if (settled) return await run; // it ended by itself meanwhile: its own answer, and no kill of a pid that may be reused
+      if (pid) {
+        const k = await o.killTree(pid);
+        killed = k.code === 0;
+        how = killed ? `its process tree (powershell pid ${pid}) was ended` : `taskkill /T /F /PID ${pid} answered ${k.code}`;
+      }
+    } catch (e) {
+      how = `its process tree could not be ended (${(e as Error).message.slice(0, 120)})`;
+    }
+    ac.abort();
+    const grace = o.graceMs ?? ABORT_GRACE_MS;
+    const r = await Promise.race([run, after(grace, 'silent' as const)]);
+    if (r === 'silent') return { code: -1, out: '', timedOut: `${how}, and the run did not answer within ${grace / 1000} s of its abort`, ended: false };
+    return { code: -1, out: r.out, timedOut: how, ended: killed };
   } finally {
-    clearTimeout(timer);
+    for (const t of timers) clearTimeout(t);
   }
 }
 
-/** A caller's text for one log line: control characters (a line break, an escape) become spaces (w7705). */
+/** One daemon log line: control characters (a line break, a lone CR, an escape) become spaces, so neither the caller's why nor a refusal quoting a file can forge another line (w7705). */
 export function logSafe(s: string): string {
   return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
 }
@@ -488,14 +503,13 @@ export class RunnerAdopt {
   async adopt(name: string, why: string, githubToken?: string): Promise<AdoptResult> {
     if (this.running) return { ok: false, state: 'refused', text: `an adoption of ${this.running} is under way; ask again when it has answered` };
     this.running = name;
-    const said = logSafe(why);
     try {
       const r = await this.adoptOnce(name, githubToken);
-      this.d.log(`runner adopt: ${name} (${said}): ${r.state}: ${r.text}`);
+      this.d.log(logSafe(`runner adopt: ${name} (${why}): ${r.state}: ${r.text}`));
       return r;
     } catch (e) {
       const text = `failed: ${(e as Error).message}`;
-      this.d.log(`runner adopt: ${name} (${said}): ${text}`);
+      this.d.log(logSafe(`runner adopt: ${name} (${why}): ${text}`));
       return { ok: false, state: 'failed', text };
     } finally {
       this.running = undefined;
@@ -624,6 +638,13 @@ export class RunnerAdopt {
       taskMade = true; // from here the installer may make the task; the undo deletes it only if its action names the target
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
       const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
+      if (ran.timedOut && !ran.ended)
+        // something of the install may still run and write (New-Item, schtasks /create /f), so nothing is removed under it
+        return {
+          ok: false,
+          state: 'failed',
+          text: `the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}; it may still be running, so ${target} and any task ${name} were kept: end it and remove them by hand before asking again; the registration stays in ${source}`,
+        };
       if (ran.timedOut) return await undo(`the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}`);
       if (ran.code !== 0 || !/^OK: /m.test(ran.out)) return await undo(`the installer failed (exit ${ran.code}): ${tail}`);
       let dotPath: string;
@@ -706,6 +727,8 @@ export interface RealAdoptInput {
   root: string;
   appDir: string;
   procs: () => Promise<Proc[]>;
+  /** An uncached listing (pd.procs() is cached up to 5 s): the installer's pid is looked up just before taskkill /T /F. */
+  freshProcs: () => Promise<Proc[]>;
   log: (line: string) => void;
 }
 
@@ -739,12 +762,14 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
           const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, labels, '-Name', name], {
             cwd: path.dirname(script),
             signal,
+            // a backstop that always answers (execFile's timeout destroys the pipes), well after runKillingTree's own timeout
+            timeoutMs: timeoutMs + 5 * 60_000,
             env: { ...steamEnv(process.env), ...env },
             probe: 'runner-adopt',
           });
           return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
         },
-        findPid: async () => scriptPid(await o.procs(), script, process.pid),
+        findPid: async () => scriptPid(await o.freshProcs(), script, process.pid),
         killTree: (pid) => runAsync(taskkill, ['/T', '/F', '/PID', String(pid)], { timeoutMs: 60_000 }),
       });
     },

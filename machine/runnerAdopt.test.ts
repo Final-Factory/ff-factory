@@ -188,6 +188,8 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots'> & {
   taskAppearsAt?: number;
   /** The installer timed out: runScript answers so (its tree ended), after making its task when taskMadeByScript allows. */
   runTimedOut?: string;
+  /** With runTimedOut: whether the tree's end was confirmed (default true). */
+  runEnded?: boolean;
 };
 
 /** schtasks /query /fo csv /nh as Windows prints it: a blank line, then one row per task and trigger. */
@@ -215,7 +217,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       made = true;
       const code = o.scriptCode ?? 0;
       if (o.lockHome) fs.chmodSync(path.dirname(dir), 0o555);
-      if (o.runTimedOut) return { code: -1, out: 'rustup: downloading', timedOut: o.runTimedOut };
+      if (o.runTimedOut) return { code: -1, out: 'rustup: downloading', timedOut: o.runTimedOut, ended: o.runEnded ?? true };
       return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : 'boom' };
     },
     task: async (verb, name) => {
@@ -604,6 +606,11 @@ test('w7705 F4: a Runner.Listener whose command line was not readable makes the 
   }
   // a worker or another program naming a listener in its arguments is not a blind listener
   assert.deepEqual(adoptListenerRoots([known, { pid: 15, ppid: 1, cmd: 'powershell -c Get-Process Runner.Listener', name: 'powershell.exe' }]).length, 1);
+  // review S3: a listener started by a relative or \\?\ path gives a root that cannot be placed, so it is blind too
+  for (const cmd of ['.\\bin\\Runner.Listener.exe run', '..\\ffu-x\\bin\\Runner.Listener.exe run', '"\\\\?\\V:\\ffw\\ffu-runners\\ffu-x\\bin\\Runner.Listener.exe" run'])
+    assert.throws(() => adoptListenerRoots([known, { pid: 21, ppid: 1, cmd, name: 'Runner.Listener.exe' }]), /pid 21.*unknown/, cmd);
+  // a UNC root (the census reads it as /host/share/r) cannot be placed either
+  assert.throws(() => adoptListenerRoots([{ pid: 22, ppid: 1, cmd: '\\\\host\\share\\r\\bin\\Runner.Listener.exe run', name: 'Runner.Listener.exe' }]), /pid 22/);
 
   const { root, source } = makeRoot();
   try {
@@ -643,16 +650,46 @@ test('w7705 F5: at the timeout the whole tree is ended before the run is aborted
   assert.deepEqual(order, ['find', 'kill 4242', 'abort']);
   assert.equal(r.code, -1);
   assert.match(r.timedOut ?? '', /process tree \(powershell pid 4242\) was ended/);
+  assert.equal(r.ended, true);
 
-  // no pid found, or a kill that fails: still aborted, and said
-  const r2 = await runKillingTree({ timeoutMs: 5, start: (s) => new Promise((res) => s.addEventListener('abort', () => res({ code: 1, out: '' }))), findPid: async () => undefined, killTree: async () => ({ code: 0 }) });
-  assert.match(r2.timedOut ?? '', /could not be found, so only the run was aborted/);
-  const r3 = await runKillingTree({ timeoutMs: 5, start: (s) => new Promise((res) => s.addEventListener('abort', () => res({ code: 1, out: '' }))), findPid: async () => 7, killTree: async () => ({ code: 128 }) });
+  // no pid found, or a kill that fails: still aborted and said, and the end is not confirmed
+  const onAbort = (s: AbortSignal) => new Promise<{ code: number; out: string }>((res) => s.addEventListener('abort', () => res({ code: 1, out: '' })));
+  const r2 = await runKillingTree({ timeoutMs: 5, start: onAbort, findPid: async () => undefined, killTree: async () => ({ code: 0 }) });
+  assert.match(r2.timedOut ?? '', /could not be found/);
+  assert.equal(r2.ended, false);
+  const r3 = await runKillingTree({ timeoutMs: 5, start: onAbort, findPid: async () => 7, killTree: async () => ({ code: 128 }) });
   assert.match(r3.timedOut ?? '', /taskkill \/T \/F \/PID 7 answered 128/);
+  assert.equal(r3.ended, false);
   // a run that ends in time is answered as it is, and nothing is killed
   let killed = false;
   const r4 = await runKillingTree({ timeoutMs: 10_000, start: async () => ({ code: 0, out: 'OK: x' }), findPid: async () => 1, killTree: async () => ((killed = true), { code: 0 }) });
   assert.deepEqual(r4, { code: 0, out: 'OK: x' });
+  assert.equal(killed, false);
+});
+
+test('w7705 F5 (review M1): a run that never answers its abort is let go after the grace, unconfirmed', async () => {
+  // an abort after powershell exited does nothing, and execFile waits for every holder of its pipes
+  const t0 = Date.now();
+  const r = await runKillingTree({ timeoutMs: 5, graceMs: 30, start: () => new Promise(() => undefined), findPid: async () => 9, killTree: async () => ({ code: 0 }) });
+  assert.ok(Date.now() - t0 < 2000, 'answered by timeout + grace');
+  assert.equal(r.ended, false);
+  assert.match(r.timedOut ?? '', /was ended, and the run did not answer within 0\.03 s of its abort/);
+});
+
+test('w7705 F5 (review S1): a run that ends while its pid is looked up is answered as it is, and nothing is killed', async () => {
+  let finish: (v: { code: number; out: string }) => void = () => undefined;
+  let killed = false;
+  const r = await runKillingTree({
+    timeoutMs: 5,
+    start: () => new Promise((res) => (finish = res)),
+    findPid: async () => {
+      finish({ code: 0, out: 'OK: late' });
+      await new Promise((res) => setTimeout(res, 5));
+      return 9;
+    },
+    killTree: async () => ((killed = true), { code: 0 }),
+  });
+  assert.deepEqual(r, { code: 0, out: 'OK: late' });
   assert.equal(killed, false);
 });
 
@@ -675,6 +712,21 @@ test('w7705 F5: an installer that timed out is undone, and the answer names the 
     assert.match(r.text, /was removed, and the registration stays/);
     assert.ok(!calls.includes(`task delete ${NAME}`));
     assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F5 (review S2): an installer whose end is not confirmed keeps its folder and any task, and says so', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { runTimedOut: 'taskkill /T /F /PID 9 answered 128', runEnded: false, taskMadeByScript: false });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /timed out after \d+ min \(taskkill \/T \/F \/PID 9 answered 128\).*may still be running, so .* were kept/);
+    assert.equal(calls.filter((c) => c.startsWith('task ')).length, 2, 'no listing or delete after the run');
+    assert.ok(fs.existsSync(target));
     assert.equal(fs.readdirSync(source).length, 4);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -705,6 +757,20 @@ test('w7705 nit: the caller\'s why reaches the daemon log on one line, its contr
     assert.match(logs[0], /\(w7650 runner adopt: ffu-x: adopted: forged\): already:/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+  // review S5: the answer's own text (a refusal quoting a file, an installer's lone-CR progress) is on the one line too
+  const r2 = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(r2.root);
+    d.listenerRoots = async () => {
+      throw new Error('quoted\rrunner adopt: ffu-y: adopted: forged');
+    };
+    await new RunnerAdopt(d).adopt(NAME, 'w');
+    const logs = calls.filter((c) => c.startsWith('log '));
+    assert.equal(logs.length, 1);
+    assert.ok(!/[\r\n]/.test(logs[0]), logs[0]);
+  } finally {
+    fs.rmSync(r2.root, { recursive: true, force: true });
   }
 });
 

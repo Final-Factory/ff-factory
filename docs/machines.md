@@ -808,10 +808,12 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   same registration. A listener in a sandbox is refused as `refused` ("end it first"). Both checks fail closed: a census
   that cannot be read, or a `schtasks /query /fo csv /nh` that exits non-zero or lists no task at all, refuses with
   nothing changed, so only a listing that came back without `\<name>` counts as "no such task". A `Runner.Listener.exe`
-  whose command line cannot be read or parsed (another user's process, a protected one) makes the census unknown too:
-  where it runs from cannot be told, so the adopt is refused (w7705, `adoptListenerRoots`).
-- **What the caller's words become.** The `why` goes into the daemon log with its control characters (line breaks,
-  escapes) turned into spaces, so it cannot forge a second log line (w7705, `logSafe`).
+  whose command line cannot be read or parsed (another user's process, a protected one), or whose folder is not a
+  drive-rooted path (started by hand as `bin\Runner.Listener.exe`, a `\\?\` or UNC path), makes the census unknown
+  too: where it runs from cannot be told, so the adopt is refused (w7705, `adoptListenerRoots`).
+- **The daemon log.** The line it writes for an adoption, the caller's `why` and the answer's text both, has its control
+  characters (line breaks, a lone CR, escapes) turned into spaces, so neither can forge a second log line (w7705,
+  `logSafe`).
 - **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
   - be a plain file with no other hard link, at most 64 KB;
   - carry only the fields a registration has;
@@ -840,14 +842,22 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
   while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
   is removed. The window from that listing to the installer's `schtasks /create /f`, which comes after the toolchain
-  download, stays open; closing it needs an installer switch that drops `/f`, and with it a new pin. The clean-up's
-  check that the task's action names the new folder still keeps such a task from being deleted.
+  download, stays open; closing it needs an installer switch that drops `/f`, and with it a new pin. A task made by
+  hand in that window is replaced by the installer's (and then names the new folder, so a failed run's clean-up deletes
+  it): the person's task is lost either way, and nothing here protects it.
 
-  The installer gets 25 min (`SCRIPT_TIMEOUT_MS`). On a timeout the daemon finds its `powershell.exe` (its own child
-  whose command line names the staged script) and ends the whole tree with
-  `%SystemRoot%\System32\taskkill.exe /T /F /PID <pid>` (the pid as its own argument) before it aborts the run and
-  cleans up, so no rustup or schtasks child goes on writing into a folder being removed (w7705, `runKillingTree`). The
-  answer says whether the tree was ended, not found, or could not be ended.
+  The installer gets 25 min (`SCRIPT_TIMEOUT_MS`, w7705 `runKillingTree`). On a timeout the daemon looks up its
+  `powershell.exe` in a fresh process listing (its own child whose command line names the staged script), ends the whole
+  tree with `%SystemRoot%\System32\taskkill.exe /T /F /PID <pid>` (the pid as its own argument), then aborts the run
+  and gives it 1 min (`ABORT_GRACE_MS`) to answer. An abort after powershell has exited does nothing, and the run waits
+  for every process that still holds its output, so the daemon never waits on it unbounded; execFile's own timeout, 5
+  min later, is the backstop that ends that wait.
+  - Only when taskkill answered 0 and the run then answered does the clean-up above remove the folder (and a task that
+    names it).
+  - Otherwise (no pid found, taskkill failed, or no answer after the abort) something of the install may still run and
+    write, so the folder and any task are kept, and the answer says so: end it and remove them by hand before asking
+    again.
+  - An installer that ends by itself while its pid is looked up is answered as it is, and nothing is killed.
 - **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
   hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
   - labels `ffu-windows,ffu-gpu`, priority 7 (BelowNormal);
