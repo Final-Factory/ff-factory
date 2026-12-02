@@ -500,6 +500,9 @@ test("w6549: a lease whose pid answers as alive (EPERM) but now names a process 
   born.set(117496, written + 3_600_000);
   answer.fail = true;
   await refused(() => b.h["players/install"](ME, { player: second }), 409, blocked);
+  // w7716: the failed query is in the daemon's log, once per 10 minutes, however often it fails
+  await refused(() => b.h["players/install"](ME, { player: second }), 409, blocked);
+  assert.equal(b.log.filter((l) => /the start-time query failed, so every lease with a live pid counts.*powershell failed/.test(l)).length, 1);
   answer.fail = false;
   // started an hour after the lease was written: a reused pid, so the lease is dead; only the other computer's holds
   await refused(() => b.h["players/install"](ME, { player: second }), 409, /\(pid 4242\)/);
@@ -547,11 +550,12 @@ test("w6549 (w6561's review): a player_slots.py lease is judged by its holder's 
 
 // w7716: this checks the real query's answer, not how fast the OS gives it. On a loaded windows-latest runner WMI once did
 // not answer the daemon's 30 s bound (run 46894100435, shard 4/4: 30063 ms; 0.8 to 6.8 s in 28 other runs), and the same
-// stall held scripts/test-watchdog.test.ts's process list. So the query gets most of the test's time here; the daemon's
-// bound, and what a query that does not answer in it means (every lease counts), are the startedAt tests above.
-test("w6549: processStartTimes names this process's start, before now, and leaves a gone pid out", { timeout: 200_000 }, async () => {
+// stall held scripts/test-watchdog.test.ts's process list. So the query gets 120 s here (inside the 180 s Windows file
+// cap); the daemon's bound, and what a query that does not answer in it means (every lease counts, and the daemon's log
+// says so), are the startedAt tests above and the w7716 test below. A query slower than 30 s shows in the daemon's log.
+test("w6549: processStartTimes names this process's start, before now, and leaves a gone pid out", { timeout: 140_000 }, async () => {
   const before = Date.now() - process.uptime() * 1000;
-  const m = await processStartTimes([process.pid, 2_000_000_000], process.platform, 180_000);
+  const m = await processStartTimes([process.pid, 2_000_000_000], process.platform, 120_000);
   const mine = m.get(process.pid);
   assert.ok(mine !== undefined, `a start time for ${process.pid}`);
   // ps lstart has whole seconds; the clock and the OS's view may differ a little
@@ -561,7 +565,7 @@ test("w6549: processStartTimes names this process's start, before now, and leave
   assert.equal((await processStartTimes([])).size, 0);
 });
 
-test("w7716: a start-time query that does not answer in its time throws, not an empty answer that reads as every pid gone", { skip: process.platform !== "win32" && "PowerShell's start is what is cut off" }, async () => {
+test("w7716: a start-time query that does not answer in its time throws, not an empty answer like one that names none of the pids", { skip: process.platform !== "win32" && "PowerShell's start is what is cut off" }, async () => {
   // PowerShell takes hundreds of ms to start, so 1 ms always cuts it off.
   await assert.rejects(processStartTimes([process.pid], "win32", 1), /did not answer in 0 s/);
 });

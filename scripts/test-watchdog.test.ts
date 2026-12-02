@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { descendants, inflightLines, LIST_TIMEOUT_MS, runsFile } from './test-watchdog.ts';
+import { descendants, GRACE_MS, inflightLines, runsFile } from './test-watchdog.ts';
 import { failAnnotation, track, type InflightTest } from './test-inflight-reporter.ts';
 
 const WATCHDOG = path.join(import.meta.dirname, 'test-watchdog.ts');
@@ -119,40 +119,67 @@ test('watchdog: the processes below the run, not its siblings', () => {
   assert.deepEqual(descendants(procs, 10).map((p) => p.pid), [11, 12]);
 });
 
-// The time each run may take: its deadline, the process list (bounded by LIST_TIMEOUT_MS), then 40 s for two node processes
-// to start and taskkill to end them. Before w7716 it was the deadline and 40 s, under the watchdog's own 60 s list bound: when
-// WMI stalled on a loaded runner (run 46894100435) this test ended the watchdog mid-list at 43 s (status null), a stop the
-// watchdog would have made by itself. Three runs at most: 3 + 15 + 45 s of deadlines and 3 x 60 s.
-test('watchdog: a hung run is ended at its deadline with exit 124, naming the test that hung', { timeout: 280_000 }, () => {
+
+const HANG_TEST = "import { test } from 'node:test';\ntest('quick', () => {});\ntest('waits forever', () => new Promise(() => setInterval(() => {}, 1000)));\n";
+
+/**
+ * Run the watchdog over a test file that hangs. Its time: the deadline, then GRACE_MS, in which the watchdog names what
+ * hung and ends the run whatever WMI does, then 20 s for its node processes to start and end. Before w7716 the watchdog
+ * could wait 60 s on its list and 60 s on taskkill. When WMI stalled on a loaded runner (run 46894100435, shard 4/4),
+ * this test stopped the watchdog mid-list at 43 s (status null), before the watchdog's own stop.
+ */
+function hangRun(dir: string, minutes: number, extra: NodeJS.ProcessEnv = {}) {
+  // Coverage off below: the watchdog ends these node processes by force, and one ended while it writes its coverage
+  // file leaves it empty (w906). An empty NODE_V8_COVERAGE, as node copies a missing one into every child. And no
+  // NODE_TEST_CONTEXT, with which a node --test inside a test file runs no files.
+  const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: '', FF_TEST_INFLIGHT: path.join(dir, 'inflight.json'), ...extra };
+  delete env.NODE_TEST_CONTEXT;
+  const file = path.join(dir, 'hang.test.ts');
+  fs.writeFileSync(file, HANG_TEST);
+  const r = spawnSync(process.execPath, [WATCHDOG, '--minutes', String(minutes), '--', process.execPath, '--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', file], {
+    encoding: 'utf8',
+    env,
+    timeout: minutes * 60_000 + GRACE_MS + 20_000,
+  });
+  return { ...r, why: r.status === null ? `the watchdog itself did not end in time (${r.signal}); its stderr:\n${r.stderr}` : r.stderr };
+}
+
+// Three runs at most: 3 + 15 + 45 s of deadlines and 3 x 40 s.
+test('watchdog: a hung run is ended at its deadline with exit 124, naming the test that hung', { timeout: 200_000 }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-watchdog-'));
   try {
-    const file = path.join(dir, 'hang.test.ts');
-    fs.writeFileSync(file, "import { test } from 'node:test';\ntest('quick', () => {});\ntest('waits forever', () => new Promise(() => setInterval(() => {}, 1000)));\n");
-    // Coverage off below: the watchdog ends these node processes by force, and one ended while it writes its coverage
-    // file leaves it empty (w906). An empty NODE_V8_COVERAGE, as node copies a missing one into every child. And no
-    // NODE_TEST_CONTEXT, with which a node --test inside a test file runs no files.
-    const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: '', FF_TEST_INFLIGHT: path.join(dir, 'inflight.json') };
-    delete env.NODE_TEST_CONTEXT;
-    const run = (minutes: number) =>
-      spawnSync(process.execPath, [WATCHDOG, '--minutes', String(minutes), '--', process.execPath, '--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', file], {
-        encoding: 'utf8',
-        env,
-        timeout: minutes * 60_000 + LIST_TIMEOUT_MS + 40_000,
-      });
     // The run must reach the hanging test before the deadline. Two node processes start first, and on a loaded runner
     // that took longer than 3 s: the file was 1 s old at the deadline, 'waits forever' not yet started (w1758; here 22 of
     // 24 runs beside 24 busy processes). A run that ended before its hang began goes again with a longer deadline; one
     // that never names the hung test still fails, at the last.
     const reached = (stderr: string) => /waits forever: running/.test(stderr);
-    let r = run(0.05);
-    for (const minutes of [0.25, 0.75]) if (r.status === 124 && !reached(r.stderr)) r = run(minutes);
-    assert.equal(r.status, 124, r.status === null ? `the watchdog itself did not end in time (${r.signal}); its stderr:
-${r.stderr}` : r.stderr);
+    let r = hangRun(dir, 0.05);
+    for (const minutes of [0.25, 0.75]) if (r.status === 124 && !reached(r.stderr)) r = hangRun(dir, minutes);
+    assert.equal(r.status, 124, r.why);
     assert.match(r.stderr, /WATCHDOG: the run is still going/);
     assert.match(r.stderr, /hang\.test\.ts: running for \d+ s( \(its process is running\))?\n\s+waits forever: running for \d+ s/);
     assert.doesNotMatch(r.stderr, /quick: running/, 'a finished test is not listed');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7716: a process list that never answers, even past its kill (a stalled WMI), still ends the run with exit 124 within GRACE_MS', { timeout: 90_000 }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-watchdog-'));
+  try {
+    // The list's stand-in answers nothing for 45 s and its own time is longer, so it is still unanswered at GRACE_MS: like a
+    // PowerShell stuck in WMI, which outlives its timeout's kill (server/probeGuard.ts).
+    const t0 = Date.now();
+    const r = hangRun(dir, 0.05, { FF_WATCHDOG_LIST_CMD: JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 45000)']), FF_WATCHDOG_LIST_TIMEOUT_MS: '60000' });
+    const took = Date.now() - t0;
+    assert.equal(r.status, 124, r.why);
+    assert.match(r.stderr, /WATCHDOG: the run is still going/);
+    assert.match(r.stderr, new RegExp(`\\(no process list: it did not answer in ${GRACE_MS / 1000} s\\)`));
+    assert.match(r.stderr, /it is ended now, without waiting on WMI/);
+    // Not a timing check: the list's stand-in lives 45 s, so an end before it shows the watchdog did not wait for it.
+    assert.ok(took < 45_000, `ended after ${took} ms, not waiting for the list`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
