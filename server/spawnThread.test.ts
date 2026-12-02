@@ -140,6 +140,36 @@ test('w6077: a thread that keeps dying is given up: programs start on the callin
   }
 });
 
+test('review w7786 5: a detached start keeps execFile\'s timeout, maxBuffer and abort', { skip: process.platform === 'win32' }, async () => {
+  type R = { err: (Error & { code?: unknown; killed?: boolean; name?: string }) | null; stdout: string; ms: number };
+  const run = (args: string[], o: { timeout?: number; maxBuffer?: number; signal?: AbortSignal }) =>
+    new Promise<R>((resolve) => {
+      const t0 = Date.now();
+      execFileOffThread(node, args, { detached: true, ...o }, (err, stdout) => resolve({ err: err as R['err'], stdout, ms: Date.now() - t0 }));
+    });
+  const wait = ['-e', 'setTimeout(() => {}, 60000)'];
+  const [tOff, tOn] = await both(() => run(wait, { timeout: 300 }));
+  for (const r of [tOff, tOn]) {
+    assert.equal(r.err?.killed, true, 'the timeout ended it');
+    assert.ok(r.ms < 20_000);
+  }
+  const [bOff, bOn] = await both(() => run(['-e', "process.stdout.write('x'.repeat(5000)); setTimeout(() => {}, 60000)"], { maxBuffer: 100 }));
+  for (const r of [bOff, bOn]) assert.equal(r.err?.code, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+  // An abort on the calling thread (spawn's own signal) and on the spawn thread (a message).
+  for (const thread of [false, true]) {
+    useSpawnThread(thread, () => {});
+    try {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 200);
+      const r = await run(wait, { signal: ac.signal });
+      assert.ok(r.err, `thread ${thread}: aborted`);
+      assert.ok(r.ms < 20_000);
+    } finally {
+      useSpawnThread(false);
+    }
+  }
+});
+
 test('w5616: a detached start answers as execFile does and leads a process group, so a group kill takes what it started', { skip: process.platform === 'win32' }, async () => {
   const start = (args: string[], env?: NodeJS.ProcessEnv) =>
     new Promise<{ code: unknown; stdout: string; stderr: string; pid?: number }>((resolve) => {

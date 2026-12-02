@@ -544,13 +544,19 @@ That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_
    of the daemon's is skipped by the warn watch for a whole wait of up to 4 h. A look keeps the session's place in line
    (a waiter is active for 3 min). The cost: one node process per waiter every 30 s while no slot is free. A lock another
    run holds answers exit 5 under `FF_FFU_SLOT_LEASE=run` (`FFU_BROKER_LOCK_BUSY`), so the daemon looks again; the
-   worker sees 3 as before. When the worker that asked hangs up (the rpc server aborts the handler's signal when the
+   worker sees 3 as before, for a take, a release and a sweep alike (the handler maps it: review w7786 2; 5 is otherwise
+   ffu-slot's "outside the worker fences"). What a look between the first and the last says besides its refusal (a
+   rescue notice, which `tellRescues` then marks told) reaches the worker, each line once (review w7786 3). When the worker that asked hangs up (the rpc server aborts the handler's signal when the
    answer's connection closes unfinished), the wait stops at the next look, and a slot that the run in flight took is
-   released again, so a dropped `take --wait` takes no slot behind it; a run is never killed inside the lock for a
+   released again (`release --slot` that slot alone, and only when the session did not hold it before the look, since
+   `take` answers a slot already held on that branch: review w7786 1), so a dropped `take --wait` takes no slot behind it; a run is never killed inside the lock for a
    hang-up (review w7747 A, w7766 1). Each run stops at `FFU_BROKER_SLACK_MS` (45 min), killed with all it started:
    on a Mac or Linux it leads its own process group (`detached`, which `execFileOffThread` starts with spawn, since
    execFile drops that option) and the group is killed, on Windows `taskkill /T`, so a git it runs is no orphan (review
-   w7766 1). So the shared clone
+   w7766 1). A run that ends 0 just as its limit fires keeps its answer (review w7786 6). Known and left (review w7786 5):
+   `detached` also starts a session of its own, so on a Mac a daemon restart (launchd ends the job's process group) leaves
+   a run in flight going to its end, unmarked as the daemon's for the warn watch; it is one look, at most `LOCK_WAIT_MS`
+   plus its work, and the lease is off. So the shared clone
    (`repo`), `slots.json`, `.lock`, `.lock-line` and `hooks` are written by the daemon only. The worker prints what the run
    said and, for a take, writes the same `eval` lines with its own pinned Rust. `where` and `list` write nothing and still
    run in the worker. The call waits through `take --wait` (over node:http, `rpcCallLong`: fetch drops an answer after

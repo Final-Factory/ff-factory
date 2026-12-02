@@ -17,25 +17,50 @@ import { probeBegin } from './probeGuard.ts';
  * w5616: execFile hands spawn only some of its options (cwd, env, shell, signal, uid, gid, windowsHide) and drops `detached`,
  * so a program it starts never leads a process group of its own and a group kill (`process.kill(-pid)`) misses what it
  * started. A `detached` start goes through spawn here instead, its output collected and answered as execFile answers it
- * (the exit code or signal on the error, stdout and stderr as text; maxBuffer and timeout are not applied: the caller keeps
- * its own deadline). Plain JavaScript, so the thread below runs the same code.
+ * (the exit code or signal on the error, stdout and stderr as text). Review w7786 5: execFile's `timeout` (SIGTERM to the
+ * program, killed: true), `maxBuffer` (default 1 MiB, counted in characters here; the program is ended and the error is
+ * ERR_CHILD_PROCESS_STDIO_MAXBUFFER) and an abort `signal` (spawn's own, on the calling thread; the thread aborts by message)
+ * apply as they do there. Plain JavaScript, so the thread below runs the same code.
  */
 const GROUP_EXEC_JS = `function groupExec(spawn, cmd, args, opts, done) {
-  const c = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const c = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal: opts.signal });
+  const max = opts.maxBuffer === undefined ? 1024 * 1024 : opts.maxBuffer;
   let out = '';
   let err = '';
   let over = false;
+  let killed = false;
+  let failure = null;
+  const stop = () => {
+    killed = true;
+    try {
+      c.kill('SIGTERM');
+    } catch (e) {
+      // gone already
+    }
+  };
+  const timer = opts.timeout > 0 ? setTimeout(stop, opts.timeout) : null;
   const end = (e) => {
     if (over) return;
     over = true;
+    if (timer) clearTimeout(timer);
     done(e, out, err);
   };
-  c.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
-  c.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
+  const take = (name) => (d) => {
+    if (failure) return;
+    if (name === 'stdout') out += d;
+    else err += d;
+    if ((name === 'stdout' ? out : err).length > max) {
+      failure = Object.assign(new RangeError(name + ' maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+      stop();
+    }
+  };
+  c.stdout.setEncoding('utf8').on('data', take('stdout'));
+  c.stderr.setEncoding('utf8').on('data', take('stderr'));
   c.on('error', (e) => end(e));
   c.on('close', (code, signal) => {
-    if (code === 0) return end(null);
-    end(Object.assign(new Error('Command failed: ' + [cmd].concat(args).join(' ') + '\\n' + err), { code, signal, killed: c.killed }));
+    if (failure) return end(failure);
+    if (code === 0 && signal === null) return end(null);
+    end(Object.assign(new Error('Command failed: ' + [cmd].concat(args).join(' ') + '\\n' + err), { code, signal, killed: killed || c.killed }));
   });
   return c;
 }`;
@@ -43,7 +68,7 @@ const groupExec = new Function(`${GROUP_EXEC_JS}; return groupExec;`)() as (
   spawnFn: typeof spawn,
   cmd: string,
   args: string[],
-  opts: { cwd?: string | URL; env?: NodeJS.ProcessEnv },
+  opts: { cwd?: string | URL; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number; signal?: AbortSignal },
   done: (err: unknown, stdout: string, stderr: string) => void,
 ) => ReturnType<typeof spawn>;
 
