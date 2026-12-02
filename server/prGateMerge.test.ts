@@ -29,7 +29,7 @@ test('w7730: a PR the merge-on-green pilot merges clears, in the same look, the 
   const merges: string[] = [];
   const reads: string[] = [];
   const pr = async (ref: string): Promise<PrState> => {
-    reads.push(ref);
+    reads.push(merges.includes(ref) ? `${ref} after merge` : ref);
     return merges.includes(ref) ? { state: 'merged', text: `${ref} merged` } : { state: 'open', text: `PR ${ref} is open` };
   };
   const own = ownPrs(HEAD);
@@ -44,7 +44,8 @@ test('w7730: a PR the merge-on-green pilot merges clears, in the same look, the 
   assert.equal(store.work.get('w2')!.status, 'blocked');
   const did = await watch.tick();
   assert.deepEqual(merges, [PR], 'the pilot merged it');
-  assert.ok(reads.length >= 1, 'w2 gate read the PR (open) before the merge');
+  assert.ok(reads.includes(PR), 'the look read the PR (open) before the merge');
+  assert.ok(reads.includes(`${PR} after merge`), 'and read it back after the merge');
   const after = store.work.get('w2')!;
   assert.notEqual(after.status, 'blocked', `w2 is still Blocked on ${PR} after the look that merged it: ${after.log.slice(-2).join(' | ')}`);
   assert.match(did.get('w2') ?? '', /merged/);
