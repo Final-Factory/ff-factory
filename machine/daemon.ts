@@ -122,7 +122,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, brokeredSlotArgs, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotBrokered, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -4915,28 +4915,19 @@ export class Daemon {
     const root = this.cfg.root;
     if (!root) return {};
     return {
-      'ffu/slot': async (c, b) => {
-        if (this.cfg.ffuSlotLease !== 'on') throw new RpcRefused('ffu/slot: daemon.json ffuSlotLease is off on this machine: ffu-slot runs in your own process', 409);
-        if (!c.sandbox) throw new RpcRefused('ffu/slot: only a sandbox worker leases an ffu slot from the daemon', 403);
-        let argv: string[];
-        try {
-          argv = brokeredSlotArgs(b);
-        } catch (e) {
-          throw new RpcRefused(`ffu/slot: ${(e as Error).message}`, 400);
-        }
-        this.keepCheckoutPin();
-        const base = slotsBase(root);
-        // The control entries this run writes; a slot's own folder is the holder's (slotFence.ts slotOwnedTop skips it under the lease).
-        const owned = ['slots.json', '.lock', '.lock-line', 'repo', 'hooks'].map((n) => path.join(base, n));
-        const a = await this.sharedWrite(() => runFfuSlotBrokered({ root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv, checkoutPin: this.checkoutPinMode() }), owned);
-        if (a.code === 0 && a.slot) {
-          // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
-          const line = await seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, a.slot));
-          if (line) log(`ffu slots: ${a.slot} for ${c.session} in ${c.sandbox}: ${line}`);
-        }
-        log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${a.code}${a.slot ? `, ${a.slot}` : ''}`);
-        return { code: a.code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
-      },
+      'ffu/slot': ffuSlotRpcHandler({
+        root,
+        leaseOn: () => this.cfg.ffuSlotLease === 'on',
+        factsFile: () => cleanupFactsFile(appDirOfConfig(this.cfg)),
+        checkoutPin: () => {
+          this.keepCheckoutPin();
+          return this.checkoutPinMode();
+        },
+        sharedWrite: (f, folders) => this.sharedWrite(f, folders),
+        // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
+        seed: (id) => seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, id)),
+        log,
+      }),
     };
   }
 
