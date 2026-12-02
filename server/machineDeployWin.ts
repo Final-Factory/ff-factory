@@ -234,13 +234,17 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
 # w7687: the long runs the daemon's records name (machine/longRuns.ts, <appDir>\\long-runs\\lr-*.json): pid and start (UTC),
 # within the 20 h limit and its hour of slack. An unreadable record names nothing. A long-runs folder that is there but
 # cannot be listed sets $script:FFKeeperRunsUnread (w7724): the stop then only warns, since no keeper can be told listed.
+# No long-runs folder in any of $FFDirs sets $script:FFKeeperRunsNone (w7724, review w7769): a daemon folder moved during
+# a night (its records left behind) warns too, rather than ending the night for want of a record.
 function Get-FFKeeperRuns {
   $script:FFKeeperRunsUnread = $false
+  $script:FFKeeperRunsNone = $true
   $now = (Get-Date).ToUniversalTime()
   foreach ($d in @($FFDirs)) {
     $lr = Join-Path $d 'long-runs'
     $files = @()
     if (Test-Path -LiteralPath $lr) {
+      $script:FFKeeperRunsNone = $false
       try { $files = @(Get-ChildItem -LiteralPath $lr -Filter 'lr-*.json' -File -ErrorAction Stop) } catch { $script:FFKeeperRunsUnread = $true }
     }
     foreach ($f in $files) {
@@ -278,7 +282,7 @@ function Get-FFKeeperRule {
  * one or after an unload (Worker update CI run 46196699062, 2026-11-28: three supervisors outlived an unload over the link and
  * two of them started daemons 40 s later).
  */
-const stopFns = (task: string) => `
+export const stopFns = (task: string) => `
 ${KILL_SET}
 function Request-FFSupervisorStop([string]$Why) {
   $id = [guid]::NewGuid().ToString('N')
@@ -321,11 +325,13 @@ function Stop-FFDaemon([switch]$Agents) {
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
   $keeperRuns = @(Get-FFKeeperRuns)
   $keeperRule = Get-FFKeeperRule
+  $keeperWhy = ''
   if ($script:FFKeeperRunsUnread) { $keeperRule = 'warn'; Write-Host "long runs (w7724): the long-runs folder could not be listed, so no keeper is ended for want of a record" }
+  elseif ($script:FFKeeperRunsNone -and $keeperRule -eq 'enforce') { $keeperRule = 'warn'; $keeperWhy = ' (no long-runs folder in the daemon folders, so enforce falls back to warn)' }
   $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' $keeperRuns $keeperRule # w6367: a long run's keeper outlives the daemon's restart, like an agent host
   if ($script:FFKeeperUnlisted.Count) {
     if ($keeperRule -eq 'enforce') { Write-Host "long runs (enforce, w7724): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') ended with the daemon: no live long-runs record names them (FF_KEEPER_RULE=warn spares them)" }
-    else { Write-Host "long runs (warn, w7687): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') spared, though no live long-runs record names them; enforce (w7724) would end them with the daemon" }
+    else { Write-Host "long runs (warn, w7687): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') spared, though no live long-runs record names them$keeperWhy; enforce (w7724) would end them with the daemon" }
   }
   # w7382: each process in the set is followed as the one the list saw (its id AND its start), never by id alone: an agent ends
   # with its host (node puts a plain child in a job that ends it when its parent goes), so its id is free before the kill
@@ -1346,12 +1352,38 @@ const b64 = (s: string, enc: 'utf8' | 'utf8bom') => (enc === 'utf8bom' ? Buffer.
  * PowerShell reads a non-ASCII path right), register the task and run it.
  * Prints `started=True` or `started=False` (nobody is logged on: it starts at the next logon).
  */
+/**
+ * w7724 (review w7769): a deploy that moves the daemon's folder (previousAppDir) carries the long runs' records
+ * (<dir>/long-runs/lr-*.json) from the other daemon folders into the new one, once the old daemon is stopped, so the next
+ * stop, which reads the new folder only, still finds the night it must spare, and the new daemon adopts it (adoptSurvivors).
+ * A record of the same name already there is kept. A record that cannot be moved is said and left (that stop then warns or
+ * ends the keeper, as for any unlisted one).
+ */
+export const MOVE_KEEPER_RUNS = `function Move-FFKeeperRuns([string]$To, $From) {
+  $dest = Join-Path $To 'long-runs'
+  foreach ($d in @($From)) {
+    $src = Join-Path $d 'long-runs'
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $src -Filter 'lr-*.json' -File -ErrorAction SilentlyContinue)) {
+      $t = Join-Path $dest $f.Name
+      if (Test-Path -LiteralPath $t) { continue }
+      try {
+        $null = New-Item -ItemType Directory -Path $dest -Force -ErrorAction Stop
+        Move-Item -LiteralPath $f.FullName -Destination $t -ErrorAction Stop
+        Write-Host "long runs (w7724): carried $($f.Name) from $src to $dest"
+      } catch { Write-Host "long runs (w7724): could not carry $($f.Name) from $($src): $($_.Exception.Message)" }
+    }
+  }
+}`;
+
 export function installScript(o: { sid: string; home: string; config: string; node: string; flag: boolean; appDir?: string; previousAppDir?: string; service?: WinService }): string {
   const TASK = taskName(o.service);
   return `${head({ appDir: o.appDir, previous: o.previousAppDir, service: o.service })}
 $app = Join-Path $F 'app'; $old = Join-Path $F 'app.old'; $new = Join-Path $F 'app.new'
 if (-not (Test-Path -LiteralPath $new)) { throw 'the new code is missing (app.new)' }
 $null = Stop-FFDaemon
+${MOVE_KEEPER_RUNS}
+Move-FFKeeperRuns $F $FFDirs
 function Move-Retry($from, $to) {
   for ($i = 0; ; $i++) {
     try { Move-Item -LiteralPath $from -Destination $to -Force; return } catch { if ($i -ge 10) { throw "could not move $from to $($to): $($_.Exception.Message) (a process still has a file open there)" }; Start-Sleep 1 }

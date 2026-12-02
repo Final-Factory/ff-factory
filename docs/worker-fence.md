@@ -185,7 +185,11 @@ worker:
   - **Unlisted keepers:** an unlisted keeper and its night end with the daemon, and the stop prints
     "long runs (enforce, w7724): keeper pid(s) ... ended".
   - **Exceptions:** a keeper under 2 minutes old is always spared, since its record is written just after it starts. A
-    long-runs folder that cannot be listed falls back to warn.
+    long-runs folder that cannot be listed falls back to warn, and so does a stop whose daemon folders have no long-runs
+    folder at all (review w7769).
+  - **A moved daemon folder** (a deploy with previousAppDir): the install moves the `lr-*.json` records from the old
+    folder into the new one once the old daemon is stopped (Move-FFKeeperRuns), so the next stop, which reads the new
+    folder only, still spares the night. A migrate stops the old daemon with -Agents, so it has no live night to carry.
   - **The way back to warn:** `FF_KEEPER_RULE=warn` in daemon.json's env (machine_update env) or in the stop's
     environment. Every keeper is then spared, and the unlisted ones are named, as #1847 did.
   - **With -Agents** (a stop or an uninstall), every keeper ends, as before.
