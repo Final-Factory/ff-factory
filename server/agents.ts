@@ -1614,7 +1614,10 @@ export class Agents {
    * and slot5 stayed pinned by 2e29f29e's 04:14 check-in, since a worker on no request had no work to be over).
    */
   workOver(i: SessionInfo): string | undefined {
-    const items = [...this.workOf(i.id)].filter((w) => (w.sessionIds.includes(i.id) || w.movedOff?.[i.id]) && w.status !== 'merged');
+    // w7753: by the requests-by-worker index (byWorkerNow, built once per Store.workRev) everywhere, not only within a placement
+    // pass: outside one, workOf is the whole ledger, and places() outside a pass asked workOver of every agent of every
+    // sandbox, each a scan of ~7000 requests (agents.ts:1616 the top own time of 2026-12-02's 1.0-2.8 s blocks, 16:17-16:55Z).
+    const items = [...this.workOfIndexed(i.id)].filter((w) => (w.sessionIds.includes(i.id) || w.movedOff?.[i.id]) && w.status !== 'merged');
     if (items.length && items.every((w) => !WORK_OPEN.includes(w.status))) return `its request${items.length > 1 ? 's are' : ' is'} closed (${items.map((w) => `${w.id} ${w.status}`).join(', ')})`;
     // A worker that set a gate its request still waits on is with it (w1094, shared/blockers.ts isWith), and so is every leg of
     // a pair run under way (w2305): w2298's host 7d3bf3b8 was released at 12:50Z on 2026-10-26 as "its check-in at 13:06 UTC is
@@ -1819,6 +1822,21 @@ export class Agents {
     if (!pass) return this.store.work.values();
     if (pass.byWorker?.rev !== this.store.workRev) pass.byWorker = this.byWorkerNow();
     return pass.byWorker.of.get(id) ?? [];
+  }
+
+  /**
+   * w7753: the requests that can concern worker `id` by the index (workByWorker), in or out of a placement pass. Every
+   * request names its worker in sessionIds, movedOff or a gate it set before Store.putWork saves it (and raises workRev),
+   * so the index misses only a change made in place and read before its save, as within a pass since w6336.
+   */
+  private workOfIndexed(id: string): Iterable<WorkItem> {
+    if (this.workByWorker) return this.workByWorker.get(id) ?? [];
+    const pass = this.placesPass;
+    if (pass) {
+      if (pass.byWorker?.rev !== this.store.workRev) pass.byWorker = this.byWorkerNow();
+      return pass.byWorker.of.get(id) ?? [];
+    }
+    return this.byWorkerNow().of.get(id) ?? [];
   }
 
   /**
@@ -6615,7 +6633,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w2044: one read of the ledger for the whole look (w5341's pair marks reuse it).
     const ledger = [...this.store.work.values()];
     const out: Record<string, BenchPriority> = {};
-    const bySession = this.workBySession(ledger);
+    // w7753: built once per ledger revision (Store.workRev), not once per machine each minute (pushBenchPriorities 0.8 s,
+    // live and benchPrioritiesNow its top own time at 16:22Z on 2026-12-02).
+    if (this.bySessionKept?.rev !== this.store.workRev) this.bySessionKept = { rev: this.store.workRev, of: this.workBySession(ledger) };
+    const bySession = this.bySessionKept.of;
     // w3186: the turns a person approved on this machine, and the worker sessions each one marks
     const now = Date.now();
     const grants = new Map<BenchGrant, { w: WorkItem; sessions: Set<string> }>();
@@ -6646,7 +6667,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held w6814 (high) and w6778 (urgent, done in substance), so
       // w6814's timed tickets ran as urgent and its exclusive turn stopped the urgent pair run w6535's build twice (20:23Z
       // pid 53956, 21:18Z pid 58312). It falls back to the top of all it holds when none it serves is open here.
-      const top = benchTopPriority(open, servedBy(info.id, ledger));
+      // w7753: servedBy counts only requests whose sessionIds name the worker (onRequest), so its own list says the same as the ledger.
+      const top = benchTopPriority(open, servedBy(info.id, bySession.get(info.id) ?? []));
       // w1832: the scheduled nightly's worker is never cut short by the turn limits (it still waits at its own priority).
       const exempt = open.some((w) => w.source?.kind === 'nightly-run') ? 'nightly' : undefined;
       // w1969: its timed_place verdict while it holds, for this machine's guard
@@ -6826,6 +6848,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * that name the session, so one index replaces a scan of the whole ledger per worker. benchPriorities ran that scan for
    * every worker a machine ever had, for each machine each minute: 1.3 to 1.7 s blocks on 2026-10-24 (15:38 and 15:47Z).
    */
+  /** w7753: benchPrioritiesNow's workBySession of the ledger and the Store.workRev it was built at. */
+  private bySessionKept?: { rev: number; of: Map<string, WorkItem[]> };
+
   private workBySession(items: Iterable<WorkItem> = this.store.work.values()): Map<string, WorkItem[]> {
     const out = new Map<string, WorkItem[]>();
     for (const w of items) for (const id of w.sessionIds) (out.get(id) ?? out.set(id, []).get(id)!).push(w);
@@ -8034,7 +8059,9 @@ A report is for a person who asked for one, and people want very few. File one w
    */
   places(): Computer[] {
     if (this.placesPass) return (this.placesPass.places ??= this.placeAgain.withClaimsMemo(() => this.placesNow()));
-    return this.placeAgain.withClaimsMemo(() => this.placesNow());
+    // w7753: read-only, so as a pass of its own: its machines' occupants, bench priorities and holds are worked out once,
+    // not once per sandbox (the pass is dropped as it ends; nothing outlives this call).
+    return this.withPlacesOnce(() => this.places());
   }
 
   /**
@@ -8141,9 +8168,9 @@ A report is for a person who asked for one, and people want very few. File one w
       const used = st ? (st.memUsedBytes ?? st.memTotalBytes - st.memFreeBytes) : m.local ? mem.total - mem.free : undefined;
       const total = st ? st.memTotalBytes : m.local ? mem.total : undefined;
       // w7548: its workers on open FFU requests started since its last ffu slot report and holding none in it.
-      // Only those started since the report are looked up (workOf reads every request outside a placement pass).
+      // Only those started since the report are looked up, by the requests-by-worker index (w7753: workOfIndexed).
       const ffuAt = st?.ffuSlots ? Date.parse(st.ffuSlots.at) : NaN;
-      const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt && [...this.workOf(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isCargoRepo(w.repo))).map((x) => x.info)) : 0;
+      const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isCargoRepo(w.repo))).map((x) => x.info)) : 0;
       out.push({
         id: m.id,
         // w2358: not before its daemon's first report since this portal started (one every 15 s): until then a person playing

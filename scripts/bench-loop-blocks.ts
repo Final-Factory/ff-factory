@@ -308,6 +308,10 @@ time('machine event: FREE of each sandbox, one machine (memo)', () => agents.pla
 time('machine event: sandboxesFree, one machine (w6381)', () => agents.sandboxesFree(ms[0].id, ms[0].sandboxes!));
 time('5 s FREE resend: every machine (bare)', () => ms.map((m) => m.sandboxes!.map((sb) => agents.sandboxFree(m.id, sb))));
 time('5 s FREE resend: every machine (one memo, w6381)', () => agents.placeAgain.withClaimsMemo(() => ms.map((m) => agents.sandboxesFree(m.id, m.sandboxes!))));
+// w7753: places() asked outside any pass (a turn's end, start_agent, the page's machine view; within a drain's free()):
+// each agent's workOver scanned the whole ledger there (agents.ts:1616, the top own time of 2026-12-02's 1.0-2.8 s blocks).
+time('places(), outside a pass (w7753)', () => agents.places());
+time('workOver of every placed worker, outside a pass (w7753)', () => [...store.sessions.values()].filter((s) => s.machineSandbox).map((s) => (agents as unknown as { workOver(i: SessionInfo): unknown }).workOver(s)));
 time('pushBenchPriorities: every machine (bare)', () => ms.map((m) => agents.benchPriorities(m.id)));
 time('pushBenchPriorities: every machine (one pass)', () => agents.withPlacesOnce(() => agents.placeAgain.withClaimsMemo(() => ms.map((m) => agents.benchPriorities(m.id)))));
 time('describeAllSandboxes (places once only, before)', () => agents.withPlacesOnce(() => (agents as unknown as { describeAllSandboxesNow(d: boolean): string }).describeAllSandboxesNow(false)));
