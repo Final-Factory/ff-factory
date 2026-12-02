@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { ADOPT_ENV_KEYS, adoptBaseEnv, deleteFinal, namesFolder, parseDeleteAnswer, readPlainFile, realRunnerAdoptDeps, runnerAdoptHelper, taskListed, winDeleteFiles, winKillTree } from './runnerAdopt.ts';
+import { ADOPT_ENV_KEYS, adoptBaseEnv, adoptModulePath, deleteFinal, namesFolder, parseDeleteAnswer, readPlainFile, realRunnerAdoptDeps, runnerAdoptHelper, taskListed, winDeleteFiles, winKillTree } from './runnerAdopt.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { realDeps } from './unity.ts';
 import { tmpDir } from '../server/testTmp.ts';
@@ -56,11 +56,13 @@ test('windows: a timed-out installer\'s whole tree is ended by taskkill /T, and 
   const script = path.join(stage, 'install-ffu-runner.ps1');
   const pidFile = path.join(root, 'child.pid');
   const pathFile = path.join(root, 'path.txt');
+  const modFile = path.join(root, 'modules.txt');
   // the PATH it was given; then a child that holds the run's pipes as rustup-init would, then a long wait
   fs.writeFileSync(
     script,
     [
       `Set-Content -Path '${pathFile}' -Value $env:PATH`,
+      `Set-Content -Path '${modFile}' -Value $env:PSModulePath`,
       `$p = Start-Process -NoNewWindow -PassThru -FilePath ping.exe -ArgumentList '-n','600','127.0.0.1'`,
       `Set-Content -Path '${pidFile}' -Value $p.Id`,
       'Start-Sleep -Seconds 600',
@@ -84,6 +86,11 @@ test('windows: a timed-out installer\'s whole tree is ended by taskkill /T, and 
   const lc = (x: string) => x.toLowerCase();
   assert.deepEqual(given.slice(0, 4).map(lc), [path.win32.join(sys, 'System32'), sys, path.win32.join(sys, 'System32', 'Wbem'), path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0')].map(lc), given.join(';'));
   assert.ok(given.every((x) => /^[a-z]:[\\/]/i.test(x) && !x.includes('..')), given.join(';'));
+  // review of #1874: PowerShell's own modules folder, not the registry's list
+  const modules = fs.readFileSync(modFile, 'utf8').trim();
+  console.log(`the run's PSModulePath: ${modules}`);
+  assert.ok(modules.toLowerCase().split(';').includes(adoptModulePath(sys).toLowerCase()), modules);
+  assert.doesNotMatch(modules, /\\Modules\\az_/i, modules);
   const child = Number(fs.readFileSync(pidFile, 'utf8').trim());
   assert.ok(child > 0);
   let alive = true;
@@ -128,11 +135,16 @@ test('windows: a Medium stage inside a Low folder is refused, the label read on 
   fs.mkdirSync(stage, { recursive: true });
   await d.stageCheck(stage);
   const icacls = path.win32.join(sys, 'System32', 'icacls.exe');
-  execFileSync(icacls, [low, '/setintegritylevel', '(OI)(CI)low'], { stdio: 'pipe' });
-  // the stage itself explicitly Medium, as a worker cannot change: still refused, for the Low folder two above
+  // `low` alone (an inheritable label would pass down to the folders made already, and the walk would stop at the first)
+  execFileSync(icacls, [low, '/setintegritylevel', 'low'], { stdio: 'pipe' });
+  // the folders below explicitly Medium, as a worker cannot change: still refused, for the Low folder two above the stage
+  execFileSync(icacls, [path.dirname(stage), '/setintegritylevel', '(OI)(CI)medium'], { stdio: 'pipe' });
   execFileSync(icacls, [stage, '/setintegritylevel', '(OI)(CI)medium'], { stdio: 'pipe' });
   assert.match(execFileSync(icacls, [stage], { encoding: 'utf8' }), /Mandatory Label\\Medium Mandatory Level:\(OI\)\(CI\)/);
-  await assert.rejects(d.stageCheck(stage), (e: Error) => e.message.includes(`${low} is labelled Low`));
+  await assert.rejects(d.stageCheck(stage), (e: Error) => {
+    assert.ok(e.message.includes(`: ${low} is labelled Low,`), e.message);
+    return true;
+  });
 });
 
 test('windows: the adopt helper is built off the event loop, once, before an adoption stages anything (w7768 item 1)', { skip }, async (t) => {
@@ -219,15 +231,20 @@ test('windows: Windows PowerShell runs the installer\'s archive and hash steps w
     ].join('\r\n'),
   );
   const core = [path.win32.join(sys, 'System32'), sys, path.win32.join(sys, 'System32', 'Wbem'), path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0')].join(';');
-  const env = { ...adoptBaseEnv({ ...process.env, FFU_RUNNER_OUTSIDE_ROOT: '1', PSModulePath: path.join(root, 'planted') }), PATH: core, TEMP: tmp, TMP: tmp };
-  assert.ok(!Object.keys(env).some((k) => /^PSModulePath$/i.test(k)));
-  assert.ok(Object.keys(env).every((k) => ['PATH', 'TEMP', 'TMP'].includes(k) || ADOPT_ENV_KEYS.some((a) => a.toLowerCase() === k.toLowerCase())), Object.keys(env).join(','));
+  const base = adoptBaseEnv({ ...process.env, FFU_RUNNER_OUTSIDE_ROOT: '1', PSModulePath: path.join(root, 'planted') });
+  assert.ok(!Object.keys(base).some((k) => /^PSModulePath$/i.test(k)));
+  const env = { ...base, PATH: core, PSModulePath: adoptModulePath(sys), TEMP: tmp, TMP: tmp };
+  assert.ok(Object.keys(env).every((k) => ['PATH', 'PSModulePath', 'TEMP', 'TMP'].includes(k) || ADOPT_ENV_KEYS.some((a) => a.toLowerCase() === k.toLowerCase())), Object.keys(env).join(','));
+  console.log(`PSModuleAnalysisCachePath here: ${process.env.PSModuleAnalysisCachePath ?? '(none)'}`);
+  const t0 = Date.now();
   const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { timeoutMs: 120_000, env });
+  console.log(`powershell under the adopt env: ${Date.now() - t0} ms`);
   assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
   assert.match(r.stdout, /^hash [0-9A-F]{64}\r?$/m, r.stdout);
   assert.match(r.stdout, /^switch \r?$/m, 'the daemon\'s FFU_RUNNER_ switches never reach the installer');
   assert.doesNotMatch(r.stdout, /planted/i, 'nor its PSModulePath');
+  assert.doesNotMatch(r.stdout, /\\Modules\\az_/i, 'nor the registry\'s module folders');
   console.log(r.stdout.split(/\r?\n/).find((l) => l.startsWith('psmodulepath')));
 });
 

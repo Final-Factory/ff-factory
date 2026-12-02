@@ -13,6 +13,7 @@ import {
   ADOPT_SCRIPT,
   RunnerAdopt,
   adoptBaseEnv,
+  adoptModulePath,
   adoptRefusedLine,
   droppedPathLines,
   pathEntryProblem,
@@ -1226,8 +1227,31 @@ test('w7768 item 6: the installer run gets Windows\' own variables only, never t
     USERPROFILE: 'C:\\Users\\loth',
     LOCALAPPDATA: 'C:\\Users\\loth\\AppData\\Local',
   });
+  // review of #1874: the machine's own module analysis cache goes on; the run sets PSModulePath itself
+  assert.deepEqual(adoptBaseEnv({ PSModuleAnalysisCachePath: 'C:\\cache\\ModuleAnalysisCache', PSModulePath: 'D:\\low' }), { PSModuleAnalysisCachePath: 'C:\\cache\\ModuleAnalysisCache' });
+  assert.equal(adoptModulePath('C:\\Windows'), 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules');
   // nothing the installer reads as a switch is on the list
   for (const k of ADOPT_ENV_KEYS) assert.doesNotMatch(k, /^(FFU_|FF_|CARGO|RUSTUP|PATH$|TEMP$|TMP$|PSModulePath$)/i, k);
+});
+
+test('w7768 item 5: the daemon always asks the helper for its POSIX delete, never the test-only delete-old', async () => {
+  const asked: string[][] = [];
+  const del = winDeleteFiles(
+    () => 'C:\\ffw\\app\\bin\\ffrunneradopt-0123456789ab.exe',
+    async (cmd, args) => {
+      asked.push([cmd, ...args]);
+      return { code: 0, stdout: args.slice(3).map((f) => `gone ${f}\r\n`).join(''), stderr: '' };
+    },
+  );
+  assert.deepEqual(await del('V:\\ffw\\r', 'V:\\ffw\\r', ['.runner', '.credentials']), { gone: ['.runner', '.credentials'] });
+  assert.deepEqual(asked, [['C:\\ffw\\app\\bin\\ffrunneradopt-0123456789ab.exe', 'delete', 'V:\\ffw\\r', 'V:\\ffw\\r', '.runner', '.credentials']]);
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'runnerAdopt.ts'), 'utf8');
+  assert.ok(!/'delete-old'/.test(src), 'no daemon path names the fallback verb');
+  // and no file is asked of a helper that is not there
+  assert.deepEqual(await winDeleteFiles(() => undefined, async () => assert.fail('ran'))('V:\\r', 'V:\\r', ['.runner']), {
+    gone: [],
+    stopped: 'the delete helper could not be built (the daemon log says why), so nothing was deleted',
+  });
 });
 
 test('w7768 item 1: a helper that cannot be built refuses before anything is fetched, staged or written', async () => {

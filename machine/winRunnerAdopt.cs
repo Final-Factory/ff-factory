@@ -47,6 +47,11 @@ static class RunnerAdopt {
   const int ERROR_INVALID_FUNCTION = 1;
   const int ERROR_NOT_SUPPORTED = 50;
   const int ERROR_INVALID_PARAMETER = 87;
+  const int ERROR_NO_MORE_FILES = 18;
+  const uint FILE_LIST_DIRECTORY = 0x1;
+  const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+  const int FileFullDirectoryInfo = 14;
+  const int FileFullDirectoryRestartInfo = 15;
   const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
   const uint SYNCHRONIZE = 0x00100000;
   const int ProcessCommandLineInformation = 60;
@@ -73,6 +78,9 @@ static class RunnerAdopt {
 
   [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "SetFileInformationByHandle")]
   static extern bool SetFileFlagsByHandle(SafeFileHandle h, int infoClass, ref uint flags, uint size);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int infoClass, byte[] buf, uint size);
 
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
@@ -125,10 +133,41 @@ static class RunnerAdopt {
       if (!SetFileInformationByHandle(h, FileDispositionInfo, ref yes, 1)) return Error("could not be deleted");
     }
     // the old way: the name goes when the last handle closes, so it must be gone now that ours is
-    foreach (string e in Directory.EnumerateFileSystemEntries(dir)) {
-      if (string.Equals(Path.GetFileName(e), file, StringComparison.OrdinalIgnoreCase)) return "is still there after its delete (another program holds it open)";
+    return StillListed(dir, want, file);
+  }
+
+  // After the old way's delete: null once <want> no longer lists `file`. The folder is opened itself (no reparse point
+  // followed), must be a folder whose final path is <want>, and is listed on that handle (FILE_FULL_DIR_INFO), so a junction
+  // put in place of the folder, or of a folder above it, cannot answer for it (review of #1874).
+  static string StillListed(string dir, string want, string file) {
+    using (SafeFileHandle d = CreateFileW(dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero)) {
+      if (d.IsInvalid) return Error("was marked for delete, but its folder could not be opened to see it go");
+      ByHandleFileInformation info;
+      if (!GetFileInformationByHandle(d, out info)) return Error("was marked for delete, but its folder could not be looked at");
+      if ((info.Attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 || (info.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return "was marked for delete, but its folder is not a plain folder now";
+      var sb = new StringBuilder(1024);
+      uint n = GetFinalPathNameByHandleW(d, sb, (uint)sb.Capacity, 0);
+      if (n == 0 || n >= sb.Capacity) return Error("was marked for delete, but its folder's final path could not be read");
+      string real = Plain(sb.ToString());
+      if (!string.Equals(real, want, StringComparison.OrdinalIgnoreCase)) return "was marked for delete, but its folder is " + real + " now, not " + want;
+      byte[] buf = new byte[64 * 1024];
+      int cls = FileFullDirectoryRestartInfo;
+      while (true) {
+        if (!GetFileInformationByHandleEx(d, cls, buf, (uint)buf.Length)) {
+          if (Marshal.GetLastWin32Error() == ERROR_NO_MORE_FILES) return null;
+          return Error("was marked for delete, but its folder could not be listed");
+        }
+        cls = FileFullDirectoryInfo;
+        // FILE_FULL_DIR_INFO: NextEntryOffset at 0, FileNameLength (bytes) at 60, FileName (UTF-16) at 68
+        for (int off = 0; ; ) {
+          int next = BitConverter.ToInt32(buf, off);
+          int len = BitConverter.ToInt32(buf, off + 60);
+          if (string.Equals(Encoding.Unicode.GetString(buf, off + 68, len), file, StringComparison.OrdinalIgnoreCase)) return "is still there after its delete (another program holds it open)";
+          if (next == 0) break;
+          off += next;
+        }
+      }
     }
-    return null;
   }
 
   static int Delete(string[] args) {

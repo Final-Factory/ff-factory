@@ -39,7 +39,7 @@ import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { agentPythonDir, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { folderChainProblem, pickEnv, realFolderFs, runnerStageCheck, type Exec, type FolderFs } from './lowIntegrity.ts';
-import { csHelperAsync } from './csHelper.ts';
+import { csHelperAsync, type CscRun } from './csHelper.ts';
 
 /** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
 export const ADOPT_SCRIPT = {
@@ -101,13 +101,13 @@ const LISTEN_POLL_MS = 5_000;
 /** The only fields an ffu_runner_adopt message carries. */
 const MSG_FIELDS = new Set(['type', 'id', 'name', 'why', 'githubToken']);
 
-/** Why an ffu_runner_adopt message is refused, or undefined: a runner name, who asked, and the vault's token, nothing else. */
 /** The daemon log's line for a refused ffu_runner_adopt message (w7768 item 2): the text names the caller's keys, so logSafe. */
 export const adoptRefusedLine = (text: string) => logSafe(`runner adopt: refused: ${text}`);
 
+/** Why an ffu_runner_adopt message is refused, or undefined: a runner name, who asked, and the vault's token, nothing else. */
 export function runnerAdoptMsgProblem(msg: Record<string, unknown>): string | undefined {
   const extra = Object.keys(msg).filter((k) => !MSG_FIELDS.has(k));
-  if (extra.length) return `ffu_runner_adopt takes no ${extra.slice(0, 4).join(', ')}: only the runner's name; its folder, script and settings are the daemon's own`;
+  if (extra.length) return `ffu_runner_adopt takes no ${extra.slice(0, 4).map((k) => k.slice(0, 60)).join(', ')}: only the runner's name; its folder, script and settings are the daemon's own`;
   if (typeof msg.name !== 'string' || !ADOPT_NAME.test(msg.name)) return 'ffu_runner_adopt: name is an ffu runner\'s name (ffu-[a-z0-9-]+)';
   if (msg.why !== undefined && (typeof msg.why !== 'string' || msg.why.length > 300)) return 'ffu_runner_adopt: why is a short text';
   if (msg.githubToken !== undefined && typeof msg.githubToken !== 'string') return 'ffu_runner_adopt: githubToken is a string';
@@ -366,14 +366,6 @@ export function lastEnvValue(envText: string, key: string): string | undefined {
 }
 
 /**
- * The installer's PATH (w7725): Windows' own folders and Git for Windows first, then each folder of the daemon's PATH that
- * is drive-rooted, has no `..`, and `keep` passes (keepPathEntry: it exists and icacls does not read it labelled below
- * Medium, so no Low agent can plant a program there that the Medium installer, or the runner whose .path copies this PATH,
- * would run); repeats and the
- * rest are left out, and named. The daemon's own PATH stays the tail so the runner's jobs find what they did before
- * (python, gh, node, cmake).
- */
-/**
  * adoptPath's `problem` on Windows: why the PATH entry `dir` is left out, or undefined to keep it. It must be a folder, and
  * it and every folder above it up to the drive root no link (the entry itself may be one) and read by icacls as neither Low
  * nor Untrusted; when the entry is a link or junction, its target's real path and every folder above that are checked the
@@ -388,6 +380,14 @@ export async function keepPathEntry(dir: string, exec: Exec, fsx: FolderFs = rea
   return (await pathEntryProblem(dir, exec, fsx, cache)) === undefined;
 }
 
+/**
+ * The installer's PATH (w7725): Windows' own folders and Git for Windows first, then each folder of the daemon's PATH that
+ * is drive-rooted, has no `..`, quote or `%`, and that `problem` passes (pathEntryProblem: it exists and neither it nor a
+ * folder above it is a link or labelled below Medium, so no Low agent can plant a program there that the Medium installer,
+ * or the runner whose .path copies this PATH, would run). The rest are left out, each in `dropped` with why (w7768 item 4);
+ * a repeat of a folder already on it is skipped, since that folder is there once. The daemon's own PATH stays the tail so
+ * the runner's jobs find what they did before (python, gh, node, cmake).
+ */
 export async function adoptPath(o: {
   sys: string;
   programFiles: string;
@@ -434,8 +434,10 @@ export async function adoptPath(o: {
  * deny-list: the pinned installer reads FFU_RUNNER_OUTSIDE_ROOT, FFU_RUNNER_GROUP and other switches from its environment,
  * and rustup reads RUSTUP_DIST_SERVER, which a deny-list of secret-looking names passes through from whatever the daemon
  * was started with. PATH is adoptPath's; TEMP, TMP and the FFU_RUNNER_ switches are the run's own (RunnerAdopt.install);
- * PSModulePath is left out, so Windows PowerShell loads only its own modules (Expand-Archive and Get-FileHash are in
- * $PSHOME\Modules, runnerAdoptWin.test.ts).
+ * PSModulePath is not passed on: the run sets it to Windows PowerShell's own modules folder (adoptModulePath; with none,
+ * powershell.exe would build it from the registry, with every folder a program installed modules into, review of #1874).
+ * PSModuleAnalysisCachePath is passed on: where the machine keeps PowerShell's module analysis cache; without it the first
+ * command looked up re-reads every module (20 s and more on GitHub's Windows image, which presets it; runnerAdoptWin.test.ts).
  */
 export const ADOPT_ENV_KEYS = [
   'SystemRoot', 'windir', 'SystemDrive', 'ComSpec', 'PATHEXT', 'OS',
@@ -443,6 +445,7 @@ export const ADOPT_ENV_KEYS = [
   'ProgramData', 'ALLUSERSPROFILE', 'PUBLIC', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
   'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432',
   'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER', 'PROCESSOR_LEVEL', 'PROCESSOR_REVISION',
+  'PSModuleAnalysisCachePath',
 ];
 
 /** The installer run's environment before adoptPath's PATH and the run's own values are added: ADOPT_ENV_KEYS of `env`. */
@@ -933,9 +936,23 @@ export class RunnerAdopt {
  * machine/winRunnerAdopt.cs's exe, built by csHelperAsync into <appDir>\bin (undefined, after a log line, when it cannot
  * be): csc runs as a child the daemon awaits, so its up to 120 s never holds the daemon's event loop (w7768 item 1).
  */
+/** PSModulePath for the installer run: Windows PowerShell's own modules (Expand-Archive, Get-FileHash), no other folder. */
+export const adoptModulePath = (sys: string) => path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
+
+/**
+ * Builds machine/winRunnerAdopt.cs (csHelperAsync), csc started through server/proc.ts's run, so from the spawn thread
+ * (w6077: a start was measured at up to 35.5 s on BEAST) and awaited (review of #1874). csHelper.ts itself imports only
+ * Node's own modules, for the elevated step's copy of it.
+ */
 export function runnerAdoptHelper(appDir: string, log: (line: string) => void): Promise<string | undefined> {
-  return csHelperAsync(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log);
+  return csHelperAsync(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log, undefined, undefined, cscOffThread);
 }
+
+/** csHelperAsync's runner over proc.ts's run: csc started off the event loop thread, its answer awaited. */
+export const cscOffThread: CscRun = async (csc, args, o) => {
+  const r = await runAsync(csc, args, { cwd: o.cwd, timeoutMs: o.timeoutMs, ...(o.env ? { env: o.env } : {}) });
+  return { status: r.code, out: r.stderr || r.stdout };
+};
 
 /**
  * What winRunnerAdopt.cs's delete answered for `files`, in order: each "gone <file>" line, then a "stopped <file>: <why>" line if
@@ -960,16 +977,18 @@ export function parseDeleteAnswer(r: { code: number | null; stdout: string; stde
 }
 
 /**
- * The Windows daemon's deleteFiles (w7725): machine/winRunnerAdopt.cs's delete, built by csHelper, opens each
- * file once with DELETE and no reparse-point following, checks on that handle that it is a plain file with one link whose
- * final path is `want`'s, and deletes through the same handle. Nothing is deleted when the helper cannot be built.
+ * The Windows daemon's deleteFiles (w7725): machine/winRunnerAdopt.cs's delete (always that verb; `delete-old` is the
+ * helper's test of its fallback), built by runnerAdoptHelper, opens each file once with DELETE and no reparse-point
+ * following, checks on that handle that it is a plain file with one link whose final path is `want`'s, and deletes through
+ * the same handle with POSIX semantics, or the old way and then a listing of the folder by handle (w7768 item 5). Nothing is
+ * deleted when the helper cannot be built. `run` is the helper's runner (tests give a fake).
  */
-export function winDeleteFiles(build: () => Promise<string | undefined> | string | undefined) {
+export function winDeleteFiles(build: () => Promise<string | undefined> | string | undefined, run: typeof runAsync = runAsync) {
   return async (dir: string, want: string, files: string[]): Promise<{ gone: string[]; stopped?: string }> => {
     if (files.length === 0) return { gone: [] };
     const exe = await build();
     if (!exe) return { gone: [], stopped: 'the delete helper could not be built (the daemon log says why), so nothing was deleted' };
-    return parseDeleteAnswer(await runAsync(exe, ['delete', dir, want, ...files], { timeoutMs: 60_000 }), files);
+    return parseDeleteAnswer(await run(exe, ['delete', dir, want, ...files], { timeoutMs: 60_000 }), files);
   };
 }
 
@@ -1058,7 +1077,7 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
             signal,
             // a backstop that always answers (execFile's timeout destroys the pipes), well after runKillingTree's own timeout
             timeoutMs: timeoutMs + 5 * 60_000,
-            env: { ...base, PATH: p.value, ...env },
+            env: { ...base, PATH: p.value, PSModulePath: adoptModulePath(sys), ...env },
             probe: 'runner-adopt',
           });
           return { code: r.code, out: `${r.stdout}\n${r.stderr}` };

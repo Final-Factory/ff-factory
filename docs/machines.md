@@ -868,9 +868,14 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     PATH, TEMP and TMP. Not `steamEnv`, the deny-list the daemon starts Steam with: a deny-list passes what it does not
     name, and the daemon's environment can hold `FFU_RUNNER_OUTSIDE_ROOT` and `FFU_RUNNER_GROUP` (the installer's own
     switches), `RUSTUP_DIST_SERVER` (where rustup-init downloads the toolchain from) and `PSModulePath` (where
-    PowerShell loads `Compress-Archive` and `Get-FileHash` from). Windows PowerShell finds its own modules without one.
+    PowerShell loads `Compress-Archive` and `Get-FileHash` from). `PSModulePath` is set to Windows PowerShell's own
+    `System32\WindowsPowerShell\v1.0\Modules` (`adoptModulePath`): with none, powershell.exe builds it from the registry,
+    with every folder a program put modules in (review of #1874). `PSModuleAnalysisCachePath` is passed on: without the
+    machine's own cache the first command the run looks up re-reads every module, which took over 20 s on GitHub's Windows
+    image and let the 15 s kill test time out before the script's first line (measured, #1874's first Windows run).
   - The helper (`machine/winRunnerAdopt.cs`, below) is built first, by `csHelperAsync`: csc runs as a child process the
-    daemon awaits, so its up to 120 s no longer hold the daemon's event loop (w7768; it was `spawnSync`). A helper that
+    daemon awaits, started from the spawn thread (`server/proc.ts` run, w6077), so its up to 120 s no longer hold the
+    daemon's event loop (w7768; it was `spawnSync`). A helper that
     cannot be built refuses the adoption before anything is fetched, staged or written, and the daemon log says why.
   - A refused ask's log line (`runner adopt: refused: ...`) goes through logSafe, so a message key with a line break in
     it cannot forge a second line (w7768, `adoptRefusedLine`).
@@ -922,7 +927,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   take the delete back. Where the volume answers that it has no POSIX delete (error 1, 50 or 87), the handle is marked
   for delete the old way (`FileDispositionInfo`) and, once it is closed, the file must be gone from the folder's
   listing, else the deletes stop there ("is still there after its delete (another program holds it open)"): the old way
-  leaves the name until the last handle closes. Worker roots on Windows are ReFS Dev Drives (`dev-drive.yml`), so which
+  leaves the name until the last handle closes. That listing is read on a handle to the folder itself (no reparse point
+  followed, a folder whose final path is the one checked), so a junction swapped in for the folder cannot answer for it. Worker roots on Windows are ReFS Dev Drives (`dev-drive.yml`), so which
   of the two runs there is not measured (the Windows CI test measures the POSIX delete on its runner's temp volume); the
   answer is correct either way. A
   junction put in place of the folder, or a link in place of a file, stops the deletes there, and the answer names
