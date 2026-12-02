@@ -472,7 +472,7 @@ test('w7646: a daemon still starting (its log grows) is waited for and never res
     started.at = t;
   };
   const r = await runJob(job(), m.deps);
-  assert.equal(r.rollback, 'ok', r.note);
+  assert.equal(r.rollback, 'ok', r.note ?? '');
   assert.ok(!m.steps.includes('restart'), `never restarted: ${m.steps.join(', ')}`);
   assert.ok(busyCalls > 0);
   assert.ok(PUT_BACK.busyMs >= 30 * 60_000, 'longer than the 26 minutes measured');
@@ -499,7 +499,7 @@ test('w7646: a settings update (the same commit before and after) puts no code b
 
 test('w7646: daemonLogWatch: busy while the log was written lately or changes between looks; not when it is still or gone', async () => {
   const { daemonLogWatch, DAEMON_BUSY_MS } = await import('./codeHeal.ts');
-  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'w7646-log-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7646-log-'));
   const log = path.join(dir, 'daemon.log');
   let t = Date.now();
   const busy = daemonLogWatch(log, () => t);
