@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { run } from './proc.ts';
-import { endSpawnThreadForTest, spawnThreadOn, useSpawnThread } from './spawnThread.ts';
+import { endSpawnThreadForTest, execFileOffThread, spawnThreadOn, useSpawnThread } from './spawnThread.ts';
 
 const node = process.execPath;
 const both = async <T>(f: () => Promise<T>): Promise<[T, T]> => {
@@ -137,5 +137,82 @@ test('w6077: a thread that keeps dying is given up: programs start on the callin
     assert.equal(r.stdout, 'direct');
   } finally {
     useSpawnThread(false);
+  }
+});
+
+test('review w7786 5: a detached start keeps execFile\'s timeout, maxBuffer and abort', { skip: process.platform === 'win32' }, async () => {
+  type R = { err: (Error & { code?: unknown; killed?: boolean; name?: string }) | null; stdout: string; ms: number };
+  const run = (args: string[], o: { timeout?: number; maxBuffer?: number; signal?: AbortSignal }) =>
+    new Promise<R>((resolve) => {
+      const t0 = Date.now();
+      execFileOffThread(node, args, { detached: true, ...o }, (err, stdout) => resolve({ err: err as R['err'], stdout, ms: Date.now() - t0 }));
+    });
+  const wait = ['-e', 'setTimeout(() => {}, 60000)'];
+  const [tOff, tOn] = await both(() => run(wait, { timeout: 300 }));
+  for (const r of [tOff, tOn]) {
+    assert.equal(r.err?.killed, true, 'the timeout ended it');
+    assert.ok(r.ms < 20_000);
+  }
+  const [bOff, bOn] = await both(() => run(['-e', "process.stdout.write('x'.repeat(5000)); setTimeout(() => {}, 60000)"], { maxBuffer: 100 }));
+  for (const r of [bOff, bOn]) assert.equal(r.err?.code, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+  // An abort on the calling thread (spawn's own signal) and on the spawn thread (a message).
+  for (const thread of [false, true]) {
+    useSpawnThread(thread, () => {});
+    try {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 200);
+      const r = await run(wait, { signal: ac.signal });
+      assert.ok(r.err, `thread ${thread}: aborted`);
+      assert.ok(r.ms < 20_000);
+    } finally {
+      useSpawnThread(false);
+    }
+  }
+});
+
+test('w5616: a detached start answers as execFile does and leads a process group, so a group kill takes what it started', { skip: process.platform === 'win32' }, async () => {
+  const start = (args: string[], env?: NodeJS.ProcessEnv) =>
+    new Promise<{ code: unknown; stdout: string; stderr: string; pid?: number }>((resolve) => {
+      let pid: number | undefined;
+      execFileOffThread(node, args, { detached: true, env: env ?? process.env, onPid: (p) => (pid = p) }, (err, stdout, stderr) =>
+        resolve({ code: err ? (err as { code?: unknown }).code : 0, stdout, stderr, pid }),
+      );
+    });
+  const [off, on] = await both(() => start(['-e', "process.stdout.write(process.env.W5616 + ''); process.stderr.write('err'); process.exit(3)"], { ...process.env, W5616: 'yes' }));
+  for (const r of [off, on]) {
+    assert.equal(r.code, 3);
+    assert.equal(r.stdout, 'yes');
+    assert.equal(r.stderr, 'err');
+    assert.ok(r.pid);
+  }
+  // The group: a program that starts a grandchild and waits; a kill of the group ends both (execFile would leave the grandchild).
+  const tree = "const k = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' }); process.stdout.write(String(k.pid)); setTimeout(() => {}, 60000)";
+  for (const thread of [false, true]) {
+    useSpawnThread(thread, () => {});
+    try {
+      let leader = 0;
+      const answer = new Promise<string>((resolve) =>
+        execFileOffThread(node, ['-e', tree], { detached: true, onPid: (p) => (leader = p) }, (_e, stdout) => resolve(stdout)),
+      );
+      const until = Date.now() + 10_000;
+      while (!leader && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 500));
+      process.kill(-leader, 'SIGKILL');
+      const kid = Number(await answer);
+      assert.ok(kid > 0, `thread ${thread}: the grandchild's pid came back`);
+      let alive = true;
+      for (let i = 0; i < 50 && alive; i++) {
+        try {
+          process.kill(kid, 0);
+          await new Promise((r) => setTimeout(r, 100));
+        } catch {
+          alive = false;
+        }
+      }
+      if (alive) process.kill(kid, 'SIGKILL');
+      assert.equal(alive, false, `thread ${thread}: the grandchild died with its group`);
+    } finally {
+      useSpawnThread(false);
+    }
   }
 });

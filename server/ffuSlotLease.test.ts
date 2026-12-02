@@ -10,7 +10,11 @@ import {
   FFU_BROKER_MAX_WAIT_MIN,
   FFU_BROKER_SLACK_MS,
   FFU_SLOT_RPC_OWNED,
+  FFU_BROKER_LOCK_BUSY,
+  abortableSleep,
+  killProcessTree,
   brokeredDeadlineMs,
+  brokeredTake,
   ffuSlotRpcHandler,
   whereCargoHome,
   FFU_SLOT_LEASE_VAR,
@@ -337,8 +341,8 @@ test("w5616: under the lease the warn watch skips each slot's own folder in ffu-
 // ---------------------------------------------------------------- review w7747 of #1855 (findings A to E)
 
 /** The daemon's ffu/slot handler with recording fakes around it. */
-function handlerProbe(o: { leaseOn?: boolean; run?: Parameters<typeof ffuSlotRpcHandler>[0]['run']; seed?: (id: string) => Promise<string> } = {}) {
-  const seen = { folders: [] as string[][], seeded: [] as string[], logs: [] as string[], runs: [] as { argv: string[]; session: string; timeoutMs?: number; signal?: AbortSignal }[] };
+function handlerProbe(o: { leaseOn?: boolean; run?: Parameters<typeof ffuSlotRpcHandler>[0]['run']; seed?: (id: string) => Promise<string>; sleep?: (ms: number, signal?: AbortSignal) => Promise<void>; heldSlots?: (session: string) => string[] } = {}) {
+  const seen = { folders: [] as string[][], seeded: [] as string[], logs: [] as string[], runs: [] as { argv: string[]; session: string; timeoutMs?: number }[] };
   const h = ffuSlotRpcHandler({
     root: path.resolve('/w'),
     leaseOn: () => o.leaseOn ?? true,
@@ -347,10 +351,13 @@ function handlerProbe(o: { leaseOn?: boolean; run?: Parameters<typeof ffuSlotRpc
     sharedWrite: (f, folders) => (seen.folders.push(folders), f()),
     seed: o.seed ?? (async (id) => (seen.seeded.push(id), `seeded ${id}`)),
     log: (l) => void seen.logs.push(l),
+    waiterSince: () => undefined,
+    ...(o.sleep ? { sleep: o.sleep } : {}),
+    ...(o.heldSlots ? { heldSlots: o.heldSlots } : {}),
     run:
       o.run ??
       (async (r) => {
-        seen.runs.push({ argv: r.argv, session: r.session, timeoutMs: r.timeoutMs, signal: r.signal });
+        seen.runs.push({ argv: r.argv, session: r.session, timeoutMs: r.timeoutMs });
         return { code: 0, ...(r.argv[0] === 'take' ? { slot: 'slot3' } : {}), say: 'ok\n' };
       }),
   });
@@ -367,9 +374,9 @@ test('review w7747 E: the daemon handler answers 409 while the lease is off (bef
   assert.equal(p.seen.runs.length, 0, 'nothing ran for a refused call');
   const out = await p.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'take', branch: 'feat', wait: 5 });
   assert.deepEqual(out, { code: 0, slot: 'slot3', say: 'ok\n' });
-  assert.deepEqual(p.seen.runs[0].argv, ['take', '--branch', 'feat', '--wait', '5']);
+  assert.deepEqual(p.seen.runs[0].argv, ['take', '--branch', 'feat'], 'the daemon waits between one-try runs (review w7766 2)');
   assert.equal(p.seen.runs[0].session, 'aaaa1111');
-  assert.equal(p.seen.runs[0].timeoutMs, brokeredDeadlineMs(5), 'the run is killed when the worker stops waiting');
+  assert.equal(p.seen.runs[0].timeoutMs, FFU_BROKER_SLACK_MS, 'one run is killed past the slack, never the wait');
   assert.deepEqual(p.seen.seeded, ['slot3']);
   assert.deepEqual(p.seen.folders[0], FFU_SLOT_RPC_OWNED.map((n) => path.join(path.resolve('/w'), 'ffu-sandboxes', n)));
   await p.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'release' });
@@ -409,42 +416,184 @@ test('review w7747 C: a fallback under the lease runs with the machine CARGO_HOM
   assert.equal(whereCargoHome({ ...d, lease: false }, { id: 'slot1', cargoHome: slotHome }), d.cargoHome, 'off: the machine home, as before');
 });
 
-test('review w7747 A: a caller that hangs up stops the daemon run, and a run past its deadline is killed', async (t) => {
+test('review w7747 A, w7766 2: a caller that hangs up while the daemon waits ends the waiting at once, with nothing taken', async (t) => {
   const dir = tmp(t, 'rvA');
   const key = loadRpcKey(path.join(dir, 'secrets', 'daemon-rpc.key'));
   let ended: (() => void) | undefined;
   const done = new Promise<void>((r) => (ended = r));
-  let got: { signal?: AbortSignal; timeoutMs?: number } = {};
-  const { h } = handlerProbe({
-    run: async (o) => {
-      got = { signal: o.signal, timeoutMs: o.timeoutMs };
-      await new Promise((r) => o.signal?.addEventListener('abort', r));
+  // Every look finds no slot; the real abortableSleep (30 s between looks) is what the hang-up must cut short.
+  const p = handlerProbe({ run: async (r) => (p.seen.runs.push({ argv: r.argv, session: r.session }), { code: 4, say: 'ffu-slot: all 2 ffu slots are held. Wait for one: x\n' }) });
+  const h: typeof p.h = async (c, b, signal) => {
+    try {
+      return await p.h(c, b, signal);
+    } finally {
       ended?.();
-      return { code: 3, say: '' };
-    },
-  });
+    }
+  };
   const rpc = new DaemonRpc({ key, infoFile: path.join(dir, 'rpc.json'), handlers: { 'ffu/slot': h } });
   await rpc.start();
   t.after(() => rpc.close());
   const env = { [RPC_ENV]: path.join(dir, 'rpc.json'), [TOKEN_ENV]: makeToken(key, { session: 'aaaa1111', sandbox: 'slot2' }) };
-  await assert.rejects(rpcCallLong('ffu/slot', { cmd: 'take', wait: 1 }, env, 150), RpcTimedOut);
-  await Promise.race([done, new Promise((_, no) => setTimeout(() => no(new Error('the run was never told the caller left')), 3_000))]);
-  assert.equal(got.signal?.aborted, true);
-  assert.equal(got.timeoutMs, brokeredDeadlineMs(1));
+  await assert.rejects(rpcCallLong('ffu/slot', { cmd: 'take', wait: 10 }, env, 150), RpcTimedOut);
+  await Promise.race([done, new Promise((_, no) => setTimeout(() => no(new Error('the waiting went on after the caller left')), 3_000))]);
+  assert.equal(p.seen.runs.length, 1, 'no look after the hang-up');
+  assert.equal(p.seen.folders.length, 1, 'marked as the daemon\'s only while a run ran');
+  assert.match(p.seen.logs.join('\n'), /exit 4 \(the caller hung up\)/);
+});
 
-  // The real run: a child that would wait for ever is killed by the abort, and by its time limit.
-  const script = path.join(dir, 'forever.mjs');
-  fs.writeFileSync(script, 'process.stderr.write("ffu-slot: waiting\\n"); setTimeout(() => {}, 90_000);\n');
+test('review w7747 A, w7766 1: a take that finishes after its caller hung up gives its slot back; it is never killed inside the lock', async () => {
   const ac = new AbortController();
-  setTimeout(() => ac.abort(), 300);
-  const t0 = Date.now();
-  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take', '--wait', '9'], script, signal: ac.signal });
-  assert.equal(a.code, 3);
-  assert.match(a.say, /hung up/);
-  const b = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, timeoutMs: 300 });
+  const p = handlerProbe({
+    run: async (r) => {
+      p.seen.runs.push({ argv: r.argv, session: r.session });
+      if (r.argv[0] === 'release') return { code: 0, say: 'ffu-slot: released slot3\n' };
+      ac.abort(); // the caller leaves while this take fetches and checks out
+      await new Promise((ok) => setTimeout(ok, 20));
+      return { code: 0, slot: 'slot3', say: '' };
+    },
+  });
+  const out = (await p.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'take', wait: 5 }, ac.signal)) as { code: number; slot?: string; say: string };
+  // Review w7786 1: that slot alone; a plain release would give back every slot the session holds.
+  assert.deepEqual(p.seen.runs.map((r) => r.argv), [['take'], ['release', '--slot', 'slot3']]);
+  assert.equal(out.code, 3);
+  assert.equal(out.slot, undefined);
+  assert.match(out.say, /hung up; slot3 is given back/);
+  assert.deepEqual(p.seen.seeded, [], 'a slot given back is not seeded');
+  // A slot the session held before the look (take keeps the one held on that branch) is not given back.
+  const ac2 = new AbortController();
+  const q = handlerProbe({
+    heldSlots: (s) => (s === 'aaaa1111' ? ['slot1', 'slot3'] : []),
+    run: async (r) => {
+      q.seen.runs.push({ argv: r.argv, session: r.session });
+      ac2.abort();
+      return { code: 0, slot: 'slot3', say: '' };
+    },
+  });
+  const kept = (await q.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'take', branch: 'x', wait: 5 }, ac2.signal)) as { code: number; slot?: string; say: string };
+  assert.deepEqual(q.seen.runs.map((r) => r.argv[0]), ['take'], 'nothing released');
+  assert.equal(kept.code, 0);
+  assert.equal(kept.slot, 'slot3');
+  assert.match(kept.say, /slot3 stays its own/);
+});
+
+test('review w7786 2: a busy lock\'s 5 reaches no worker, for a release and a sweep too', async () => {
+  const p = handlerProbe({ run: async (r) => (p.seen.runs.push({ argv: r.argv, session: r.session }), { code: FFU_BROKER_LOCK_BUSY, say: 'ffu-slot: lock held\n' }) });
+  for (const cmd of ['release', 'sweep', 'take'])
+    assert.equal(((await p.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd })) as { code: number }).code, 3, cmd);
+  assert.match(p.seen.logs.join('\n'), /release for aaaa1111 in slot2: exit 3/);
+});
+
+test('review w7786 3: what a look between the first and the last says besides its refusal is said, once', async () => {
+  let now = 1_000_000;
+  const refusal = (n: number) => `ffu-slot: all 2 ffu slots are held (slot1: busy ${n} min). Wait for one: ffu-slot take --wait\n`;
+  const rescue = 'ffu-slot: your slot2 went to another worker; your work is on branch rescue/aaaa1111-x\n';
+  const says = [refusal(1), refusal(2), rescue + refusal(3), rescue + refusal(4), 'ffu-slot: took slot2\n'];
+  const a = await brokeredTake({
+    argv: ['take'],
+    waitMin: 10,
+    once: async () => {
+      const say = says.shift() ?? '';
+      return { code: says.length ? 4 : 0, ...(says.length ? {} : { slot: 'slot2' }), say };
+    },
+    release: async () => ({ code: 0, say: '' }),
+    sleep: async (ms: number) => void (now += ms),
+    now: () => now,
+  });
+  assert.equal(a.code, 0);
+  assert.equal(a.say.match(/rescue\/aaaa1111-x/g)?.length, 1, a.say);
+  assert.equal(a.say.match(/Wait for one|busy [234] min/g), null, 'the refusals of the looks after the first are not repeated');
+  assert.match(a.say, /took slot2/);
+});
+
+test('review w7786 4: on Windows the run is ended with taskkill /T /F by full path, the tree and not the pid alone', async () => {
+  const calls: { cmd: string; args: string[] }[] = [];
+  await killProcessTree(4242, 'win32', ((cmd: string, args: string[], _o: unknown, cb: (e: null, a: string, b: string) => void) => {
+    calls.push({ cmd, args });
+    cb(null, '', '');
+  }) as never);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].cmd, /System32[\\/]taskkill\.exe$/);
+  assert.deepEqual(calls[0].args, ['/PID', '4242', '/T', '/F']);
+});
+
+test('review w7786 6: a run that ends 0 just as its limit fires answers its slot, not 3', async (t) => {
+  const dir = tmp(t, 'rv6');
+  const script = path.join(dir, 'late.mjs');
+  fs.writeFileSync(script, `setTimeout(() => { process.stdout.write("export FFU_SLOT='slot2'\\n"); process.exit(0); }, 400);\n`);
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, timeoutMs: 50, killTree: async () => undefined });
+  assert.equal(a.code, 0, a.say);
+  assert.equal(a.slot, 'slot2');
+  assert.doesNotMatch(a.say, /limit/);
+});
+
+test('w7766 2: brokeredTake looks every 30 s within the wait, keeps a busy lock waiting, says the wait and the move once, and ends at the wait', async () => {
+  let now = 1_000_000;
+  const codes = [4, FFU_BROKER_LOCK_BUSY, 4, 0];
+  const looks: string[][] = [];
+  const sleeps: number[] = [];
+  const once = async (argv: string[]) => {
+    looks.push(argv);
+    const code = codes.shift() ?? 4;
+    return { code, ...(code === 0 ? { slot: 'slot2' } : {}), say: code === 4 ? 'ffu-slot: all 2 ffu slots are held (slot1: busy). Wait for one: ffu-slot take --wait\n' : code ? 'ffu-slot: lock held\n' : '' };
+  };
+  const base = { argv: ['take'], once, release: async (_slot: string) => ({ code: 0, say: '' }), sleep: async (ms: number) => void (sleeps.push(ms), (now += ms)), now: () => now };
+  const a = await brokeredTake({ ...base, waitMin: 5, since: () => new Date(now - 60 * 60_000).toISOString() });
+  assert.deepEqual(a.slot, 'slot2');
+  assert.equal(a.code, 0);
+  assert.equal(looks.length, 4);
+  assert.deepEqual(sleeps, [30_000, 30_000, 30_000]);
+  assert.equal(a.say.match(/waiting up to 5 min for one \(all 2 ffu slots are held \(slot1: busy\)\)/g)?.length, 1, a.say);
+  assert.equal(a.say.match(/move you to a computer/g)?.length, 1);
+  // The wait's end: no look that could not finish within it; a busy lock at the end is the CLI's 3.
+  codes.push(...Array(20).fill(FFU_BROKER_LOCK_BUSY));
+  looks.length = 0;
+  const b = await brokeredTake({ ...base, waitMin: 2 });
   assert.equal(b.code, 3);
-  assert.match(b.say, /limit/);
-  assert.ok(Date.now() - t0 < 20_000, 'both ended long before the child would have');
+  assert.equal(looks.length, 5, '0 to 120 s, as takeSlotWaiting: the next would pass 2 min');
+  // No wait: one look.
+  looks.length = 0;
+  codes.length = 0;
+  assert.equal((await brokeredTake({ ...base, waitMin: 0 })).code, 4);
+  assert.equal(looks.length, 1);
+  // abortableSleep ends at once on an abort.
+  const ac = new AbortController();
+  const t0 = Date.now();
+  setTimeout(() => ac.abort(), 30);
+  await abortableSleep(60_000, ac.signal);
+  assert.ok(Date.now() - t0 < 5_000);
+});
+
+test('review w7766 1: a run past its limit is killed with what it started (a git it runs would otherwise outlive it)', async (t) => {
+  const dir = tmp(t, 'rvK');
+  const kidFile = path.join(dir, 'kid.pid');
+  const script = path.join(dir, 'tree.mjs');
+  // A run that starts a child of its own (as ffu-slot starts git) and waits.
+  fs.writeFileSync(script, `import { spawn } from 'node:child_process'; import fs from 'node:fs';\nconst k = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 90_000)'], { stdio: 'ignore' });\nfs.writeFileSync(${JSON.stringify(kidFile)}, String(k.pid));\nprocess.stderr.write('ffu-slot: fetching\\n');\nsetTimeout(() => {}, 90_000);\n`);
+  const t0 = Date.now();
+  let kid = 0;
+  t.after(() => {
+    try {
+      if (kid) process.kill(kid, 'SIGKILL');
+    } catch {
+      // gone, as it should be
+    }
+  });
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, timeoutMs: 1_500 });
+  kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  assert.equal(a.code, 3);
+  assert.match(a.say, /limit, with what it started/);
+  assert.ok(Date.now() - t0 < 20_000, 'ended long before the run would have');
+  const alive = () => {
+    try {
+      process.kill(kid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const until = Date.now() + 10_000;
+  while (alive() && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(alive(), false, 'the run\'s own child went with it');
 });
 
 test('review w7747 D: rpcCallLong reads an answer with no JSON, or one that breaks off, as asked (no fallback) and leaves no timer behind', async (t) => {
@@ -462,7 +611,11 @@ test('review w7747 D: rpcCallLong reads an answer with no JSON, or one that brea
   t.after(() => server.close());
   fs.writeFileSync(path.join(dir, 'rpc.json'), JSON.stringify({ v: 1, port: (server.address() as { port: number }).port }));
   const env = { [RPC_ENV]: path.join(dir, 'rpc.json'), [TOKEN_ENV]: 't' };
-  // An hour's timer each: a timer left armed would keep this file's process alive past the run's own timeout.
-  await assert.rejects(rpcCallLong('ffu/nojson', {}, env, 3_600_000), RpcTimedOut);
-  await assert.rejects(rpcCallLong('ffu/broken', {}, env, 3_600_000), RpcTimedOut);
+  // Two minutes each, far past this test's run; review w7766 3: one left armed is counted here, so the test fails at once and the file ends within 2 min instead of hanging.
+  const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  const before = timers();
+  await assert.rejects(rpcCallLong('ffu/nojson', {}, env, 120_000), RpcTimedOut);
+  await assert.rejects(rpcCallLong('ffu/broken', {}, env, 120_000), RpcTimedOut);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(timers(), before, 'no timer left armed');
 });
