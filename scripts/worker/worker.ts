@@ -1197,7 +1197,11 @@ try {
   foreach ($p in $all) {
     # Only a supervisor's own form is shown (w6669's review): any other command line may carry a person's secret.
     $c = ([string]$p.CommandLine) -replace '\\s+', ' '
-    $shown = if (-not $c) { '(command line not readable)' } elseif ($c -match '(?i)-File "([A-Za-z]:\\\\[^"]*\\\\run-daemon\\.ps1)"\\s*$') { "a supervisor running $($Matches[1])" } elseif ($c.IndexOf($s, [StringComparison]::OrdinalIgnoreCase) -ge 0) { '(another command line naming the supervisor, not shown)' } else { '(another command line, not shown)' }
+    $at = $c.IndexOf($s, [StringComparison]::OrdinalIgnoreCase)
+    $shown = if (-not $c) { '(command line not readable)' } elseif ($c -match '(?i)-File "([A-Za-z]:\\\\[^"]*\\\\run-daemon\\.ps1)"\\s*$') { "a supervisor running $($Matches[1])" } elseif ($at -ge 0 -and $c.TrimEnd().TrimEnd('"').EndsWith($s, [StringComparison]::OrdinalIgnoreCase)) { "a supervisor running $s" } elseif ($at -ge 0) {
+      # w7695: only its shape, never its text: whether -File names it and how many characters follow the path.
+      "(a command line naming the supervisor $(if ($c.Substring(0, $at) -match '(?i)-File\\s+"?$') { 'after -File' } else { 'not after -File' }), $($c.Length - $at - $s.Length) characters after it, not shown)"
+    } else { '(another command line, not shown)' }
     "seen=pid $($p.ProcessId) (parent $($p.ParentProcessId)): $shown"
   }
 } catch { "running=0"; "cimError=$($_.Exception.Message -replace '\\s+', ' ')" }
