@@ -218,7 +218,7 @@ test('w7745 (w7783 review 2): runnerPlace and workerIntegrityLockGameData lowere
 });
 
 const fresh = (file: string, flags: Record<string, unknown> = {}) =>
-  machineStandardBefore({ writeLock: true }, {}, flags, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted }, fresh: true });
+  machineStandardBefore({ writeLock: true }, {}, flags, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted }, fresh: true, install: { mode: undefined } });
 const textOf = (file: string) => (readMachineConfigFile(file) as { text: string }).text;
 
 test('w7745 (w7785 review 1): a fresh install over a file that says machineStandard warn turns nothing on and leaves the file as it is', async () => {
@@ -369,8 +369,9 @@ test('w7745 (w7795 review 1): the way back is never written into a file whose ow
   });
 });
 
-const freshEnforce = (file: string) =>
-  machineStandardBefore({ writeLock: true, machineConfig: 'enforce' }, { machineConfig: 'enforce' }, { machineConfig: 'enforce' }, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted }, fresh: true });
+// An install with --machine-config enforce: the flag is in its config already (installMachineConfig's plain); carry: a reinstall's daemon.json.
+const freshEnforce = (file: string, carry?: Record<string, unknown>) =>
+  machineStandardBefore({ writeLock: true, ...(carry ?? {}), machineConfig: 'enforce' }, { machineConfig: 'enforce' }, { machineConfig: 'enforce' }, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted }, fresh: !carry, install: { mode: carry?.machineConfig } });
 
 test('w7745 (w7795 review 2): a fresh install with an explicit --machine-config enforce empties the stale portal section too', async () => {
   await withFile(async (file) => {
@@ -401,5 +402,35 @@ test('w7745 (w7795 review 2): that fresh install, its stale portal section not e
     } finally {
       fs.chmodSync(path.dirname(file), 0o755);
     }
+  });
+});
+
+test('w7745 (w7800 review 3): a reinstall whose carried daemon.json is warn, with --machine-config enforce, empties the stale portal section too', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ sandboxIdleStopMinutes: 7 }, { diskWarnGB: 15, diskCriticalGB: 10 }));
+    const r = await freshEnforce(file, { machineConfig: 'warn' });
+    assert.equal(r.mc.converge.mode, 'enforce');
+    assert.deepEqual((JSON.parse(textOf(file)) as MachineConfig).portal, {}, 'emptied before the daemon restarts');
+    // A reinstall already on enforce: the file's portal section is live, not stale, and is left as it is.
+    writeMachineConfigFile(file, fileOf({}, { diskWarnGB: 15 }));
+    await freshEnforce(file, { machineConfig: 'enforce' });
+    assert.deepEqual((JSON.parse(textOf(file)) as MachineConfig).portal, { diskWarnGB: 15 });
+  });
+});
+
+test('w7745 (w7800 review 1): a fresh install reads no way back from a file whose owner or writers are not trusted', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ machineStandard: 'warn', machineStandardKeep: ['machineConfig', 'workerSsh'] }));
+    const untrusted = (check: 'ownerCheck' | 'writersCheck') =>
+      machineStandardBefore({ writeLock: true }, {}, {}, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted, [check]: async () => 'planted by another account' }, fresh: true, install: { mode: undefined } });
+    const owner = await untrusted('ownerCheck');
+    assert.equal(owner.mc.converge.daemon.machineStandard, undefined, 'the planted warn is not taken into daemon.json');
+    assert.equal(owner.mc.converge.daemon.machineStandardKeep, undefined, 'nor the planted keep list');
+    assert.match(owner.mc.converge.held ?? '', /planted/, 'the heal tries to turn enforce on, and the untrusted file holds it');
+    const writers = await untrusted('writersCheck');
+    // A file others may write is not read for the way back either, so the heal turns enforce on; under machineConfigWriters
+    // warn the rebuild then acts on the file as every enforce run does (w7076: said, not held), unchanged by this.
+    assert.equal(writers.turnedOn, true, 'the way back of a file others may write does not keep the install on warn');
+    assert.equal((await fresh(file)).turnedOn, false, 'the same file, trusted, keeps the install on warn');
   });
 });

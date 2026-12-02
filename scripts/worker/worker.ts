@@ -3872,14 +3872,15 @@ export async function machineStandardBefore(
   mcFlags: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode },
   given: object,
   id: string,
-  o: { testInstall: boolean; platform: NodeJS.Platform; worktrees: () => number; before?: Parameters<typeof machineConfigBefore>[3]; fresh?: boolean; owner?: string },
+  o: { testInstall: boolean; platform: NodeJS.Platform; worktrees: () => number; before?: Parameters<typeof machineConfigBefore>[3]; fresh?: boolean; owner?: string; install?: { mode: unknown } },
 ): Promise<{ mc: Awaited<ReturnType<typeof machineConfigBefore>>; mcFlags: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode }; turnedOn: boolean; lines: string[] }> {
   const flags = given as Record<string, unknown>;
   const flag = flags.machineStandard as MachineStandardMode | undefined;
   // w7785 review 1: a fresh install decides the turn-on with the way back a file this machine already has holds
   // (machineStandard warn, a remembered machineConfig), so it never turns enforce on over a file that said no.
   // w7788 review 2: and the daemon.json it writes carries that way back, so the next plain update keeps it too.
-  const config = o.fresh ? { ...freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id), ...given0 } : given0;
+  // w7800 review 1: only from a file this machine trusts (freshFileStandard runs the owner and writers checks).
+  const config = o.fresh ? { ...(await freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id, { platform: o.platform, ...(o.before ?? {}) })), ...given0 } : given0;
   const keepBefore = healKeep(config, flags);
   const healPre = machineStandardMode(flag ?? config.machineStandard) === 'heal' && !o.testInstall;
   const turnsOn = healTurnsConfigOn(withKeep(config, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
@@ -3893,9 +3894,10 @@ export async function machineStandardBefore(
   // the daemon restarts in enforce: that daemon reports the file to the portal, which takes a key it has no agreement on
   // from the file (portalConfigSync), so an old disk guard left there would come back. Not emptied: the turn-on is held.
   // w7788 review 1: a fresh install's rebuild turns enforce on too, over a file warn left stale, so it is emptied the same way.
-  // w7795 review 2: and so does a fresh install's explicit --machine-config enforce, which takes the file the same way (no
-  // daemon.json to keep, so no w7003 turn-on): any fresh install that ends in enforce acting on a file it did not seed.
-  const freshTakes = !!o.fresh && !rebuild && mc.converge.mode === 'enforce' && mc.converge.adopted === undefined && !mc.converge.seeded && !mc.converge.held;
+  // w7795 review 2: and so does an install's explicit --machine-config enforce over no enforce before (a fresh install, or
+  // a reinstall whose carried daemon.json is off enforce, w7800 review 3): the flag is in the install's config already, so
+  // it is no w7003 turn-on, and it takes the file as the rebuild does.
+  const freshTakes = !!o.install && machineConfigMode(o.install.mode) !== 'enforce' && !rebuild && mc.converge.mode === 'enforce' && mc.converge.adopted === undefined && !mc.converge.seeded && !mc.converge.held;
   const turning = (mc.converge.adopted !== undefined || rebuild || freshTakes) && !mc.converge.held;
   const refill = turning ? await refillTurnOnPortal(mc.file, { owner: o.owner, platform: o.platform }) : undefined;
   if (refill?.failed) {
@@ -3912,8 +3914,10 @@ export async function machineStandardBefore(
     delete out.machineConfig;
     daemon = { ...daemon };
     // A fresh install has no mode of its own before the flag (its config carries the flag): it stays off enforce.
-    if (config.machineConfig === undefined || freshTakes) delete daemon.machineConfig;
-    else daemon.machineConfig = config.machineConfig;
+    // An install's config carries the flag: the mode goes back to the one it had before it (its carried daemon.json's).
+    const was = freshTakes ? o.install?.mode : config.machineConfig;
+    if (was === undefined) delete daemon.machineConfig;
+    else daemon.machineConfig = was;
     lines.push(`Machine config (w7745): the machine config stays ${machineConfigMode(daemon.machineConfig)}: the turn-on to enforce is held (${refill.failed}); the next update tries again.`);
   }
   const heldOn = turnsOn && !!mc.converge.held;
@@ -3969,9 +3973,8 @@ export async function recordWayBack(
   }
   // w7795 review 1: warn checks neither the owner nor the writers, and this write (then the give-back) would make a file
   // another account planted look trusted to the next enforce run. Not trusted (or not known to be): not written.
-  const owner = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform, trustedSids: o.trustedSids })))(file);
-  const writers = owner ? undefined : await (o.writersCheck ?? ((f: string) => machineConfigWriters(f, { platform, trustedSids: o.trustedSids })))(file);
-  if (owner || writers) return `WARNING: machine standard (w7745): ${file} is not trusted (${owner ?? writers}), so the way back is not recorded in it; a later fresh install may turn enforce on again.`;
+  const untrusted = await machineConfigUntrusted(file, { ...o, platform });
+  if (untrusted) return `WARNING: machine standard (w7745): ${file} is not trusted (${untrusted}), so the way back is not recorded in it; a later fresh install may turn enforce on again.`;
   try {
     writeMachineConfigFile(file, { ...p.config, daemon: d }, { expect: now.text });
   } catch (e) {
@@ -3982,10 +3985,22 @@ export async function recordWayBack(
   return `Machine standard (w7745): ${file} records the way back (${said}), so a later fresh install keeps it${gave.length ? `; WARNING: ${gave.join('; ')}` : ''}.`;
 }
 
-/** w7785 review 1: the way back a machine config file for this machine holds (machineStandard, machineStandardKeep), for a fresh install's turn-on; nothing when there is no such file. Only these two keys are read, and they can only keep the heal from turning enforce on. */
-function freshFileStandard(file: string, id: string): Record<string, unknown> {
+/** w7795 review 1, w7800 review 1: why a machine config file is not trusted (its owner, who else may write it), checked in warn too; nothing when it is. */
+async function machineConfigUntrusted(file: string, o: { platform: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; writersCheck?: (file: string) => Promise<string | undefined> }): Promise<string | undefined> {
+  const owner = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
+  return owner ?? (await (o.writersCheck ?? ((f: string) => machineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file));
+}
+
+/**
+ * w7785 review 1: the way back a machine config file for this machine holds (machineStandard, machineStandardKeep), for a
+ * fresh install; nothing when there is no such file. Only these two keys are read. They decide whether the heal turns
+ * enforce on and which switches it raises, and they go into daemon.json, so a file this machine does not trust (its
+ * owner, who else may write it) is not read at all (w7800 review 1).
+ */
+async function freshFileStandard(file: string, id: string, o: Parameters<typeof machineConfigUntrusted>[1]): Promise<Record<string, unknown>> {
   const r = readMachineConfigFile(file);
   if (r.state !== 'read') return {};
+  if (await machineConfigUntrusted(file, o)) return {};
   const p = parseMachineConfig(r.text);
   if (!('config' in p) || p.config.id.toLowerCase() !== id.toLowerCase()) return {};
   const d = p.config.daemon as Record<string, unknown>;
@@ -4037,7 +4052,7 @@ export async function installMachineConfig(o: InstallOptions, id: string, x: { p
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}), ...(o.machineConfigWriters ? { machineConfigWriters: o.machineConfigWriters } : {}) }, o.workerFence, platform);
   // w7745: an install heals as an update does (machineStandardBefore), so a plain install brings a machine to the standard.
-  const ms = await machineStandardBefore(plain, o.machineConfig ? { machineConfig: o.machineConfig } : {}, o, id, { testInstall: !!o.noCleanup, platform, worktrees: () => mainCloneWorktrees(x.l.repo).length, before: { trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) }, fresh: !o.carry, ...(o.owner ? { owner: o.owner } : {}) });
+  const ms = await machineStandardBefore(plain, o.machineConfig ? { machineConfig: o.machineConfig } : {}, o, id, { testInstall: !!o.noCleanup, platform, worktrees: () => mainCloneWorktrees(x.l.repo).length, before: { trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) }, fresh: !o.carry, install: { mode: o.carry?.machineConfig }, ...(o.owner ? { owner: o.owner } : {}) });
   const mc = ms.mc;
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
   for (const line of ms.lines) say(line);

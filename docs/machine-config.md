@@ -516,11 +516,14 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   turn-on: a file this machine already has is taken, with its own choices and remembered lowerings, and is not
   overwritten; a file whose `machineStandard` is `warn`, or that remembers `machineConfig`, keeps the install on warn and
   untouched (w7785 review 1), and the daemon.json it writes carries that way back, so the next plain update keeps it too.
+  That way back is read only from a file this machine trusts (its owner and who else may write it, checked in warn too):
+  an untrusted file's `machineStandard` or keep list could switch the heal off for good, so it is not read (w7800 review 1).
   No file: one is seeded. The rebuild takes the file's daemon section, but its portal section is emptied first as above,
   since a file warn left behind is stale there (w7788 review 1). A fresh install's own `--machine-config enforce` takes
   the file the same way and empties its portal section the same way; not emptied, it is held, takes nothing from the file
-  and writes no enforce (w7795 review 2). A reinstall with a carried daemon.json and an explicit `--machine-config
-  enforce` over a warn daemon.json is the plain w7001 rebuild and takes the file as it is.
+  and writes no enforce (w7795 review 2). So does a reinstall's `--machine-config enforce` over a carried daemon.json
+  that is off enforce (w7800 review 3); a reinstall already on enforce leaves the file's portal section as it is, since it
+  is live there, not stale.
 - A run that ends off enforce (warn) writes nothing else to the file, so it records the way back there: daemon.json's
   `machineStandard` and `machineStandardKeep` go into the file's daemon section when they differ, the rest left as it
   is (`records the way back`). A `--machine-config warn` lowering or a `--machine-standard warn` is so read by a later
