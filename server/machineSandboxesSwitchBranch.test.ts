@@ -12,7 +12,7 @@ import { MachineManager } from './machines.ts';
 import { Daemon } from '../machine/daemon.ts';
 import type { Config } from './config.ts';
 import type { SessionInfo, WorkItem } from '../shared/types.ts';
-import { until, repos, deps, ready, FakeAgent, PROBES, twoSandboxes } from './machineSandboxesTestKit.ts';
+import { until, repos, deps, FakeAgent, PROBES } from './machineSandboxesTestKit.ts';
 
 /**
  * The machine sandbox tests: switch_branch, its busy check and the calling worker switching through the portal.

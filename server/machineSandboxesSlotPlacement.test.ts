@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { run } from './proc.ts';
 import { isSlotRepo, isWorktree } from '../machine/slotRepo.ts';
 import { until, repos, SETTINGS, pool, ready } from './machineSandboxesTestKit.ts';
 

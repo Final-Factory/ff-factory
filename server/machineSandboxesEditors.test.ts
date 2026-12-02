@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import type { BenchTicket } from '../machine/benchQueue.ts';
 import { EDITOR_TICKET_RETRY_MS } from '../machine/sandboxes.ts';
-import { run } from './proc.ts';
 import { until, repos, pool, ready, clockSkew, fakeTicket } from './machineSandboxesTestKit.ts';
 
 /**

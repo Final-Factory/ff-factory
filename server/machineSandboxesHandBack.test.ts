@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { run } from './proc.ts';
 import type { SessionInfo, WorkItem } from '../shared/types.ts';
 import { pairRoom, warmText } from '../shared/capacity.ts';
 import { until, twoSandboxes } from './machineSandboxesTestKit.ts';

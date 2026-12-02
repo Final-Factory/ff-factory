@@ -11,11 +11,10 @@ import {
   restoreLfsTimes,
   type PoolDeps,
 } from '../machine/sandboxes.ts';
-import { run } from './proc.ts';
 import { GB, until, repos, SETTINGS, pool, ready, fillCaches } from './machineSandboxesTestKit.ts';
 
 /**
- * The machine sandbox tests: the cleanup trim and release sweep, Library clones, lfs dedup, warm sandboxes, and the disk guard at an editor start (slot repos: machineSandboxesSlotRepos.test.ts, w7156).
+ * The machine sandbox tests: the cleanup trim and release sweep, Library clones, lfs dedup, warm sandboxes, and the disk guard (a cold Library near the line, its line after a daemon restart or a welcome) (slot repos: machineSandboxesSlotRepos.test.ts, w7156).
  * One of the server/machineSandboxes*.test.ts files (docs/machines.md); helpers in machineSandboxesTestKit.ts.
  * w7770 split HandBack, FarCheckIn out of this one, to keep each file well under the Windows shard's 180 s cap.
  */

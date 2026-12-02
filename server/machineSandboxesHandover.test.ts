@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { run } from './proc.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { until, repos, pool, ready, twoSandboxes } from './machineSandboxesTestKit.ts';
 

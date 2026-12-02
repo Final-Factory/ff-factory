@@ -6,7 +6,6 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
-import { Agents } from './agents.ts';
 import {
   MachineManager,
   limitOptions,
@@ -19,9 +18,8 @@ import { daemonConfig } from './machineDeploy.ts';
 import { describeCleanupItems } from './cleanup.ts';
 import { Daemon } from '../machine/daemon.ts';
 import { deletable, idleSandboxEditors, librarySource } from '../machine/sandboxes.ts';
-import { run } from './proc.ts';
 import type { Config } from './config.ts';
-import { GB, until, repos, deps, pool, ready, FakeAgent, PROBES } from './machineSandboxesTestKit.ts';
+import { until, repos, deps, pool, ready, FakeAgent, PROBES } from './machineSandboxesTestKit.ts';
 
 /**
  * The machine sandbox tests: the idle-editor stop, deletable folders, Library sources, settings and limits, create and run agents, stale output.

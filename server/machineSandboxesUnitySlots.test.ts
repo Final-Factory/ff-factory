@@ -1,9 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
 import { UnitySlots } from '../machine/unitySlots.ts';
 import type { BenchTicket } from '../machine/benchQueue.ts';
-import { run } from './proc.ts';
 import { tmpDir } from './testTmp.ts';
 import { until, repos, pool, ready, fakeTicket } from './machineSandboxesTestKit.ts';
 
