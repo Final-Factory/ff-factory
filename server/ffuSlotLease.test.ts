@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import {
   FFU_BROKER_MAX_WAIT_MIN,
@@ -15,6 +15,7 @@ import {
   abortableSleep,
   killProcessTree,
   armRunWatchdog,
+  RUN_WATCHDOG_SCRIPT,
   FFU_RUN_LIMIT_VAR,
   FFU_RUN_LIMIT_MARGIN_MS,
   brokeredDeadlineMs,
@@ -651,6 +652,38 @@ test('review w7796 2: a run the daemon no longer stops (a Mac daemon restart) en
   const until = Date.now() + 10_000;
   while (alive() && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
   assert.equal(alive(), false, "the run's own child went with it");
+});
+
+test('PR #1883 Linux CI: the watchdog\'s kill ends the whole group under every shell present (dash refused `kill -KILL -- -<pgid>`)', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  const shells = ['/bin/sh', '/bin/dash', '/usr/bin/dash', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s));
+  assert.ok(shells.includes('/bin/sh'));
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const sh of shells) {
+    // A group leader (as the detached run) with a child (as its git).
+    const leader = spawn(process.execPath, ['-e', "const k = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { stdio: 'ignore' }); console.log(k.pid); setTimeout(() => {}, 30_000);"], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const kid = await new Promise<number>((resolve) => leader.stdout!.once('data', (d) => resolve(Number(String(d).trim()))));
+    t.after(() => {
+      for (const p of [kid, leader.pid!]) {
+        try {
+          process.kill(p, 'SIGKILL');
+        } catch {
+          // gone, as it should be
+        }
+      }
+    });
+    const r = spawnSync(sh, ['-c', RUN_WATCHDOG_SCRIPT, 'ffu-slot-watchdog', '0', String(leader.pid)], { encoding: 'utf8' });
+    const until = Date.now() + 5_000;
+    while ((alive(leader.pid!) || alive(kid)) && Date.now() < until) await new Promise((res) => setTimeout(res, 50));
+    assert.equal(alive(kid), false, `${sh}: the run's child went with the group (kill said: ${r.stderr.trim() || 'nothing'})`);
+    assert.equal(alive(leader.pid!), false, `${sh}: the run went (kill said: ${r.stderr.trim() || 'nothing'})`);
+  }
 });
 
 test('review w7796 2: the watchdog is armed only for the daemon\'s run, with a limit, off Windows; the daemon sets the limit a minute past its own', () => {

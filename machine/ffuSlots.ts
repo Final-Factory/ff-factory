@@ -1753,12 +1753,20 @@ export const FFU_RUN_LIMIT_MARGIN_MS = 60_000;
  * detached), and the watchdog keeps the group's id from being reused while it waits; a run that ends kills its watchdog.
  * Windows has no process group here (the run is not detached there): nothing is armed. Answers the watchdog's pid, or 0.
  */
+/**
+ * The watchdog's script ($1 seconds, $2 the run's pid, which leads its group). `kill -KILL "-<pgid>"`, never with `--` or
+ * `-s`: Linux's /bin/sh is dash, whose kill answers "Illegal number" to `kill -KILL -- -<pgid>` and left the group running
+ * (PR #1883's Linux CI), and bash's kill refuses `-s KILL -<pgid>`. This form kills the group in dash, bash, zsh and
+ * macOS's sh; the lease test runs it under each shell present.
+ */
+export const RUN_WATCHDOG_SCRIPT = 'sleep "$1"; kill -KILL "-$2"';
+
 export function armRunWatchdog(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): number {
   const ms = Number(env[FFU_RUN_LIMIT_VAR]);
   if (platform === 'win32' || env[FFU_SLOT_LEASE_VAR] !== 'run' || !(ms > 0)) return 0;
   try {
     // Not detached: the watchdog stays in the run's group, so the daemon's own kill of the group ends it too.
-    const w = spawn('/bin/sh', ['-c', 'sleep "$1"; kill -KILL -- "-$2"', 'ffu-slot-watchdog', String(ms / 1000), String(process.pid)], { stdio: 'ignore' });
+    const w = spawn('/bin/sh', ['-c', RUN_WATCHDOG_SCRIPT, 'ffu-slot-watchdog', String(ms / 1000), String(process.pid)], { stdio: 'ignore' });
     w.on('error', () => undefined);
     w.unref();
     process.on('exit', () => {
