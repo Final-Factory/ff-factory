@@ -139,6 +139,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
+import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -438,6 +439,12 @@ export interface DaemonConfig {
    * unmanaged, with nobody at the machine. Read at the daemon's start.
    */
   runnerOwnership?: 'warn' | 'enforce';
+  /**
+   * w7737: what an exclusive timing turn does with other agent sessions' build tools (cargo, rustc, linkers, ffu*,
+   * machine/benchQuiet.ts): "warn" (the default when unset) logs what it would suspend, "off" looks at nothing. Read at the
+   * daemon's start.
+   */
+  benchQuiet?: 'off' | 'warn';
   /**
    * w6547: what the low first step of a clean-up does with an idle FFU runner's settled job folders (server/installLeftovers.ts
    * runnerFirstMode): "on" (the default when unset) takes them, "warn" only lists them in the log, "off" leaves them to the
@@ -924,6 +931,7 @@ export class Daemon {
   readonly benchTurn: BenchTurn;
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
   readonly benchRunners: BenchRunners;
+  readonly benchQuiet: BenchQuiet;
   readonly loadGate: LoadGate;
   readonly runnerUnits: RunnerUnits;
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
@@ -1523,6 +1531,14 @@ export class Daemon {
       log: (line) => log(line),
       now: () => Date.now(),
       platform: process.platform,
+    });
+    // w7737: other agent sessions' build tools beside a timed run (stage 1: warn-only, lothsahn's lockout rule)
+    this.benchQuiet = new BenchQuiet({
+      mode: !real || cfg.benchQuiet === 'off' ? 'off' : 'warn',
+      holder: () => this.timedHolderHere(),
+      procs: () => pd.procs(),
+      envOf: (pids) => readEnvs(platform, pids, { ci: true }),
+      log: (line) => log(line),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
@@ -2960,6 +2976,7 @@ export class Daemon {
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
     this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
+    this.timers.push(setInterval(loopLabel('timer benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));

@@ -46,6 +46,7 @@ export const FEATURE_KEYS = [
   'runnerPriority',
   'runnerOwnership',
   'runnerFirstMode',
+  'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',
   'ciHookRestart',

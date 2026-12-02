@@ -537,6 +537,15 @@ w1832), the daemon:
   ci-park hook" each time that changes during a turn. The CI-first priority code and the commit check's "CI jobs running"
   count only running jobs. Before w7719 a parked job counted as running: during w7664's turn on LothDesktop
   (t00001293, 2026-12-02 14:35:53-14:38:09Z) the daemon said "2 CI jobs running" while both jobs sat in their hook.
+- **other agents' build tools (w7737, warn-only so far)**: while a timed exclusive ticket is granted, `machine/benchQuiet.ts`
+  lists the cargo, rustc, clippy-driver, rustdoc, rustfmt, linker, build-script and `ffu*` processes another agent
+  session started (FF_SESSION_ID set and not the holder's, read with `readEnvs` on every OS) and logs "bench quiet:
+  <ticket>: would suspend N build tool process(es) of other sessions" once per change. It never picks the holder's
+  session or anything below its process, a person's own work (no FF session, or FF_FOR_PERSON), CI jobs, the timed run,
+  Unity MCP, `ffu-mcp` or `ffu-slot`, nor claude, node, the daemon, Unity, shells, python or git. daemon.json
+  `benchQuiet` "off" turns it off. Suspending them (as the runner listeners are) is a separate change after
+  lothsahn's go: during w7664's turn other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the
+  timing (w7719).
 - **holds the rest as before**: `unity start` queues (a shared ticket), builds, batch compiles and the editor's compiles,
   imports and tests wait for their shared turn, and the guard refuses new players and screen grabs (w1750).
   `unity-slot run` with no ticket of its own (`FF_BENCH_TICKETS=off`; one that cannot be taken stops the run) waits for another worker's
