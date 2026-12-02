@@ -1981,6 +1981,7 @@ test('machine: the offline backstop (w6784) warns, then enforced restarts, a dae
   const restarts: string[] = [];
   mm.controlDaemon = (async (id: string, action: string) => (restarts.push(`${id} ${action}`), 'restarted')) as typeof mm.controlDaemon;
   mm.deployMachine = (() => assert.fail('a root install is never redeployed')) as never;
+  mm.daemonLogTail = async () => ({ now: Date.now(), text: '' }); // w6806: no start since the drop: not starting
   let probes = 0;
   const ssh = async () => (probes++, true);
   const t0 = Date.now();
@@ -2025,6 +2026,7 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
   const restarts: string[] = [];
   mm.controlDaemon = (async (id: string, action: string) => (restarts.push(`${id} ${action}`), 'restarted')) as typeof mm.controlDaemon;
   mm.deployMachine = (() => assert.fail('a root install is never redeployed')) as never;
+  mm.daemonLogTail = async () => ({ now: Date.now(), text: '' }); // w6806: no start since the drop: not starting
   let probes = 0;
   const ssh = async () => (probes++, true);
   const warns = () => reports.filter((r) => r.includes('backstop (w6784, warn-only)'));
@@ -2050,6 +2052,7 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
   mm2.report = (text) => reports.push(text);
   mm2.controlDaemon = mm.controlDaemon;
   mm2.deployMachine = mm.deployMachine;
+  mm2.daemonLogTail = mm.daemonLogTail;
   await mm2.watchOffline(t0 + 19 * 60_000, ssh);
   await mm2.watchOffline(t0 + 30 * 60_000, ssh);
   assert.equal(warns().length, 1, 'still within 30 min of the last one, across the restart');
@@ -2073,4 +2076,79 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
   assert.deepEqual(deploys, ['mx']);
   assert.deepEqual(restarts, []);
   assert.equal(warns().length, 2);
+});
+
+test('w6806: the offline backstop holds for a daemon that started after the drop and still writes its log, and while an update job is under way; never for one stuck since before the drop, a crash loop or a log it cannot read', async (t) => {
+  const { mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const reports: string[] = [];
+  mm.report = (text) => reports.push(text);
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx'));
+  mm.update('mx', { root: 'F:/ffw' } as never);
+  d.shutdown();
+  await until('offline', () => !mm.isOnline('mx'));
+  mm.controlDaemon = (async () => assert.fail('warn-only restarts nothing')) as never;
+  mm.deployMachine = (() => assert.fail('a root install is never redeployed')) as never;
+  const warns = () => reports.filter((r) => r.includes('backstop (w6784, warn-only)')).length;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const t0 = Date.now();
+  // The machine's clock runs 40 s behind the portal's: skewMs covers it.
+  let log = (now: number) => ({ now: now - 40_000, text: '' });
+  let reads = 0;
+  mm.daemonLogTail = async () => (reads++, log(tick));
+  let tick = t0;
+  const at = async (min: number) => {
+    tick = t0 + min * 60_000;
+    mm.update('mx', { backstopAt: undefined });
+    await mm.watchOffline(tick, async () => true);
+  };
+  await at(0);
+  // LothDesktop, 2026-12-02: a fresh daemon (its probe guard line after the drop) filling slot homes under a full CPU.
+  log = (now) => ({ now: now - 40_000, text: `${iso(t0 + 30_000)} probe guard: on\n${iso(t0 + 60_000)} slot homes: agent4 started\nunstamped note\n${iso(now - 40_000 - 60_000)} slot homes: agent17 seeded in 118 s\n` });
+  await at(11);
+  assert.equal(warns(), 0, 'starting: a restart would begin its start again');
+  await at(14);
+  assert.equal(warns(), 0);
+  // The same start gone quiet for longer than DAEMON_BUSY_MS: stuck at start.
+  log = (now) => ({ now, text: `${iso(t0 + 30_000)} probe guard: on\n${iso(now - 6 * 60_000)} slot homes: agent4 started\n` });
+  await at(20);
+  assert.equal(warns(), 1, reports.join('\n'));
+  // BEAST, 2026-11-28: a daemon stuck mid-exit since before the drop, whatever it still writes.
+  log = (now) => ({ now, text: `${iso(t0 - 60 * 60_000)} probe guard: on\n${iso(now - 10_000)} event loop: the daemon (pid 16100) is still running 600 s after its SIGKILL; trying it again\n` });
+  await at(22);
+  assert.equal(warns(), 2, reports.join('\n'));
+  // A crash loop: more than DAEMON_LOOP_STARTS starts since the drop.
+  log = (now) => ({ now, text: [1, 2, 3].map((i) => `${iso(t0 + i * 60_000)} probe guard: on`).join('\n') + `\n${iso(now - 10_000)} boom\n` });
+  await at(24);
+  assert.equal(warns(), 3);
+  // A log it cannot read: the rule before w6806's look.
+  log = () => {
+    throw new Error('ssh: connection reset');
+  };
+  await at(26);
+  assert.equal(warns(), 4);
+  // An update job over its link still waits for its answer: no ssh, no log read, no warning.
+  const calls = (mm as unknown as { linkReports: { wait(id: string, m: string, ms: number, what: string): Promise<unknown>; settle(id: string, v: unknown): boolean } }).linkReports;
+  calls.wait('job1', 'mx', 60 * 60_000, 'its update job').catch(() => undefined);
+  const before = reads;
+  await at(28);
+  assert.equal(warns(), 4);
+  assert.equal(reads, before);
+  calls.settle('job1', {});
+  await at(30);
+  assert.equal(warns(), 5);
+});
+
+test('w6806: daemonStartingSince reads a start after a point in time that still writes', async () => {
+  const { daemonStartingSince, DAEMON_BUSY_MS } = await import('./daemonStartLog.ts');
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const since = Date.parse('2026-12-02T07:31:00Z');
+  const now = since + 20 * 60_000;
+  const started = `${iso(since + 50_000)} probe guard: on\n`;
+  assert.equal(daemonStartingSince(started + `${iso(now - 60_000)} slot homes: agent4 started\n`, since, now), true);
+  assert.equal(daemonStartingSince(started + `${iso(now - DAEMON_BUSY_MS - 1)} slot homes: agent4 started\n`, since, now), false, 'quiet too long');
+  assert.equal(daemonStartingSince(started + 'unstamped only\n', since, since + 60_000), true, 'its start line itself is recent');
+  assert.equal(daemonStartingSince(`${iso(since - 1)} probe guard: on\n${iso(now - 1000)} x\n`, since, now), false, 'started before');
+  assert.equal(daemonStartingSince('', since, now), false);
 });

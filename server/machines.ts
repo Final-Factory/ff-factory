@@ -51,6 +51,7 @@ import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
+import { daemonStartingSince } from './daemonStartLog.ts';
 
 const PING_MS = 20_000;
 /** w5916: how often the portal looks whether a machine's hold changed, and how often it repeats a hold that did not. */
@@ -146,10 +147,12 @@ export const OFFLINE_ALERT_MS = { value: 30 * 60_000 };
  * for a fresh daemon (docs/machines.md, "A daemon stuck mid-exit"). BEAST on 2026-11-28 stayed offline from 07:41Z until a
  * person acted. w6806: a daemon that still dials (every 30 to 40 s) is running, and its link fails on the portal's side:
  * on 2026-11-30 the portal's stalled event loop dropped every daemon's link for an hour and warned for LothDesktop and
- * Biscuit, which a restart would not have helped. Warn-only first: 'warn' says what it would do; 'enforce' does it; 'off'.
+ * Biscuit, which a restart would not have helped. It also holds while an update job over the link is under way, and while
+ * the machine's own daemon log (read over ssh) shows a start after the drop that still writes (skewMs allows for the two
+ * clocks): on 2026-12-02 LothDesktop's daemon took 26 min to start under a full CPU (w7646). Warn-only first: 'warn' says what it would do; 'enforce' does it; 'off'.
  * FF_DAEMON_BACKSTOP overrides. Exported for tests.
  */
-export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000, dialMs: 5 * 60_000 };
+export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000, dialMs: 5 * 60_000, skewMs: 2 * 60_000 };
 export function backstopMode(): 'off' | 'warn' | 'enforce' {
   const env = process.env.FF_DAEMON_BACKSTOP;
   return env === 'off' || env === 'warn' || env === 'enforce' ? env : DAEMON_BACKSTOP.mode;
@@ -617,6 +620,8 @@ export class MachineManager {
 
   /** How the portal checks it gets in over ssh (tests replace it). */
   sshCheck: (host: string) => Promise<{ reachable: boolean; detail: string }> = sshCheck;
+  /** w6806: the machine's own time and its daemon log's tail, over ssh (the offline backstop's "still starting" look); tests replace it. */
+  daemonLogTail = async (m: Machine): Promise<{ now: number; text: string }> => (await import('./machineDeploy.ts')).daemonLogTail(m.host, m.platform, m.appDir);
 
   /**
    * A worker installer's ssh registration (POST /machine/ssh, w568): the user and name the portal reaches the machine
@@ -946,6 +951,8 @@ export class MachineManager {
   private lastAutoDeploy = new Map<string, number>();
   /** w6806: when each machine's daemon last dialled the portal (a link opened, or one the tailnet gate refused). */
   private lastDial = new Map<string, number>();
+  /** w6806: why the offline backstop last held for each machine, so the journal says it once. */
+  private backstopHeld = new Map<string, string>();
   /** The outside-watch config for a machine (null: it does not watch; wired by index.ts). */
   outsideWatchFor?: (machineId: string) => OutsideWatchConfig | null;
 
@@ -1445,11 +1452,24 @@ export class MachineManager {
     // No sshd there by design (w4674): the probe would fail on every tick, up to 20 s each in this one-at-a-time loop.
     if (m.noSsh) return;
     if (this.deploying.has(m.id) || m.status === 'deploying') return;
+    // w6806: an update job over its link is under way; the job itself waits for, restarts or rolls back its daemon (w7646).
+    if (this.linkReports.pendingFor(m.id)) return this.backstopHold(m.id, 'its update job is still under way');
     const offline = now - this.offlineSince.get(m.id)!;
     if (offline < DAEMON_BACKSTOP.afterMs || now - (Date.parse(m.backstopAt ?? '') || 0) < DAEMON_BACKSTOP.everyMs) return;
     // w6806: a daemon that dialled lately runs; its link fails on this side (a stalled portal, the tailnet gate).
     if (now - (this.lastDial.get(m.id) ?? 0) < DAEMON_BACKSTOP.dialMs) return;
     if (!(await reachable(m.host))) return;
+    // w6806: a daemon that started after the drop and still writes its log is starting, not stuck: LothDesktop on 2026-12-02
+    // took 26 min to connect under a full CPU, and each restart began its start again (w7646). A daemon stuck mid-exit
+    // (w6784) started before the drop, so it never counts, whatever it still writes. A read that fails leaves the old rule.
+    const dropped = Math.min(this.offlineSince.get(m.id)!, Date.parse(m.lastSeen ?? '') || now);
+    try {
+      const log = await this.daemonLogTail(m);
+      if (daemonStartingSince(log.text, dropped - DAEMON_BACKSTOP.skewMs, log.now)) return this.backstopHold(m.id, 'its daemon started after the drop and still writes its log: it is starting');
+    } catch (e) {
+      console.warn(`[machines] backstop: ${m.id}: could not read its daemon log (${(e as Error).message}); going by the rest`);
+    }
+    this.backstopHeld.delete(m.id);
     this.update(m.id, { backstopAt: new Date(now).toISOString() });
     const mins = Math.round(offline / 60_000);
     if (mode === 'warn') {
@@ -1463,6 +1483,13 @@ export class MachineManager {
     } catch (e) {
       this.report?.(`[machines] backstop (w6784): ${m.id} is offline ${mins} min while ssh reaches it, and machine_daemon restart failed: ${(e as Error).message}`);
     }
+  }
+
+  /** w6806: say once per reason in the journal why the backstop holds for a machine. */
+  private backstopHold(id: string, why: string) {
+    if (this.backstopHeld.get(id) === why) return;
+    this.backstopHeld.set(id, why);
+    console.log(`[machines] backstop: ${id} is offline; holding: ${why}`);
   }
 
   /**

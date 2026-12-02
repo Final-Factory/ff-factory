@@ -1444,3 +1444,17 @@ $null = Stop-FFDaemon -Agents
 Unregister-ScheduledTask -TaskName '${taskName(service)}' -Confirm:$false -ErrorAction SilentlyContinue
 `;
 }
+
+/**
+ * w6806: the machine's UTC time (`now=<iso>`), then the last `lines` lines of the daemon's current output file: daemon.log,
+ * or daemon.held<N>.log while a daemon stuck mid-exit still holds the one before (w6784), whichever was written last. Read
+ * only; the offline backstop's "is it still starting" look.
+ */
+export function daemonLogTailScript(appDir?: string, lines = 400): string {
+  return `$ErrorActionPreference = 'Continue'
+$F = ${appDirExpr(appDir)}
+'now=' + [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+$log = Get-ChildItem -LiteralPath (Join-Path $F 'logs') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^daemon(\\.held\\d+)?\\.log$' } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+if ($log) { Get-Content -LiteralPath $log.FullName -Tail ${lines} -ErrorAction SilentlyContinue }
+`;
+}
