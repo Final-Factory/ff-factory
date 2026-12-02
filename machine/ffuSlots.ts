@@ -1820,10 +1820,10 @@ export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: nu
  */
 export async function killProcessTree(pid: number, platform: NodeJS.Platform = process.platform): Promise<void> {
   if (platform === 'win32') {
-    const { execFile } = await import('node:child_process');
+    // Off the daemon's loop, as every program this file starts (w6639).
     await new Promise<void>((ok) => {
       try {
-        execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { timeout: 30_000, windowsHide: true }, () => ok());
+        execFileOffThread(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { timeout: 30_000, windowsHide: true }, () => ok());
       } catch {
         ok();
       }
