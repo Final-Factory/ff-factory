@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { machineConfigAfter, type MachineConfig } from '../shared/machineConfig.ts';
 import { readMachineConfigFile, writeMachineConfigFile } from './machineConfig.ts';
-import { machineConfigWrite, machineStandardBefore, refillTurnOnPortal } from '../scripts/worker/worker.ts';
+import { machineConfigWrite, machineStandardBefore, recordWayBack, refillTurnOnPortal } from '../scripts/worker/worker.ts';
 
 const P = 'linux' as const; // the fence is writeLock; nothing here reads the OS.
 const trusted = { ownerCheck: async () => undefined, writersCheck: async () => undefined };
@@ -341,5 +341,65 @@ test('w7745 (w7788 review 2): --machine-standard warn on a warn machine is recor
     assert.equal((await fresh(file)).turnedOn, false);
     const back = await fresh(file, { machineStandard: 'heal' });
     assert.equal(back.turnedOn, true, 'its own flag still wins on a fresh install');
+  });
+});
+
+test('w7745 (w7795 review 1): the way back is never written into a file whose owner or writers are not trusted', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ unityPath: '/planted/Unity' }));
+    const before = textOf(file);
+    let owners = 0;
+    const r = await machineStandardBefore({ writeLock: true, machineConfig: 'enforce' }, { machineConfig: 'warn' }, { machineConfig: 'warn' }, 'm9', {
+      testInstall: false,
+      platform: P,
+      worktrees: () => 0,
+      before: { file, ...trusted, ownerCheck: async () => (owners++, 'owned by another account') },
+    });
+    assert.ok(owners > 0, 'the owner is checked before the write, in warn too');
+    assert.equal(textOf(file), before, 'the file is left as it is');
+    assert.ok(r.lines.some((l) => /WARNING: .*not trusted \(owned by another account\), so the way back is not recorded/.test(l)), r.lines.join('\n'));
+    let gave = 0;
+    const w = await recordWayBack(file, 'm9', { machineStandardKeep: ['machineConfig'] }, { platform: P, give: async () => (gave++, []), ownerCheck: async () => undefined, writersCheck: async () => 'BUILTIN\\Users may write it' });
+    assert.match(w ?? '', /not trusted \(BUILTIN\\Users may write it\)/);
+    assert.equal(textOf(file), before, 'nor when another account may write it');
+    assert.equal(gave, 0, 'and it is not given to the daemon\'s user');
+    const ok = await recordWayBack(file, 'm9', { machineStandardKeep: ['machineConfig'] }, { platform: P, give: async () => (gave++, []), ...trusted });
+    assert.match(ok ?? '', /records the way back/, 'a trusted file is written');
+    assert.equal(gave, 1);
+  });
+});
+
+const freshEnforce = (file: string) =>
+  machineStandardBefore({ writeLock: true, machineConfig: 'enforce' }, { machineConfig: 'enforce' }, { machineConfig: 'enforce' }, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted }, fresh: true });
+
+test('w7745 (w7795 review 2): a fresh install with an explicit --machine-config enforce empties the stale portal section too', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ sandboxIdleStopMinutes: 7 }, { diskWarnGB: 15, diskCriticalGB: 10 }));
+    const r = await freshEnforce(file);
+    assert.equal(r.mc.converge.mode, 'enforce');
+    assert.equal(r.mc.converge.held, undefined);
+    assert.deepEqual((JSON.parse(textOf(file)) as MachineConfig).portal, {}, 'emptied before the daemon restarts');
+    assert.ok(r.lines.some((l) => /old portal section \(diskCriticalGB, diskWarnGB\) is emptied/.test(l)), r.lines.join('\n'));
+    await machineConfigWrite(file, r.mc.converge, after(r.mc.converge.daemon, r.mcFlags), { ...trusted, repair: async () => [] });
+    const f = JSON.parse(textOf(file)) as MachineConfig;
+    assert.deepEqual(f.portal, {}, 'the stale disk guard does not come back');
+    assert.equal(f.daemon.sandboxIdleStopMinutes, 7, 'the rebuild still takes the file\'s own choices');
+  });
+});
+
+test('w7745 (w7795 review 2): that fresh install, its stale portal section not emptied, takes nothing from the file and writes no enforce', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ sandboxIdleStopMinutes: 7 }, { diskWarnGB: 15 }));
+    fs.chmodSync(path.dirname(file), 0o555);
+    try {
+      const r = await freshEnforce(file);
+      assert.match(r.mc.converge.held ?? '', /could not be emptied/);
+      assert.equal(r.mcFlags.machineConfig, undefined);
+      assert.equal(r.mc.converge.daemon.machineConfig, undefined);
+      assert.equal(r.mc.converge.daemon.sandboxIdleStopMinutes, undefined, 'nothing taken from a file that is held');
+      assert.ok(r.lines.some((l) => /stays warn: the turn-on to enforce is held/.test(l)), r.lines.join('\n'));
+    } finally {
+      fs.chmodSync(path.dirname(file), 0o755);
+    }
   });
 });

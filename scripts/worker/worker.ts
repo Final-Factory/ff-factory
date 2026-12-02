@@ -3893,11 +3893,14 @@ export async function machineStandardBefore(
   // the daemon restarts in enforce: that daemon reports the file to the portal, which takes a key it has no agreement on
   // from the file (portalConfigSync), so an old disk guard left there would come back. Not emptied: the turn-on is held.
   // w7788 review 1: a fresh install's rebuild turns enforce on too, over a file warn left stale, so it is emptied the same way.
-  const turning = (mc.converge.adopted !== undefined || rebuild) && !mc.converge.held;
+  // w7795 review 2: and so does a fresh install's explicit --machine-config enforce, which takes the file the same way (no
+  // daemon.json to keep, so no w7003 turn-on): any fresh install that ends in enforce acting on a file it did not seed.
+  const freshTakes = !!o.fresh && !rebuild && mc.converge.mode === 'enforce' && mc.converge.adopted === undefined && !mc.converge.seeded && !mc.converge.held;
+  const turning = (mc.converge.adopted !== undefined || rebuild || freshTakes) && !mc.converge.held;
   const refill = turning ? await refillTurnOnPortal(mc.file, { owner: o.owner, platform: o.platform }) : undefined;
   if (refill?.failed) {
     // Held as convergeDaemonConfig holds: the daemon.json it was given, nothing from the file.
-    mc.converge = rebuild
+    mc.converge = rebuild || freshTakes
       ? { mode: mc.converge.mode, daemon: { ...config, machineConfig: 'enforce' }, changed: [], held: refill.failed }
       : { ...mc.converge, held: refill.failed, adopted: undefined, base: undefined };
   } else if (refill?.line) lines.push(refill.line);
@@ -3908,7 +3911,8 @@ export async function machineStandardBefore(
     out = { ...mcFlags };
     delete out.machineConfig;
     daemon = { ...daemon };
-    if (config.machineConfig === undefined) delete daemon.machineConfig;
+    // A fresh install has no mode of its own before the flag (its config carries the flag): it stays off enforce.
+    if (config.machineConfig === undefined || freshTakes) delete daemon.machineConfig;
     else daemon.machineConfig = config.machineConfig;
     lines.push(`Machine config (w7745): the machine config stays ${machineConfigMode(daemon.machineConfig)}: the turn-on to enforce is held (${refill.failed}); the next update tries again.`);
   }
@@ -3933,7 +3937,8 @@ export async function machineStandardBefore(
   // fresh install reads it (freshFileStandard) instead of turning enforce on again.
   const ends = machineConfigMode(out.machineConfig ?? mc.converge.daemon.machineConfig);
   if (ends !== 'enforce' && !mc.converge.held && !o.testInstall) {
-    const way = await recordWayBack(mc.file, id, mc.converge.daemon, { owner: o.owner, platform: o.platform });
+    // w7795 review 1: only into a file this machine trusts (its owner, who else may write it), as every other write of it.
+    const way = await recordWayBack(mc.file, id, mc.converge.daemon, { owner: o.owner, platform: o.platform, trustedSids: o.before?.trustedSids, ownerCheck: o.before?.ownerCheck, writersCheck: o.before?.writersCheck });
     if (way) lines.push(way);
   }
   return { mc, mcFlags: out, turnedOn: turnsOn && !heldOn, lines };
@@ -3944,7 +3949,13 @@ export async function machineStandardBefore(
  * daemon section when it differs there, the rest of the file as it is; no file, another machine's or one that does not read:
  * nothing. The line to say, if any. Exported for tests.
  */
-export async function recordWayBack(file: string, id: string, daemon: Record<string, unknown>, o: { owner?: string; platform?: NodeJS.Platform; give?: typeof giveMachineConfigFile } = {}): Promise<string | undefined> {
+export async function recordWayBack(
+  file: string,
+  id: string,
+  daemon: Record<string, unknown>,
+  o: { owner?: string; platform?: NodeJS.Platform; give?: typeof giveMachineConfigFile; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; writersCheck?: (file: string) => Promise<string | undefined> } = {},
+): Promise<string | undefined> {
+  const platform = o.platform ?? process.platform;
   const now = readMachineConfigFile(file);
   if (now.state !== 'read') return undefined;
   const p = parseMachineConfig(now.text);
@@ -3956,12 +3967,17 @@ export async function recordWayBack(file: string, id: string, daemon: Record<str
     if (daemon[k] === undefined) delete d[k];
     else d[k] = daemon[k];
   }
+  // w7795 review 1: warn checks neither the owner nor the writers, and this write (then the give-back) would make a file
+  // another account planted look trusted to the next enforce run. Not trusted (or not known to be): not written.
+  const owner = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform, trustedSids: o.trustedSids })))(file);
+  const writers = owner ? undefined : await (o.writersCheck ?? ((f: string) => machineConfigWriters(f, { platform, trustedSids: o.trustedSids })))(file);
+  if (owner || writers) return `WARNING: machine standard (w7745): ${file} is not trusted (${owner ?? writers}), so the way back is not recorded in it; a later fresh install may turn enforce on again.`;
   try {
     writeMachineConfigFile(file, { ...p.config, daemon: d }, { expect: now.text });
   } catch (e) {
     return `WARNING: machine standard (w7745): ${file} could not record the way back (${(e as Error).message.split(/\r?\n/)[0]}), so a later fresh install may turn enforce on again.`;
   }
-  const gave = await (o.give ?? giveMachineConfigFile)(file, o.owner, o.platform ?? process.platform);
+  const gave = await (o.give ?? giveMachineConfigFile)(file, o.owner, platform);
   const said = keys.map((k) => `${k} ${daemon[k] === undefined ? 'unset' : JSON.stringify(daemon[k])}`).join(', ');
   return `Machine standard (w7745): ${file} records the way back (${said}), so a later fresh install keeps it${gave.length ? `; WARNING: ${gave.join('; ')}` : ''}.`;
 }
