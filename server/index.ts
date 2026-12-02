@@ -1234,6 +1234,8 @@ const batchReverts = new BatchReverts({
     console.warn(text);
     agents.orchestrators.toPeople(people.length ? people : [identity.systemPayer()], text);
   },
+  // The culprit's request hears a revert FF Factory cannot merge and reverts by hand (w7779's review).
+  toRequest: (id, a) => agents.orchestrators.revertFailed(id, a),
 }).start();
 // A red master batch of the game repo goes back to the culprit PR's request as an urgent request to land the fix again,
 // after FF Factory opened the revert (w1180, w7754, docs/intake.md).

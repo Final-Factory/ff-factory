@@ -391,7 +391,7 @@ export function culpritDraft(a: { repo: string; run: BatchRun; v: BatchVerdict; 
     '',
     'Method, in this order:',
     a.revert?.ok
-      ? `1. Do NOT revert it yourself: FF Factory opened the revert, PR #${a.revert.number} (${a.revert.url}), and merges it by itself once its checks pass (w7754, docs/intake.md "Reverting a batch culprit"). Only if FF Factory tells the ops people it could not (red, closed, conflicting), revert by hand: \`git fetch origin && git switch -c ${branch} origin/${b} && git revert -m 1 ${c.sha}\`, a PR into ${b} with \`Part of: <this request>\` and \`Reverts #${c.pr}\`, merged on a green Test in editmode.`
+      ? `1. Do NOT revert it yourself: FF Factory opened the revert, PR #${a.revert.number} (${a.revert.url}), and merges it by itself once its checks pass (w7754, docs/intake.md "Reverting a batch culprit"). Only if FF Factory tells this request it could not merge it (red, closed, conflicting, a merge GitHub refused), revert by hand: \`git fetch origin && git switch -c ${branch} origin/${b} && git revert -m 1 ${c.sha}\`, a PR into ${b} with \`Part of: <this request>\` and \`Reverts #${c.pr}\`, merged on a green Test in editmode.`
       : `1. Revert first${a.revert ? ` (FF Factory could not open the revert itself: ${a.revert.why})` : ''}: \`git fetch origin && git switch -c ${branch} origin/${b} && git revert -m 1 ${c.sha}\`${c.pr ? '' : ' (drop `-m 1` if it is not a merge commit)'}, open a PR into ${b} whose description carries \`Part of: <this request>\` and \`Reverts ${c.pr ? `#${c.pr}` : short(c.sha)}\`, merge it on a green Test in editmode.`,
     a.revert?.ok
       ? `2. Once the revert is on ${b}, re-land the fix on a new PR: a branch from origin/${b}, \`git revert -m 1 <the revert's merge commit>\` there to start from the original change, fix what the failing tests show with them green locally (scripts/test_select.py), or hand the fix back to the linked request\'s worker. Never loosen or skip the failing test to get the batch green.`
@@ -522,7 +522,7 @@ export interface MasterBatchDeps {
   /** The GitHub reads; default gh on the system payer's token. */
   gh?: MasterBatchGh;
   /** w7754: opens each culprit's revert as a pull request and merges it on green (batchRevert.ts); none: the worker reverts. */
-  reverts?: Pick<BatchReverts, 'open'>;
+  reverts?: Pick<BatchReverts, 'open'> & Partial<Pick<BatchReverts, 'attach'>>;
   now?: () => number;
 }
 
@@ -764,6 +764,8 @@ export class MasterBatchWatch {
         complete = false;
         continue;
       }
+      // The re-land request hears it if FF Factory cannot merge the revert, and then reverts by hand (w7779's review).
+      if (revert?.ok && c.pr) this.d.reverts?.attach?.(s.repo, c.pr, [filed.id]);
       // A repeat is the open request on this same merge from an earlier red run, which its people already heard.
       if (!filed.repeat) this.tell(linked, branch, run, v, c, filed.id, revert);
     }

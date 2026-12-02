@@ -997,6 +997,10 @@ test('w7754: with reverts, a red verdict opens the revert PR once and the reques
       asked.push(a);
       return { ok: true, number: 4600, url: `https://github.com/${REPO}/pull/4600`, repeat: asked.length > 1 };
     },
+    attached: [] as string[],
+    attach(repo: string, pr: number, ids: readonly string[]) {
+      this.attached.push(`${repo}#${pr} ${ids.join(',')}`);
+    },
   };
   const make = () => new MasterBatchWatch({ cfg: s.cfg, store: { work: s.work }, identity: { systemPayer: () => BEN, requester: () => undefined }, orchestrators: { fileIntake: (f: IntakeFiling) => { s.filed.push(f); const item = { id: `w${900 + s.filed.length}`, title: f.title, status: 'new' } as WorkItem; s.work.set(item.id, item); return { item }; }, tellMasterBatch: (id: string, a: { mark: string; line: string; text: string }) => { s.told.push({ id, ...a }); return true; }, toPeople: () => {} }, gh: s.gh, reverts, now: () => NOW });
   s.gh.list = [run(100, 'success')];
@@ -1009,6 +1013,7 @@ test('w7754: with reverts, a red verdict opens the revert PR once and the reques
   assert.deepEqual([asked[0].repo, asked[0].pr, asked[0].by], [REPO, 1234, 'the master batch run 101']);
   assert.ok(asked[0].body.startsWith('Reverts #1234.\n') && asked[0].body.includes(MERGE) && asked[0].body.includes('Tests.Belts.MergeOrder'), asked[0].body);
   assert.ok(did.some((d) => d.includes('opened revert PR #4600 of PR #1234')), did.join('; '));
+  assert.deepEqual(reverts.attached, [`${REPO}#1234 w901`], 'the re-land request hears a revert that cannot merge');
   const f = s.filed[0];
   assert.equal(f.title, 'Master batch red: re-land #1234 (FF Factory reverts it in #4600) (Fix belt merge order)');
   assert.ok(f.brief.includes('1. Do NOT revert it yourself: FF Factory opened the revert, PR #4600') && f.brief.includes("git revert -m 1 <the revert's merge commit>"), f.brief);

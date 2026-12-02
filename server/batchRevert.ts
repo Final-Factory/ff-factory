@@ -12,8 +12,11 @@
 // - green: merges it at exactly that head (`gh pr merge --merge --match-head-commit`), with no Evidence check: a revert only
 //   puts back the trunk as it was before the culprit, and the batch's bisect is its evidence (pr_evidence.py would ask a
 //   revert of a visual change for a built-player still it cannot have);
-// - red, closed, not mergeable, or still pending after PENDING_MS: the ops people hear once, and the culprit's request's
-//   worker reverts by hand as its brief says. Nothing is merged on anything but green.
+// - red, closed, not mergeable, or a merge GitHub refuses for good: the ops people hear once, and so does each culprit request
+//   attach() named (Orchestrators.revertFailed: a worker blocked on the revert resumes), whose worker then reverts by hand as
+//   its brief says. A refusal that passes (a required check not reported yet, the base just moved, GitHub's 5xx) is tried
+//   again on the next ticks, up to MERGE_TRIES. Still pending after PENDING_MS: only the ops people hear, once (it may still
+//   merge, so nobody reverts beside it). Nothing is merged on anything but green.
 // A merged or closed revert, or one merged by a person, drops out. The culprit's request still lands the fix again.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,6 +29,11 @@ const EVERY_MS = 2 * 60_000;
 /** A revert still waiting on its checks this long is told to the ops people (once). The game repo's PR gate: 3 to 30 minutes. */
 export const PENDING_MS = 3 * 60 * 60_000;
 const KEEP_OPENED = 400;
+/** A merge refusal that passes is tried again on this many ticks in all (2 minutes apart) before a person hears. */
+export const MERGE_TRIES = 5;
+/** What GitHub says when a merge fails for now, not for good (gh's own words; review of w7754 by w7779). */
+const PASSING = /required status checks? .*(expected|pending|in progress)|base branch was modified|HTTP 5\d\d|\b50[234]\b|timed? ?out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|something went wrong|try again|secondary rate limit|abuse detection/i;
+export const passingRefusal = (said: string) => PASSING.test(said);
 
 export interface RevertGh {
   /** GitHub's revert of a merged pull request: the new pull request's number and link. Throws with what GitHub said. */
@@ -50,6 +58,10 @@ export interface PendingRevert {
   by: string;
   /** Set once the ops people heard it is still pending. */
   late?: true;
+  /** The culprit's requests (attach()): told too when the revert cannot merge, so a worker reverts by hand. */
+  tell?: string[];
+  /** Merge refusals that pass, tried again (MERGE_TRIES). */
+  refused?: number;
 }
 
 interface Persisted {
@@ -69,6 +81,8 @@ export interface BatchRevertsDeps {
   toOps: (text: string) => void;
   /** A revert merged on green. */
   merged?: (p: PendingRevert, head: string) => void;
+  /** A culprit request attach() named hears that the revert cannot merge (Orchestrators.revertFailed). */
+  toRequest?: (id: string, a: { mark: string; line: string; text: string }) => unknown;
   gh?: RevertGh;
   now?: () => number;
 }
@@ -155,6 +169,17 @@ export class BatchReverts {
     }
   }
 
+  /**
+   * The culprit's requests for the open revert of `repo`#`pr` (the master batch's re-land request, ffu's reverted PR's
+   * request): if FF Factory cannot merge the revert, they hear it and revert by hand. A revert not open here: nothing.
+   */
+  attach(repo: string, pr: number, ids: readonly string[]) {
+    const p = this.data.pending.find((x) => key(x.repo, x.culprit) === key(repo, pr));
+    if (!p || !ids.length) return;
+    p.tell = [...new Set([...(p.tell ?? []), ...ids])];
+    this.save();
+  }
+
   /** Reads each open revert once: merges it on green, drops it when merged or closed, tells the ops people when it cannot. */
   async tick(): Promise<string[]> {
     if (this.busy) return [];
@@ -176,8 +201,23 @@ export class BatchReverts {
     this.data.pending = this.data.pending.filter((x) => x !== p);
   }
 
-  private ops(p: PendingRevert, what: string) {
-    this.d.toOps(`[batch revert] A person must look: ${p.repo}#${p.revert} (${p.url}), FF Factory's revert of PR #${p.culprit}, which ${p.by} named as the culprit, ${what} The culprit's request reverts it by hand if this one does not merge.`);
+  /** The ops people hear it; `final` (it is dropped, FF Factory will not merge it): the culprit's requests too. */
+  private ops(p: PendingRevert, what: string, final = true) {
+    const tell = final ? (p.tell ?? []) : [];
+    const who = tell.length ? `${tell.join(', ')} ${tell.length > 1 ? 'were' : 'was'} told to revert it by hand.` : final ? 'No culprit request was named to it, so a person reverts it.' : 'The culprit\'s request is not told yet: it may still merge.';
+    this.d.toOps(`[batch revert] A person must look: ${p.repo}#${p.revert} (${p.url}), FF Factory's revert of PR #${p.culprit}, which ${p.by} named as the culprit, ${what} ${who}`);
+    for (const id of tell) {
+      const mark = `batch revert PR #${p.revert} of PR #${p.culprit} not merged`;
+      try {
+        this.d.toRequest?.(id, {
+          mark,
+          line: `${mark}: it ${what.replace(/\.$/, '')}; revert PR #${p.culprit} by hand`,
+          text: `FF Factory's revert of PR #${p.culprit}, PR #${p.revert} (${p.url}), ${what} FF Factory will not merge it, so revert PR #${p.culprit} by hand now: fix PR #${p.revert} so its checks pass, or close it and open your own revert of PR #${p.culprit} (a branch from the base, \`git revert -m 1 <PR #${p.culprit}'s merge commit>\`), and merge it on green. Then land the fix again as your brief says.`,
+        });
+      } catch (e) {
+        console.warn(`batch reverts: could not tell ${id} about ${p.repo}#${p.revert}: ${said(e)}`);
+      }
+    }
   }
 
   private async one(p: PendingRevert): Promise<string | undefined> {
@@ -213,7 +253,7 @@ export class BatchReverts {
     if (!ci.done) {
       if (!p.late && this.now() - Date.parse(p.opened) > PENDING_MS) {
         p.late = true;
-        this.ops(p, `has waited on its checks for over ${PENDING_MS / 3_600_000} hours (${ci.text}).`);
+        this.ops(p, `has waited on its checks for over ${PENDING_MS / 3_600_000} hours (${ci.text}).`, false);
         return `${ref}: checks still pending, ops told`;
       }
       return undefined;
@@ -226,8 +266,14 @@ export class BatchReverts {
     try {
       await this.gh.merge(p.repo, p.revert, v.head);
     } catch (e) {
+      const why = said(e);
+      p.refused = (p.refused ?? 0) + 1;
+      if (passingRefusal(why) && p.refused < MERGE_TRIES) {
+        console.warn(`batch reverts: GitHub refused to merge ${ref} for now (${p.refused} of ${MERGE_TRIES}), tried again next tick: ${why}`);
+        return `${ref}: merge refused for now (${why}), tried again`;
+      }
       this.drop(p);
-      this.ops(p, `was green but GitHub refused the merge: ${said(e)}.`);
+      this.ops(p, `was green but GitHub refused the merge${p.refused > 1 ? ` ${p.refused} times` : ''}: ${why}.`);
       return `${ref}: merge refused, ops told`;
     }
     this.drop(p);

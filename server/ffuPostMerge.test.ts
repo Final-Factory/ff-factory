@@ -328,6 +328,10 @@ class FakeReverts {
     this.asked.push({ repo: a.repo, pr: a.pr, body: a.body, by: a.by });
     return this.answer;
   }
+  attached: string[] = [];
+  attach(repo: string, pr: number, ids: readonly string[]) {
+    this.attached.push(`${repo}#${pr} ${ids.join(',')}`);
+  }
 }
 
 test('w7754: a named culprit gets FF Factory revert PR, and its request is told to land the fix again, not to revert', async (t) => {
@@ -343,6 +347,8 @@ test('w7754: a named culprit gets FF Factory revert PR, and its request is told 
   assert.ok(reverts.asked[0].body.startsWith('Reverts #921.\n') && reverts.asked[0].body.includes('first failing commit'));
   assert.deepEqual(told.map((x) => [x.id, x.mark]), [['w900', 'ffu post-merge revert PR #1601 of PR #921']]);
   assert.ok(told[0].text.includes('do not revert it yourself') && told[0].text.includes('PR #1601'), told[0].text);
+  assert.ok(told[0].text.includes('Only if FF Factory tells this request it could not merge it') && told[0].text.includes('revert PR #921 by hand'), told[0].text);
+  assert.deepEqual(reverts.attached, [`${REPO}#921 w900`], 'told if the revert cannot merge');
   assert.deepEqual(people, []);
   await w.tick();
   await make(reverts).tick();

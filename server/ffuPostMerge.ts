@@ -149,7 +149,7 @@ export interface FfuPostMergeDeps {
   /** The GitHub reads; default gh on the system payer's token, the culprit job of ci.yml on main. */
   gh?: MasterBatchGh;
   /** w7754: opens a named culprit's revert as a pull request and merges it on green (batchRevert.ts). */
-  reverts?: Pick<BatchReverts, 'open'>;
+  reverts?: Pick<BatchReverts, 'open'> & Partial<Pick<BatchReverts, 'attach'>>;
   now?: () => number;
 }
 
@@ -337,7 +337,7 @@ export class FfuPostMergeWatch {
       return true;
     }
     const mark = `ffu post-merge revert PR #${r.number} of PR #${v.pr}`;
-    const text = `ffu's post-merge checks failed at ${culprit}, the merge of PR #${v.pr} (https://github.com/${s.repo}/pull/${v.pr}), and passed before it: ${v.why || 'the bisect blamed it'}.${run.url ? ` Run: ${run.url}` : ''} FF Factory opened its revert, PR #${r.number} (${r.url}), and merges it by itself once its checks pass: do not revert it yourself. Once the revert is on ${BRANCH}, land the fix again: a new branch from origin/${BRANCH}, \`git revert -m 1 <the revert's merge commit>\` there to start from the original change, fix what the run's failing check shows, and open a new pull request.`;
+    const text = `ffu's post-merge checks failed at ${culprit}, the merge of PR #${v.pr} (https://github.com/${s.repo}/pull/${v.pr}), and passed before it: ${v.why || 'the bisect blamed it'}.${run.url ? ` Run: ${run.url}` : ''} FF Factory opened its revert, PR #${r.number} (${r.url}), and merges it by itself once its checks pass: do not revert it yourself. Only if FF Factory tells this request it could not merge it (red, closed, conflicting, a merge GitHub refused), revert PR #${v.pr} by hand: fix PR #${r.number} so its checks pass, or close it and open your own revert (a branch from origin/${BRANCH}, \`git revert -m 1 <PR #${v.pr}'s merge commit>\`), merged on green. Once the revert is on ${BRANCH}, land the fix again: a new branch from origin/${BRANCH}, \`git revert -m 1 <the revert's merge commit>\` there to start from the original change, fix what the run's failing check shows, and open a new pull request.`;
     const told: string[] = [];
     for (const w of linked) {
       try {
@@ -348,6 +348,7 @@ export class FfuPostMergeWatch {
       }
     }
     if (told.length) {
+      this.d.reverts.attach?.(s.repo, v.pr, told.map((x) => x.split(' ')[0]));
       did.push(`run ${run.id}: opened revert PR #${r.number} of PR #${v.pr}, told ${told.join(', ')}`);
       return true;
     }

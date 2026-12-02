@@ -807,10 +807,16 @@ pull request runs the same required checks any merge does, and opening it needs 
   hand with the reason in its brief, and ffu's run goes to the ops people.
 - **Merge.** Every 2 minutes each open revert is read (`gh pr view`: state, head, mergeable) and its checks at that head
   (`ghChecks`). Green: `gh pr merge --merge --match-head-commit <head>`, a plain merge and not the Evidence-gated one, since a
-  revert restores the trunk before the culprit and has no still to show. Merged by a person: dropped.
-- **A person must look.** Red, closed, conflicting, a refused merge, or checks still pending after 3 hours: the ops people
-  (`OPS_PEOPLE`) get `[batch revert] A person must look: …` once, and it is never merged by FF Factory. The game repo's
-  request reverts by hand then; in ffu a person does.
+  revert restores the trunk before the culprit and has no still to show. Merged by a person: dropped. A refusal that passes
+  (a required check not reported yet, the base just moved, a GitHub 5xx or time-out: `passingRefusal`) is tried again on
+  the next ticks, 5 tries in all (`MERGE_TRIES`); any other refusal, or the fifth, is final.
+- **A person must look.** Red, closed, conflicting, or a final merge refusal: the ops people (`OPS_PEOPLE`) get
+  `[batch revert] A person must look: …` once, it is dropped and never merged by FF Factory, and each culprit request the
+  watch attached (`attach()`: the master batch's re-land request, ffu's reverted PR's request) hears it too
+  (`Orchestrators.revertFailed`, mark `batch revert PR #R of PR #N not merged`): one blocked on the revert PR is unblocked
+  so its worker resumes, a done one is reopened, and its worker reverts by hand (fix the revert PR or close it and open its
+  own). With no request attached, a person reverts it. Checks still pending after 3 hours: only the ops people hear, once,
+  and FF Factory keeps waiting (it may still merge, so no worker reverts beside it).
 - **ffu.** ffu's `culprit` job runs `postmerge_culprit.py --name-only` (ffu PR for w7754, after the w7742 pause), so CI pushes
   nothing to `main` and prints verdict `named`; the watch opens the revert from that. Until ffu's change merges, its job
   still pushes its own revert (`reverted`, below) and nothing is opened twice.
