@@ -48,7 +48,9 @@ import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
-import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
+import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
+import { standardGaps, standardLine } from '../../shared/machineStandard.ts';
+import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
@@ -1192,13 +1194,17 @@ try {
   "running=$($mine.Count)"
   "unreadable=$(@($all | Where-Object { -not $_.CommandLine }).Count)"
   "taskProcs=$(@($all | Where-Object { $engine -contains [int]$_.ParentProcessId }).Count)"
-  if (-not $mine.Count) {
-    foreach ($p in $all) {
-      # Only a supervisor's own form is shown (w6669's review): any other command line may carry a person's secret.
-      $c = ([string]$p.CommandLine) -replace '\\s+', ' '
-      $shown = if (-not $c) { '(command line not readable)' } elseif ($c -match '(?i)-File "([A-Za-z]:\\\\[^"]*\\\\run-daemon\\.ps1)"\\s*$') { "a supervisor running $($Matches[1])" } else { '(another command line, not shown)' }
-      "seen=pid $($p.ProcessId) (parent $($p.ParentProcessId)): $shown"
-    }
+  # w7695: every powershell.exe it saw, also when one named the supervisor: its form and parent say whether it is the
+  # task's own instance or another (a supervisor started by hand, a script that names the path).
+  foreach ($p in $all) {
+    # Only a supervisor's own form is shown (w6669's review): any other command line may carry a person's secret.
+    $c = ([string]$p.CommandLine) -replace '\\s+', ' '
+    $at = $c.IndexOf($s, [StringComparison]::OrdinalIgnoreCase)
+    $shown = if (-not $c) { '(command line not readable)' } elseif ($c -match '(?i)-File "([A-Za-z]:\\\\[^"]*\\\\run-daemon\\.ps1)"\\s*$') { "a supervisor running $($Matches[1])" } elseif ($at -ge 0 -and $c.TrimEnd().TrimEnd('"').EndsWith($s, [StringComparison]::OrdinalIgnoreCase)) { "a supervisor running $s" } elseif ($at -ge 0) {
+      # w7695: only its shape, never its text: whether -File names it and how many characters follow the path.
+      "(a command line naming the supervisor $(if ($c.Substring(0, $at) -match '(?i)-File\\s+"?$') { 'after -File' } else { 'not after -File' }), $($c.Length - $at - $s.Length) characters after it, not shown)"
+    } else { '(another command line, not shown)' }
+    "seen=pid $($p.ProcessId) (parent $($p.ParentProcessId)): $shown"
   }
 } catch { "running=0"; "cimError=$($_.Exception.Message -replace '\\s+', ' ')" }
 `;
@@ -1241,7 +1247,8 @@ async function requireSupervisor(l: Layout, service: string, started: boolean): 
     if (!problems.length) break;
     await new Promise((r) => setTimeout(r, 1000));
   }
-  if (isWin && facts && (problems.length || (started && !facts.running))) say(`The supervisor check saw (w6662): ${supervisorSeen(facts)}.`);
+  // w7695: also when it read one by command line, so a run that counted one that way says which.
+  if (isWin && facts && (problems.length || started)) say(`The supervisor check saw (w6662): ${supervisorSeen(facts)}.`);
   if (problems.length) throw new Error(`the daemon's supervisor is not in place: ${problems.join('; ')}. Re-run the installer${isWin ? ' from an administrator PowerShell' : ''} to repair it`);
   say(`Supervisor: ${isWin ? `the ${service} task runs ${path.win32.join(win.winDir(l.daemon), 'run-daemon.ps1')}, which starts the daemon again whenever it exits` : isLinux ? 'systemd starts the daemon again whenever it exits (Restart=always)' : `launchd starts the daemon again whenever it exits (KeepAlive)`}${started ? ', running' : ''}.`);
 }
@@ -3935,6 +3942,23 @@ function machineConfigSay(l: Layout) {
     say(machineConfigUpdateLine(readMachineConfigReport({ configFile: path.join(l.daemon, 'daemon.json'), root: l.root, home: os.homedir() })));
   } catch (e) {
     say(`Machine config (w6949): not read (${(e as Error).message}); nothing was changed.`);
+  }
+  standardSay(l);
+}
+
+/**
+ * Where this machine's daemon.json is off its OS's standard (w7745, warn only; docs/machine-config.md "The standard
+ * (w7745)"): said after an install, update or tools run. Nothing is changed; a stronger stage it never ran says
+ * "needs a go" (lothsahn's lockout rule). The portal's own settings are judged by list_machines, not here.
+ */
+function standardSay(l: Layout) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
+    const os_ = process.platform as MachinePlatform;
+    const line = standardLine(standardGaps(os_, featureFlags(cfg, { root: l.root, home: os.homedir() })));
+    say(line ? `WARNING: machine standard (w7745, warn only): off the ${os_} standard: ${line}. Nothing was changed.` : 'Machine standard (w7745): daemon.json is on the standard.');
+  } catch (e) {
+    say(`Machine standard (w7745): not read (${(e as Error).message}); nothing was changed.`);
   }
 }
 

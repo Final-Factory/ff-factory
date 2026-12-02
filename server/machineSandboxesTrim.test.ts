@@ -3,107 +3,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import http from 'node:http';
-import type { EventEmitter } from 'node:events';
-import type { AddressInfo } from 'node:net';
-import { Store } from './store.ts';
-import { SessionManager, midTurnRefusal, othersMidTurn, type SessionHandle, type SessionSink } from './sessions.ts';
-import { Agents } from './agents.ts';
-import { BlockerWatch } from './blockerWatch.ts';
-import { Identity } from './identity.ts';
-import { MachineManager, limitOptions, machineForPath, mergeSandboxes, parseSandboxRef, poolSettingsOf } from './machines.ts';
-import { daemonConfig } from './machineDeploy.ts';
-import { describeCleanupItems } from './cleanup.ts';
-import { Daemon, type Probes } from '../machine/daemon.ts';
-import { UnitySlots } from '../machine/unitySlots.ts';
-import type { BenchTicket } from '../machine/benchQueue.ts';
-import { EDITOR_TICKET_RETRY_MS, SandboxPool, type PoolOptions, deletable, idleSandboxEditors, lfsDedup, lfsDedupWords, lfsTimes, restoreLfsTimes, librarySource, treeBytes, type PoolDeps, type SandboxEditor } from '../machine/sandboxes.ts';
-import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
-import { copyTree, removeTree, run } from './proc.ts';
-import { withBaseRepoLock } from './sandboxes.ts';
-import { readGitStatus } from './gitStatus.ts';
-import { borrowsFrom, configText, finishConversion, gitPathForm, isSlotRepo, isWorktree, keptStashPrefix, worktreeRecordOf } from '../machine/slotRepo.ts';
-import { testRepos } from './testMachine.ts';
-import type { Config } from './config.ts';
-import type { GitStatus, ImageInput, PermissionMode, SandboxPoolSettings, SessionInfo, WorkItem } from '../shared/types.ts';
-import { pairRoom, warmText } from '../shared/capacity.ts';
 import {
-  GB,
-  until,
-  repos,
-  deps,
-  SETTINGS,
-  pool,
-  ready,
-  clockSkew,
-  fakeTicket,
-  FakeAgent,
-  PROBES,
-  twoSandboxes,
-  fillCaches,
-} from './machineSandboxesTestKit.ts';
+  type PoolOptions,
+  lfsDedup,
+  lfsDedupWords,
+  lfsTimes,
+  restoreLfsTimes,
+  type PoolDeps,
+} from '../machine/sandboxes.ts';
+import { GB, until, repos, SETTINGS, pool, ready, fillCaches } from './machineSandboxesTestKit.ts';
 
 /**
- * The machine sandbox tests (docs/machines.md): freeing a sandbox, the cleanup trim and release sweep, Library clones, lfs dedup, the disk guard (slot repos: machineSandboxesSlotRepos.test.ts, w7156).
- * One of the server/machineSandboxes*.test.ts files split out of machineSandboxes.test.ts (w5826); helpers in machineSandboxesTestKit.ts.
+ * The machine sandbox tests: the cleanup trim and release sweep, Library clones, lfs dedup, warm sandboxes, and the disk guard (a cold Library near the line, its line after a daemon restart or a welcome) (slot repos: machineSandboxesSlotRepos.test.ts, w7156).
+ * One of the server/machineSandboxes*.test.ts files (docs/machines.md); helpers in machineSandboxesTestKit.ts.
+ * w7770 split HandBack, FarCheckIn out of this one, to keep each file well under the Windows shard's 180 s cap.
  */
-
-
-// ---------------------------------------------------------------- far check-ins release their sandbox (w640)
-
-test('w640: a worker stopped with a far check-in frees its sandbox; new work there starts on a fresh branch; the worker resumes in another sandbox on its branch, nothing lost', async (t) => {
-  const { r, store, sessions, mm, agents, sbOf, path1, path2, gitNow, onDaemon } = await twoSandboxes(t);
-
-  // A worker on feature/w1 commits work no remote has, then sets a check-in two hours out and ends its turn.
-  const w = mm.createSession('pc', { kind: 'worker', title: 'w1 work', permissionMode: 'default', sandbox: 'sb1' });
-  sessions.send(w.info.id, 'go');
-  await until('w live and idle', () => w.live && w.info.status === 'idle');
-  fs.writeFileSync(path.join(path1, 'work.txt'), 'w1');
-  r.git(path1, 'add', 'work.txt');
-  r.git(path1, 'commit', '-q', '-m', 'w1 work');
-  assert.match(agents.waker.schedule(w.info.id, 120, 'check CI'), /I will message you/);
-  assert.ok(w.info.wakeAt, 'its check-in is on the session');
-  await gitNow('sb1');
-
-  // Waiting with only a far check-in: stopped first, then its clean sandbox is released.
-  assert.match(agents.placeAgain.tick().join('\n'), /stopped .*its check-in is 2.0 h away/);
-  await until('w stopped', () => !w.live && w.info.status === 'stopped');
-  await gitNow('sb1');
-  assert.match(agents.placeAgain.tick().join('\n'), /released pc\/sb1/);
-  assert.deepEqual({ sandbox: w.info.placeReleased?.sandbox, branch: w.info.placeReleased?.branch }, { sandbox: 'sb1', branch: 'feature/w1' });
-  assert.match(agents.describeAllSandboxes(), /pc\/sb1 FREE/);
-  assert.match(agents.describeAllSandboxes(), /its sandbox is released/);
-
-  // New work there: the sandbox leaves w's branch first (its commit pushed on the way), so nothing lands on it.
-  const prep = await agents.prepareForNewWork('pc/sb1', undefined, 'W999');
-  assert.equal(prep.branch, 'sandbox/sb1-w999');
-  assert.match(prep.note, /pushed 1 unpushed commit\(s\) of feature\/w1 first/);
-  assert.equal(r.git(r.origin, 'log', '-1', '--format=%s', 'feature/w1'), 'w1 work', 'its work is on origin');
-  const n = agents.startWorker({ sandbox: 'pc/sb1', prompt: 'new work', from: 'orchestrator' });
-  await until('n live', () => n.live);
-  await gitNow('sb1');
-  assert.equal(sbOf('sb1')!.git?.branch, 'sandbox/sb1-w999');
-  // Nothing more to release, and new work is not given a sandbox a waiting resume has spoken for.
-  assert.deepEqual(agents.placeAgain.tick(), []);
-
-  // Its check-in comes: placed in sb2, switched to its branch, and its message says where it is now.
-  sessions.send(w.info.id, '[wake_me] Time is up. Your note: check CI', 'system');
-  await until('w resumed in sb2', () => w.live && w.info.machineSandbox === 'sb2', 30_000);
-  assert.equal(r.git(path2, 'branch', '--show-current'), 'feature/w1');
-  assert.equal(r.git(path2, 'log', '-1', '--format=%s'), 'w1 work');
-  assert.equal(onDaemon(w.info.id)?.spec?.cwd, path2, 'its process runs in sb2');
-  const said = store.readTranscript(w.info.id).filter((e) => e.kind === 'user').map((e) => (e as { text: string }).text).at(-1) ?? '';
-  assert.match(said, /^\[moved\] While you were stopped your sandbox pc\/sb1 went to other work/);
-  assert.ok(said.includes(path2) && said.endsWith('[wake_me] Time is up. Your note: check CI'), said);
-  assert.equal(w.info.placeReleased, undefined);
-  assert.equal(w.info.movedFrom, undefined, 'said once');
-  assert.deepEqual(sbOf('sb2')!.sessionIds, [w.info.id]);
-  assert.ok(!sbOf('sb1')!.sessionIds.includes(w.info.id));
-  n.stop();
-  w.stop();
-  await until('both stopped', () => !n.live && !w.live);
-});
 
 test("w898: the last agent leaving a sandbox sends it to 'cleanup', trims the caches, then frees it; a start in between is refused", async (t) => {
   const r = repos();
@@ -419,104 +333,6 @@ test('w1668: a warm sandbox (slot1 on a build computer) is not trimmed when rele
   assert.deepEqual(swept.sort(), ['sb2', 'slot1'], 'both sweep their build output');
 });
 
-test('w1856: a release build hands its sandbox back: switch_branch onto urgent/<v> remembers the branch, build_plan done puts it back, and new work never starts on a release branch', async (t) => {
-  const { r, mm, sessions, agents, sbOf, path1, gitNow } = await twoSandboxes(t);
-  // The builder (here the worker that was in sb1 on feature/w1, as c28c5061's branch was in BEAST's slot1) puts the sandbox
-  // on the bump commit, as the urgent-release skill says (step 3.1).
-  const w = mm.createSession('pc', { kind: 'worker', title: 'w1836: the 1.0.0.12 urgent release', permissionMode: 'default', sandbox: 'sb1' });
-  sessions.send(w.info.id, 'go');
-  await until('w live and idle', () => w.live && w.info.status === 'idle');
-  const said = await agents.switchBranch({ sandbox: 'pc/sb1', branch: 'urgent/1.0.0.12', createFrom: 'origin/master', callerSessionId: w.info.id });
-  assert.match(said, /pc\/sb1 is on a release branch now: build_plan done puts it back on feature\/w1 \(w1856\); commit nothing on it\./);
-  assert.equal(r.git(path1, 'branch', '--show-current'), 'urgent/1.0.0.12');
-  assert.deepEqual({ from: w.info.releaseSwitch?.from, to: w.info.releaseSwitch?.to, sandbox: w.info.releaseSwitch?.sandbox }, { from: 'feature/w1', to: 'urgent/1.0.0.12', sandbox: 'sb1' });
-
-  // build_plan done: back on the branch it left, the record gone.
-  const plan = { machine: 'pc', what: 'the 1.0.0.12 urgent release', builder: w.info.id, requests: [], by: `worker ${w.info.id}`, declaredAt: Date.now(), dueAt: Date.now(), told: {}, paused: [], moved: [], kept: [] };
-  const notes = await agents.handBackRelease(plan, w.info.id);
-  assert.deepEqual(notes.map((n) => n.replace(/ \(.*\)$/, '')), ['pc/sb1 is back on feature/w1, off the release branch urgent/1.0.0.12']);
-  assert.equal(r.git(path1, 'branch', '--show-current'), 'feature/w1');
-  assert.equal(w.info.releaseSwitch, undefined);
-  assert.deepEqual(await agents.handBackRelease(plan, w.info.id), [], 'nothing left to put back');
-
-  // Left on a release branch with nobody there (the builder's request closed and it stopped): new work starts on a fresh
-  // branch, never on urgent/<v>.
-  await agents.switchBranch({ sandbox: 'pc/sb1', branch: 'urgent/1.0.0.12', callerSessionId: w.info.id });
-  w.stop();
-  await until('w stopped', () => !w.live);
-  // Its request closed, so the release pass released the sandbox (placeReleased), as after w1836.
-  delete w.info.releaseSwitch;
-  w.info.placeReleased = { at: new Date().toISOString(), sandbox: 'sb1', branch: 'urgent/1.0.0.12', why: 'its work is over: its request is closed (w1836 done)' };
-  await gitNow('sb1');
-  const prep = await agents.prepareForNewWork('pc/sb1', undefined, 'W1767');
-  assert.equal(prep.branch, 'sandbox/sb1-w1767', prep.note);
-  assert.match(prep.note, /^ Handed over first: pc\/sb1 was on the release branch urgent\/1\.0\.0\.12, which a release build left it on \(w1856\)/);
-  assert.equal(r.git(path1, 'branch', '--show-current'), 'sandbox/sb1-w1767');
-  assert.equal(sbOf('sb1')!.branch, 'sandbox/sb1-w1767');
-});
-
-test("w5550: file_ffbox_symbols takes a version only from the request whose switch_branch onto urgent/<v> built it", async (t) => {
-  const { store, mm, sessions, agents } = await twoSandboxes(t);
-  const by = { userId: 'lothsahn', displayName: 'Lothsahn' };
-  const work = (id: string, sid: string): WorkItem => ({ id, title: `${id} work`, brief: 'Do it.', priority: 'normal', keys: [], requestedBy: by, requesters: [], humanAsked: true, status: 'active', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), sessionIds: [sid], overlaps: [], asks: 0, log: [] });
-  // The builder of the urgent release (w5600) and another worker (w5601) in the other sandbox.
-  const b = mm.createSession('pc', { kind: 'worker', title: 'w5600: the 1.0.0.20 urgent release', permissionMode: 'default', sandbox: 'sb1' });
-  const o = mm.createSession('pc', { kind: 'worker', title: 'w5601: other work', permissionMode: 'default', sandbox: 'sb2' });
-  store.putWork(work('w5600', b.info.id));
-  store.putWork(work('w5601', o.info.id));
-  store.workSeq = Math.max(store.workSeq, 5601);
-  sessions.send(b.info.id, 'go');
-  sessions.send(o.info.id, 'go');
-  await until('both live and idle', () => b.live && b.info.status === 'idle' && o.live && o.info.status === 'idle');
-  const file = (s: SessionInfo, version: string) => (agents as unknown as { fileFfboxSymbols: (i: SessionInfo, a: Record<string, unknown>) => Promise<string> }).fileFfboxSymbols(s, { version, entries: [{ app: 'main', platform: 'WindowsPlayer', attachment: 'att_aaaaaaaaaaaa' }] });
-
-  // Nobody built 1.0.0.20 yet: refused for both.
-  assert.match(await file(b.info, '1.0.0.20'), /^Refused \(w5550\): no urgent build of 1\.0\.0\.20 is recorded/);
-  // The builder's switch onto urgent/1.0.0.20 (urgent-release.md 3.1) records w5600's build.
-  await agents.switchBranch({ sandbox: 'pc/sb1', branch: 'urgent/1.0.0.20', createFrom: 'origin/master', callerSessionId: b.info.id });
-  assert.deepEqual(agents.symbolOwners.get('1.0.0.20')?.builds.map((x) => [x.workIds, x.session, x.machine, x.sandbox]), [[['w5600'], b.info.id, 'pc', 'sb1']]);
-  // Another request's build: refused. An unknown version: refused.
-  assert.match(await file(o.info, '1.0.0.20'), /^Refused \(w5550\): 1\.0\.0\.20 was built for w5600, not for your request \(w5601\)/);
-  assert.match(await file(b.info, '1.0.0.21'), /^Refused \(w5550\): no urgent build of 1\.0\.0\.21/);
-  // Its own build passes the gate (this harness has no FFBox link, so the next step says so).
-  await assert.rejects(file(b.info, '1.0.0.20'), /FFBox is not wired into this server/);
-  // w5601 building 1.0.0.20 too (its own switch onto urgent/1.0.0.20; git keeps one branch in one worktree, so recorded
-  // here as the switch records it) makes it a builder, but symbols w5600 filed are never overwritten by it.
-  agents.symbolOwners.recordFiling('1.0.0.20', b.info.id, ['w5600']);
-  agents.symbolOwners.recordSwitch('urgent/1.0.0.20', o.info.id, ['w5601'], 'pc', 'sb2');
-  assert.match(await file(o.info, '1.0.0.20'), /^Refused \(w5550\): 1\.0\.0\.20's symbols were filed by w5600/);
-});
-
-test('w1944: a sandbox being handed to new work (its editor stopped, its branch switched, before the worker exists) is not free: no room for it, and a second start into it is refused', async (t) => {
-  const { mm, sessions, agents, gitNow } = await twoSandboxes(t);
-  const w = mm.createSession('pc', { kind: 'worker', title: 'w1935 work', permissionMode: 'default', sandbox: 'sb1' });
-  sessions.send(w.info.id, 'go');
-  await until('w live and idle', () => w.live && w.info.status === 'idle');
-  w.stop();
-  await until('w stopped', () => !w.live);
-  // It released sb1 on its own branch while it waits on CI, as 604a6cdc released biscuit/slot1 at 01:12:48Z.
-  w.info.placeReleased = { at: new Date().toISOString(), sandbox: 'sb1', branch: 'feature/w1', why: 'it waits on CI (w1935)' };
-  await gitNow('sb1');
-  const free = () => agents.places().find((p) => p.id === 'pc')!.freeSandboxes;
-  assert.equal(free(), 2);
-  let open!: () => void;
-  const gate = new Promise<void>((res) => (open = res));
-  const hands = mm as unknown as { switchBranch: (...a: unknown[]) => Promise<unknown> };
-  const real = hands.switchBranch.bind(mm);
-  hands.switchBranch = async (...a: unknown[]) => {
-    await gate;
-    return real(...a);
-  };
-  const prep = agents.prepareForNewWork('pc/sb1', undefined, 'W1911');
-  await until('sb1 handed', () => free() === 1);
-  await assert.rejects(agents.prepareForNewWork('pc/sb1', undefined, 'W1917'), /sandbox pc\/sb1 is being handed to new work W1911 now/);
-  open();
-  const done = await prep;
-  assert.equal(done.branch, 'sandbox/sb1-w1911', done.note);
-  // Handed over and no worker started in it (a failed start): free again.
-  assert.equal(free(), 2);
-});
-
 test('w3502: an editor start on a cold Library near the disk line warns (a re-import writes about 18 GB), and starts', async (t) => {
   const r = repos();
   t.after(() => fs.rmSync(r.root, { recursive: true, force: true, maxRetries: 5 }));
@@ -604,34 +420,4 @@ test("w3518: a welcome that lands while the pool looks at its sandboxes: the dis
   assert.equal(welcomed, true, 'the welcome landed inside the look');
   assert.deepEqual(events.filter((e) => /disk space (low|critical|is fine again)/.test(e.text)).map((e) => e.text), []);
   assert.equal(p.diskState().level, 'ok');
-});
-
-test('w4925: a repeat pair run for the same request carries the sandboxes its last run used, says so to the dispatcher, and prefers their computers', async (t) => {
-  const { store, sessions, mm, agents } = await twoSandboxes(t);
-  const w = mm.createSession('pc', { kind: 'worker', title: 'w4880 work', permissionMode: 'default', sandbox: 'sb1' });
-  sessions.send(w.info.id, 'go');
-  await until('w live and idle', () => w.live && w.info.status === 'idle');
-  const by = { userId: 'lothsahn', displayName: 'Lothsahn' };
-  const now = new Date().toISOString();
-  const item: WorkItem = { id: 'w4880', title: 'Black hole station fix', brief: 'Do it.', priority: 'urgent', keys: [], requestedBy: by, requesters: [], humanAsked: true, status: 'active', createdAt: now, updatedAt: now, sessionIds: [w.info.id], overlaps: [], asks: 0, log: [] };
-  store.putWork(item);
-  store.workSeq = Math.max(store.workSeq, 4880);
-  const o = agents.orchestrators;
-  const first = /^Filed (w\d+)/.exec(o.filePair(w.info.id, { what: 'MP pair on PR #3990', brief: 'Run the MP pair on the branch.', commit: '9cc67303f5c7' }))![1];
-  assert.equal(store.work.get(first)!.pair?.warm, undefined, 'a first run has no earlier one');
-  o.pairStarted(first, [{ session: 's-leg1', sandbox: 'biscuit/slot2' }]);
-  // It ran and reported (here: closed by hand); the fix is pushed and its worker asks again.
-  store.putWork({ ...store.work.get(first)!, status: 'done', outcome: 'FAIL: did not compile' });
-  store.putWork({ ...store.work.get('w4880')!, status: 'active', blocked: undefined });
-  const again = /^Filed (w\d+)/.exec(o.filePair(w.info.id, { what: 'MP pair on PR #3990', brief: 'Run the MP pair on the fixed branch.', commit: 'd56c9f7ec6' }))![1];
-  const p = store.work.get(again)!;
-  assert.deepEqual(p.pair?.warm, { from: first, legs: ['biscuit/slot2'] });
-  assert.ok(p.brief.includes(warmText(p.pair!.warm!)), p.brief);
-  assert.match(warmText(p.pair!.warm!), new RegExp(`^Its request's last pair run, ${first}, ran in biscuit/slot2: start its leg there when it is FREE .*never wait for it\.$`));
-  // pairRoom: the warm computer first among those with room; a cached player of the commit still wins.
-  const fit = { m5: { platform: 'darwin' }, pc: { platform: 'win32' }, biscuit: { platform: 'win32' } };
-  assert.deepEqual(pairRoom(p, ['pc', 'biscuit'], fit).pick, ['biscuit']);
-  assert.deepEqual(pairRoom({ pair: { ...p.pair!, warm: undefined } }, ['pc', 'biscuit'], fit).pick, ['pc'], 'without it, placement\'s own order');
-  w.stop();
-  await until('w stopped', () => !w.live);
 });
