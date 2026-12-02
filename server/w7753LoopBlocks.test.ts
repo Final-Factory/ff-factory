@@ -112,3 +112,42 @@ test('w7753: the blocker watch lets the portal answer between cleared gates once
   // A 0 ms timer stands for the portal's other work; the first yield can come before it is due, so one turn may hold two.
   assert.ok(new Set(turns).size >= n - 1, `the clears were split across turns of the loop (${turns.join(',')})`);
 });
+
+test('w7753: places() outside a pass works out every machine inside a placement pass of its own (review w7776, should-fix 1)', async (t) => {
+  const { agents, store } = await setupOnMachine(t, {}, { sandboxes: ['alpha'] });
+  store.putSession(worker('x1', { status: 'running' }));
+  putRequests(store, [{ id: 'w1', status: 'active', sessionIds: ['x1'] }]);
+  const a = agents as unknown as { placesNow(): unknown; placesPass?: unknown };
+  const real = a.placesNow.bind(agents);
+  const inPass: boolean[] = [];
+  a.placesNow = () => {
+    inPass.push(!!a.placesPass);
+    return real();
+  };
+  agents.places();
+  assert.deepEqual(inPass, [true], 'worked out once, inside a pass, not over the whole ledger per agent');
+});
+
+test('w7753: a worker started since the ffu slot report, on an open FFU request, counts as placed there (review w7776, should-fix 2)', async (t) => {
+  const { agents, store } = await setupOnMachine(t, {}, { sandboxes: ['alpha'] });
+  const reportAt = new Date(Date.now() - 3_600_000).toISOString();
+  const ffuSlots = { at: reportAt, max: 4, slots: [{ id: 'slot1', holder: 's-slot1', free: false, stale: false }, { id: 'slot2', free: true, stale: false }] };
+  const m = (agents as unknown as { machines: { statsOf(id: string): unknown } }).machines;
+  const realStats = m.statsOf.bind(m);
+  m.statsOf = (id: string) => (id === 'pc' ? { ...((realStats(id) as object) ?? { memTotalBytes: 64e9, memFreeBytes: 32e9 }), ffuSlots } : realStats(id));
+  store.putSession(worker('f1', { status: 'running' }));
+  store.putSession(worker('g1', { status: 'running' }));
+  // Placed as live handles (the placement reads agents' sessions, not the store's).
+  const handles = (agents as unknown as { sessions: { sessions: Map<string, { info: SessionInfo }> } }).sessions.sessions;
+  for (const id of ['f1', 'g1']) handles.set(id, { info: store.sessions.get(id)!, stop: () => {} } as never);
+  t.after(() => ['f1', 'g1'].forEach((id) => handles.delete(id)));
+  putRequests(store, [
+    { id: 'w1', status: 'active', repo: 'Final-Factory/ffu', sessionIds: ['f1'] },
+    { id: 'w2', status: 'active', repo: 'Final-Factory/FinalFactory', sessionIds: ['g1'] },
+  ]);
+  const pc = agents.places().find((c) => c.id === 'pc');
+  assert.ok(pc, 'the machine is placed');
+  assert.equal(pc.ffuPlaced, 1, 'f1 (FFU, started since the report) counts; g1 (another repo) does not');
+  store.putWork({ ...store.work.get('w1')!, status: 'done' } as WorkItem);
+  assert.equal(agents.places().find((c) => c.id === 'pc')?.ffuPlaced, undefined, 'its request closed: it no longer counts');
+});
