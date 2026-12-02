@@ -111,6 +111,12 @@
   makes the homes under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent; on starts
   each sandbox agent in its slot's home once that is ready; off (the default) keeps every agent in the shared home. Takes
   effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER FfuSlotLease
+  With -Update (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker
+  only): set daemon.json's ffuSlotLease, as ops_worker machine_update ffu_slot_lease does, every OS. on: ffu-slot take and
+  release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each
+  slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
+  the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -223,6 +229,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
+    [ValidateSet('off', 'on')][string]$FfuSlotLease,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
@@ -412,6 +419,7 @@ if ($Update) {
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
+    if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }
