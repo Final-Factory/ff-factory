@@ -26,6 +26,9 @@
  * checkSystemTempWrite to the PreToolUse guard (server/guard.ts). Nothing is refused, so no worker can be locked out by it.
  */
 import os from 'node:os';
+import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cygpathCandidates } from './gitBashTmp.ts';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { SHELL_PAYLOAD_FLAGS, SUBSTITUTION, statements, unquote, verbOf, words } from './rootFence.ts';
@@ -46,12 +49,43 @@ export interface TmpWriteContext {
   /** Windows rules for MSYS paths (/c/Users/...). Default: the root (or temp) is a drive path. */
   win?: boolean;
   /**
-   * w7771: the shell that runs the command. In Git Bash on Windows, /tmp is a mount of the shell's own temp folder (Git for
-   * Windows' /etc/fstab: `none /tmp usertemp`, the Windows temp of the process, %TMP% then %TEMP%), so `/tmp/x` there is
-   * judged as the path it names, the worker's ffa-<session> folder when its TMP points there, and a real system temp folder
-   * still when it does not. PowerShell (or absent): /tmp stays /tmp (in PowerShell it is <drive>:/tmp, outside ffw).
+   * w7771: the shell that runs the command. In Git Bash on Windows (shell 'Bash'), /tmp is a mount (Git for Windows'
+   * /etc/fstab: `none /tmp usertemp`), so `/tmp/x` there is judged as the folder `bashTmp` says the mount names. PowerShell,
+   * cmd, or absent: /tmp stays /tmp (in PowerShell it is <drive>:/tmp, outside ffw), and so does a /tmp inside a nested
+   * `powershell -Command` or `cmd /c` string.
    */
   shell?: string;
+  /**
+   * w7771: the Windows folder Git Bash's /tmp is mounted on right now (`cygpath -w /tmp`), or undefined when it cannot be
+   * read. It is the temp folder of the user's first MSYS process, shared by every bash of the machine (server/gitBashTmp.ts,
+   * w603), so it is asked, not taken from this shell's TMP: at 2026-12-02 18:50Z on LothDesktop a shell with TMP=ffa-7c39a050
+   * had /tmp on another session's ffa-f97ef858. Asked only when a Bash command names /tmp. Undefined: /tmp is judged as /tmp.
+   */
+  bashTmp?: () => string | undefined;
+}
+
+let bashTmpCache: { at: number; dir: string | undefined } | undefined;
+
+/**
+ * w7771: Git Bash's /tmp as a Windows folder, read with Git's own cygpath (the one gitBashTmp.ts finds), kept 30 s. Undefined
+ * off Windows, without Git, or when cygpath fails: the fence then refuses /tmp as before.
+ */
+export function gitBashTmpSync(env: Record<string, string | undefined> = process.env, now = Date.now()): string | undefined {
+  if (process.platform !== 'win32') return undefined;
+  if (bashTmpCache && now - bashTmpCache.at < 30_000) return bashTmpCache.dir;
+  let dir: string | undefined;
+  try {
+    const cygpath = cygpathCandidates(env as NodeJS.ProcessEnv).find((p) => fs.existsSync(p));
+    if (cygpath) {
+      const r = spawnSync(cygpath, ['-w', '/tmp'], { encoding: 'utf8', timeout: 5_000, windowsHide: true });
+      const out = r.status === 0 ? (r.stdout ?? '').trim().split(/\r?\n/).pop()?.trim() : undefined;
+      dir = out && /^[a-zA-Z]:\\/.test(out) ? out.replace(/\\+$/, '') : undefined;
+    }
+  } catch {
+    dir = undefined;
+  }
+  bashTmpCache = { at: now, dir };
+  return dir;
 }
 
 /** One write the fence saw: the path as written and as it resolved. */
@@ -409,15 +443,23 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
   const env = ctx.env ?? {};
   const home = (ctx.home ?? env.HOME ?? env.USERPROFILE ?? os.homedir()).replace(/\\/g, '/');
   const win = ctx.win ?? /^[a-zA-Z]:[\\/]/.test(ctx.root ?? ctx.temp ?? '');
-  const usertemp = win && ctx.shell === 'Bash' ? (env.TMP || env.TEMP)?.replace(/\\/g, '/').replace(/\/+$/, '') : undefined;
+  // w7771: Git Bash's /tmp mount, asked once and only if a /tmp path comes up; off inside a nested cmd or PowerShell string
+  let mounted: string | undefined | null = null;
+  let posixTmp = win && ctx.shell === 'Bash' && !!ctx.bashTmp;
+  const usertemp = (): string | undefined => {
+    if (!posixTmp) return undefined;
+    if (mounted === null) mounted = ctx.bashTmp?.()?.replace(/\\/g, '/').replace(/\/+$/, '');
+    return mounted && /^[a-zA-Z]:\//.test(mounted) ? mounted : undefined;
+  };
   const own = [ctx.root, ctx.temp, ctx.sandbox, env.TMPDIR].filter((d): d is string => !!d).map((d) => norm(msys(d, win)));
   let dir: string | undefined = ctx.cwd ? norm(msys(ctx.cwd, win)) : undefined;
   const found: TempWrite[] = [];
 
   function msys(p: string, w: boolean): string {
     let s = p.replace(/\\/g, '/');
-    // w7771: Git Bash's /tmp is the shell's Windows temp folder (its usertemp mount), the path cygpath -w gives
-    if (usertemp && /^[a-zA-Z]:\//.test(usertemp) && /^\/tmp(?:\/|$)/.test(s)) s = usertemp + s.slice(4);
+    // w7771: Git Bash's /tmp is the folder its usertemp mount names, the path cygpath -w gives
+    const ut = /^\/tmp(?:\/|$)/.test(s) ? usertemp() : undefined;
+    if (ut) s = ut + s.slice(4);
     return w ? s.replace(/^\/cygdrive\/([a-zA-Z])(?=\/|$)/, '$1:').replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:') : s;
   }
   const resolve = (raw: string): string | undefined => {
@@ -465,7 +507,10 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
         }
         const payload = args.findIndex((a, k) => SHELL_PAYLOAD_FLAGS.has(unquote(a).toLowerCase()) && k + 1 < args.length);
         if (payload >= 0 && /^(?:bash|sh|zsh|dash|cmd|powershell|pwsh)$/.test(verb) && depth < 3) {
+          const was = posixTmp;
+          if (!/^(?:bash|sh|zsh|dash)$/.test(verb)) posixTmp = false;
           run(unquote(args.slice(payload + 1).join(' ')), depth + 1);
+          posixTmp = was;
           continue;
         }
         for (const { raw, how } of writtenBy(verb, args)) judge(raw, how);
@@ -515,7 +560,7 @@ export function tmpWriteHook(o: TmpWriteHookOpts): HookCallback {
     if (typeof cmd !== 'string') return {};
     let writes: TempWrite[];
     try {
-      writes = systemTempWrites(cmd, { root: o.root, temp: o.temp, sandbox: o.sandbox, env: o.env, cwd: input.cwd || o.sandbox, shell: input.tool_name });
+      writes = systemTempWrites(cmd, { root: o.root, temp: o.temp, sandbox: o.sandbox, env: o.env, cwd: input.cwd || o.sandbox, shell: input.tool_name, bashTmp: () => gitBashTmpSync(o.env) });
     } catch {
       return {};
     }

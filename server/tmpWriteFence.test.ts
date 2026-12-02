@@ -275,27 +275,40 @@ test("w6050: real temp writes from workers' transcripts (Nov 12-26) are all seen
     assert.deepEqual(paths(cmd, LINUX), [], cmd);
 });
 
-test("w7771: in Git Bash on Windows /tmp is the shell's own temp folder (the usertemp mount), so a write or delete there passes; a real system temp folder is still refused", () => {
-  const bash: TmpWriteContext = { ...WIN, shell: 'Bash' };
-  // LothDesktop 2026-12-02: TMPDIR=/tmp in the shell, cygpath -w /tmp/x = V:\ffw\tmp\ffa-<session>\x
-  for (const cmd of ['rm -f /tmp/x', 'echo hi > /tmp/x', 'mkdir -p /tmp/leg-1 && cp a /tmp/leg-1/', 'rm -f "/tmp"/x.png', 'touch /tmp']) assert.deepEqual(paths(cmd, bash), [], cmd);
-  // PowerShell's /tmp is <drive>:\tmp, not the mount: still refused, as before
-  assert.notEqual(paths('Remove-Item /tmp/x', { ...WIN, shell: 'PowerShell' }).length, 0);
-  assert.notEqual(paths('rm -f /tmp/x', WIN).length, 0, 'no shell named: unchanged');
-  // a shell whose TMP/TEMP is the user's AppData temp: /tmp is that system folder, refused under its real path
-  const sys: TmpWriteContext = { ...bash, env: { ...WIN.env, TEMP: 'C:\\Users\\loth\\AppData\\Local\\Temp', TMP: 'C:\\Users\\loth\\AppData\\Local\\Temp' } };
-  assert.deepEqual(paths('rm -f /tmp/x', sys), ['c:/users/loth/appdata/local/temp/x']);
-  // no TMP or TEMP: nothing to map, /tmp is judged as /tmp
-  assert.notEqual(paths('rm -f /tmp/x', { ...bash, env: { TMPDIR: WIN.env!.TMPDIR } }).length, 0);
-  // the other system temp folders stay refused in Git Bash, and Linux and macOS /tmp are unchanged
-  for (const cmd of ['rm -f /var/tmp/x', 'echo > C:/Windows/Temp/x', 'rm -f C:/Users/loth/AppData/Local/Temp/x', 'rm -f /tmpfoo/x/../../tmp/y']) assert.notEqual(paths(cmd, bash).length, 0, cmd);
-  assert.notEqual(paths('rm -f /tmp/x', { ...LINUX, shell: 'Bash' }).length, 0);
+test("w7771: in Git Bash on Windows /tmp is judged as the folder its mount names (cygpath -w /tmp): inside ffw it passes, a real system temp folder is still refused", () => {
+  let asked = 0;
+  const at = (dir: string | undefined): TmpWriteContext => ({ ...WIN, shell: 'Bash', bashTmp: () => (asked++, dir) });
+  // LothDesktop 2026-12-02: the mount is shared by every bash of the machine, on the first MSYS process's ffa-<session>
+  const own = at('V:\\ffw\\tmp\\ffa-3');
+  const other = at('V:\\ffw\\tmp\\ffa-f97ef858');
+  for (const ctx of [own, other])
+    for (const cmd of ['rm -f /tmp/x', 'echo hi > /tmp/x', 'mkdir -p /tmp/leg-1 && cp a /tmp/leg-1/', 'rm -f "/tmp"/x.png', 'touch /tmp', 'bash -c "rm -f /tmp/x"'])
+      assert.deepEqual(paths(cmd, ctx), [], cmd);
+  // the mount on the user's AppData temp (a first MSYS process started outside ffw): refused under its real path
+  assert.deepEqual(paths('rm -f /tmp/x', at('C:\\Users\\loth\\AppData\\Local\\Temp')), ['c:/users/loth/appdata/local/temp/x']);
+  // the mount cannot be read, or reads as no drive path: /tmp is judged as /tmp
+  for (const ctx of [at(undefined), at('/tmp'), { ...WIN, shell: 'Bash' }]) assert.notEqual(paths('rm -f /tmp/x', ctx).length, 0);
+  // not this shell's TMP: a shell whose TMP is inside ffw while the mount is AppData temp is still refused
+  assert.notEqual(paths('rm -f /tmp/x', at('C:\\Users\\loth\\AppData\\Local\\Temp')).length, 0);
+  // a nested cmd or PowerShell string: its /tmp is <drive>:/tmp, not the mount
+  for (const cmd of ['powershell -Command "Remove-Item /tmp/x"', 'pwsh -c "New-Item /tmp/x"', 'cmd /c "echo hi > /tmp/x"']) assert.notEqual(paths(cmd, own).length, 0, cmd);
+  // PowerShell, no shell named, Linux and macOS: /tmp is unchanged
+  assert.notEqual(paths('Remove-Item /tmp/x', { ...own, shell: 'PowerShell' }).length, 0);
+  assert.notEqual(paths('rm -f /tmp/x', { ...own, shell: undefined }).length, 0, 'no shell named: unchanged');
+  assert.notEqual(paths('rm -f /tmp/x', { ...LINUX, shell: 'Bash', bashTmp: () => '/home/x' }).length, 0);
   assert.notEqual(paths('rm -f /tmp/x', { ...MAC, shell: 'Bash' }).length, 0);
+  // the other system temp folders stay refused in Git Bash
+  for (const cmd of ['rm -f /var/tmp/x', 'echo > C:/Windows/Temp/x', 'rm -f C:/Users/loth/AppData/Local/Temp/x', 'rm -f /tmpfoo/x/../../tmp/y']) assert.notEqual(paths(cmd, own).length, 0, cmd);
+  // asked only when a command names /tmp
+  asked = 0;
+  paths('echo hi > V:/ffw/tmp/ffa-3/x && rm -f /var/tmp/x', own);
+  assert.equal(asked, 0);
 });
 
-test('w7771: the PreToolUse guard on Windows lets Bash delete in /tmp (its own temp folder) and still refuses PowerShell /tmp and AppData temp', async () => {
+test('w7771: the PreToolUse guard on Windows lets Bash delete in /tmp when its mount is inside ffw, and still refuses PowerShell /tmp, AppData temp and an unreadable or AppData mount', async () => {
+  let mount: string | undefined = 'V:\\ffw\\tmp\\ffa-f97ef858';
   const run = async (command: string, tool = 'Bash') => {
-    const g = sandboxGuard({ sandboxId: 'slot5', sandboxPath: WIN.sandbox!, protectedPaths: ['V:\\ffw\\repo'], workerRoot: WIN.root, env: WIN.env, home: WIN.home, tmpWriteEnforce: true, platform: 'win32' });
+    const g = sandboxGuard({ sandboxId: 'slot5', sandboxPath: WIN.sandbox!, protectedPaths: ['V:\\ffw\\repo'], workerRoot: WIN.root, env: WIN.env, home: WIN.home, tmpWriteEnforce: true, platform: 'win32', gitBashTmp: () => mount });
     const r = (await g({ hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, tool_use_id: 'x', session_id: 's', transcript_path: '', cwd: WIN.cwd } as never, 'x', { signal: new AbortController().signal })) as {
       hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
     };
@@ -304,4 +317,8 @@ test('w7771: the PreToolUse guard on Windows lets Bash delete in /tmp (its own t
   for (const cmd of ['rm -f /tmp/x', 'echo hi > /tmp/leg-1/out.txt', 'cd /tmp && rm -f x.png']) assert.equal(await run(cmd), '', cmd);
   assert.match(await run('Remove-Item /tmp/x', 'PowerShell'), /system temp folder/);
   assert.match(await run('echo hi > C:/Users/loth/AppData/Local/Temp/x'), /system temp folder/);
+  mount = 'C:\\Users\\loth\\AppData\\Local\\Temp';
+  assert.match(await run('rm -f /tmp/x'), /system temp folder/);
+  mount = undefined;
+  assert.match(await run('rm -f /tmp/x'), /system temp folder/);
 });

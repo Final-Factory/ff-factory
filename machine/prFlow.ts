@@ -238,16 +238,13 @@ function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string
  * (pull_request, workflow_dispatch, push). Nothing readable: none, as before.
  */
 export function unindexedHeadRuns(d: Pick<PrDeps, 'run'>, repo: string, sha: string): WorkflowRun[] {
-  const c = d.run('gh', ['api', `repos/${repo}/commits/${sha}/check-runs?per_page=100`]);
+  // every page (a head with more than 100 check runs keeps its later runs), one details_url per line
+  const c = d.run('gh', ['api', `repos/${repo}/commits/${sha}/check-runs?per_page=100`, '--paginate', '--jq', '.check_runs[] | (.details_url // .html_url // "")']);
   if (c.code !== 0) return [];
   const ids = new Set<number>();
-  try {
-    for (const r of (JSON.parse(c.out) as { check_runs?: { details_url?: string; html_url?: string }[] }).check_runs ?? []) {
-      const m = /\/actions\/runs\/(\d+)/.exec(r.details_url || r.html_url || '');
-      if (m) ids.add(Number(m[1]));
-    }
-  } catch {
-    return [];
+  for (const line of c.out.split('\n')) {
+    const m = /\/actions\/runs\/(\d+)/.exec(line);
+    if (m) ids.add(Number(m[1]));
   }
   const runs: WorkflowRun[] = [];
   for (const id of ids) {
@@ -365,17 +362,32 @@ function prWorkflows(d: Pick<PrDeps, 'run'>, pr: Pr): { files: string[]; names: 
 export function workflowsWithoutRun(d: Pick<PrDeps, 'run'>, pr: Pr, runs: WorkflowRun[]): string[] {
   const w = prWorkflows(d, pr);
   if (typeof w === 'string') return [`the pull request's workflows (${w})`];
+  // GitHub runs the merged workflow files: the head's (one the PR adds or changes), and a base one the head lacks only when
+  // the PR did not delete or rename it (the head is behind the base)
+  const repo = repoOf(pr.url);
+  const h = d.run('gh', ['api', `repos/${repo}/contents/.github/workflows?ref=${pr.headRefOid}`, '--jq', '.[] | select(.type == "file") | .name']);
+  if (h.code !== 0) return [`the pull request's workflows (the head's workflows could not be listed: ${(h.err || h.out).trim().split('\n').pop()})`];
+  const headNames = h.out
+    .split('\n')
+    .map((n) => n.trim())
+    .filter((n) => /\.ya?ml$/.test(n));
+  const loadHead = (name: string) => {
+    const r = d.run('gh', ['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/.github/workflows/${name}?ref=${pr.headRefOid}`]);
+    return r.code === 0 ? r.out : undefined;
+  };
+  const touched = new Set(w.files);
+  const names = [...new Set([...headNames, ...w.names.filter((n) => !headNames.includes(n) && !touched.has(`.github/workflows/${n}`))])];
   const ran = new Set(runs.map((r) => (r.path ?? '').replace(/^\.github\/workflows\//, '')).filter(Boolean));
   const out: string[] = [];
-  for (const name of w.names) {
+  for (const name of names) {
     if (ran.has(name)) continue;
-    const yaml = w.load(name);
+    const yaml = headNames.includes(name) ? loadHead(name) : w.load(name);
     if (yaml === undefined) {
       out.push(`${name} (could not be read)`);
       continue;
     }
-    // over MAX_FILES GitHub reads no path filter, so a filtered workflow runs too: workflowTrigger is asked only within it
-    if (w.files.length > MAX_FILES || workflowTrigger(yaml, w.files, pr.baseRefName).kind === 'runs')
+    // over MAX_FILES GitHub reads no path filter (a filtered workflow runs too), while its branch filter still holds
+    if (workflowTrigger(yaml, w.files, pr.baseRefName, w.files.length <= MAX_FILES).kind === 'runs')
       out.push(`${name} (no run on this head, and the pull request would run it: gh workflow run ${name} --ref ${pr.headRefName ?? '<branch>'})`);
   }
   return out;

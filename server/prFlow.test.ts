@@ -348,16 +348,21 @@ test("w6038: push and merge refuse in an ffu slot another session holds, naming 
 
 test('w7771: ff-pr merge counts runs gh run list missed (filtered search unindexed), workflow_dispatch ones included, read through the check runs', () => {
   const R = 'repos/Final-Factory/ff-factory';
-  const cr = (ids: number[]) => ok(JSON.stringify({ check_runs: ids.flatMap((id) => [{ details_url: `https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}1` }, { details_url: `https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}2` }]) }));
+  // gh api --paginate --jq: one details_url per line, every page
+  const cr = (ids: number[]) => ok(ids.flatMap((id) => [`https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}1`, `https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}2`, '']).join('\n'));
   const run = (id: number, name: string, file: string, conclusion: string, head = SHA) => ok(JSON.stringify({ id, name, path: `.github/workflows/${file}`, event: 'workflow_dispatch', status: 'completed', conclusion, head_sha: head }));
   // the base's workflows: ci.yml and windows.yml run on every pull request, vm-scripts.yml only on vm/**, release.yml never
-  const workflows = {
-    [`gh api ${R}/contents/.github/workflows?ref=main`]: ok('ci.yml\nwindows.yml\nvm-scripts.yml\nrelease.yml\n'),
-    [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/ci.yml?ref=main`]: ok('on:\n  pull_request:\n  push:\n    branches: [main]\n'),
-    [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/windows.yml?ref=main`]: ok('on: [pull_request, workflow_dispatch]\n'),
-    [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/vm-scripts.yml?ref=main`]: ok("on:\n  pull_request:\n    branches: [main]\n    paths: ['vm/**']\n"),
-    [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/release.yml?ref=main`]: ok('on:\n  push:\n    tags: [v*]\n'),
+  const yamls: Record<string, string> = {
+    'ci.yml': 'on:\n  pull_request:\n  push:\n    branches: [main]\n',
+    'windows.yml': 'on: [pull_request, workflow_dispatch]\n',
+    'vm-scripts.yml': "on:\n  pull_request:\n    branches: [main]\n    paths: ['vm/**']\n",
+    'release.yml': 'on:\n  push:\n    tags: [v*]\n',
   };
+  const at = (ref: string, names: Record<string, string>) => ({
+    [`gh api ${R}/contents/.github/workflows?ref=${ref}`]: ok(Object.keys(names).join('\n') + '\n'),
+    ...Object.fromEntries(Object.entries(names).map(([n, y]) => [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/${n}?ref=${ref}`, ok(y)])),
+  });
+  const workflows = { ...at('main', yamls), ...at(SHA, yamls) };
   const world = (conclusion: string, files = 'server/x.ts\n', ids = [11, 12, 13]) => ({
     ...base,
     'git branch --show-current': ok('w1478-x\n'),
@@ -397,6 +402,28 @@ test('w7771: ff-pr merge counts runs gh run list missed (filtered search unindex
   assert.equal(prMain(['merge'], none), 3);
   assert.match(none.said, /no workflow run on this head yet/);
   // runs gh run list found keep the old reading: no workflow-file check
+  // a workflow the PR adds runs on it: required too; one the PR deletes is not; a base one the (older) head lacks still is
+  const added = fake({ ...world('success'), ...at(SHA, { ...yamls, 'new.yml': 'on: pull_request\n' }) });
+  assert.equal(prMain(['merge'], added), 3, added.said);
+  assert.match(added.said, /new\.yml \(no run on this head/);
+  const { 'windows.yml': _w, ...noWindows } = yamls;
+  const deleted = fake({ ...world('success', 'server/x.ts\n.github/workflows/windows.yml\n', [11]), ...at(SHA, noWindows) });
+  assert.equal(prMain(['merge'], deleted), 0, deleted.said);
+  const behind = fake({ ...world('success', 'server/x.ts\n', [11]), ...at(SHA, noWindows) });
+  assert.equal(prMain(['merge'], behind), 3, behind.said);
+  assert.match(behind.said, /windows\.yml \(no run on this head/);
+  // over MAX_FILES: path filters are not read (vm-scripts.yml is required), a workflow with no pull_request trigger never is
+  const many = Array.from({ length: 301 }, (_, i) => `server/f${i}.ts`).join('\n') + '\n';
+  const big = fake(world('success', many));
+  assert.equal(prMain(['merge'], big), 3, big.said);
+  assert.match(big.said, /vm-scripts\.yml \(no run on this head/);
+  assert.doesNotMatch(big.said, /release\.yml/);
+  // the head's workflows unreadable: not green
+  const headBlind = fake({ ...world('success'), [`gh api ${R}/contents/.github/workflows?ref=${SHA}`]: fail('HTTP 502') });
+  assert.equal(prMain(['merge'], headBlind), 3, headBlind.said);
+  assert.match(headBlind.said, /the head's workflows could not be listed/);
+  // check runs past the first page are read (--paginate)
+  assert.ok(green.ran.some((l) => l.startsWith(`gh api ${R}/commits/${SHA}/check-runs?per_page=100 --paginate`)));
   const listed = fake({ 'gh pr view': [ok(pr()), ok(pr({ state: 'MERGED' }))], 'gh run list': ok(JSON.stringify([{ databaseId: 9, workflowName: 'ci', status: 'completed', conclusion: 'success' }])) });
   assert.equal(prMain(['merge'], listed), 0, listed.said);
   assert.ok(!listed.ran.some((l) => l.includes('/pulls/7/files')));
