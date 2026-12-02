@@ -4,19 +4,35 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { RUNNER_PRIORITY_ENFORCE } from './runnerPriority.ts';
+import type { Exec } from './lowIntegrity.ts';
 import {
   ADOPT_PROFILES,
   ADOPT_SCRIPT,
   RunnerAdopt,
+  adoptListenerRoots,
+  adoptPath,
   adoptedEnv,
+  deleteFinal,
+  keepPathEntry,
+  parseDeleteAnswer,
+  parseKillAnswer,
+  winDeleteFiles,
+  winKillTree,
   envOutsideRoot,
   findSources,
+  lastEnvValue,
+  logSafe,
   plainChain,
+  readPlainFile,
   readRegistrationFiles,
   registrationProblem,
   runnerAdoptMsgProblem,
   namesFolder,
+  runKillingTree,
   runsAs,
+  schtasksText,
+  scriptPid,
   taskListed,
   type RunnerAdoptDeps,
 } from './runnerAdopt.ts';
@@ -159,7 +175,13 @@ const SCRIPT = '# the installer\r\n';
 const sha = (t: string) => createHash('sha256').update(Buffer.from(t, 'utf8')).digest('hex');
 
 /** Fake hands: the "script" writes .path and .env into the target as the real one does; calls are recorded. */
-type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots'> & {
+type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck' | 'deleteFiles'> & {
+  /** The worker-copy delete; deleteFinal by path by default. */
+  deleteFiles?: RunnerAdoptDeps['deleteFiles'];
+  /** icacls reads this folder Low (or cannot read it): <root>\ffu-runners ('home') or the installer's stage ('stage'). */
+  stageRefuses?: 'home' | 'stage';
+  /** Each run's staged script path and what its stage held then. */
+  staged?: { script: string; held: string[] }[];
   listenAfter?: number;
   scriptCode?: number;
   listeningIn?: string[];
@@ -178,6 +200,12 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots'> & {
   taskMadeByScript?: boolean;
   /** The folder the task's action names (default: the target). */
   taskFolder?: string;
+  /** From this listing on (0-based) a task of the name is listed: one made by hand while the adopt runs. */
+  taskAppearsAt?: number;
+  /** The installer timed out: runScript answers so (its tree ended), after making its task when taskMadeByScript allows. */
+  runTimedOut?: string;
+  /** With runTimedOut: whether the tree's end was confirmed (default true). */
+  runEnded?: boolean;
 };
 
 /** schtasks /query /fo csv /nh as Windows prints it: a blank line, then one row per task and trigger. */
@@ -187,7 +215,10 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
   const calls: string[] = [];
   let looks = 0;
   let made = false;
+  let lists = 0;
   let deletedWhileTarget: boolean | undefined;
+  // a clock that moves only by the fake sleep: a wait that loops (the listener poll) ends at once, never a busy spin
+  let clock = 0;
   const d: RunnerAdoptDeps = {
     machine: 'lothlaptop',
     root,
@@ -197,6 +228,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       return { text: SCRIPT };
     },
     runScript: async (script, labels, name, env) => {
+      o.staged?.push({ script, held: fs.readdirSync(path.dirname(script)).sort() });
       calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START} logon=${env.FFU_RUNNER_LOGON_TASK}`);
       const dir = path.join(env.FF_WORKER_ROOT, 'ffu-runners', name);
       fs.writeFileSync(path.join(dir, '.path'), `${env.CARGO_HOME}\\bin;C:\\Program Files\\Git\\bin;C:\\Windows`);
@@ -204,6 +236,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       made = true;
       const code = o.scriptCode ?? 0;
       if (o.lockHome) fs.chmodSync(path.dirname(dir), 0o555);
+      if (o.runTimedOut) return { code: -1, out: 'rustup: downloading', timedOut: o.runTimedOut, ended: o.runEnded ?? true };
       return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : 'boom' };
     },
     task: async (verb, name) => {
@@ -212,7 +245,8 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       if (verb === 'list') {
         if (o.taskList) return o.taskList;
         // the installer makes the task: from its run on it is listed, unless it failed before (taskMadeByScript false)
-        const there = o.taskThere || (made && o.taskMadeByScript !== false);
+        const there = o.taskThere || (o.taskAppearsAt !== undefined && lists >= o.taskAppearsAt) || (made && o.taskMadeByScript !== false);
+        lists++;
         return { code: 0, out: there ? `${TASKS}"\\${name.toUpperCase()}","N/A","Ready"\r\n` : TASKS };
       }
       if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d &quot;${o.taskFolder ?? path.join(root, 'ffu-runners', name)}&quot; &amp;&amp; run.cmd</Arguments></Exec>` };
@@ -225,13 +259,22 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       if (o.listeningThrowsAt !== undefined && looks >= o.listeningThrowsAt) throw new Error('process census failed');
       return o.listenAfter !== undefined && looks++ >= o.listenAfter;
     },
+    stageCheck: async (dir) => {
+      const n = path.basename(dir).startsWith('runner-adopt-') ? 'runner-adopt-*' : path.basename(dir);
+      calls.push(`stage ${n}`);
+      if (o.stageRefuses && n.startsWith(o.stageRefuses === 'home' ? 'ffu-runners' : 'runner-adopt-')) throw new Error(`the staging folder ${dir} is labelled Low, so a worker could write the copy before it starts`);
+    },
     listenerRoots: async () => {
       if (o.roots === 'throw') throw new Error('Get-CimInstance failed');
       return [...(o.listeningIn ?? []), ...(o.roots ?? [])].map((r) => r.replaceAll('\\', '/'));
     },
     python: () => ({ dir: path.join(root, 'tools', 'python'), why: 'stamped' }),
     log: (l) => calls.push(`log ${l}`),
-    sleep: async () => {},
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+    deleteFiles: async (dir, want, files) => deleteFinal(dir, want, files),
     ...o,
   };
   return { d, calls, deletedWhileTarget: () => deletedWhileTarget };
@@ -246,8 +289,10 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      [`task list ${NAME}`, 'fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
+      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
     );
+    // w7725: the installer's fresh stage is gone after the run
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), []);
     assert.deepEqual(fs.readdirSync(target).sort(), ['.credentials', '.credentials_rsaparams', '.env', '.path', '.runner']);
     assert.deepEqual(fs.readFileSync(path.join(target, '.credentials_rsaparams')), DPAPI);
     const env = fs.readFileSync(path.join(target, '.env'), 'utf8');
@@ -541,4 +586,549 @@ test('a clean-up that cannot remove the folder still deletes the task first and 
     fs.chmodSync(path.join(root, 'ffu-runners'), 0o755);
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('w7705 F3: a task that appears before the installer runs stops it, and the undo leaves that task alone', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    // the first listing is clean, the second (just before the installer) lists a task made by hand meanwhile
+    const { d, calls } = fakeDeps(root, { taskAppearsAt: 1, taskFolder: 'V:\\hand\\ffu-lothlaptop-1' });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /appeared while the registration was copied/);
+    const acts = calls.filter((c) => !c.startsWith('log'));
+    assert.deepEqual(acts, [`task list ${NAME}`, 'fetch -', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`], 'no installer, no xml look, no delete');
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F3: a second listing that is no answer stops the installer too (fails closed)', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root);
+    let n = 0;
+    const task = d.task;
+    d.task = async (verb, name) => (verb === 'list' && n++ === 1 ? { code: 1, out: 'ERROR: busy' } : task(verb, name));
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /could not be listed again before the installer \(schtasks exit 1\)/);
+    assert.ok(!calls.some((c) => c.startsWith('run ')), 'the installer never ran');
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F4: a Runner.Listener whose command line was not readable makes the census unknown, and the adopt refuses', async () => {
+  const known = { pid: 10, ppid: 1, cmd: '"V:\\ffw\\ffu-runners\\ffu-a\\bin\\Runner.Listener.exe" run --startuptype service', name: 'Runner.Listener.exe' };
+  assert.deepEqual(adoptListenerRoots([known, { pid: 11, ppid: 1, cmd: 'cmd.exe /c x', name: 'cmd.exe' }]), ['V:/ffw/ffu-runners/ffu-a']);
+  // parseWinProcs gives the name as the command line when CIM could not read it (elevated, another user's, a service's)
+  for (const blind of [
+    { pid: 12, ppid: 1, cmd: 'Runner.Listener.exe', name: 'Runner.Listener.exe' },
+    { pid: 13, ppid: 1, cmd: '', name: 'Runner.Listener.exe' },
+    { pid: 14, ppid: 1, cmd: 'Runner.Listener' },
+  ]) {
+    assert.throws(() => adoptListenerRoots([known, blind]), new RegExp(`pid ${blind.pid}.*unknown`));
+  }
+  // a worker or another program naming a listener in its arguments is not a blind listener
+  assert.deepEqual(adoptListenerRoots([known, { pid: 15, ppid: 1, cmd: 'powershell -c Get-Process Runner.Listener', name: 'powershell.exe' }]).length, 1);
+  // review S3: a listener started by a relative or \\?\ path gives a root that cannot be placed, so it is blind too
+  for (const cmd of ['.\\bin\\Runner.Listener.exe run', '..\\ffu-x\\bin\\Runner.Listener.exe run', '"\\\\?\\V:\\ffw\\ffu-runners\\ffu-x\\bin\\Runner.Listener.exe" run'])
+    assert.throws(() => adoptListenerRoots([known, { pid: 21, ppid: 1, cmd, name: 'Runner.Listener.exe' }]), /pid 21.*unknown/, cmd);
+  // a UNC root (the census reads it as /host/share/r) cannot be placed either
+  assert.throws(() => adoptListenerRoots([{ pid: 22, ppid: 1, cmd: '\\\\host\\share\\r\\bin\\Runner.Listener.exe run', name: 'Runner.Listener.exe' }]), /pid 22/);
+
+  const { root, source } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root);
+    d.listenerRoots = async () => adoptListenerRoots([{ pid: 12, ppid: 1, cmd: 'Runner.Listener.exe', name: 'Runner.Listener.exe' }]);
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /could not be listed .*could not be read.*refused, nothing was changed/);
+    assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [], 'no task call, no fetch, no installer');
+    assert.equal(fs.existsSync(path.join(root, 'ffu-runners', NAME)), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F5: at the timeout the whole tree is ended before the run is aborted, and the answer says so', { timeout: 30_000 }, async () => {
+  const order: string[] = [];
+  const r = await runKillingTree({
+    timeoutMs: 20,
+    start: (signal) =>
+      new Promise((resolve) => {
+        signal.addEventListener('abort', () => {
+          order.push('abort');
+          resolve({ code: 1, out: 'killed' });
+        });
+      }),
+    findPid: async () => {
+      order.push('find');
+      return 4242;
+    },
+    killTree: async (pid) => {
+      order.push(`kill ${pid}`);
+      return { code: 0 };
+    },
+  });
+  assert.deepEqual(order, ['find', 'kill 4242', 'abort']);
+  assert.equal(r.code, -1);
+  assert.match(r.timedOut ?? '', /process tree \(powershell pid 4242\) was ended/);
+  assert.equal(r.ended, true);
+
+  // no pid found, or a kill that fails: still aborted and said, and the end is not confirmed
+  const onAbort = (s: AbortSignal) => new Promise<{ code: number; out: string }>((res) => s.addEventListener('abort', () => res({ code: 1, out: '' })));
+  const r2 = await runKillingTree({ timeoutMs: 5, start: onAbort, findPid: async () => undefined, killTree: async () => ({ code: 0 }) });
+  assert.match(r2.timedOut ?? '', /could not be found/);
+  assert.equal(r2.ended, false);
+  const r3 = await runKillingTree({ timeoutMs: 5, start: onAbort, findPid: async () => 7, killTree: async () => ({ code: 128 }) });
+  assert.match(r3.timedOut ?? '', /taskkill \/T \/F \/PID 7 answered 128/);
+  assert.equal(r3.ended, false);
+  // a run that ends in time is answered as it is, and nothing is killed
+  let killed = false;
+  const r4 = await runKillingTree({ timeoutMs: 10_000, start: async () => ({ code: 0, out: 'OK: x' }), findPid: async () => 1, killTree: async () => ((killed = true), { code: 0 }) });
+  assert.deepEqual(r4, { code: 0, out: 'OK: x' });
+  assert.equal(killed, false);
+});
+
+test('w7705 F5 (review M1): a run that never answers its abort is let go after the grace, unconfirmed', { timeout: 30_000 }, async () => {
+  // an abort after powershell exited does nothing, and execFile waits for every holder of its pipes
+  const t0 = Date.now();
+  const r = await runKillingTree({ timeoutMs: 5, graceMs: 30, start: () => new Promise(() => undefined), findPid: async () => 9, killTree: async () => ({ code: 0 }) });
+  assert.ok(Date.now() - t0 < 2000, 'answered by timeout + grace');
+  assert.equal(r.ended, false);
+  assert.match(r.timedOut ?? '', /was ended, and the run did not answer within 0\.03 s of its abort/);
+});
+
+test('w7705 F5 (review S1): a run that ends while its pid is looked up is answered as it is, and nothing is killed', { timeout: 30_000 }, async () => {
+  let finish: (v: { code: number; out: string }) => void = () => undefined;
+  let killed = false;
+  const r = await runKillingTree({
+    timeoutMs: 5,
+    start: () => new Promise((res) => (finish = res)),
+    findPid: async () => {
+      finish({ code: 0, out: 'OK: late' });
+      await new Promise((res) => setTimeout(res, 5));
+      return 9;
+    },
+    killTree: async () => ((killed = true), { code: 0 }),
+  });
+  assert.deepEqual(r, { code: 0, out: 'OK: late' });
+  assert.equal(killed, false);
+});
+
+test('w7705 F5: scriptPid finds only the daemon\'s own powershell running the staged script', () => {
+  const script = 'V:\\ffw\\tmp-daemon\\runner-adopt\\install-ffu-runner.ps1';
+  const ps = (pid: number, ppid: number, file: string) => ({ pid, ppid, cmd: `"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -File ${file} ffu-windows -Name ffu-x`, name: 'powershell.exe' });
+  assert.equal(scriptPid([ps(5, 99, script), ps(6, 100, script)], script, 100), 6);
+  assert.equal(scriptPid([ps(5, 100, 'V:\\ffw\\sandboxes\\x\\install-ffu-runner.ps1')], script, 100), undefined);
+  assert.equal(scriptPid([ps(6, 100, script.toUpperCase().replace(/\\/g, '/'))], script, 100), 6);
+  assert.equal(scriptPid([{ pid: 7, ppid: 100, cmd: `notepad.exe ${script}`, name: 'notepad.exe' }], script, 100), undefined);
+});
+
+test('w7705 F5: an installer that timed out is undone, and the answer names the timeout and how its tree ended', { timeout: 30_000 }, async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { runTimedOut: 'its process tree (powershell pid 9) was ended', taskMadeByScript: false });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /the installer timed out after \d+ min \(its process tree \(powershell pid 9\) was ended\)/);
+    assert.match(r.text, /was removed, and the registration stays/);
+    assert.ok(!calls.includes(`task delete ${NAME}`));
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 F5 (review S2): an installer whose end is not confirmed keeps its folder and any task, and says so', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { runTimedOut: 'taskkill /T /F /PID 9 answered 128', runEnded: false, taskMadeByScript: false });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed', r.text);
+    assert.match(r.text, /timed out after \d+ min \(taskkill \/T \/F \/PID 9 answered 128\).*may still be running, so .* were kept/);
+    assert.equal(calls.filter((c) => c.startsWith('task ')).length, 2, 'no listing or delete after the run');
+    assert.ok(fs.existsSync(target));
+    assert.equal(fs.readdirSync(source).length, 4);
+    // its stage is its TEMP: kept with the rest, and named
+    assert.equal(fs.readdirSync(path.join(root, 'tmp-daemon')).length, 1);
+    assert.match(r.text, /its stage .*runner-adopt-/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 1: deleteFinal checks each file\'s final path just before its delete, and stops at a junction or link swapped in', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adopt-del-'));
+  try {
+    const mk = (dir: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      for (const f of ['.runner', '.credentials', '.credentials_rsaparams']) fs.writeFileSync(path.join(dir, f), f);
+    };
+    const src = path.join(root, 'sb', 'w', 'ffu-runners', 'r');
+    const files = ['.runner', '.credentials', '.credentials_rsaparams'];
+    // plain: all deleted
+    mk(src);
+    assert.deepEqual(deleteFinal(src, fs.realpathSync.native(src), files), { gone: files });
+    // the folder above swapped for a link to another folder holding the same files after the first delete
+    mk(src);
+    const want = fs.realpathSync.native(src);
+    const other = path.join(root, 'other', 'ffu-runners', 'r');
+    mk(other);
+    const r = deleteFinal(src, want, files, (file) => {
+      if (file !== '.credentials') return;
+      fs.renameSync(path.join(root, 'sb', 'w'), path.join(root, 'sb', 'w-moved'));
+      fs.symlinkSync(path.join(root, 'other'), path.join(root, 'sb', 'w'), 'dir');
+    });
+    assert.deepEqual(r.gone, ['.runner']);
+    assert.match(r.stopped ?? '', /is .*other.* now, not /);
+    assert.deepEqual(fs.readdirSync(other).sort(), files.slice().sort(), 'nothing deleted in the other folder');
+    // a file swapped for a link to a file elsewhere: stopped, the elsewhere file kept
+    const src2 = path.join(root, 'sb2', 'r');
+    mk(src2);
+    const outside = path.join(root, 'outside.key');
+    fs.writeFileSync(outside, 'keep');
+    const r2 = deleteFinal(src2, fs.realpathSync.native(src2), files, (file) => {
+      if (file === '.credentials_rsaparams') {
+        fs.unlinkSync(path.join(src2, file));
+        fs.symlinkSync(outside, path.join(src2, file));
+      }
+    });
+    assert.deepEqual(r2.gone, ['.runner', '.credentials']);
+    assert.match(r2.stopped ?? '', /outside\.key now/);
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'keep');
+    // a second hard link is not deleted
+    const src3 = path.join(root, 'sb3', 'r');
+    mk(src3);
+    fs.linkSync(path.join(src3, '.runner'), path.join(root, 'hard'));
+    const r3 = deleteFinal(src3, fs.realpathSync.native(src3), files);
+    assert.deepEqual(r3.gone, []);
+    assert.match(r3.stopped ?? '', /one link/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 2: readPlainFile reads only the file it looked at: a link or another file swapped in before the open is refused', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adopt-read-'));
+  try {
+    const p = path.join(root, '.credentials');
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.writeFileSync(p, 'mine');
+    fs.writeFileSync(elsewhere, 'not mine');
+    assert.equal(readPlainFile(p).bytes?.toString(), 'mine');
+    // swapped for a link after the look: the open follows it, and the handle is another file
+    const r = readPlainFile(p, () => {
+      fs.unlinkSync(p);
+      fs.symlinkSync(elsewhere, p);
+    });
+    assert.equal(r.bytes, undefined);
+    assert.match(r.why ?? '', /replaced while it was read/);
+    // swapped for another plain file (a rename over it)
+    fs.unlinkSync(p);
+    fs.writeFileSync(p, 'mine');
+    const other = path.join(root, 'other');
+    fs.writeFileSync(other, 'other');
+    const r2 = readPlainFile(p, () => fs.renameSync(other, p));
+    assert.equal(r2.bytes, undefined);
+    assert.match(r2.why ?? '', /replaced/);
+    // a link at the look is refused as before, and nothing is opened
+    fs.symlinkSync(elsewhere, path.join(root, 'link'));
+    let opened = false;
+    assert.match(readPlainFile(path.join(root, 'link'), () => (opened = true)).why ?? '', /not a plain file/);
+    assert.equal(opened, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 items 3 and 4: <root>\\ffu-runners labelled Low, or a link, is refused before anything is installed', async () => {
+  const { root, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { stageRefuses: 'home' });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /ffu-runners is labelled Low.*refused, nothing was installed/);
+    assert.ok(!calls.some((c) => c.startsWith('run ') || c === 'stage runner-adopt-*'));
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.existsSync(path.join(root, 'tmp-daemon')), false, 'no stage made');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  const m = makeRoot();
+  try {
+    const away = path.join(m.root, 'away');
+    fs.mkdirSync(away);
+    fs.symlinkSync(away, path.join(m.root, 'ffu-runners'), 'dir');
+    const { d, calls } = fakeDeps(m.root);
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /ffu-runners is not a plain folder/);
+    assert.ok(!calls.some((c) => c.startsWith('stage ') || c.startsWith('run ')));
+    assert.deepEqual(fs.readdirSync(away), []);
+  } finally {
+    fs.rmSync(m.root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 3: each run stages the installer in a fresh folder, checked, holding only it, and removed after', async () => {
+  const { root, target } = makeRoot();
+  try {
+    // a planted grant-runner-task.ps1 in the old fixed stage is never beside the installer
+    const old = path.join(root, 'tmp-daemon', 'runner-adopt');
+    fs.mkdirSync(old, { recursive: true });
+    fs.writeFileSync(path.join(old, 'grant-runner-task.ps1'), 'planted');
+    const staged: { script: string; held: string[] }[] = [];
+    const first = fakeDeps(root, { scriptCode: 1, staged });
+    assert.equal((await new RunnerAdopt(first.d).adopt(NAME, 'w')).state, 'failed');
+    const second = fakeDeps(root, { scriptCode: 1, staged });
+    assert.equal((await new RunnerAdopt(second.d).adopt(NAME, 'w')).state, 'failed');
+    assert.equal(staged.length, 2);
+    assert.notEqual(path.dirname(staged[0].script), path.dirname(staged[1].script));
+    for (const s of staged) {
+      assert.match(path.basename(path.dirname(s.script)), /^runner-adopt-/);
+      assert.deepEqual(s.held, ['install-ffu-runner.ps1', 'tmp']);
+      assert.equal(fs.existsSync(path.dirname(s.script)), false, 'removed after the run');
+    }
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), ['runner-adopt'], 'only the old folder, untouched');
+    // a stage icacls reads Low: refused, the stage removed, nothing installed
+    const low = fakeDeps(root, { stageRefuses: 'stage' });
+    const r = await new RunnerAdopt(low.d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /runner-adopt-.* is labelled Low.*nothing was installed/);
+    assert.ok(!low.calls.some((c) => c.startsWith('run ')));
+    assert.equal(fs.existsSync(target), false);
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), ['runner-adopt']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 5: the installer\'s PATH is Windows\' own folders and Git first, then only the daemon\'s checked folders', async () => {
+  const kept = new Set(['D:\\tools\\node', 'C:\\Program Files\\GitHub CLI', 'V:\\ffw\\tools\\python']);
+  const asked: string[] = [];
+  const r = await adoptPath({
+    sys: 'C:\\Windows',
+    programFiles: 'C:\\Program Files',
+    daemonPath: [
+      'C:\\Windows\\system32',
+      'D:\\tools\\node',
+      'd:\\TOOLS\\node\\',
+      '.\\bin',
+      'bin',
+      '\\\\host\\share',
+      'V:\\ffw\\tools\\..\\sandboxes',
+      'V:\\ffw\\tmp\\low',
+      '"C:\\quoted"',
+      '%USERPROFILE%\\bin',
+      'C:\\Program Files\\GitHub CLI',
+      'E:\\throws',
+      '',
+      'V:\\ffw\\tools\\python',
+    ].join(';'),
+    keep: async (d) => {
+      asked.push(d);
+      if (d === 'E:\\throws') throw new Error('icacls');
+      return kept.has(d);
+    },
+  });
+  assert.deepEqual(r.value.split(';'), [
+    'C:\\Windows\\System32',
+    'C:\\Windows',
+    'C:\\Windows\\System32\\Wbem',
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+    'C:\\Program Files\\Git\\cmd',
+    'D:\\tools\\node',
+    'C:\\Program Files\\GitHub CLI',
+    'V:\\ffw\\tools\\python',
+  ]);
+  assert.deepEqual(r.dropped, ['.\\bin', 'bin', '\\\\host\\share', 'V:\\ffw\\tools\\..\\sandboxes', 'V:\\ffw\\tmp\\low', '"C:\\quoted"', '%USERPROFILE%\\bin', 'E:\\throws']);
+  // only drive-rooted folders are asked about, each once
+  assert.deepEqual(asked, ['D:\\tools\\node', 'V:\\ffw\\tmp\\low', 'C:\\Program Files\\GitHub CLI', 'E:\\throws', 'V:\\ffw\\tools\\python']);
+});
+
+test('w7725 item 8: schtasks output that came as UTF-16 or with a BOM reads as its text', () => {
+  const dir = 'V:\\ffw\\ffu-runners\\ffu-x';
+  const csv = `\r\n"\\FF Factory daemon","N/A","Running"\r\n"\\ffu-x","N/A","Ready"\r\n`;
+  const xml = `<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\r\n  <Actions Context="Author">\r\n    <Exec>\r\n      <Command>conhost.exe</Command>\r\n      <Arguments>--headless cmd.exe /c cd /d "${dir}" &amp;&amp; run.cmd</Arguments>\r\n    </Exec>\r\n  </Actions>\r\n</Task>\r\n`;
+  // what execFile's UTF-8 decoding makes of UTF-16LE with its BOM, of UTF-8 with a BOM, and of plain text
+  const asUtf8 = (t: string, enc: 'utf16le' | 'utf8') => Buffer.concat([enc === 'utf16le' ? Buffer.from([0xff, 0xfe]) : Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(t, enc)]).toString('utf8');
+  for (const [what, c, x] of [
+    ['UTF-16LE', asUtf8(csv, 'utf16le'), asUtf8(xml, 'utf16le')],
+    ['UTF-8 BOM', asUtf8(csv, 'utf8'), asUtf8(xml, 'utf8')],
+    ['plain', csv, xml],
+  ]) {
+    if (what === 'UTF-16LE') assert.equal(namesFolder(x, dir), false, 'undecoded UTF-16 does not match');
+    assert.deepEqual(taskListed(schtasksText(c), 'ffu-x'), { listed: true, there: true }, what);
+    assert.ok(namesFolder(schtasksText(x), dir), what);
+    assert.equal(namesFolder(schtasksText(x), 'V:\\ffw\\ffu-runners\\ffu'), false, what);
+  }
+});
+
+test('w7705 nit: envOutsideRoot reads the last value of a key, any case, as the runner does', () => {
+  const ok = ['TEMP', 'TMP', 'TMPDIR'].map((k) => `${k}=V:\\ffw\\ffu-runners\\${NAME}\\_tmp`).concat(['CARGO_HOME=V:\\ffw\\ffu-runners\\cargo', 'RUSTUP_HOME=V:\\ffw\\ffu-runners\\rustup']).join('\r\n');
+  assert.equal(lastEnvValue('TEMP=a\r\ntemp=b\r\nTEMP=c\r\nTemp=d\r\n', 'TEMP'), 'd');
+  assert.equal(lastEnvValue('X=1', 'TEMP'), undefined);
+  // a lone CR ends a line for the runner too, so a value hidden after one is still seen
+  assert.equal(lastEnvValue('TEMP=V:\\ffw\\t\rTEMP=C:\\x', 'TEMP'), 'C:\\x');
+  // a later line (another spelling) that points outside wins, so it is caught
+  assert.match(envOutsideRoot(`${ok}\r\ncargo_home=C:\\Users\\x\\.cargo`, 'V:\\ffw')!, /CARGO_HOME \(C:\\Users/);
+  // an earlier outside value overridden by a later inside one is what the runner uses: fine
+  assert.equal(envOutsideRoot(`Temp=C:\\Temp\r\n${ok}`, 'V:\\ffw'), undefined);
+});
+
+test('w7705 nit: the caller\'s why reaches the daemon log on one line, its control characters as spaces', async () => {
+  assert.equal(logSafe('a\nb\r\x1b[31mc\u2028d\x7f'), 'a b  [31mc d ');
+  const { root } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { taskThere: true });
+    await new RunnerAdopt(d).adopt(NAME, 'w7650\nrunner adopt: ffu-x: adopted: forged');
+    const logs = calls.filter((c) => c.startsWith('log '));
+    assert.equal(logs.length, 1);
+    assert.ok(!/[\r\n]/.test(logs[0]), logs[0]);
+    assert.match(logs[0], /\(w7650 runner adopt: ffu-x: adopted: forged\): already:/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  // review S5: the answer's own text (a refusal quoting a file, an installer's lone-CR progress) is on the one line too
+  const r2 = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(r2.root);
+    d.listenerRoots = async () => {
+      throw new Error('quoted\rrunner adopt: ffu-y: adopted: forged');
+    };
+    await new RunnerAdopt(d).adopt(NAME, 'w');
+    const logs = calls.filter((c) => c.startsWith('log '));
+    assert.equal(logs.length, 1);
+    assert.ok(!/[\r\n]/.test(logs[0]), logs[0]);
+  } finally {
+    fs.rmSync(r2.root, { recursive: true, force: true });
+  }
+});
+
+test('w7705 nit: no adopt profile with a priority other than 4 is on a machine runnerPriority enforces Normal on', () => {
+  for (const [machine, p] of Object.entries(ADOPT_PROFILES)) {
+    if (p.priority !== 4) assert.ok(!RUNNER_PRIORITY_ENFORCE.has(machine), `${machine}'s task runs at ${p.priority}, but runnerPriority.ts would raise it to Normal`);
+  }
+});
+
+test('review of #1850: the worker copy is deleted through the deps\' deleteFiles (by handle on Windows), and its stop is answered', async () => {
+  const { root, source } = makeRoot();
+  try {
+    const asked: string[][] = [];
+    const { d } = fakeDeps(root, {
+      listenAfter: 2,
+      deleteFiles: async (dir, want, files) => {
+        asked.push([dir, want, ...files]);
+        return { gone: ['.runner'], stopped: '.credentials is not a plain file with one link now' };
+      },
+    });
+    const r = await new RunnerAdopt(d).adopt('ffu-lothlaptop-1', 'w7725 test');
+    assert.equal(r.state, 'adopted', r.text);
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0][0], source);
+    assert.equal(asked[0][1], path.join(fs.realpathSync.native(path.join(root, 'sandboxes')), path.relative(path.join(root, 'sandboxes'), source)));
+    assert.deepEqual(asked[0].slice(2).sort(), ['.credentials', '.credentials_rsaparams', '.runner']);
+    assert.match(r.text, /deleting .* registration stopped after \.runner: \.credentials is not a plain file/);
+    // nothing was deleted by path behind the deps' back
+    assert.deepEqual(fs.readdirSync(source).filter((f) => f.startsWith('.')).sort(), ['.credentials', '.credentials_rsaparams', '.runner']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('review of #1850: the Windows helper\'s delete and kill answers are read strictly, and an unbuilt helper deletes and kills nothing', async () => {
+  const files = ['.runner', '.credentials'];
+  assert.deepEqual(parseDeleteAnswer({ code: 0, stdout: 'gone .runner\r\ngone .credentials\r\n', stderr: '' }, files), { gone: files });
+  assert.deepEqual(parseDeleteAnswer({ code: 0, stdout: 'gone .runner\r\nstopped .credentials: is C:\\x\\.credentials now, not V:\\w\\.credentials\r\n', stderr: '' }, files), {
+    gone: ['.runner'],
+    stopped: '.credentials is C:\\x\\.credentials now, not V:\\w\\.credentials',
+  });
+  // out of order, unnamed, or a failed exit: stopped at the first file not named gone
+  assert.match(parseDeleteAnswer({ code: 0, stdout: 'gone .credentials\n', stderr: '' }, files).stopped ?? '', /answered "gone \.credentials"/);
+  assert.deepEqual(parseDeleteAnswer({ code: 0, stdout: 'gone .runner\n', stderr: '' }, files), { gone: ['.runner'], stopped: 'the delete helper did not name .credentials' });
+  assert.match(parseDeleteAnswer({ code: 2, stdout: '', stderr: 'usage' }, files).stopped ?? '', /ended with 2 \(usage\)/);
+  assert.deepEqual(parseKillAnswer({ code: 0, stdout: 'killed 0\r\n', stderr: '' }), { code: 0 });
+  assert.deepEqual(parseKillAnswer({ code: 0, stdout: 'killed 128\r\n', stderr: '' }), { code: 128 });
+  assert.deepEqual(parseKillAnswer({ code: 0, stdout: 'notours pid 9 is another program now: notepad.exe\r\n', stderr: '' }), { code: -2, why: 'nothing was ended: pid 9 is another program now: notepad.exe' });
+  assert.equal(parseKillAnswer({ code: 1, stdout: 'killed 0', stderr: '' }).code, -3);
+  assert.deepEqual(await winDeleteFiles(() => undefined)('d', 'w', files), { gone: [], stopped: 'the delete helper could not be built (the daemon log says why), so nothing was deleted' });
+  assert.deepEqual(await winDeleteFiles(() => { throw new Error('never built for no files'); })('d', 'w', []), { gone: [] });
+  const k = await winKillTree(() => undefined, 'x.ps1', 1)(9);
+  assert.equal(k.code, -3);
+  // runKillingTree names the helper's why, and a kill that was not proved is never "ended"
+  const onAbort = (signal: AbortSignal) => new Promise<{ code: number; out: string }>((res) => signal.addEventListener('abort', () => res({ code: 1, out: '' })));
+  const r = await runKillingTree({ timeoutMs: 5, start: onAbort, findPid: async () => 9, killTree: async () => ({ code: -2, why: 'nothing was ended: pid 9 is another program now' }) });
+  assert.match(r.timedOut ?? '', /^nothing was ended: pid 9 is another program now$/);
+  assert.equal(r.ended, false);
+});
+
+test('review of #1850: a PATH folder below Medium, under one, or a link in or to such a place, is left out', async () => {
+  const med = 'BUILTIN\\Administrators:(F)';
+  const low = 'X Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)';
+  const labels = new Map<string, string>([
+    ['D:\\', med],
+    ['D:\\tools', med],
+    ['D:\\tools\\bin', med],
+    ['D:\\low', low],
+    ['D:\\low\\kept-medium', med],
+    ['D:\\untrusted', 'X Mandatory Label\\Untrusted Mandatory Level:(OI)(CI)(NW)'],
+    ['D:\\low\\link', med],
+    ['D:\\safe', med],
+    ['D:\\safe\\link', med],
+    ['D:\\safe\\tolow', med],
+    ['D:\\lowgp', low],
+    ['D:\\lowgp\\p', med],
+    ['D:\\lowgp\\p\\link', med],
+    ['D:\\linked', med],
+    ['D:\\linked\\inner', med],
+  ]);
+  const real = new Map<string, string>([
+    ['D:\\low\\link', 'D:\\tools\\bin'],
+    ['D:\\safe\\link', 'D:\\tools\\bin'],
+    ['D:\\safe\\tolow', 'D:\\low\\kept-medium'],
+    ['D:\\lowgp\\p\\link', 'D:\\tools\\bin'],
+    ['D:\\linked\\inner', 'D:\\tools\\bin'],
+    ['D:\\linked', 'D:\\tools'],
+  ]);
+  const asked: string[] = [];
+  const exec: Exec = async (c, a) => {
+    asked.push(`${c} ${a.join(' ')}`);
+    const out = labels.get(a[0]);
+    return out === undefined ? { code: 5, stdout: '', stderr: 'Access is denied.' } : { code: 0, stdout: out, stderr: '' };
+  };
+  const fsx = {
+    stat: (p: string) => ({ isDirectory: () => p !== 'D:\\tools\\file' }),
+    lstat: (p: string) => ({ isSymbolicLink: () => real.has(p) }),
+    realpath: (p: string) => real.get(p) ?? p,
+  };
+  const keep = (d: string) => keepPathEntry(d, exec, fsx);
+  assert.equal(await keep('D:\\tools\\bin'), true);
+  assert.equal(await keep('D:\\'), true, 'a drive root');
+  assert.equal(await keep('D:\\low'), false, 'Low');
+  assert.equal(await keep('D:\\untrusted'), false, 'Untrusted');
+  assert.equal(await keep('D:\\low\\kept-medium'), false, 'a Medium folder in a Low one can be renamed away (w6101)');
+  assert.equal(await keep('D:\\tools\\unreadable'), false, 'icacls cannot read it');
+  assert.equal(await keep('D:\\tools\\file'), false, 'not a folder');
+  assert.equal(await keep('D:\\low\\link'), false, 'a link in a Low folder can be retargeted');
+  assert.equal(await keep('D:\\low\\link\\'), false, 'a trailing slash is the same link');
+  assert.equal(await keep('D:\\lowgp\\p\\link'), false, 'a link whose grandparent is Low');
+  assert.equal(await keep('D:\\linked\\inner'), false, 'a link in a linked folder');
+  assert.equal(await keep('D:\\safe\\tolow'), false, 'a link to a Medium folder inside a Low one');
+  assert.equal(await keep('D:\\safe\\link'), true, 'a link in a Medium chain, to a Medium chain');
+  assert.ok(asked.every((x) => x.startsWith('icacls ')));
+  // one PATH's entries share icacls' answers
+  const cache = new Map<string, Promise<boolean>>();
+  asked.length = 0;
+  await keepPathEntry('D:\\tools\\bin', exec, fsx, cache);
+  await keepPathEntry('D:\\tools', exec, fsx, cache);
+  assert.deepEqual(asked, ['icacls D:\\tools\\bin', 'icacls D:\\tools', 'icacls D:\\']);
 });

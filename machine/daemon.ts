@@ -1333,7 +1333,7 @@ export class Daemon {
     // sees the machine's processes; a test hands it deps.
     const real = !makeSession && !poolDeps && !testRun;
     if (real && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
-      this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), log: (line) => log(line) }));
+      this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
     }
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });

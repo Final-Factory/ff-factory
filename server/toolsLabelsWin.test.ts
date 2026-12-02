@@ -195,7 +195,8 @@ test("w6865: a node folder the daemon's walk left No-Read-Up on (BEAST's tools\\
     const r = await agentsCannotRun(dir, path.join(root, 'probe'), { exec: (c, a) => run(c, a), say: (l) => void said.push(l), platform: 'win32' }, process.version);
     assert.equal(r.problem, undefined, JSON.stringify(r));
     assert.match(r.repaired ?? '', /\(NW,NR\).*labelled plain Medium again/);
-    assert.doesNotMatch((await run('icacls', [path.join(dir, 'node.exe')])).stdout, /N[RX]/);
+    // Only the label line: the folder's random name can hold "NR" (run 46934341063: w6865-QjNR6E).
+    assert.doesNotMatch((await run('icacls', [path.join(dir, 'node.exe')])).stdout, /Mandatory Label\\[^\r\n]*\bN[RX]\b/);
     // A second check finds nothing to repair.
     assert.deepEqual(await agentsCannotRun(dir, path.join(root, 'probe2'), { exec: (c, a) => run(c, a), say: () => {}, platform: 'win32' }, process.version), { repaired: undefined });
   } finally {
