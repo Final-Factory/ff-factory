@@ -1074,7 +1074,7 @@ export function writeSlotCargoConfig(root: string, id: string, node: string | un
   }
 }
 
-/** w7904: every made slot's cargo config and runner on this process's node (an update moves the node); a no-op when unchanged. */
+/** w7904: every made slot's cargo config and runner on the workers' node (slotRunnerNode, w7946; an update moves the node); a no-op when unchanged. */
 export function refreshSlotCargoConfigs(root: string, st: FfuSlotState = readSlotState(root)): void {
   for (const s of st.slots) if (fs.existsSync(slotDir(root, s.id))) writeSlotCargoConfig(root, s.id);
 }
@@ -1098,7 +1098,7 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
   writeSlotCargoConfig(d.root, id);
   const still = slotRunnerProblem(d.root, id);
   if (still) d.say(`ffu-slot: WARNING: ${still}; cargo test there fails until it is rewritten (w7946)\n`);
-  else if (stale) d.say(`ffu-slot: ${stale}; rewrote it to the workers' node (w7946)\n`);
+  else if (stale) d.say(`ffu-slot: ${stale}; rewrote it ${slotRunnerNode(d.root) ? "to the workers' node" : "without a runner until the workers' node is in place"} (w7946)\n`);
   if (!fs.existsSync(path.join(wt, '.git'))) {
     fs.rmSync(wt, { recursive: true, force: true });
     must(d.git(['worktree', 'add', '--detach', '--quiet', wt, `origin/${base}`], repo), 'git worktree add');
