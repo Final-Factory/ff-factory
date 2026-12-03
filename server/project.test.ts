@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Store } from './store.ts';
 import { SessionManager, setQueryForTesting } from './sessions.ts';
 import { MachineManager } from './machines.ts';
-import { Agents, DISCORD_RULES, MERGE_RULES } from './agents.ts';
+import { Agents, DISCORD_RULES, FF1_STILLS_RULE, MERGE_RULES } from './agents.ts';
 import { Identity } from './identity.ts';
 import { PROJECT_DEFAULTS, brandName, branded, checkProjectConfig, productName, projectBrief, projectOf, projectView, type Config, type ProjectConfig } from './config.ts';
 import type { Requester, UserInfo } from '../shared/types.ts';
@@ -167,4 +167,14 @@ test("the briefs and tool texts name the product of their install", (t) => {
   assert.ok(lens.append().includes('Ryding Factory'));
   assert.ok(!lens.append().includes('FF Factory'), 'no FF Factory left in its orchestrator brief');
   assert.ok(lens.agents.orchestratorBelt(lensInfo).every((tl) => !tl.description.includes('FF Factory')), 'nor in its tool texts');
+});
+
+test('w7865: the dispatcher and every orchestrator are pointed at the ui rules for FF1 stills, which route them to the cached-player tool, unpinned and batched', (t) => {
+  const { briefs, agents } = world(t);
+  assert.match(briefs.dispatcherBrief(), /`read_rules ui` before you brief it or pass on its stills[^\n]*FF1 reference stills too \(w7865/);
+  assert.match(briefs.personalBrief(BEN), /`read_rules ui` before you brief FF1 stills \(w7865\)/);
+  for (const owner of [undefined, BEN]) assert.ok(agents.rulesText('ui', owner).includes(`\n6. ${FF1_STILLS_RULE}`), 'the ui topic carries the rule');
+  assert.match(FF1_STILLS_RULE, /scripts\/stills\/ff1_stills\.py/);
+  assert.match(FF1_STILLS_RULE, /Never pin one to a computer for its screen or its player cache/);
+  assert.match(FF1_STILLS_RULE, /one batch: start one worker on them all/);
 });

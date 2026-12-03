@@ -5,6 +5,7 @@ import { parseReaction, reactionsByMessage } from '../../../shared/replies';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { checkAsk, isAskTool, type Ask } from '../../../shared/ask';
+import { isTrivialReply, quietSeqs } from '../../../shared/quietTurns';
 import { AskCard, markJump } from './AskCard';
 import { holdReload } from '../freshness';
 import { keptMap, useKeptState } from '../keep';
@@ -204,6 +205,7 @@ export const Transcript = memo(function Transcript({
   empty,
   readOnlyFor,
   interactive,
+  hideRoutine,
 }: {
   session: SessionInfo;
   size?: 'normal' | 'large';
@@ -212,14 +214,30 @@ export const Transcript = memo(function Transcript({
   readOnlyFor?: string;
   /** Your own orchestrator chat (w866): its messages take a Reply and emoji reactions. */
   interactive?: boolean;
+  /** Quiet chat (w7859, shared/quietTurns.ts): leave out the routine harness turns. The transcript itself keeps them. */
+  hideRoutine?: boolean;
 }) {
   const events = useStore((s) => s.transcripts[session.id]);
   const me = useStore((s) => s.app?.me);
   const loaded = useStore((s) => !!s.loaded[session.id]);
-  const streaming = useStore((s) => s.streaming[session.id]);
+  const streamed = useStore((s) => s.streaming[session.id]);
+  // Quiet chat (w7859): a reply still streaming that is only "-" (a routine turn's) is not drawn, so it does not flash.
+  const streaming = hideRoutine && streamed !== undefined && isTrivialReply(streamed) ? undefined : streamed;
   const focusId = useStore((s) => s.focusRequestId);
 
-  const items = useMemo(() => buildItems(events ?? [], Date.now()), [events]);
+  // Quiet chat (w7859): the routine turns a person's chat hides. A search hit or a quote that points into one shows them all
+  // again, until the box over the chat is flipped (w7859 review): a jump that finds nothing would look like a lost message.
+  const [revealRoutine, setRevealRoutine] = useState(false);
+  useEffect(() => setRevealRoutine(false), [hideRoutine]);
+  const quiet = useMemo(() => (hideRoutine && !revealRoutine ? quietSeqs(events ?? []) : undefined), [events, hideRoutine, revealRoutine]);
+  const focusSeq = useStore((s) => (s.focusEvent?.sessionId === session.id ? s.focusEvent.seq : undefined));
+  useEffect(() => {
+    if (focusSeq !== undefined && quiet?.has(focusSeq)) setRevealRoutine(true);
+  }, [focusSeq, quiet]);
+  const items = useMemo(() => {
+    const all = events ?? [];
+    return buildItems(quiet?.size ? all.filter((e) => !quiet.has(e.seq)) : all, Date.now());
+  }, [events, quiet]);
   // Reactions on each message (w866), kept as one object while they do not change so a message does not redraw for another's.
   const reactionsKey = useMemo(() => JSON.stringify([...reactionsByMessage((events ?? []).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => e.kind === 'user' || e.kind === 'system'))]), [events]);
   const actions = useMemo<ChatActions | undefined>(

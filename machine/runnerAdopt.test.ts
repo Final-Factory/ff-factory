@@ -12,6 +12,7 @@ import {
   ADOPT_ENV_KEYS,
   ADOPT_SCRIPT,
   RunnerAdopt,
+  installerTail,
   adoptBaseEnv,
   adoptModulePath,
   cscOffThread,
@@ -72,6 +73,61 @@ const credJson = (data: Record<string, unknown> = {}) =>
   );
 const DPAPI = Buffer.concat([Buffer.from('01000000d08c9ddf0115d1118c7a00c04fc297eb', 'hex'), Buffer.from('rest of the blob')]);
 const rsaJson = () => Buffer.from(JSON.stringify(Object.fromEntries(['d', 'dp', 'dq', 'exponent', 'inverseQ', 'modulus', 'p', 'q'].map((k) => [k, 'QUJD+/==']))));
+
+test('ADOPT_SCRIPT pins the installer that has FFU_RUNNER_NO_REPLACE_TASK, commit and SHA-256 changed together (w7772)', () => {
+  assert.match(ADOPT_SCRIPT.commit, /^[0-9a-f]{40}$/);
+  assert.match(ADOPT_SCRIPT.sha256, /^[0-9a-f]{64}$/);
+  // ffu#1548's merge commit on main; the SHA-256 of install-ffu-runner.ps1 there, as fetchScript reads it (gh api raw,
+  // hashed as UTF-8). The pin before it (97e5e210, 029964c0) created the task with /f. A new pin changes both lines.
+  assert.deepEqual(
+    { commit: ADOPT_SCRIPT.commit, sha256: ADOPT_SCRIPT.sha256 },
+    { commit: '525cda6c8a0322f3491038ebc927e11c0b1ac022', sha256: '4f60ebacd755dd74d215e136b18191dd8acdb661a1988c88d84c4551203e31e9' },
+  );
+});
+
+test('installerTail keeps the message of a Windows PowerShell 5.1 throw and drops its position record, at any width (w7772)', () => {
+  // As PowerShell 5.1 printed it on GitHub's Windows runner at width 120 (Windows tests run 47033630596, shard 2: the
+  // message's last two lines and the error id's continuation lines are copied from its log; its first line as run
+  // 47035263896 printed it, where runnerAdoptWin.test.ts logs the whole stderr).
+  const n = 'ff-adopt-noreplace-6888';
+  const ps = [
+    `schtasks /create ${n} failed (1), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; `,
+    `a task of that name may be there already): WARNING: The task name "${n}" already exists. Do you `,
+    'want to replace it (Y/N)? N  ERROR: Invalid input. Valid values are (Y|N).',
+    'At C:\\Users\\runneradmin\\AppData\\Local\\Temp\\ff-tests-tmp\\adopt-noreplace-xVH48f\\block.ps1:10 char:16',
+    '+ ... f ($code) { throw "schtasks /create $task failed ($code), so nothing ...',
+    '+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~',
+    '    + CategoryInfo          : OperationStopped: (schtasks /creat...es are (Y|N).:String) [], RuntimeException',
+    `    + FullyQualifiedErrorId : schtasks /create ${n} failed (1), so nothing of the task was changed `,
+    '   (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): WARNING: The task name "ff-adopt-norepla  ',
+    '  ce-6888" already exists. Do you want to replace it (Y/N)? N  ERROR: Invalid input. Valid values are (Y|N).',
+    ' ',
+    '',
+  ];
+  const flat = (s: string) => s.replace(/ \| /g, ' ').replace(/\s+/g, ' ');
+  const msg = `schtasks /create ${n} failed (1), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): WARNING: The task name "${n}" already exists. Do you want to replace it (Y/N)? N ERROR: Invalid input. Valid values are (Y|N).`;
+  // runScript's out: stdout, a newline, stderr
+  const t = installerTail(`Installing into V:\\ffw\\ffu-runners\\${n}\n${ps.join('\r\n')}`);
+  assert.equal(flat(t), `Installing into V:\\ffw\\ffu-runners\\${n} ${msg}`);
+  assert.doesNotMatch(t, /CategoryInfo|char:|~~~|norepla {2}/);
+  // the same message wrapped at 80: only the record's lines go, whatever their number
+  const at80 = msg.match(/.{1,80}(\s|$)/g)!;
+  assert.equal(flat(installerTail(`\n${[...at80, ps[3], ps[4], '    + FullyQualifiedErrorId : x', '   y', '', 'after'].join('\n')}`)), `${msg} after`);
+  // at 60 the "At" line wraps too, mid-word: the record still goes whole
+  const at60 = msg.match(/.{1,60}(\s|$)/g)!;
+  const atLine = ps[3].match(/.{1,60}/g)!;
+  assert.ok(atLine.length > 1);
+  const w60 = installerTail(`\n${[...at60, ...atLine, '+ ... f ($code) { throw "schtasks /create $task failed ($co', 'de), so nothing ...', '+                 ~~~~', '    + CategoryInfo : x', '', 'after'].join('\n')}`);
+  assert.equal(flat(w60), `${msg} after`);
+  // a message line that starts with "At " but is no record is kept
+  assert.equal(installerTail('At the end\nmore'), 'At the end | more');
+  assert.equal(installerTail('At x:1\nchar:2\nnext'), 'At x:1 | char:2 | next');
+  // output with no record is kept as it is, its last 600 characters
+  assert.equal(installerTail('a\nb\n\nc'), 'a | b | c');
+  const long = installerTail(Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n'));
+  assert.equal(long.length, 600);
+  assert.match(long, /^\.\.\..*line 199$/);
+});
 
 test('runnerAdoptMsgProblem takes a runner name, who asked and a token, nothing else', () => {
   assert.equal(runnerAdoptMsgProblem({ type: 'ffu_runner_adopt', id: 'x', name: NAME, why: 'w', githubToken: 't' }), undefined);
@@ -207,8 +263,14 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck' | 
   lockHome?: boolean;
   /** false: the installer failed before it made the task, so the listing never shows it. */
   taskMadeByScript?: boolean;
+  /** schtasks /query /xml's exit code (default 0). */
+  xmlCode?: number;
+  /** The installer's output when scriptCode is not 0 (default: boom). */
+  scriptOut?: string;
   /** The folder the task's action names (default: the target). */
   taskFolder?: string;
+  /** The task's action without quotes round the folder, as Windows PowerShell 5.1's installer stores it (w7772). */
+  taskBare?: boolean;
   /** From this listing on (0-based) a task of the name is listed: one made by hand while the adopt runs. */
   taskAppearsAt?: number;
   /** The installer timed out: runScript answers so (its tree ended), after making its task when taskMadeByScript allows. */
@@ -240,7 +302,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
     },
     runScript: async (script, labels, name, env) => {
       o.staged?.push({ script, held: fs.readdirSync(path.dirname(script)).sort() });
-      calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START} logon=${env.FFU_RUNNER_LOGON_TASK}`);
+      calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START} logon=${env.FFU_RUNNER_LOGON_TASK} noreplace=${env.FFU_RUNNER_NO_REPLACE_TASK}`);
       const dir = path.join(env.FF_WORKER_ROOT, 'ffu-runners', name);
       fs.writeFileSync(path.join(dir, '.path'), `${env.CARGO_HOME}\\bin;C:\\Program Files\\Git\\bin;C:\\Windows`);
       fs.writeFileSync(path.join(dir, '.env'), [`CARGO_HOME=${env.CARGO_HOME}`, `RUSTUP_HOME=${env.RUSTUP_HOME}`, ...['TEMP', 'TMP', 'TMPDIR'].map((k) => `${k}=${dir}\\_tmp`), 'DOTNET_EnableDiagnostics=0', ''].join('\r\n'));
@@ -248,7 +310,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       const code = o.scriptCode ?? 0;
       if (o.lockHome) fs.chmodSync(path.dirname(dir), 0o555);
       if (o.runTimedOut) return { code: -1, out: 'rustup: downloading', timedOut: o.runTimedOut, ended: o.runEnded ?? true };
-      return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : 'boom' };
+      return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : (o.scriptOut ?? 'boom') };
     },
     task: async (verb, name) => {
       calls.push(`task ${verb} ${name}`);
@@ -260,7 +322,8 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
         lists++;
         return { code: 0, out: there ? `${TASKS}"\\${name.toUpperCase()}","N/A","Ready"\r\n` : TASKS };
       }
-      if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d &quot;${o.taskFolder ?? path.join(root, 'ffu-runners', name)}&quot; &amp;&amp; run.cmd</Arguments></Exec>` };
+      if (verb === 'xml' && o.xmlCode) return { code: o.xmlCode, out: 'ERROR: Access is denied.' };
+      if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d ${o.taskBare ? '' : '&quot;'}${o.taskFolder ?? path.join(root, 'ffu-runners', name)}${o.taskBare ? '' : '&quot;'} &amp;&amp; run.cmd</Arguments></Exec>` };
       if (verb === 'delete') deletedWhileTarget = fs.existsSync(path.join(root, 'ffu-runners', name));
       return { code: 0, out: '' };
     },
@@ -301,7 +364,7 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
+      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1 noreplace=1`, `task run ${NAME}`],
     );
     // w7725: the installer's fresh stage is gone after the run
     assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), []);
@@ -554,9 +617,20 @@ test('a /run that answers an error or times out keeps the folder and the task (t
 test('the undo deletes only a task that is there and names the target, before the folder, and says so honestly', async () => {
   const cases: { o: FakeOpts; del: boolean; text: RegExp }[] = [
     { o: { scriptCode: 1 }, del: true, text: /was removed and its task deleted/ },
+    // the action as Windows PowerShell 5.1's installer stores it, quotes dropped: still this install's (review of #1890)
+    { o: { scriptCode: 1, taskBare: true }, del: true, text: /was removed and its task deleted/ },
+    { o: { scriptCode: 1, taskBare: true, taskFolder: 'X' }, del: false, text: /not this install's/ },
     { o: { scriptCode: 2, taskMadeByScript: false }, del: false, text: /was removed, and the registration stays/ },
-    { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /clean-up left a task .* does not name .*not this install's/ },
+    { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /a task .* does not name .*was kept \(not this install's, so not deleted: leave it to whoever made it.*; \S+ was removed, and the registration stays in \S+$/ },
+    // its action could not be read: kept, and the answer says to delete it only if it names the target
+    { o: { scriptCode: 1, xmlCode: 1 }, del: false, text: /the clean-up left a task \S+ whose action could not be read \(schtasks exit 1\), so it was not deleted: remove it by hand before asking again \(a task only if its action names \S+, since it may be a person's\); the registration stays in \S+$/ },
     { o: { scriptCode: 1, taskFolder: 'X' }, del: false, text: /not this install's/ },
+    // w7772: a person made the task after the last listing; the installer (FFU_RUNNER_NO_REPLACE_TASK) kept it and stopped
+    {
+      o: { scriptCode: 1, taskFolder: 'D:\\by-hand\\ffu-lothlaptop-1', scriptOut: `schtasks /create ${NAME} failed (1), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): WARNING: ...` },
+      del: false,
+      text: /the installer failed \(exit 1\): schtasks \/create \S+ failed \(1\), so nothing of the task was changed.*; a task .* does not name .* was kept \(not this install's/,
+    },
   ];
   for (const c of cases) {
     const { root, source, target } = makeRoot();
@@ -576,12 +650,29 @@ test('the undo deletes only a task that is there and names the target, before th
   }
 });
 
-test('namesFolder finds the folder in a task action, any case and slash, and not a longer folder', () => {
+test('namesFolder finds the installer action for the folder, any case and slash, quoted or not, and no other folder', () => {
+  const dir = 'V:\\ffw\\ffu-runners\\ffu-x';
   const xml = '<Arguments>--headless cmd.exe /c cd /d &quot;V:\\ffw\\ffu-runners\\ffu-x&quot; &amp;&amp; run.cmd</Arguments>';
   assert.equal(namesFolder(xml, 'v:/ffw/ffu-runners/ffu-x'), true);
   assert.equal(namesFolder(xml, 'V:\\ffw\\ffu-runners\\ffu'), false);
-  assert.equal(namesFolder(xml.replace('ffu-x&quot;', 'ffu-x-old&quot;'), 'V:\\ffw\\ffu-runners\\ffu-x'), false);
+  assert.equal(namesFolder(xml.replace('ffu-x&quot;', 'ffu-x-old&quot;'), dir), false);
   assert.equal(namesFolder('', 'V:\\'), false);
+  // as Windows PowerShell 5.1's installer stores it (quotes dropped), and with plain quotes or a trailing slash
+  const bare = `<Arguments>--headless cmd.exe /c cd /d ${dir} &amp;&amp; run.cmd</Arguments>`;
+  assert.equal(namesFolder(bare, dir), true);
+  assert.equal(namesFolder(`<Arguments>cd /d "${dir}\\" && run.cmd</Arguments>`, dir), true);
+  // only at the end of an <Arguments> element (review of #1890)
+  assert.equal(namesFolder(`<Description>cd /d ${dir} &amp;&amp; run.cmd</Description><Arguments>/c other.cmd</Arguments>`, dir), false);
+  assert.equal(namesFolder(bare.replace('run.cmd', 'run.cmd.bak'), dir), false);
+  assert.equal(namesFolder(bare.replace('run.cmd', 'run.cmd &amp;&amp; del x'), dir), false);
+  assert.equal(namesFolder(`cd /d ${dir} && run.cmd`, dir), false, 'no <Arguments> element');
+  // a person's copy whose name starts with the folder's (review of #1890), quoted or not
+  for (const other of [`${dir} - Copy`, `${dir} old`, `${dir}-old`, `${dir}\\sub`]) {
+    assert.equal(namesFolder(xml.replace(`${dir}&quot;`, `${other}&quot;`), dir), false, other);
+    assert.equal(namesFolder(bare.replace(`${dir} `, `${other} `), dir), false, other);
+  }
+  // the folder anywhere but in the installer's action
+  assert.equal(namesFolder(`<Arguments>cmd /c echo ${dir} &amp;&amp; run.cmd</Arguments>`, dir), false);
 });
 
 test('a clean-up that cannot remove the folder still deletes the task first and names what it left', { skip: process.getuid?.() === 0 }, async () => {
@@ -600,6 +691,22 @@ test('a clean-up that cannot remove the folder still deletes the task first and 
   }
 });
 
+test('w7772: a kept task is never among what the clean-up left, when the folder is left too', { skip: process.getuid?.() === 0 }, async () => {
+  const { root, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { scriptCode: 1, lockHome: true, taskFolder: 'D:\\by-hand\\ffu-lothlaptop-1' });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'failed');
+    assert.equal(calls.includes(`task delete ${NAME}`), false);
+    assert.match(r.text, /; a task \S+ that does not name .* was kept \(not this install's.*; the clean-up left .*ffu-lothlaptop-1 \(.*\): remove it by hand/);
+    assert.doesNotMatch(r.text.slice(r.text.indexOf('the clean-up left')), /a task/);
+    assert.ok(fs.existsSync(target));
+  } finally {
+    fs.chmodSync(path.join(root, 'ffu-runners'), 0o755);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('w7705 F3: a task that appears before the installer runs stops it, and the undo leaves that task alone', async () => {
   const { root, source, target } = makeRoot();
   try {
@@ -607,7 +714,8 @@ test('w7705 F3: a task that appears before the installer runs stops it, and the 
     const { d, calls } = fakeDeps(root, { taskAppearsAt: 1, taskFolder: 'V:\\hand\\ffu-lothlaptop-1' });
     const r = await new RunnerAdopt(d).adopt(NAME, 'w');
     assert.equal(r.state, 'failed', r.text);
-    assert.match(r.text, /appeared while the registration was copied/);
+    assert.match(r.text, /appeared while the registration was copied.*; a new ask is refused while the task \S+ is there$/);
+    assert.doesNotMatch(r.text, /asked again/);
     const acts = calls.filter((c) => !c.startsWith('log'));
     assert.deepEqual(acts, [`task list ${NAME}`, 'fetch -', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`], 'no installer, no xml look, no delete');
     assert.equal(fs.existsSync(target), false);

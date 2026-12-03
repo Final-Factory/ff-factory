@@ -173,6 +173,8 @@ export interface LinkUpdateFlags {
   runnerPlace?: 'warn' | 'move' | 'off';
   /** w5557, w7745: daemon.json `workerIntegrityLockGameData` (on is true, off is false); Windows only (taken on any OS, read on Windows); unset: carried. A daemon that predates it ignores it. */
   integrityLockGameData?: 'on' | 'off';
+  /** w5703, w7745: Windows only (accepted and written on every OS, read on Windows): daemon.json workerTranscriptLabels: on labels projects Medium so a Low worker cannot plant a file there; lothsahn's heal (2026-12-03) turns it on, off is the way back (on is true, off is false); unset: carried. A daemon that predates it ignores it. */
+  transcriptLabels?: 'on' | 'off';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
   /** w7343: daemon.json `workerIsolation`: off, configs, home, path, configs+path or home+path (server/workerIsolation.ts); any OS; unset: carried. A daemon that predates it ignores it. */

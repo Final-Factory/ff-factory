@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
+import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, portalConfigSync, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 import { DAEMON_JSON_BEFORE, dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, restoreDaemonJsonBefore, windowsOwnerProblem, writeMachineConfigFile } from './machineConfig.ts';
 import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigKeepsBefore, machineConfigTurnsOn, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
 import { runJob, updateFlagsOf, type JobDeps } from '../scripts/worker/linkJob.ts';
@@ -741,6 +741,33 @@ test('w7745 (w7795 review 2, w7800 review 3): an install\'s own --machine-config
         assert.deepEqual(portalOf(), {}, `emptied before the daemon restarts (${carry ? 'reinstall' : 'fresh'})`);
       }
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7745 (lothsahn, 2026-12-03): the final write raises below-normal priority in a Windows file\'s portal section, which the portal takes from it', async () => {
+  const dir = tmp('belownormal');
+  try {
+    const file = path.join(dir, 'machine.json');
+    const live = { ...fenced, sandboxIdleStopMinutes: 5 };
+    const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    await machineConfigWrite(file, first, live, { repair: async () => [] });
+    const plain = readMachineConfigFile(file);
+    assert.ok(plain.state === 'read' && !/unityBelowNormal/.test(plain.text), 'no heal asked: nothing raised');
+    const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    const out = await machineConfigWrite(file, again, live, { platform: 'win32', repair: async () => [], heal: true });
+    assert.match(out.join('\n'), /raised 1 portal setting\(s\) in the file .*unityBelowNormal: unset -> true/);
+    const now = readMachineConfigFile(file);
+    assert.ok(now.state === 'read');
+    const portal = (JSON.parse(now.text) as { portal: Record<string, unknown> }).portal;
+    assert.equal(portal.unityBelowNormal, true);
+    // The portal takes it: no agreement on the key and the portal unset, so the file's value is the record's.
+    const sync = portalConfigSync(portal, { maxSandboxes: 4 }, undefined);
+    assert.deepEqual(sync.plan.take.find((t) => t.key === 'unityBelowNormal')?.to, true);
+    // The next update finds it there and raises nothing again.
+    const third = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    assert.doesNotMatch((await machineConfigWrite(file, third, live, { platform: 'win32', repair: async () => [], heal: true })).join('\n'), /raised/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

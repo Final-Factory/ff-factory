@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { baselineDrift, FEATURE_KEYS, featureFlags } from '../shared/machineBaseline.ts';
-import { FLAG_DEFAULTS, HEAL, OS_KEYS, ROLE_KEYS, STANDARD, healToStandard, healTurnsConfigOn, machineStandardMode, standardGaps, standardLine, standardOf } from '../shared/machineStandard.ts';
+import { FLAG_DEFAULTS, HEAL, OS_KEYS, PORTAL_HEAL, ROLE_KEYS, STANDARD, healKeep, healPortalToStandard, healToStandard, withKeep, healTurnsConfigOn, machineStandardMode, standardGaps, standardLine, standardOf } from '../shared/machineStandard.ts';
 import { convergeDaemonConfig } from '../shared/machineConfig.ts';
 import { healExplicit, healLines, machineStandardFlag } from '../scripts/worker/worker.ts';
 
@@ -36,14 +36,16 @@ test('a machine is off the standard where it runs a weaker stage, and a stronger
   const by = Object.fromEntries(gaps.map((g) => [g.key, g]));
   assert.equal(by.storeLock.standard, '"on"');
   assert.equal(by.storeLock.needsGo, false, 'lothsahn approved it on 2026-12-02: the heal makes it');
-  assert.equal(by.hostRestage.needsGo, true, 'not answered yet');
+  assert.equal(by.hostRestage.needsGo, false, 'lothsahn approved it on 2026-12-03: the heal makes it');
   assert.equal(by['portal.slotRepos'].needsGo, false, 'the brief asked for slot repos everywhere');
   assert.equal(by.updateLock, undefined);
   assert.equal(by.workerIntegrity, undefined);
   assert.equal(by['portal.belowNormal'], undefined);
   assert.equal(by.winCiFirst, undefined, 'a role key has no standard');
   assert.equal(by.pathFence, undefined, 'pathFence does not act on Windows');
-  assert.match(standardLine(gaps) ?? '', /hostRestage "warn" \(standard "on", needs a go\)/);
+  assert.match(standardLine(gaps) ?? '', /hostRestage "warn" \(standard "on"\)/);
+  const off = standardGaps('win32', featureFlags({ workerTranscriptLabels: false }, {}), { belowNormal: 'off' });
+  for (const k of ['workerTranscriptLabels', 'portal.belowNormal']) assert.equal(off.find((g) => g.key === k)?.needsGo, false, `${k}: lothsahn approved it on 2026-12-03`);
   assert.match(standardLine(gaps) ?? '', /storeLock "off" \(standard "on"\)/);
 });
 
@@ -93,7 +95,9 @@ test('the heal raises only weaker stages, leaves the rest, and lets this run\'s 
   assert.equal(h.daemon.workerIsolation, 'home+path');
   assert.equal(h.daemon.updateLock, 'enforce');
   assert.equal(h.daemon.slotClaudeHome, 'custom', 'a value it does not know is never guessed at');
-  assert.equal(h.daemon.hostRestage, 'warn', 'not approved: reported only');
+  assert.equal(h.daemon.hostRestage, 'on', 'lothsahn approved it on 2026-12-03');
+  assert.equal(h.daemon.workerTranscriptLabels, true, 'lothsahn approved it on 2026-12-03 (Windows)');
+  assert.equal(healToStandard('darwin', { hostRestage: 'warn' }, { heal: true, worktrees: 0 }).daemon.workerTranscriptLabels, undefined, 'transcript labels are a Windows switch');
   assert.equal(h.daemon.runnerEnvHeal, 'off', 'the flag of this run wins');
   assert.equal(h.daemon.workerIntegrityLockGameData, true);
   assert.equal(h.daemon.storeLock, 'on');
@@ -132,4 +136,25 @@ test('turning enforce on over a stale file takes the portal afresh (LothDesktop:
   assert.equal(c.daemon.slotClaudeHome, 'on', 'daemon.json is kept');
   assert.deepEqual(c.base?.portal, {}, 'the portal section is refilled from the portal');
   assert.ok(c.adopted?.some((x) => x.startsWith('slotClaudeHome')));
+});
+
+test('w7745 (lothsahn, 2026-12-03): the heal raises below-normal editor priority in the file\'s portal section on Windows, from unset only', () => {
+  assert.equal(PORTAL_HEAL.unityBelowNormal.standard, 'portal.belowNormal');
+  const up = healPortalToStandard('win32', { maxSandboxes: 4 }, { heal: true });
+  assert.deepEqual(up.portal, { maxSandboxes: 4, unityBelowNormal: true });
+  assert.deepEqual(up.raised, ['unityBelowNormal: unset -> true']);
+  assert.deepEqual(healPortalToStandard('win32', undefined, { heal: true }).portal, { unityBelowNormal: true }, 'an empty section (a turn-on just emptied it) too');
+  const theirs = { unityBelowNormal: false };
+  assert.equal(healPortalToStandard('win32', theirs, { heal: true }).portal, theirs, "a value the portal wrote (a person's false) stays");
+  assert.deepEqual(healPortalToStandard('win32', theirs, { heal: true }).raised, []);
+  assert.equal(healPortalToStandard('darwin', {}, { heal: true }).raised.length, 0, 'a Windows setting');
+  assert.equal(healPortalToStandard('win32', {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
+});
+
+test('w7745: --transcript-labels off keeps the labels off against the heal, as every healed switch\'s own flag does', () => {
+  assert.deepEqual(healKeep({}, { workerTranscriptLabels: false }), ['workerTranscriptLabels']);
+  const d = withKeep({ workerTranscriptLabels: false }, ['workerTranscriptLabels']);
+  assert.equal(healToStandard('win32', d, { heal: true, worktrees: 0 }).daemon.workerTranscriptLabels, false);
+  assert.deepEqual(healKeep(d, { workerTranscriptLabels: true }), [], '--transcript-labels on gives it back to the heal');
+  assert.deepEqual(healExplicit({ workerTranscriptLabels: false, hostRestage: 'warn' }).sort(), ['hostRestage', 'workerTranscriptLabels']);
 });

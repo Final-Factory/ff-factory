@@ -2638,6 +2638,49 @@ clear?"
   there when the chat has open questions.
 - Each person's list is their own chat's, so Ben's and lothsahn's are separate.
 
+### Quiet chat: routine harness turns hidden (w7859)
+
+lothsahn, 2026-12-03: "You provide status updates on all jobs. I don't really need all of these. I really only care when you
+have a question for me or when you answer a question of mine. Is there some way to silence a lot of this noise without
+breaking the site?", and: "Make that setting a toggle in case I want to debug, but leave it to hide the noise by default."
+
+- **The setting**: `orchestrator.quietChat`, per person (`{ "lothsahn": true }`; set_app_config, from Ben's or Lothsahn's own orchestrator in
+  a turn they started, or the dispatcher through a request; not owner-only), off for anyone not named. Each write is merged into the map in effect, so setting one person's keeps
+  everyone else's; `{ "lothsahn": null }` drops that person (a plain `null` still clears the whole map). A person whose
+  setting changed gets a `[settings] Quiet chat is now on/off` line in their orchestrator at once (none is made for it; a
+  stopped one wakes for that one turn), since the brief line below is built only when an orchestrator starts. It is read live: the page state carries
+  `config.quietChat` for the signed-in person (`server/index.ts` appStateIn), so a page shows the change at its next load.
+- **What it hides**: in that person's own chat only, a turn no person started that has nothing for them
+  (`quietSeqs`, `shared/quietTurns.ts`). Each message in is a turn of its own, closed by the result that answers it (the
+  result's `answers` uuids: a message queued while a turn ran gets a result of its own, w2007; a result without `answers`
+  closes them all, as one). Where the record is not clean it fails open: a turn left with no result (a restart or a stop
+  cut it off) shows with the stretch that follows it, and a result naming no open turn hides nothing. A turn is hidden, whole (the harness line, the tool calls, the reply), unless it
+  holds any of:
+  - a message of a person (theirs, or one that came in mid-turn), or a reaction of theirs;
+  - a harness line that needs them (`parseNotice(...).attention`: `[needs you]`, a `[person message]`, a worker's
+    permission wait, a dispatcher's question, a blocked editor, a standing agent's delegation), a `[heartbeat]`, a
+    `[from another owner]` or `[from another person]` note, the `[app restarted]` line that picks their cut-off turn
+    up again, or a `[dispatch]` that says stalled, may wait forever or hands them a request;
+  - an ask_person call, a permission wait, an error or a failed turn;
+  - a reply that says anything: only an empty reply, marks and punctuation ("-", "—", "…") or a bare "ok", "noted",
+    "ack", "nothing for you here" or "no action needed" counts as nothing (`isTrivialReply`). A `[for you]`
+    message is never trivial.
+  A turn still running is judged on what it holds so far, so it appears the moment it says something.
+- **No quiet mark** (the design question in w7859): the empty or "-" reply is the mark. An explicit mark (a tool or a tag
+  the orchestrator sets) would hide whatever it was set on, so one slip hides a turn that does say something; the rule here
+  fails open, since any word, question or card shows the turn. The person's brief gets one line while the setting is on
+  (`personalBrief`, "quiet chat on (w7859)"): reply "-" to a routine harness turn with nothing they need, and put what
+  they must see in words, a `[for you]` message or ask_person. Nothing else the orchestrator does changes: it runs every
+  harness turn and manages work as before.
+- **Nothing is lost**: only the page leaves the turns out (`Transcript`'s `hideRoutine`). The transcript, the logs,
+  search_transcripts, agent_transcript and the cost records keep every turn.
+- **The toggle**: with quiet chat on, the chat's menu (Conversation options) has "Show routine turns", which brings the
+  hidden turns back in this tab (kept across a reload for up to 6 hours, `useKeptState`), for debugging. A search hit or
+  a quote that points into a hidden turn shows them all again until the box is flipped. A routine reply still streaming
+  ("-") is not drawn. Someone else's chat, read only, always shows every turn.
+- **Not changed**: the turn-end push and in-page notice (`server/notify.ts`) still fire for a hidden turn (a follow-up
+  of w7859 may quiet them too).
+
 ## Evidence and labels
 
 In October 2026 an ad campaign went live on click caps nobody had researched, relayed to the person as recommendations,

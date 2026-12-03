@@ -812,8 +812,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   refuses it first, before any search, with state `already` and a word on whether a runner listens there: nothing is
   read beyond that, written, deleted, stopped or started (lothsahn installed LothLaptop's two by hand on 2026-12-02, and
   they run jobs; an adopt must never touch a runner that is installed already). A scheduled task named `<name>` that
-  exists already (a runner started from another folder) is refused the same way: the installer's `schtasks /create /f`
-  would replace it, and a failed run's clean-up would delete it. So is a runner of that name listening from any other
+  exists already (a runner started from another folder) is refused the same way, before anything is written (the
+  installer would stop on it too, w7772, but only after its toolchain download). So is a runner of that name listening from any other
   folder (the runner census, by folder name or by its `.runner`'s `agentName`): a copy would be a second listener on the
   same registration. A listener in a sandbox is refused as `refused` ("end it first"). Both checks fail closed: a census
   that cannot be read, or a `schtasks /query /fo csv /nh` that exits non-zero or lists no task at all, refuses with
@@ -844,11 +844,20 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     logon trigger for themselves only (MS-TSCH 3.2.5.1.1), which is the case here. It also clears the AC-power-only
     conditions `schtasks` leaves on (DisallowStartIfOnBatteries, StopIfGoingOnBatteries): the task is a laptop's only
     start route;
+  - `FFU_RUNNER_NO_REPLACE_TASK=1` (ffu#1548, w7772): the task is created without `/f`, `N` piped into schtasks' "replace
+    it (Y/N)?" prompt. Over a task of that name, schtasks says "Invalid input" and exits 1, and the installer stops with
+    `schtasks /create <name> failed (1), so nothing of the task was changed` before anything of the task is set (measured
+    on GitHub's Windows runner, `runnerAdoptWin.test.ts`). With a stdin nothing writes to (an open pipe), schtasks waited on that prompt until killed at 30 s;
+    hence the `N`. The answer carries the installer's message without PowerShell's position record ("At ... char:" to the blank line
+    after it, also when the "At" line wraps: `installerTail`; checked on GitHub's Windows runner at width 120, and on
+    the same output wrapped at 80 and 60). An exit 0 is checked against the task's action, which must be this install's;
   - `FFU_RUNNER_TASK_PRIORITY` from the profile;
   - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
 
   It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env` and the scheduled task
-  (no time limit, the profile's priority, started at logon by its own trigger). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
+  (no time limit, the profile's priority, started at logon by its own trigger). The pin is ffu#1548's merge commit 525cda6c (w7772, the first with
+  `FFU_RUNNER_NO_REPLACE_TASK`). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together, and
+  the pin test in `runnerAdopt.test.ts` with them.
 
   Before anything is installed (w7725), with nothing written but an empty `ffu-runners` where there was none:
   - `<root>\ffu-runners` must be a real folder (no link or junction below the root) that `icacls` (by its System32
@@ -892,13 +901,15 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
   while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
-  is removed. The window from that listing to the installer's `schtasks /create /f`, which comes after the toolchain
-  download, stays open; closing it needs an installer switch that drops `/f`, and with it a new pin. A task made by
-  hand in that window is replaced by the installer's (and then names the new folder, so a failed run's clean-up deletes
-  it): the person's task is lost either way, and nothing here protects it. Rechecked at w7768 after ffu#1492 merged:
-  the pinned installer (97e5e210, `install-ffu-runner.ps1` line 191) still runs `schtasks /create /f ... | Out-Null`
-  and never reads its exit code, so the window stands; the switch (create without `/f`, stop on a non-zero exit) and the
-  re-pin are a follow-up.
+  is removed. A task made by hand after that listing, during the toolchain download, that runs another folder is kept
+  (one a person points at the daemon's own target folder, a hand install of the same name under the same root, is taken
+  as this install's and goes with the clean-up, folder and all; the person's install and the daemon's would share that
+  folder anyway): the installer creates its
+  task without `/f` (`FFU_RUNNER_NO_REPLACE_TASK=1`, w7772), so it fails on that task and exits non-zero. The failed-installer
+  clean-up below then deletes a task only if its action names the new folder, so the person's task stays, and the
+  answer says so ("a task <name> that does not name <folder> was kept (not this install's, so not deleted ...)"), apart
+  from anything the clean-up left to remove by hand. Up to w7772 the
+  pinned installer ran `schtasks /create /f ... | Out-Null` and replaced such a task.
 
   The installer gets 25 min (`SCRIPT_TIMEOUT_MS`, w7705 `runKillingTree`). On a timeout the daemon looks up its
   `powershell.exe` in a fresh process listing (its own child whose command line names the staged script), ends the whole
@@ -914,8 +925,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - Only when taskkill answered 0 and the run then answered does the clean-up above remove the folder (and a task that
     names it).
   - Otherwise (no pid found, taskkill failed, or no answer after the abort) something of the install may still run and
-    write, so the folder and any task are kept, and the answer says so: end it and remove them by hand before asking
-    again.
+    write, so the folder and any task are kept, and the answer says so: end it and remove the folder by hand, and the
+    task only if its action names the folder (it may be a person's, w7772), before asking again.
   - An installer that ends by itself while its pid is looked up is answered as it is, and nothing is killed.
 - **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
   hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
@@ -945,11 +956,17 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   where; one swapped in after the open changes nothing, since the file deleted is the file checked. If the helper
   cannot be built, nothing is deleted and the answer says so.
   - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
-    so it can be asked again. It deletes a task only if one of that name is listed now and its action
-    (`schtasks /query /tn <name> /xml`) names the new folder: the installer makes the task late, so a failed one often
-    made none, and a task made by hand meanwhile is not this install's. A step of that clean-up that fails is named in
-    the answer ("the clean-up left ..."), to be removed by hand: a second ask is refused while the folder or the task is
-    there.
+    so it can be asked again (once a kept task of that name is gone: below). It deletes a task only if one of that name is listed now and its action
+    (`schtasks /query /tn <name> /xml`) is the installer's `cd /d <new folder> && run.cmd`, quoted or not (`namesFolder`;
+    a folder that only starts with the new one's name, such as `<folder> - Copy`, is not it): the installer makes the task late, so a failed one often
+    made none, and a task made by hand meanwhile is not this install's: that one is named as kept ("was kept (not this
+    install's ...)"), never as something to remove. A step of that clean-up that fails, or a task whose action could not
+    be read, is named in the answer ("the clean-up left ..."), to be removed by hand ("a task only if its action names
+    <folder>, since it may be a person's"): a second ask is refused while the folder or the task is there. A task that
+    appeared before the installer ran is left as it is, and the answer says a new ask is refused while it is there.
+    One gap stays: schtasks has no delete-if-unchanged, so a task of that name replaced by hand (`/create /f`) between
+    the clean-up's read of its action and its `/delete` would be deleted (a second or so, while an adopt that was asked
+    fails).
   - From `schtasks /run` on nothing is removed: whatever it answers (a timeout, an error after the start), the runner
     may have started, so a failed `/run` answers `failed` and keeps the folder and the task. (Looking for its listener
     cannot settle it: a listener shows seconds after the start, and the daemon's process list is cached up to 5 s.)

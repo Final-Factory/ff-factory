@@ -29,7 +29,7 @@ test('w4258: the slot target, a worker without a slot, and text that only mentio
   const slot = path.join(root, 'ffu-sandboxes', 'slot2', 'target');
   for (const cmd of [`export CARGO_TARGET_DIR=${slot}`, 'eval "$(ffu-slot where)"', 'cargo test -p ffu-sim', 'echo $CARGO_TARGET_DIR', 'CARGO_TARGET_DIR= cargo build'])
     assert.equal(checkPrivateFfuTarget(cmd, holds), undefined, cmd);
-  assert.equal(checkPrivateFfuTarget('export CARGO_TARGET_DIR="$TMPDIR/ffu-target"', { ...holds, heldSlot: () => undefined }), undefined, 'all slots were held: the temp folder is the fallback');
+  assert.equal(checkPrivateFfuTarget('export CARGO_TARGET_DIR="$TMPDIR/ffu-target"', { ...holds, heldSlot: () => undefined }), undefined, 'no slot held: not judged here; w5920\'s fence (ffuSlotBuildGuard.ts) refuses the ffu build itself');
   assert.equal(checkPrivateFfuTarget('export CARGO_TARGET_DIR="$TMPDIR/ffu-target"', { env, root, session: 'aaaa1111' }), undefined, 'no slots.json: no slot held');
   assert.deepEqual(targetDirsIn(`CARGO_TARGET_DIR='a b' cargo build --target-dir c`), ['a b', 'c']);
 });

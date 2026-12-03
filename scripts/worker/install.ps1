@@ -148,6 +148,10 @@
   integrity_lock_game_data does: on keeps the owner's own Final Factory game-data folder Medium under the worker fence, so a Low
   worker cannot write there; off (the default) is the way back, remembered against the machine standard's heal. Left out: the
   install keeps what it has.
+.PARAMETER TranscriptLabels
+  With -Update (w5703, w7745, Windows only: set daemon.json's workerTranscriptLabels), as ops_worker machine_update
+  transcript_labels does: on labels projects Medium so a Low worker cannot plant a file there; lothsahn's heal (2026-12-03) turns it
+  on; off is the way back, remembered against the machine standard's heal. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -249,6 +253,7 @@ param(
     [ValidateSet('warn', 'heal')][string]$MachineStandard,
     [ValidateSet('warn', 'move', 'off')][string]$RunnerPlace,
     [ValidateSet('on', 'off')][string]$IntegrityLockGameData,
+    [ValidateSet('on', 'off')][string]$TranscriptLabels,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
     [ValidateSet('on', 'off')][string]$DaemonTmpdir,
     [ValidateSet('warn', 'on')][string]$ToolsDiskLock,
@@ -442,6 +447,7 @@ if ($Update) {
     if ($MachineStandard) { $argv += @('--machine-standard', $MachineStandard) }
     if ($RunnerPlace) { $argv += @('--runner-place', $RunnerPlace) }
     if ($IntegrityLockGameData) { $argv += @('--integrity-lock-game-data', $IntegrityLockGameData) }
+    if ($TranscriptLabels) { $argv += @('--transcript-labels', $TranscriptLabels) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
     if ($DaemonTmpdir) { $argv += @('--daemon-tmpdir', $DaemonTmpdir) }
     if ($ToolsDiskLock) { $argv += @('--tools-disk-lock', $ToolsDiskLock) }
