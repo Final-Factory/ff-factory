@@ -987,16 +987,20 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     there (w5951's review, N2: the warn-only stage never leaves a machine without node) (measured on BEAST: a Low
     writer on npm's `index.js` gave `busy` and kept running, and the run after it exited swapped the node). A node.exe that runs does not block the rename (measured). Each run stages in
     `daemon\agent-node\node-<version>-<ms>.part` and sweeps the ones an earlier run left once they are an hour old (a younger one
-    may be another rollout's, still unpacking). **Every rollout swaps the node, even one that passes every check**
-    (w5964's review, B1): a Low process can hide a write handle from the holder read by moving it to a new handle value
+    may be another rollout's, still unpacking). **A node that passes every check is kept, not swapped** (w7898,
+    lothsahn: "Skip the node swap when the installed node already verifies"): the swap on every rollout that w5964's
+    review (B1) asked for met npm and npx bash processes of the agents (Low) holding the folder on nearly every
+    rollout (w5952: 15 on LothDesktop and 8 on BEAST, none a writer), so a node is swapped only when a check below
+    fails or the pin changed (its record no longer names the pinned version and hashes). The cost lothsahn accepted:
+    a Low process can hide a write handle from the holder read by moving it to a new handle value
     in a loop while the read copies them one at a time (measured from a Low sandbox: about 10 million moves in 150 s, the
-    writer named in 0 of 12 reads, then `PLANTED` written into the file), and can pass it between two Low processes. The
-    fresh copy is Medium from birth and a handle to the old one stays on the old files (`tools\node.old-<ms>`), so the
-    checks no longer decide whether to swap, only what the line says and which writers it names. The swap unpacks the zip
+    writer named in 0 of 12 reads, then `PLANTED` written into the file), and can pass it between two Low processes. Such a
+    hidden write handle stays on a node that verifies until a check fails or the pin changes; when a swap does run, the
+    fresh copy is Medium from birth and a handle to the old one stays on the old files (`tools\node.old-<ms>`). The swap unpacks the zip
     kept in `daemon\agent-node\<zip>` when its SHA-256 is the pinned one (hashed in memory and those same bytes unpacked),
     else downloads it and keeps it (`pinnedZip`), so a rollout needs no network once a machine has it. A Low process that
-    puts an empty access list on itself is never listed as Low by the read (w5964's review, N1): the swap does not rest on
-    the read. What the swap costs (w5986, measured on LothDesktop in test folders): `tools\node` is missing between its
+    puts an empty access list on itself is never listed as Low by the read (w5964's review, N1), so with the skip the
+    read before trust is a best effort, not a guarantee. What the swap costs (w5986, measured on LothDesktop in test folders): `tools\node` is missing between its
     two renames for 151 µs at the median and 607 µs at most (127 swaps), and 249 node starts while 4 processes started
     node in a loop all ran; a start that lands in that gap gets ENOENT by full path, or by `PATH` the next node on it (here
     `C:\Program Files\nodejs`, which Low cannot write). A node still starting holds node.exe open and refuses the
@@ -1007,7 +1011,8 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     handle was refused with 0xC0000022). The label read (`icacls /T`, 5.6 s on LothDesktop's 2459 entries) stays: it
     is the only check that sees a label any Low process could use, and the holder read now runs after it even when it
     fails, so the writers of such a node are named for w5952's stage. The rollout log says
-    `Agent node: node reinstalled (verified: ...; swapped anyway, ...): ...` for a node that passed every check,
+    `Agent node: node verified, not swapped: <version> at ...; Low agents run it.` for a node that passed every check
+    (nothing renamed, unpacked or read for holders after the check, so no holder WARNING),
     `Agent node: node reinstalled (<why>): ...` for one that did not, or
     `WARNING: Agent node: node not reinstalled (<why>): ...; the node there stays` when the download, unpack, label or
     swap failed: the machine is never left without node (if even moving the old folder back fails, the line says

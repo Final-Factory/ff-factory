@@ -1143,8 +1143,8 @@ Nothing acts on the line.
 The Windows installer and every update put the daemon on it (`installDaemonWin`, scripts/worker/worker.ts):
 `ensureDaemonNode` places the daemon's own copy at `<root>\daemon\node-<version>\node.exe`, in the daemon's folder that no
 daemon labels Low, unpacked from the zip the agents' node keeps in `<root>\daemon\agent-node` (one download for both) and
-hashed against the pin before it is used. It is not `<root>\tools\node`, which every rollout swaps while agents run from
-it. A copy there that hashes to the pin is kept as it is (the running daemon holds it open); anything else is replaced.
+hashed against the pin before it is used. It is not `<root>\tools\node`, which a rollout swaps (when its node fails a check or
+the pin changed, w7898) while agents run from it. A copy there that hashes to the pin is kept as it is (the running daemon holds it open); anything else is replaced.
 npm ci and `run-daemon.ps1` then use that node. When it cannot be placed (no download, a wrong hash), the install says
 `WARNING: Daemon node: ...`, keeps the node the daemon had, and the next update tries again: a machine is never left with
 no node for its daemon.
