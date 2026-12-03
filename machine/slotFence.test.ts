@@ -88,6 +88,14 @@ test("slotWriteSet: a name that is no sandbox id, or `agent-work` itself, gets n
   assert.equal(slotWriteSet({ root, sandbox: 'a'.repeat(40) })[0], path.resolve(`/w/sandboxes/${'a'.repeat(40)}`));
 });
 
+test("slotWriteSet: nightly-history only for a slot whose session works a nightly-run request (w5616)", () => {
+  const root = '/w';
+  const hist = path.resolve('/w/nightly-history');
+  assert.ok(!slotWriteSet({ root, sandbox: 'slot2' }).includes(hist), 'no night: not in the set');
+  assert.ok(slotWriteSet({ root, sandbox: 'slot2', nightly: true }).includes(hist), 'the night\'s slot writes its history and lab lock');
+  assert.deepEqual(slotWriteSet({ root, sandbox: '../x', nightly: true }), [], 'a bad id still gets nothing');
+});
+
 test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {
   const root = '/w';
   const all = slotFenceWatched({ root, appDir: '/w/daemon' }).map((d) => path.basename(d));

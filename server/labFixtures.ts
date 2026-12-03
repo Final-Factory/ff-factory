@@ -40,6 +40,20 @@ type Got = { rec: AttachmentRecord; from: string; cached: boolean } | { problem:
 
 const SHA256 = /^[a-f0-9]{64}$/;
 
+/**
+ * w5616: what the caller's daemon does with the fetched fixture: it adds it to its fixtures folder as `name`
+ * (machine/labFixtures.ts installFixture) and, when it did or the same file was there, puts its own line in place of `line`,
+ * the copy instruction in `text`. A daemon from before this ignores the field, and its agent copies the file as before.
+ */
+export interface LabFixtureInstall {
+  name: string;
+  line: string;
+}
+
+/** The words that tell an agent to copy the fixture itself, the last line of a fetch's text. */
+export const copyLine = (name: string) =>
+  `Copy it to $FF_WORKER_ROOT/nightly-history/fixtures/${name} (create the folder; never overwrite a file of another SHA-256) so scripts/nightly/ffnightly.py finds it as lab:${name}.`;
+
 export class LabFixtures {
   private readonly pending = new Map<string, { machineId: string; settle: (m: Result | Sent) => void }>();
   /** One fetch or copy per SHA-256 at a time: a second asker waits for the first's answer. */
@@ -81,7 +95,7 @@ export class LabFixtures {
    * fetch_lab_fixture: the stored record for `sha256`, granted to the caller's machine (its daemon fetches it into the
    * agent's Inbox), with the words to tell the agent. Every refusal is text for the agent, never a throw.
    */
-  async fetch(callerMachineId: string, sha256: unknown, name?: unknown): Promise<{ text: string; refs: AttachmentRef[] }> {
+  async fetch(callerMachineId: string, sha256: unknown, name?: unknown): Promise<{ text: string; refs: AttachmentRef[]; install?: LabFixtureInstall }> {
     const sha = String(sha256 ?? '').trim().toLowerCase();
     if (!SHA256.test(sha)) return refusal("sha256: 64 hex digits, as the scenario's `source` text gives it (scripts/nightly/scenarios/*.json).");
     const want = typeof name === 'string' && name.trim() ? name.trim() : undefined;
@@ -93,9 +107,9 @@ export class LabFixtures {
     const lines = [
       `Fetched lab fixture ${r.name} (${fmtBytes(r.size)}, sha256 ${sha.slice(0, 12)}…) ${got.cached ? "from the portal's copy (no computer was asked)" : `from ${got.from}'s fixtures folder (read-only there)`}; SHA-256 checked on arrival.`,
       ...(want && want !== r.name ? [`Its name there is ${r.name}, not ${want}: the scenario's \`lab:${want}\` still needs the file under ${want}.`] : []),
-      `Copy it to $FF_WORKER_ROOT/nightly-history/fixtures/${want ?? r.name} (create the folder; never overwrite a file of another SHA-256) so scripts/nightly/ffnightly.py finds it as lab:${want ?? r.name}.`,
+      copyLine(want ?? r.name),
     ];
-    return { text: lines.join('\n'), refs: [publicRef(r)] };
+    return { text: lines.join('\n'), refs: [publicRef(r)], install: { name: want ?? r.name, line: copyLine(want ?? r.name) } };
   }
 
   private share(sha: string, run: () => Promise<Got>): Promise<Got> {

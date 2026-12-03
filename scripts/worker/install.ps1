@@ -135,6 +135,19 @@
   ops_worker machine_update machine_config_writers does. warn (the default) says who else can write this machine's config
   file and takes its values as before; enforce, under -MachineConfig enforce, repairs the file's permissions first and holds
   the file (daemon.json kept as it was) if others can still write it. warn is the way back. Left out: the install keeps what it has.
+.PARAMETER MachineStandard
+  With -Update, or on a fresh install (w7745): set machineStandard in daemon.json and the machine config file, as
+  ops_worker machine_update machine_standard does. warn stops the machine standard's heal on this machine (the way back),
+  heal turns it on again. Left out: the install keeps what it has.
+.PARAMETER RunnerPlace
+  With -Update (w7019, w7745): set daemon.json's runnerPlace, as ops_worker machine_update runner_place does: move re-makes
+  an ffu runner this daemon owns, found outside <root>\ffu-runners, there while it is idle; warn (the default) only says it;
+  off neither. A value below move is remembered against the machine standard's heal. Left out: the install keeps what it has.
+.PARAMETER IntegrityLockGameData
+  With -Update (w5557, w7745), Windows only: set daemon.json's workerIntegrityLockGameData, as ops_worker machine_update
+  integrity_lock_game_data does: on keeps the owner's own Final Factory game-data folder Medium under the worker fence, so a Low
+  worker cannot write there; off (the default) is the way back, remembered against the machine standard's heal. Left out: the
+  install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -233,6 +246,9 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
+    [ValidateSet('warn', 'heal')][string]$MachineStandard,
+    [ValidateSet('warn', 'move', 'off')][string]$RunnerPlace,
+    [ValidateSet('on', 'off')][string]$IntegrityLockGameData,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
     [ValidateSet('on', 'off')][string]$DaemonTmpdir,
     [ValidateSet('warn', 'on')][string]$ToolsDiskLock,
@@ -423,6 +439,9 @@ if ($Update) {
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }
+    if ($MachineStandard) { $argv += @('--machine-standard', $MachineStandard) }
+    if ($RunnerPlace) { $argv += @('--runner-place', $RunnerPlace) }
+    if ($IntegrityLockGameData) { $argv += @('--integrity-lock-game-data', $IntegrityLockGameData) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
     if ($DaemonTmpdir) { $argv += @('--daemon-tmpdir', $DaemonTmpdir) }
     if ($ToolsDiskLock) { $argv += @('--tools-disk-lock', $ToolsDiskLock) }
@@ -460,6 +479,7 @@ if ($NoCleanup) { $argv += '--no-cleanup' }
 if ($WorkerFence) { $argv += @('--worker-fence', $WorkerFence) }
 if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
 if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }
+if ($MachineStandard) { $argv += @('--machine-standard', $MachineStandard) }
 if ($AbsoluteWorktrees) { $argv += '--absolute-worktrees' }
 if ($UnitySlotsDir) { $argv += @('--unity-slots-dir', $UnitySlotsDir) }
 if ($SshHost) { $argv += @('--ssh-host', $SshHost) }

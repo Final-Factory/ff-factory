@@ -1245,6 +1245,10 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 - each of its sessions' temp folders, `tmp/ffa-<id>`
 - its transcripts, under the transcript lock's rules
 - the devices and the named exceptions outside the root, as today
+- `nightly-history`, only while one of its sessions works a nightly-run request (`nightly`: the portal marks that
+  session exempt "nightly", the mark `runs/start` checks). The night keeps its history and the lab lock there. A
+  fetched lab fixture is added to `nightly-history/fixtures` by the daemon (`installFixture`), so no other slot writes
+  the folder (w5616)
 
 On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
 
@@ -1281,7 +1285,7 @@ daemon started 13 more times after that and every start logged warn): 342 lines,
 | `claude/` `sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins` | 63 | every Claude Code session | as above |
 | `repo/config` | 14 | git in a worktree sandbox (biscuit's are worktrees of the clone: `git rev-parse --git-common-dir` is `<root>/repo`) | slot repos and `store_lock on` first; until then `repo` stays in the set |
 | `player-cache/` | 20 | player builds and their pins | the player slot pool's own route |
-| `test-history/`, `nightly-history/` | 19 | test and nightly runs | `test-history/`: done, each slot's own subfolder `test-history/<sandbox>` (below); `nightly-history/`: not yet |
+| `test-history/`, `nightly-history/` | 19 | test and nightly runs | `test-history/`: done, each slot's own subfolder `test-history/<sandbox>` (below); `nightly-history/`: the slot of a session the portal marks exempt "nightly" (it works a nightly-run request) gets it (`slotWriteSet` `nightly`), and the daemon adds a fetched lab fixture to `nightly-history/fixtures` itself (`installFixture`, w5616); another slot's ad hoc run keeps its own history (`FF_NIGHTLY_HISTORY`), as the game's scripts/nightly/README-sp.md asks already |
 | `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`); `unity-slots/jobs`: done, a detached run's job files are in its session's own temp folder (below) |
 
 The watch sees two levels, so a worktree's writes deeper in `repo` (objects, refs, `worktrees/<slot>`) are not

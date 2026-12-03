@@ -169,6 +169,10 @@ export interface LinkUpdateFlags {
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w7344: daemon.json `workerSsh` (server/workerSsh.ts), off or refuse, any OS; unset: carried. A daemon that predates it ignores it. */
   workerSsh?: 'off' | 'refuse';
+  /** w7019, w7745: daemon.json `runnerPlace` (machine/runnerPlace.ts), warn, move or off, any OS; unset: carried. A daemon that predates it ignores it. */
+  runnerPlace?: 'warn' | 'move' | 'off';
+  /** w5557, w7745: daemon.json `workerIntegrityLockGameData` (on is true, off is false); Windows only (taken on any OS, read on Windows); unset: carried. A daemon that predates it ignores it. */
+  integrityLockGameData?: 'on' | 'off';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
   /** w7343: daemon.json `workerIsolation`: off, configs, home, path, configs+path or home+path (server/workerIsolation.ts); any OS; unset: carried. A daemon that predates it ignores it. */
@@ -185,6 +189,8 @@ export interface LinkUpdateFlags {
   machineConfig?: 'warn' | 'enforce';
   /** w7076: daemon.json `machineConfigWriters`, warn (the default) or enforce: whether others who can write the machine config file hold it under machineConfig enforce (docs/machine-config.md); enforce only with lothsahn's go; unset: carried. */
   machineConfigWriters?: 'warn' | 'enforce';
+  /** w7745: daemon.json and the machine config file `machineStandard`, warn or heal: warn stops the machine standard's heal on this machine (the way back), heal turns it on again; unset: carried. */
+  machineStandard?: 'warn' | 'heal';
   /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, every OS; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start; unset: carried. */

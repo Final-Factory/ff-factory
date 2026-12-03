@@ -165,6 +165,17 @@ export const agentStateText = (s: AgentFacts, time?: (iso: string, now: number) 
   return a.waitsOn ? `${a.label}: ${a.waitsOn}` : a.resumes ? `${a.label} (resumes at ${a.resumes}${released})` : a.held ? `${a.label} (${a.held}; its sandbox is kept for it until ${a.heldUntil})` : a.released ? `${a.label} (its sandbox is released: ${a.released})` : a.label;
 };
 
+/**
+ * The ledger's "comes back by itself" (w475, w643): alive between turns with its own work going (a background task, a
+ * ticket it holds, a check-in ahead; not a queued message), or stopped until its check-in. Its view when so, else
+ * undefined. The ledger's Working ("f31fffee between turns: Wait for an ffu slot in the background", shared/workState.ts)
+ * and the blocker watch's dead-wait flag (server/blockerWatch.ts flagDeadWaits, w7861) both read it.
+ */
+export function comesBackByItself(s: AgentFacts, now?: number): AgentStateView | undefined {
+  const a = agentState(s, undefined, now);
+  return (a.state === 'between_turns' && a.kind !== 'queued') || a.resumes?.startsWith('check-in') ? a : undefined;
+}
+
 /** Whether the agent is alive between turns with something real pending (w475's Waiting). */
 export const isBetweenTurns = (s: AgentFacts, now?: number) => agentState(s, undefined, now).state === 'between_turns';
 

@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { baselineDrift, FEATURE_KEYS, featureFlags } from '../shared/machineBaseline.ts';
-import { FLAG_DEFAULTS, OS_KEYS, ROLE_KEYS, STANDARD, standardGaps, standardLine, standardOf } from '../shared/machineStandard.ts';
+import { FLAG_DEFAULTS, HEAL, OS_KEYS, ROLE_KEYS, STANDARD, healToStandard, healTurnsConfigOn, machineStandardMode, standardGaps, standardLine, standardOf } from '../shared/machineStandard.ts';
+import { convergeDaemonConfig } from '../shared/machineConfig.ts';
+import { healExplicit, healLines, machineStandardFlag } from '../scripts/worker/worker.ts';
 
 const keys: readonly string[] = FEATURE_KEYS;
 
@@ -29,18 +31,20 @@ test('a role key, a helper not read yet and a key of another OS are never drift'
 });
 
 test('a machine is off the standard where it runs a weaker stage, and a stronger stage it never ran needs a go', () => {
-  const flags = featureFlags({ storeLock: 'off', updateLock: 'enforce', workerIntegrity: 'low', workerIntegrityLockGameData: true }, {});
+  const flags = featureFlags({ storeLock: 'off', hostRestage: 'warn', updateLock: 'enforce', workerIntegrity: 'low', workerIntegrityLockGameData: true }, {});
   const gaps = standardGaps('win32', flags, { slotRepos: 'unset', belowNormal: 'on', librarySeed: 'set', commitCheck: 'on' });
   const by = Object.fromEntries(gaps.map((g) => [g.key, g]));
   assert.equal(by.storeLock.standard, '"on"');
-  assert.equal(by.storeLock.needsGo, true);
+  assert.equal(by.storeLock.needsGo, false, 'lothsahn approved it on 2026-12-02: the heal makes it');
+  assert.equal(by.hostRestage.needsGo, true, 'not answered yet');
   assert.equal(by['portal.slotRepos'].needsGo, false, 'the brief asked for slot repos everywhere');
   assert.equal(by.updateLock, undefined);
   assert.equal(by.workerIntegrity, undefined);
   assert.equal(by['portal.belowNormal'], undefined);
   assert.equal(by.winCiFirst, undefined, 'a role key has no standard');
   assert.equal(by.pathFence, undefined, 'pathFence does not act on Windows');
-  assert.match(standardLine(gaps) ?? '', /storeLock "off" \(standard "on", needs a go\)/);
+  assert.match(standardLine(gaps) ?? '', /hostRestage "warn" \(standard "on", needs a go\)/);
+  assert.match(standardLine(gaps) ?? '', /storeLock "off" \(standard "on"\)/);
 });
 
 test('a machine on the standard has no line, and a key an older daemon does not report is left out', () => {
@@ -68,7 +72,64 @@ test('helperHeal and longRuns are compared on every OS (w7755 review)', () => {
   assert.deepEqual(d.map((x) => x.key), ['flag.helperHeal']);
 });
 
-test('workerSsh refuse is the standard: a machine on it has no gap, and one unset needs a go (w7761 review)', () => {
+test('workerSsh refuse is the standard: a machine on it has no gap, and one unset is healed with lothsahn\'s go (w7761 review)', () => {
   assert.deepEqual(standardGaps('win32', { workerSsh: '"refuse"' }), []);
-  assert.deepEqual(standardGaps('win32', { workerSsh: 'unset' }), [{ key: 'workerSsh', value: '"off"', standard: '"refuse"', needsGo: true }]);
+  assert.deepEqual(standardGaps('win32', { workerSsh: 'unset' }), [{ key: 'workerSsh', value: '"off"', standard: '"refuse"', needsGo: false }]);
+});
+
+test('the heal raises each approved switch to its standard on every OS it acts on (w7745, lothsahn 2026-12-02)', () => {
+  for (const os of ['win32', 'darwin', 'linux'] as const) {
+    for (const [k, h] of Object.entries(HEAL)) {
+      if (h.os && !h.os.includes(os)) continue;
+      assert.equal(JSON.stringify(h.to), standardOf(os, k), `${k} on ${os}: the heal writes the standard`);
+    }
+  }
+});
+
+test('the heal raises only weaker stages, leaves the rest, and lets this run\'s flags win', () => {
+  const d = { sharedLock: 'warn', updateLock: 'enforce', workerIsolation: 'configs', workerSsh: 'refuse', slotClaudeHome: 'custom', hostRestage: 'warn', runnerEnvHeal: 'off' };
+  const h = healToStandard('win32', d, { heal: true, worktrees: 0, explicit: ['runnerEnvHeal'] });
+  assert.equal(h.daemon.sharedLock, 'on');
+  assert.equal(h.daemon.workerIsolation, 'home+path');
+  assert.equal(h.daemon.updateLock, 'enforce');
+  assert.equal(h.daemon.slotClaudeHome, 'custom', 'a value it does not know is never guessed at');
+  assert.equal(h.daemon.hostRestage, 'warn', 'not approved: reported only');
+  assert.equal(h.daemon.runnerEnvHeal, 'off', 'the flag of this run wins');
+  assert.equal(h.daemon.workerIntegrityLockGameData, true);
+  assert.equal(h.daemon.storeLock, 'on');
+  assert.equal(h.daemon.runnerPlace, 'move');
+  assert.equal(d.sharedLock, 'warn', 'the input is not changed');
+  const mac = healToStandard('darwin', {}, { heal: true, worktrees: 0 });
+  assert.equal(mac.daemon.workerIntegrityLockGameData, undefined, 'a Windows-only switch is not written on macOS');
+});
+
+test('storeLock and runnerPlace wait for slot repos; warn and a test install heal nothing', () => {
+  const h = healToStandard('linux', { storeLock: 'off' }, { heal: true, worktrees: 2 });
+  assert.equal(h.daemon.storeLock, 'off');
+  assert.equal(h.daemon.runnerPlace, undefined);
+  assert.deepEqual(h.waiting, ['storeLock (2 worktrees of the main clone left)', 'runnerPlace (2 worktrees of the main clone left)']);
+  assert.match(healLines(h, false).join('\n'), /waits for slot repos/);
+  const off = healToStandard('linux', { sharedLock: 'off' }, { heal: false, worktrees: 0 });
+  assert.deepEqual(off, { daemon: { sharedLock: 'off' }, raised: [], waiting: [], kept: [] });
+  assert.equal(machineStandardMode(undefined), 'heal');
+  assert.equal(machineStandardMode('warn'), 'warn');
+  assert.equal(machineStandardFlag('warn'), 'warn');
+  assert.throws(() => machineStandardFlag('on'), /warn or heal/);
+  assert.deepEqual(healExplicit({ sharedLock: 'warn', maxUnity: 2 }), ['sharedLock']);
+});
+
+test('the heal turns the machine config on only when no --machine-config is given and it is not on yet', () => {
+  assert.equal(healTurnsConfigOn({}, { heal: true }), true);
+  assert.equal(healTurnsConfigOn({ machineConfig: 'warn' }, { heal: true }), true);
+  assert.equal(healTurnsConfigOn({ machineConfig: 'enforce' }, { heal: true }), false);
+  assert.equal(healTurnsConfigOn({}, { heal: true, flag: 'warn' }), false, 'the run\'s flag wins');
+  assert.equal(healTurnsConfigOn({}, { heal: false }), false);
+});
+
+test('turning enforce on over a stale file takes the portal afresh (LothDesktop: the old 15/10 GB disk guard never comes back)', () => {
+  const file = JSON.stringify({ version: 1, id: 'lothdesktop', daemon: { slotClaudeHome: 'warn' }, portal: { diskWarnGB: 15, diskCriticalGB: 10 }, holds: {} });
+  const c = convergeDaemonConfig({ daemon: { machineConfig: 'enforce', workerIntegrity: 'low', slotClaudeHome: 'on' }, id: 'lothdesktop', platform: 'win32', read: { state: 'read', text: file }, turnedOn: true });
+  assert.equal(c.daemon.slotClaudeHome, 'on', 'daemon.json is kept');
+  assert.deepEqual(c.base?.portal, {}, 'the portal section is refilled from the portal');
+  assert.ok(c.adopted?.some((x) => x.startsWith('slotClaudeHome')));
 });

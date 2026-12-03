@@ -1,0 +1,1 @@
+- The dispatcher's "may wait forever" warning (w2457) no longer fires while the waited-on request's worker has a live background task (an ffu slot wait, a build): it reads the same "comes back by itself" signal as the ledger's Working between turns (w7861).

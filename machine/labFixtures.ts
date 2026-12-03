@@ -1,10 +1,12 @@
 // The nightly lab's fixtures on this computer (w3939, server/labFixtures.ts): the players' saves in
 // `<worker root>/nightly-history/fixtures`, which the portal copies into its attachment store so a worker on another
-// computer gets them. Strictly read-only: nothing is written, renamed or deleted in that folder, only regular files
+// computer gets them. Serving is read-only: nothing is renamed, replaced or deleted in that folder, only regular files
 // directly in it are served, and a folder on drive C: is never touched (the rule: a worker install never uses C:).
+// The one write (w5616, installFixture): a fixture a worker of this computer fetched with fetch_lab_fixture is added under
+// the name its scenario gives, never over a file already there.
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { sendChunks } from './review.ts';
 
@@ -88,4 +90,71 @@ export async function sendFixture(dir: string, sha256: string, upload: { portalU
   const url = `${upload.portalUrl.replace(/\/+$/, '')}/machine/attachments/uploads/${encodeURIComponent(upload.uploadId)}`;
   const body = await sendChunks(url, upload.token, file, f.size, upload.chunkBytes, {}, (b) => !!b.attachment);
   return String((body.attachment as { id: string }).id);
+}
+
+/** A fixture's file name the daemon adds (installFixture): a plain name, no dot first, no path, at most 128 characters. */
+export const FIXTURE_NAME = /^[A-Za-z0-9][A-Za-z0-9._()+ -]{0,127}$/;
+
+export type InstallResult = { state: 'installed' | 'present'; file: string } | { state: 'skipped'; why: string };
+
+const samePath = (a: string, b: string, platform: string) => (platform === 'win32' || platform === 'darwin' ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+/**
+ * w5616: add the fixture a worker fetched (`src`, in its Inbox) to this computer's fixtures folder as `name`, so
+ * scripts/nightly/ffnightly.py finds `lab:<name>` with no copy by the worker: under the per-slot fence only the night's
+ * own slot writes `<root>/nightly-history` (slotFence.ts slotWriteSet). Never replaces: a file of that name with the same
+ * SHA-256 is `present`, any other entry there (another file, a link, a folder) is `skipped` and left alone. Skipped too,
+ * with the reason, when the folder is on drive C:, is a link or sits behind one (its real path is not
+ * `<real root>/nightly-history/fixtures`), or the copy's SHA-256 is not `sha256`. The copy goes to a dot-named temp file
+ * in the folder (listFixtures skips dotfiles), then a hard link gives it its name, which fails rather than replace a
+ * file that came meanwhile; the temp name is removed either way.
+ */
+export async function installFixture(root: string | undefined, src: string, name: string, sha256: string, platform: string = process.platform): Promise<InstallResult> {
+  if (!root) return { state: 'skipped', why: 'this computer has no worker root' };
+  if (!FIXTURE_NAME.test(name)) return { state: 'skipped', why: `${JSON.stringify(name)} is no plain fixture file name` };
+  const dir = fixturesDir(root);
+  if (onDriveC(dir, platform)) return { state: 'skipped', why: 'the fixtures folder would be on drive C:' };
+  const want = sha256.toLowerCase();
+  const file = path.join(dir, name);
+  try {
+    // Each of the two folders made if missing, never through a link: a link there is skipped below, before anything is made.
+    for (const d of [path.dirname(dir), dir]) {
+      const st = await fs.promises.lstat(d).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT') return undefined;
+        throw e;
+      });
+      if (!st) await fs.promises.mkdir(d);
+      else if (st.isSymbolicLink() || !st.isDirectory()) return { state: 'skipped', why: `${d} is a link or no folder` };
+    }
+    const real = await fs.promises.realpath(dir);
+    const expected = path.join(await fs.promises.realpath(root), 'nightly-history', 'fixtures');
+    if (!samePath(real, expected, platform)) return { state: 'skipped', why: `${dir} is a link or behind one (it is ${real})` };
+    const there = async (): Promise<InstallResult | undefined> => {
+      const st = await fs.promises.lstat(file).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT') return undefined;
+        throw e;
+      });
+      if (!st) return undefined;
+      if (st.isFile() && (await sha256Of(file)) === want) return { state: 'present', file };
+      return { state: 'skipped', why: `${file} holds something else; it is left as it is` };
+    };
+    const before = await there();
+    if (before) return before;
+    const tmp = path.join(dir, `.install-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+    try {
+      await fs.promises.copyFile(src, tmp, fs.constants.COPYFILE_EXCL);
+      if ((await sha256Of(tmp)) !== want) return { state: 'skipped', why: `the fetched file's SHA-256 is not ${want.slice(0, 12)}…` };
+      try {
+        await fs.promises.link(tmp, file);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') return (await there()) ?? { state: 'skipped', why: `${file} came and went while it was added` };
+        throw e;
+      }
+      return { state: 'installed', file };
+    } finally {
+      await fs.promises.rm(tmp, { force: true });
+    }
+  } catch (e) {
+    return { state: 'skipped', why: (e as Error).message };
+  }
 }

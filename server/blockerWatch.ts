@@ -22,6 +22,7 @@ import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
 import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
+import { comesBackByItself } from '../shared/agentState.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
 import { budgetOf, ghGet, GH_LOW_EVERY_MS, GH_LOW_REMAINING } from './ghBudget.ts';
 import { evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, fetchHudData, findLocalPrEvidence, noScriptRefusal } from '../machine/evidenceGate.ts';
@@ -301,7 +302,8 @@ export class BlockerWatch {
 
   /**
    * w2457: a request Blocked on another request (its finishing or its report) whose worker is stopped with nothing to wake
-   * it for DEAD_WAIT_MS: no gate of its own, no check-in, no message on its way, no person asked. w2446 waited on w2434's
+   * it for DEAD_WAIT_MS: no gate of its own, no check-in, no message on its way, no person asked, and no background task
+   * still running (w7861: comesBackByItself, the ledger's own Working between turns). w2446 waited on w2434's
    * report while w2434's worker sat idle waiting on w2446's fix, which no gate named. Flagged once per stop of that worker
    * (Orchestrators.flagDeadWait), never cleared here: a person or the dispatcher decides which side moves.
    */
@@ -317,7 +319,9 @@ export class BlockerWatch {
         if (!t || (t.status !== 'active' && t.status !== 'stalled') || gatesOf(t).length) continue;
         const sid = newestFirst(t).find((x) => this.d.store.sessions.get(x));
         const s = sid ? this.d.store.sessions.get(sid) : undefined;
-        if (!s || !STOPPED.has(s.status) || s.queuedSend || s.waitingOn || this.d.queued?.(s.id) || this.d.checkInPending?.(s.id)) continue;
+        // w7861: nor while it comes back by itself, as the ledger's Working says ("f31fffee between turns: Wait for an ffu
+        // slot in the background"): a live background task (w7838's slot wait) wakes it with its notice when it ends.
+        if (!s || !STOPPED.has(s.status) || s.queuedSend || s.waitingOn || this.d.queued?.(s.id) || this.d.checkInPending?.(s.id) || comesBackByItself(s, now)) continue;
         const since = Date.parse(s.lastActivityAt) || 0;
         const key = `${w.id}>${t.id}@${since}`;
         if (!since || now - since < DEAD_WAIT_MS || this.deadFlagged.has(key)) continue;
