@@ -1692,6 +1692,9 @@ the worker root, the sandbox and the temp folder stay searchable.
   loud (the editor aborts or a step fails with EPERM), and the fix is one line here.
 - `sandbox-exec` is marked deprecated by Apple but ships in macOS 26.4 and is what Chromium, Bazel and Claude Code's own
   sandbox use.
+- **A fenced worker cannot test a profile with a nested `sandbox-exec`**: it is refused ("sandbox_apply: Operation not
+  permitted", measured on m5, w5616). Probe under the worker's own fence instead, against a path outside the root that
+  it may read (open read-only; never `$HOME`, which is the worker home inside the root, so an append makes a file there).
 - A person's own editor and the daemon are never fenced.
 - **Sandbox editors** the daemon starts on a Mac run under this profile, warn-only unless daemon.json says
   `"editorFence": true` (w5630; docs/worker-root.md 4.1, "macOS: sandbox editors start under the workers' Seatbelt
