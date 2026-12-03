@@ -226,6 +226,8 @@ export const SETTABLE_KEYS = [
   'orchestrator.messagesPerPerson',
   // w1867: per person, the filings limit in turns their own timers started ({ "lothsahn": 100 }). The owner's only.
   'orchestrator.timerFilingsPerMessage',
+  // w7859: per person, quiet chat ({ "lothsahn": true }): their own chat hides routine harness turns (shared/quietTurns.ts).
+  'orchestrator.quietChat',
   // The coordinators' routine turns (w1158, server/turnModel.ts): their model ("off" keeps every turn on orchestrator.model)
   // and how long after a turn on orchestrator.model they stay on it.
   'orchestrator.routineModel',
@@ -254,6 +256,24 @@ function objectOf(value: unknown, key: string, example: string): Record<string, 
   }
   if (typeof o !== 'object' || o === null || Array.isArray(o)) throw new Error(`${key} is an object, e.g. ${example}`);
   return o as Record<string, unknown>;
+}
+
+/**
+ * orchestrator.quietChat (w7859): { <login>: true, false or null }, merged into the map in effect, so setting one person's
+ * keeps everyone else's (null drops that person: off, as a person not named); a login that exists (stored in lower case,
+ * as quietChatOn reads it).
+ */
+export function checkQuietChat(value: unknown, users: readonly string[], now?: Record<string, boolean>): Record<string, boolean> | undefined {
+  const o = objectOf(value, 'orchestrator.quietChat', '{ "lothsahn": true }');
+  const out: Record<string, boolean> = { ...(now ?? {}) };
+  for (const [k, v] of Object.entries(o)) {
+    const login = users.find((u) => u.toLowerCase() === k.trim().toLowerCase());
+    if (!login) throw new Error(`orchestrator.quietChat: no login ${JSON.stringify(k.slice(0, 40))}; the logins are ${users.join(', ') || '(none)'}`);
+    if (v === null) delete out[login.toLowerCase()];
+    else if (typeof v !== 'boolean') throw new Error(`orchestrator.quietChat.${login} is true, false or null (drop it)`);
+    else out[login.toLowerCase()] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /**
@@ -829,6 +849,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'orchestrator.timerFilingsPerMessage':
       return checkTimerFilings(value, users ?? []);
+    case 'orchestrator.quietChat':
+      return checkQuietChat(value, users ?? [], cfg?.orchestrator?.quietChat);
     case 'attachments.maxPerMessage': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < MAX_ATTACHMENTS_RANGE.min || n > MAX_ATTACHMENTS_RANGE.max) throw new Error(`attachments.maxPerMessage is a whole number of files from ${MAX_ATTACHMENTS_RANGE.min} to ${MAX_ATTACHMENTS_RANGE.max}`);
@@ -1321,6 +1343,8 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'orchestrator.messagesPerPerson') cfg.orchestrator = { ...cfg.orchestrator, messagesPerPerson: v as number | undefined };
   // Live: the filings limit reads it at every filing (orchestrators.ts timerFilings).
   else if (key === 'orchestrator.timerFilingsPerMessage') cfg.orchestrator = { ...cfg.orchestrator, timerFilingsPerMessage: v as Record<string, number> | undefined };
+  // Live: each page state reads it (server/index.ts appStateIn); a page open already shows the change at its next load.
+  else if (key === 'orchestrator.quietChat') cfg.orchestrator = { ...cfg.orchestrator, quietChat: v as Record<string, boolean> | undefined };
   else if (key === 'orchestrator.routineModel') cfg.orchestrator = { ...cfg.orchestrator, routineModel: v as string | undefined };
   else if (key === 'orchestrator.routineAfterMinutes') cfg.orchestrator = { ...cfg.orchestrator, routineAfterMinutes: v as number | undefined };
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
