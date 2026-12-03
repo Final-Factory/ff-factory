@@ -20,12 +20,12 @@ const slash = (p: string) => p.replace(/\\/g, '/');
 // ---------------------------------------------------------------- the lint
 
 /**
- * Files under those folders that no Medium process runs, each with who runs it. Each is only copied (never imported) by
- * the code here, as the test below checks: its git runs as the worker that started it, inside the worker's own fence.
+ * Files under those folders that no Medium process runs, each with who runs it and why its git grants nothing. Each is only
+ * copied (never imported or started) by the code here, as the test below checks.
  */
 const WORKER_SIDE: Record<string, string> = {
   'machine/ffuTestRunner.ts':
-    "cargo's runner in an ffu slot (w7904): ffuSlots.ts copies it into the slot's .cargo/ folder, and cargo runs it in the worker's shell; it runs git (the checkout's fingerprint, taken as the tests end) only when the worker's FF_TEST_HISTORY_DIR is set",
+    "cargo's runner in an ffu slot (w7904): ffuSlots.ts copies it into the slot's .cargo/ folder (which workers can write), and cargo runs it in the worker's shell. It runs git (the checkout's fingerprint) only when FF_TEST_HISTORY_DIR is set, which only a sandbox agent's and editor's environment carries, and only inside a cargo run that has already built and run that checkout's own build scripts, proc macros and test binaries as the same user: its git can grant nothing more",
 };
 
 /** Where the daemon's, the agent host's and the machine install's code lives (tests, test fixtures and WORKER_SIDE aside). */
@@ -189,8 +189,10 @@ test('w7904: a WORKER_SIDE file is run by workers only: no daemon, agent host or
   for (const rel of Object.keys(WORKER_SIDE)) {
     assert.ok(fs.existsSync(path.join(ROOT, rel)), `${rel} exists`);
     const base = path.basename(rel).replace(/\.ts$/, '');
-    const re = new RegExp(`(?:from|import\\()\\s*['"][^'"]*/${base}(?:\\.ts)?['"]`);
+    const re = new RegExp(`(?:from|import)\\s*\\(?\\s*['"\`][^'"\`]*/${base}(?:\\.ts)?['"\`]`);
     assert.deepEqual(files.filter((f) => re.test(f.text)).map((f) => f.rel), [], `nothing imports ${rel}`);
+    // only ffuSlots.ts names the file at all (to copy it): a new spawn or import(variable) of it elsewhere shows up here
+    assert.deepEqual(files.filter((f) => f.text.includes(`'${path.basename(rel)}'`)).map((f) => f.rel), ['machine/ffuSlots.ts'], `only ffuSlots.ts names ${rel}`);
   }
 });
 

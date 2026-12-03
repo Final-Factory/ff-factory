@@ -158,11 +158,13 @@ export function fingerprint(cwd: string): Record<string, unknown> {
   const branch = git(top, 'rev-parse', '--abbrev-ref', 'HEAD');
   const out: Record<string, unknown> = { project: top, head, base, branch };
   if (!base) return out;
-  const paths = [...new Set([...git(top, 'diff', '--name-only', base).split('\n'), ...git(top, 'ls-files', '--others', '--exclude-standard').split('\n')])].filter(Boolean).sort();
+  // -z: each path as it is (no quoting of non-ASCII or tab names), NUL apart
+  const paths = [...new Set([...git(top, 'diff', '--name-only', '-z', base).split('\0'), ...git(top, 'ls-files', '-z', '--others', '--exclude-standard').split('\0')])].filter(Boolean).sort();
   if (paths.length > 2000) return { ...out, changesTruncated: true };
   const there = paths.filter((p) => fs.existsSync(path.join(top, p)) && fs.statSync(path.join(top, p)).isFile());
-  const hashes = there.length ? git(top, 'hash-object', '--', ...there).split('\n') : [];
-  // a hash that failed (a file gone meanwhile, a path git quotes): no changes, so the run is labelled unknown, never compared
+  const hashes = there.length ? git(top, 'hash-object', '--', ...there).split(/\r?\n/) : [];
+  // a hash that failed (a file gone or unreadable, a command line too long): the run keeps no changes rather than wrong ones
+  // ("deleted" for files that are there); the labeller then has only its head to compare (server/testHistory.ts, local re-run labels)
   if (hashes.length !== there.length || hashes.some((h) => !/^[0-9a-f]{40,64}$/.test(h))) return out;
   const got = new Map(there.map((p, i) => [p, hashes[i] ?? '']));
   out.changes = Object.fromEntries(paths.map((p) => [p, got.get(p) || 'deleted']));
