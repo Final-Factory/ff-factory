@@ -206,6 +206,8 @@ export interface RunnerEnvDeps {
   configure(r: EnvRunner, want: [string, string][]): Promise<void>;
   /** Windows: whether the listener started after `at` (ms); undefined when that cannot be read. Without it a stamp (state.tempAt) is not used. */
   startedAfter?(r: EnvRunner, pid: number, at: number): Promise<boolean | undefined>;
+  /** Windows: when the runner's configuration (.env) last changed, ms; undefined when that cannot be read. With startedAfter, the stamp of a runner that has none is taken from it. */
+  envChangedAt?(r: EnvRunner): Promise<number | undefined>;
   /** Whether the running listener has the configured environment; undefined when that cannot be read. */
   current(r: EnvRunner, pid: number, want: [string, string][]): Promise<boolean | undefined>;
   /**
@@ -251,6 +253,7 @@ export class RunnerEnv {
   private ticking = false;
   private said = new Set<string>();
   private last = new Map<string, number>();
+  private waited = new Map<string, number>();
   /** Looks in a row a restarted runner was not there. */
   private misses = new Map<string, number>();
   /** Listener pids already seen with the wanted environment: not asked again. */
@@ -463,16 +466,14 @@ export class RunnerEnv {
 
   /**
    * w7864: whether the listener has the temp folder's lines. Windows with a stamp of when they last changed (state.tempAt, which
-   * only a change of those lines writes): it started after it. Otherwise (macOS reads the listener's own environment; a Windows
-   * runner with no stamp has .env as it was before) current(), which there is .env's mtime.
+   * only a change of those lines writes, or .env's mtime of before the first FF_* write): it started after it; undefined when the
+   * start time cannot be read, which the mtime rule is NOT asked instead (the FF_* write moves it). Otherwise (macOS reads the
+   * listener's own environment; a Windows runner whose program cannot read start times) current(), which there is .env's mtime.
    */
-  private async tempOnce(r: EnvRunner, pid: number, s: RunnerEnvState, temp: [string, string][]): Promise<boolean> {
+  private async tempOnce(r: EnvRunner, pid: number, s: RunnerEnvState, temp: [string, string][]): Promise<boolean | undefined> {
     const at = this.d.platform === 'win32' ? s.tempAt?.[r.name] : undefined;
-    if (at !== undefined && this.d.startedAfter) {
-      const v = await this.d.startedAfter(r, pid, at);
-      if (v !== undefined) return v;
-    }
-    return (await this.d.current(r, pid, temp)) === true;
+    if (at !== undefined && this.d.startedAfter) return this.d.startedAfter(r, pid, at);
+    return this.d.current(r, pid, temp);
   }
 
   private idle(r: EnvRunner, c: RunnerCensus): { pid: number } | undefined {
@@ -486,7 +487,18 @@ export class RunnerEnv {
     const census = await this.d.census();
     const s = this.state();
     let changed = await this.recover(s, census);
-    const runners = (await this.d.runners(census)).filter((r) => this.d.owns?.(r.root) ?? true);
+    const all = await this.d.runners(census);
+    // a runner that is gone keeps no stamp (a transient empty list prunes nothing)
+    if (s.tempAt && all.length > 0) {
+      for (const k of Object.keys(s.tempAt)) {
+        if (!all.some((x) => x.name === k)) {
+          delete s.tempAt[k];
+          changed = true;
+        }
+      }
+      if (Object.keys(s.tempAt).length === 0) delete s.tempAt;
+    }
+    const runners = all.filter((r) => this.d.owns?.(r.root) ?? true);
     for (const r of runners) {
       const tmp = (() => {
         try {
@@ -506,26 +518,55 @@ export class RunnerEnv {
         continue;
       }
       if (!have) continue;
+      // w7864 (Windows): the compile cache's FF_* writes move .env's mtime, which current() takes for the time of the temp lines. A
+      // runner whose .env already holds the temp lines and has no stamp of when they changed is stamped with .env's mtime NOW, before
+      // any FF_* write, so what the mtime says today (its listener started after it, or not) is what is decided for good, as on
+      // main, and a later FF_* write changes nothing.
+      const tempWant = wantedEnv(tmp, this.d.platform);
+      const cache = this.d.platform === 'win32' && (this.d.extraEnv?.(r).length ?? 0) > 0 && s.done[r.name] !== tmp && hasEnv(have, tempWant, this.d.platform);
+      if (cache && s.tempAt?.[r.name] === undefined && this.d.startedAfter && this.d.envChangedAt) {
+        try {
+          const at = await this.d.envChangedAt(r);
+          if (at !== undefined) {
+            (s.tempAt ??= {})[r.name] = at;
+            changed = true;
+          }
+        } catch {
+          // no stamp: the pre-write check below decides, or waits
+        }
+      }
       if (!hasEnv(have, want, this.d.platform)) {
-        // w7864 (Windows): a configuration that already held the temp folder's names and lacks only the names added since (the
-        // compile cache's FF_*) is past its first restart for the temp folder when its listener started after the temp folder
-        // was written: what is left is a heal, which runnerEnvHeal "warn" (the default) does not restart. Asked here, before
-        // the write moves .env's mtime, of the listener whatever it is doing (nothing is restarted here); with the stamp of
-        // when the temp lines changed (tempAt) the answer does not depend on when it is asked. A listener that started before
-        // the temp folder's write leaves the first restart pending, as without the compile cache. macOS reads the listener's
-        // own environment later (below), so nothing is decided here.
-        const tempWant = wantedEnv(tmp, this.d.platform);
-        if (this.d.platform === 'win32' && s.done[r.name] !== tmp && (this.d.extraEnv?.(r).length ?? 0) > 0 && hasEnv(have, tempWant, this.d.platform)) {
+        // The names added since (the compile cache's FF_*) on a configuration that already held the temp folder's: it is past its
+        // first restart for the temp folder when its listener started after the temp folder was written; what is left is a heal,
+        // which runnerEnvHeal "warn" (the default) does not restart. Asked here, before the write moves .env's mtime, of the
+        // listener whatever it is doing (nothing is restarted here). A listener that started before the temp folder's write leaves
+        // the first restart pending, as without the compile cache. When it cannot be decided (the start time cannot be read, or
+        // there is no listener and no stamp to decide a later one by) nothing is written this pass: a write would decide it by the
+        // mtime. macOS reads the listener's own environment later (below), so nothing is decided here.
+        if (cache) {
           const l = census.listeners.find((x) => sameRoot(x.root, r.root, this.d.platform));
+          let v: boolean | undefined;
+          let known = false;
           if (l) {
             try {
-              if (await this.tempOnce(r, l.pid, s, tempWant)) {
-                s.done[r.name] = tmp;
-                changed = true;
-              }
+              v = await this.tempOnce(r, l.pid, s, tempWant);
+              known = true;
             } catch {
-              // not told: the first restart stays pending
+              // not told
             }
+          } else if (s.tempAt?.[r.name] !== undefined || !this.d.startedAfter) {
+            known = true; // nobody to ask: a listener that starts later started after the stamp
+          }
+          if (v === true) {
+            s.done[r.name] = tmp;
+            changed = true;
+          } else if (v === undefined && !(known && !l) && this.d.startedAfter) {
+            const t = this.waited.get(r.name);
+            if (t === undefined || this.d.now() - t >= 3_600_000) {
+              this.waited.set(r.name, this.d.now());
+              this.d.log(`runner env: ${r.name} (${r.root}): could not tell whether its listener has the temp folder: the compile cache's names are not written until it can (w7864)`);
+            }
+            continue;
           }
         }
         try {
@@ -568,11 +609,14 @@ export class RunnerEnv {
       // w7864: the one restart for the temp folder is for the temp folder's names; a listener that has them and lacks only the
       // names added since (the compile cache's FF_*) is a heal, which runnerEnvHeal "warn" (the default) does not restart
       if (!once && (this.d.extraEnv?.(r).length ?? 0) > 0) {
+        let v: boolean | undefined;
         try {
-          once = await this.tempOnce(r, l.pid, s, wantedEnv(tmp, this.d.platform));
+          v = await this.tempOnce(r, l.pid, s, wantedEnv(tmp, this.d.platform));
         } catch {
           // not told: the first restart's rule, as before
         }
+        if (v === undefined && this.d.platform === 'win32' && s.tempAt?.[r.name] !== undefined && this.d.startedAfter) continue; // its start time cannot be read now: not restarted on a guess, asked again
+        once = v === true;
       }
       if (this.d.opsRunner(r.root)) {
         this.sayOnce(`${r.name}/ops`, `${r.name} (${r.root}) is an operations runner: not restarted, it takes TMPDIR=${tmp} at its next start`);
@@ -667,7 +711,7 @@ export interface RunnerEnvOpsInput {
   exec(cmd: string, args: string[]): Promise<string>;
 }
 
-export type RunnerEnvOps = Pick<RunnerEnvDeps, 'runners' | 'tempDir' | 'configured' | 'configure' | 'current' | 'startedAfter' | 'seen' | 'unrestartable' | 'restart' | 'alive' | 'start' | 'readState' | 'writeState'>;
+export type RunnerEnvOps = Pick<RunnerEnvDeps, 'runners' | 'tempDir' | 'configured' | 'configure' | 'current' | 'startedAfter' | 'envChangedAt' | 'seen' | 'unrestartable' | 'restart' | 'alive' | 'start' | 'readState' | 'writeState'>;
 
 export const runnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-env.json');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -827,6 +871,7 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
         throw e;
       }
     },
+    envChangedAt: async (r) => fs.statSync(envFile(r)).mtimeMs,
     startedAfter: async (_r, pid, at) => {
       const started = Date.parse((await ps(winStartTimeScript(pid))).trim());
       return Number.isFinite(started) ? started > at : undefined;

@@ -1652,17 +1652,20 @@ test('take brings the remote level back once the cache server answers again (the
  * the listener a start time, and current() compares the two as the real one does; startedAfter() answers for the stamp of when the
  * temp lines last changed. `busyAtFirst`: the listener is busy for the first pass (the FF_* write), idle after.
  */
-async function winRunner(t: import('node:test').TestContext, o: { mode: 'warn' | 'enforce'; haveTemp: boolean; haveFF: boolean; listenerStart: number; envMtime: number; tempAt?: number; done?: boolean; busyAtFirst?: boolean; stamps?: boolean }) {
+async function winRunner(t: import('node:test').TestContext, o: { mode: 'warn' | 'enforce'; haveTemp: boolean; haveFF: boolean; listenerStart: number; envMtime: number; tempAt?: number; done?: boolean; busyAtFirst?: boolean; stamps?: boolean; noCache?: boolean; startReadThrowsOnce?: boolean; startReadNothingOnce?: boolean; listenerMissingAtFirst?: boolean; startReadNeverWorks?: boolean }) {
   const { r } = reg(t);
   const root = 'V:\\ffw\\ffu-runners\\ffu-x';
   const tmp = `${root}\\_tmp`;
-  const extra = withRunnerPort(PAIRS, root, r, 'win32');
+  const extra = o.noCache ? [] : withRunnerPort(PAIRS, root, r, 'win32');
   const did: string[] = [];
   let busy = o.busyAtFirst ?? false;
-  let census: RunnerCensus = { listeners: [{ pid: 7, root: root.replace(/\\/g, '/'), busy }], workers: [], leftovers: [] };
+  const listener = { pid: 7, root: root.replace(/\\/g, '/'), busy };
+  let census: RunnerCensus = { listeners: o.listenerMissingAtFirst ? [] : [listener], workers: [], leftovers: [] };
   let state: RunnerEnvState | undefined = o.tempAt !== undefined || o.done ? { restarting: [], done: o.done ? { 'ffu-x': tmp } : {}, ...(o.tempAt !== undefined ? { tempAt: { 'ffu-x': o.tempAt } } : {}) } : undefined;
   let now = 1_000_000;
   let envMtime = o.envMtime;
+  let reads = 0;
+  const logs: string[] = [];
   let have = new Map([...(o.haveTemp ? wantedEnv(tmp, 'win32') : []), ...(o.haveFF ? extra : [])]);
   const d: RunnerEnvDeps = {
     platform: 'win32',
@@ -1675,7 +1678,18 @@ async function winRunner(t: import('node:test').TestContext, o: { mode: 'warn' |
       envMtime = now;
     },
     current: async () => o.listenerStart > envMtime,
-    ...(o.stamps === false ? {} : { startedAfter: async (_r: EnvRunner, _pid: number, at: number) => o.listenerStart > at }),
+    ...(o.stamps === false
+      ? {}
+      : {
+          startedAfter: async (_r: EnvRunner, _pid: number, at: number) => {
+            reads++;
+            if (o.startReadThrowsOnce && reads === 1) throw new Error('powershell timed out');
+            if (o.startReadNothingOnce && reads === 1) return undefined;
+            if (o.startReadNeverWorks) return undefined;
+            return o.listenerStart > at;
+          },
+          envChangedAt: async () => envMtime,
+        }),
     seen: async () => 'no FF_SCCACHE',
     healMode: () => o.mode,
     restart: async (_r, pid) => {
@@ -1691,7 +1705,7 @@ async function winRunner(t: import('node:test').TestContext, o: { mode: 'warn' |
     opsRunner: () => false,
     readState: () => (state ? JSON.parse(JSON.stringify(state)) : undefined),
     writeState: (x) => void (state = JSON.parse(JSON.stringify(x))),
-    log: () => {},
+    log: (l) => void logs.push(l),
     now: () => now,
     extraEnv: () => extra,
   };
@@ -1700,9 +1714,9 @@ async function winRunner(t: import('node:test').TestContext, o: { mode: 'warn' |
     await env.tick();
     now += 60_000;
     busy = false;
-    if (census.listeners[0]) census = { ...census, listeners: [{ ...census.listeners[0]!, busy }] };
+    census = { ...census, listeners: [{ ...(census.listeners[0] ?? listener), busy }] };
   }
-  return { did, state: () => state, restarts: did.filter((x) => x.startsWith('restart')).length, tmp, mtime: () => envMtime };
+  return { did, logs, state: () => state, restarts: did.filter((x) => x.startsWith('restart')).length, tmp, mtime: () => envMtime };
 }
 
 test('RunnerEnv (win32): the FF_* write moves .env\'s mtime but not the stamp of the temp lines: a listener busy at the write and idle after is not restarted for the temp folder under "warn"; truly new temp lines and an older listener still have their one restart; the idle case is as before', async (t) => {
@@ -1712,16 +1726,17 @@ test('RunnerEnv (win32): the FF_* write moves .env\'s mtime but not the stamp of
   assert.equal(busy.restarts, 0, `busy at the FF_* write, then idle: ${busy.did.join()}`);
   assert.ok(busy.did.includes('configure'), 'the compile cache\'s names are written');
   assert.ok(busy.mtime() > 400_000, 'and .env is newer than the listener now');
-  assert.equal(busy.state()?.tempAt, undefined, 'the temp lines did not change: no stamp is written for FF_* lines');
+  assert.deepEqual(busy.state()?.tempAt, { 'ffu-x': 400_000 }, 'the stamp is .env\'s mtime of before the FF_* write (the temp lines did not change: the write does not stamp)');
   const idle = await winRunner(t, { ...had });
   assert.equal(idle.restarts, 0, `idle at the write (unchanged): ${idle.did.join()}`);
   // the stamp alone: the FF_* lines were written long ago by a daemon that never marked done, the listener is newer than the temp lines
   const stamped = await winRunner(t, { ...had, haveFF: true, envMtime: 600_000, tempAt: 400_000 });
   assert.equal(stamped.restarts, 0, `a stamp older than the listener: ${stamped.did.join()}`);
   assert.deepEqual(stamped.did, [], 'and nothing is written');
-  // as origin/main: no stamp and .env newer than the listener (nothing says the listener has the temp lines): the first restart, once
+  // no stamp and .env already newer than the listener (nothing says the listener has the temp lines, as on main): the first restart, once
   const unstamped = await winRunner(t, { ...had, haveFF: true, envMtime: 600_000 });
-  assert.equal(unstamped.restarts, 1, `no stamp: ${unstamped.did.join()}`);
+  assert.equal(unstamped.restarts, 1, `no stamp, .env newer than the listener: ${unstamped.did.join()}`);
+  assert.equal(unstamped.state()?.tempAt?.['ffu-x'], 600_000, 'stamped with .env\'s mtime, which is what main decided by');
   // the temp lines truly new, the listener older: written (and stamped), the one restart is pending, as without the compile cache
   const fresh = await winRunner(t, { mode: 'warn', haveTemp: false, haveFF: false, listenerStart: 100_000, envMtime: 50_000 });
   assert.equal(fresh.restarts, 1, `temp lines new, listener older: ${fresh.did.join()}`);
@@ -1737,6 +1752,33 @@ test('RunnerEnv (win32): the FF_* write moves .env\'s mtime but not the stamp of
   // enforce: the listener lacks FF_*, which is a heal: restarted once, never for the temp folder's first restart too
   const enforce = await winRunner(t, { ...had, mode: 'enforce', busyAtFirst: true });
   assert.equal(enforce.restarts, 1, enforce.did.join());
+});
+
+test('RunnerEnv (win32), warn, five passes, .env with the temp lines written at 400k and the listener started at 500k, nothing done: no restart however the pre-write check goes, and one for temp lines that are truly new (as on main)', async (t) => {
+  const base = { mode: 'warn' as const, haveTemp: true, haveFF: false, listenerStart: 500_000, envMtime: 400_000 };
+  const none = await winRunner(t, { ...base, noCache: true });
+  assert.equal(none.restarts, 0, `no cache: ${none.did.join()}`);
+  const fine = await winRunner(t, base);
+  assert.equal(fine.restarts, 0, `cache, every read fine: ${fine.did.join()}`);
+  assert.ok(fine.did.includes('configure'));
+  assert.equal(fine.state()?.tempAt?.['ffu-x'], 400_000, 'stamped with .env\'s mtime before the FF_* write moved it');
+  for (const [what, o] of [['the start-time read throws once at the write pass', { startReadThrowsOnce: true }], ['the start-time read answers nothing once', { startReadNothingOnce: true }]] as const) {
+    const w = await winRunner(t, { ...base, ...o });
+    assert.equal(w.restarts, 0, `${what}: ${w.did.join()}`);
+    assert.ok(w.did.includes('configure'), `${what}: the names are written once it can be told`);
+    assert.equal(w.did.indexOf('configure'), 0, w.did.join());
+  }
+  const missing = await winRunner(t, { ...base, listenerMissingAtFirst: true });
+  assert.equal(missing.restarts, 0, `the listener missing from the census at the write pass: ${missing.did.join()}`);
+  // undecided on the pass: .env is left as it is (no FF_* write, so no new mtime) and the wait is logged once an hour, not each pass
+  const never = await winRunner(t, { ...base, startReadNeverWorks: true });
+  assert.equal(never.restarts, 0, never.did.join());
+  assert.deepEqual(never.did, [], 'nothing written');
+  assert.equal(never.mtime(), 400_000, '.env untouched');
+  assert.equal(never.logs.filter((l) => l.includes('could not tell')).length, 1, never.logs.join('\n'));
+  // truly new temp lines and an older listener: the one restart, as on main
+  const fresh = await winRunner(t, { mode: 'warn', haveTemp: false, haveFF: false, listenerStart: 100_000, envMtime: 50_000 });
+  assert.equal(fresh.restarts, 1, `${fresh.did.join()}`);
 });
 
 for (const platform of ['darwin', 'win32'] as const) {
