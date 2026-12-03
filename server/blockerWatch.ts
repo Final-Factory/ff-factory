@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
-import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, type PrHealth } from '../shared/blockers.ts';
+import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, RAN_LONG_NOTE, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
 import { comesBackByItself } from '../shared/agentState.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
@@ -78,6 +78,8 @@ export type CiState = { done: boolean; text: string; none?: boolean; green?: tru
 
 /** w7945: a cancelled job that ran on a runner this long may have hit its time limit (ranLong). */
 export const CANCEL_RAN_MS = CANCEL_RAN_MIN * 60_000;
+/** w7945: a ranLong reading's text ends so, so a gate cleared with it is told apart in the clearing's reasons (RAN_LONG_RE). */
+const ranLongText = (s: CiState): CiState => ({ ...s, ranLong: true, text: `${s.text}${RAN_LONG_NOTE}` });
 /** A pull request's state (w754): open, merged, or closed without merging, and a line saying how. */
 export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?: string };
 
@@ -460,7 +462,9 @@ export class BlockerWatch {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
         return heldCancel(r, g) ? 'cancelled' : r && !r.done && !r.none ? 'running' : undefined;
       };
-      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow) ?? []) did.set(id, why);
+      // This look's clock (review 10): a wait given back now is stamped tickNow, never a later millisecond that heldCancel
+      // would take for a re-block after the cancel was seen.
+      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow, tickNow) ?? []) did.set(id, why);
       // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
       // A pull request that conflicts, merged or closed is not caught: its verdict wakes its worker with what to do.
       for (const [id, why] of this.d.orchestrators.ciHoldCatch?.((ref, head, g) => {
@@ -1190,7 +1194,7 @@ export function checksState(pr: { state?: string; statusCheckRollup?: GhCheck[] 
   // to tell a queued one by, so this errs to waking its worker.
   const ranLong = failed.some((c) => !c.startedAt || !c.completedAt || Date.parse(c.completedAt) - Date.parse(c.startedAt) >= CANCEL_RAN_MS);
   const cancelId = `checks:${failed.map((c) => c.completedAt ?? '').sort().pop() ?? ''}`;
-  if (failed.length && !running.length && failed.every((c) => (c.conclusion ?? c.state ?? '').toUpperCase() === 'CANCELLED')) return { done: true, cancelled: true, ...(ranLong ? { ranLong: true as const } : {}), cancelId, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks cancelled, not failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` };
+  if (failed.length && !running.length && failed.every((c) => (c.conclusion ?? c.state ?? '').toUpperCase() === 'CANCELLED')) return (ranLong ? ranLongText : (x: CiState) => x)({ done: true, cancelled: true, cancelId, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks cancelled, not failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` });
   return failed.length ? { done: true, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` } : { done: true, green: true, text: `CI on ${ref} finished: all ${checks.length} checks passed or skipped${note}` };
 }
 
@@ -1615,7 +1619,7 @@ export async function ranLongOf(s: CiState, repo: string, runs: readonly (GhRun 
     }
     if (v.long) long = true;
   }
-  return long ? { ...out, ranLong: true } : out;
+  return long ? ranLongText(out) : out;
 }
 
 /**

@@ -13,7 +13,7 @@ import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { checksState, runsState, type PrState } from './blockerWatch.ts';
-import { blockerVerdict, CI_RERUN_WAIT_MS, gatesOf, type BlockerFacts } from '../shared/blockers.ts';
+import { blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_NOTE, gatesOf, type BlockerFacts } from '../shared/blockers.ts';
 import { cancelledNote, heldNote, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
 import type { Config } from './config.ts';
 import type { CiHold, Requester, SessionInfo, UserInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
@@ -41,7 +41,7 @@ test('w7945: a reading of only cancelled runs or checks says "cancelled, not fai
   assert.equal(runsState(runs(['ci', 'timed_out']), ref).cancelled, undefined, 'a timeout is a failure');
   // The checks rollup reads the same.
   const checks = (...c: [string, string][]) => ({ state: 'OPEN', statusCheckRollup: c.map(([name, conclusion]) => ({ name, status: 'COMPLETED', conclusion })) });
-  assert.deepEqual(checksState(checks(['ci', 'CANCELLED']), ref), { done: true, cancelled: true, ranLong: true, cancelId: 'checks:', text: `CI on ${ref} finished: 1 of 1 checks cancelled, not failed (ci)` }); // no times: it may have hit its time limit (review 7)
+  assert.deepEqual(checksState(checks(['ci', 'CANCELLED']), ref), { done: true, cancelled: true, ranLong: true, cancelId: 'checks:', text: `CI on ${ref} finished: 1 of 1 checks cancelled, not failed (ci)${RAN_LONG_NOTE}` }); // no times: it may have hit its time limit (review 7)
   const mc = checksState(checks(['ci', 'CANCELLED'], ['clippy', 'FAILURE']), ref);
   assert.equal(mc.cancelled, undefined);
   assert.match(mc.text, /2 of 2 checks failed/);

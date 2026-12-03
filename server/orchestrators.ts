@@ -9,7 +9,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -5635,7 +5635,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // another gate of the same worker would keep that gate's clearing (a failure) from waking it. One that waits on more is
       // woken as ever, and told of the hold (heldNote); so is one whose CI already failed on another gate (failedBeside).
       // Another worker's gates (a pair run's other leg) do not matter: each worker has its own stand-in.
-      const whole = (by: string) => gates.filter((g) => g.by === by).every((g) => heldBy(g, h) && only(g) && !g.failedBeside);
+      const whole = (by: string) => gates.filter((g) => g.by === by).every((g) => heldBy(g, h) && only(g) && !g.failedBeside && !g.ranLongBeside);
       const aside = gates.filter((g) => heldBy(g, h) && whole(g.by));
       if (!aside.length) continue;
       const left = gates.filter((g) => !aside.includes(g));
@@ -5673,9 +5673,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * unreadable) is given back at once with its worker's other set-aside waits, without afterHold: the verdicts of this look
    * then wake its worker as if it had never been held. A hold never delays a real result. Returns request id to what was done.
    */
-  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | undefined = () => undefined): [string, string][] {
+  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | undefined = () => undefined, at?: number): [string, string][] {
     const did: [string, string][] = [];
-    const nowIso = this.now().toISOString();
+    const nowIso = new Date(at ?? this.now().getTime()).toISOString();
     for (const w of [...this.store.work.values()]) {
       const c = w.ciHeld;
       if (!c || w.status !== 'blocked' || !w.blocked) continue;
@@ -10352,6 +10352,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w7945: a CI wait that cleared only cancelled while its worker still waits on more: its wake says so (cancelledBeside).
       const mine = cRefs.filter((r) => refs.includes(r));
       if (mine.length) g.cancelledBeside = [...new Set([...(g.cancelledBeside ?? []), ...mine])];
+      // One that may have hit its time limit (ranLong) keeps a hold off this worker's other CI waits (review 10).
+      if (g.kind === 'ci' && [...why.matchAll(RAN_LONG_RE)].some((m) => refs.includes(m[1]))) g.ranLongBeside = true;
     }
     w.blocked = left[0];
     w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;

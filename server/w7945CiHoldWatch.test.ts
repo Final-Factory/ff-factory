@@ -13,7 +13,7 @@ import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
-import { gatesOf } from '../shared/blockers.ts';
+import { gatesOf, RAN_LONG_NOTE } from '../shared/blockers.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types.ts';
 
@@ -266,6 +266,40 @@ test('w7945 watch: under a hold, a re-run that hangs again at the same head wake
   assert.equal(base, 100);
   assert.equal(await minute(true, true), base, 're-run seen running');
   assert.equal(await minute(true, false), base, 're-run never seen running: a new attempt');
+});
+
+test('w7945 watch: the re-run hang wakes at 100 under a hold with the orchestrators clock a millisecond after the watch clock (review 10)', async (t) => {
+  const s = await setup(t);
+  const oo = s.o as unknown as { now: () => Date };
+  const orig = oo.now;
+  oo.now = () => new Date(orig().getTime() + 1);
+  s.hold();
+  assert.equal(await s.run(1, 30, 1, (mm) => {
+    if (mm === 3) s.ci[PR] = { ...CANCELLED, ranLong: true, cancelId: 'runs:7/1', text: CANCELLED.text + RAN_LONG_NOTE } as Reading;
+  }), 3);
+  s.wakes.length = 0;
+  const w = s.store.work.get('w100')!;
+  s.store.putWork({ ...w, status: 'blocked', blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: at(5 * MIN), by: 'worker s1', head: 'abc1234' } });
+  assert.equal(await s.run(6, 300, 1, (mm) => {
+    if (mm === 100) s.ci[PR] = { ...CANCELLED, ranLong: true, cancelId: 'runs:7/2', text: CANCELLED.text + RAN_LONG_NOTE } as Reading;
+  }), 100);
+});
+
+test('w7945 watch: a time-limit cancel that cleared beside another CI wait keeps the hold off that worker (review 10)', async (t) => {
+  const PR2 = `${FFU}#1501`;
+  const minute = async (held: boolean, holdAt: number) => {
+    const s = await setup(t, at(-10 * MIN), { alsoBlocked: [{ kind: 'ci', ref: PR2, what: `CI on ${PR2}`, at: at(-10 * MIN), by: 'worker s1', head: 'abc1234' }] });
+    if (held && holdAt === 0) s.hold();
+    return s.run(1, 120, 1, (mm) => {
+      if (mm === 3) s.ci[PR] = { ...CANCELLED, ranLong: true, cancelId: 'runs:7/1', text: CANCELLED.text + RAN_LONG_NOTE } as Reading;
+      if (held && mm === holdAt) s.hold();
+      if (mm === 10) s.ci[PR2] = { ...CANCELLED, cancelId: 'runs:8/1', text: `CI on ${PR2} finished: 1 of 1 workflow runs cancelled, not failed (ci)` } as Reading;
+    });
+  };
+  const base = await minute(false, 0);
+  assert.ok(base !== undefined && base >= 10 && base <= 12, String(base));
+  assert.equal(await minute(true, 0), base, 'hold set first');
+  assert.equal(await minute(true, 6), base, 'hold set after the time-limit cancel cleared beside');
 });
 
 test('w7945 watch: a held PR merged at a head someone else moved wakes its worker at the same minute as without a hold (review 7)', async (t) => {

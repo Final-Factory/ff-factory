@@ -1,7 +1,7 @@
 // w643: what a Blocked request waits on, and when each kind of blocker clears, stays open, gets stuck or needs a person.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BLOCKER_STUCK_MS, CI_NO_RUN_MS, CI_UNREADABLE_MS, conflictText, ownsPr, cycleBreak, reviewsPr, waitCycles, blockerName, blockerProblem, blockerVerdict, gatesName, gatesOf, isWith, latestWorker, newestFirst, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { RAN_LONG_NOTE, BLOCKER_STUCK_MS, CI_NO_RUN_MS, CI_UNREADABLE_MS, conflictText, ownsPr, cycleBreak, reviewsPr, waitCycles, blockerName, blockerProblem, blockerVerdict, gatesName, gatesOf, isWith, latestWorker, newestFirst, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
 import type { WorkBlocker, WorkItem } from '../shared/types.ts';
 import { requestWaitOf } from '../shared/workState.ts';
 import { checksState, ghChecks, ghPr, ghPrHealth, prHealthOf, queuedRunsState, runsState } from './blockerWatch.ts';
@@ -200,7 +200,7 @@ test('w829: the checks of #1338 (w814) and #1335 (w818) as they finished read as
   }
   // #1328 (w808): its editmode job hung and was cancelled after 90 minutes: done, and named as cancelled, not failed (w7945). No times here: ranLong, so a CI hold never holds it.
   const cancelled = checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'Test in editmode', status: 'COMPLETED', conclusion: 'CANCELLED' }, { name: 'Release', status: 'COMPLETED', conclusion: 'SKIPPED' }] }, 'Final-Factory/FinalFactory#1328');
-  assert.deepEqual(cancelled, { done: true, cancelled: true, ranLong: true, cancelId: 'checks:', text: 'CI on Final-Factory/FinalFactory#1328 finished: 1 of 2 checks cancelled, not failed (Test in editmode)' });
+  assert.deepEqual(cancelled, { done: true, cancelled: true, ranLong: true, cancelId: 'checks:', text: 'CI on Final-Factory/FinalFactory#1328 finished: 1 of 2 checks cancelled, not failed (Test in editmode)' + RAN_LONG_NOTE });
 });
 
 test('w829: Actions runs, the reading without Checks permission: running, green, red, cancelled (#1328), none yet', () => {
@@ -335,7 +335,7 @@ test("w829: ghChecks reads the rollup; where GitHub refuses it, the PR state and
     assert.equal(running.calls.length, 3);
     assert.equal(warned.length, 1);
     assert.match(warned[0], /^blocker watch: gh cannot read pull requests' checks \(GraphQL: Resource not accessible by personal access token .*\); CI blocks read their GitHub Actions runs instead$/);
-    assert.equal((await ghChecks(ref, fg([{ name: 'Test Runner', status: 'completed', conclusion: 'cancelled' }]).run)).text, `CI on ${ref} finished: 1 of 1 workflow runs cancelled, not failed (Test Runner)`);
+    assert.equal((await ghChecks(ref, fg([{ name: 'Test Runner', status: 'completed', conclusion: 'cancelled' }]).run)).text, `CI on ${ref} finished: 1 of 1 workflow runs cancelled, not failed (Test Runner)${RAN_LONG_NOTE}`);
     assert.equal((await ghChecks(ref, fg([{ name: 'Test Runner', status: 'completed', conclusion: 'success' }]).run)).done, true);
     assert.equal(warned.length, 1, 'said once per server, not per read');
     // Merged (w818: #1335 merged while its block held): done from the PR state alone, no runs read.

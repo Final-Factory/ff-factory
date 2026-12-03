@@ -3317,6 +3317,11 @@ export interface WorkBlocker {
    * one (their pull request refs): its wake, when this gate clears, says they were cancelled, and whether a hold holds them.
    */
   cancelledBeside?: string[];
+  /**
+   * w7945 (review 10): a CI wait of the same worker already cleared with a cancel that may be a time-limit hang (ranLong)
+   * while it still waited on this one: a repo-wide CI hold never sets this worker's CI aside, as with failedBeside.
+   */
+  ranLongBeside?: true;
   /** w7945, a CI wait a hold set aside: its runs were read cancelled while held, so its given-back wait starts its clocks anew. */
   heldCancelled?: true;
   /**

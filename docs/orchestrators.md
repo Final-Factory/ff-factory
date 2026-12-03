@@ -1670,7 +1670,8 @@ Then:
 - Its worker is woken once. If the owner's re-run finishes, green or red, the worker is woken then and told about the
   hold. If its runs are still only cancelled 15 minutes after the hold gave this wait back (the first at the clear, the
   rest a minute apart), the worker is woken to re-run them once itself and block on its CI again. A cancel in that window
-  after a job ran long on a runner (`ranLong`, below: the re-run may have hung) wakes it at once.
+  that may be a time-limit hang (`ranLong`, below) wakes it at once, even one its worker was woken for during the hold
+  and blocked on again: that worker skips the 15 minutes.
 - A request whose worker moved on to another wait meanwhile just drops what was held.
 
 A worker is told "cancelled, not failed" per pull request whose CI was read cancelled, now or earlier while it still
@@ -1689,7 +1690,9 @@ first. That wake comes once per cancel and setter: a CI wait on the same cancel 
 by the same setter after the watch first read it on one of theirs (the worker found no hang and blocked again, as its
 note says) is held like any cancel (`ranLongSeen` in BlockerWatch; reviews 8 and 9). A re-run is a new cancel: if it
 hangs again, its worker is woken again. `ranLongSeen` is in memory, so after a portal restart such a re-blocked wait
-wakes its worker once more (then it is held). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
+wakes its worker once more (then it is held). A worker with several CI waits, one of which cleared with such a cancel
+while it still waited on the others (`ranLongBeside`, read from the text the reading ends with, `RAN_LONG_NOTE`), is
+never set aside by a hold, as with a failure beside (review 10). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
 15:53Z clear-out have no `runner_name`, and their `started_at` is when they were queued, up to 80 minutes before the
 cancel). Jobs that cannot be read, more than ten cancelled runs, and a check read with no times count as `ranLong` too:
 the hold errs to waking. A job with a time limit under 5 minutes is held like an owner's cancel. A request holds one hold's record at a time, so a request waiting on CI in two repos that each have a hold is

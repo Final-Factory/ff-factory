@@ -85,6 +85,10 @@ export const CI_NO_RUN_MS = 10 * 60_000;
 export const CI_RERUN_WAIT_MS = 15 * 60_000;
 /** w7945: minutes a cancelled job ran on a runner to count as a possible time-limit hang (server/blockerWatch.ts CANCEL_RAN_MS). */
 export const CANCEL_RAN_MIN = 5;
+/** w7945: how a reading that may be a time-limit hang (ranLong) ends its text: "…cancelled, not failed (ci)" + this. */
+export const RAN_LONG_NOTE = `; it may have hit its time limit (a job ran ${CANCEL_RAN_MIN} min or more before the cancel, or its jobs could not be read)`;
+/** The pull requests whose CI a gate-clearing reason says ended in such a cancel. */
+export const RAN_LONG_RE = /CI on (\S+#\d+) finished: \d+ of \d+ (?:workflow runs|checks) cancelled, not failed \([^)]*\); it may have hit its time limit/g;
 
 /**
  * How long after a gate cleared the sweep looks again (w1094; lothsahn: "any ci: gate whose checks finished more than 5
