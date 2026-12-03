@@ -79,9 +79,11 @@ export const SETTABLE_KEYS = [
   // "warn" (say it and go on, as w7089: the recovery switch) or "enforce" (refuse, the work left where it is), by machine;
   // null puts back the default (lothdesktop "enforce", the rest "warn"). Pushed to each daemon with its clean-up config.
   'checkoutPin',
-  // w7722: the portal's ssh key audit (server/machineSsh.ts portalSshConfigError): { unused: [machine ids] }, the machines
-  // whose ssh the portal never uses, so their audit says the key would be removed there; null puts back the default
-  // (["ffbox"]). Warn only: nothing is refused or removed. Sent to each daemon at connect.
+  // w7722: the portal's ssh key (server/machineSsh.ts portalSshConfigError): { unused: [machine ids], machines: { id:
+  // "warn" | "enforce" } }. unused: the machines whose ssh the portal never uses. machines (w7957): a machine in "enforce"
+  // gets the strict line (or, unused, the key removed) at its next install or update; every other machine is "warn",
+  // where nothing is refused or removed. null puts back the default (unused ["ffbox"], every machine warn). Sent to each
+  // daemon at connect, and read by GET /machine/ssh.
   'portalSsh',
   // w5985: what placement counts on a machine (server/agentCensus.ts): "on" (as capFull counts, and the larger of that and
   // its daemon's fresh census) or "off" (unset: reported mid-turn sandbox sessions, as before; the recovery switch); null
@@ -704,7 +706,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'portalSsh': {
       if (value === undefined || value === null) return undefined;
       const err = portalSshConfigError(value);
-      if (err) throw new Error(`${err}; null puts back the default (unused: ["ffbox"])`);
+      if (err) throw new Error(`${err}; null puts back the default (unused: ["ffbox"], every machine warn)`);
       return value;
     }
     case 'placementAgentCount': {

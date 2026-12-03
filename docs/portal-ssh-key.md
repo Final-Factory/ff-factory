@@ -95,27 +95,66 @@ Measured use (portal journal, 2026-11-25 to 12-02, read through `portal_logs`):
   can then be a standard user. That is stage 3; until it lands, Windows keeps the administrator account with the
   strict line.
 
+## Stage 2: enforce, one machine at a time (w7957)
+
+`set_app_config portalSsh {"machines":{"lothdesktop":"enforce"}}` puts one machine in enforce; every machine not named
+is `warn`, and `"warn"` (or removing the entry) is the switch back. The mode reaches the installer through the answer
+it already fetches (`GET /machine/ssh`, with the machine's own credential), so it needs no new flag. On the next
+install or update the machine's installer:
+
+- writes the one strict line, `from="<every tailnet address the portal has, IPv4 and IPv6>",no-agent-forwarding,
+  no-port-forwarding,no-X11-forwarding ssh-ed25519 ...`, replacing the key's first line in place and removing every
+  later line for the same key (duplicates); comments and other keys stay (`scripts/worker/portalSsh.ts withStrictKey`);
+- never loosens: the portal keeps its last good addresses in `<dataDir>/portal-ssh-addrs.json`, and a line the portal
+  sends without `from=` (it never read its own address) leaves the machine's existing `from=` in place;
+- on a Windows administrator, writes the admin file through the install's administrator step (`strict` on its
+  `authorize-key` step, checked by `elevatedCheck.ts`) and removes the key from the account's own
+  `~/.ssh/authorized_keys`, which sshd ignores for an administrator;
+- where the portal lists the machine unused (`portalSsh.unused`, or it joined without ssh), removes the key instead of
+  writing it (the admin file through the administrator step).
+
+A rerun writes the same line and changes nothing. The audit line then says `(w7722, enforce (w7957))`.
+
+Warn (the default) is the line as before w7957: the portal's IPv4 now, written as before.
+
+### Who can write the Windows admin file
+
+`C:\ProgramData\ssh\administrators_authorized_keys` takes elevation. Traced on main 34057d9a (w7957):
+
+- **An update over the daemon's link** runs as the daemon, never elevated (`server/machineRollout.ts`, the logon task
+  is `LeastPrivilege`). Its administrator step runs only with a UAC prompt accepted at the PC, and only when
+  `helper_heal` is on and a helper reads off the baseline (`scripts/worker/helperAsks.ts helperHealDecision`); the key
+  alone never raises it (it is judged by root.json, the file being unreadable unelevated). So **on a Windows
+  administrator the link alone cannot rewrite the admin file.** On macOS, Linux and a Windows standard account it can:
+  the file is the account's own, written in the installer's own process.
+- **An update over the portal's ssh** into an administrator is elevated: the step runs with no prompt. This is the
+  route that writes enforce on LothDesktop and BEAST.
+- **A person at the PC** running `install.ps1 -Update` from an administrator PowerShell, or accepting a link update's
+  prompt.
+- The SYSTEM baseline runner has no key job (`scripts/worker/baselineEnforce.ts`: "No firewall, key, dev-drive or
+  removal step").
+
 ## The way back without this key
 
 If an enforced entry refuses the portal:
 
-1. **The daemon's link** keeps working: it does not use ssh. `machine_update` over the link reruns the installer, which
-   writes the key line again (with `helper_heal` where needed); local workers in that machine's sandboxes run
-   commands as the account.
-2. **The checkout pin's switch** `set_app_config checkoutPin {"machines":{"lothdesktop":"warn"}}` (lothsahn's rule)
-   and the enforce stage's own per-machine mode (`portalSsh`), set back to `warn`, rewrite the line on the next update.
-3. **Windows' administrators' file** needs elevation: the SYSTEM baseline runner, or a person at the desk accepting the
-   installer's UAC prompt.
+1. **The daemon's link keeps working**: it does not use ssh, so everything the portal does over the link goes on.
+2. **Switch the machine back**: `set_app_config portalSsh {"machines":{"<id>":"warn"}}`. lothsahn's rule also names
+   `set_app_config checkoutPin {"machines":{"lothdesktop":"warn"}}`, but that is the checkout pin's switch (w7100), a
+   different feature: it does not change this key's line.
+3. **Rewrite the line without ssh**:
+   - macOS, Linux and a Windows standard account: `machine_update` over the link; the installer writes the warn line
+     unattended.
+   - A Windows administrator (LothDesktop, BEAST): a person at the PC, either running `install.ps1 -Update` from an
+     administrator PowerShell, or accepting the administrator prompt of a link update. Stage 3 (a standard account)
+     moves the line into the account's own file and makes this an unattended link update too.
 
-Stage 2 tests route 1 on LothDesktop before it enforces anything.
+Stage 2 tests step 3 on LothDesktop before it enforces anything.
 
 ## Stages still to come (each its own pull request, review and go)
 
-2. **Enforce, LothDesktop first** (lothsahn's go): the installer and updater write the strict line with every tailnet
-   address the portal reports (IPv4 and IPv6), keep the last good address so a failed `tailscale ip` never drops
-   `from=`, remove duplicate lines and the key where the portal lists the machine unused, per-machine `portalSsh` mode
-   `warn`/`enforce`. Then every machine.
-3. **Non-admin on Windows**: the admin jobs through the baseline runner, then the ssh account a standard user.
+3. **Non-admin on Windows** (w7958): the admin jobs through the baseline runner, then the ssh account a standard user.
+   It also makes the way back on Windows an unattended link update.
 
 ## Not yet measured
 

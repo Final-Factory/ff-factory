@@ -43,7 +43,7 @@ test('machine ssh http: GET gives the portal\'s key, restricted to its tailnet a
   const s = await serve();
   t.after(s.close);
   const g = await s.call({ auth: GOOD });
-  assert.deepEqual(g, { status: 200, body: { publicKey: PUB, from: '100.124.172.97', authorizedKey: `from="100.124.172.97",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ${PUB}` } });
+  assert.deepEqual(g, { status: 200, body: { publicKey: PUB, from: '100.124.172.97', authorizedKey: `from="100.124.172.97",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ${PUB}`, mode: 'warn' } });
   const p = await s.call({ method: 'POST', auth: GOOD, body: JSON.stringify({ user: 'benryding', host: 'm3', hostKeys: [ED] }) });
   assert.deepEqual(p, { status: 200, body: { host: 'benryding@m3', reachable: true, detail: 'ok' } });
   assert.deepEqual(s.registered.map((r) => [r.id, r.ssh.user, r.ssh.host, r.ssh.hostKeys]), [['m3', 'benryding', 'm3', [ED]]]);
@@ -71,4 +71,17 @@ test('machine ssh http: GET ?check=1 says whether the portal\'s ssh gets in now 
   const r = await fetch(`${s.url}?check=1`, { headers: { authorization: GOOD } });
   assert.deepEqual(await r.json(), { host: 'benryding@m3', reachable: false, detail: 'Operation timed out' });
   assert.equal((await fetch(`${s.url}?check=1`, { headers: { authorization: 'Bearer ffm_m3_wrong' } })).status, 401);
+});
+
+test('machine ssh http (w7957): an enforce machine gets every tailnet address in from=; none known leaves it out; warn is the line as before', async (t) => {
+  const V6 = 'fd7a:115c:a1e0::7b01:ac61';
+  const s = await serve({ strict: async (id) => ({ mode: id === 'm3' ? 'enforce' : 'warn', unused: false, addrs: ['100.124.172.97', V6] }) });
+  t.after(s.close);
+  assert.deepEqual((await s.call({ auth: GOOD })).body, { publicKey: PUB, from: `100.124.172.97,${V6}`, authorizedKey: `from="100.124.172.97,${V6}",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ${PUB}`, mode: 'enforce' });
+  const s2 = await serve({ strict: async () => ({ mode: 'enforce', unused: true, addrs: [] }) });
+  t.after(s2.close);
+  assert.deepEqual((await s2.call({ auth: GOOD })).body, { publicKey: PUB, from: null, authorizedKey: `no-agent-forwarding,no-port-forwarding,no-X11-forwarding ${PUB}`, mode: 'enforce', unused: true });
+  const s3 = await serve({ strict: async () => ({ mode: 'warn', unused: true, addrs: ['100.124.172.97', V6] }) });
+  t.after(s3.close);
+  assert.deepEqual((await s3.call({ auth: GOOD })).body, { publicKey: PUB, from: '100.124.172.97', authorizedKey: `from="100.124.172.97",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ${PUB}`, mode: 'warn', unused: true });
 });

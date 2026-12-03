@@ -3594,8 +3594,9 @@ export class Daemon {
       const r = await readPortalSshAudit({ cfg, root: this.cfg.root, run });
       if (!r) return;
       const line = auditLine(r.audit, { ...(r.admin !== undefined ? { admin: r.admin } : {}), ...(cfg.unused ? { unused: true } : {}) });
-      log(`portal ssh key (w7722, warn only, nothing refused): ${line}`);
-      this.send({ type: 'portal_ssh_audit', line, warnings: r.audit.warnings.length, at: new Date().toISOString() });
+      // w7957: in enforce the installer and updater write the strict line; the audit still only reads and reports.
+      log(`portal ssh key (w7722, ${cfg.mode === 'enforce' ? 'enforce (w7957)' : 'warn only, nothing refused'}): ${line}`);
+      this.send({ type: 'portal_ssh_audit', line, warnings: r.audit.warnings.length, at: new Date().toISOString(), mode: cfg.mode });
     } catch (e) {
       log(`portal ssh key audit (w7722): ${(e as Error).message}`);
     } finally {
@@ -6880,7 +6881,7 @@ export class Daemon {
       case 'portal_ssh': {
         // w7722, warn only: the portal's key and addresses; the audit runs 3 minutes on (after the connect's own work),
         // then hourly. A reconnect replaces the settings; the hourly timer is set once.
-        this.portalSshCfg = { addrs: Array.isArray(msg.addrs) ? msg.addrs.filter((x) => typeof x === 'string') : [], mode: 'warn', ...(typeof msg.blob === 'string' && msg.blob ? { blob: msg.blob } : {}), ...(msg.unused ? { unused: true } : {}) };
+        this.portalSshCfg = { addrs: Array.isArray(msg.addrs) ? msg.addrs.filter((x) => typeof x === 'string') : [], mode: msg.mode === 'enforce' ? 'enforce' : 'warn', ...(typeof msg.blob === 'string' && msg.blob ? { blob: msg.blob } : {}), ...(msg.unused ? { unused: true } : {}) };
         // One pending first audit: a reconnect replaces it rather than adding another timer (w7729).
         if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
         this.portalSshFirst = setTimeout(loopLabel('timer portalSshAudit.first', () => void this.auditPortalSshKey()), 3 * 60_000).unref();

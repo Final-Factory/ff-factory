@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /** What needs administrator rights on Windows, done in ONE elevated step (one UAC prompt). worker.ts re-exports it. */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string } | { kind: 'baseline-runner'; action: 'add' | 'remove'; machine?: string };
+export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string; strict?: true } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string } | { kind: 'baseline-runner'; action: 'add' | 'remove'; machine?: string };
 
 /** The largest steps file the elevated half reads (a real one is a few KB: the firewall step's paths). */
 export const MAX_STEPS_BYTES = 64 * 1024;
@@ -196,7 +196,7 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
     if (!s || typeof s !== 'object') return void out.push(`step ${n}: not an object`);
     const st = s as Record<string, unknown>;
     // action and sid are the read log task's alone (w7075 finding 4); its branch refuses the others' fields
-    const extra = Object.keys(st).filter((k) => !['kind', 'args', 'file', 'line', 'blob', ...(st.kind === 'read-log-task' ? ['action', 'sid'] : []), ...(st.kind === 'baseline-runner' ? ['action', 'machine'] : [])].includes(k));
+    const extra = Object.keys(st).filter((k) => !['kind', 'args', 'file', 'line', 'blob', ...(st.kind === 'read-log-task' ? ['action', 'sid'] : []), ...(st.kind === 'baseline-runner' ? ['action', 'machine'] : []), ...(st.kind === 'authorize-key' ? ['strict'] : [])].includes(k));
     if (extra.length) out.push(`step ${n}: unknown field(s) ${extra.join(', ')}`);
     if (st.kind === 'firewall') {
       if (!c.root) out.push(`step ${n}: a firewall step needs the worker root on the command line (--root)`);
@@ -225,6 +225,8 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
     } else if (st.kind === 'authorize-key' || st.kind === 'revoke-key') {
       if (typeof st.file !== 'string' || !same(st.file, c.adminKeysFile)) out.push(`step ${n}: the key file ${JSON.stringify(st.file).slice(0, 200)} is not ${c.adminKeysFile}`);
       if (st.kind === 'authorize-key' && (typeof st.line !== 'string' || !KEY_LINE_RE.test(st.line))) out.push(`step ${n}: the key line is not one portal key line (server/machineSsh.ts authorizedKeyLine)`);
+      // w7957: an enforce machine's key step is strict (portalSsh.ts withStrictKey); the flag is true or absent.
+      if (st.kind === 'authorize-key' && st.strict !== undefined && st.strict !== true) out.push(`step ${n}: strict is not true (w7957)`);
       if (st.kind === 'revoke-key' && (typeof st.blob !== 'string' || !KEY_BLOB_RE.test(st.blob))) out.push(`step ${n}: the key to remove is not one base64 key blob`);
     } else if (st.kind === 'read-log-task') {
       // w6599: the read log's SYSTEM task; it builds machine/winReadLog.cs from this code's own checkout, so only these two fields

@@ -229,7 +229,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w7722 (no bump): `portal_ssh` (portal to daemon, at connect: its key's public base64, its tailnet addresses, warn) and
 // `portal_ssh_audit` (daemon to portal, hourly: one summary line), both new and warn only; an older daemon has no case
 // for portal_ssh and drops it, and an older portal has none for portal_ssh_audit and drops it.
-const DECIDED = { protocol: 9, fingerprint: 'e782dd8485d79f54' };
+const DECIDED = { protocol: 9, fingerprint: 'c6a3c61f79711d8c' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
