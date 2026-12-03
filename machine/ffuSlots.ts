@@ -53,6 +53,7 @@ import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
+import { type SlotCacheEnv, compileCacheLines, slotCacheEnv } from './compileCache.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
@@ -203,6 +204,11 @@ export interface FfuSlotDeps {
   readPinMode?: () => CheckoutPinMode;
   /** w7183: the pinned Rust's toolchain bin the daemon put first on the agent's PATH (FF_PINNED_RUST_BIN), or why it did not (FF_PINNED_RUST_WHY). */
   rust?: { bin?: string; why?: string; home?: string; before?: string };
+  /**
+   * w7864: the compile cache this agent's environment names (FF_SCCACHE, FF_COMPILE_CACHE_*, put there by the daemon;
+   * machine/compileCache.ts): `take` adds its RUSTC_WRAPPER lines. The rest is for tests: another health probe, folder and program check, platform.
+   */
+  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; platform?: NodeJS.Platform };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
   hooks?: string;
   /** Read cleanup-facts.json again (`take --wait` polls with it); absent: the facts stay as given. */
@@ -312,6 +318,23 @@ export const nativeSlotHooksBase = (root: string) => path.join(slotsBase(root), 
  * with RUSTUP_HOME unset, so rustup installs it in the worker's own home in the root (w7476). Not placed: it says
  * why, and the computer's Rust stays. Nothing is refused.
  */
+/** w7864: the lines that put slot `id`'s cargo builds through the compile cache (compileCacheLines), none without one in the environment. */
+export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string): string[] {
+  if (!d.cache) return [];
+  const c = d.cache;
+  return compileCacheLines({
+    slot: id,
+    checkout: slotCheckout(d.root, id),
+    ...(cargoHome ? { cargoHome } : {}),
+    platform: c.platform ?? process.platform,
+    env: c.env,
+    ...(c.probe ? { probe: c.probe } : {}),
+    ...(c.dirOk ? { dirOk: c.dirOk } : {}),
+    ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}),
+    say: d.say,
+  });
+}
+
 export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {
   const want = PINNED_RUST.toolchain;
   if (!rust?.bin) {
@@ -1100,9 +1123,9 @@ const fwd = (p: string) => p.replace(/\\/g, '/');
  * The lines `eval "$(ffu-slot take)"` runs: the slot, its checkout and target, the machine's cargo home inside the root
  * (w5501: a fenced worker can fetch a new crate there, which it could not in the person's ~/.cargo), and a cd into the checkout.
  */
-export function envLines(root: string, id: string, cargoHome?: string, rust: string[] = []): string {
+export function envLines(root: string, id: string, cargoHome?: string, rust: string[] = [], cache: string[] = []): string {
   const wt = fwd(slotCheckout(root, id));
-  return [...rust, `export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'export CARGO_INCREMENTAL=0', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
+  return [...rust, ...cache, `export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'export CARGO_INCREMENTAL=0', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
 }
 
 export interface TakeOptions {
@@ -1570,7 +1593,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       const wait = opt('--wait');
       if (wait !== undefined && !(Number(wait) >= 0)) throw new Error(`not a number of minutes: ${wait}`);
       const id = wait ? takeSlotWaiting(d, { branch, base: opt('--base') }, Number(wait)) : takeSlot(d, { branch, base: opt('--base') });
-      d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say)));
+      d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say), cacheLines(d, id, cargoHomeFor(d, id))));
       d.say(`ffu-slot: ${id}: ${fwd(slotCheckout(d.root, id))} (target ${fwd(slotTarget(d.root, id))})\n`);
       return 0;
     }
@@ -1586,7 +1609,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
         d.say(`ffu-slot: you hold no slot: take one with eval "$(ffu-slot take --branch <your branch>)"\n`);
         return 1;
       }
-      d.write(envLines(d.root, mine.id, whereCargoHome(d, mine), pinnedRustLines(d.rust, slotCheckout(d.root, mine.id), d.say)));
+      d.write(envLines(d.root, mine.id, whereCargoHome(d, mine), pinnedRustLines(d.rust, slotCheckout(d.root, mine.id), d.say), cacheLines(d, mine.id, whereCargoHome(d, mine))));
       return 0;
     }
     if (cmd === 'release') {
@@ -1669,6 +1692,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     readPinMode: () => liveCheckoutPinMode(root, env),
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined, home: env.RUSTUP_HOME || undefined, before: env.FF_RUSTUP_HOME_BEFORE || undefined },
+    cache: { env: slotCacheEnv(env) },
     identity: rescueIdentity(env),
     readFacts,
     now: () => Date.now(),
@@ -2040,7 +2064,7 @@ export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: Brok
       d.say('ffu-slot: the daemon took a slot but did not say which: run ffu-slot where\n');
       return 3;
     }
-    d.write(envLines(d.root, a.slot, cargoHomeFor(d, a.slot), pinnedRustLines(d.rust, slotCheckout(d.root, a.slot), d.say)));
+    d.write(envLines(d.root, a.slot, cargoHomeFor(d, a.slot), pinnedRustLines(d.rust, slotCheckout(d.root, a.slot), d.say), cacheLines(d, a.slot, cargoHomeFor(d, a.slot))));
   }
   return a.code;
 }

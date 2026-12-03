@@ -99,18 +99,23 @@ export function runnerEnvTempDir(root: string, workerRoot: string | undefined, p
   return platform === 'win32' ? out.replace(/\//g, '\\') : out;
 }
 
-/** The environment a runner gets: Windows' .NET and tools read TMP and TEMP, macOS's TMPDIR. */
-export function wantedEnv(tmp: string, platform: EnvPlatform): [string, string][] {
+/**
+ * The environment a runner gets: Windows' .NET and tools read TMP and TEMP, macOS's TMPDIR. `extra` (w7864: the compile
+ * cache's FF_SCCACHE and FF_COMPILE_CACHE_*, machine/compileCache.ts compileCacheEnv) follows: a pair with an empty value
+ * means the name is to be unset or empty, and a runner that has none of it already has it.
+ */
+export function wantedEnv(tmp: string, platform: EnvPlatform, extra: readonly (readonly [string, string])[] = []): [string, string][] {
   const tail: [string, string][] = [['DOTNET_EnableDiagnostics', '0']];
-  return platform === 'win32' ? [['TEMP', tmp], ['TMP', tmp], ['TMPDIR', tmp], ...tail] : [['TMPDIR', tmp], ...tail];
+  const more = extra.map(([k, v]) => [k, v] as [string, string]);
+  return platform === 'win32' ? [['TEMP', tmp], ['TMP', tmp], ['TMPDIR', tmp], ...tail, ...more] : [['TMPDIR', tmp], ...tail, ...more];
 }
 
 const keyOf = (k: string, platform: EnvPlatform) => (platform === 'win32' ? k.toUpperCase() : k);
 
-/** Whether `have` holds every wanted value (Windows' variable names are not case sensitive). */
+/** Whether `have` holds every wanted value (Windows' variable names are not case sensitive); an empty wanted value is also had by a name that is not there. */
 export function hasEnv(have: Map<string, string>, want: [string, string][], platform: EnvPlatform): boolean {
   const h = new Map([...have].map(([k, v]) => [keyOf(k, platform), v]));
-  return want.every(([k, v]) => h.get(keyOf(k, platform)) === v);
+  return want.every(([k, v]) => (h.get(keyOf(k, platform)) ?? '') === v);
 }
 
 /** The values a .env sets, as LoadAndSetEnv reads it: KEY=VALUE lines in order, the last one of a key winning. */
@@ -203,6 +208,8 @@ export interface RunnerEnvDeps {
   seen?(r: EnvRunner, pid: number, want: [string, string][]): Promise<string | undefined>;
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts runnerHealMode), read at every look; unset: "warn". */
   healMode?(): RunnerHealMode;
+  /** w7864: the compile cache's pairs for every runner (machine/compileCache.ts compileCacheEnv), read at every look; none: no pair. A change reaches a listener as any other value does: written at once, a restart only while it is idle. */
+  extraEnv?(r: EnvRunner, all: readonly EnvRunner[]): [string, string][];
   /** w7320, macOS: daemon.json ciHookRestart (machine/hookRestart.ts hookRestartMode), read at every look; no dep: "off". */
   hookRestartMode?(): HookRestartMode;
   /** w7320: the job-started hook a runner's .env names and when .env last changed (hookRestart.ts readHookEnv). */
@@ -457,7 +464,8 @@ export class RunnerEnv {
     const census = await this.d.census();
     const s = this.state();
     let changed = await this.recover(s, census);
-    const runners = (await this.d.runners(census)).filter((r) => this.d.owns?.(r.root) ?? true);
+    const every = await this.d.runners(census);
+    const runners = every.filter((r) => this.d.owns?.(r.root) ?? true);
     for (const r of runners) {
       const tmp = (() => {
         try {
@@ -468,7 +476,7 @@ export class RunnerEnv {
         }
       })();
       if (!tmp) continue;
-      const want = wantedEnv(tmp, this.d.platform);
+      const want = wantedEnv(tmp, this.d.platform, this.d.extraEnv?.(r, every) ?? []);
       let have: Map<string, string> | undefined;
       try {
         have = await this.d.configured(r);
@@ -556,7 +564,7 @@ const wantText = (want: [string, string][]) => want.map(([k, v]) => `${k}=${v}`)
 export function seenText(have: Map<string, string>, want: [string, string][], platform: EnvPlatform): string {
   const h = new Map([...have].map(([k, v]) => [keyOf(k, platform), v]));
   return want
-    .filter(([k, v]) => h.get(keyOf(k, platform)) !== v)
+    .filter(([k, v]) => (h.get(keyOf(k, platform)) ?? '') !== v)
     .map(([k]) => `${k}=${h.get(keyOf(k, platform)) ?? '(unset)'}`)
     .join(', ');
 }

@@ -6,7 +6,7 @@
  *
  * Locked: the seeds of the cloned tool caches (machine/slotCaches.ts SLOT_CACHE_TOOLS, checked equal by its test), `players`
  * (the broker installs, the daemon launches) and `seed` (the Library seed, written by `worker.ts install`). In `tools`, the
- * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python and rust. The last four are
+ * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python, rust and (w7864) sccache-<version>. The last five are
  * placed in `tools` on Windows only; on Mac and Linux they are paths that do not exist, which neither fence minds (Seatbelt
  * matches paths, and Landlock only skips the names it is given). Workers still write
  * cache/slots, cache/uv-tools, cache/uv-bin, cache/xdg and the other tools children; cache/cargo is a seed (w5616), each slot's
@@ -24,13 +24,13 @@ import { isLink } from '../server/fsLink.ts';
 /** The seeds of the cloned caches, under `<root>/cache` ('/'-separated). */
 export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright', 'cargo'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
-export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust'] as const;
+export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1'] as const;
 /**
  * The cache children workers write under the lock (machine/sharedCaches.ts workerToolCacheEnv, workerUvToolDir and the
  * rest; slotCaches.ts slotCacheDir). On Windows `cache` turns Medium, so a missing one could no longer be made by a worker:
  * the daemon makes them before it labels.
  */
-export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'asset-store', 'determinism-audit', 'xdg'] as const;
+export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'asset-store', 'determinism-audit', 'xdg', 'sccache'] as const;
 
 /** The locked paths relative to the root, '/'-separated. `withTools`: and the tools children (Windows keeps those already). */
 export function sharedLockRel(withTools = true): string[] {

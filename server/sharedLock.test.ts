@@ -14,6 +14,7 @@ import { firstUnplain, lockIn } from '../machine/lockIn.ts';
 import { lowRunner } from './lowRunTest.ts';
 import { removeTree } from './proc.ts';
 import { fakeRd } from './fakeRdTest.ts';
+import { SCCACHE_FOLDER } from './sccachePin.ts';
 
 // w5615 (stage 2 of w5544): the shared lock "on" keeps the cache seeds, players, seed and tools/node, low and unity-low from
 // sandbox workers on every OS, and "off" gives them back.
@@ -36,6 +37,9 @@ test('one list: the seeds are the slot caches\' folders and the tools are the on
   assert.deepEqual([...parents.get('cache')!].sort(), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'upm', 'uv']);
   assert.deepEqual([...parents.get('cache/nuget')!], ['packages']);
   for (const c of WORKER_CACHE_CHILDREN) assert.ok(!parents.get('cache')!.has(c), `${c} stays the workers'`);
+  // w7864: the compile cache's folder is the workers' (the runners and slots write it), its program the daemon's alone
+  assert.ok(WORKER_CACHE_CHILDREN.includes('sccache'));
+  assert.ok(SHARED_LOCK_TOOLS.includes(SCCACHE_FOLDER) && MEDIUM_TOOLS.includes(SCCACHE_FOLDER), 'the pin\'s folder is the one the lists name');
 });
 
 test('makeSharedLockDirs makes the workers\' cache children and the folders on the way, and never throws', (t) => {
@@ -135,7 +139,7 @@ test('Linux: "on" leaves players and seed out and opens only the other children 
   assert.deepEqual(children('cache'), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'upm', 'uv']);
   assert.deepEqual(children('cache/nuget'), ['packages']);
   // w7004: uv, gh, python and rust are named though this root has none (Mac and Linux keep theirs in the daemon's folder): ff-landlock.py only skips a name it is given.
-  assert.deepEqual(children('tools'), ['gh', 'low', 'node', 'python', 'rust', 'unity-low', 'uv']);
+  assert.deepEqual(children('tools'), ['gh', 'low', 'node', 'python', 'rust', 'sccache-0.20.1', 'unity-low', 'uv']);
   assert.ok(!off.includes('--rw-children') || !off.includes(path.join(root, 'cache')));
 });
 

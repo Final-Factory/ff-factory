@@ -560,7 +560,8 @@ Rejected: one shared `CARGO_TARGET_DIR` for all slots. Cargo 1.94 locks the buil
 build directory", measured: a second `cargo check` waited for the first), branches overwrite each other's units, and the
 Windows Firewall rules name each slot's own `target/.../ffu-server.exe` (w5442). sccache: each target still keeps its own
 copy of every artifact, so it frees no disk; it does not cache incremental crates; and its server is one more process to
-leave behind.
+leave behind. (sccache is now used for the compile cache nonetheless, w7864: not for disk, for time. Slots run it with their
+own server per slot and an idle timeout, so none is left behind; see [The compile cache](#the-compile-cache-w7864).)
 
 ## FFU runners' job folders and the integrity label (w5499)
 
@@ -673,8 +674,10 @@ What the design takes from them:
 - **A warm slot saves minutes per worker.** A warm target needs 0.6 to 92 s for a build near main, against 221 s cold.
   The wait grows with how far the slot's last build was from yours, which is why `take` prefers a slot last used on your
   branch.
-- **sccache is out.** It got 0 Rust cache hits in all three runs, including the identical source in a new target. Only
-  the C/C++ build-script compiles hit (74 of 416). A cold target with the warm cache took 215 s, against 221 s without it.
+- **sccache was out, in 2026-11 (history; reversed by w7864, see [The compile cache](#the-compile-cache-w7864)).** With
+  v0.19.0 it got 0 Rust cache hits in all three runs, including the identical source in a new target. Only the C/C++
+  build-script compiles hit (74 of 416). A cold target with the warm cache took 215 s, against 221 s without it. The
+  later measurement with v0.20.1 (it fixed the hashing of `CARGO_TARGET_DIR` that v0.19 did) found hits: see below.
 - **One target per slot, not one shared target.** A shared target worked: the two concurrent builds finished, and
   switching between its branches was cheap (40 s and 4 s). But one target serving several branches grew to 21.4 GB after
   three switches. The cap would then trim it constantly, and every build on it waits behind cargo's lock. The lock
@@ -687,6 +690,55 @@ The Mac leg (the same script, `measure-portable.sh`) was handed up as its own re
 lothsahn asked for ffu caches "just like the unity linux builds, saving them in the same folder (but possibly with
 different names)". The names here (`ffu-sandboxes/`, rule `ffu-slot-target`) are for workers' machines only and do not
 collide with that cache.
+
+## The compile cache (w7864)
+
+lothsahn, 2026-12-03: "Only CI builds of merged main may write; everything else only reads." The ffu CI builds on the
+workers' machines are cold in a fresh target (417 s measured on BEAST); with a warm sccache v0.20.1 cache the same build took
+273 to 306 s, and the cache holds about 620 MB per commit. So the machines now carry sccache and a local cache folder, and a
+cache server on the home LAN (the FFBox `ffcompilecache`, built in the ffbox repo) fills the second level when it is
+reachable. Workers off that LAN build as they did before.
+
+- **The program.** `worker.ts tools` (the install, the update and every tools rollout) places sccache 0.20.1 at
+  `<root>/tools/sccache-0.20.1/` (`server/agentSccache.ts`, pin and SHA-256 per OS and architecture in
+  `server/sccachePin.ts`), the way it places the uv and gh. It is Medium (a Low worker can read and run it and cannot replace
+  it: `MEDIUM_TOOLS`, `SHARED_LOCK_TOOLS`), the installed copy is never run by the installer, and a stamp over the whole
+  folder says it is the pinned one. A failed install says `WARNING: sccache: ...` and blocks nothing: the machine builds
+  without the cache.
+- **The local level** is `<root>/cache/sccache`, one folder for the machine, always under the root (never C:). It is the
+  `cache` child of the worker root, so workers can write it (a Low worker writes it as the shared lock allows too); read-only
+  below is the clients' rule, not an enforced one.
+- **The setting** is daemon.json `compileCache` (machine.json's `daemon` section, [machine-config.md](machine-config.md)):
+  `{ "url": "http://<lan address>:<port>", "gb": 10, "off": false }`. `url` is the LAN cache server, absent for none, and is
+  never built in. `gb` is the local cap, default 10. `off: true` turns the cache off and clears what the runners were given.
+  The same on every OS. The daemon reads daemon.json live (once a minute) and logs a value it cannot use, once.
+- **The runners** (the machine's CI runners) are given `FF_SCCACHE` (the program), `FF_COMPILE_CACHE_DIR`,
+  `FF_COMPILE_CACHE_GB` and, when `url` is set, `FF_COMPILE_CACHE_URL`, and `FF_SCCACHE_PORT`, the port of the runner's own
+  sccache server: 4300 plus the runner's place in the sorted list of the machine's runners (up to 100; none after that), never
+  one a slot has (slots are 4600 and up). A runner added or removed moves the ports after it, which reaches a listener as any
+  other changed value does. The `rust-cache` action in Final-Factory/ci-actions reads them; nothing is given until the installed sccache's stamp checks. They arrive as the other runner
+  environment does: the Windows runner's `.env` and the macOS plist are written at once by the runner environment step
+  (`machine/runnerEnv.ts`), and the Linux systemd drop-in `ff-runner-compilecache.conf` by `machine/runnerUnits.ts`. A
+  listener that is running keeps the environment it started with, so a changed set reaches it only when the listener is
+  restarted: once, while it is idle, as the same keyed heal as the temp folder's (daemon.json `runnerEnvHeal`: `enforce`
+  restarts, `warn`, the default, only logs that it would; never twice for one set of values, at most 3 a day, never an ops
+  runner, a Windows service, a held machine or a busy listener). A runner is never restarted mid-job, and a machine whose
+  sccache is not placed changes no runner.
+- **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `RUSTC_WRAPPER`, `SCCACHE_DIR`,
+  `SCCACHE_CACHE_SIZE=<gb>G`, `SCCACHE_LOCAL_RW_MODE=READ_ONLY`, `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME,
+  joined with `;` on Windows and `:` elsewhere), `SCCACHE_SERVER_PORT=4600+N` (one server per slot; a CI runner's is `FF_SCCACHE_PORT`, 4300 and up, so none is shared) and
+  `SCCACHE_IDLE_TIMEOUT=600`. A slot never writes, on either level. When `url` is set and `<url>/v1/health` answers within
+  1 s (one try), the lines for the second level follow: `SCCACHE_MULTILEVEL_CHAIN=disk,webdav`, `SCCACHE_WEBDAV_ENDPOINT`,
+  `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, `SCCACHE_WEBDAV_KEY_PREFIX=Final-Factory_ffu`,
+  `SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`. A server that does not answer
+  leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, or the program is
+  not there, `take` adds none of it (a wrapper that cannot open its cache fails the build) and prints one warning.
+- **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME
+  shared by the two checkouts gave hits across them with or without `SCCACHE_BASEDIRS`; with a CARGO_HOME of its own for
+  each checkout there were no hits even with both listed, so `BASEDIRS` had no effect that could be seen. Slots share one
+  CARGO_HOME, `<root>/cache/cargo`, so they hit one another's entries; under `ffuSlotLease` (w5616) each slot has its own
+  CARGO_HOME, and then the registry crates' paths differ per slot and a slot should be expected to miss them. A build that
+  gets no hit builds as it did. The Windows form of `SCCACHE_BASEDIRS` (forward slashes, `;`) has not been run on a Windows machine, and nothing here has been run on Linux or Windows.
 
 ## Windows Firewall: ffu-server (w5442)
 
