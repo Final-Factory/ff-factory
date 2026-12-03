@@ -68,6 +68,9 @@ export interface SlotWriteSetInput {
   slotsDir?: string;
 }
 
+/** A sandbox id as the portal makes them (server/machines.ts SANDBOX_ID): lower case, digits and `-`, at most 40. */
+export const SLOT_WRITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
 /**
  * One slot's own write set (w5616): its sandbox, its editor's temp (`tmp/editor-<slot>`, sharedCaches.ts
  * editorTmpdirEnv), its cache clones (`cache/slots/<slot>`, w5615), its game data (`gamedata/sandboxes/<slot>`,
@@ -89,8 +92,13 @@ export interface SlotWriteSetInput {
  * w5616: a light agent folder's worker (`agentN`, machine/lightFolders.ts, w5924) works in `<sandboxRoot>/agent-work/agentN`,
  * not `<sandboxRoot>/agentN`: that is its folder in the set. The name `agent-work` itself is no slot, so it never gets the
  * folder holding every light folder.
+ *
+ * w5616 (review w7708 of #1844): a name that is no sandbox id (SLOT_WRITE_ID, the id rule of server/machines.ts SANDBOX_ID:
+ * `''`, `..`, `a/b`, upper case) and `agent-work` itself get an empty set, not a folder of the root or the shared light
+ * folder. Upper case is refused, not folded: on a Mac's case-insensitive disk `Agent-Work` or `SLOT1` would name another's.
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
+  if (!SLOT_WRITE_ID.test(i.sandbox) || i.sandbox === LIGHT_DIR) return [];
   const root = path.resolve(i.root);
   const tmp = path.resolve(i.tempDir ?? path.join(root, 'tmp'));
   const slots = i.slotsDir ? path.resolve(i.slotsDir) : undefined;
@@ -100,9 +108,9 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const home = workerHomeDir(root, i.sandbox);
   const editorHome = editorHomeDir(root, i.sandbox);
   const sandboxes = path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes'));
-  const own = isLightId(i.sandbox) ? path.join(sandboxes, LIGHT_DIR, i.sandbox) : i.sandbox === LIGHT_DIR ? undefined : path.join(sandboxes, i.sandbox);
+  const own = isLightId(i.sandbox) ? path.join(sandboxes, LIGHT_DIR, i.sandbox) : path.join(sandboxes, i.sandbox);
   return [
-    ...(own ? [own] : []),
+    own,
     path.join(root, 'tmp', `editor-${i.sandbox}`),
     slotCacheDir(root, i.sandbox),
     sandboxGameDataDir(path.resolve(i.gameDataBase ?? path.join(root, 'gamedata')), i.sandbox),
