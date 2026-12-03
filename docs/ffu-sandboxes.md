@@ -275,8 +275,10 @@ so 4 × the 16 GB cap is 64 GB at most.
 **A cargo build of ffu outside a slot is refused** (w5920, the enforce step after w5885's warn stage; `server/ffuSlotBuildGuard.ts`
 in the PreToolUse guard). A worker that holds no slot and runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench` or
 `nextest` on ffu outside `ffu-sandboxes` is refused, and told to run `ffu-slot take --wait 9 --branch <b>` or set a wake_me
-check-in and take again. The same holds for a temp-folder target for ffu (`CARGO_TARGET_DIR="$TMPDIR/ffu-target"`): the
-w4258 guard's old fallback, "a worker with no slot still builds in its temp folder", is gone.
+check-in and take again, whatever its target: the w4258 guard's old fallback, "a worker with no slot still builds in its
+temp folder", is gone. That guard no longer judges a worker with no slot at all, so a temp target for another Rust project
+(`CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo build` in a probe crate) passes: whether a build is ffu is decided once, from
+the crate's Cargo.toml, not from letters in a path (review w7889). `cargo -C <dir> build` is read in that folder.
 
 What counts as such a build: `cargo` in a command's place (after `;`, `&&`, `|`, env assignments, `time`, `env`, `nice`,
 `timeout N`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, the body of a heredoc fed to
@@ -292,7 +294,7 @@ folders). A cargo build of another Rust project passes. A command that sets the 
 
 A brief that orders a measured build outside a slot (an A/B's cold target, as the sccache legs w7864, w7872 and w7880 did)
 says so, and the leg puts `FF_FFU_SLOT_FENCE=off` before its cargo (`FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR=... cargo build
-...`, or `export FF_FFU_SLOT_FENCE=off` first): the guard, its temp-target check and the note pass that command. It counts
+...`, or `export FF_FFU_SLOT_FENCE=off` first): the guard and the note pass that command. It counts
 only in a command's place, not inside an echo, and the portal logs every cargo build that uses it ("ffu slot fence: <session>
 ran a cargo build with FF_FFU_SLOT_FENCE=off"), so a use no brief ordered shows up. It is for an ordered measurement only,
 never a way round a busy slot. A temp-folder `CARGO_TARGET_DIR` set by a command that runs no cargo build is not refused.

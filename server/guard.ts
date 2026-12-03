@@ -135,8 +135,8 @@ export function sandboxGuard(opts: {
    */
   tmpWriteEnforce?: boolean;
   /**
-   * w5920: a worker that holds no ffu slot is refused a cargo build of ffu outside `<root>/ffu-sandboxes`, and a temp-folder
-   * target for one (server/ffuSlotBuildGuard.ts). False or absent: not refused (the PostToolUse note of w5885 still warns).
+   * w5920: a worker that holds no ffu slot is refused a cargo build of ffu outside `<root>/ffu-sandboxes`, whatever its
+   * target (server/ffuSlotBuildGuard.ts). False or absent: not refused (the PostToolUse note of w5885 still warns).
    * Set from the ffuSlotFence config key, whose "warn" is the recovery switch.
    */
   ffuSlotEnforce?: boolean;
@@ -357,7 +357,7 @@ export function sandboxGuard(opts: {
         // w3703: no full clone of the game repo (its LFS files and Library copies filled V: and F:); players build in the sandbox.
         checkGameRepoClone(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, gameRepos: opts.gameRepos ?? [], sandboxPath: opts.sandboxPath }) ??
         // w4258: a worker holding an ffu slot builds in its warm target, not a private one in $TMPDIR (server/ffuTargetGuard.ts).
-        checkPrivateFfuTarget(withoutTextArgs(cmd), { env: opts.env, root: opts.workerRoot, session: opts.session, noSlotFence: opts.ffuSlotEnforce === true }) ??
+        checkPrivateFfuTarget(withoutTextArgs(cmd), { env: opts.env, root: opts.workerRoot, session: opts.session }) ??
         // w5920: and a worker holding none waits for one instead of building ffu elsewhere (server/ffuSlotBuildGuard.ts).
         (opts.ffuSlotEnforce ? checkFfuBuildOutsideSlot(withoutTextArgs(cmd), input.cwd || opts.sandboxPath, { env: opts.env, root: opts.workerRoot, session: opts.session }) : undefined) ??
         timing(tool, args, input.cwd || opts.sandboxPath) ??

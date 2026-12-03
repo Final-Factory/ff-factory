@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildsOutsideSlots, ffuSlotBuildHook, FFU_SLOT_BUILD_NOTE, FFU_SLOT_BUILD_NOTE_EVERY_MS } from './ffuSlotBuildHook.ts';
 import { checkFfuBuildOutsideSlot, ffuBuildsOutsideSlots, ffuSlotFenced } from './ffuSlotBuildGuard.ts';
-import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { sandboxGuard, withoutTextArgs } from './guard.ts';
 import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
 
@@ -203,16 +202,16 @@ test('w5920 review (w7886): the full guard honours the opt-out, and a target set
   assert.notEqual(await run('export CARGO_TARGET_DIR="$TMPDIR/probe-target"; cd "$TMPDIR/ffu-notes" && ls'), 'deny', 'no cargo build');
   assert.equal(await run('CARGO_TARGET_DIR="$TMPDIR/ab-A" cargo build --release -p ffu-client'), 'deny', 'no opt-out: refused');
   assert.equal(await run('cd "$TMPDIR/ffu" && echo "FF_FFU_SLOT_FENCE=off" && cargo build'), 'deny', 'the words in an echo are no opt-out');
-});
-
-test('w5920: the temp-folder fallback for a worker with no slot is gone while the fence is on', (t) => {
-  const m = machine(t);
-  const ctx = { ...m.ctx, heldSlot: () => undefined };
-  const cmd = 'export CARGO_TARGET_DIR="$TMPDIR/ffu-target"; cargo build -p ffu-client';
-  assert.equal(checkPrivateFfuTarget(cmd, ctx), undefined, 'fence off (warn): the old fallback');
-  assert.match(checkPrivateFfuTarget(cmd, { ...ctx, noSlotFence: true }) ?? '', /w5920: refused.*ffu-slot take --wait 9/s);
-  assert.equal(checkPrivateFfuTarget('CARGO_TARGET_DIR=$TMPDIR/t cargo build --release', { ...ctx, noSlotFence: true }), undefined, 'not ffu');
-  assert.equal(checkPrivateFfuTarget(cmd, { ...ctx, noSlotFence: true, hasFfuSlot: () => false }), undefined, 'no ffu-slot command');
+  // review w7889: a temp target for another Rust project, through the whole guard (the old target check guessed from letters)
+  fs.mkdirSync(path.join(m.tmp, 'fake', 'slot1', 'ffu'), { recursive: true });
+  fs.writeFileSync(path.join(m.tmp, 'fake', 'slot1', 'ffu', 'Cargo.toml'), '[package]\nname = "sccache-probe"\n');
+  assert.notEqual(await run('cd "$TMPDIR/diffusion" && CARGO_TARGET_DIR="$TMPDIR/t" cargo build'), 'deny', 'diffusion');
+  assert.notEqual(await run('cd "$TMPDIR/probe-ffu" && CARGO_TARGET_DIR="$TMPDIR/ffu-t" cargo build'), 'deny', 'probe-ffu');
+  assert.notEqual(await run('cd "$TMPDIR/other" && CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo build'), 'deny', 'only the target says ffu');
+  assert.notEqual(await run('cd "$TMPDIR/fake/slot1/ffu" && CARGO_TARGET_DIR="$TMPDIR/fake/slot1/target" cargo build -q'), 'deny', 'census 6 with literal paths');
+  // review w7889 P3: cargo's flags that take a value
+  for (const c of ['cargo -Z unstable-options build', 'cargo --config net.offline=true build', 'cd / && cargo -C "$TMPDIR/ffu" build'])
+    assert.equal(await run(c), 'deny', c);
 });
 
 test('w5920: the guard refuses only with ffuSlotEnforce (config ffuSlotFence "on"); "warn" lets it run', async (t) => {

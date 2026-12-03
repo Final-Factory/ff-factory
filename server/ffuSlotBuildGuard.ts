@@ -145,7 +145,8 @@ function cargoBuildAt(w: string[], at: number): number {
   if (!isCargo(w[at])) return -1;
   let i = at + 1;
   if (w[i]?.startsWith('+')) i++;
-  while (w[i] !== undefined && /^-/.test(w[i]) && !/^--manifest-path/.test(w[i])) i++;
+  // cargo's own flags before the subcommand; -Z, --config, -C and --color take a value (review w7889: `cargo -C dir build`)
+  while (w[i] !== undefined && /^-/.test(w[i]) && !/^--manifest-path/.test(w[i])) i += /^(-Z|--config|-C|--color)$/.test(w[i]) ? 2 : 1;
   // a subshell's closing paren sticks to the word: `(cd ffu && cargo build)` (review w7886)
   return FFU_BUILD_SUBCOMMANDS.has((w[i] ?? '').replace(/\)+$/, '')) ? i : -1;
 }
@@ -250,6 +251,13 @@ export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slot
     if (i < 0) continue;
     const rest = w.slice(i);
     let here = known ? dir : undefined;
+    // `cargo -C <dir> build` runs in that folder
+    const ci = w.slice(at + 1, i).findIndex((x) => x === '-C');
+    if (ci >= 0) {
+      const c = w[at + 1 + ci + 1];
+      if (c && FFU_WORD.test(c)) saidFfu = true;
+      here = c ? resolveIn(here, c, vars) : undefined;
+    }
     const mi = rest.findIndex((x) => x === '--manifest-path' || x.startsWith('--manifest-path='));
     if (mi >= 0) {
       const mp = rest[mi].includes('=') ? rest[mi].slice(rest[mi].indexOf('=') + 1) : rest[mi + 1];
