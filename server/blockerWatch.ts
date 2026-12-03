@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
-import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, RAN_LONG_NOTE, type PrHealth } from '../shared/blockers.ts';
+import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
 import { comesBackByItself } from '../shared/agentState.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
@@ -78,8 +78,11 @@ export type CiState = { done: boolean; text: string; none?: boolean; green?: tru
 
 /** w7945: a cancelled job that ran on a runner this long may have hit its time limit (ranLong). */
 export const CANCEL_RAN_MS = CANCEL_RAN_MIN * 60_000;
-/** w7945: a ranLong reading's text ends so, so a gate cleared with it is told apart in the clearing's reasons (RAN_LONG_RE). */
-const ranLongText = (s: CiState): CiState => ({ ...s, ranLong: true, text: `${s.text}${RAN_LONG_NOTE}` });
+/**
+ * w7945: a ranLong reading's text ends with a note naming its PR, so a gate cleared with it is told apart in the clearing's
+ * reasons (RAN_LONG_RE); the PR is named in the note itself because job names hold parentheses (review 11).
+ */
+const ranLongText = (s: CiState): CiState => ({ ...s, ranLong: true, text: `${s.text}${ranLongNote(/^CI on (\S+#\d+) /.exec(s.text)?.[1] ?? 'this pull request')}` });
 /** A pull request's state (w754): open, merged, or closed without merging, and a line saying how. */
 export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?: string };
 

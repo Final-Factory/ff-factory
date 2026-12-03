@@ -86,9 +86,9 @@ export const CI_RERUN_WAIT_MS = 15 * 60_000;
 /** w7945: minutes a cancelled job ran on a runner to count as a possible time-limit hang (server/blockerWatch.ts CANCEL_RAN_MS). */
 export const CANCEL_RAN_MIN = 5;
 /** w7945: how a reading that may be a time-limit hang (ranLong) ends its text: "…cancelled, not failed (ci)" + this. */
-export const RAN_LONG_NOTE = `; it may have hit its time limit (a job ran ${CANCEL_RAN_MIN} min or more before the cancel, or its jobs could not be read)`;
+export const ranLongNote = (ref: string) => `; CI on ${ref} may have hit its time limit (a job or check ran ${CANCEL_RAN_MIN} min or more before the cancel, or its jobs or times could not be read)`;
 /** The pull requests whose CI a gate-clearing reason says ended in such a cancel. */
-export const RAN_LONG_RE = /CI on (\S+#\d+) finished: \d+ of \d+ (?:workflow runs|checks) cancelled, not failed \([^)]*\); it may have hit its time limit/g;
+export const RAN_LONG_RE = /; CI on (\S+#\d+) may have hit its time limit/g;
 
 /**
  * How long after a gate cleared the sweep looks again (w1094; lothsahn: "any ci: gate whose checks finished more than 5
@@ -558,7 +558,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       if (c?.done && b.afterHold) {
         const after = f.now - (Date.parse(b.afterHold.at) || at);
         // A cancel after a job ran long on a runner may be a time-limit hang (the owner's re-run hung): it is not waited out.
-        if (c.cancelled && c.ranLong) return { state: 'clear', why: `${c.text} (${b.afterHold.text}). A job ran on a runner for ${CANCEL_RAN_MIN} minutes or more before it was cancelled: if its log says it hit its time limit, it hung, and that is yours to fix; otherwise re-run its cancelled runs once and block on its CI again` };
+        if (c.cancelled && c.ranLong) return { state: 'clear', why: `${c.text} (${b.afterHold.text}). If its log says it hit its time limit, it hung, and that is yours to fix; otherwise re-run its cancelled runs once and block on its CI again` };
         if (c.cancelled && after < CI_RERUN_WAIT_MS) return { state: 'open', why: `${b.afterHold.text}; waiting for ${prLabel(b.ref)}'s cancelled runs to be re-run (its worker is woken to re-run them once if none starts by ${utc(new Date((Date.parse(b.afterHold.at) || at) + CI_RERUN_WAIT_MS).toISOString(), f.now)})` };
         if (c.cancelled) return { state: 'clear', why: `${b.afterHold.text}. ${c.text}, and no run of it started in the ${CI_RERUN_WAIT_MS / 60_000} min since the hold gave this wait back: re-run its cancelled runs once (gh run list --commit <head>, then gh run rerun <run>), then block on its CI again. A job that hit its time limit reads cancelled too: if its log says so, it hung, and that is yours to fix first` };
         return { state: 'clear', why: `${c.text} (${b.afterHold.text})` };
