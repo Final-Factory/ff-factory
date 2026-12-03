@@ -7,6 +7,7 @@ import { buildsOutsideSlots, ffuSlotBuildHook, FFU_SLOT_BUILD_NOTE, FFU_SLOT_BUI
 import { checkFfuBuildOutsideSlot, ffuBuildsOutsideSlots, ffuSlotFenced } from './ffuSlotBuildGuard.ts';
 import { sandboxGuard, withoutTextArgs } from './guard.ts';
 import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
+import { failedSetupStdout } from '../machine/ffuSlots.ts';
 
 function root(t: { after: (f: () => void) => void }, slots?: object) {
   const r = fs.mkdtempSync(path.join(os.tmpdir(), 'ffu-build-hook-'));
@@ -21,11 +22,21 @@ const call = (command: string, cwd = 'F:/ffw/tmp/ffa-1/ffu') =>
   ({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command }, cwd, session_id: 's', transcript_path: '', tool_response: {}, tool_use_id: 'u' }) as never;
 const note = (out: unknown) => (out as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput?.additionalContext;
 const signal = { signal: new AbortController().signal };
+/** ffu's root Cargo.toml as the guard reads it (review w7891: a build is ffu by its Cargo.toml, not by a folder's name). */
+const FFU_TOML = '[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\nffu-sim = { path = "crates/ffu-sim" }\n';
+const fakeClone = (p: string) => (p.replace(/\\/g, '/') === 'F:/ffw/tmp/ffa-1/ffu/Cargo.toml' ? FFU_TOML : undefined);
+/** A worker's own ffu clone on disk, for the hook (which reads the real Cargo.toml). */
+function ffuClone(r: string): string {
+  const d = path.join(r, 'tmp', 'ffa-1', 'ffu');
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'Cargo.toml'), FFU_TOML);
+  return d;
+}
 
 test('w5885: a cargo build outside the ffu slots is told apart from one in a slot, and from no build', () => {
   const slots = 'F:/ffw/ffu-sandboxes';
-  assert.equal(buildsOutsideSlots('CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo test --workspace', 'F:/ffw/tmp/ffa-1/ffu', slots), true);
-  assert.equal(buildsOutsideSlots('cd "$TMPDIR/ffu" && cargo +1.94.0 clippy --all-targets', undefined, slots, { TMPDIR: 'F:/ffw/tmp/ffa-1' }), true);
+  assert.equal(buildsOutsideSlots('CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo test --workspace', 'F:/ffw/tmp/ffa-1/ffu', slots, undefined, fakeClone), true);
+  assert.equal(buildsOutsideSlots('cd "$TMPDIR/ffu" && cargo +1.94.0 clippy --all-targets', undefined, slots, { TMPDIR: 'F:/ffw/tmp/ffa-1' }, fakeClone), true);
   assert.equal(buildsOutsideSlots('cargo build', 'F:\\ffw\\ffu-sandboxes\\slot2\\ffu', slots), false, 'cwd in a slot');
   assert.equal(buildsOutsideSlots('cd F:/ffw/ffu-sandboxes/slot1/ffu && cargo test', 'F:/ffw/sandboxes/slot4', slots), false, 'cd into a slot');
   assert.equal(buildsOutsideSlots('eval "$(ffu-slot where)" && cargo test', 'F:/x', slots), false, 'the slot set up in the command');
@@ -37,16 +48,17 @@ test('w5885: a worker holding no slot that builds ffu elsewhere is told to wait 
   const r = root(t, { slots: [{ id: 'slot1', holder: 'other', takenAt: 0 }] });
   let clock = 1_000_000;
   const h = ffuSlotBuildHook({ root: r, session: 'me', now: () => clock });
-  const first = note(await h(call('CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo test'), undefined, signal));
+  const cwd = ffuClone(r);
+  const first = note(await h(call('CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo test', cwd), undefined, signal));
   assert.equal(first, FFU_SLOT_BUILD_NOTE);
   assert.match(first!, /ffu-slot take --wait 9/);
   assert.match(first!, /never build ffu in your temp folder/);
   clock += 60_000;
-  assert.equal(note(await h(call('cargo test'), undefined, signal)), undefined, 'not again at once');
+  assert.equal(note(await h(call('cargo test', cwd), undefined, signal)), undefined, 'not again at once');
   clock += FFU_SLOT_BUILD_NOTE_EVERY_MS;
-  assert.equal(note(await h(call('cargo test'), undefined, signal)), FFU_SLOT_BUILD_NOTE, 'again after the interval');
+  assert.equal(note(await h(call('cargo test', cwd), undefined, signal)), FFU_SLOT_BUILD_NOTE, 'again after the interval');
   const holder = ffuSlotBuildHook({ root: r, session: 'other', now: () => clock });
-  assert.equal(note(await holder(call('cargo test'), undefined, signal)), undefined, 'the slot holder builds where it likes; ffuTargetGuard covers a temp target');
+  assert.equal(note(await holder(call('cargo test', cwd), undefined, signal)), undefined, 'the slot holder builds where it likes; ffuTargetGuard covers a temp target');
 });
 
 test('w5885: a machine with no ffu-sandboxes folder (no ffu-slot) is left alone', async (t) => {
@@ -58,8 +70,9 @@ test('w5885: a machine with no ffu-sandboxes folder (no ffu-slot) is left alone'
 test('w5920: a command that releases its slot is not noted (it held one while cargo ran; slots.json is read after)', async (t) => {
   const r = root(t, { slots: [] });
   const h = ffuSlotBuildHook({ root: r, session: 'me' });
-  assert.equal(note(await h(call('cargo test -p ffu-sim && ffu-slot release'), undefined, signal)), undefined);
-  assert.equal(note(await h(call('cargo test -p ffu-sim'), undefined, signal)), FFU_SLOT_BUILD_NOTE);
+  const cwd = ffuClone(r);
+  assert.equal(note(await h(call('cargo test -p ffu-sim && ffu-slot release', cwd), undefined, signal)), undefined);
+  assert.equal(note(await h(call('cargo test -p ffu-sim', cwd), undefined, signal)), FFU_SLOT_BUILD_NOTE);
 });
 
 test('w5920 review (w7886): every cargo build with the measurement opt-out is logged', async (t) => {
@@ -164,6 +177,70 @@ test('w5920: no false positive for cargo as data, in a slot, set up in the comma
     ['cargo build', path.join(m.tmp, 'ffu-notes'), 'review w7886: a comment naming ffu-sim is no ffu crate'],
   ] as const)
     assert.equal(ffuBuildsOutsideSlots(withoutTextArgs(cmd), cwd, m.slots, m.env).length, 0, why);
+});
+
+test('w7899: review w7891 rows: the chained take, runners with flags, -C<dir>, doc/install, clones and ~; no false refusal of probe crates', (t) => {
+  const m = machine(t);
+  const sb = path.join(m.root, 'sandboxes', 'agent-work', 'agent3');
+  // a real ffu clone in a folder whose name does not say ffu, and one in the home folder
+  for (const d of [path.join(m.tmp, 'engine'), path.join(m.env.HOME, 'eng')]) {
+    fs.mkdirSync(path.join(d, 'crates', 'ffu-headless'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'Cargo.toml'), FFU_TOML);
+    fs.writeFileSync(path.join(d, 'crates', 'ffu-headless', 'Cargo.toml'), '[package]\nname = "ffu-headless"\n[dependencies]\nffu-sim = { workspace = true }\n');
+  }
+  // a lone probe crate named ffu-* (review w7891's false refusal)
+  fs.mkdirSync(path.join(m.tmp, 'ffu-tools'), { recursive: true });
+  fs.writeFileSync(path.join(m.tmp, 'ffu-tools', 'Cargo.toml'), '[package]\nname = "ffu-tools"\nversion = "0.1.0"\n[dependencies]\nserde = "1"\n');
+  const eng = path.join(m.tmp, 'engine');
+  for (const [cmd, cwd] of [
+    // P2: a take that fails (no slot free) goes on after `;`, `||` or a new line; a cd after the setup is judged
+    ['eval "$(ffu-slot take --branch b)"; cargo test --workspace', eng],
+    ['eval "$(ffu-slot take --branch b)" || true; cargo build', eng],
+    ['eval "$(ffu-slot take --branch b)"\ncargo build', eng],
+    ['ffu-slot where; cd $TMPDIR/engine && cargo build', sb],
+    ['ffu-slot take --branch b || true; cd $TMPDIR/engine && cargo build', sb],
+    ['eval "$(ffu-slot take --branch b)" && cd "$TMPDIR/engine" && cargo build', sb],
+    // P3: runners with flags
+    ['nice -n 10 cargo build', eng],
+    ['/usr/bin/time -l cargo build --release', eng],
+    ['env -u RUSTFLAGS cargo build', eng],
+    ['caffeinate -i cargo build', eng],
+    ['if cargo test; then echo ok; fi', eng],
+    ['rustup run stable cargo build', eng],
+    ['timeout -s KILL 600 cargo test', eng],
+    // P3: -C as one word, doc, install --path
+    ['cargo -C$TMPDIR/engine build', sb],
+    ['cargo doc --no-deps', eng],
+    ['cargo install --path crates/ffu-headless', eng],
+    ['cargo install --path "$TMPDIR/engine/crates/ffu-headless"', sb],
+    // P3: a clone made in the same command, into a name that does not say ffu; and ~
+    ['git clone https://github.com/Final-Factory/ffu.git $TMPDIR/eng2 && cd $TMPDIR/eng2 && cargo build', sb],
+    ['gh repo clone Final-Factory/ffu "$TMPDIR/eng3" -- -q && cd "$TMPDIR/eng3" && cargo test', sb],
+    ['git clone --depth 1 -b main https://github.com/Final-Factory/ffu && cd ffu && cargo build', m.tmp],
+    ['cd ~/eng && cargo build', sb],
+  ] as const)
+    assert.equal(ffuBuildsOutsideSlots(withoutTextArgs(cmd), cwd, m.slots, m.env).length, 1, cmd);
+  for (const [cmd, cwd, why] of [
+    ['eval "$(ffu-slot take --branch b)" && cargo test --workspace', eng, 'the take worked or printed false: && stops a failed one'],
+    ['eval "$(ffu-slot take --branch b)" && cd "$FFU_DIR" && cargo build -p ffu-sim', sb, 'a cd into the slot it took'],
+    ['cargo build', path.join(m.tmp, 'ffu-tools'), 'a lone crate named ffu-tools'],
+    ['cd $TMPDIR && cargo new ffu-probe && cd ffu-probe && cargo run', sb, 'a crate made in the same command'],
+    ['cargo run --manifest-path tools/ffu-lint/Cargo.toml', sb, 'a manifest that does not exist'],
+    ['cargo install ripgrep', eng, 'install from the registry builds in a folder of its own'],
+    ['git clone https://github.com/BurntSushi/ripgrep $TMPDIR/rg && cd $TMPDIR/rg && cargo build', sb, 'another project cloned'],
+    ['nice -n 10 cargo build', path.join(m.tmp, 'other'), 'a runner before another project'],
+  ] as const)
+    assert.equal(ffuBuildsOutsideSlots(withoutTextArgs(cmd), cwd, m.slots, m.env).length, 0, why);
+});
+
+test('w7899: a failed ffu-slot take or where prints `false`, so `eval "$(...)" && cargo ...` stops; exit 5 and other commands print nothing', () => {
+  assert.equal(failedSetupStdout(['take', '--branch', 'b'], 4), 'false\n');
+  assert.equal(failedSetupStdout(['where'], 1), 'false\n');
+  assert.equal(failedSetupStdout(['take', '--brnach', 'b'], 2), 'false\n');
+  assert.equal(failedSetupStdout(['take'], 0), '');
+  assert.equal(failedSetupStdout(['take'], 5), '', 'an agent outside the fences builds in its own temp folder');
+  assert.equal(failedSetupStdout(['release'], 1), '');
+  assert.equal(failedSetupStdout(['list'], 2), '');
 });
 
 test('w5920: a slotless worker is refused and told to wait for a slot; a holder is not', (t) => {
