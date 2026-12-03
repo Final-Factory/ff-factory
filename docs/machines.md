@@ -897,7 +897,10 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
   while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
-  is removed. A task made by hand after that listing, during the toolchain download, is kept: the installer creates its
+  is removed. A task made by hand after that listing, during the toolchain download, that runs another folder is kept
+  (one a person points at the daemon's own target folder, a hand install of the same name under the same root, is taken
+  as this install's and goes with the clean-up, folder and all; the person's install and the daemon's would share that
+  folder anyway): the installer creates its
   task without `/f` (`FFU_RUNNER_NO_REPLACE_TASK=1`, w7772), so it fails on that task and exits non-zero. The failed-installer
   clean-up below then deletes a task only if its action names the new folder, so the person's task stays, and the
   answer says so ("a task <name> that does not name <folder> (not this install's, so not deleted)"). Up to w7772 the

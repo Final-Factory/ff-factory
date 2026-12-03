@@ -80,7 +80,7 @@ test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of t
   const script = path.join(root, 'block.ps1');
   fs.writeFileSync(script, NO_REPLACE_BLOCK);
   const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  // as the daemon runs it: -NonInteractive, stdin not a console (proc.ts run: 'ignore')
+  // as the daemon runs it: -NonInteractive, stdin not a console (proc.ts run: execFile, an open pipe nothing writes to)
   const block = (env: Record<string, string>) => runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, name, dir], { timeoutMs: 60_000, env: { ...process.env, ...env } });
   const d = deps(root);
   const xml = async () => (await d.task('xml', name)).out;
