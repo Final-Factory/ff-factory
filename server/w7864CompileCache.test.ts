@@ -1854,7 +1854,7 @@ async function nineWarnPasses(t: import('node:test').TestContext, o: { platform:
     if (i === 4) env = new RunnerEnv(d); // the daemon restarts: only what was saved is left
     if (i === o.hookAt) {
       envMtime = now;
-      env.recheck();
+      env.recheck(root);
     }
     await env.tick();
     now += 60_000;
@@ -1870,6 +1870,82 @@ test('RunnerEnv (win32), warn: the ci-park hook install writes .env after the co
   assert.equal((await nineWarnPasses(t, { platform: 'win32', hookAt: 5 })).restarts, 1, 'after the daemon restart');
   assert.equal((await nineWarnPasses(t, { platform: 'win32', hookAt: 2, lose: (n) => n === 0 })).restarts, 1, 'the first save lost');
   assert.equal((await nineWarnPasses(t, { platform: 'win32', hookAt: 2, older: true })).restarts, 1, 'a listener older than the temp lines');
+});
+
+/**
+ * Two Windows runners under "warn" (temp lines in .env at 400k, listeners started at 500k, no FF_* names yet), nine passes, the
+ * daemon restarted before the fifth. `hook`: the pass before which the ci-park hook install writes runner B's .env and calls
+ * recheck(B) (what daemon.ts passes), `empty`: the passes on which the compile cache offers no names (the sccache is not placed
+ * for a moment). Returns the restarts of each runner.
+ */
+async function twoRunnerPasses(t: import('node:test').TestContext, o: { hook?: number; empty?: (n: number) => boolean; restartAt?: number }): Promise<{ a: number; b: number }> {
+  const { r: ports } = reg(t);
+  const names = ['ffu-a', 'ffu-b'];
+  const root = (n: string) => `V:\\ffw\\ffu-runners\\${n}`;
+  const tmp = (n: string) => `${root(n)}\\_tmp`;
+  const mtime = new Map(names.map((n) => [n, 400_000]));
+  const have = new Map(names.map((n) => [n, new Map(wantedEnv(tmp(n), 'win32'))]));
+  let census: RunnerCensus = { listeners: names.map((n, i) => ({ pid: 7 + i, root: root(n).replace(/\\/g, '/'), busy: false })), workers: [], leftovers: [] };
+  const restarts = new Map(names.map((n) => [n, 0]));
+  let saved: RunnerEnvState | undefined;
+  let now = 1_000_000;
+  let pass = 0;
+  const at = (r: EnvRunner) => r.name;
+  const d: RunnerEnvDeps = {
+    platform: 'win32',
+    runners: async () => names.map((n) => ({ name: n, root: root(n) })),
+    tempDir: (r) => tmp(r.name),
+    configured: async (r) => have.get(at(r)),
+    configure: async (r, want) => {
+      have.set(at(r), new Map(want));
+      mtime.set(at(r), now);
+    },
+    current: async (r) => 500_000 > mtime.get(at(r))!,
+    startedAfter: async (_r, _pid, stamp) => 500_000 > stamp,
+    envChangedAt: async (r) => mtime.get(at(r)),
+    seen: async () => 'no FF_SCCACHE',
+    healMode: () => 'warn',
+    restart: async (r, pid) => {
+      restarts.set(at(r), restarts.get(at(r))! + 1);
+      census = { ...census, listeners: census.listeners.filter((l) => l.pid !== pid) };
+    },
+    alive: async () => true,
+    start: async () => 'x',
+    census: async () => census,
+    diag: () => undefined,
+    paused: () => new Set(),
+    held: () => false,
+    opsRunner: () => false,
+    readState: () => (saved ? JSON.parse(JSON.stringify(saved)) : undefined),
+    writeState: (x) => void (saved = JSON.parse(JSON.stringify(x))),
+    log: () => {},
+    now: () => now,
+    extraEnv: (r) => (o.empty?.(pass) ? [] : withRunnerPort(PAIRS, r.root, ports, 'win32')),
+  };
+  let env = new RunnerEnv(d);
+  for (pass = 0; pass < 9; pass++) {
+    if (pass === (o.restartAt ?? 4)) env = new RunnerEnv(d);
+    if (pass === o.hook) {
+      mtime.set('ffu-b', now);
+      env.recheck(root('ffu-b'));
+    }
+    await env.tick();
+    now += 60_000;
+  }
+  return { a: restarts.get('ffu-a')!, b: restarts.get('ffu-b')! };
+}
+
+test('RunnerEnv (win32), warn, two runners: the hook install writes only B\'s .env and recheck(B) is B\'s first restart, never A\'s (A\'s mtime moved only by the FF_* write)', async (t) => {
+  assert.deepEqual(await twoRunnerPasses(t, {}), { a: 0, b: 0 }, 'nothing happens without the hook');
+  assert.deepEqual(await twoRunnerPasses(t, { hook: 2 }), { a: 0, b: 1 });
+  assert.deepEqual(await twoRunnerPasses(t, { hook: 6 }), { a: 0, b: 1 }, 'after the daemon restart');
+});
+
+test('RunnerEnv (win32), warn: one pass without the compile cache\'s names (the sccache not placed for a moment) never moves the decision onto the mtime of the daemon\'s own FF_* write', async (t) => {
+  assert.deepEqual(await twoRunnerPasses(t, { empty: (n) => n === 1 }), { a: 0, b: 0 }, 'right after the write');
+  assert.deepEqual(await twoRunnerPasses(t, { empty: (n) => n === 4 }), { a: 0, b: 0 }, 'the daemon restarted and the first pass is empty');
+  assert.deepEqual(await twoRunnerPasses(t, { empty: (n) => n >= 1 && n <= 6 }), { a: 0, b: 0 }, 'several passes');
+  assert.deepEqual(await twoRunnerPasses(t, { empty: (n) => n === 1, hook: 1 }), { a: 0, b: 1 }, 'with the hook install, still B\'s one first restart');
 });
 
 for (const platform of ['win32', 'darwin'] as const) {

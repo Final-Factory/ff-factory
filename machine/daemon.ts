@@ -1897,7 +1897,7 @@ export class Daemon {
         return hookInstallMode(real, file ? file.ciHookInstall : cfg.configFile ? 'warn' : cfg.ciHookInstall);
       },
       platform: process.platform,
-      envChanged: () => this.runnerEnv?.recheck(),
+      envChanged: (root) => this.runnerEnv?.recheck(root),
       python: () => {
         const dir = this.agentPythonDir();
         const exe = dir ? path.join(dir, 'python.exe') : undefined;

@@ -37,6 +37,7 @@ import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
+import { COMPILE_CACHE_ENV } from './compileCache.ts';
 import { HOOK_ENV_VAR, type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
@@ -254,7 +255,8 @@ export class RunnerEnv {
   private said = new Set<string>();
   private last = new Map<string, number>();
   private waited = new Map<string, number>();
-  private stampsStale = false;
+  /** Roots whose .env another stage changed (recheck): their win32 stamp and what is known of their listener are dropped at the next pass. */
+  private rechecked = new Set<string>();
   /** Listeners (pids) known to have the temp folder's lines: not asked again for them. */
   private tempKnown = new Set<number>();
   /** Listeners whose environment differs only by a heal that runnerEnvHeal "warn" does not act on: not asked again while it stays "warn". */
@@ -268,12 +270,18 @@ export class RunnerEnv {
     this.d = d;
   }
 
-  /** w7315: another stage changed a runner's .env (the ci-park hook install): every listener is asked again. */
-  recheck(): void {
+  /**
+   * w7315: another stage changed a runner's .env (the ci-park hook install): every listener is asked again. With the root, that
+   * runner's win32 stamp (state.tempAt) and what is known of its listener go too, so its changed .env is judged by its mtime as on
+   * main; other runners' .env were not touched, their mtime moved only by this daemon's own FF_* write, and keep theirs. Without a
+   * root nothing says which .env changed: the stamps stay (a first restart there would be for the daemon's own write).
+   */
+  recheck(root?: string): void {
     this.ok.clear();
-    this.warned.clear();
-    this.tempKnown.clear();
-    this.stampsStale = true; // the stamps (state.tempAt) are of before this change of .env
+    if (root === undefined) {
+      this.warned.clear();
+      this.tempKnown.clear();
+    } else this.rechecked.add(root);
   }
 
   async tick(): Promise<void> {
@@ -498,16 +506,29 @@ export class RunnerEnv {
     const census = await this.d.census();
     const s = this.state();
     let changed = await this.recover(s, census);
-    // another stage changed a .env (recheck): what a stamp says of when the temp lines changed no longer holds, and the mtime is
-    // asked again, as on main (a listener older than that .env has its first restart, whatever the compile cache wrote before)
-    if (this.stampsStale) {
-      this.stampsStale = false;
-      if (s.tempAt) {
-        delete s.tempAt;
-        changed = true;
-      }
-    }
     const all = await this.d.runners(census);
+    // another stage changed these runners' .env (recheck): what a stamp says of when their temp lines changed no longer holds, and the
+    // mtime is asked again, as on main (a listener older than that .env has its first restart, whatever the compile cache wrote
+    // before). Kept until the state without the stamp is saved, else the next pass reads the old one back.
+    if (this.rechecked.size > 0 && all.length > 0) {
+      let dropped = false;
+      for (const r of all) {
+        if (![...this.rechecked].some((x) => sameRoot(x, r.root, this.d.platform))) continue;
+        const l = census.listeners.find((x) => sameRoot(x.root, r.root, this.d.platform));
+        if (l) {
+          this.warned.delete(l.pid);
+          this.tempKnown.delete(l.pid);
+        }
+        if (s.tempAt?.[r.name] !== undefined) {
+          delete s.tempAt[r.name];
+          dropped = true;
+        }
+      }
+      if (dropped) {
+        if (s.tempAt && Object.keys(s.tempAt).length === 0) delete s.tempAt;
+        if (this.save(s)) this.rechecked.clear();
+      } else this.rechecked.clear();
+    }
     // a runner that is gone keeps no stamp (a transient empty list prunes nothing)
     if (s.tempAt && all.length > 0) {
       for (const k of Object.keys(s.tempAt)) {
@@ -621,6 +642,14 @@ export class RunnerEnv {
       if (t !== undefined && this.d.now() - t < COOLDOWN_MS) continue;
       const l = this.idle(r, census);
       if (!l) continue;
+      // w7864 (Windows): no compile-cache names this pass (the sccache is not placed for a moment: a reinstall, a stamp or sha check
+      // that fails) on a .env that holds this daemon's FF_* lines and has no stamp of its temp lines: current() would answer by an
+      // mtime that its own FF_* write moved, which is a first restart. Not decided until the names are back.
+      const ownLines = this.d.platform === 'win32' && [...have.keys()].some((k) => (COMPILE_CACHE_ENV as readonly string[]).includes(keyOf(k, 'win32')));
+      if (ownLines && extra.length === 0 && s.tempAt?.[r.name] === undefined) {
+        this.sayOnce(`${r.name}/nocache`, `${r.name}: the compile cache's names are not offered now and its .env holds them: its temp folder is not judged by .env's mtime meanwhile (w7864)`);
+        continue;
+      }
       // w7320: macOS reads .env only at a listener's start too, and its check above is the plist's: an idle listener started
       // before .env named the ci-park hook (the w7315 install) is restarted once for it (Windows' current() already covers it)
       if (this.d.platform === 'darwin' && (await this.hookRestart(r, l.pid, s))) continue;
@@ -640,7 +669,7 @@ export class RunnerEnv {
       }
       // w7864: the one restart for the temp folder is for the temp folder's names; a listener that has them and lacks only the
       // names added since (the compile cache's FF_*) is a heal, which runnerEnvHeal "warn" (the default) does not restart
-      if (!once && extra.length > 0) {
+      if (!once && (extra.length > 0 || (ownLines && s.tempAt?.[r.name] !== undefined))) {
         if (this.tempKnown.has(l.pid)) once = true;
         else {
           let v: boolean | undefined;
