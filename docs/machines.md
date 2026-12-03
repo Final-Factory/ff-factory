@@ -849,7 +849,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     `schtasks /create <name> failed (1), so nothing of the task was changed` before anything of the task is set (measured
     on GitHub's Windows runner, `runnerAdoptWin.test.ts`). With a stdin nothing writes to (an open pipe), schtasks waited on that prompt until killed at 30 s;
     hence the `N`. The answer carries the installer's message without PowerShell's position record ("At ... char:" to the blank line
-    after it, at any wrap width: `installerTail`; checked on GitHub's Windows runner). An exit 0 is checked against the task's action, which must be this install's;
+    after it, also when the "At" line wraps: `installerTail`; checked on GitHub's Windows runner at width 120, and on
+    the same output wrapped at 80 and 60). An exit 0 is checked against the task's action, which must be this install's;
   - `FFU_RUNNER_TASK_PRIORITY` from the profile;
   - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
 
@@ -956,11 +957,13 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   cannot be built, nothing is deleted and the answer says so.
   - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
     so it can be asked again (once a kept task of that name is gone: below). It deletes a task only if one of that name is listed now and its action
-    (`schtasks /query /tn <name> /xml`) names the new folder: the installer makes the task late, so a failed one often
+    (`schtasks /query /tn <name> /xml`) is the installer's `cd /d <new folder> && run.cmd`, quoted or not (`namesFolder`;
+    a folder that only starts with the new one's name, such as `<folder> - Copy`, is not it): the installer makes the task late, so a failed one often
     made none, and a task made by hand meanwhile is not this install's: that one is named as kept ("was kept (not this
     install's ...)"), never as something to remove. A step of that clean-up that fails, or a task whose action could not
-    be read, is named in the answer ("the clean-up left ..."), to be removed by hand (a task only once it is known whose
-    it is): a second ask is refused while the folder or the task is there.
+    be read, is named in the answer ("the clean-up left ..."), to be removed by hand ("a task only if its action names
+    <folder>, since it may be a person's"): a second ask is refused while the folder or the task is there. A task that
+    appeared before the installer ran is left as it is, and the answer says a new ask is refused while it is there.
   - From `schtasks /run` on nothing is removed: whatever it answers (a timeout, an error after the start), the runner
     may have started, so a failed `/run` answers `failed` and keeps the folder and the task. (Looking for its listener
     cannot settle it: a listener shows seconds after the start, and the daemon's process list is cached up to 5 s.)

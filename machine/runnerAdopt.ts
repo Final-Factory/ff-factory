@@ -25,7 +25,7 @@
 // 5. starts the task, waits for the listener in the new folder, and only then deletes the registration files in the worker's
 //    folder (a Low worker reads its folder; the runner's private key then lives only in the Medium copy).
 // A failure before the listener starts removes the folder this run made (the registration stays in the worker's folder,
-// so the operation can be asked again). One adoption at a time.
+// so the operation can be asked again once no task of that name is there). One adoption at a time.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -521,16 +521,32 @@ export interface RunnerAdoptDeps {
  * The installer's last words for an answer (w7772, reviews of #1890): Windows PowerShell 5.1 prints an uncaught throw as
  * its message, then a position record from "At <script>:<line> char:<n>" to a blank line ("+ <code>", "+ ~~~",
  * "+ CategoryInfo", "+ FullyQualifiedErrorId" and its continuation lines), all wrapped at the host's width (120 on
- * GitHub's runner; measured, Windows tests run 47033630596). Each position record is dropped whole, whatever the width, and
- * the answer keeps the last 600 characters of what is left, so the message is what it carries.
+ * GitHub's runner; measured, Windows tests runs 47033630596 and 47035263896). Each position record is dropped whole, its
+ * "At" line found also when it wraps over up to four lines (then the next line must start with "+"), and the answer keeps
+ * the last 600 characters of what is left, so the message is what it carries (checked at widths 120, 80 and 60).
  */
 export function installerTail(out: string): string {
   const keep: string[] = [];
+  const lines = out.split(/\r?\n/).map((l) => l.trim());
+  const at = /^At .*:\d+\s*char:\d+$/;
   let record = false;
-  for (const l of out.split(/\r?\n/)) {
-    if (/^At .*:\d+ char:\d+$/.test(l.trim())) record = true;
-    else if (record) record = l.trim() !== '';
-    else if (l.trim()) keep.push(l.trim());
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!record && l.startsWith('At ')) {
+      // the "At" line, or the "At" line wrapped: joined with up to three next lines, followed by a "+ " line
+      let s = l;
+      for (let j = i; j < i + 4 && j < lines.length; j++) {
+        if (j > i) s += lines[j];
+        if (at.test(s) && (j === i || (lines[j + 1] ?? '').startsWith('+'))) {
+          record = true;
+          i = j;
+          break;
+        }
+      }
+      if (record) continue;
+    }
+    if (record) record = l !== '';
+    else if (l) keep.push(l);
   }
   const s = keep.join(' | ');
   return s.length > 600 ? `...${s.slice(-597)}` : s;
@@ -554,11 +570,17 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
   return { listed: rows.length > 0, there: rows.some((l) => l.startsWith(`"\\${name.toLowerCase()}",`)) };
 }
 
-/** Whether a task's XML definition names `dir` (the installer's action is `cmd.exe /c cd /d "<dir>" && run.cmd`). */
+/**
+ * Whether a task's XML definition holds the installer's action for `dir`: `cd /d "<dir>" && run.cmd`, its quotes kept or
+ * dropped (Windows PowerShell 5.1 drops them, w7772), any case and slash. Only that action: a folder that merely starts
+ * with `dir` ("<dir> - Copy", "<dir> old", "<dir>-old") is a person's, not this install's (review of #1890).
+ */
 export function namesFolder(xml: string, dir: string): boolean {
   const norm = (x: string) => x.replace(/\//g, '\\').toLowerCase();
   const d = norm(dir).replace(/\\$/, '');
-  return d.length > 3 && new RegExp(`${d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\\\)?(&quot;|"|\\s|$)`).test(norm(xml));
+  const esc = d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const q = '(&quot;|")?';
+  return d.length > 3 && new RegExp(`cd\\s+\\\\d\\s+${q}${esc}(\\\\)?${q}\\s+(&amp;&amp;|&&)\\s*run\\.cmd`).test(norm(xml));
 }
 
 /** Whether `p` is `dir` or inside it, compared as Windows paths (either slash, any case). */
@@ -813,8 +835,11 @@ export class RunnerAdopt {
     let started = false;
     // The task goes first, so nothing starts the folder while it is removed; each step answers for itself, and what one
     // could not remove is named, since a second ask is refused while either is there (review of #1839).
-    const undo = async (text: string): Promise<AdoptResult> => {
+    // taskStays: a task of that name was there before the installer ran and is left as it is, so a new ask is refused
+    // while it is there (review of #1890)
+    const undo = async (text: string, taskStays = false): Promise<AdoptResult> => {
       const left: string[] = [];
+      let unsure = false; // a task in left that may be a person's
       // A task of this name that is not this install's (a person's, w7772) is kept and named apart from what the
       // clean-up left, so the answer never tells anyone to remove it (review of #1890).
       let kept = '';
@@ -824,10 +849,15 @@ export class RunnerAdopt {
         // that is not this install's (made by hand meanwhile) is never deleted: only one whose action names the target.
         try {
           const t = taskListed((await d.task('list', name)).out, name);
-          if (!t.listed) left.push(`perhaps a task ${name} (the tasks could not be listed: delete it only if its action names ${target}, since it may be a person's)`);
-          else if (t.there) {
+          if (!t.listed) {
+            left.push(`perhaps a task ${name} (the tasks could not be listed)`);
+            unsure = true;
+          } else if (t.there) {
             const xml = await d.task('xml', name);
-            if (xml.code !== 0) left.push(`a task ${name} whose action could not be read (schtasks exit ${xml.code}), so it was not deleted: delete it only if its action names ${target}, since it may be a person's`);
+            if (xml.code !== 0) {
+              left.push(`a task ${name} whose action could not be read (schtasks exit ${xml.code}), so it was not deleted`);
+              unsure = true;
+            }
             else if (!namesFolder(xml.out, target))
               kept = `; a task ${name} that does not name ${target} was kept (not this install's, so not deleted: leave it to whoever made it; a new ask is refused while it is there)`;
             else {
@@ -837,7 +867,8 @@ export class RunnerAdopt {
             }
           }
         } catch (e) {
-          left.push(`perhaps a task ${name} (${(e as Error).message.slice(0, 200)}: delete it only if its action names ${target}, since it may be a person's)`);
+          left.push(`perhaps a task ${name} (${(e as Error).message.slice(0, 200)})`);
+          unsure = true;
         }
       }
       try {
@@ -845,8 +876,10 @@ export class RunnerAdopt {
       } catch (e) {
         left.push(`${target} (${(e as Error).message.slice(0, 200)})`);
       }
-      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}${kept}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again; the registration stays in ${source}` };
-      return { ok: false, state: 'failed', text: `${text}${kept}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}${kept ? '' : ', so it can be asked again'}` };
+      const care = unsure ? ` (a task only if its action names ${target}, since it may be a person's)` : '';
+      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}${kept}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again${care}; the registration stays in ${source}` };
+      const again = kept ? '' : taskStays ? `; a new ask is refused while the task ${name} is there` : ', so it can be asked again';
+      return { ok: false, state: 'failed', text: `${text}${kept}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}${again}` };
     };
     try {
       for (const [file, bytes] of reg.files) fs.writeFileSync(path.join(target, file), bytes, { flag: 'wx' });
@@ -871,7 +904,7 @@ export class RunnerAdopt {
       const again = await d.task('list', name);
       const t2 = taskListed(again.out, name);
       if (again.code !== 0 || !t2.listed) return { result: await undo(`the scheduled tasks could not be listed again before the installer (schtasks exit ${again.code})`) };
-      if (t2.there) return { result: await undo(`a scheduled task ${name} appeared while the registration was copied; it was left as it is`) };
+      if (t2.there) return { result: await undo(`a scheduled task ${name} appeared while the registration was copied; it was left as it is`, true) };
       taskMade = true; // from here the installer may make the task; the undo deletes it only if its action names the target
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
       const tail = installerTail(ran.out);

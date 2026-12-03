@@ -87,7 +87,8 @@ test('ADOPT_SCRIPT pins the installer that has FFU_RUNNER_NO_REPLACE_TASK, commi
 
 test('installerTail keeps the message of a Windows PowerShell 5.1 throw and drops its position record, at any width (w7772)', () => {
   // As PowerShell 5.1 printed it on GitHub's Windows runner at width 120 (Windows tests run 47033630596, shard 2: the
-  // message's last two lines and the error id's continuation lines are copied from its log; the first lines inferred).
+  // message's last two lines and the error id's continuation lines are copied from its log; its first line as run
+  // 47035263896 printed it, where runnerAdoptWin.test.ts logs the whole stderr).
   const n = 'ff-adopt-noreplace-6888';
   const ps = [
     `schtasks /create ${n} failed (1), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; `,
@@ -112,6 +113,15 @@ test('installerTail keeps the message of a Windows PowerShell 5.1 throw and drop
   // the same message wrapped at 80: only the record's lines go, whatever their number
   const at80 = msg.match(/.{1,80}(\s|$)/g)!;
   assert.equal(flat(installerTail(`\n${[...at80, ps[3], ps[4], '    + FullyQualifiedErrorId : x', '   y', '', 'after'].join('\n')}`)), `${msg} after`);
+  // at 60 the "At" line wraps too, mid-word: the record still goes whole
+  const at60 = msg.match(/.{1,60}(\s|$)/g)!;
+  const atLine = ps[3].match(/.{1,60}/g)!;
+  assert.ok(atLine.length > 1);
+  const w60 = installerTail(`\n${[...at60, ...atLine, '+ ... f ($code) { throw "schtasks /create $task failed ($co', 'de), so nothing ...', '+                 ~~~~', '    + CategoryInfo : x', '', 'after'].join('\n')}`);
+  assert.equal(flat(w60), `${msg} after`);
+  // a message line that starts with "At " but is no record is kept
+  assert.equal(installerTail('At the end\nmore'), 'At the end | more');
+  assert.equal(installerTail('At x:1\nchar:2\nnext'), 'At x:1 | char:2 | next');
   // output with no record is kept as it is, its last 600 characters
   assert.equal(installerTail('a\nb\n\nc'), 'a | b | c');
   const long = installerTail(Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n'));
@@ -608,7 +618,7 @@ test('the undo deletes only a task that is there and names the target, before th
     { o: { scriptCode: 2, taskMadeByScript: false }, del: false, text: /was removed, and the registration stays/ },
     { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /a task .* does not name .*was kept \(not this install's, so not deleted: leave it to whoever made it.*; \S+ was removed, and the registration stays in \S+$/ },
     // its action could not be read: kept, and the answer says to delete it only if it names the target
-    { o: { scriptCode: 1, xmlCode: 1 }, del: false, text: /the clean-up left a task \S+ whose action could not be read \(schtasks exit 1\), so it was not deleted: delete it only if its action names .*since it may be a person's/ },
+    { o: { scriptCode: 1, xmlCode: 1 }, del: false, text: /the clean-up left a task \S+ whose action could not be read \(schtasks exit 1\), so it was not deleted: remove it by hand before asking again \(a task only if its action names \S+, since it may be a person's\); the registration stays in \S+$/ },
     { o: { scriptCode: 1, taskFolder: 'X' }, del: false, text: /not this install's/ },
     // w7772: a person made the task after the last listing; the installer (FFU_RUNNER_NO_REPLACE_TASK) kept it and stopped
     {
@@ -635,12 +645,24 @@ test('the undo deletes only a task that is there and names the target, before th
   }
 });
 
-test('namesFolder finds the folder in a task action, any case and slash, and not a longer folder', () => {
+test('namesFolder finds the installer action for the folder, any case and slash, quoted or not, and no other folder', () => {
+  const dir = 'V:\\ffw\\ffu-runners\\ffu-x';
   const xml = '<Arguments>--headless cmd.exe /c cd /d &quot;V:\\ffw\\ffu-runners\\ffu-x&quot; &amp;&amp; run.cmd</Arguments>';
   assert.equal(namesFolder(xml, 'v:/ffw/ffu-runners/ffu-x'), true);
   assert.equal(namesFolder(xml, 'V:\\ffw\\ffu-runners\\ffu'), false);
-  assert.equal(namesFolder(xml.replace('ffu-x&quot;', 'ffu-x-old&quot;'), 'V:\\ffw\\ffu-runners\\ffu-x'), false);
+  assert.equal(namesFolder(xml.replace('ffu-x&quot;', 'ffu-x-old&quot;'), dir), false);
   assert.equal(namesFolder('', 'V:\\'), false);
+  // as Windows PowerShell 5.1's installer stores it (quotes dropped), and with plain quotes or a trailing slash
+  const bare = `<Arguments>--headless cmd.exe /c cd /d ${dir} &amp;&amp; run.cmd</Arguments>`;
+  assert.equal(namesFolder(bare, dir), true);
+  assert.equal(namesFolder(`cd /d "${dir}\\" && run.cmd`, dir), true);
+  // a person's copy whose name starts with the folder's (review of #1890), quoted or not
+  for (const other of [`${dir} - Copy`, `${dir} old`, `${dir}-old`, `${dir}\\sub`]) {
+    assert.equal(namesFolder(xml.replace(`${dir}&quot;`, `${other}&quot;`), dir), false, other);
+    assert.equal(namesFolder(bare.replace(`${dir} `, `${other} `), dir), false, other);
+  }
+  // the folder anywhere but in the installer's action
+  assert.equal(namesFolder(`<Arguments>cmd /c echo ${dir} &amp;&amp; run.cmd</Arguments>`, dir), false);
 });
 
 test('a clean-up that cannot remove the folder still deletes the task first and names what it left', { skip: process.getuid?.() === 0 }, async () => {
@@ -682,7 +704,8 @@ test('w7705 F3: a task that appears before the installer runs stops it, and the 
     const { d, calls } = fakeDeps(root, { taskAppearsAt: 1, taskFolder: 'V:\\hand\\ffu-lothlaptop-1' });
     const r = await new RunnerAdopt(d).adopt(NAME, 'w');
     assert.equal(r.state, 'failed', r.text);
-    assert.match(r.text, /appeared while the registration was copied/);
+    assert.match(r.text, /appeared while the registration was copied.*; a new ask is refused while the task \S+ is there$/);
+    assert.doesNotMatch(r.text, /asked again/);
     const acts = calls.filter((c) => !c.startsWith('log'));
     assert.deepEqual(acts, [`task list ${NAME}`, 'fetch -', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`], 'no installer, no xml look, no delete');
     assert.equal(fs.existsSync(target), false);
