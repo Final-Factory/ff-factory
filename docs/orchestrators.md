@@ -1702,8 +1702,13 @@ worker: one extra wake, never a later one (review 11). A queued job that an owne
 cancel). Jobs that cannot be read, more than ten cancelled runs, and a check read with no times count as `ranLong` too, and so
 does a check on the per-PR check list (`checksState`) that took 5 minutes or more from its start to its cancel: that list
 shows no runner, so if its start is when it was queued, an owner's clear-out of a long-queued check wakes its worker once:
-the hold errs to waking. A job with a time limit under 5 minutes is held like an owner's cancel. A request holds one hold's record at a time, so a request waiting on CI in two repos that each have a hold is
-held by the first only: a cancel in the other repo wakes its worker with the plain "cancelled, not failed" note.
+the hold errs to waking. A job with a time limit under 5 minutes is held like an owner's cancel. A request holds one hold's record at a time, and a hold takes a worker's CI waits only when all of them are in its
+repo. A pair run whose legs wait in two held repos is held by the first only: a cancel in the other repo wakes its
+worker with the plain "cancelled, not failed" note. One worker whose cancelled CI is in two repos is held by neither:
+it is woken, told of the hold, and told to block on the hold's pull requests merging instead of its CI, then re-run once
+(`crossHoldNote`; told to block on its CI again, it would be woken at every cancel: review 13).
+Two held requests waiting on the same pull request's CI are given back a minute apart, so if no re-run starts, both
+workers are woken to re-run it (without a hold only one is, w5845): one extra wake and a duplicate re-run (review 13).
 
 The code is in server/ciHold.ts; `Orchestrators.ciHold`, `applyCiHold`, `ciHoldsPass` (run at the start of each
 blocker-watch look), `ciHoldRelease` (a held wait whose own verdict would wake its worker) and `ciHoldCatch` (a cancel in

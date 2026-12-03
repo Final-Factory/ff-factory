@@ -106,6 +106,15 @@ export function heldNote(h: CiHold): string {
   return ` Its runs were cancelled, not failed, and on purpose (if its log says a job hit its time limit, it hung: that is yours to fix): ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears and then gives it back.`;
 }
 
+/**
+ * Review 13: the hint for a worker whose cancelled CI is in more than one repository. One hold's record takes a worker's
+ * CI waits only when all of them are in its repo, so blocking on its CI again would wake it at the next cancel, again and
+ * again: it waits for the hold's pull requests instead, then re-runs once.
+ */
+export function crossHoldNote(h: CiHold): string {
+  return ` Its runs were cancelled, not failed, and on purpose (if its log says a job hit its time limit, it hung: that is yours to fix): ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now. Your cancelled CI is in more than one repository, so no hold can park it: block on ${holdRefs(h).join(', ')} merging instead (blocked_on prs), then re-run its cancelled runs once and block on its CI again.`;
+}
+
 /** The hint the worker on one of a hold's own PRs gets when its runs were cancelled: its CI is the one going first. */
 export function ownHoldNote(h: CiHold): string {
   return ` Its runs were cancelled, not failed. ${h.by} holds PR CI on ${h.repo} so that ${prList(h.prs)} go first (${h.id}), and this pull request is one of them: re-run its cancelled runs now (gh run list --commit <head>, then gh run rerun <run>; if its log says a job hit its time limit, it hung, and that is yours to fix) and block on its CI again.`;

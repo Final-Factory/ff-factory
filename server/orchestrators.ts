@@ -72,7 +72,7 @@ import { minPriorityText } from '../shared/capacity.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
-import { afterHoldText, cancelledNote, cancelledRefs, heldNote, numOfRef, ownHoldNote, repoOfRef, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, numOfRef, ownHoldNote, repoOfRef, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -5731,7 +5731,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const ref of refs) {
       const h = this.activeCiHold(repoOfRef(ref));
       const n = numOfRef(ref);
-      const note = !h ? undefined : w.id === holderOf(h) || (n !== undefined && h.prs.includes(n)) ? ownHoldNote(h) : !w.ciHeld || w.ciHeld.hold === h.id ? heldNote(h) : undefined;
+      // Review 13: cancels in two repos cannot be held by one hold's record: "block on its CI again" would wake it again.
+      const cross = refs.some((r) => repoOfRef(r) !== h?.repo);
+      const note = !h ? undefined : w.id === holderOf(h) || (n !== undefined && h.prs.includes(n)) ? ownHoldNote(h) : cross ? crossHoldNote(h) : !w.ciHeld || w.ciHeld.hold === h.id ? heldNote(h) : undefined;
       if (!note) {
         plain.push(ref);
         continue;
