@@ -49,11 +49,12 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data, ed
     '/w/test-history/slot2',
     '/w/home/workers/slot2',
     '/w/home/editors/slot2',
+    '/w/ffu-sandboxes/build-gate/claims/slot2',
   ].map((p) => path.resolve(p)));
   // Folders elsewhere than the root's defaults follow the config.
   assert.deepEqual(
     slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }),
-    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1', '/w/home/workers/s1', '/w/home/editors/s1'].map((p) => path.resolve(p)),
+    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1', '/w/home/workers/s1', '/w/home/editors/s1', '/w/ffu-sandboxes/build-gate/claims/s1'].map((p) => path.resolve(p)),
   );
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });

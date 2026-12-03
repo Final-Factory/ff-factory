@@ -18,6 +18,7 @@
  */
 import path from 'node:path';
 import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
+import { buildGateClaimsDir } from './buildGate.ts';
 import { sessionTempDir } from '../server/cleanup.ts';
 import { editorHomeDir, EDITOR_HOMES_CHILD } from './editorHome.ts';
 import { isLightId, LIGHT_DIR } from './lightFolders.ts';
@@ -109,6 +110,10 @@ export const NIGHTLY_HISTORY_CHILD = 'nightly-history';
  * the game repo) only with `nightly`: the night runs in the slot of a worker whose session works a nightly-run request, and
  * another slot's run takes a folder of its own (FF_NIGHTLY_HISTORY) rather than the night's lab lock (w1461). The fixtures a
  * worker fetches the daemon places there itself (labFixtures.ts installFixture), so no other slot needs the folder.
+ *
+ * w5616: and, always, the slot's own claims folder of the ffu build gate, `ffu-sandboxes/build-gate/claims/<slot>`
+ * (buildGate.ts): its ffu builds' gate (ffu #1572) keeps its claims there and opens the gate's lock files read-only, so
+ * nothing else of `build-gate` is in the set. buildGate.ts ensureBuildGateFiles makes the folder and the lock files.
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
   if (!SLOT_WRITE_ID.test(i.sandbox) || i.sandbox === LIGHT_DIR) return [];
@@ -120,6 +125,7 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const history = testHistorySlotDir(root, i.sandbox);
   const home = workerHomeDir(root, i.sandbox);
   const editorHome = editorHomeDir(root, i.sandbox);
+  const gateClaims = buildGateClaimsDir(root, i.sandbox);
   const sandboxes = path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes'));
   const own = isLightId(i.sandbox) ? path.join(sandboxes, LIGHT_DIR, i.sandbox) : path.join(sandboxes, i.sandbox);
   return [
@@ -131,6 +137,7 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
     ...(history ? [history] : []),
     ...(home ? [home] : []),
     ...(editorHome ? [editorHome] : []),
+    ...(gateClaims ? [gateClaims] : []),
     ...mailboxes,
     ...(i.nightly ? [path.join(root, NIGHTLY_HISTORY_CHILD)] : []),
   ];
