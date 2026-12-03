@@ -11,7 +11,7 @@
 import { spawn } from 'node:child_process';
 import { systemTempEnv } from './daemonTemp.ts';
 import { fencedEditorEnv } from './editorEnv.ts';
-import { exeReadsGameDataDir, playerHomeEnv, preparePlayerHome, sandboxGameDataEnv } from './gameData.ts';
+import { exeReadsGameDataDir, playerHomeEnv, playerTempEnv, preparePlayerHome, preparePlayerTemp, sandboxGameDataEnv } from './gameData.ts';
 import { fencedPlayer, playerWritable, type PlayerFence } from './playerFence.ts';
 import { PLAYER_DISPLAY_ENV, type BrokerLaunch } from './playersBroker.ts';
 import { FENCED_LAUNCH_SCRIPT } from './unity.ts';
@@ -20,11 +20,14 @@ import { run } from '../server/proc.ts';
 /** The variables every player needs to start at all, kept from the daemon's own environment. */
 const BASICS = ['HOME', 'PATH', 'USER', 'USERPROFILE', 'SystemRoot', 'SYSTEMROOT', 'windir', 'ComSpec', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE'];
 
-/** The broker player's environment (no credential: fencedEditorEnv drops anything that looks like one). */
+/**
+ * The broker player's environment (no credential: fencedEditorEnv drops anything that looks like one). On Windows its TEMP
+ * and TMP are `<FF_PLAYER_HOME>/temp` (w7894: the Low player cannot write the user's own temp).
+ */
 export function brokerPlayerEnv(base: NodeJS.ProcessEnv, l: BrokerLaunch, reads: boolean | undefined, platform: NodeJS.Platform = process.platform): Record<string, string> {
   const pick = (names: string[]) => Object.fromEntries(names.filter((n) => typeof base[n] === 'string').map((n) => [n, base[n] as string]));
   const home = playerHomeEnv(base, reads, platform);
-  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), home, { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1' }).env;
+  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1' }).env;
 }
 
 export interface BrokerLauncherDeps {
@@ -57,6 +60,7 @@ export function brokerLauncher(d: BrokerLauncherDeps): (l: BrokerLaunch) => Prom
   return async (l) => {
     const env = brokerPlayerEnv(base, l, exeReadsGameDataDir(l.exe), platform);
     preparePlayerHome(playerHomeEnv(base, exeReadsGameDataDir(l.exe), platform));
+    preparePlayerTemp(playerTempEnv(base, platform));
     if (platform === 'win32') {
       const node = d.lowNode?.();
       if (!node) return { refused: "no Low node copy to start it with; a worker's build is never started at the daemon's Medium integrity" };

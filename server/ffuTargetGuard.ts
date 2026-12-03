@@ -8,7 +8,9 @@
  *
  * The guard refuses a command that points cargo at a folder in the worker's temp folder (`CARGO_TARGET_DIR=...` as an
  * assignment, an export or PowerShell's `$env:CARGO_TARGET_DIR = ...`, or `--target-dir ...`) while the worker's session
- * holds a slot in `<install>/ffu-sandboxes/slots.json`. A worker with no slot (all were held) still builds in its temp folder.
+ * holds a slot in `<install>/ffu-sandboxes/slots.json`. A worker with no slot is not judged here: w5920's
+ * fence (server/ffuSlotBuildGuard.ts) refuses its cargo build of ffu outside the slots, whatever its target, and leaves a
+ * temp target for another Rust project alone (review w7889 found a target check guessing "ffu" from letters).
  */
 import path from 'node:path';
 import { expandVars } from './guard.ts';
