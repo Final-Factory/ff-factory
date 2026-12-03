@@ -499,9 +499,33 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
       const mc = await installMachineConfig(o, id, { l });
       return { mc, j: daemonJson(o, l, id, undefined) };
     };
-    const warn = await run({ workerFence: 'on' });
+    // A fenced Windows worker's own Low-labelled temp folder holds the file (lowHere): it is not trusted, so the way back is
+    // not recorded in it (w7795 review 1), and a turn-on writes no enforce (w7780 review F3); the next update tries again.
+    const low = P === 'win32' && !process.env.CI && /Low or Untrusted/.test((await machineConfigOwnerProblem(file, { platform: P })) ?? '');
+    const warn = await run({ workerFence: 'on', machineStandard: 'warn' });
     assert.equal(warn.mc.converge.mode, 'warn');
     assert.equal(warn.j.sandboxIdleStopMinutes, undefined, 'warn only reports');
+    if (low) {
+      assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { daemon: Record<string, unknown> }).daemon.machineStandard, undefined, 'an untrusted file is not written');
+    } else {
+      // w7788 review 2: a run that ends on warn records its way back in the file, so a plain fresh install after it stays warn.
+      assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { daemon: Record<string, unknown> }).daemon.machineStandard, 'warn');
+      const plainAfterWarn = await run({ workerFence: 'on' });
+      assert.equal(plainAfterWarn.mc.converge.mode, 'warn');
+      assert.equal(plainAfterWarn.j.machineStandard, 'warn', 'the new daemon.json carries the way back');
+    }
+    // w7745: a plain install heals, so it turns enforce on; a fresh install has nothing of its own to keep, so that is the
+    // w7001 rebuild from the file this machine has, never the w7003 turn-on that overwrote it (w7785 review 1).
+    const healed = await run({ workerFence: 'on', machineStandard: 'heal' });
+    if (low) {
+      assert.match(healed.mc.converge.held ?? '', /Low or Untrusted/);
+      assert.equal(healed.j.machineConfig, undefined, 'a held turn-on writes no enforce');
+    } else {
+      assert.equal(healed.mc.converge.mode, 'enforce');
+      assert.equal(healed.j.machineConfig, 'enforce');
+      assert.equal(healed.mc.converge.adopted, undefined, 'not the turn-on: the file is not overwritten');
+      assert.equal(healed.j.sandboxIdleStopMinutes, 7, 'the fresh install is rebuilt from the file');
+    }
     const unfenced = await run({ machineConfig: 'enforce' });
     assert.match(unfenced.mc.converge.held ?? '', /fence is off/);
     assert.equal(unfenced.j.sandboxIdleStopMinutes, undefined);
@@ -700,3 +724,24 @@ $f.Close()
 $f = [IO.File]::Open($File, 'Open', 'Read', 'ReadWrite'); $after = [CT]::Get($f); $f.Close()
 "fs $([IO.DriveInfo]::new([IO.Path]::GetPathRoot($File)).DriveFormat) reset $($after.Change -eq $before.Change -and $after.LastWrite -eq $before.LastWrite)"
 `;
+
+test('w7745 (w7795 review 2, w7800 review 3): an install\'s own --machine-config enforce over no enforce before empties a stale portal section, fresh or reinstalled', async () => {
+  const dir = tmp('install-refill');
+  try {
+    const file = installOpts(dir).machineConfigFile!;
+    const l = layoutOf(path.join(dir, 'root'));
+    const portalOf = () => (JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig).portal;
+    for (const carry of [undefined, { machineConfig: 'warn' }]) {
+      ownFile(file, { ...config({ sandboxIdleStopMinutes: 7 }), portal: { diskWarnGB: 15, diskCriticalGB: 10 } });
+      const low = P === 'win32' && !process.env.CI && /Low or Untrusted/.test((await machineConfigOwnerProblem(file, { platform: P })) ?? '');
+      const mc = await installMachineConfig(installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', ...(carry ? { carry } : {}) }), 'm5', { l });
+      if (low) assert.match(mc.converge.held ?? '', /Low or Untrusted/);
+      else {
+        assert.equal(mc.converge.mode, 'enforce', JSON.stringify(carry));
+        assert.deepEqual(portalOf(), {}, `emptied before the daemon restarts (${carry ? 'reinstall' : 'fresh'})`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

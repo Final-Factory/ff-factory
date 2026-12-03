@@ -17,7 +17,8 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { healKeep } from '../shared/machineStandard.ts';
+import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1274,6 +1275,39 @@ test('w7344: worker update --worker-ssh writes workerSsh to daemon.json on every
   assert.equal(workerSshFlag(undefined), undefined);
   for (const m of ['off', 'refuse']) assert.equal(workerSshFlag(m), m);
   for (const bad of ['on', 'REFUSE', '']) assert.throws(() => workerSshFlag(bad), /--worker-ssh is off or refuse/);
+});
+
+test('w7745: worker update --runner-place and --integrity-lock-game-data write their daemon.json keys on every OS, false too; unset carries them; healKeep remembers a lowering', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-rplace-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { runnerPlace?: 'warn' | 'move' | 'off'; workerIntegrityLockGameData?: boolean }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const none = written(BEAST_CONFIG, {});
+  assert.equal('runnerPlace' in none || 'workerIntegrityLockGameData' in none, false, 'no key unless asked');
+  for (const p of ['win32', 'linux', 'darwin'] as const) {
+    for (const m of ['warn', 'move', 'off'] as const) assert.equal(written(BEAST_CONFIG, { runnerPlace: m }, p).runnerPlace, m, `${p} ${m}`);
+    for (const b of [true, false]) assert.equal(written(BEAST_CONFIG, { workerIntegrityLockGameData: b }, p).workerIntegrityLockGameData, b, `${p} ${b}`);
+  }
+  const had = { ...BEAST_CONFIG, runnerPlace: 'move', workerIntegrityLockGameData: true };
+  assert.equal(written(had, {}).runnerPlace, 'move', 'unset carries it');
+  assert.equal(written(had, {}).workerIntegrityLockGameData, true, 'unset carries it');
+  assert.equal(written(had, { runnerPlace: 'off', workerIntegrityLockGameData: false }).runnerPlace, 'off');
+  assert.equal(written(had, { runnerPlace: 'off', workerIntegrityLockGameData: false }).workerIntegrityLockGameData, false, 'the way back replaces it');
+  // The flags object the update takes carries daemon.json's own key names, so healKeep (shared/machineStandard.ts) sees them.
+  assert.deepEqual(healKeep({}, { runnerPlace: 'warn', workerIntegrityLockGameData: false }), ['runnerPlace', 'workerIntegrityLockGameData']);
+  assert.deepEqual(healKeep({ machineStandardKeep: ['runnerPlace', 'workerIntegrityLockGameData'] }, { runnerPlace: 'move', workerIntegrityLockGameData: true }), [], 'the standard value gives it back');
+  assert.deepEqual(healExplicit({ runnerPlace: 'off', workerIntegrityLockGameData: false }), ['runnerPlace', 'workerIntegrityLockGameData']);
+  const cfg = { a: 1 };
+  assert.equal(applyRunnerPlace(cfg, undefined), cfg, 'unset: the very config');
+  assert.equal(applyWorkerIntegrityLockGameData(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyRunnerPlace(cfg, 'move'), { a: 1, runnerPlace: 'move' });
+  assert.deepEqual(applyWorkerIntegrityLockGameData(cfg, false), { a: 1, workerIntegrityLockGameData: false });
+  assert.equal(runnerPlaceFlag(undefined), undefined);
+  for (const m of ['warn', 'move', 'off']) assert.equal(runnerPlaceFlag(m), m);
+  for (const bad of ['on', 'MOVE', '']) assert.throws(() => runnerPlaceFlag(bad), /--runner-place is warn, move or off/);
+  assert.equal(integrityLockGameDataFlag(undefined), undefined);
+  assert.equal(integrityLockGameDataFlag('on'), true);
+  assert.equal(integrityLockGameDataFlag('off'), false);
+  for (const bad of ['true', 'ON', '']) assert.throws(() => integrityLockGameDataFlag(bad), /--integrity-lock-game-data is on or off/);
 });
   assert.equal(runnerEnvHealFlag(undefined), undefined);
   for (const m of ['off', 'warn', 'enforce']) assert.equal(runnerEnvHealFlag(m), m);

@@ -123,6 +123,13 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w6163: runner priority, off, warn or enforce from the wire; anything else is dropped.
   for (const m of ['off', 'warn', 'enforce'] as const) assert.deepEqual(updateFlagsOf('/src', { runnerPriority: m }), { source: '/src', runnerPriority: m });
   assert.deepEqual(updateFlagsOf('/src', { runnerPriority: 'on' as never }), { source: '/src' });
+  // w7745: runner place, warn, move or off from the wire; anything else is dropped.
+  for (const m of ['warn', 'move', 'off'] as const) assert.deepEqual(updateFlagsOf('/src', { runnerPlace: m }), { source: '/src', runnerPlace: m });
+  assert.deepEqual(updateFlagsOf('/src', { runnerPlace: 'on' as never }), { source: '/src' });
+  // w7745: the integrity lock's on and off from the wire become daemon.json's boolean, off as false (a lowering, not an unset flag); anything else is dropped.
+  assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'on' }), { source: '/src', workerIntegrityLockGameData: true });
+  assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'off' }), { source: '/src', workerIntegrityLockGameData: false });
+  assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'warn' as never }), { source: '/src' });
   // w6305: host restage, warn or on from the wire; anything else is dropped.
   for (const m of ['warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { hostRestage: m }), { source: '/src', hostRestage: m });
   assert.deepEqual(updateFlagsOf('/src', { hostRestage: 'off' as never }), { source: '/src' });

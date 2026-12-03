@@ -94,32 +94,48 @@ export function decideStoreLock(i: StoreLockInput): StoreLockDecision {
   if (!gitDir) blockers.push(`no git folder found at ${i.repoPath}`);
   const p = i.platform ?? process.platform;
   if (p !== 'win32' && p !== 'darwin' && p !== 'linux') blockers.push(`no fence on ${p}`);
-  const worktrees: string[] = [];
-  if (gitDir) {
-    const wt = path.join(gitDir, 'worktrees');
-    let names: string[] = [];
-    try {
-      names = exists(wt) ? readDir(wt) : [];
-    } catch {
-      names = [];
-    }
-    for (const n of names) {
-      let target = '';
-      try {
-        target = readFile(path.join(wt, n, 'gitdir')).trim();
-      } catch {
-        continue;
-      }
-      // gitdir names `<worktree>/.git`; a worktree whose folder is gone is git's to prune, not a reason to stay open.
-      if (target && exists(path.dirname(target))) worktrees.push(path.dirname(target));
-    }
-  }
+  const worktrees = gitDir ? worktreesOf(gitDir, { exists, readDir, readFile }) : [];
   if (worktrees.length) blockers.push(`${worktrees.length} worktree${worktrees.length === 1 ? '' : 's'} of the main clone still there (${worktrees.slice(0, 6).map((w) => path.basename(w)).join(', ')}${worktrees.length > 6 ? ', …' : ''}): with slot_repos all, idle ones become slot repos within minutes`);
   const notSlot = i.sandboxes.filter((s) => exists(s.path) && !i.isSlotRepo(s.path) && !worktrees.some((w) => same(w, s.path)));
   if (notSlot.length) blockers.push(`sandbox${notSlot.length === 1 ? '' : 'es'} ${notSlot.map((s) => s.id).join(', ')} not a slot repo`);
   if (setting === 'warn') return { setting, locked: false, watch: !!gitDir, ...(gitDir ? { gitDir } : {}), blockers };
   const locked = blockers.length === 0;
   return { setting, locked, watch: !locked && !!gitDir, ...(gitDir ? { gitDir } : {}), blockers };
+}
+
+/**
+ * The worktrees of the main clone whose folders are still there (git's gitdir file in each <git>/worktrees/<name>): what
+ * keeps the store lock off, and what the w7745 heal waits on before it turns storeLock and runnerPlace on.
+ */
+export function worktreesOf(gitDir: string, io: { exists?: (p: string) => boolean; readDir?: (p: string) => string[]; readFile?: (p: string) => string } = {}): string[] {
+  const exists = io.exists ?? fs.existsSync;
+  const readDir = io.readDir ?? ((p: string) => fs.readdirSync(p));
+  const readFile = io.readFile ?? ((p: string) => fs.readFileSync(p, 'utf8'));
+  const wt = path.join(gitDir, 'worktrees');
+  let names: string[] = [];
+  try {
+    names = exists(wt) ? readDir(wt) : [];
+  } catch {
+    names = [];
+  }
+  const out: string[] = [];
+  for (const n of names) {
+    let target = '';
+    try {
+      target = readFile(path.join(wt, n, 'gitdir')).trim();
+    } catch {
+      continue;
+    }
+    // gitdir names `<worktree>/.git`; a worktree whose folder is gone is git's to prune, not a reason to stay open.
+    if (target && exists(path.dirname(target))) out.push(path.dirname(target));
+  }
+  return out;
+}
+
+/** The worktrees of the main clone at `repo` (none when it has no git folder yet, as on a fresh install). */
+export function mainCloneWorktrees(repo: string): string[] {
+  const gitDir = storeGitFolder(repo);
+  return gitDir ? worktreesOf(gitDir) : [];
 }
 
 /** The log line for a decision. */
