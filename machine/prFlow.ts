@@ -483,8 +483,13 @@ export function push(d: PrDeps, o: Opts): number {
     }
   }
   // git merge-tree --write-tree (git 2.38+) answers 0 for a clean merge and 1 for a conflict and touches nothing; any
-  // other answer (an older git) merges as before.
-  const clean = o.mergeBase === 'conflict' && git(d, ['merge-tree', '--write-tree', '--quiet', 'HEAD', `origin/${base}`]).code === 0;
+  // other answer (an older git) merges as before, and says so. No --quiet: it came in git 2.50, and 2.45 and 2.48 answer
+  // 129 "unknown option" to it (measured, w7951), so every push would merge again.
+  const tree = o.mergeBase === 'conflict' ? git(d, ['merge-tree', '--write-tree', 'HEAD', `origin/${base}`]) : null;
+  const clean = tree?.code === 0;
+  if (tree && tree.code !== 0 && tree.code !== 1) {
+    d.write(`ff-pr: git merge-tree --write-tree answered ${tree.code} (a git older than 2.38?), so origin/${base} is merged in as before\n`);
+  }
   if (clean) d.write(`ff-pr: origin/${base} merges cleanly, so it is not merged in (w7947: the PR's CI tests the merge with ${base}; --merge-base when the branch needs its new code)\n`);
   if (o.mergeBase === 'always' || (o.mergeBase === 'conflict' && !clean)) {
     const m = git(d, ['merge', '--no-edit', `origin/${base}`]);

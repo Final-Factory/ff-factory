@@ -145,12 +145,12 @@ export function clashLine(c: FfuClash): string {
 
 /** What the starting row's worker is told (w5197): the files it shares, with whom, and how to land beside them. */
 export function sharedFilesNote(id: string, clashes: readonly FfuClash[]): string {
-  return `\n\n[ffu files shared with work in flight (w5197)] ${id} may edit files other ffu work in flight edits: ${clashes.map(clashLine).join('; ')}. Nothing waits on it: merge origin/main into your branch only when it conflicts (\`ff-pr push\` checks and does; w7947), and if the other pull request merges first, yours resolves the conflicts. Keep to the parts of those files your work needs.`;
+  return `\n\n[ffu files shared with work in flight (w5197)] ${id} may edit files other ffu work in flight edits: ${clashes.map(clashLine).join('; ')}. Nothing waits on it: merge origin/main into your branch only when it conflicts (\`ff-pr push\` checks and does), and if the other pull request merges first, yours resolves the conflicts. Keep to the parts of those files your work needs.`;
 }
 
 /** What the worker of a request `starting` shares files with is told (w5197). */
 export function peerFilesNote(starting: string, files: readonly string[]): string {
-  return `[ffu files shared with work in flight (w5197)] ${starting} just started on ffu work that may edit files yours edits too: ${files.join(', ')}. Nothing waits on it: merge origin/main into your branch only when it conflicts (\`ff-pr push\` checks and does; w7947), and if ${starting}'s pull request merges first, yours resolves the conflicts.`;
+  return `[ffu files shared with work in flight (w5197)] ${starting} just started on ffu work that may edit files yours edits too: ${files.join(', ')}. Nothing waits on it: merge origin/main into your branch only when it conflicts (\`ff-pr push\` checks and does), and if ${starting}'s pull request merges first, yours resolves the conflicts.`;
 }
 
 type Run = (cmd: string, args: string[], opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => Promise<{ code: number | null; stdout: string; stderr: string }>;

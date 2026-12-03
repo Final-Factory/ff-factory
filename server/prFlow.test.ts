@@ -85,7 +85,7 @@ test('push: leaves a base that merges cleanly out (w7947), pushes, finds the ope
   const d = fake({ ...base, 'gh pr view': ok(pr()) });
   assert.equal(prMain(['push'], d), 0);
   assert.ok(d.ran.includes('git fetch -q origin main'), d.ran.join('\n'));
-  assert.ok(d.ran.includes('git merge-tree --write-tree --quiet HEAD origin/main'), d.ran.join('\n'));
+  assert.ok(d.ran.includes('git merge-tree --write-tree HEAD origin/main'), d.ran.join('\n'));
   assert.ok(!d.ran.some((l) => l.startsWith('git merge --no-edit')), d.ran.join('\n'));
   assert.match(d.said, /merges cleanly, so it is not merged in/);
   assert.ok(d.ran.includes('git push -u origin HEAD:refs/heads/w1478-x'));
@@ -112,9 +112,32 @@ test('push: the base merges in when it conflicts, on --merge-base, or with a git
   const oldGit = fake({ ...base, 'gh pr view': ok(pr()), 'git merge-tree': { code: 129, out: '', err: 'usage: git merge-tree' } });
   assert.equal(prMain(['push'], oldGit), 0);
   assert.ok(oldGit.ran.includes('git merge --no-edit origin/main'));
+  assert.match(oldGit.said, /merge-tree --write-tree answered 129/);
   const never = fake({ ...base, 'gh pr view': ok(pr()) });
   assert.equal(prMain(['push', '--no-merge-base'], never), 0);
   assert.ok(!never.ran.some((l) => l.startsWith('git merge ') || l.startsWith('git merge-tree') || l.startsWith('git fetch')), never.ran.join('\n'));
+});
+
+test('the git here answers merge-tree --write-tree (no --quiet) with 0 for a clean merge and 1 for a conflict (w7947)', () => {
+  const dir = tmpDir('ffpr-mergetree-');
+  const g = (...a: string[]) => spawnSync('git', a, { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+  try {
+    g('init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(dir, 'a.txt'), '1\n2\n3\n');
+    g('add', '-A'); g('commit', '-q', '-m', 'base');
+    g('checkout', '-q', '-b', 'pr');
+    fs.writeFileSync(path.join(dir, 'a.txt'), '1\n2\nthree on pr\n');
+    g('commit', '-q', '-am', 'pr');
+    g('checkout', '-q', 'main');
+    fs.writeFileSync(path.join(dir, 'b.txt'), 'b\n');
+    g('add', '-A'); g('commit', '-q', '-m', 'main elsewhere');
+    assert.equal(g('merge-tree', '--write-tree', 'pr', 'main').status, 0);
+    fs.writeFileSync(path.join(dir, 'a.txt'), '1\n2\nthree on main\n');
+    g('commit', '-q', '-am', 'main on the same line');
+    assert.equal(g('merge-tree', '--write-tree', 'pr', 'main').status, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('push: a merge conflict stops before the push and names the files', () => {
