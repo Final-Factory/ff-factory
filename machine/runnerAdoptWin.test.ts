@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { ADOPT_ENV_KEYS, adoptBaseEnv, adoptModulePath, deleteFinal, namesFolder, parseDeleteAnswer, readPlainFile, realRunnerAdoptDeps, runnerAdoptHelper, taskListed, winDeleteFiles, winKillTree } from './runnerAdopt.ts';
+import { ADOPT_ENV_KEYS, adoptBaseEnv, adoptModulePath, deleteFinal, installerTail, namesFolder, parseDeleteAnswer, readPlainFile, realRunnerAdoptDeps, runnerAdoptHelper, taskListed, winDeleteFiles, winKillTree } from './runnerAdopt.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { realDeps } from './unity.ts';
 import { tmpDir } from '../server/testTmp.ts';
@@ -51,7 +51,7 @@ test('windows: schtasks lists and defines a task the way taskListed and namesFol
 
 /**
  * The block install-ffu-runner.ps1 runs with FFU_RUNNER_NO_REPLACE_TASK=1 (ffu, w7772), word for word but for the first
- * three lines and the OK line: the pinned installer is fetched from private ffu at run time, so CI runs this copy. With
+ * three lines, the OK line and its comments: the pinned installer is fetched from private ffu at run time, so CI runs this copy. With
  * `zero` a stand-in schtasks answers 0 and makes nothing, for the check after an exit 0.
  */
 const NO_REPLACE_BLOCK = [
@@ -98,6 +98,10 @@ test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of t
   console.log(`no-replace over a task: exit ${kept.code}: ${`${kept.stdout} ${kept.stderr}`.replace(/\s+/g, ' ').slice(0, 600)}`);
   assert.notEqual(kept.code, 0, kept.stdout);
   assert.match(`${kept.stdout}\n${kept.stderr}`, new RegExp(`schtasks /create ${name} failed \\(\\d+\\), so nothing of the task was changed`));
+  // what the daemon's answer carries of it: runScript's out is stdout, a newline, stderr (review of #1890)
+  const tail = installerTail(`${kept.stdout}\n${kept.stderr}`);
+  console.log(`no-replace answer tail: ${tail}`);
+  assert.match(tail, new RegExp(`schtasks /create ${name} failed \\(\\d+\\), so nothing of the task was changed`));
   assert.doesNotMatch(kept.stdout, /^OK: /m);
   assert.match(await xml(), /person-made/, 'the person\'s task is kept');
   assert.equal(namesFolder(await xml(), dir), false);

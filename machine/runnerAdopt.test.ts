@@ -12,6 +12,7 @@ import {
   ADOPT_ENV_KEYS,
   ADOPT_SCRIPT,
   RunnerAdopt,
+  installerTail,
   adoptBaseEnv,
   adoptModulePath,
   cscOffThread,
@@ -82,6 +83,23 @@ test('ADOPT_SCRIPT pins the installer that has FFU_RUNNER_NO_REPLACE_TASK, commi
     { commit: ADOPT_SCRIPT.commit, sha256: ADOPT_SCRIPT.sha256 },
     { commit: '525cda6c8a0322f3491038ebc927e11c0b1ac022', sha256: '4f60ebacd755dd74d215e136b18191dd8acdb661a1988c88d84c4551203e31e9' },
   );
+});
+
+test('installerTail keeps the message of a Windows PowerShell 5.1 throw, not its position lines (w7772)', () => {
+  const ps = [
+    'Installing into V:\\ffw\\ffu-runners\\ffu-x',
+    'schtasks /create ffu-x failed (1), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): WARNING: The task name "ffu-x" already exists. Do you want to replace it (Y/N)? N ERROR: Invalid input. Valid values are (Y|N).',
+    'At C:\\stage\\install-ffu-runner.ps1:205 char:15',
+    '+   if ($code) { throw "schtasks /create $task failed ($code), so nothi ...',
+    '+                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~',
+    '    + CategoryInfo          : OperationStopped: (schtasks /creat...es are (Y|N).:String) [], RuntimeException',
+    '    + FullyQualifiedErrorId : schtasks /create ffu-x failed (1), so nothing of the task was changed',
+    '',
+  ].join('\r\n');
+  const t = installerTail(`\n${ps}`);
+  assert.match(t, /^Installing into .* \| schtasks \/create ffu-x failed \(1\), so nothing of the task was changed .*Invalid input/);
+  assert.doesNotMatch(t, /CategoryInfo|char:|~~~/);
+  assert.equal(installerTail('a\nb\nc\nd\ne'), 'b | c | d | e');
 });
 
 test('runnerAdoptMsgProblem takes a runner name, who asked and a token, nothing else', () => {
@@ -568,13 +586,13 @@ test('the undo deletes only a task that is there and names the target, before th
   const cases: { o: FakeOpts; del: boolean; text: RegExp }[] = [
     { o: { scriptCode: 1 }, del: true, text: /was removed and its task deleted/ },
     { o: { scriptCode: 2, taskMadeByScript: false }, del: false, text: /was removed, and the registration stays/ },
-    { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /clean-up left a task .* does not name .*not this install's/ },
+    { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /a task .* does not name .*was kept \(not this install's, so not deleted.*; \S+ was removed, and the registration stays/ },
     { o: { scriptCode: 1, taskFolder: 'X' }, del: false, text: /not this install's/ },
     // w7772: a person made the task after the last listing; the installer (FFU_RUNNER_NO_REPLACE_TASK) kept it and stopped
     {
       o: { scriptCode: 1, taskFolder: 'D:\\by-hand\\ffu-lothlaptop-1', scriptOut: `schtasks /create ${NAME} failed (1), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): WARNING: ...` },
       del: false,
-      text: /the installer failed \(exit 1\): schtasks \/create \S+ failed \(1\), so nothing of the task was changed.*clean-up left a task .* does not name .*not this install's/,
+      text: /the installer failed \(exit 1\): schtasks \/create \S+ failed \(1\), so nothing of the task was changed.*; a task .* does not name .* was kept \(not this install's/,
     },
   ];
   for (const c of cases) {

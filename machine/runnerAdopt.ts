@@ -518,6 +518,20 @@ export interface RunnerAdoptDeps {
 }
 
 /**
+ * The installer's last lines for an answer (w7772, review of #1890): Windows PowerShell 5.1 prints an uncaught throw as its
+ * message, then "At <script>:<line> char:<n>", "+ <code>", "+ ~~~" and the "+ CategoryInfo" and "+ FullyQualifiedErrorId"
+ * lines, so the last four lines of the output were only that position; those lines are dropped first, so the message is
+ * what the answer carries.
+ */
+export function installerTail(out: string): string {
+  const lines = out
+    .trim()
+    .split(/\r?\n/)
+    .filter((l) => l.trim() && !/^At .*:\d+ char:\d+$/.test(l.trim()) && !/^\s*\+ /.test(l));
+  return lines.slice(-4).join(' | ').slice(0, 600);
+}
+
+/**
  * schtasks' output as text (w7725): execFile decodes it as UTF-8, so output that came as UTF-16LE arrives with a NUL after
  * each ASCII character and its BOM as U+FFFD pairs, and a UTF-8 BOM as U+FEFF. Both are dropped; a task name or a folder
  * that is not ASCII would still read wrong, and then matches nothing (a folder not named answers "not this install's").
@@ -796,6 +810,9 @@ export class RunnerAdopt {
     // could not remove is named, since a second ask is refused while either is there (review of #1839).
     const undo = async (text: string): Promise<AdoptResult> => {
       const left: string[] = [];
+      // A task of this name that is not this install's (a person's, w7772) is kept and named apart from what the
+      // clean-up left, so the answer never tells anyone to remove it (review of #1890).
+      let kept = '';
       let deleted = false;
       if (taskMade) {
         // The installer makes the task late (after the toolchain), so a failed one often made none; and a task of this name
@@ -805,7 +822,9 @@ export class RunnerAdopt {
           if (!t.listed) left.push(`perhaps a task ${name} (the tasks could not be listed)`);
           else if (t.there) {
             const xml = await d.task('xml', name);
-            if (xml.code !== 0 || !namesFolder(xml.out, target)) left.push(`a task ${name} that does not name ${target} (not this install's, so not deleted)`);
+            if (xml.code !== 0) left.push(`perhaps its task ${name} (its action could not be read, schtasks exit ${xml.code}, so it was not deleted: check whose it is first)`);
+            else if (!namesFolder(xml.out, target))
+              kept = `; a task ${name} that does not name ${target} was kept (not this install's, so not deleted: it is whoever made it's, and a new ask is refused while it is there)`;
             else {
               const del = await d.task('delete', name);
               if (del.code !== 0 && taskListed((await d.task('list', name)).out, name).there !== false) left.push(`its task ${name} (schtasks /delete exit ${del.code})`);
@@ -821,8 +840,8 @@ export class RunnerAdopt {
       } catch (e) {
         left.push(`${target} (${(e as Error).message.slice(0, 200)})`);
       }
-      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again; the registration stays in ${source}` };
-      return { ok: false, state: 'failed', text: `${text}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}, so it can be asked again` };
+      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}${kept}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again; the registration stays in ${source}` };
+      return { ok: false, state: 'failed', text: `${text}${kept}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}${kept ? '' : ', so it can be asked again'}` };
     };
     try {
       for (const [file, bytes] of reg.files) fs.writeFileSync(path.join(target, file), bytes, { flag: 'wx' });
@@ -850,7 +869,7 @@ export class RunnerAdopt {
       if (t2.there) return { result: await undo(`a scheduled task ${name} appeared while the registration was copied; it was left as it is`) };
       taskMade = true; // from here the installer may make the task; the undo deletes it only if its action names the target
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
-      const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
+      const tail = installerTail(ran.out);
       if (ran.timedOut && !ran.ended)
         // something of the install may still run and write (New-Item, schtasks /create), so nothing is removed under it,
         // its stage included (its TEMP)
