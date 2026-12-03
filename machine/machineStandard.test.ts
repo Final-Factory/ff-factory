@@ -140,14 +140,14 @@ test('turning enforce on over a stale file takes the portal afresh (LothDesktop:
 
 test('w7745 (lothsahn, 2026-12-03): the heal raises below-normal editor priority in the file\'s portal section on Windows, from unset only', () => {
   assert.equal(PORTAL_HEAL.unityBelowNormal.standard, 'portal.belowNormal');
-  const up = healPortalToStandard('win32', { maxSandboxes: 4 }, { heal: true });
-  assert.deepEqual(up.portal, { maxSandboxes: 4, unityBelowNormal: true });
+  const up = healPortalToStandard('win32', { maxSandboxes: 4, slotRepos: 'all' }, { heal: true });
+  assert.deepEqual(up.portal, { maxSandboxes: 4, slotRepos: 'all', unityBelowNormal: true });
   assert.deepEqual(up.raised, ['unityBelowNormal: unset -> true']);
-  assert.deepEqual(healPortalToStandard('win32', undefined, { heal: true }).portal, { unityBelowNormal: true }, 'an empty section (a turn-on just emptied it) too');
-  const theirs = { unityBelowNormal: false };
+  assert.deepEqual(healPortalToStandard('win32', undefined, { heal: true }).portal, { unityBelowNormal: true, slotRepos: 'all' }, 'an empty section (a turn-on just emptied it) too');
+  const theirs = { unityBelowNormal: false, slotRepos: 'all' };
   assert.equal(healPortalToStandard('win32', theirs, { heal: true }).portal, theirs, "a value the portal wrote (a person's false) stays");
   assert.deepEqual(healPortalToStandard('win32', theirs, { heal: true }).raised, []);
-  assert.equal(healPortalToStandard('darwin', {}, { heal: true }).raised.length, 0, 'a Windows setting');
+  assert.equal(healPortalToStandard('darwin', { slotRepos: 'all' }, { heal: true }).raised.length, 0, 'a Windows setting');
   assert.equal(healPortalToStandard('win32', {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
 });
 
@@ -157,4 +157,18 @@ test('w7745: --transcript-labels off keeps the labels off against the heal, as e
   assert.equal(healToStandard('win32', d, { heal: true, worktrees: 0 }).daemon.workerTranscriptLabels, false);
   assert.deepEqual(healKeep(d, { workerTranscriptLabels: true }), [], '--transcript-labels on gives it back to the heal');
   assert.deepEqual(healExplicit({ workerTranscriptLabels: false, hostRestage: 'warn' }).sort(), ['hostRestage', 'workerTranscriptLabels']);
+});
+
+test('w7745: the heal raises slot repos to all in the file\'s portal section on every OS, from unset only', () => {
+  for (const os of ['win32', 'darwin', 'linux'] as const) {
+    const up = healPortalToStandard(os, { maxSandboxes: 4 }, { heal: true });
+    assert.equal(up.portal?.slotRepos, 'all', os);
+    assert.ok(up.raised.includes('slotRepos: unset -> "all"'), `${os}: ${up.raised.join('; ')}`);
+  }
+  for (const theirs of ['new', 'off'] as const) {
+    const r = healPortalToStandard('linux', { slotRepos: theirs }, { heal: true });
+    assert.equal(r.portal?.slotRepos, theirs, `a person's ${theirs} stays`);
+    assert.deepEqual(r.raised, []);
+  }
+  assert.equal(healPortalToStandard('darwin', {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
 });
