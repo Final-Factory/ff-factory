@@ -49,7 +49,7 @@ import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
-import { HEAL, healKeep, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
+import { HEAL, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
 import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -2413,7 +2413,11 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner, trustedSids: await machineConfigTrustedSids(undefined, o.owner) } : {})) say(line);
+    if (mc) {
+      const written = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
+      const heal = machineStandardMode(written.machineStandard) === 'heal' && !o.noCleanup;
+      for (const line of await machineConfigWrite(mc.file, mc.converge, written, { ...(o.owner ? { owner: o.owner, trustedSids: await machineConfigTrustedSids(undefined, o.owner) } : {}), heal })) say(line);
+    }
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -3491,7 +3495,8 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: trusted, ...(owner ? { owner } : {}) })) say(line);
+    const heal = machineStandardMode(after.machineStandard) === 'heal' && !isTestInstall(m, config);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: trusted, ...(owner ? { owner } : {}), heal })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -4152,7 +4157,7 @@ function machineConfigActLines(mc: { file: string; converge: MachineConfigConver
  * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
  * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void } = {}): Promise<string[]> {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void; heal?: boolean } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
   // w7080: a portal write the daemon makes between this read and the rename is never lost: the write is refused then
   // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
@@ -4169,7 +4174,7 @@ function turnOnUnwritten(c: MachineConfigConverge, file: string, out: string[]):
   return [...out, `WARNING: machine config (w7003): enforce is on, but ${file} still differs from daemon.json on ${c.adopted.length} value(s); the next update takes the file as it is and would undo them. Fix the file, or set machine_update machine_config warn and turn enforce on again.`];
 }
 
-async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {
+async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void; heal?: boolean }): Promise<string[] | 'raced'> {
   let base = c.base!;
   const now = readMachineConfigFile(file);
   if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
@@ -4182,6 +4187,11 @@ async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, af
       base = { ...base, portal: p.config.portal };
     }
   }
+  // w7745 (lothsahn, 2026-12-03: "Yes, turn both on everywhere through the installer."): the portal settings the heal
+  // raises go into the file's portal section, which the portal takes (portalConfigSync); unset ones only, so a value the
+  // portal wrote there stays. On the file as it is now, so a race retries with the heal again.
+  const portalHeal = o.heal ? healPortalToStandard((o.platform ?? process.platform) as MachinePlatform, base.portal, { heal: true }) : undefined;
+  if (portalHeal?.raised.length) base = { ...base, portal: portalHeal.portal ?? {} };
   const { config, secretOnly } = machineConfigAfter(base, after);
   let wrote: boolean;
   try {
@@ -4192,6 +4202,7 @@ async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, af
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
+  if (wrote && portalHeal?.raised.length) out.push(`Machine standard (w7745, heal): raised ${portalHeal.raised.length} portal setting(s) in the file to the standard lothsahn approved (2026-12-03), which the portal takes from it: ${portalHeal.raised.join('; ')}.`);
   // w7076: nobody but its owner, administrators and SYSTEM (root) may write it or its folder; the give below comes after.
   out.push(...(await (o.repair ?? ((f: string) => repairMachineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file)));
   // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file

@@ -147,7 +147,7 @@ const NO_GO: ReadonlySet<string> = new Set(['portal.slotRepos']);
 
 /** lothsahn's go of 2026-12-02 (the heal, below): the switches an install or update now raises by itself. */
 function approved(key: string): boolean {
-  return key in HEAL || key === 'machineConfig' || key === 'machineStandard';
+  return key in HEAL || key in PORTAL_HEAL_KEYS || key === 'machineConfig' || key === 'machineStandard';
 }
 
 /** Values that are a weaker stage: a move to one of them never needs a go. */
@@ -228,8 +228,12 @@ export function standardLine(gaps: StandardGap[]): string | undefined {
 // - "Yes, turn both on at each machine once its sandboxes are converted." (storeLock, runnerPlace)
 // - "Yes, bring LothLaptop up to the other Windows machines on all of them." (updateLock, runnerEnvHeal, workerIsolation,
 //   slotClaudeHome, workerSsh, workerIntegrityLockGameData)
-// Not healed, so only reported: hostRestage, workerTranscriptLabels and portal.belowNormal (no answer yet), the fences
-// (FENCE_DAEMON_KEYS and the macOS and Linux ones: never asked), and portal.slotRepos (a portal setting, not daemon.json).
+// His answers on his second card (w7745, 2026-12-03):
+// - "Yes, turn hostRestage on everywhere through the installer." (hostRestage)
+// - "Yes, turn both on everywhere through the installer." (workerTranscriptLabels, and portal.belowNormal through the
+//   machine config file's portal section: PORTAL_HEAL, which the portal takes from the file under enforce)
+// Not healed, so only reported: the fences (FENCE_DAEMON_KEYS and the macOS and Linux ones: never asked), and
+// portal.slotRepos (a portal setting whose move needs the sandboxes converted first).
 // The way back: `--machine-standard warn` on an install or update (daemon.json `machineStandard: "warn"`, carried by every
 // update and kept in the machine config file), then the switch's own flag; an update's own flag always wins over the heal.
 
@@ -261,7 +265,38 @@ export const HEAL: Readonly<Record<string, Heal>> = {
   slotClaudeHome: { to: 'on', from: [undefined, 'off', 'warn'] },
   workerSsh: { to: 'refuse', from: [undefined, 'off'] },
   workerIntegrityLockGameData: { to: true, from: [undefined, false], os: ['win32'] },
+  hostRestage: { to: 'on', from: [undefined, 'warn'] },
+  workerTranscriptLabels: { to: true, from: [undefined, false], os: ['win32'] },
 };
+
+/**
+ * The portal settings the heal raises (lothsahn, 2026-12-03: "Yes, turn both on everywhere through the installer."): written
+ * into the machine config file's portal section by the install's or update's final write (machineConfigWrite), where the
+ * portal takes a value that differs from its own (portalConfigSync). Only from unset: a value the portal wrote there (a
+ * person's machine_update unity_below_normal false) is theirs and stays. The key as the file holds it, and the list_machines
+ * standard key it answers.
+ */
+export const PORTAL_HEAL: Readonly<Record<string, Heal & { standard: string }>> = {
+  unityBelowNormal: { to: true, from: [undefined], os: ['win32'], standard: 'portal.belowNormal' },
+};
+
+const PORTAL_HEAL_KEYS: Readonly<Record<string, true>> = Object.fromEntries(Object.values(PORTAL_HEAL).map((h) => [h.standard, true]));
+
+/**
+ * The machine config file's portal section after the heal: each PORTAL_HEAL key still unset there set to the standard, on
+ * the OSes it applies to. `heal` false (machineStandard warn, or a test install) changes nothing. What was raised, said.
+ */
+export function healPortalToStandard(os: Os, portal: Record<string, unknown> | undefined, o: { heal: boolean }): { portal: Record<string, unknown> | undefined; raised: string[] } {
+  if (!o.heal) return { portal, raised: [] };
+  const raised: string[] = [];
+  const next = { ...(portal ?? {}) };
+  for (const [k, h] of Object.entries(PORTAL_HEAL)) {
+    if ((h.os && !h.os.includes(os)) || !h.from.includes(next[k])) continue;
+    raised.push(`${k}: ${said(next[k])} -> ${said(h.to)}`);
+    next[k] = h.to;
+  }
+  return { portal: raised.length ? next : portal, raised };
+}
 
 export interface HealResult {
   /** daemon.json after the heal. */
