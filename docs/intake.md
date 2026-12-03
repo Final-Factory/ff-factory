@@ -689,8 +689,12 @@ ledger request, or a line on the request already fixing it.
   after, and end with the usual markers.
 - **A scenario's saves reach a worker on any computer** (w3939: a worker on beast needed `w1440-lifesave-0.50.0.105.zip`,
   which only lothdesktop holds in `<root>/nightly-history/fixtures`, and stalled 3 h). The worker calls
-  `fetch_lab_fixture { sha256, name? }` with the sha256 the scenario's `source` gives and copies the file from its Inbox to
-  `$FF_WORKER_ROOT/nightly-history/fixtures/<name>`. The portal (`server/labFixtures.ts`) reuses a copy its attachment
+  `fetch_lab_fixture { sha256, name? }` with the sha256 the scenario's `source` gives; the file lands in its Inbox, and the
+  caller's daemon also adds it as `$FF_WORKER_ROOT/nightly-history/fixtures/<name>` (w5616, `machine/labFixtures.ts`
+  `installFixture`: never over another file, never through a link, never on drive C:; the portal's answer names the
+  name and the copy line, `install`, which the daemon replaces with what it did). The worker copies it only when the
+  answer still asks it to: a daemon that could not add it says why, and one from before w5616 ignores `install`. Under
+  the per-slot fence only the night's own slot writes `nightly-history` (docs/worker-fence.md). The portal (`server/labFixtures.ts`) reuses a copy its attachment
   store already has (`AttachmentStore.bySha`), else asks the online computers whose hello offered `labFixtures` (a worker
   root with that folder, never on drive C:; `machine/labFixtures.ts` lists regular files only, read-only), makes the
   holder upload the file (15 min), checks the SHA-256 on arrival and grants the caller. When a holder says hello the
