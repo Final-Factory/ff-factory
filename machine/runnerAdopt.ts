@@ -575,7 +575,8 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
  * - absolute, and on Windows on a drive letter ("V:\..."): a relative root names a different folder for the daemon, the
  *   installer (run from its stage folder) and the task (run from wherever it starts); "\ffw" may name another drive's
  *   folder for the task; and a share or device path ("\\srv\share", "\\?\V:\") is one cmd's `cd /d` may not enter, and
- *   one this adopt's listener check does not read (it takes drive roots only). No worker root is on a share;
+ *   a runner there is one this adopt's listener check cannot place (it takes drive roots only), which stops every
+ *   later adopt. No worker root is on a share;
  * - with no "." or ".." part and no doubled separator inside it: the installer builds its folder with Join-Path, which
  *   keeps those parts, and the task's action names that folder, while the daemon's target is normalised, so this
  *   install's own task would not read as its own.
