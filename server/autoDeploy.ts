@@ -413,7 +413,8 @@ export function ghAutoDeploy(repo: () => Promise<string | undefined>, branch: st
         if (p.code !== 0) throw new Error(`the pull request of ${short(sha)} cannot be read: ${said(p)}`);
         return JSON.parse(p.stdout || '[]') as { number: number; head: string }[];
       };
-      if (/failed/.test(own.text)) {
+      // w7945: a run cancelled ("cancelled, not failed") holds the deploy as before: a deploy needs a green run.
+      if (own.cancelled || /failed/.test(own.text)) {
         // w2140: which runs failed and which pull request the commit merged, for the requests the hold keeps waiting.
         const merged = await pulls().catch(() => []);
         return { state: 'red', text: own.text, ...(own.failed ? { failed: own.failed } : {}), prs: merged.map((x) => x.number) };
@@ -423,7 +424,7 @@ export function ghAutoDeploy(repo: () => Promise<string | undefined>, branch: st
       for (const pr of prs) {
         const c = await runs(s, pr.head);
         if (c.none || !c.done) return { state: 'running', text: `pull request #${pr.number}: ${c.text}` };
-        if (/failed/.test(c.text)) return { state: 'red', text: `pull request #${pr.number}: ${c.text}` };
+        if (c.cancelled || /failed/.test(c.text)) return { state: 'red', text: `pull request #${pr.number}: ${c.text}` };
       }
       return { state: 'green', text: `${own.text}; pull request ${prs.map((x) => `#${x.number}`).join(', ')} green on its head` };
     },

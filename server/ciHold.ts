@@ -1,0 +1,105 @@
+// A repo-wide CI hold (w7945; docs/orchestrators.md "A repo-wide CI hold"). On 2026-12-03 at about 15:53Z lothsahn had about
+// 30 queued Final-Factory/ffu PR runs cancelled so #1605, #1606 and #1607 would go first ("then re-run them"). The portal's
+// CI wait took each cancelled run for a finished one ("1 of 1 workflow runs failed (ci: cancelled)"), woke its worker, and
+// the workers re-ran or re-dispatched their CI, undoing the cancel; several woke twice. A note on one request reached only
+// that request's workers, so the dispatcher blocked about 15 requests one by one.
+//
+// A hold says "PR CI on <repo> waits for PRs X, Y, Z merging", with who set it and why. While it holds, every request Blocked
+// on CI in that repo (but CI on the hold's own PRs) waits for those PRs instead: its CI gates are set aside (WorkItem.ciHeld)
+// and pr gates marked `ciHold` stand in for them, which never clear by themselves. When the hold clears (every PR merged or
+// closed, lifted, lapsed, or its request closed), each held request gets its CI wait back, one every CI_HOLD_STAGGER_MS, with
+// `afterHold`: a reading of only cancelled runs then holds it CI_RERUN_WAIT_MS for the owner's re-run, and only after that
+// wakes its worker, once, to re-run them itself (shared/blockers.ts, the ci verdict).
+import type { CiHold, WorkBlocker } from '../shared/types.ts';
+import type { PrState } from './blockerWatch.ts';
+import { CI_RERUN_WAIT_MS } from '../shared/blockers.ts';
+
+/** The gap between two held requests getting their CI wait back, so their fall-back re-runs do not all start at once. */
+export const CI_HOLD_STAGGER_MS = 60_000;
+/** A hold whose PRs have not all merged after this long lapses (a judgment: a queue-jump is meant for hours, not days). */
+export const CI_HOLD_MAX_MS = 24 * 3600_000;
+/** At most this many PRs in one hold. */
+export const CI_HOLD_MAX_PRS = 20;
+
+const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** "owner/repo" of a pull request ref ("owner/repo#123"), lower-case, or undefined. */
+export function repoOfRef(ref: string | undefined): string | undefined {
+  const m = /^([^#\s]+\/[^#\s]+)#(\d+)$/.exec((ref ?? '').trim());
+  return m ? m[1].toLowerCase() : undefined;
+}
+
+/** The number of a pull request ref, or undefined. */
+export function numOfRef(ref: string | undefined): number | undefined {
+  const m = /#(\d+)$/.exec((ref ?? '').trim());
+  return m ? Number(m[1]) : undefined;
+}
+
+/** "#1605, #1606 and #1607". */
+export function prList(prs: readonly number[]): string {
+  const t = prs.map((n) => `#${n}`);
+  return t.length > 1 ? `${t.slice(0, -1).join(', ')} and ${t[t.length - 1]}` : (t[0] ?? '');
+}
+
+/** What is wrong with a hold as asked, or undefined. */
+export function ciHoldProblem(a: { repo?: string; prs?: readonly number[]; why?: string }): string | undefined {
+  if (!a.repo || !REPO.test(a.repo.trim())) return 'repo: "owner/repo", e.g. "Final-Factory/ffu"';
+  if (!a.prs?.length || a.prs.some((n) => !Number.isInteger(n) || n < 1)) return 'prs: the pull request numbers in that repo whose merge the held CI waits for';
+  if (a.prs.length > CI_HOLD_MAX_PRS) return `prs: at most ${CI_HOLD_MAX_PRS}`;
+  if (!a.why?.trim()) return 'why: why the CI is held, in the words of the person who asked';
+  return undefined;
+}
+
+/** Whether a CI gate is held by `h`: CI on a pull request of its repo that is not one of the hold's own. */
+export function heldBy(g: WorkBlocker, h: CiHold): boolean {
+  if (g.kind !== 'ci' || !g.ref) return false;
+  if (repoOfRef(g.ref) !== h.repo.toLowerCase()) return false;
+  const n = numOfRef(g.ref);
+  return n !== undefined && !h.prs.includes(n);
+}
+
+/** The ref of each of the hold's PRs. */
+export function holdRefs(h: CiHold): string[] {
+  return h.prs.map((n) => `${h.repo}#${n}`);
+}
+
+/**
+ * Why `h` clears now, or undefined while it holds. Every PR merged or closed (read through `pr`; one not read yet holds it),
+ * its request closed, or past CI_HOLD_MAX_MS.
+ */
+export function ciHoldClears(h: CiHold, f: { now: number; holderOpen: boolean; pr: (ref: string) => PrState | undefined }): string | undefined {
+  if (!f.holderOpen) return 'the request it was set on closed';
+  const age = f.now - (Date.parse(h.at) || f.now);
+  if (age >= CI_HOLD_MAX_MS) return `it lapsed after ${Math.round(age / 3600_000)} h with ${prList(h.prs)} not all merged`;
+  const states = holdRefs(h).map((r) => f.pr(r)?.state);
+  if (!states.every((s) => s === 'merged' || s === 'closed')) return undefined;
+  const closed = h.prs.filter((_, i) => states[i] === 'closed');
+  return closed.length ? `${prList(h.prs)} merged or closed (${prList(closed)} closed unmerged)` : `${prList(h.prs)} merged`;
+}
+
+/** One line for a hold: id, what, who and why, and whether it cleared. */
+export function ciHoldLine(h: CiHold): string {
+  const state = h.cleared ? `cleared ${h.cleared.at.slice(0, 16).replace('T', ' ')}Z: ${h.cleared.why}` : 'holding';
+  return `${h.id}: PR CI on ${h.repo} waits for ${prList(h.prs)} merging; set by ${h.by} at ${h.at.slice(0, 16).replace('T', ' ')}Z ("${h.why}"); ${state}`;
+}
+
+/** What a worker in a turn is told once when a hold sets its CI wait aside. */
+export function ciHoldTold(h: CiHold, request: string, refs: readonly string[]): string {
+  return (
+    `[CI hold] ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why}"). ${request}'s wait on CI on ${refs.join(', ')} now waits for that instead, and its runs may be cancelled meanwhile on purpose. ` +
+    `Do not re-run, re-push or dispatch its CI. Finish what you are doing and end your turn with your still-open line: FF Factory gives the CI wait back when the hold clears and wakes you once, when its re-run finishes, or after ${CI_RERUN_WAIT_MS / 60_000} minutes with no re-run so you re-run it yourself, once.`
+  );
+}
+
+/** The line the given-back wait carries (afterHold.text): what the hold was and why it ended. */
+export function afterHoldText(h: CiHold): string {
+  return `PR CI on ${h.repo} was held for ${prList(h.prs)} by ${h.by} (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"), and the hold cleared: ${h.cleared?.why ?? 'it was lifted'}`;
+}
+
+/** The hint a worker gets when its CI's runs were all cancelled, none failed, with no hold to explain it (w7945). */
+export function cancelledNote(prs: string): string {
+  return (
+    ` Its runs were cancelled, not failed: nothing in your change failed. A cancel is often on purpose (an owner clearing the queue so other pull requests go first): read your request's log and any message about ${prs || 'its CI'} first, and leave it cancelled if one asks you to wait. ` +
+    `With none, re-run the cancelled runs once (gh run list --commit <head>, then gh run rerun <run>) and block on its CI again.`
+  );
+}

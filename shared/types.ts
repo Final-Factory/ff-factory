@@ -2863,6 +2863,14 @@ export interface WorkItem {
    */
   heldCheckIns?: HeldCheckIn[];
   /**
+   * w7945: repo-wide CI holds this request set (ci_hold): while one holds, every request Blocked on CI in its repo (but CI on
+   * the hold's own pull requests) waits for those pull requests to merge instead. Kept on the request whose work the hold
+   * serves; its close lifts it. docs/orchestrators.md "A repo-wide CI hold".
+   */
+  ciHolds?: CiHold[];
+  /** w7945: this request's CI waits a repo-wide CI hold set aside, given back when the hold clears (Orchestrators.ciHoldsPass). */
+  ciHeld?: CiHeld;
+  /**
    * w3906: the report a worker left with merge_on_green, kept when GitHub refused the merge on green CI as not mergeable (main
    * moved under the pull request: a conflict). The worker is resumed to merge main in and push; its next blocked_on on the same
    * pull request with no merge_on_green re-arms the merge with this report (Orchestrators.mergeOnGreenAsk). Ffu #588, #593 (three
@@ -3292,6 +3300,49 @@ export interface WorkBlocker {
    * Blocked"): when the dispatcher was told the machine had been offline past ledger.offlineNoticeMinutes. Once per gate.
    */
   noticedAt?: string;
+  /** pr (w7945): set by a repo-wide CI hold (its id, "w7942.h1"): it never clears by itself; the hold's clearing gives back the CI wait. */
+  ciHold?: string;
+  /**
+   * ci (w7945): a CI wait given back after a repo-wide CI hold cleared. A reading whose runs were all cancelled (the hold's own
+   * cancel) holds it for CI_RERUN_WAIT_MS from `at`, waiting for the re-run; then it wakes its worker to re-run it once.
+   * `text` says what the hold was, and travels with the wake.
+   */
+  afterHold?: { at: string; hold: string; text: string };
+}
+
+/**
+ * w7945: a repo-wide CI hold (docs/orchestrators.md "A repo-wide CI hold"): "PR CI on Final-Factory/ffu waits for PRs
+ * #1605, #1606 and #1607 merging". lothsahn on 2026-12-03 had about 30 queued ffu PR runs cancelled so those three went
+ * first, and the workers blocked on the cancelled runs woke and re-ran them.
+ */
+export interface CiHold {
+  /** "<request>.h<n>", e.g. "w7942.h1". */
+  id: string;
+  /** "owner/repo". */
+  repo: string;
+  /** The pull requests (numbers in `repo`) the held CI waits for. */
+  prs: number[];
+  /** Who set it: a person's name, or "the dispatcher, for <name>". */
+  by: string;
+  /** Why, in their words. */
+  why: string;
+  at: string;
+  /** Set once it cleared: every PR merged or closed, it was lifted, it lapsed, or its request closed. */
+  cleared?: { at: string; why: string };
+  /** How many held requests it has given their CI wait back since it cleared (the stagger counts from it). */
+  released?: number;
+}
+
+/** w7945: the CI waits of a request that a repo-wide CI hold set aside. */
+export interface CiHeld {
+  /** The hold's id. */
+  hold: string;
+  /** When it was held (ISO): the order its release is staggered in. */
+  at: string;
+  /** Its CI gates as they were, given back (with afterHold) when the hold clears. */
+  gates: WorkBlocker[];
+  /** The workers told of the hold while it held (only one in a turn is told then; a stopped one hears it in its one wake). */
+  told?: string[];
 }
 
 /**

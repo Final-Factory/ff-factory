@@ -10557,6 +10557,23 @@ ${w.repo ?? ''}
         wrap(async (a) => o.conditionalDecisions(chat(), a)),
       ),
       tool(
+        'ci_hold',
+        "A repo-wide CI hold (w7945): \"PR CI on <repo> waits for PRs X, Y, Z merging\", when a person has queued PR CI cancelled on purpose so some pull requests go first. Set it with repo, prs, request (the open request it serves; it lifts when that closes) and why (the person's words); the dispatcher sets one only for a person it names in `for`. At once every request Blocked on CI in that repo (but CI on the hold's own PRs) waits for those PRs instead, its pending check-ins are cancelled, and a worker in a turn is told once not to re-run its CI; a stopped worker is not woken. Requests that block on CI there later are held too. When every PR has merged (or closed), when lifted, or after 24 h, each held request gets its CI wait back, one a minute, and its worker is woken once: when its re-run finishes, or after 15 minutes with none, to re-run it once itself. `lift` (an id such as \"w7942.h1\") lifts one; without arguments it lists the holds.",
+        {
+          repo: z.string().optional().describe('The repo whose PR CI waits, "owner/repo", e.g. "Final-Factory/ffu".'),
+          prs: z.array(z.number().int().positive()).max(20).optional().describe('The pull request numbers in that repo that go first, e.g. [1605, 1606, 1607].'),
+          request: z.string().optional().describe('The open request the hold serves, e.g. "w7942".'),
+          why: z.string().optional().describe("Why, in the person's words."),
+          for: z.string().optional().describe('The dispatcher only: the person whose decision the hold (or the lift) is.'),
+          lift: z.string().optional().describe('The id of a hold to lift, e.g. "w7942.h1".'),
+        },
+        wrap(async (a) => {
+          const said = o.ciHold(chat(), a);
+          this.blockerWatch?.kick();
+          return said;
+        }),
+      ),
+      tool(
         'clear_crash_hold',
         "Clear a crash hold your person said yes to (w3740): after a machine went offline mid-turn under a request's game player or timed leg, FF Factory holds that request's player launches on that machine (the guard refuses them) until a person clears it. `request`, `machine` and `words`, your person's yes verbatim from their message, in a turn of theirs; without arguments it lists the holds. Ask the machine's person first, with what the runs so far did to it; never clear one on your own judgment.",
         {

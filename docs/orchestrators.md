@@ -860,7 +860,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
 | `usage` | the vault token ("vault-lothsahn-1" or "vault-lothsahn-1 …EAAA") or the person whose Claude pool it is ("lothsahn", "lothsahn's pool"); another account by its email or label. Kept as the token's label; a ref nothing answers to is refused (w1126). `until`: the hold's end, filled in from the pool's first reset | that pool can serve a worker again (looked at each minute and on each usage reading), or `until` passes, whichever comes first; the request's worker is resumed then (w1126); another account when its meters are under 90% | 8 days |
 | `lock` | its name ("lab.lock"); `holder`: the request holding it; `until`: when to look again | the holder closes or reports, the nightly lab posts its next results (its run let go of the lock), or `until` passes | 1 day |
 | `time` | none; `until` | `until` passes | never |
-| `ci` | the pull request, "owner/repo#123" | none of its checks is still running (it says which failed: a failed, timed-out or cancelled run is finished too), or it merged or closed (`gh pr view`, at most every 2 minutes, w846; where GitHub refuses the checks, its head commit's Actions runs, w829). Checks it cannot read for 15 minutes clear it too, and its worker looks itself | 6 hours: it clears, and its worker looks at the hung run (w1094) |
+| `ci` | the pull request, "owner/repo#123" | none of its checks is still running (it says which failed: a failed, timed-out or cancelled run is finished too; runs that were only cancelled are told "cancelled, not failed", and a repo-wide CI hold parks the wait, w7945, "A repo-wide CI hold"), or it merged or closed (`gh pr view`, at most every 2 minutes, w846; where GitHub refuses the checks, its head commit's Actions runs, w829). Checks it cannot read for 15 minutes clear it too, and its worker looks itself | 6 hours: it clears, and its worker looks at the hung run (w1094) |
 | `pr` (w754) | the pull request, "owner/repo#123" | it MERGED (`gh pr view`, at most every 2 minutes). Closed without merging: it asks its requester. For "wait for #1291 to merge"; `ci` also clears when the checks finish unmerged, and a request closes later than its PR merges | 7 days |
 | `steam` (w2459) | none | the fleet has as many pool computers signed in to different Steam accounts as the pair run has legs (busy and offline ones count), or the request is no pair run that needs Steam (`steamPairShort`, [machines.md](machines.md) "Pair runs"). Set by FF Factory itself, never asked for: a Steam pair run is Blocked on it, not Queued, when the fleet lacks the computers; the gate names each computer and what it lacks | 7 days |
 
@@ -1595,6 +1595,46 @@ state with its count above the list: any number can be on at once, and the list 
 "All" or "Clear" turns them off. Each list's choice is kept in the browser (localStorage) across reloads (Lothsahn: "I'd
 like to be able to select multiple types"). Each row's state and reason follow its workers live.
 A Working row names the machine its working workers run on, after its id and before its people (w1104, lothsahn: "show which machine working runs are running on after the work item number and before the user"): `WorkLive.machines`, each machine once, the machine part of "<machine>/<slot>"; no other state shows one. An FFBox dev request reads "<operator> (FFBox)" in the row (w1105), and its detail names the operator once (no "reported by", no "for" when it is the same person) with a short "untrusted" marking (`shared/workLabels.ts`).
+
+### A repo-wide CI hold (w7945)
+
+On 2026-12-03 about 30 queued Final-Factory/ffu PR runs were cancelled so that ffu #1605, #1606 and #1607 would go
+first. Each cancel read as a finished CI ("1 of 1 workflow runs failed (ci: cancelled)") and woke its worker, and the
+workers re-ran their CI, which undid the cancel. Two things now stop that:
+
+- **A cancel is told as a cancel.** A CI wait whose runs or checks all ended cancelled, with none failed, reads
+  "N of M workflow runs cancelled, not failed (…)", and the worker it wakes is told that nothing in its change failed.
+  It is told to look for a message asking it to wait, and with none, to re-run the cancelled runs once
+  (`gh run rerun`) and block again. A mix of cancelled and failed runs is still a failure, read and told as before.
+  In ffu, whose checks fail fast while other legs still run (w3272), a cancelled leg no longer ends the wait; a failed
+  one still does. Auto-deploy still treats a cancelled run as not green.
+- **`ci_hold`**, an orchestrator tool. A person's own orchestrator can use it, and so can the dispatcher for a person it
+  names in `for`. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
+  words). The hold is kept on the open request it serves (`request`), with an id such as `w7942.h1`. One hold per
+  repo. Without arguments the tool lists the holds; `lift` with an id lifts one.
+
+While a hold is in place:
+
+- Every request Blocked on CI on a pull request in that repo waits for the hold's PRs instead. This covers requests
+  that block there later, since the blocker watch looks every minute. CI on the hold's own PRs runs as usual.
+- Its CI gates are set aside (`WorkItem.ciHeld`), and `pr` gates marked `ciHold` stand in for them. These never clear
+  by themselves.
+- Its workers' pending check-ins are cancelled and kept, and are handed back when it unblocks.
+- A worker that is mid-turn is told once with a `[CI hold]` message: do not re-run, re-push or dispatch its CI, and end
+  the turn with its still-open line. A stopped worker is not woken, because waking is what undid the cancel.
+
+The hold clears when all its PRs have merged (or closed), when it is lifted, when its request closes, or after 24 hours.
+Then:
+
+- Each held request gets its CI wait back, oldest first, one a minute counted from the clearing. It stays Blocked on
+  CI.
+- Its worker is woken once. If the owner's re-run finishes, green or red, the worker is woken then and told about the
+  hold. If its runs are still only cancelled 15 minutes after the hold cleared, the worker is woken to re-run them once
+  itself and block on its CI again.
+- A request whose worker moved on to another wait meanwhile just drops what was held.
+
+The code is in server/ciHold.ts, `Orchestrators.ciHold`, `applyCiHold` and `ciHoldsPass` (run at the start of each
+blocker-watch look), and the `afterHold` branch of the `ci` verdict in shared/blockers.ts.
 
 ### Capacity is never a question (w2147)
 
