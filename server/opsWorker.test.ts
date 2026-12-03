@@ -1344,7 +1344,7 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
     file: path.join(dir, 'ops-worker.json'),
     workProblem: () => undefined,
     // No ssh target it could use: the link is the way in.
-    machine: (id) => (id === 'coosego' ? { id, root: 'D:\\ffw', platform: 'win32', target: 'not an ssh target' } : id === 'penguin' ? { id, root: '/home/p/ffw', platform: 'linux', target: 'not an ssh target' } : undefined),
+    machine: (id) => (id === 'coosego' ? { id, root: 'D:\\ffw', platform: 'win32', target: 'not an ssh target' } : id === 'penguin' ? { id, root: '/home/p/ffw', platform: 'linux', target: 'not an ssh target' } : id === 'mini' ? { id, root: '/Users/m/ffw', platform: 'darwin', target: 'not an ssh target' } : undefined),
     ownRequestProblem: () => undefined,
     linkUpdate: (id, flags) => {
       asked.push({ id, flags });
@@ -1466,6 +1466,28 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', pathFence: 'enforce' as never }), /path_fence: on, warn or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', pathFence: 'off' }), /path_fence: macOS and Linux only/);
   assert.equal(asked.length, beforePfBad, 'a refused value asks nothing');
+  // w6340: the editor fence (every OS) and the worker pref fence (macOS only): true or false and nothing else, false named on the wire, never dropped as unset.
+  for (const [id, v] of [['penguin', 'true'], ['coosego', 'false'], ['mini', 'false']] as const) {
+    ops.machineInstall(ben, { machine: id, workId: 'w847', editorFence: v });
+    assert.deepEqual(asked.at(-1), { id, flags: { editorFence: v } }, `${id} ${v}`);
+  }
+  ops.machineInstall(ben, { machine: 'mini', workId: 'w847', workerPrefFence: 'true', editorFence: 'true' });
+  assert.deepEqual(asked.at(-1), { id: 'mini', flags: { editorFence: 'true', workerPrefFence: 'true' } });
+  ops.machineInstall(ben, { machine: 'mini', workId: 'w847', workerPrefFence: 'false' });
+  assert.deepEqual(asked.at(-1), { id: 'mini', flags: { workerPrefFence: 'false' } }, 'false is the recovery and goes');
+  const beforeEf = asked.length;
+  for (const bad of ['maybe', '', 'on', 'off', true, false]) {
+    assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', editorFence: bad as never }), /editor_fence: true or false/, String(bad));
+    assert.throws(() => ops.machineInstall(ben, { machine: 'mini', workId: 'w847', workerPrefFence: bad as never }), /worker_pref_fence: true or false/, String(bad));
+  }
+  for (const m of ['coosego', 'penguin']) for (const v of ['true', 'false'] as const) assert.throws(() => ops.machineInstall(ben, { machine: m, workId: 'w847', workerPrefFence: v }), new RegExp(`worker_pref_fence: macOS only, and ${m} is not a Mac`), `${m} ${v}`);
+  assert.equal(asked.length, beforeEf, 'a refused value asks nothing');
+  // The same two over ssh: install.ps1 -EditorFence on Windows, install.sh's --editor-fence and --worker-pref-fence elsewhere.
+  assert.deepEqual(machineUpdateSshFlags('win32', { editorFence: 'true' }), ['-EditorFence true']);
+  assert.deepEqual(machineUpdateSshFlags('win32', { editorFence: 'false' }), ['-EditorFence false']);
+  assert.deepEqual(machineUpdateSshFlags('darwin', { editorFence: 'false', workerPrefFence: 'true' }), ['--editor-fence false', '--worker-pref-fence true']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { editorFence: 'true' }), ['--editor-fence true']);
+  assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
   await new Promise((r) => setTimeout(r, 50));
   ops.close();
 

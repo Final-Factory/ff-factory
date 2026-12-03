@@ -2548,6 +2548,10 @@ export interface UpdateFlags {
   workerIntegrityLockGameData?: boolean;
   /** w5703, w7745: Windows only (accepted and written on every OS, read on Windows): daemon.json workerTranscriptLabels: on labels projects Medium so a Low worker cannot plant a file there; lothsahn's heal (2026-12-03) turns it on, off is the way back. Its own flag so machineStandardKeep can remember a lowering. */
   workerTranscriptLabels?: boolean;
+  /** w6340: the sandbox editors' fence, every OS: written as daemon.json's `editorFence` (true enforces, false is off); unset carries daemon.json's (absent: Windows on, macOS warn, Linux off). Turning it on needs lothsahn's go. */
+  editorFence?: boolean;
+  /** w6340 (w5659): macOS only: written as daemon.json's `workerPrefFence`; true refuses fenced workers' and sandbox editors' preference writes (cfprefsd), false is the recovery; unset carries daemon.json's (absent: off). */
+  workerPrefFence?: boolean;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2884,6 +2888,32 @@ export function applyWorkerTranscriptLabels(config: Record<string, unknown>, set
   return setting === undefined ? config : { ...config, workerTranscriptLabels: setting };
 }
 
+/** `--editor-fence true|false` (w6340): daemon.json's `editorFence` boolean; anything else is refused, never guessed at. Exported for tests. */
+export function editorFenceFlag(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'true' && v !== 'false') throw new Error(`--editor-fence is true or false, not "${v}"`);
+  return v === 'true';
+}
+
+/** daemon.json with editorFence set (false is written too: it turns the fence off, where unset is the OS's default); every platform. Exported for tests. */
+export function applyEditorFence(config: Record<string, unknown>, setting: boolean | undefined): Record<string, unknown> {
+  return setting === undefined ? config : { ...config, editorFence: setting };
+}
+
+/** `--worker-pref-fence true|false` (w6340): daemon.json's `workerPrefFence` boolean; anything else is refused, never guessed at. Exported for tests. */
+export function workerPrefFenceFlag(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'true' && v !== 'false') throw new Error(`--worker-pref-fence is true or false, not "${v}"`);
+  return v === 'true';
+}
+
+/** daemon.json with workerPrefFence set (false is written too, the recovery); macOS only: cfprefsd is macOS'. Exported for tests. */
+export function applyWorkerPrefFence(config: Record<string, unknown>, setting: boolean | undefined, platform: NodeJS.Platform = process.platform): Record<string, unknown> {
+  if (setting === undefined) return config;
+  if (platform !== 'darwin') throw new Error(`--worker-pref-fence: macOS only, not ${platform}`);
+  return { ...config, workerPrefFence: setting };
+}
+
 /** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
 export function healExplicit(f: object): string[] {
   return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
@@ -3011,7 +3041,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyWorkerPrefFence(applyEditorFence(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.editorFence), f.workerPrefFence, platform), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3458,6 +3488,8 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.runnerPlace) say(`runner place: ${f.runnerPlace}`);
   if (f.workerIntegrityLockGameData !== undefined) say(`worker integrity lock game data: ${f.workerIntegrityLockGameData ? 'on' : 'off'} (Windows only)`);
   if (f.workerTranscriptLabels !== undefined) say(`worker transcript labels: ${f.workerTranscriptLabels ? 'on' : 'off'} (Windows only)`);
+  if (f.editorFence !== undefined) say(`editor fence: ${f.editorFence}`);
+  if (f.workerPrefFence !== undefined) say(`worker pref fence: ${f.workerPrefFence} (macOS only)`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.workerIsolation) say(`worker isolation: ${f.workerIsolation}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
@@ -4922,6 +4954,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              daemon.json workerIntegrityLockGameData; default: as daemon.json has it, off if it has none)
             [--transcript-labels on|off] (w5703, w7745, Windows only; accepted and written on every OS, in effect on Windows: on labels projects Medium
              so a Low worker cannot plant a file there; off, the way back; daemon.json workerTranscriptLabels; default: as daemon.json has it, off if it has none)
+            [--editor-fence true|false] (w6340, every OS: true enforces the sandbox editors' fence (macOS Seatbelt, Linux Landlock, Windows Low), false
+             turns it off; daemon.json editorFence; default: as daemon.json has it, else the OS's own: on Windows, warn on macOS, off on Linux; turning it on needs lothsahn's go)
+            [--worker-pref-fence true|false] (w6340, w5659, macOS only: true refuses fenced workers' and sandbox editors' preference writes (cfprefsd), false is the
+             recovery; daemon.json workerPrefFence; default: as daemon.json has it, off if it has none)
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
@@ -5117,6 +5153,8 @@ export async function main(argv = process.argv.slice(2)) {
     const runnerPlace = flags.has('runner-place') ? runnerPlaceFlag('') : runnerPlaceFlag(opts['runner-place']);
     const workerIntegrityLockGameData = flags.has('integrity-lock-game-data') ? integrityLockGameDataFlag('') : integrityLockGameDataFlag(opts['integrity-lock-game-data']);
     const workerTranscriptLabels = flags.has('transcript-labels') ? transcriptLabelsFlag('') : transcriptLabelsFlag(opts['transcript-labels']);
+    const editorFence = flags.has('editor-fence') ? editorFenceFlag('') : editorFenceFlag(opts['editor-fence']);
+    const workerPrefFence = flags.has('worker-pref-fence') ? workerPrefFenceFlag('') : workerPrefFenceFlag(opts['worker-pref-fence']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const workerIsolation = flags.has('worker-isolation') ? workerIsolationFlag('') : workerIsolationFlag(opts['worker-isolation']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
@@ -5159,6 +5197,8 @@ export async function main(argv = process.argv.slice(2)) {
       ...(runnerPlace ? { runnerPlace } : {}),
       ...(workerIntegrityLockGameData !== undefined ? { workerIntegrityLockGameData } : {}),
       ...(workerTranscriptLabels !== undefined ? { workerTranscriptLabels } : {}),
+      ...(editorFence !== undefined ? { editorFence } : {}),
+      ...(workerPrefFence !== undefined ? { workerPrefFence } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(workerIsolation ? { workerIsolation } : {}),
       ...(readLog ? { readLog } : {}),

@@ -132,6 +132,8 @@ test('w7007: ops_worker machine_update carries every daemon.json switch the upda
       // w7745: the integrity lock's wire value is on/off and worker.ts's flag is daemon.json's own key, a boolean.
       if (c === 'integrityLockGameData') assert.equal(link.workerIntegrityLockGameData, o.integrityLockGameData === 'on', `link: ${c}`);
       else if (c === 'transcriptLabels') assert.equal(link.workerTranscriptLabels, o.transcriptLabels === 'on', `link: ${c}`);
+      // w6340: true or false on the wire, daemon.json's own boolean in worker.ts.
+      else if (c === 'editorFence' || c === 'workerPrefFence') assert.equal(link[c], (o as Record<string, unknown>)[c] === 'true', `link: ${c}`);
       else assert.equal(link[c], c === 'devDrive' ? 'on' : (o as Record<string, unknown>)[c], `link: ${c}`);
     }
 
@@ -166,6 +168,14 @@ test('w7745: runner_place and integrity_lock_game_data lowerings reach worker.ts
   assert.deepEqual(updateFlagsOf('src', machineUpdateLinkFlags({ transcriptLabels: 'on' })), { source: 'src', workerTranscriptLabels: true });
   assert.deepEqual(machineUpdateSshFlags('win32', { transcriptLabels: 'off' }), ['-TranscriptLabels off']);
   for (const platform of ['darwin', 'linux']) assert.deepEqual(machineUpdateSshFlags(platform, { transcriptLabels: 'on' }), ['--transcript-labels on'], platform);
+});
+
+test('w6340: editor_fence and worker_pref_fence reach worker.ts argv on each route, false as well as true', () => {
+  assert.deepEqual(updateFlagsOf('src', machineUpdateLinkFlags({ editorFence: 'false', workerPrefFence: 'false' })), { source: 'src', editorFence: false, workerPrefFence: false });
+  assert.deepEqual(updateFlagsOf('src', machineUpdateLinkFlags({ editorFence: 'true', workerPrefFence: 'true' })), { source: 'src', editorFence: true, workerPrefFence: true });
+  assert.deepEqual(updateFlagsOf('src', { editorFence: 'bogus', workerPrefFence: 'maybe' } as never), { source: 'src' }, 'a wire value it does not know is dropped');
+  assert.deepEqual(machineUpdateSshFlags('win32', { editorFence: 'false', workerPrefFence: 'true' }), ['-EditorFence false'], 'install.ps1 has no pref fence: it is macOS only');
+  assert.deepEqual(machineUpdateSshFlags('darwin', { editorFence: 'false', workerPrefFence: 'true' }), ['--editor-fence false', '--worker-pref-fence true']);
 });
 
 /** A client connected to a server that registers these tools as FF Factory does (the in-process SDK server, or /mcp's). */
