@@ -14,9 +14,9 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { checksState, runsState, type PrState } from './blockerWatch.ts';
 import { blockerVerdict, CI_RERUN_WAIT_MS, gatesOf, type BlockerFacts } from '../shared/blockers.ts';
-import { cancelledNote, cancelledOnly, heldNote, humansIn, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
+import { cancelledNote, cancelledOnly, heldNote, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
 import type { Config } from './config.ts';
-import type { CiHold, Requester, SessionInfo, TranscriptEvent, UserInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
+import type { CiHold, Requester, SessionInfo, UserInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 
 const MIN = 60_000;
 const T0 = Date.parse('2026-12-03T16:00:00Z');
@@ -141,18 +141,15 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
   const o = agents.orchestrators;
-  // The dispatcher acts only for a person who wrote to it themselves (its real transcript, read by ciHold): lothsahn and Sam
-  // did; Ben, an owner too, appears only in a harness notice about him, which is no word of his.
+  // The dispatcher acts only in a turn its person started by writing to it (the real dispatcherHeardPerson reads this
+  // handle): `asks(who)` starts such a turn; `asks(who, true)` one a relayed message (a notice, a report) joined.
   store.orchestratorId = 'disp';
-  const realRead = store.readTranscript.bind(store);
-  store.readTranscript = ((id: string, limit?: number) =>
-    id === 'disp'
-      ? ([
-          { kind: 'user', text: 'hold ffu CI', from: 'human', requestedBy: LOTH },
-          { kind: 'user', text: 'hi', from: 'human', requestedBy: SAM },
-          { kind: 'user', text: '[notice] w1 closed', from: 'system', requestedBy: BEN },
-        ] as unknown as TranscriptEvent[])
-      : realRead(id, limit)) as Store['readTranscript'];
+  const disp = { info: { id: 'disp', kind: 'orchestrator', orchestratorRole: 'dispatcher', lastRequestedBy: LOTH }, turnFrom: 'human', lastFrom: 'human', turnRelayed: false, stop: () => {} };
+  sessions.sessions.set('disp', disp as unknown as SessionHandle);
+  const asks = (who: Requester, relayed = false) => {
+    disp.info.lastRequestedBy = who;
+    disp.turnRelayed = relayed;
+  };
   let now = T0;
   (o as unknown as { now: () => Date }).now = () => new Date(now);
   const sent: Sent[] = [];
@@ -176,11 +173,11 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     store.putWork(item(id, { status: 'blocked', sessionIds: [sid], blocked: { kind: 'ci', ref, what: `CI on ${ref}`, at: setAt, by: `worker ${sid}`, head: 'abc1234' } }));
   };
   const chat = (info: Partial<SessionInfo>) => ({ info: { id: 'orch', kind: 'orchestrator', ...info } }) as unknown as SessionHandle;
-  return { store, o, sent, cancelled, onCi, item, session, chat, setNow: (ms: number) => (now = T0 + ms) };
+  return { store, o, sent, cancelled, onCi, item, session, chat, asks, setNow: (ms: number) => (now = T0 + ms) };
 }
 
 test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn once, and gives the waits back one a minute once its PRs merge', async (t) => {
-  const { store, o, sent, cancelled, onCi, item, session, chat, setNow } = await setup(t);
+  const { store, o, sent, cancelled, onCi, item, session, chat, asks, setNow } = await setup(t);
   onCi('w7942', 's0', `${FFU}#1503`); // the request the hold serves runs its own CI
   onCi('w100', 's1', `${FFU}#1500`, at(-30 * MIN));
   onCi('w101', 's2', `${FFU}#1501`, at(-20 * MIN));
@@ -191,9 +188,13 @@ test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn onc
   const dispatcher = chat({ orchestratorRole: 'dispatcher' });
 
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /^Error: for:/, 'the dispatcher names the person');
+  asks(SAM);
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Sam' }), /only an owner can set one, and Sam is not one/);
-  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'nobody' }), /"nobody" has not \(who has: lothsahn, Sam\)/);
-  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Ben' }), /"Ben" has not/, 'a notice naming an owner is no word of his');
+  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'lothsahn' }), /this turn is not "lothsahn"'s/, "Sam's turn cannot set one in lothsahn's name");
+  asks(BEN, true);
+  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Ben' }), /with no relayed message joined/, 'a relayed text in an owner’s turn is not his word');
+  asks(LOTH);
+  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'nobody' }), /this turn is not "nobody"'s/);
   assert.throws(() => o.ciHold(chat({ orchestratorRole: 'personal', requestedBy: SAM }), { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /only an owner can set one/);
   assert.throws(() => o.ciHold(person, { repo: FFU, prs: [1605], request: 'w9999', why: 'go first' }), /not in the ledger/);
   const said = o.ciHold(person, { repo: FFU, prs: [1605, 1606, 1607], request: 'w7942', why: 'cancel the queue so these go first, then re-run them' });
@@ -385,11 +386,8 @@ test('w7945 review: a held request that goes to a question and back keeps its ho
   assert.equal(gatesOf(store.work.get('w100')!)[0].afterHold?.hold, 'w7942.h1');
 });
 
-test('w7945 review 3: only what a person wrote let the dispatcher act; an earlier failure is not told "cancelled"; a closed request keeps its hold; a worker is told once', async (t) => {
+test('w7945 review 3: an earlier failure is not told "cancelled"; a closed request keeps its hold; a worker is told once', async (t) => {
   const { store, o, chat, item, onCi, session, sent, setNow } = await setup(t);
-  // humansIn: only from 'human' counts; a harness notice naming someone does not.
-  const ev = (from: string, who: Requester) => ({ kind: 'user', text: 'x', from, requestedBy: who }) as unknown as TranscriptEvent;
-  assert.deepEqual(humansIn([ev('human', LOTH), ev('system', BEN), ev('orchestrator', SAM), ev('human', LOTH)]), [LOTH]);
   const person = chat({ orchestratorRole: 'personal', requestedBy: LOTH });
   store.putWork(item('w7942'));
   // An earlier real failure, then a cancel: the wake is a failure's, naming it, with no "do not re-run".
@@ -428,4 +426,30 @@ test('w7945 review 3: only what a person wrote let the dispatcher act; an earlie
   o.ciHold(person, { lift: 'w7942.h1' });
   assert.deepEqual(o.ciHoldsPass(() => undefined).map(([id]) => id), ['w100']);
   assert.equal(gatesOf(store.work.get('w100')!)[0].ref, `${FFU}#1500`);
+});
+
+test('w7945 review 4: a held wait that fails or passes is given back at once; the hold’s own PRs and request are told to re-run', async (t) => {
+  const { store, o, chat, item, onCi } = await setup(t);
+  const person = chat({ orchestratorRole: 'personal', requestedBy: LOTH });
+  store.putWork(item('w7942'));
+  onCi('w100', 's1', `${FFU}#1500`); // still running when the hold is set
+  onCi('w101', 's2', `${FFU}#1501`);
+  onCi('w102', 's3', `${FFU}#1605`); // the hold's own PR
+  o.ciHold(person, { repo: FFU, prs: [1605], request: 'w7942', why: 'queue-jump' });
+  assert.equal(store.work.get('w100')!.ciHeld?.hold, 'w7942.h1');
+  const reading: Record<string, { done: boolean; cancelled?: true; green?: true }> = { [`${FFU}#1500`]: { done: true }, [`${FFU}#1501`]: { done: true, cancelled: true } };
+  const did = o.ciHoldRelease((ref) => reading[ref], () => ({ state: 'open' }));
+  assert.deepEqual(did.map(([id]) => id), ['w100'], 'the failed one only; a cancelled one stays held');
+  const w100 = store.work.get('w100')!;
+  assert.equal(w100.ciHeld, undefined);
+  assert.deepEqual(gatesOf(w100).map((g) => [g.kind, g.ref, g.afterHold]), [['ci', `${FFU}#1500`, undefined]], 'back as without a hold: this look wakes its worker');
+  assert.equal(store.work.get('w101')!.ciHeld?.hold, 'w7942.h1');
+  // A conflict needs a push: given back too.
+  assert.deepEqual(o.ciHoldRelease(() => undefined, (ref) => (ref.endsWith('#1501') ? { state: 'open', conflict: { base: 'main' } } : { state: 'open' })).map(([id]) => id), ['w101']);
+  // The hold's own PR, cancelled: told to re-run now, never "do not re-run".
+  let note = '';
+  (o as unknown as { wakeNow: (sid: string, n: string) => boolean }).wakeNow = (_sid, n) => ((note = n), true);
+  o.unblock('w102', `CI on ${FFU}#1605 finished: 1 of 1 workflow runs cancelled, not failed (ci: cancelled)`);
+  assert.match(note, /this pull request is one of them: re-run its cancelled runs now/);
+  assert.doesNotMatch(note, /Do not re-run/);
 });

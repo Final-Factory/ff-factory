@@ -548,7 +548,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       if (c?.done && b.afterHold) {
         const after = f.now - (Date.parse(b.afterHold.at) || at);
         if (c.cancelled && after < CI_RERUN_WAIT_MS) return { state: 'open', why: `${b.afterHold.text}; waiting for ${prLabel(b.ref)}'s cancelled runs to be re-run (its worker is woken to re-run them once if none starts by ${utc(new Date((Date.parse(b.afterHold.at) || at) + CI_RERUN_WAIT_MS).toISOString(), f.now)})` };
-        if (c.cancelled) return { state: 'clear', why: `${b.afterHold.text}. ${c.text}, and no run of it started in the ${CI_RERUN_WAIT_MS / 60_000} min since the hold cleared: re-run its cancelled runs once (gh run list --commit <head>, then gh run rerun <run>), then block on its CI again` };
+        if (c.cancelled) return { state: 'clear', why: `${b.afterHold.text}. ${c.text}, and no run of it started in the ${CI_RERUN_WAIT_MS / 60_000} min since the hold cleared: re-run its cancelled runs once (gh run list --commit <head>, then gh run rerun <run>), then block on its CI again. A job that hit its time limit reads cancelled too: if its log says so, it hung, and that is yours to fix first` };
         return { state: 'clear', why: `${c.text} (${b.afterHold.text})` };
       }
       if (c?.done) return { state: 'clear', why: c.text };

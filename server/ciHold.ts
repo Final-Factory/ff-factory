@@ -10,7 +10,7 @@
 // closed, lifted, lapsed, or its request closed), each held request gets its CI wait back, one every CI_HOLD_STAGGER_MS, with
 // `afterHold`: a reading of only cancelled runs then holds it CI_RERUN_WAIT_MS for the owner's re-run, and only after that
 // wakes its worker, once, to re-run them itself (shared/blockers.ts, the ci verdict).
-import type { CiHold, Requester, TranscriptEvent, WorkBlocker } from '../shared/types.ts';
+import type { CiHold, WorkBlocker } from '../shared/types.ts';
 import type { PrState } from './blockerWatch.ts';
 import { CI_RERUN_WAIT_MS } from '../shared/blockers.ts';
 
@@ -96,16 +96,6 @@ export function afterHoldText(h: CiHold): string {
   return `PR CI on ${h.repo} was held for ${prList(h.prs)} by ${h.by} (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"), and the hold cleared: ${h.cleared?.why ?? 'it was lifted'}`;
 }
 
-/**
- * The people who wrote to the dispatcher themselves (from 'human') in `events`: the only people it may set or lift a hold for.
- * A harness notice carries the person it is about (requestedBy) too, so it does not count (that is a billing name, not a word).
- */
-export function humansIn(events: readonly TranscriptEvent[]): Requester[] {
-  const out = new Map<string, Requester>();
-  for (const e of events) if (e.kind === 'user' && e.from === 'human' && e.requestedBy) out.set(e.requestedBy.userId.toLowerCase(), e.requestedBy);
-  return [...out.values()];
-}
-
 /** The request a hold is kept on ("w7942" of "w7942.h1"). */
 export function holderOf(h: Pick<CiHold, 'id'>): string {
   return h.id.replace(/\.h\d+$/, '');
@@ -122,6 +112,11 @@ export function cancelledOnly(cleared: string): boolean {
 /** The hint a worker woken for cancelled runs gets while a hold holds its repo (a request that also waited on other things). */
 export function heldNote(h: CiHold): string {
   return ` Its runs were cancelled, not failed, and on purpose (if its log says a job hit its time limit, it hung: that is yours to fix): ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears and then gives it back.`;
+}
+
+/** The hint the worker on one of a hold's own PRs gets when its runs were cancelled: its CI is the one going first. */
+export function ownHoldNote(h: CiHold): string {
+  return ` Its runs were cancelled, not failed. ${h.by} holds PR CI on ${h.repo} so that ${prList(h.prs)} go first (${h.id}), and this pull request is one of them: re-run its cancelled runs now (gh run list --commit <head>, then gh run rerun <run>; if its log says a job hit its time limit, it hung, and that is yours to fix) and block on its CI again.`;
 }
 
 /** The hint a worker gets when its CI's runs were all cancelled, none failed, with no hold to explain it (w7945). */
