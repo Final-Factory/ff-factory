@@ -3318,10 +3318,11 @@ export interface WorkBlocker {
    */
   cancelledBeside?: string[];
   /**
-   * w7945 (review 10): a CI wait of the same worker already cleared with a cancel that may be a time-limit hang (ranLong)
-   * while it still waited on this one: a repo-wide CI hold never sets this worker's CI aside, as with failedBeside.
+   * w7945 (reviews 10, 12): a CI wait of the same worker already cleared with anything but a plain cancel (it passed, hung
+   * for 6 h, conflicts, had no run, could not be read, or was cancelled after a job may have hit its time limit) while it
+   * still waited on this one: a repo-wide CI hold never sets this worker's CI aside, as with failedBeside.
    */
-  ranLongBeside?: true;
+  resultBeside?: true;
   /** w7945, a CI wait a hold set aside: its runs were read cancelled while held, so its given-back wait starts its clocks anew. */
   heldCancelled?: true;
   /**

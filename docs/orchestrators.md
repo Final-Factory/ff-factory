@@ -1642,7 +1642,8 @@ While a hold is in place:
   cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it. A wait
   that an earlier hold gave back is caught the same way by a new one.
 - A worker whose CI failed on another gate (in the same look, or earlier while it still waited on this one) is never
-  held: the failure wakes it as ever. An earlier failure is kept on its remaining CI gates (`failedBeside`, the
+  held: the failure wakes it as ever. So is one whose other CI wait cleared earlier with any other real result (passed,
+  hung, conflicts, no run: `resultBeside`, below). An earlier failure is kept on its remaining CI gates (`failedBeside`, the
   failure's reason), so a later cancel wakes it as a failure that names the earlier one, never as "cancelled, do not
   re-run".
 - Its CI gates are set aside (`WorkItem.ciHeld`), and one `pr` gate marked `ciHold` stands in for each worker whose
@@ -1690,11 +1691,13 @@ first. That wake comes once per cancel and setter: a CI wait on the same cancel 
 by the same setter after the watch first read it on one of theirs (the worker found no hang and blocked again, as its
 note says) is held like any cancel (`ranLongSeen` in BlockerWatch; reviews 8 and 9). A re-run is a new cancel: if it
 hangs again, its worker is woken again. `ranLongSeen` is in memory, so after a portal restart such a re-blocked wait
-wakes its worker once more (then it is held). A worker with several CI waits, one of which cleared with such a cancel
-while it still waited on the others (`ranLongBeside`, read from the note the reading ends with, which names its pull request: `ranLongNote`), is
-never set aside by a hold, as with a failure beside (review 10). That note is read from the text alone, so a cancel
-its worker was already woken for, then blocked on again beside another wait, still keeps the hold off that worker: one
-extra wake, never a later one (review 11). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
+wakes its worker once more (then it is held). A worker with several CI waits, one of which cleared with anything but a
+plain cancel while it still waited on the others (it passed, hung for 6 hours, conflicts, had no run, could not be read,
+or was cancelled after a job may have hit its time limit, told by the note the reading ends with, which names its pull
+request: `ranLongNote`), is never set aside by a hold, as with a failure beside (`resultBeside`, reviews 10 and 12): its
+later cancel wakes it at the same minute as without a hold. That is read from the reasons' text alone, so a time-limit
+cancel its worker was already woken for, then blocked on again beside another wait, still keeps the hold off that
+worker: one extra wake, never a later one (review 11). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
 15:53Z clear-out have no `runner_name`, and their `started_at` is when they were queued, up to 80 minutes before the
 cancel). Jobs that cannot be read, more than ten cancelled runs, and a check read with no times count as `ranLong` too, and so
 does a check on the per-PR check list (`checksState`) that took 5 minutes or more from its start to its cancel: that list

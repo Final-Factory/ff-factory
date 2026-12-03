@@ -5635,7 +5635,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // another gate of the same worker would keep that gate's clearing (a failure) from waking it. One that waits on more is
       // woken as ever, and told of the hold (heldNote); so is one whose CI already failed on another gate (failedBeside).
       // Another worker's gates (a pair run's other leg) do not matter: each worker has its own stand-in.
-      const whole = (by: string) => gates.filter((g) => g.by === by).every((g) => heldBy(g, h) && only(g) && !g.failedBeside && !g.ranLongBeside);
+      const whole = (by: string) => gates.filter((g) => g.by === by).every((g) => heldBy(g, h) && only(g) && !g.failedBeside && !g.resultBeside);
       const aside = gates.filter((g) => heldBy(g, h) && whole(g.by));
       if (!aside.length) continue;
       const left = gates.filter((g) => !aside.includes(g));
@@ -10340,6 +10340,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const cRefs = cancelledRefs(why);
     const goneBy = new Map<string | undefined, string[]>();
     for (const g of gone) goneBy.set(gateSetter(g), [...(goneBy.get(gateSetter(g)) ?? []), ...(g.ref ? [g.ref] : [])]);
+    // Review 12: a setter's CI wait that cleared with anything but a plain cancel (a pass, a 6 h hang, a conflict, no run, an
+    // unreadable CI, a cancel that may be a time-limit hang): a hold must not set this setter's other CI waits aside.
+    const ranLongRefs = [...why.matchAll(RAN_LONG_RE)].map((m) => m[1]);
+    const resultBy = new Set(gone.filter((g) => g.kind === 'ci' && (!g.ref || !cRefs.includes(g.ref) || ranLongRefs.includes(g.ref))).map(gateSetter));
     const failedFor = (refs: readonly string[]) => anyFailed && (!failRefs.length || failRefs.some((r) => refs.includes(r)));
     for (const g of left) {
       const refs = goneBy.get(gateSetter(g));
@@ -10352,8 +10356,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w7945: a CI wait that cleared only cancelled while its worker still waits on more: its wake says so (cancelledBeside).
       const mine = cRefs.filter((r) => refs.includes(r));
       if (mine.length) g.cancelledBeside = [...new Set([...(g.cancelledBeside ?? []), ...mine])];
-      // One that may have hit its time limit (ranLong) keeps a hold off this worker's other CI waits (review 10).
-      if (g.kind === 'ci' && [...why.matchAll(RAN_LONG_RE)].some((m) => refs.includes(m[1]))) g.ranLongBeside = true;
+      if (g.kind === 'ci' && resultBy.has(gateSetter(g))) g.resultBeside = true;
     }
     w.blocked = left[0];
     w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;

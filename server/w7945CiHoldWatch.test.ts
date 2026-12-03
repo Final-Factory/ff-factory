@@ -304,6 +304,42 @@ test('w7945 watch: a time-limit cancel that cleared beside another CI wait keeps
   }
 });
 
+test('w7945 watch: a hang, a conflict or a pass that cleared beside another CI wait keeps the hold off that worker (review 12)', async (t) => {
+  const PR2 = `${FFU}#1501`;
+  const cancelledOf = (ref: string) => ({ ...CANCELLED, cancelId: `runs:${ref.split('#')[1]}/1`, text: `CI on ${ref} finished: 1 of 1 workflow runs cancelled, not failed (ci)` }) as Reading;
+  const sibling = [{ kind: 'ci' as const, ref: PR2, what: `CI on ${PR2}`, at: at(0), by: 'worker s1', head: 'abc1234' }];
+  // A 6 h hang: #1500's wait is 5 h old and hangs at minute 60; the owner cancels #1501 at minute 90.
+  const hang = async (holdAt?: number) => {
+    const s = await setup(t, at(-5 * 60 * MIN), { alsoBlocked: sibling });
+    if (holdAt === 0) s.hold();
+    return s.run(1, 300, 1, (mm) => {
+      if (holdAt && mm === holdAt) s.hold();
+      if (mm === 90) s.ci[PR2] = cancelledOf(PR2);
+    });
+  };
+  const hb = await hang();
+  assert.ok(hb !== undefined && hb >= 90 && hb <= 92, `hang: ${hb}`);
+  assert.equal(await hang(0), hb, 'hang: hold set first');
+  assert.equal(await hang(70), hb, 'hang: hold set after the hang cleared beside');
+  // A conflict (#1500 cancelled on a PR that conflicts) or a pass at minute 5; #1501 cancelled at minute 30.
+  for (const kind of ['conflict', 'green'] as const) {
+    const go = async (holdAt?: number) => {
+      const s = await setup(t, at(-10 * MIN), { alsoBlocked: sibling });
+      if (holdAt === 0) s.hold();
+      return s.run(1, 200, 1, (mm) => {
+        if (mm === 5 && kind === 'conflict') { s.ci[PR] = cancelledOf(PR); s.health[PR] = { state: 'open', head: 'abc1234', conflict: { base: 'main' } }; }
+        if (mm === 5 && kind === 'green') s.ci[PR] = { done: true, green: true, text: `CI on ${PR} finished: all 1 workflow runs passed or skipped`, head: 'abc1234' } as Reading;
+        if (holdAt && mm === holdAt) s.hold();
+        if (mm === 30) s.ci[PR2] = cancelledOf(PR2);
+      });
+    };
+    const base = await go();
+    assert.ok(base !== undefined && base >= 30 && base <= 32, `${kind}: ${base}`);
+    assert.equal(await go(0), base, `${kind}: hold set first`);
+    assert.equal(await go(10), base, `${kind}: hold set after it cleared beside`);
+  }
+});
+
 test('w7945 watch: a held PR merged at a head someone else moved wakes its worker at the same minute as without a hold (review 7)', async (t) => {
   const minute = async (held: boolean) => {
     const s = await setup(t);
@@ -357,5 +393,7 @@ test('w7945 watch: a pair run leg is not marked failed by the other leg’s fail
   await s.run(1, 1);
   const left = gatesOf(s.store.work.get('w100')!);
   assert.deepEqual(left.map((g) => [g.ref, g.failedBeside]), [[PR3, undefined]], "s2's wait keeps no failure of s1's");
-  assert.match(s.hold(), /Held now: w100/);
+  // s2's own #1501 passed beside it (review 12): a real result, so the hold does not set s2's CI aside either.
+  assert.equal(left[0].resultBeside, true);
+  assert.doesNotMatch(s.hold(), /Held now: w100/);
 });
