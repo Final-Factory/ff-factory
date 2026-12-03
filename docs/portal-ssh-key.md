@@ -109,9 +109,12 @@ install or update the machine's installer:
   sends without `from=` (it never read its own address) leaves the machine's existing `from=` in place;
 - on a Windows administrator, writes the admin file through the install's administrator step (`strict` on its
   `authorize-key` step, checked by `elevatedCheck.ts`) and removes the key from the account's own
-  `~/.ssh/authorized_keys`, which sshd ignores for an administrator;
-- where the portal lists the machine unused (`portalSsh.unused`, or it joined without ssh), removes the key instead of
-  writing it (the admin file through the administrator step).
+  `~/.ssh/authorized_keys`, which sshd ignores for an administrator while `sshd_config` keeps Windows' default
+  `Match Group administrators` block (check that block on the machine before enforcing it);
+- where the portal lists the machine in `portalSsh.unused`, removes the key instead of writing it (the admin file
+  through the administrator step). An install or update run without ssh (`--no-ssh`, a machine that joined so) or on a
+  computer where no sshd answers skips the key step altogether, so it removes nothing there; the audit still names a
+  key it finds.
 
 A rerun writes the same line and changes nothing. The audit line then says `(w7722, enforce (w7957))`.
 
@@ -129,8 +132,9 @@ Warn (the default) is the line as before w7957: the portal's IPv4 now, written a
   the file is the account's own, written in the installer's own process.
 - **An update over the portal's ssh** into an administrator is elevated: the step runs with no prompt. This is the
   route that writes enforce on LothDesktop and BEAST.
-- **A person at the PC** running `install.ps1 -Update` from an administrator PowerShell, or accepting a link update's
-  prompt.
+- **A person at the PC** running `install.ps1 -Update` from an administrator PowerShell. A link update raises no
+  administrator prompt for the key alone (the key is not part of the helper baseline it heals), so accepting a prompt
+  is no route for it.
 - The SYSTEM baseline runner has no key job (`scripts/worker/baselineEnforce.ts`: "No firewall, key, dev-drive or
   removal step").
 
@@ -145,8 +149,8 @@ If an enforced entry refuses the portal:
 3. **Rewrite the line without ssh**:
    - macOS, Linux and a Windows standard account: `machine_update` over the link; the installer writes the warn line
      unattended.
-   - A Windows administrator (LothDesktop, BEAST): a person at the PC, either running `install.ps1 -Update` from an
-     administrator PowerShell, or accepting the administrator prompt of a link update. Stage 3 (a standard account)
+   - A Windows administrator (LothDesktop, BEAST): a person at the PC running `install.ps1 -Update` from an
+     administrator PowerShell, or an update over the portal's ssh while it still gets in. Stage 3 (a standard account)
      moves the line into the account's own file and makes this an unattended link update too.
 
 Stage 2 tests step 3 on LothDesktop before it enforces anything.

@@ -45,7 +45,7 @@ export function withAuthorizedKey(text: string, line: string): { text: string; c
 
 /** The from= value of an authorized_keys line's options, or undefined (none, or no options). */
 export function fromOf(line: string): string | undefined {
-  return /^(?:[^\s"]|"[^"]*")*?(?:^|,)from="([^"]*)"/.exec(line.trimStart())?.[1];
+  return /^(?:[^\s"]|"[^"]*")*?(?:^|,)from="([^"]*)"/i.exec(line.trimStart())?.[1];
 }
 
 /**

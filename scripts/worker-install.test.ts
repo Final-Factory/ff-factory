@@ -1533,6 +1533,7 @@ test('w7957: withStrictKey keeps one strict line for the portal key: replaced in
   assert.equal(fromOf(strict), `100.124.172.97,${V6}`);
   assert.equal(fromOf(`no-pty,from="1.2.3.4" ssh-ed25519 AAAA`), '1.2.3.4');
   assert.equal(fromOf(`ssh-ed25519 AAAA from="x"`), undefined);
+  assert.equal(fromOf(`FROM="5.6.7.8" ssh-ed25519 AAAA`), '5.6.7.8', 'sshd reads option names in any case');
   const bare = PORTAL_LINE.replace(/^from="[^"]*",/, '');
   // A hand-pasted bare line and a duplicate, around another key and a comment.
   const before = `# keys\n${bare}\n${OTHER}\n${PORTAL_LINE}\n`;
