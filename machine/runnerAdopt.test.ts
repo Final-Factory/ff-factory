@@ -380,7 +380,7 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1 noreplace=1`, `task run ${NAME}`],
+      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1 noreplace=1`, `task run ${NAME}`],
     );
     // w7725: the installer's fresh stage is gone after the run
     assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), []);
@@ -1557,5 +1557,16 @@ test('w7768 item 1: csHelperAsync builds once, by a child the event loop runs be
     assert.deepEqual(fs.readdirSync(path.join(dir, 'bin')), [path.basename(exe!)]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7959: an adopted runner registers ffu (and ffu-gpu where wanted), never the old OS labels, and leaves its OS to GitHub', () => {
+  assert.equal(ADOPT_PROFILES.lothlaptop.labels, 'ffu,ffu-gpu');
+  for (const [machine, p] of Object.entries(ADOPT_PROFILES)) {
+    const labels = p.labels.split(',');
+    assert.ok(labels.includes('ffu') || labels.includes('ffu-gpu'), `${machine} registers neither ffu nor ffu-gpu`);
+    for (const old of ['ffu-windows', 'ffu-linux', 'ffu-macos', 'ffu-linux-biscuit']) assert.ok(!labels.includes(old), `${machine} registers ${old}`);
+    // config.cmd adds self-hosted and the OS and architecture labels itself; naming them here would only duplicate them.
+    for (const builtin of ['self-hosted', 'Windows', 'Linux', 'macOS', 'X64', 'ARM64']) assert.ok(!labels.includes(builtin), `${machine} names ${builtin}`);
   }
 });

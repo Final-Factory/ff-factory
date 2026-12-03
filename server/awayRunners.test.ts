@@ -8,48 +8,48 @@ import { checksState, ghChecks } from './blockerWatch.ts';
 const RUNNERS_M3_OFF = { runners: [
   { name: 'ffu-biscuit', status: 'online', labels: [{ name: 'self-hosted' }, { name: 'ffu-linux' }] },
   { name: 'ffu-beast', status: 'online', labels: [{ name: 'self-hosted' }, { name: 'ffu-windows' }] },
-  { name: 'ffu-m3', status: 'offline', labels: [{ name: 'self-hosted' }, { name: 'ffu-macos' }] },
-  { name: 'ffu-m3-2', status: 'offline', labels: [{ name: 'self-hosted' }, { name: 'ffu-macos' }] },
+  { name: 'ffu-m3', status: 'offline', labels: [{ name: 'self-hosted' }, { name: 'macOS' }] },
+  { name: 'ffu-m3-2', status: 'offline', labels: [{ name: 'self-hosted' }, { name: 'macOS' }] },
 ] };
 const RUNNERS_M3_ON = { runners: RUNNERS_M3_OFF.runners.map((r) => (r.name === 'ffu-m3' ? { ...r, status: 'online' } : r)) };
 const JOBS_ONLY_MAC = [
   { name: 'check', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-linux'] },
   { name: 'test (ffu-windows)', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-windows'] },
-  { name: 'test (ffu-macos)', status: 'queued', conclusion: null, labels: ['self-hosted', 'ffu-macos'] },
+  { name: 'test (macOS)', status: 'queued', conclusion: null, labels: ['self-hosted', 'macOS'] },
   { name: 'hashcheck (ffu-linux)', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-linux'] },
   { name: 'hashcheck (ffu-windows)', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-windows'] },
-  { name: 'hashcheck (ffu-macos)', status: 'queued', conclusion: null, labels: ['self-hosted', 'ffu-macos'] },
+  { name: 'hashcheck (macOS)', status: 'queued', conclusion: null, labels: ['self-hosted', 'macOS'] },
   { name: 'release', status: 'completed', conclusion: 'skipped', labels: ['self-hosted', 'ffu-linux'] },
 ];
 
-test('w3147: away labels are ffu-macos on ffu only, and away only while every runner carrying it is offline', () => {
-  assert.deepEqual(awayLabelsOf('final-factory/ffu'), ['ffu-macos']);
+test('w3147: away labels are macOS on ffu only, and away only while every runner carrying it is offline', () => {
+  assert.deepEqual(awayLabelsOf('final-factory/ffu'), ['macOS']);
   assert.deepEqual(awayLabelsOf('Final-Factory/FinalFactory'), []);
-  assert.deepEqual(offlineLabels(RUNNERS_M3_OFF, ['ffu-macos']), ['ffu-macos']);
-  assert.deepEqual(offlineLabels(RUNNERS_M3_ON, ['ffu-macos']), []);
-  assert.deepEqual(offlineLabels({ runners: [] }, ['ffu-macos']), [], 'no runner with the label: not away');
+  assert.deepEqual(offlineLabels(RUNNERS_M3_OFF, ['macOS']), ['macOS']);
+  assert.deepEqual(offlineLabels(RUNNERS_M3_ON, ['macOS']), []);
+  assert.deepEqual(offlineLabels({ runners: [] }, ['macOS']), [], 'no runner with the label: not away');
 });
 
 test('w3147: a run waiting only on queued macOS legs counts as green; a red, a running macOS leg or a queued Linux leg does not', () => {
-  assert.equal(awaitsOnlyAway(JOBS_ONLY_MAC, ['ffu-macos']), true);
+  assert.equal(awaitsOnlyAway(JOBS_ONLY_MAC, ['macOS']), true);
   assert.equal(awaitsOnlyAway(JOBS_ONLY_MAC, []), false);
   const red = JOBS_ONLY_MAC.map((j) => (j.name === 'test (ffu-windows)' ? { ...j, conclusion: 'failure' } : j));
-  assert.equal(awaitsOnlyAway(red, ['ffu-macos']), false);
-  const macRunning = JOBS_ONLY_MAC.map((j) => (j.name === 'test (ffu-macos)' ? { ...j, status: 'in_progress' } : j));
-  assert.equal(awaitsOnlyAway(macRunning, ['ffu-macos']), false);
+  assert.equal(awaitsOnlyAway(red, ['macOS']), false);
+  const macRunning = JOBS_ONLY_MAC.map((j) => (j.name === 'test (macOS)' ? { ...j, status: 'in_progress' } : j));
+  assert.equal(awaitsOnlyAway(macRunning, ['macOS']), false);
   const linuxQueued = JOBS_ONLY_MAC.map((j) => (j.name === 'check' ? { ...j, status: 'queued', conclusion: null } : j));
-  assert.equal(awaitsOnlyAway(linuxQueued, ['ffu-macos']), false);
-  assert.equal(awaitsOnlyAway(JOBS_ONLY_MAC.filter((j) => j.status === 'completed'), ['ffu-macos']), false, 'a finished run is not this case');
-  assert.equal(isAwayLeg({ name: 'test (ffu-macos)', status: 'QUEUED' }, ['ffu-macos']), true, 'a rollup check by its matrix name');
+  assert.equal(awaitsOnlyAway(linuxQueued, ['macOS']), false);
+  assert.equal(awaitsOnlyAway(JOBS_ONLY_MAC.filter((j) => j.status === 'completed'), ['macOS']), false, 'a finished run is not this case');
+  assert.equal(isAwayLeg({ name: 'test (macOS)', status: 'QUEUED' }, ['macOS']), true, 'a rollup check by its matrix name');
 });
 
 test('w3147: the rollup reading leaves queued macOS checks out only when the label is away', () => {
   const rollup = JOBS_ONLY_MAC.map((j) => ({ name: j.name, status: j.status.toUpperCase(), conclusion: j.conclusion?.toUpperCase() }));
   const ref = 'Final-Factory/ffu#270';
   assert.equal(checksState({ state: 'OPEN', statusCheckRollup: rollup }, ref).done, false);
-  const s = checksState({ state: 'OPEN', statusCheckRollup: rollup }, ref, ['ffu-macos']);
+  const s = checksState({ state: 'OPEN', statusCheckRollup: rollup }, ref, ['macOS']);
   assert.equal(s.green, true);
-  assert.match(s.text, /all 5 checks passed or skipped; 2 ffu-macos legs still queued/);
+  assert.match(s.text, /all 5 checks passed or skipped; 2 macOS legs still queued/);
 });
 
 const fakeGh = (runners: object, jobs: object[]) => (cmd: string, args: string[]) => {
@@ -84,14 +84,14 @@ test('w3147: the portal CI wait reads a run waiting only on queued macOS legs as
   };
   const s = await ghChecks('Final-Factory/ffu#270', run as never);
   assert.equal(s.green, true);
-  assert.match(s.text, /all 1 workflow runs passed or skipped; 2 ffu-macos legs/);
+  assert.match(s.text, /all 1 workflow runs passed or skipped; 2 macOS legs/);
 });
 
 test('w3147: when the token cannot list the runners, FF Factory seeing the m3 offline stands in (and online or unknown does not)', async () => {
-  assert.deepEqual(offlineByMachine(['ffu-macos'], (id) => (id === 'm3' ? false : true)), ['ffu-macos']);
-  assert.deepEqual(offlineByMachine(['ffu-macos'], () => true), []);
-  assert.deepEqual(offlineByMachine(['ffu-macos'], () => undefined), []);
-  assert.deepEqual(offlineByMachine(['ffu-macos']), []);
+  assert.deepEqual(offlineByMachine(['macOS'], (id) => (id === 'm3' ? false : true)), ['macOS']);
+  assert.deepEqual(offlineByMachine(['macOS'], () => true), []);
+  assert.deepEqual(offlineByMachine(['macOS'], () => undefined), []);
+  assert.deepEqual(offlineByMachine(['macOS']), []);
   // Measured 2026-11-06 04:45Z: the portal's token is refused the repository's runner list (Administration: read).
   const run = (m3: boolean | undefined) => async (_cmd: string, args: string[]) => {
     const a = args.join(' ');
@@ -113,9 +113,9 @@ test('w3147: when the token cannot list the runners, FF Factory seeing the m3 of
 // test (ffu-windows) failed 16:46:56Z, both macOS legs queued with every m3 runner offline, the Linux legs still going).
 const JOBS_318_WINDOWS_RED = [
   { name: 'check', status: 'in_progress', conclusion: null, labels: ['self-hosted', 'ffu-linux'] },
-  { name: 'test (ffu-macos)', status: 'queued', conclusion: null, labels: ['self-hosted', 'ffu-macos'] },
+  { name: 'test (macOS)', status: 'queued', conclusion: null, labels: ['self-hosted', 'macOS'] },
   { name: 'hashcheck (ffu-windows)', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-windows'] },
-  { name: 'hashcheck (ffu-macos)', status: 'queued', conclusion: null, labels: ['self-hosted', 'ffu-macos'] },
+  { name: 'hashcheck (macOS)', status: 'queued', conclusion: null, labels: ['self-hosted', 'macOS'] },
   { name: 'test (ffu-windows)', status: 'completed', conclusion: 'failure', labels: ['self-hosted', 'ffu-windows'] },
   { name: 'hashcheck (ffu-linux)', status: 'queued', conclusion: null, labels: ['self-hosted', 'ffu-linux'] },
   { name: 'lint', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-linux'] },
@@ -124,8 +124,8 @@ const JOBS_318_WINDOWS_RED = [
 ];
 // w3272: Final-Factory/ffu #292's run 42249832978 when the portal settled it green at 16:38Z (every leg but macOS done).
 const JOBS_292_GREEN = [
-  { name: 'hashcheck (ffu-macos)', status: 'queued', conclusion: null, labels: ['self-hosted', 'ffu-macos'] },
-  { name: 'test (ffu-macos)', status: 'queued', conclusion: null, labels: ['self-hosted', 'ffu-macos'] },
+  { name: 'hashcheck (macOS)', status: 'queued', conclusion: null, labels: ['self-hosted', 'macOS'] },
+  { name: 'test (macOS)', status: 'queued', conclusion: null, labels: ['self-hosted', 'macOS'] },
   { name: 'check', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-linux'] },
   { name: 'lint', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-linux'] },
   { name: 'test (ffu-windows)', status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ffu-windows'] },
@@ -164,7 +164,7 @@ test('w3272: every leg that can run green with the macOS legs queued ends the po
   const s = await ghChecks('Final-Factory/ffu#292', portalGh(JOBS_292_GREEN) as never, m3(false));
   assert.equal(s.done, true);
   assert.equal(s.green, true);
-  assert.match(s.text, /2 ffu-macos legs still queued/);
+  assert.match(s.text, /2 macOS legs still queued/);
   const on = await ghChecks('Final-Factory/ffu#292', portalGh(JOBS_292_GREEN, RUNNERS_M3_ON) as never, m3(true));
   assert.equal(on.done, false, 'the m3 online: its legs will run, so they are waited for');
 });
@@ -184,7 +184,7 @@ test('w3272: ff-pr reads a failed leg as a red run at once, the m3 on or off', (
 
 test('w3272: the rollup reading ends an ffu wait on a failed check while others still run; other repositories wait', () => {
   const rollup = JOBS_318_WINDOWS_RED.map((j) => ({ name: j.name, status: j.status.toUpperCase(), conclusion: j.conclusion?.toUpperCase() }));
-  const s = checksState({ state: 'OPEN', statusCheckRollup: rollup }, 'Final-Factory/ffu#318', ['ffu-macos']);
+  const s = checksState({ state: 'OPEN', statusCheckRollup: rollup }, 'Final-Factory/ffu#318', ['macOS']);
   assert.equal(s.done, true);
   assert.notEqual(s.green, true);
   assert.match(s.text, /test \(ffu-windows\)/);
@@ -200,8 +200,8 @@ const REPO_AFTER_MOVE = { total_count: 2, runners: [
 ] };
 const orgList = (m3: 'online' | 'offline') => ({ total_count: 3, runners: [
   { id: 30, name: 'ffghr-loth2400-ffu1-69d81031', status: 'online', labels: [{ name: 'Linux' }, { name: 'ffu-linux' }, { name: 'ffu-ffbox' }] },
-  { id: 31, name: 'ffu-m3', status: m3, labels: [{ name: 'self-hosted' }, { name: 'ffu-macos' }] },
-  { id: 32, name: 'ffu-m3-2', status: 'offline', labels: [{ name: 'self-hosted' }, { name: 'ffu-macos' }] },
+  { id: 31, name: 'ffu-m3', status: m3, labels: [{ name: 'self-hosted' }, { name: 'macOS' }] },
+  { id: 32, name: 'ffu-m3-2', status: 'offline', labels: [{ name: 'self-hosted' }, { name: 'macOS' }] },
 ] });
 /** gh as the runner reads see it: the repository's list `own`, the organization's `org` (undefined: refused, HTTP 403). */
 const twoLists = (own: object | undefined, org: object | undefined, jobs: object[] = JOBS_ONLY_MAC) => {
@@ -235,11 +235,11 @@ const twoLists = (own: object | undefined, org: object | undefined, jobs: object
 };
 const ciRun = (): WorkflowRun[] => [{ databaseId: 42126190535, name: 'ci', workflowName: 'ci', status: 'in_progress' }];
 
-test('w6828: ffu-m3 only in the organization list, offline: ffu-macos is away for ff-pr and the portal; online: not', async () => {
-  assert.deepEqual(awayLabels(mergeRunners(REPO_AFTER_MOVE, orgList('offline')), ['ffu-macos']), ['ffu-macos']);
-  assert.deepEqual(awayLabels(mergeRunners(REPO_AFTER_MOVE, orgList('online')), ['ffu-macos']), []);
-  // Before w6828 only the repository's list was read: no runner with ffu-macos, so not away.
-  assert.deepEqual(offlineLabels(REPO_AFTER_MOVE, ['ffu-macos']), []);
+test('w6828: ffu-m3 only in the organization list, offline: macOS is away for ff-pr and the portal; online: not', async () => {
+  assert.deepEqual(awayLabels(mergeRunners(REPO_AFTER_MOVE, orgList('offline')), ['macOS']), ['macOS']);
+  assert.deepEqual(awayLabels(mergeRunners(REPO_AFTER_MOVE, orgList('online')), ['macOS']), []);
+  // Before w6828 only the repository's list was read: no runner with macOS, so not away.
+  assert.deepEqual(offlineLabels(REPO_AFTER_MOVE, ['macOS']), []);
   const off = twoLists(REPO_AFTER_MOVE, orgList('offline'));
   const runs = ciRun();
   assert.equal(settleAwayRuns({ run: off.sync }, 'Final-Factory/ffu', runs), 2);
@@ -251,7 +251,7 @@ test('w6828: ffu-m3 only in the organization list, offline: ffu-macos is away fo
   // The portal, with FF Factory's link to the m3 up: the runner lists decide, not the machine link.
   const s = await ghChecks('Final-Factory/ffu#401', twoLists(REPO_AFTER_MOVE, orgList('offline')).portal as never, m3(true));
   assert.equal(s.green, true);
-  assert.match(s.text, /2 ffu-macos legs/);
+  assert.match(s.text, /2 macOS legs/);
   const s2 = await ghChecks('Final-Factory/ffu#401', twoLists(REPO_AFTER_MOVE, orgList('online')).portal as never, m3(true));
   assert.notEqual(s2.done, true);
 });
@@ -279,12 +279,12 @@ test('w6828: an organization list refused keeps the repository list alone (today
 
 test('w6828: no listed runner carries the label: the machine link answers instead of "not away"', async () => {
   const none = { runners: REPO_AFTER_MOVE.runners };
-  assert.deepEqual(awayLabels(none, ['ffu-macos'], m3(false)), ['ffu-macos']);
-  assert.deepEqual(awayLabels(none, ['ffu-macos'], m3(true)), []);
-  assert.deepEqual(awayLabels(none, ['ffu-macos'], () => undefined), []);
-  assert.deepEqual(awayLabels(none, ['ffu-macos']), [], 'ff-pr has no machine link: not away');
+  assert.deepEqual(awayLabels(none, ['macOS'], m3(false)), ['macOS']);
+  assert.deepEqual(awayLabels(none, ['macOS'], m3(true)), []);
+  assert.deepEqual(awayLabels(none, ['macOS'], () => undefined), []);
+  assert.deepEqual(awayLabels(none, ['macOS']), [], 'ff-pr has no machine link: not away');
   // A label some runner carries goes by the runners, whatever the machine link says.
-  assert.deepEqual(awayLabels(RUNNERS_M3_ON, ['ffu-macos'], m3(false)), []);
+  assert.deepEqual(awayLabels(RUNNERS_M3_ON, ['macOS'], m3(false)), []);
   const g = twoLists(none, { total_count: 0, runners: [] });
   assert.equal((await ghChecks('Final-Factory/ffu#403', g.portal as never, m3(false))).green, true);
   assert.notEqual((await ghChecks('Final-Factory/ffu#403', g.portal as never, m3(true))).done, true);
@@ -299,7 +299,7 @@ test('w6828: the two lists merge each runner once, and a list of more than 100 r
   assert.equal(nextRunnerPage(1, { total_count: 100, runners: full.runners }, 100), undefined);
   assert.equal(nextRunnerPage(RUNNER_PAGES, full, 500), undefined);
   // ff-pr reads the second page of an organization list of 101 runners and finds ffu-m3 there.
-  const page2 = { total_count: 101, runners: [{ id: 999, name: 'ffu-m3', status: 'offline', labels: [{ name: 'ffu-macos' }] }] };
+  const page2 = { total_count: 101, runners: [{ id: 999, name: 'ffu-m3', status: 'offline', labels: [{ name: 'macOS' }] }] };
   const page1 = { total_count: 101, runners: Array.from({ length: 100 }, (_, i) => ({ id: i, name: `r${i}`, status: 'online', labels: [{ name: 'ffu-linux' }] })) };
   const run = (_cmd: string, args: string[]) => {
     const a = args.join(' ');
@@ -314,7 +314,7 @@ test('w6828: the two lists merge each runner once, and a list of more than 100 r
 
 test('w6830: a runner list whose later page fails is unreadable, not whole (an online runner may sit on the unread page)', async () => {
   const page1 = { total_count: 101, runners: [
-    { id: 31, name: 'ffu-m3', status: 'offline', labels: [{ name: 'ffu-macos' }] },
+    { id: 31, name: 'ffu-m3', status: 'offline', labels: [{ name: 'macOS' }] },
     ...Array.from({ length: 99 }, (_, i) => ({ id: 100 + i, name: `r${i}`, status: 'online', labels: [{ name: 'ffu-linux' }] })),
   ] };
   const answer = (a: string) => {
@@ -326,7 +326,7 @@ test('w6830: a runner list whose later page fails is unreadable, not whole (an o
   };
   const sync = (_cmd: string, args: string[]) => answer(args.join(' ')) ?? { code: 1, out: '', err: 'unexpected' };
   const runs = ciRun();
-  assert.equal(settleAwayRuns({ run: sync }, 'Final-Factory/ffu', runs), 0, 'ff-pr: the cut-short org list is dropped, no runner carries ffu-macos');
+  assert.equal(settleAwayRuns({ run: sync }, 'Final-Factory/ffu', runs), 0, 'ff-pr: the cut-short org list is dropped, no runner carries macOS');
   assert.equal(runs[0].status, 'in_progress');
   const portal = async (_cmd: string, args: string[]) => {
     const a = args.join(' ');
@@ -338,6 +338,15 @@ test('w6830: a runner list whose later page fails is unreadable, not whole (an o
     if (a.includes('actions/runs?head_sha')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [{ id: 7, name: 'ci', status: 'in_progress', conclusion: null }] }), stderr: '' };
     return { code: 1, stdout: '', stderr: `unexpected ${a}` };
   };
-  // The portal: the org list is dropped, the repository's carries no ffu-macos, so the machine link (up) answers: not away.
+  // The portal: the org list is dropped, the repository's carries no macOS, so the machine link (up) answers: not away.
   assert.notEqual((await ghChecks('Final-Factory/ffu#404', portal as never, m3(true))).done, true);
+});
+
+test('w7959: the away label is GitHub\'s own macOS, on the m3; the old ffu-macos label is no longer read', () => {
+  assert.deepEqual(awayLabelsOf('Final-Factory/ffu'), ['macOS']);
+  assert.deepEqual(offlineByMachine(['macOS'], (id) => (id === 'm3' ? false : true)), ['macOS']);
+  assert.deepEqual(offlineByMachine(['ffu-macos'], () => false), [], 'ffu-macos is no machine of FF Factory\'s any more');
+  // A macOS leg as ffu's workflow now asks for one: runs-on [self-hosted, ffu, macOS].
+  assert.equal(isAwayLeg({ name: 'test (macOS)', status: 'queued', labels: ['self-hosted', 'ffu', 'macOS'] }, ['macOS']), true);
+  assert.equal(isAwayLeg({ name: 'test (Windows)', status: 'queued', labels: ['self-hosted', 'ffu', 'Windows'] }, ['macOS']), false);
 });
