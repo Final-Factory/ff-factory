@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkMode, checkSteps, readStepsFile, stepsFromBytes, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
-import { aclArgs, authorizeIn, authorizedKeysFile, revokeIn } from './portalSsh.ts';
+import { aclArgs, authorizeIn, authorizedKeysFile, revokeIn, strictIn, strictSaid } from './portalSsh.ts';
 import { csHelper } from '../../machine/csHelper.ts';
 import { elevatedTools, installReadLogTask, removeReadLogTask, stepEnv, systemDirectory, systemRun } from './readLogTask.ts';
 import { installBaselineRunner, removeBaselineRunner } from './baselineRunner.ts';
@@ -79,10 +79,11 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
         const r = await run(systemExe(POWERSHELL), [...s.args, '-LogFile', log]);
         if (r.code !== 0) throw new Error(`firewall.ps1 exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-400)}`);
       } else if (s.kind === 'authorize-key') {
-        const r = authorizeIn(s.file, s.line);
+        // w7957: an enforce machine's step is strict (one line, duplicates removed, from= never dropped).
+        const r = s.strict ? strictIn(s.file, s.line) : authorizeIn(s.file, s.line);
         const acl = await run(systemExe('icacls.exe'), aclArgs(s.file, true));
         if (acl.code !== 0) throw new Error(`icacls ${s.file} exited ${acl.code}: ${(acl.stderr || acl.stdout).trim().slice(-300)}`);
-        note(`The portal's ssh key: ${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${s.file} (Administrators and SYSTEM only).`);
+        note(`The portal's ssh key: ${s.strict ? strictSaid(s.file, r as ReturnType<typeof strictIn>) : `${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${s.file}`} (Administrators and SYSTEM only).`);
         note(`key-existed=${r.existed}`);
       } else if (s.kind === 'dev-drive') {
         // devdrive.ps1 prints what it did and ends with FFW-DEVDRIVE {json}; its words go to the log, which the caller reads.

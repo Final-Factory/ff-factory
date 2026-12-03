@@ -579,3 +579,5 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 Through `ops_worker machine_update`, the same as today's settings: with `machine_config enforce` set, the update takes
 the file's keys, applies the flags, writes daemon.json and then the file from it. A hand edit on one machine is the difference the config exists to remove. Holds change only in code, approved by
 the person who set them.
+
+`editorFence` and `workerPrefFence` (turning either on needs a go) are moved with `machine_update editor_fence true` / `worker_pref_fence true` (w6340); both are file keys, so under enforce the flag wins over the file's value and the file is written back from daemon.json afterwards.

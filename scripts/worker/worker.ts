@@ -61,7 +61,7 @@ import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machine
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigWritersMode, writersWords, WRITERS_UNREAD, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
-import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
+import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, strictIn, strictSaid, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
@@ -1906,14 +1906,16 @@ export { elevatedCheckContext, elevatedFromFile, runElevatedSteps } from './elev
 export const callerCheckMode = (env: NodeJS.ProcessEnv = process.env): CheckMode => checkMode(env.FFW_ELEVATED_CHECK, 'enforce');
 
 /** The portal's key line for this machine and where it goes (w568), or why not (the step is skipped, never fatal). */
-async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string; failed?: true; noSshd?: true }> {
+async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean; mode: 'warn' | 'enforce'; unused?: true; userFile: string } | { skip: string; failed?: true; noSshd?: true }> {
   if (o.ssh === false) return { skip: 'skipped (--no-ssh)' };
   // lothsahn (w6913): "put the portal's key on Macs and Linux where Remote Login or sshd is already on"; never turned on here.
   if (!(await sshdAnswers())) return { skip: `no sshd answers on this computer (${isWin ? 'the OpenSSH Server service' : isLinux ? 'sshd' : 'Remote Login'} is off), so no key; the next install or update adds it once one runs`, noSshd: true };
   const k = await fetchPortalKey(o.portalUrl, o.token);
   if (!k.ok) return { skip: k.error, failed: true };
   const admin = isWin && !o.sshUser && adminFromProbe(await ps('checking whether this account is an administrator', ADMIN_PROBE_PS));
-  return { file: authorizedKeysFile(process.platform, home, admin), line: k.key.authorizedKey, admin };
+  // w7957: the mode and unused come from the portal (app config portalSsh); userFile is the account's own file, which sshd
+  // ignores for a Windows administrator (Microsoft's OpenSSH key management guide), so enforce removes the key there.
+  return { file: authorizedKeysFile(process.platform, home, admin), line: k.key.authorizedKey, admin, mode: k.key.mode, ...(k.key.unused ? { unused: true as const } : {}), userFile: authorizedKeysFile(process.platform, home, false) };
 }
 
 /** This computer's tailnet name (Tailscale's CLI), or undefined. */
@@ -2230,8 +2232,42 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
     writeManifest(l.root, m);
   }
   if ('skip' in key) say(`The portal's ssh key: not added (${key.skip})${'failed' in key ? '; root.json records it, and the next install or update tries again' : ''}.`);
-  else if (isWin && key.admin) steps.push({ kind: 'authorize-key', file: key.file, line: key.line });
-  else {
+  else if (key.mode === 'enforce' && key.unused) {
+    // w7957, enforce on a machine whose ssh the portal never uses: the key comes out, nothing is added.
+    const blob = keyBlob(key.line)!;
+    try {
+      say(`The portal's ssh key: removed ${revokeIn(key.userFile, blob)} line(s) from ${key.userFile}; the portal does not use this machine's ssh (w7957, enforce).`);
+    } catch (e) {
+      say(`WARNING: The portal's ssh key: could not remove it from ${key.userFile} (${(e as Error).message}); the next update tries again.`);
+    }
+    if (isWin && key.admin) steps.push({ kind: 'revoke-key', file: key.file, blob });
+    m.outside = m.outside.filter((x) => !(x.kind === 'authorized-key' && x.note === blob));
+    delete m.portalKeyPending;
+    writeManifest(l.root, m);
+  } else if (isWin && key.admin) {
+    steps.push({ kind: 'authorize-key', file: key.file, line: key.line, ...(key.mode === 'enforce' ? { strict: true as const } : {}) });
+    if (key.mode === 'enforce') {
+      // w7957: the account's own file is dead for an administrator (sshd reads only the admin file), so a key there is a
+      // line nothing checks and nothing would tighten: it comes out. The admin file's line is written in the step above.
+      try {
+        const n = revokeIn(key.userFile, keyBlob(key.line)!);
+        if (n) say(`The portal's ssh key: removed ${n} line(s) from ${key.userFile}, which sshd ignores for an administrator (w7957, enforce).`);
+      } catch (e) {
+        say(`WARNING: The portal's ssh key: could not remove it from ${key.userFile} (${(e as Error).message}); the next update tries again.`);
+      }
+    }
+  } else if (key.mode === 'enforce') {
+    try {
+      const r = strictIn(key.file, key.line);
+      if (isWin) await must('setting the rights of authorized_keys', 'icacls', aclArgs(key.file, false, f.probe.sid ? `*${f.probe.sid}` : undefined));
+      keyExisted = r.existed;
+      say(`The portal's ssh key: ${strictSaid(key.file, r)}.`);
+    } catch (e) {
+      m.portalKeyPending = { at: now, error: (e as Error).message.slice(0, 300) };
+      writeManifest(l.root, m);
+      say(`WARNING: The portal's ssh key: not written to ${key.file} (${(e as Error).message}); root.json records it, and the next install or update tries again.`);
+    }
+  } else {
     // Never fails the install or update (w6913 fifth review: every update now writes it where an sshd answers): a write
     // that throws is a warning, and root.json records the key as pending, so the next one tries again.
     try {
@@ -2513,6 +2549,10 @@ export interface UpdateFlags {
   workerIntegrityLockGameData?: boolean;
   /** w5703, w7745: Windows only (accepted and written on every OS, read on Windows): daemon.json workerTranscriptLabels: on labels projects Medium so a Low worker cannot plant a file there; lothsahn's heal (2026-12-03) turns it on, off is the way back. Its own flag so machineStandardKeep can remember a lowering. */
   workerTranscriptLabels?: boolean;
+  /** w6340: the sandbox editors' fence, every OS: written as daemon.json's `editorFence` (true enforces, false is off); unset carries daemon.json's (absent: Windows on, macOS warn, Linux off). Turning it on needs lothsahn's go. */
+  editorFence?: boolean;
+  /** w6340 (w5659): macOS only: written as daemon.json's `workerPrefFence`; true refuses fenced workers' and sandbox editors' preference writes (cfprefsd), false is the recovery; unset carries daemon.json's (absent: off). */
+  workerPrefFence?: boolean;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2849,6 +2889,32 @@ export function applyWorkerTranscriptLabels(config: Record<string, unknown>, set
   return setting === undefined ? config : { ...config, workerTranscriptLabels: setting };
 }
 
+/** `--editor-fence true|false` (w6340): daemon.json's `editorFence` boolean; anything else is refused, never guessed at. Exported for tests. */
+export function editorFenceFlag(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'true' && v !== 'false') throw new Error(`--editor-fence is true or false, not "${v}"`);
+  return v === 'true';
+}
+
+/** daemon.json with editorFence set (false is written too: it turns the fence off, where unset is the OS's default); every platform. Exported for tests. */
+export function applyEditorFence(config: Record<string, unknown>, setting: boolean | undefined): Record<string, unknown> {
+  return setting === undefined ? config : { ...config, editorFence: setting };
+}
+
+/** `--worker-pref-fence true|false` (w6340): daemon.json's `workerPrefFence` boolean; anything else is refused, never guessed at. Exported for tests. */
+export function workerPrefFenceFlag(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'true' && v !== 'false') throw new Error(`--worker-pref-fence is true or false, not "${v}"`);
+  return v === 'true';
+}
+
+/** daemon.json with workerPrefFence set (false is written too, the recovery); macOS only: cfprefsd is macOS'. Exported for tests. */
+export function applyWorkerPrefFence(config: Record<string, unknown>, setting: boolean | undefined, platform: NodeJS.Platform = process.platform): Record<string, unknown> {
+  if (setting === undefined) return config;
+  if (platform !== 'darwin') throw new Error(`--worker-pref-fence: macOS only, not ${platform}`);
+  return { ...config, workerPrefFence: setting };
+}
+
 /** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
 export function healExplicit(f: object): string[] {
   return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
@@ -2976,7 +3042,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyWorkerPrefFence(applyEditorFence(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.editorFence), f.workerPrefFence, platform), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3423,6 +3489,8 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.runnerPlace) say(`runner place: ${f.runnerPlace}`);
   if (f.workerIntegrityLockGameData !== undefined) say(`worker integrity lock game data: ${f.workerIntegrityLockGameData ? 'on' : 'off'} (Windows only)`);
   if (f.workerTranscriptLabels !== undefined) say(`worker transcript labels: ${f.workerTranscriptLabels ? 'on' : 'off'} (Windows only)`);
+  if (f.editorFence !== undefined) say(`editor fence: ${f.editorFence}`);
+  if (f.workerPrefFence !== undefined) say(`worker pref fence: ${f.workerPrefFence} (macOS only)`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.workerIsolation) say(`worker isolation: ${f.workerIsolation}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
@@ -4895,6 +4963,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              daemon.json workerIntegrityLockGameData; default: as daemon.json has it, off if it has none)
             [--transcript-labels on|off] (w5703, w7745, Windows only; accepted and written on every OS, in effect on Windows: on labels projects Medium
              so a Low worker cannot plant a file there; off, the way back; daemon.json workerTranscriptLabels; default: as daemon.json has it, off if it has none)
+            [--editor-fence true|false] (w6340, every OS: true enforces the sandbox editors' fence (macOS Seatbelt, Linux Landlock, Windows Low), false
+             turns it off; daemon.json editorFence; default: as daemon.json has it, else the OS's own: on Windows, warn on macOS, off on Linux; turning it on needs lothsahn's go)
+            [--worker-pref-fence true|false] (w6340, w5659, macOS only: true refuses fenced workers' and sandbox editors' preference writes (cfprefsd), false is the
+             recovery; daemon.json workerPrefFence; default: as daemon.json has it, off if it has none)
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
@@ -5090,6 +5162,8 @@ export async function main(argv = process.argv.slice(2)) {
     const runnerPlace = flags.has('runner-place') ? runnerPlaceFlag('') : runnerPlaceFlag(opts['runner-place']);
     const workerIntegrityLockGameData = flags.has('integrity-lock-game-data') ? integrityLockGameDataFlag('') : integrityLockGameDataFlag(opts['integrity-lock-game-data']);
     const workerTranscriptLabels = flags.has('transcript-labels') ? transcriptLabelsFlag('') : transcriptLabelsFlag(opts['transcript-labels']);
+    const editorFence = flags.has('editor-fence') ? editorFenceFlag('') : editorFenceFlag(opts['editor-fence']);
+    const workerPrefFence = flags.has('worker-pref-fence') ? workerPrefFenceFlag('') : workerPrefFenceFlag(opts['worker-pref-fence']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const workerIsolation = flags.has('worker-isolation') ? workerIsolationFlag('') : workerIsolationFlag(opts['worker-isolation']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
@@ -5132,6 +5206,8 @@ export async function main(argv = process.argv.slice(2)) {
       ...(runnerPlace ? { runnerPlace } : {}),
       ...(workerIntegrityLockGameData !== undefined ? { workerIntegrityLockGameData } : {}),
       ...(workerTranscriptLabels !== undefined ? { workerTranscriptLabels } : {}),
+      ...(editorFence !== undefined ? { editorFence } : {}),
+      ...(workerPrefFence !== undefined ? { workerPrefFence } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(workerIsolation ? { workerIsolation } : {}),
       ...(readLog ? { readLog } : {}),

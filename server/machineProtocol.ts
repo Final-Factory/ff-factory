@@ -147,6 +147,10 @@ export interface LinkUpdateFlags {
   updateLock?: 'warn' | 'enforce';
   /** The editor temp folder on or off (w5833), macOS and Linux only: daemon.json `editorTmpdir`; unset: carried. A daemon that predates it ignores it. */
   editorTmpdir?: 'on' | 'off';
+  /** The sandbox editors' fence (w6340): daemon.json `editorFence` as 'true' (enforce) or 'false' (off), any OS; unset: carried. A string so that false is named on the wire, never dropped as unset. A daemon that predates it ignores it. */
+  editorFence?: 'true' | 'false';
+  /** macOS fenced workers' and sandbox editors' preference writes refused (w6340, w5659): daemon.json `workerPrefFence` as 'true' or 'false', macOS only; unset: carried. A daemon that predates it ignores it. */
+  workerPrefFence?: 'true' | 'false';
   /** The path fence on, warn or off (w5863, w5899), macOS and Linux only: daemon.json `pathFence`; unset: carried. A daemon that predates it ignores it. */
   pathFence?: 'off' | 'warn' | 'on';
   /** Medium agents' own temp root and cargo home, warn or on (w5862, w5869; docs/worker-root.md), any OS: daemon.json `mediumAgentFolders`; unset: carried. A daemon that predates it ignores it. */
@@ -335,7 +339,7 @@ export type ToDaemon =
    * (machine/portalSshAudit.ts): the key's base64 (public), the portal's tailnet addresses, the mode (only warn: nothing
    * is refused or changed), and whether the portal uses this machine's ssh at all. At connect; an older daemon ignores it.
    */
-  | { type: 'portal_ssh'; blob?: string; addrs: string[]; mode: 'warn'; unused?: boolean }
+  | { type: 'portal_ssh'; blob?: string; addrs: string[]; mode: 'warn' | 'enforce'; unused?: boolean }
   /** This machine's activity pause (w1574, config machines.activityPause): at connect and when it changes. */
   | { type: 'activity_config'; config: { enabled: boolean; idleMinutes: number } }
   /** The ledger's facts for the stale-output rules (w459): which requests are open and closed. At connect and every few minutes. */
@@ -567,7 +571,7 @@ export type FromDaemon =
   /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */
   | { type: 'baseline'; baseline: unknown }
   /** w7722: the portal ssh key audit's one line (machine/portalSshAudit.ts auditLine): read, judged, nothing refused. */
-  | { type: 'portal_ssh_audit'; line: string; warnings: number; at: string }
+  | { type: 'portal_ssh_audit'; line: string; warnings: number; at: string; mode?: 'warn' | 'enforce' }
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }
   | { type: 'event'; sessionId: string; event: TranscriptEvent }

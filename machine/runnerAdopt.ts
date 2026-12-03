@@ -68,7 +68,9 @@ export interface AdoptProfile {
  */
 export const ADOPT_PROFILES: Readonly<Record<string, AdoptProfile>> = {
   lothlaptop: {
-    labels: 'ffu-windows,ffu-gpu',
+    // w7959: ffu (its non-GPU jobs) and ffu-gpu (its GPU jobs); config.cmd adds self-hosted, Windows and X64 itself, and a
+    // job names its OS by that built-in label, so no ffu-windows (ffu docs/ci-runners.md, "Runner labels").
+    labels: 'ffu,ffu-gpu',
     priority: 7,
     env: [
       ['WGPU_ADAPTER_NAME', 'NVIDIA'],
