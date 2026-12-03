@@ -155,8 +155,12 @@ export async function useTool(request: APIRequestContext, chatId: string, tool: 
 /** Set fields on a request through the test server's own door (e2e/server.ts): to age it, or give it pull requests. */
 export async function patchWork(request: APIRequestContext, id: string, patch: Record<string, unknown>) {
   const port = Number(new URL(test.info().project.use.baseURL!).port) + 200;
-  const r = await request.post(`http://127.0.0.1:${port}/patch-work`, { data: { id, patch } });
-  expect(r.ok(), await r.text()).toBeTruthy();
+  // Retried: the harness opens this port after the portal's own (e2e/server.ts), and Playwright starts the tests once the
+  // portal answers, so the first test of a slow run met ECONNREFUSED here (w7954, measured on LothDesktop).
+  await expect(async () => {
+    const r = await request.post(`http://127.0.0.1:${port}/patch-work`, { data: { id, patch } });
+    expect(r.ok(), await r.text()).toBeTruthy();
+  }).toPass({ intervals: [100, 250, 500, 1000], timeout: 15_000 });
 }
 
 /** Change the route without reloading the page (the app's routes live in the hash). */

@@ -9,13 +9,14 @@ const HOLD_MS = 1500;
  * Keep a list's scroll position while it is not on screen (w1100). The panes of this page are drawn only while open, so
  * a list scrolled down (the dispatcher's requests, the Overview board) was back at the top on the way back from another
  * page or tab. Put the returned ref on the scrolling element; `key` names the list and what it shows (the agent, its
- * tab). The chats keep theirs by message, in web/src/components/Transcript.tsx.
+ * tab). The chats keep theirs by message, in web/src/components/Transcript.tsx. `restore` false (a link to a row in
+ * the list, w7954) leaves the list where the page puts it: the place is still kept as it scrolls.
  */
-export function useKeepScroll(key: string) {
+export function useKeepScroll(key: string, restore = true) {
   return useCallback(
     (el: HTMLElement | null) => {
       if (!el) return;
-      const saved = kept.get(key);
+      const saved = restore ? kept.get(key) : undefined;
       let held = !!saved;
       const apply = () => {
         if (held && saved && Math.abs(el.scrollTop - saved) > 1) el.scrollTop = saved;
@@ -35,6 +36,6 @@ export function useKeepScroll(key: string) {
         for (const t of ['wheel', 'touchstart', 'pointerdown', 'keydown']) el.removeEventListener(t, release);
       };
     },
-    [key],
+    [key, restore],
   );
 }
