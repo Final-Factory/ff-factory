@@ -53,6 +53,7 @@ import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
+import { shimNode } from '../server/agentNode.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
@@ -990,17 +991,60 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
 }
 
 /**
+ * w7946: the node a slot's cargo runner starts, which is the node the worker's own ffu-slot shim runs (shimNode, w6672), never
+ * the writer's process.execPath. The daemon's slot report (refreshSlotCargoConfigs) runs on the daemon's own node, in
+ * `<root>\daemon\node-<version>`, which the read fence closes to Low workers: written there, every slot's `cargo test` failed
+ * with "Access is denied" (LothDesktop, 2026-12-03, w7618) until the next take wrote the worker's node back. On Windows that is
+ * `<root>\tools\node\node.exe` once it is in place, else undefined (no runner: the slot tests as before, unrecorded, rather
+ * than through a node its workers cannot start). Elsewhere the writer's node, the one the shims run there too.
+ */
+export function slotRunnerNode(root: string, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, execPath: string = process.execPath): string | undefined {
+  if (platform !== 'win32') return exists(execPath) ? execPath : undefined;
+  const node = shimNode(root, platform, exists, execPath);
+  // shimNode falls back to the writer's node before the agent node is in place; for a runner that fallback is the bug itself.
+  return node === path.win32.join(root, 'tools', 'node', 'node.exe') ? node : undefined;
+}
+
+/** w7946: the node a slot's `.cargo/config.toml` names for its runner, or undefined when it names none. */
+export function cargoConfigRunnerNode(text: string): string | undefined {
+  const m = /^runner\s*=\s*\[\s*("(?:[^"\\]|\\.)*")/m.exec(text);
+  return m ? (JSON.parse(m[1]!) as string) : undefined;
+}
+
+/**
+ * w7946: why a slot's runner would not start (its node is gone or unreadable to this process), else undefined. `ffu-slot take`
+ * runs it as the worker, so a config another process wrote with a node the worker cannot run is rewritten and said. On Windows
+ * a node under `<root>\daemon` counts too: a Low worker's existence check still answers true there (measured on LothDesktop,
+ * 2026-12-03), but starting it is "Access is denied".
+ */
+export function slotRunnerProblem(root: string, id: string, exists: (p: string) => boolean = fs.existsSync, platform: NodeJS.Platform = process.platform): string | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(slotDir(root, id), '.cargo', 'config.toml'), 'utf8');
+  } catch {
+    return undefined;
+  }
+  const node = cargoConfigRunnerNode(text);
+  if (node === undefined) return undefined;
+  if (!exists(node)) return `${id}'s cargo runner names ${node}, which this process cannot find or read`;
+  const closed = path.win32.join(root, 'daemon').toLowerCase() + '\\';
+  if (platform === 'win32' && path.win32.normalize(node).toLowerCase().startsWith(closed)) return `${id}'s cargo runner names ${node}, in the daemon's folder, which workers cannot run`;
+  return undefined;
+}
+
+/**
  * `slot<N>/.cargo/config.toml` naming the slot's target (w4258): cargo reads config from every folder above where it runs,
  * so a build in the checkout lands in the slot's target even without CARGO_TARGET_DIR (a new shell, a script that resets
  * its environment), never in a second `ffu/target` beside it. The environment variable still wins when it is set.
  */
-export function writeSlotCargoConfig(root: string, id: string, node: string = process.execPath, runnerSource: string = path.join(import.meta.dirname, 'ffuTestRunner.ts'), nodeArgs: readonly string[] = process.execArgv.filter((a) => /strip-types|transform-types/.test(a))): void {
+export function writeSlotCargoConfig(root: string, id: string, node: string | undefined = slotRunnerNode(root), runnerSource: string = path.join(import.meta.dirname, 'ffuTestRunner.ts'), nodeArgs: readonly string[] = process.execArgv.filter((a) => /strip-types|transform-types/.test(a))): void {
   const file = path.join(slotDir(root, id), '.cargo', 'config.toml');
   // w7904: every binary cargo runs in the slot starts through FF Factory's runner (machine/ffuTestRunner.ts, its own copy
   // beside this file, so an update never pulls it from under a running test), which records a worker's libtest results and
   // times for the test history (docs/test-history.md) and passes everything else through untouched. The take and the
   // daemon's slot report (refreshSlotCargoConfigs, every few minutes) rewrite it, so an update's new node path reaches a held
   // slot within minutes. The node flags are this process's own (strip-types on a node older than 23.6), as the shim's.
+  // w7946: the node is the workers' (slotRunnerNode), never the writer's: the daemon's report writes it too.
   const runner = path.join(path.dirname(file), 'ffu-test-runner.ts');
   let runs = false;
   try {
@@ -1011,11 +1055,11 @@ export function writeSlotCargoConfig(root: string, id: string, node: string = pr
       fs.writeFileSync(`${runner}.${process.pid}.tmp`, src);
       fs.renameSync(`${runner}.${process.pid}.tmp`, runner);
     }
-    runs = fs.existsSync(node);
+    runs = node !== undefined && fs.existsSync(node);
   } catch {
     // best effort: without the runner the slot builds and tests as before, unrecorded
   }
-  const runnerLines = runs ? `# w7904: FF Factory's test runner records libtest results for the test history; FF_FFU_TEST_RUNNER=off skips the record.\n[target.'cfg(all())']\nrunner = [${[fwd(node), ...nodeArgs, fwd(runner)].map((a) => JSON.stringify(a)).join(', ')}]\n` : '';
+  const runnerLines = runs ? `# w7904: FF Factory's test runner records libtest results for the test history; FF_FFU_TEST_RUNNER=off skips the record.\n[target.'cfg(all())']\nrunner = [${[fwd(node!), ...nodeArgs, fwd(runner)].map((a) => JSON.stringify(a)).join(', ')}]\n` : '';
   // w5499: incremental off, as ffu CI builds (ci.yml, CARGO_INCREMENTAL: 0). debug/incremental was the biggest and fastest
   // growing part of every slot target (BEAST slot2: 38 of 55 GB; a fresh workspace test build 14.2 GB with it, 9.1 GB
   // without) for an edit rebuild about 60 s faster (docs/ffu-sandboxes.md, "Incremental off"). CARGO_INCREMENTAL=1 in a
@@ -1030,7 +1074,7 @@ export function writeSlotCargoConfig(root: string, id: string, node: string = pr
   }
 }
 
-/** w7904: every made slot's cargo config and runner on this process's node (an update moves the node); a no-op when unchanged. */
+/** w7904: every made slot's cargo config and runner on the workers' node (slotRunnerNode, w7946; an update moves the node); a no-op when unchanged. */
 export function refreshSlotCargoConfigs(root: string, st: FfuSlotState = readSlotState(root)): void {
   for (const s of st.slots) if (fs.existsSync(slotDir(root, s.id))) writeSlotCargoConfig(root, s.id);
 }
@@ -1049,7 +1093,12 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
   const repo = repoDir(d.root);
   const wt = slotCheckout(d.root, id);
   fs.mkdirSync(slotDir(d.root, id), { recursive: true });
+  // w7946: the take runs as the worker, so it sees a runner node the worker cannot start (gone, or in the daemon's closed folder).
+  const stale = slotRunnerProblem(d.root, id);
   writeSlotCargoConfig(d.root, id);
+  const still = slotRunnerProblem(d.root, id);
+  if (still) d.say(`ffu-slot: WARNING: ${still}; cargo test there fails until it is rewritten (w7946)\n`);
+  else if (stale) d.say(`ffu-slot: ${stale}; rewrote it ${slotRunnerNode(d.root) ? "to the workers' node" : "without a runner until the workers' node is in place"} (w7946)\n`);
   if (!fs.existsSync(path.join(wt, '.git'))) {
     fs.rmSync(wt, { recursive: true, force: true });
     must(d.git(['worktree', 'add', '--detach', '--quiet', wt, `origin/${base}`], repo), 'git worktree add');
