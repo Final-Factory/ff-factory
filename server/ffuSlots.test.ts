@@ -1598,4 +1598,19 @@ test("w7946: a slot's cargo runner starts the workers' node, never the daemon's,
   assert.equal(slotRunnerProblem(root, 'slot2'), undefined, 'the rewrite names a node that is there, or none');
   assert.doesNotMatch(fs.readFileSync(cfgFile, 'utf8'), /node-v0\.0\.0/);
   assert.equal(slotRunnerProblem(root, 'slot9'), undefined, 'a slot with no config has no problem');
+
+  // the parser reads what the writer writes, node flags included
+  const fake = path.join(root, 'fake-node', 'node');
+  fs.mkdirSync(path.dirname(fake), { recursive: true });
+  fs.writeFileSync(fake, '');
+  writeSlotCargoConfig(root, 'slot2', fake, undefined, ['--experimental-strip-types']);
+  assert.equal(cargoConfigRunnerNode(fs.readFileSync(cfgFile, 'utf8')), fake.split(path.sep).join('/'));
+  assert.equal(slotRunnerProblem(root, 'slot2'), undefined);
+  // a Windows runner in the daemon's folder is caught even where a Low worker's existence check answers true
+  const inDaemon = path.join(root, 'daemon', 'node-v24.22.1', 'node.exe');
+  fs.mkdirSync(path.dirname(inDaemon), { recursive: true });
+  fs.writeFileSync(inDaemon, '');
+  writeSlotCargoConfig(root, 'slot2', inDaemon);
+  assert.match(slotRunnerProblem(root, 'slot2', fs.existsSync, 'win32') ?? '', /in the daemon's folder/);
+  assert.equal(slotRunnerProblem(root, 'slot2', fs.existsSync, 'linux'), undefined, "off Windows the daemon's node is the shims' node");
 });

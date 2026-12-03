@@ -1013,9 +1013,11 @@ export function cargoConfigRunnerNode(text: string): string | undefined {
 
 /**
  * w7946: why a slot's runner would not start (its node is gone or unreadable to this process), else undefined. `ffu-slot take`
- * runs it as the worker, so a config another process wrote with a node the worker cannot run is rewritten and said.
+ * runs it as the worker, so a config another process wrote with a node the worker cannot run is rewritten and said. On Windows
+ * a node under `<root>\daemon` counts too: a Low worker's existence check still answers true there (measured on LothDesktop,
+ * 2026-12-03), but starting it is "Access is denied".
  */
-export function slotRunnerProblem(root: string, id: string, exists: (p: string) => boolean = fs.existsSync): string | undefined {
+export function slotRunnerProblem(root: string, id: string, exists: (p: string) => boolean = fs.existsSync, platform: NodeJS.Platform = process.platform): string | undefined {
   let text: string;
   try {
     text = fs.readFileSync(path.join(slotDir(root, id), '.cargo', 'config.toml'), 'utf8');
@@ -1023,7 +1025,11 @@ export function slotRunnerProblem(root: string, id: string, exists: (p: string) 
     return undefined;
   }
   const node = cargoConfigRunnerNode(text);
-  return node !== undefined && !exists(node) ? `${id}'s cargo runner names ${node}, which this process cannot find or read` : undefined;
+  if (node === undefined) return undefined;
+  if (!exists(node)) return `${id}'s cargo runner names ${node}, which this process cannot find or read`;
+  const closed = path.win32.join(root, 'daemon').toLowerCase() + '\\';
+  if (platform === 'win32' && path.win32.normalize(node).toLowerCase().startsWith(closed)) return `${id}'s cargo runner names ${node}, in the daemon's folder, which workers cannot run`;
+  return undefined;
 }
 
 /**
