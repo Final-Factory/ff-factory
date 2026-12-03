@@ -237,7 +237,9 @@ test('w7945 watch: a time-limit cancel under a hold wakes its worker once; its w
     if (mm === 3) s.ci[PR] = { ...CANCELLED, ranLong: true } as Reading;
   });
   assert.equal(first, 3);
-  assert.match(s.wakes[0].note, /block on its CI again/);
+  // A hold on the mixed-case `Final-Factory/ffu` gives the one-repo note, never the cross-repo one (review 14).
+  assert.match(s.wakes[0].note, /FF Factory holds that wait/);
+  assert.doesNotMatch(s.wakes[0].note, /no hold can park it/);
   // The worker read the log (no hang) and blocked on its CI again, as its note says.
   const w = s.store.work.get('w100')!;
   s.store.putWork({ ...w, status: 'blocked', blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: at(5 * MIN), by: 'worker s1', head: 'abc1234' } });

@@ -5732,7 +5732,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const h = this.activeCiHold(repoOfRef(ref));
       const n = numOfRef(ref);
       // Review 13: cancels in two repos cannot be held by one hold's record: "block on its CI again" would wake it again.
-      const cross = refs.some((r) => repoOfRef(r) !== h?.repo);
+      const cross = new Set(refs.map(repoOfRef)).size > 1; // repoOfRef lower-cases (review 14)
       const note = !h ? undefined : w.id === holderOf(h) || (n !== undefined && h.prs.includes(n)) ? ownHoldNote(h) : cross ? crossHoldNote(h) : !w.ciHeld || w.ciHeld.hold === h.id ? heldNote(h) : undefined;
       if (!note) {
         plain.push(ref);

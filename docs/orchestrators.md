@@ -1706,7 +1706,10 @@ the hold errs to waking. A job with a time limit under 5 minutes is held like an
 repo. A pair run whose legs wait in two held repos is held by the first only: a cancel in the other repo wakes its
 worker with the plain "cancelled, not failed" note. One worker whose cancelled CI is in two repos is held by neither:
 it is woken, told of the hold, and told to block on the hold's pull requests merging instead of its CI, then re-run once
-(`crossHoldNote`; told to block on its CI again, it would be woken at every cancel: review 13).
+(`crossHoldNote`; told to block on its CI again, it would be woken at every cancel: review 13). Such a worker then
+waits on the hold's pull requests themselves, so if the hold is lifted or lapses before they merge, it waits on until
+they merge or close (review 14). Which repos count is read from its own cancelled pull requests, in lower case; a pair
+run's legs' reasons are joined, so a leg in another repo can give a one-repo worker this note too.
 Two held requests waiting on the same pull request's CI are given back a minute apart, so if no re-run starts, both
 workers are woken to re-run it (without a hold only one is, w5845): one extra wake and a duplicate re-run (review 13).
 
