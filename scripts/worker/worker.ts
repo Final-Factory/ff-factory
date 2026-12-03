@@ -3880,7 +3880,10 @@ export async function machineStandardBefore(
   // (machineStandard warn, a remembered machineConfig), so it never turns enforce on over a file that said no.
   // w7788 review 2: and the daemon.json it writes carries that way back, so the next plain update keeps it too.
   // w7800 review 1: only from a file this machine trusts (freshFileStandard runs the owner and writers checks).
-  const config = o.fresh ? { ...(await freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id, { platform: o.platform, ...(o.before ?? {}), writers: machineConfigWritersMode({ ...given0, ...mcFlags }.machineConfigWriters) === 'enforce' })), ...given0 } : given0;
+  // w7841 review 1: under machineConfigWriters enforce its writers are repaired first and checked again, as the rebuild
+  // does (machineConfigBefore), so a file the rebuild would repair and take keeps its way back too.
+  const writersEnforce = machineConfigWritersMode({ ...given0, ...mcFlags }.machineConfigWriters) === 'enforce';
+  const config = o.fresh ? { ...(await freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id, { platform: o.platform, ...(o.before ?? {}), writers: writersEnforce, ...(writersEnforce ? { repair: o.before?.repair ?? ((p: string) => repairMachineConfigWriters(p, { platform: o.platform, trustedSids: o.before?.trustedSids })) } : { repair: undefined }) })), ...given0 } : given0;
   const keepBefore = healKeep(config, flags);
   const healPre = machineStandardMode(flag ?? config.machineStandard) === 'heal' && !o.testInstall;
   const turnsOn = healTurnsConfigOn(withKeep(config, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
@@ -3988,12 +3991,18 @@ export async function recordWayBack(
 /**
  * w7795 review 1, w7800 review 1: why a machine config file is not trusted (its owner, who else may write it), checked in
  * warn too; nothing when it is. `writers: false` leaves the writers check out (w7826 review 1: freshFileStandard under
- * machineConfigWriters warn, where the converge acts on such a file too).
+ * machineConfigWriters warn, where the converge acts on such a file too). `repair`: a writers problem is repaired and
+ * checked again before it counts, as machineConfigBefore does under enforce (w7841 review 1: freshFileStandard); without it
+ * (recordWayBack) a writers problem is refused as found.
  */
-async function machineConfigUntrusted(file: string, o: { platform: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; writersCheck?: (file: string) => Promise<string | undefined>; writers?: boolean }): Promise<string | undefined> {
+async function machineConfigUntrusted(file: string, o: { platform: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; writersCheck?: (file: string) => Promise<string | undefined>; writers?: boolean; repair?: (file: string) => Promise<string[]> }): Promise<string | undefined> {
   const owner = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
   if (owner || o.writers === false) return owner;
-  return await (o.writersCheck ?? ((f: string) => machineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
+  const check = o.writersCheck ?? ((f: string) => machineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids }));
+  const writers = await check(file);
+  if (!writers || !o.repair || writers.startsWith(WRITERS_UNREAD)) return writers;
+  await o.repair(file);
+  return await check(file);
 }
 
 /**

@@ -445,3 +445,23 @@ test('w7745 (w7800 review 1, w7826 review 1): a fresh install reads its way back
     assert.equal((await fresh(file)).turnedOn, false, 'the same file, trusted, keeps the install on warn');
   });
 });
+
+test('w7745 (w7841 review 1): under machineConfigWriters enforce a fresh install repairs the writers before it reads the way back, as the rebuild does', async () => {
+  await withFile(async (file) => {
+    writeMachineConfigFile(file, fileOf({ machineStandard: 'warn', machineStandardKeep: ['machineConfig', 'workerSsh'] }));
+    let repaired = 0;
+    // Others may write it until the repair runs; the repair clears it, as repairMachineConfigWriters does a repairable file.
+    const writersCheck = async () => (repaired ? undefined : 'writable by Everyone');
+    const repair = async () => {
+      repaired++;
+      return ['Everyone'];
+    };
+    const r = await machineStandardBefore({ writeLock: true, machineConfigWriters: 'enforce' }, {}, {}, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted, writersCheck, repair }, fresh: true, install: { mode: undefined } });
+    assert.ok(repaired >= 1, 'the repair ran');
+    assert.equal(r.turnedOn, false, 'the recorded warn, read after the repair, keeps the install on warn');
+    assert.equal(r.mc.converge.mode, 'warn');
+    assert.equal(r.mc.converge.daemon.machineStandard, 'warn');
+    assert.deepEqual(r.mc.converge.daemon.machineStandardKeep, ['machineConfig', 'workerSsh']);
+    assert.notEqual(r.mcFlags.machineConfig, 'enforce', 'no enforce written');
+  });
+});
