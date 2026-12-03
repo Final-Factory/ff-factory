@@ -18,7 +18,7 @@ import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
-import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -951,6 +951,63 @@ test('w5833: --editor-tmpdir takes on or off and refuses anything else, before t
   const none = path.join(os.tmpdir(), `ffw-etmp-none-${process.pid}`);
   await assert.rejects(main(['update', '--root', none, '--editor-tmpdir', 'maybe']), /--editor-tmpdir is on or off, not "maybe"/);
   await assert.rejects(main(['update', '--root', none, '--editor-tmpdir']), /--editor-tmpdir is on or off/);
+  assert.equal(fs.existsSync(none), false);
+});
+
+test('w6340: worker update --editor-fence writes true or false to daemon.json as editorFence on every OS, false too; unset carries it', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-efence-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { editorFence?: boolean }, platform: NodeJS.Platform = 'linux') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('editorFence' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['linux', 'darwin', 'win32'] as const) for (const m of [true, false]) assert.equal(written(BEAST_CONFIG, { editorFence: m }, p).editorFence, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, editorFence: true };
+  assert.equal(written(had, {}).editorFence, true, 'unset carries it');
+  assert.equal(written(had, { editorFence: false }).editorFence, false, 'false replaces it, and is written');
+  assert.deepEqual(written(had, { editorFence: false }).protectedPaths, BEAST_CONFIG.protectedPaths, 'the other settings are carried');
+  const cfg = { a: 1 };
+  assert.equal(applyEditorFence(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyEditorFence(cfg, false), { a: 1, editorFence: false });
+});
+
+test('w6340: --editor-fence takes true or false and refuses anything else, before the update touches anything', async () => {
+  assert.deepEqual(parseArgs(['update', '--root', '/r', '--editor-fence', 'true']).opts, { root: '/r', 'editor-fence': 'true' });
+  assert.equal(editorFenceFlag(undefined), undefined);
+  assert.equal(editorFenceFlag('true'), true);
+  assert.equal(editorFenceFlag('false'), false);
+  for (const bad of ['TRUE', 'on', 'off', '1', '']) assert.throws(() => editorFenceFlag(bad), /--editor-fence is true or false/);
+  const none = path.join(os.tmpdir(), `ffw-efence-none-${process.pid}`);
+  await assert.rejects(main(['update', '--root', none, '--editor-fence', 'maybe']), /--editor-fence is true or false, not "maybe"/);
+  await assert.rejects(main(['update', '--root', none, '--editor-fence']), /--editor-fence is true or false/);
+  assert.equal(fs.existsSync(none), false);
+});
+
+test('w6340: worker update --worker-pref-fence writes true or false to daemon.json as workerPrefFence on macOS only, false too; unset carries it', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-pfence-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { workerPrefFence?: boolean }, platform: NodeJS.Platform = 'darwin') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('workerPrefFence' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const m of [true, false]) assert.equal(written(BEAST_CONFIG, { workerPrefFence: m }).workerPrefFence, m, String(m));
+  const had = { ...BEAST_CONFIG, workerPrefFence: true };
+  assert.equal(written(had, {}).workerPrefFence, true, 'unset carries it');
+  assert.equal(written(had, { workerPrefFence: false }).workerPrefFence, false, 'false replaces it, and is written');
+  const cfg = { a: 1 };
+  assert.equal(applyWorkerPrefFence(cfg, undefined, 'win32'), cfg, 'unset: the very config, on any platform');
+  assert.deepEqual(applyWorkerPrefFence(cfg, false, 'darwin'), { a: 1, workerPrefFence: false });
+  for (const p of ['win32', 'linux'] as const) for (const m of [true, false]) {
+    assert.throws(() => applyWorkerPrefFence(cfg, m, p), /macOS only/, `${p} ${m}`);
+    assert.throws(() => written(BEAST_CONFIG, { workerPrefFence: m }, p), /macOS only/, `${p} ${m}`);
+  }
+});
+
+test('w6340: --worker-pref-fence takes true or false and refuses anything else, before the update touches anything', async () => {
+  assert.deepEqual(parseArgs(['update', '--root', '/r', '--worker-pref-fence', 'false']).opts, { root: '/r', 'worker-pref-fence': 'false' });
+  assert.equal(workerPrefFenceFlag(undefined), undefined);
+  assert.equal(workerPrefFenceFlag('true'), true);
+  assert.equal(workerPrefFenceFlag('false'), false);
+  for (const bad of ['TRUE', 'on', 'off', '0', '']) assert.throws(() => workerPrefFenceFlag(bad), /--worker-pref-fence is true or false/);
+  const none = path.join(os.tmpdir(), `ffw-pfence-none-${process.pid}`);
+  await assert.rejects(main(['update', '--root', none, '--worker-pref-fence', 'maybe']), /--worker-pref-fence is true or false, not "maybe"/);
+  await assert.rejects(main(['update', '--root', none, '--worker-pref-fence']), /--worker-pref-fence is true or false/);
   assert.equal(fs.existsSync(none), false);
 });
 

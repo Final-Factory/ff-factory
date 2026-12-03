@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, portalConfigSync, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
+import { CONFIG_DAEMON_KEYS, FENCE_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, portalConfigSync, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 import { DAEMON_JSON_BEFORE, dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, restoreDaemonJsonBefore, windowsOwnerProblem, writeMachineConfigFile } from './machineConfig.ts';
 import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigKeepsBefore, machineConfigTurnsOn, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
 import { runJob, updateFlagsOf, type JobDeps } from '../scripts/worker/linkJob.ts';
@@ -601,6 +601,31 @@ test('w7042 (CI test install): with leftovers false in the machine config, an up
     assert.equal(after.daemon.cleanup, undefined);
     assert.equal(after.daemon.tray, undefined);
     assert.equal(after.daemon.leftovers, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w6340: editorFence and workerPrefFence are the file\'s keys: under enforce an update\'s own flag wins over the file\'s value, and the file is written back from the result', () => {
+  assert.ok(CONFIG_DAEMON_KEYS.includes('editorFence') && CONFIG_DAEMON_KEYS.includes('workerPrefFence'));
+  assert.ok(!FENCE_DAEMON_KEYS.includes('editorFence') && !FENCE_DAEMON_KEYS.includes('workerPrefFence'));
+  const dir = tmp('w6340');
+  try {
+    const root = path.join(dir, 'root');
+    const l = layoutOf(root);
+    const file = config({ editorFence: true, workerPrefFence: true });
+    const o = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', service: 'ffw-w6340', repoUrl: 'https://example.invalid/game.git', token: 'ffm_x' });
+    const m = manifestFor(undefined, o, 'm5', root, '2026-12-03T00:00:00.000Z', P);
+    const c = convergeDaemonConfig({ daemon: { ...fenced, editorFence: false, workerPrefFence: false }, id: 'm5', platform: 'linux', read: read(file) });
+    assert.deepEqual([c.daemon.editorFence, c.daemon.workerPrefFence], [true, true], 'the file\'s values come first');
+    const carried = daemonJson(planUpdate(root, m, c.daemon, 'ffm_x', {}, 'darwin'), l, 'm5', undefined);
+    assert.deepEqual([carried.editorFence, carried.workerPrefFence], [true, true], 'no flag: the file\'s values stay');
+    const flagged = daemonJson(planUpdate(root, m, c.daemon, 'ffm_x', { editorFence: false, workerPrefFence: false }, 'darwin'), l, 'm5', undefined);
+    assert.deepEqual([flagged.editorFence, flagged.workerPrefFence], [false, false], 'the flags win over the file, false included');
+    const after = machineConfigAfter(c.base!, flagged).config;
+    assert.deepEqual([after.daemon.editorFence, after.daemon.workerPrefFence], [false, false], 'the file takes them');
+    const next = convergeDaemonConfig({ daemon: flagged, id: 'm5', platform: 'linux', read: read(after) });
+    assert.deepEqual([next.changed, next.held], [[], undefined], 'the next update changes nothing');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

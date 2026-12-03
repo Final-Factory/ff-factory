@@ -210,6 +210,13 @@ test('w5833: the editor temp folder goes through to the installer update as name
   assert.deepEqual(updateFlagsOf('/src', { editorTmpdir: 'warn' as never }), { source: '/src' });
 });
 
+test('w6340: the editor fence and the worker pref fence go through to the installer update as booleans, false included; an unnamed one and a value off the wire are not passed', () => {
+  for (const [k, v] of [['editorFence', 'true'], ['editorFence', 'false'], ['workerPrefFence', 'true'], ['workerPrefFence', 'false']] as const) assert.deepEqual(updateFlagsOf('/src', { [k]: v }), { source: '/src', [k]: v === 'true' }, `${k} ${v}`);
+  assert.deepEqual(updateFlagsOf('/src', { editorFence: 'false', workerPrefFence: 'true' }), { source: '/src', editorFence: false, workerPrefFence: true });
+  assert.deepEqual(updateFlagsOf('/src', {}), { source: '/src' }, 'unset: carried');
+  assert.deepEqual(updateFlagsOf('/src', { editorFence: 'on' as never, workerPrefFence: true as never }), { source: '/src' });
+});
+
 test('w5863: the path fence goes through to the installer update as named; an unnamed one and a value off the wire are not passed', () => {
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { pathFence: m }), { source: '/src', pathFence: m });
   assert.deepEqual(updateFlagsOf('/src', { workerFence: 'on', pathFence: 'off' }), { source: '/src', workerFence: 'on', pathFence: 'off' });

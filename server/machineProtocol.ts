@@ -147,6 +147,10 @@ export interface LinkUpdateFlags {
   updateLock?: 'warn' | 'enforce';
   /** The editor temp folder on or off (w5833), macOS and Linux only: daemon.json `editorTmpdir`; unset: carried. A daemon that predates it ignores it. */
   editorTmpdir?: 'on' | 'off';
+  /** The sandbox editors' fence (w6340): daemon.json `editorFence` as 'true' (enforce) or 'false' (off), any OS; unset: carried. A string so that false is named on the wire, never dropped as unset. A daemon that predates it ignores it. */
+  editorFence?: 'true' | 'false';
+  /** macOS fenced workers' and sandbox editors' preference writes refused (w6340, w5659): daemon.json `workerPrefFence` as 'true' or 'false', macOS only; unset: carried. A daemon that predates it ignores it. */
+  workerPrefFence?: 'true' | 'false';
   /** The path fence on, warn or off (w5863, w5899), macOS and Linux only: daemon.json `pathFence`; unset: carried. A daemon that predates it ignores it. */
   pathFence?: 'off' | 'warn' | 'on';
   /** Medium agents' own temp root and cargo home, warn or on (w5862, w5869; docs/worker-root.md), any OS: daemon.json `mediumAgentFolders`; unset: carried. A daemon that predates it ignores it. */
