@@ -587,7 +587,7 @@ CI-first (`machine/ciFirstWin.ts`, w6110) gives a running job the CPU over agent
 gate kept every job off. The daemon's first look after the deploy resumes what the gate left suspended
 (`<root>/tmp/ci-load-gate.json`). The code below stays, for a machine a person gates again by name. What it did:
 
-LothDesktop's ffu runners (`V:/ffw/ffu-runners/ffu-lothdesktop-1` and `-2`, label `ffu-windows`) take jobs only while
+LothDesktop's ffu runners (`V:/ffw/ffu-runners/ffu-lothdesktop-1` and `-2`, labelled `ffu-windows` then; `ffu-gpu` alone since w7959, for GPU jobs only) take jobs only while
 the machine has room (Ben, 2026-11-06: "Keep LothDesktop's runners, but have them take ffu jobs only while the machine is
 under about 70% load"). On 2026-11-06 an ffu `test (ffu-windows)` job took a median of 9.2 min and up to 20.3 min there
 against 4.5 min on BEAST (measured, gh api over 60 runs), with its CPU at 60-100% through most of the day.

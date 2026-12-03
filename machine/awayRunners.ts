@@ -6,14 +6,17 @@
 // Read by ff-pr (machine/prFlow.ts) and the portal's CI waits (server/blockerWatch.ts).
 
 /** Runner labels, by repository, whose queued legs do not hold CI while every runner carrying the label is offline. */
-export const AWAY_LABELS: Record<string, readonly string[]> = { 'Final-Factory/ffu': ['ffu-macos'] };
+// w7959: ffu's jobs pick an OS by GitHub's own runner label (Windows, Linux, macOS) beside ffu or ffu-gpu, and the old
+// ffu-windows, ffu-linux and ffu-macos labels go, so a macOS leg is told by `macOS`. Every runner the lists below read that
+// carries macOS is ffu's: the organization has no other macOS runner, and the game repository's own are not listed here.
+export const AWAY_LABELS: Record<string, readonly string[]> = { 'Final-Factory/ffu': ['macOS'] };
 
 /**
  * The FF Factory machine whose runners carry each away label. Listing a repository's self-hosted runners needs its
  * Administration: read permission, which the portal's fine-grained tokens lack (measured 2026-11-06 04:45Z: no ffu CI wait
  * settled after #829 deployed); FF Factory's own link to that machine stands in when the runner list cannot be read.
  */
-export const AWAY_MACHINES: Record<string, string> = { 'ffu-macos': 'm3' };
+export const AWAY_MACHINES: Record<string, string> = { macOS: 'm3' };
 
 /** The labels of `labels` whose machine FF Factory sees offline (`online` answers false; undefined, an unknown machine, is not away). */
 export function offlineByMachine(labels: readonly string[], online?: (machineId: string) => boolean | undefined): string[] {
@@ -101,7 +104,7 @@ export interface Leg {
 const QUEUED = new Set(['queued', 'pending', 'waiting', 'requested', 'expected']);
 const GOOD = new Set(['success', 'skipped', 'neutral']);
 
-/** A leg not yet started on one of the `away` labels (its runs-on labels, or a matrix name like "test (ffu-macos)"). */
+/** A leg not yet started on one of the `away` labels (its runs-on labels, or a matrix name like "test (macOS)"). */
 export function isAwayLeg(leg: Leg, away: readonly string[]): boolean {
   if (!away.length || !QUEUED.has((leg.status ?? '').toLowerCase())) return false;
   return away.some((l) => (leg.labels ?? []).includes(l) || (leg.name ?? '').endsWith(`(${l})`));
