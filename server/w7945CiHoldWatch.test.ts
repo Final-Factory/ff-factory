@@ -193,3 +193,95 @@ test('w7945 watch: a held request moved to another computer keeps its set-aside 
   assert.ok(base.m !== undefined);
   assert.deepEqual(await minute(true), base, 'its failure wakes the new worker at the same minute');
 });
+
+test('w7945 watch: runs re-run while held start the hung clock at the re-run, never at the wait or the clear (review 7)', async (t) => {
+  // P1b: an old wait read cancelled, re-run by the owner 5 h into the hold: not woken as "hung" at the re-run.
+  const s = await setup(t, at(-60 * MIN));
+  s.ci[PR] = CANCELLED;
+  s.hold();
+  assert.equal(await s.run(5, 400, 5, (m) => {
+    if (m === 300) delete s.ci[PR];
+  }), undefined, 'a re-run that just started is not hung');
+  // P7: re-run at minute 10, hung; the hold clears at 120: woken 6 h after the re-run, as a worker that re-blocked then.
+  const control = await (await setup(t, at(10 * MIN))).run(15, 600, 5);
+  assert.ok(control !== undefined);
+  const h = await setup(t, at(-5 * MIN));
+  h.ci[PR] = CANCELLED;
+  h.hold();
+  assert.equal(await h.run(5, 600, 5, (m) => {
+    if (m === 10) delete h.ci[PR];
+    if (m === 120) h.prs[`${FFU}#1605`] = { state: 'merged', text: `PR ${FFU}#1605 merged` };
+  }), control, 'the hung wake is not put off by the hold');
+});
+
+test('w7945 watch: a cancel after a long run on a runner (a time-limit hang) wakes its worker at the same minute with or without a hold (review 7)', async (t) => {
+  const minute = async (held: boolean) => {
+    const s = await setup(t);
+    if (held) s.hold();
+    const m = await s.run(1, 30, 1, (mm) => {
+      if (mm === 3) s.ci[PR] = { ...CANCELLED, ranLong: true } as Reading;
+    });
+    return { m, note: s.wakes[0]?.note ?? '' };
+  };
+  const base = await minute(false);
+  assert.equal(base.m, 3);
+  const held = await minute(true);
+  assert.equal(held.m, base.m);
+  assert.match(held.note, /hit its time limit, it hung: that is yours to fix/);
+});
+
+test('w7945 watch: a held PR merged at a head someone else moved wakes its worker at the same minute as without a hold (review 7)', async (t) => {
+  const minute = async (held: boolean) => {
+    const s = await setup(t);
+    if (held) s.hold();
+    return s.run(1, 60, 1, (m) => {
+      if (m === 3) {
+        s.ci[PR] = { done: true, text: `${PR} is merged`, head: 'def5678' };
+        s.health[PR] = { state: 'merged', head: 'def5678' };
+        s.prs[PR] = { state: 'merged', text: `PR ${PR} merged` };
+      }
+    });
+  };
+  const base = await minute(false);
+  assert.ok(base !== undefined);
+  assert.equal(await minute(true), base);
+});
+
+test('w7945 watch: the wake after the re-run window still names a cancel that cleared earlier beside it (review 7)', async (t) => {
+  const PR2 = `${FFU}#1501`;
+  const s = await setup(t, at(-10 * MIN), { status: 'active', blocked: undefined });
+  s.hold();
+  const w = s.store.work.get('w100')!;
+  w.status = 'blocked';
+  w.blocked = { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: at(0), by: 'worker s1', head: 'abc1234' };
+  w.alsoBlocked = [{ kind: 'ci', ref: PR2, what: `CI on ${PR2}`, at: at(0), by: 'worker s1', head: 'abc1234' }];
+  s.store.putWork(w);
+  const m = await s.run(1, 40, 1, (mm) => {
+    if (mm === 2) s.ci[PR] = CANCELLED;
+    if (mm === 8) s.ci[PR2] = { ...CANCELLED, text: `CI on ${PR2} finished: 1 of 1 workflow runs cancelled, not failed (ci)` };
+    if (mm === 14) s.prs[`${FFU}#1605`] = { state: 'merged', text: `PR ${FFU}#1605 merged` };
+  });
+  assert.ok(m !== undefined);
+  assert.match(s.wakes[0].note, /re-run its cancelled runs once/);
+  assert.match(s.wakes[0].note, /any message about Final-Factory\/ffu#1500/, '#1500 is named too');
+});
+
+test('w7945 watch: a pair run leg is not marked failed by the other leg’s failure in the same look (review 7)', async (t) => {
+  const PR2 = `${FFU}#1501`;
+  const PR3 = `${FFU}#1502`;
+  const s = await setup(t, at(-5 * MIN), {
+    sessionIds: ['s1', 's2'],
+    blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: at(-5 * MIN), by: 'worker s1', head: 'abc1234' },
+    alsoBlocked: [
+      { kind: 'ci', ref: PR2, what: `CI on ${PR2}`, at: at(-5 * MIN), by: 'worker s2', head: 'abc1234' },
+      { kind: 'ci', ref: PR3, what: `CI on ${PR3}`, at: at(-5 * MIN), by: 'worker s2', head: 'abc1234' },
+    ],
+  });
+  s.store.putSession({ id: 's2', kind: 'worker', title: 'worker s2', status: 'stopped', permissionMode: 'default', createdAt: at(-60 * MIN), lastActivityAt: at(-5 * MIN), turns: 3, costUsd: 0, pendingPermissions: [], machineId: 'm2' } as unknown as SessionInfo);
+  s.ci[PR] = FAILED;
+  s.ci[PR2] = { done: true, green: true, text: `CI on ${PR2} finished: all 1 workflow runs passed or skipped`, head: 'abc1234' } as Reading;
+  await s.run(1, 1);
+  const left = gatesOf(s.store.work.get('w100')!);
+  assert.deepEqual(left.map((g) => [g.ref, g.failedBeside]), [[PR3, undefined]], "s2's wait keeps no failure of s1's");
+  assert.match(s.hold(), /Held now: w100/);
+});

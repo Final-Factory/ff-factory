@@ -67,7 +67,17 @@ export const GATE_SLICE_MS = 25;
  * failed": a cancel is often on purpose (an owner clearing the queue so other PRs go first), and a worker that takes it for
  * a failure re-runs the CI and undoes it (2026-12-03, ffu).
  */
-export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true };
+/**
+ * `ranLong` (w7945): of a `cancelled` reading, a cancelled job ran on a runner for CANCEL_RAN_MS or more before it ended, or
+ * the jobs could not be read: it may have hit its time limit (GitHub cancels such a job: ffu#1328's first attempt, at its
+ * 90-minute limit), so a repo-wide CI hold never holds it. A queued job cancelled has no runner (measured 2026-12-03 on
+ * Final-Factory/ffu: the cancelled queued jobs of the 15:53Z clear-out have no runner_name, and their started_at is their
+ * created_at, up to 80 min before the cancel).
+ */
+export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true };
+
+/** w7945: a cancelled job that ran on a runner this long may have hit its time limit (ranLong). */
+export const CANCEL_RAN_MS = 5 * 60_000;
 /** A pull request's state (w754): open, merged, or closed without merging, and a line saying how. */
 export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?: string };
 
@@ -403,28 +413,35 @@ export class BlockerWatch {
         if (!health.has(g.ref!)) health.set(g.ref!, await this.healthOf(g.ref!, this.d.githubPerson?.(w)));
         if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head));
       }
+      // w7760: GitHub's status, only while some head has no run (the one case it changes), from its cache most looks; read
+      // before the held waits are judged, so they see this look's status as the live ones do.
+      this.ghStatus = [...ci.values()].some((c) => c?.none) ? await this.d.githubStatus?.().catch(() => undefined) : undefined;
       // Released by the ordinary verdict of the held gate itself (its own start time, so a hung run's 6 h, an unreadable
-      // read's and a missing run's clocks run on while it is held), for anything but runs read cancelled.
+      // read's and a missing run's clocks run on while it is held), for anything but runs read cancelled that did not run
+      // long (ranLong: a time-limit hang is released, as without a hold). A reading done other than cancelled for
+      // RESUME_SWEEP_MS is released too, as the sweep below wakes a live wait on it (a PR merged at a head someone moved).
       const heldFacts = this.facts(ci, pr, health);
+      const tickNow = this.now();
+      const heldCancel = (r: CiState | undefined) => !!r?.done && !!r.cancelled && !r.ranLong;
       const wouldWake = (w: WorkItem, g: WorkBlocker) => {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
         const hl = g.ref ? health.get(g.ref) : undefined;
-        if (r?.done && r.cancelled && !(hl?.state === 'open' && hl.conflict)) return false;
+        if (heldCancel(r) && !(hl?.state === 'open' && hl.conflict)) return false;
+        if (g.ref && r?.done && !r.cancelled && tickNow - (this.ciDoneAt.get(ciKey(g.ref, g.head)) ?? tickNow) >= RESUME_SWEEP_MS) return true;
         return blockerVerdict({ ...g, afterHold: undefined }, heldFacts, w.id).state === 'clear';
       };
-      const cancelledNow = (g: WorkBlocker) => {
+      const readNow = (g: WorkBlocker): 'cancelled' | 'running' | undefined => {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
-        return !!r?.done && !!r.cancelled;
+        return heldCancel(r) ? 'cancelled' : r && !r.done && !r.none ? 'running' : undefined;
       };
-      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, cancelledNow) ?? []) did.set(id, why);
+      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow) ?? []) did.set(id, why);
       // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
       // A pull request that conflicts, merged or closed is not caught: its verdict wakes its worker with what to do.
       for (const [id, why] of this.d.orchestrators.ciHoldCatch?.((ref, head) => {
         const hl = health.get(ref);
-        return hl && (hl.state !== 'open' || hl.conflict) ? undefined : ci.get(ciKey(ref, head));
+        const r = ci.get(ciKey(ref, head));
+        return (hl && (hl.state !== 'open' || hl.conflict)) || r?.ranLong ? undefined : r;
       }) ?? []) did.set(id, why);
-      // w7760: GitHub's status, only while some head has no run (the one case it changes), from its cache most looks.
-      this.ghStatus = [...ci.values()].some((c) => c?.none) ? await this.d.githubStatus?.().catch(() => undefined) : undefined;
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
       for (const [key, state] of ci) if (state) this.d.orchestrators.noteCiRead?.(key.split('@')[0], state.text);
       // w3758: a read GitHub's rate limit refused pauses the gate (it never clears it), once in each waiting request's log.
@@ -1125,6 +1142,8 @@ interface GhCheck {
   status?: string;
   state?: string;
   conclusion?: string;
+  startedAt?: string;
+  completedAt?: string;
 }
 
 /** What a pull request's checks say (statusCheckRollup): done when none is still running, or the PR merged or closed. */
@@ -1141,7 +1160,10 @@ export function checksState(pr: { state?: string; statusCheckRollup?: GhCheck[] 
   const failFast = failed.length > 0 && awayLabelsOf(CI_REF.exec(ref)?.[1] ?? '').length > 0;
   if (running.length && !failFast) return { done: false, text: `${running.length} of ${checks.length} checks on ${ref} still running` };
   // w7945: only cancelled ones, none still running: said so, never "failed".
-  if (failed.length && !running.length && failed.every((c) => (c.conclusion ?? c.state ?? '').toUpperCase() === 'CANCELLED')) return { done: true, cancelled: true, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks cancelled, not failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` };
+  // A check with no times, or one that ran CANCEL_RAN_MS or more, may have hit its time limit (ranLong): a check has no runner
+  // to tell a queued one by, so this errs to waking its worker.
+  const ranLong = failed.some((c) => !c.startedAt || !c.completedAt || Date.parse(c.completedAt) - Date.parse(c.startedAt) >= CANCEL_RAN_MS);
+  if (failed.length && !running.length && failed.every((c) => (c.conclusion ?? c.state ?? '').toUpperCase() === 'CANCELLED')) return { done: true, cancelled: true, ...(ranLong ? { ranLong: true as const } : {}), text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks cancelled, not failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` };
   return failed.length ? { done: true, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` } : { done: true, green: true, text: `CI on ${ref} finished: all ${checks.length} checks passed or skipped${note}` };
 }
 
@@ -1508,8 +1530,30 @@ export async function ghChecks(ref: string, run: Runner = runProc, online?: (mac
   const body = JSON.parse(a.stdout) as { workflow_runs?: (GhRun & { id?: number })[] };
   const runs = await orUnindexedRuns(m[1], want ?? pr.headRefOid, body.workflow_runs ?? [], get);
   const settled = await settleAwayRuns(m[1], runs, away, get);
-  const s = runsState({ workflow_runs: runs }, ref, want ?? pr.headRefOid);
+  const s = await ranLongOf(runsState({ workflow_runs: runs }, ref, want ?? pr.headRefOid), m[1], runs, get);
   return settled && s.green ? { ...s, text: s.text + awayNote(settled, away) } : s;
+}
+
+/**
+ * w7945: a cancelled reading's `ranLong`, from the jobs of its cancelled runs (at most three): a cancelled job with a runner
+ * that ran CANCEL_RAN_MS or more, or jobs that cannot be read, may be a time-limit hang, which a CI hold never holds.
+ */
+export async function ranLongOf(s: CiState, repo: string, runs: readonly (GhRun & { id?: number })[], get: (path: string) => Promise<RunResult>): Promise<CiState> {
+  if (!s.cancelled) return s;
+  const cancelled = runs.filter((r) => (r.conclusion ?? '').toLowerCase() === 'cancelled');
+  for (const r of cancelled.slice(0, 3)) {
+    if (!r.id) return { ...s, ranLong: true };
+    const j = await get(`repos/${repo}/actions/runs/${r.id}/jobs?per_page=100`);
+    if (j.code !== 0) return { ...s, ranLong: true };
+    let jobs: { conclusion?: string | null; runner_name?: string | null; started_at?: string | null; completed_at?: string | null }[];
+    try {
+      jobs = (JSON.parse(j.stdout) as { jobs?: typeof jobs }).jobs ?? [];
+    } catch {
+      return { ...s, ranLong: true };
+    }
+    if (jobs.some((x) => (x.conclusion ?? '').toLowerCase() === 'cancelled' && !!x.runner_name && Date.parse(x.completed_at ?? '') - Date.parse(x.started_at ?? '') >= CANCEL_RAN_MS)) return { ...s, ranLong: true };
+  }
+  return cancelled.length > 3 ? { ...s, ranLong: true } : s;
 }
 
 /**
@@ -1528,7 +1572,7 @@ async function runsAtHead(ref: string, repo: string, head: string, at: string | 
   runs = (await orUnindexedRuns(repo, head, runs, get)).filter((r) => !r.head_sha || sameCommit(r.head_sha, head));
   if (!runs.length) return { ...notAtHead(ref, head, at), none: true };
   const settled = await settleAwayRuns(repo, runs, away, get);
-  const s = runsState({ workflow_runs: runs }, ref, head);
+  const s = await ranLongOf(runsState({ workflow_runs: runs }, ref, head), repo, runs, get);
   return settled && s.green ? { ...s, text: s.text + awayNote(settled, away) } : s;
 }
 
@@ -1558,7 +1602,7 @@ async function queuedRunsOr(none: CiState, ref: string, repo: string, head: stri
   // Their finish ends the wait, but never as `green`: the pull request's own workflows (path-filtered ones such as
   // vm-scripts.yml, the merge with its base) may not have run, so merge on green (clearAll) leaves the merge to the worker.
   if (at.length) {
-    const { green: _green, ...s } = runsState({ workflow_runs: at }, ref, head);
+    const { green: _green, ...s } = await ranLongOf(runsState({ workflow_runs: at }, ref, head), repo, at, get);
     const passed = _green ? "; FF Factory does not merge on these by itself, since the pull request's own workflows may not have run" : '';
     return { ...s, text: `${s.text} (runs at the head that the pull request's checks do not list, such as one started by hand${passed})` };
   }

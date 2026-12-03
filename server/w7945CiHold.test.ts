@@ -41,7 +41,7 @@ test('w7945: a reading of only cancelled runs or checks says "cancelled, not fai
   assert.equal(runsState(runs(['ci', 'timed_out']), ref).cancelled, undefined, 'a timeout is a failure');
   // The checks rollup reads the same.
   const checks = (...c: [string, string][]) => ({ state: 'OPEN', statusCheckRollup: c.map(([name, conclusion]) => ({ name, status: 'COMPLETED', conclusion })) });
-  assert.deepEqual(checksState(checks(['ci', 'CANCELLED']), ref), { done: true, cancelled: true, text: `CI on ${ref} finished: 1 of 1 checks cancelled, not failed (ci)` });
+  assert.deepEqual(checksState(checks(['ci', 'CANCELLED']), ref), { done: true, cancelled: true, ranLong: true, text: `CI on ${ref} finished: 1 of 1 checks cancelled, not failed (ci)` }); // no times: it may have hit its time limit (review 7)
   const mc = checksState(checks(['ci', 'CANCELLED'], ['clippy', 'FAILURE']), ref);
   assert.equal(mc.cancelled, undefined);
   assert.match(mc.text, /2 of 2 checks failed/);
@@ -453,4 +453,23 @@ test('w7945 review 4: a held wait that fails or passes is given back at once; th
   o.unblock('w102', `CI on ${FFU}#1605 finished: 1 of 1 workflow runs cancelled, not failed (ci: cancelled)`);
   assert.match(note, /this pull request is one of them: re-run its cancelled runs now/);
   assert.doesNotMatch(note, /Do not re-run/);
+});
+
+test('w7945: a cancelled job that ran on a runner for 5 min or more reads ranLong; queued ones cancelled do not (review 7)', async () => {
+  const { ranLongOf, checksState } = await import('./blockerWatch.ts');
+  const s = { done: true, cancelled: true as const, text: 'CI on o/r#1 finished: 1 of 1 workflow runs cancelled, not failed (ci)' };
+  const jobs = (j: object[]) => async () => ({ code: 0, stdout: JSON.stringify({ jobs: j }), stderr: '' });
+  const runs = [{ id: 7, name: 'ci', conclusion: 'cancelled' }];
+  // Measured 2026-12-03 on Final-Factory/ffu: a queued job cancelled has no runner, and started_at is its created_at.
+  const queued = { conclusion: 'cancelled', runner_name: null, started_at: '2026-12-03T14:34:01Z', completed_at: '2026-12-03T15:54:04Z' };
+  assert.equal((await ranLongOf(s, 'o/r', runs, jobs([queued]) as never)).ranLong, undefined);
+  const ran = { conclusion: 'cancelled', runner_name: 'ffu-beast-2', started_at: '2026-12-03T14:00:00Z', completed_at: '2026-12-03T15:30:00Z' };
+  assert.equal((await ranLongOf(s, 'o/r', runs, jobs([queued, ran]) as never)).ranLong, true);
+  const short = { ...ran, completed_at: '2026-12-03T14:02:00Z' };
+  assert.equal((await ranLongOf(s, 'o/r', runs, jobs([short]) as never)).ranLong, undefined);
+  assert.equal((await ranLongOf(s, 'o/r', runs, (async () => ({ code: 1, stdout: '', stderr: 'HTTP 403' })) as never)).ranLong, true, 'unreadable jobs: woken, never held');
+  assert.equal((await ranLongOf({ done: true, text: 'x' }, 'o/r', runs, jobs([ran]) as never)).ranLong, undefined, 'only a cancelled reading');
+  const c = (startedAt: string, completedAt: string) => checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED', startedAt, completedAt }] }, 'o/r#1');
+  assert.equal(c('2026-12-03T14:00:00Z', '2026-12-03T14:01:00Z').ranLong, undefined);
+  assert.equal(c('2026-12-03T14:00:00Z', '2026-12-03T15:30:00Z').ranLong, true);
 });

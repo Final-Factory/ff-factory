@@ -1633,7 +1633,9 @@ While a hold is in place:
   verdict of each held wait: one that would wake its worker without a hold (its runs passed or failed, its pull request
   conflicts, merged or closed, no run exists for its head after 10 minutes, or its run has hung for 6 hours) is given
   back at once (`ciHoldRelease`), without `afterHold`, and its worker is woken in that same look, at the same minute as
-  if it had never been held. Only a plain cancel stays held. A cancelled run on a pull request that conflicts with its
+  if it had never been held. So is one whose reading finished other than cancelled 5 minutes ago (as the sweep wakes a
+  live wait: a pull request merged at a head someone else moved), and one whose cancel may be a time-limit hang
+  (`ranLong`, below). Only a plain cancel stays held. A cancelled run on a pull request that conflicts with its
   base is told as the conflict ("merge main in"), with or without a hold, since a re-run cannot help it, and the hold
   never catches a conflicting, merged or closed pull request's CI (`ciHoldCatch`).
 - A CI wait set in that repo later runs as usual: green or failed, it wakes its worker as ever. Only when its runs end
@@ -1661,7 +1663,9 @@ Then:
 
 - Each held request gets its CI wait back, oldest first, at most one a minute (the first at once). It stays Blocked on
   CI. A wait keeps its own start time, so a run that hung before or during the hold still wakes its worker 6 hours after
-  it was set; only one whose runs were read cancelled while held (`heldCancelled`) starts its clocks when the hold clears.
+  it was set. One whose runs were read cancelled while held (`heldCancelled`) starts its clocks again at its re-run, when
+  the blocker watch sees it running (held or not), or, with no re-run seen, when the hold gives it back: an owner's
+  re-run hours into a hold is not "hung", and a re-run that does hang wakes its worker 6 hours after it started.
 - A held request moved to another computer takes its set-aside waits with it, in its new worker's name.
 - Its worker is woken once. If the owner's re-run finishes, green or red, the worker is woken then and told about the
   hold. If its runs are still only cancelled 15 minutes after the hold cleared, the worker is woken to re-run them once
@@ -1674,8 +1678,13 @@ request: re-run now), and with no hold the plain note (`cancelNotes`). A failure
 
 Known limits: a request whose gates are cleared by hand with only a stamp (no gate reason in the text) loses the fact
 that its CI was cancelled or held, and its worker is woken with the usual CI hints. A job cancelled at its time limit
-looks like an owner's cancel, so in a held repo it is held too; its wake after the hold says to read the log for a hang
-first. A request holds one hold's record at a time, so a request waiting on CI in two repos that each have a hold is
+reads cancelled too (ffu#1328's first attempt, at its 90-minute limit). A hold tells it apart by its jobs (`ranLong`,
+`ranLongOf` in server/blockerWatch.ts): a cancelled job that ran on a runner for 5 minutes or more may be a time-limit
+hang, so its wait is never held and wakes its worker as without a hold, told of the hold and to read the log for a hang
+first. A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
+15:53Z clear-out have no `runner_name`, and their `started_at` is when they were queued, up to 80 minutes before the
+cancel). Jobs that cannot be read, more than three cancelled runs, and a check read with no times count as `ranLong` too:
+the hold errs to waking. A job with a time limit under 5 minutes is held like an owner's cancel. A request holds one hold's record at a time, so a request waiting on CI in two repos that each have a hold is
 held by the first only: a cancel in the other repo wakes its worker with the plain "cancelled, not failed" note.
 
 The code is in server/ciHold.ts; `Orchestrators.ciHold`, `applyCiHold`, `ciHoldsPass` (run at the start of each
