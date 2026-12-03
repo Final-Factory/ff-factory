@@ -183,8 +183,8 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   cache-medium/<tool>/           Medium agents' pip, npm, upm, asset-store, nuget, dotnet, ms-playwright (and xdg) caches with "mediumAgentCaches": "on" (w5870)
   cache/uv-tools/                sandbox agents' and editors' UV_TOOL_DIR (uvx's temp files, w5693, w5745)
   cache/uv-bin/                  sandbox agents' and editors' UV_TOOL_BIN_DIR (`uv tool install`'s commands, w5745)
-  cache/sccache/                 the ffu builds' compile cache, disk level (w7864): written by the CI runners alone, read by the slots' sccache; locked with sharedLock on
-  cache/sccache-ports/           the compile cache's server-port registry (ports.json and its lock, w7864): the daemons' alone; locked with sharedLock on; only in the outermost root of the machine's nested instances
+  cache/sccache/                 the ffu builds' compile cache, disk level (w7864): written by the CI runners alone, read by the slots' sccache; locked only with sharedLock on (off by default)
+  cache/sccache-ports/           the compile cache's server-port registry (ports.json and its lock, w7864): the daemons' alone; locked only with sharedLock on (off by default); only in the outermost root of the machine's nested instances
   steam/                         steamcmd, its config and cached login, FFBox's release scripts: the daemon's alone (w5551, steam-upload.md)
   tools-medium/final-factory-agents/  FF Factory's own checkout of final-factory-agents, taken forward by the agent tools
                                  publish (w1476), which runs registerAgents.sh from a fresh clone beside it (w5573): read-only

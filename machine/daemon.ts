@@ -125,7 +125,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -144,8 +144,9 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
-import { portRegistry, portRegistryFile, type PortRegistry } from './compileCachePorts.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
+import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheBreaker.ts';
+import { portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateStore } from './runnerMove.ts';
@@ -440,10 +441,11 @@ export interface DaemonConfig {
   /**
    * w7864: the shared Rust compile cache of the ffu builds (docs/ffu-sandboxes.md "The compile cache", machine/compileCache.ts):
    * `url` the LAN cache server (`http://host:port`; none: no remote level), `gb` the local disk cap (default 10), `off` no cache
-   * at all. The local folder is always `<root>/cache/sccache`. The same on every OS; read live (at most once a minute), so an
+   * at all, `cargoEnv` the CARGO_* the slots export with the cache on (default: CI's check job env of the platform, compileCache.ts ciCargoEnv).
+   * The local folder is always `<root>/cache/sccache`. The same on every OS; read live (at most once a minute), so an
    * edit reaches the runners and the next `ffu-slot take` without a daemon restart.
    */
-  compileCache?: { url?: string; gb?: number; off?: boolean };
+  compileCache?: { url?: string; gb?: number; off?: boolean; cargoEnv?: Record<string, string> };
   /**
    * w6861: "enforce" (the default when unset) leaves another instance's runners alone; "warn" manages every runner as before and
    * only says once which it would leave (stage 1, #1591): the switch back if enforcing leaves a runner of this instance's
@@ -951,6 +953,10 @@ export class Daemon {
   readonly runnerUnits: RunnerUnits;
   /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
   private compileEnv: () => [string, string][] = () => [];
+  /** w7864: daemon.json compileCache.cargoEnv now (CI's CARGO_* variables the slots' builds export with the cache on). */
+  private compileCargoEnv: () => Record<string, string> = () => ({});
+  /** w7864: watches the cache server for the slots' servers that have the remote level (machine/compileCacheBreaker.ts); none in a test daemon. */
+  private compileBreaker?: CacheBreaker;
   /** w7864: the machine-wide registry of the compile cache's sccache server ports (machine/compileCachePorts.ts); a daemon of a test has none. */
   private compilePorts: PortRegistry = { port: () => undefined };
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
@@ -1596,9 +1602,24 @@ export class Daemon {
     // w7864: the compile cache's FF_* pairs, daemon.json's compileCache read live (machine/compileCache.ts); empty until sccache is placed
     const compileEnv = compileCacheEnvSource(cfg, real, log);
     this.compileEnv = compileEnv;
+    this.compileCargoEnv = compileCacheCargoEnvSource(cfg, real);
     const portsFile = real ? portRegistryFile(cfg.root) : undefined;
     if (portsFile) this.compilePorts = portRegistry(portsFile);
     const compilePorts = this.compilePorts;
+    if (real && cfg.root) {
+      const root = cfg.root;
+      const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
+      this.compileBreaker = new CacheBreaker(realBreakerDeps({
+        sccache: () => env('FF_SCCACHE'),
+        dir: () => env('FF_COMPILE_CACHE_DIR'),
+        url: () => env('FF_COMPILE_CACHE_URL'),
+        slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
+          const port = compilePorts.port(slotPortKey(root, id));
+          return port === undefined ? [] : [{ id, port, checkout: slotCheckout(root, id), tmp: path.join(slotDir(root, id), 'sccache-tmp') }];
+        }),
+        log,
+      }));
+    }
     this.runnerUnits = new RunnerUnits({
       units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
@@ -3001,6 +3022,7 @@ export class Daemon {
       log(`github apps: could not write the gh shim: ${(e as Error).message}`);
     }
     this.timers.push(setInterval(loopLabel('timer slotTick', () => void this.slotTick()), 5_000));
+    if (this.compileBreaker) this.timers.push(setInterval(loopLabel('timer compileBreaker.tick', () => void this.compileBreaker?.tick()), BREAKER_EVERY_MS));
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
     this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
@@ -4148,6 +4170,8 @@ export class Daemon {
     // its RUSTC_WRAPPER lines. Nothing while the sccache is not placed or the cache is off.
     const cc = this.compileEnv().filter(([, v]) => v);
     for (const [k, v] of cc) env[k] = v;
+    // and CI's CARGO_* variables (compileCache.cargoEnv), which the cache keys on, so a slot's build exports them with the cache on
+    if (cc.some(([k]) => k === 'FF_SCCACHE')) env[COMPILE_CACHE_CARGO_ENV_VAR] = JSON.stringify(this.compileCargoEnv());
     // and the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot read it
     if (this.cfg.root && cc.some(([k]) => k === 'FF_SCCACHE')) {
       const ports = slotPortsText(this.cfg.root, Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => i + 1), this.compilePorts);
@@ -7554,6 +7578,20 @@ export function compileCacheEnvSource(cfg: DaemonConfig, real: boolean, log: (li
         log(`compile cache: ${w} (w7864)`);
       },
     });
+    at = now();
+    return last;
+  };
+}
+
+/** w7864: daemon.json compileCache.cargoEnv (compileCacheCargoEnv: its default when absent or bad), read live and kept 60 s. */
+export function compileCacheCargoEnvSource(cfg: DaemonConfig, real: boolean, now: () => number = Date.now): () => Record<string, string> {
+  let at = -Infinity;
+  let last: Record<string, string> = compileCacheCargoEnv(undefined).env;
+  return () => {
+    if (!real || !cfg.root) return last;
+    if (now() - at < 60_000) return last;
+    const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+    last = compileCacheCargoEnv(file ? file.compileCache : cfg.compileCache).env;
     at = now();
     return last;
   };

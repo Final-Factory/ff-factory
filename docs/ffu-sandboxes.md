@@ -707,7 +707,8 @@ reachable. Workers off that LAN build as they did before.
   without the cache.
 - **The local level** is `<root>/cache/sccache`, one folder for each instance's worker root (BEAST runs three, so three folders, each filled by that instance's runners and read by that instance's slots; they share ports, not entries), always under the root (never C:). **Only the CI
   runners write it** (the builds of merged main, whose `rust-cache` action runs sccache read-write): the folder is locked like
-  the cache seeds (`machine/sharedLockPaths.ts` `SHARED_LOCK_CACHE_DIRS`, so no worker child of `cache`): with `sharedLock` on,
+  the cache seeds (`machine/sharedLockPaths.ts` `SHARED_LOCK_CACHE_DIRS`, so no worker child of `cache`) **only with
+  `sharedLock` on, which is off by default**; with it on,
   a sandbox worker cannot write it on Windows (Medium label, the whole folder), macOS (Seatbelt `deny file-write*`) or Linux
   (Landlock `--except sccache`); `worker.ts tools` makes it. A slot's sccache is READ_ONLY on top of that. What
   the lock does not do, by design: on Mac and Linux the workers and the runners are the same OS user, and the fences confine
@@ -715,13 +716,16 @@ reachable. Workers off that LAN build as they did before.
   fence), so only a process in a fence is kept out. Under `sharedLock` off or warn nothing keeps a worker out of the folder
   but the READ_ONLY setting the slot lines carry.
 - **The setting** is daemon.json `compileCache` (machine.json's `daemon` section, [machine-config.md](machine-config.md)):
-  `{ "url": "http://<lan address>:<port>", "gb": 10, "off": false }`. `url` is the LAN cache server, absent for none, and is
+  `{ "url": "http://<lan address>:<port>", "gb": 10, "off": false, "cargoEnv": { "CARGO_PROFILE_DEV_DEBUG": "line-tables-only" } }`
+  (`cargoEnv` as the default of macOS, Windows and Linux arm64).
+  `url` is the LAN cache server, absent for none, and is
   never built in. `gb` is the cap the runners' servers are given, default 10 (a slot's server is given a cap far above it,
-  below). `off: true` turns the cache off and clears what the runners were given. The same on every OS. The daemon reads
+  below). `cargoEnv` is the CARGO_* the slots export besides their own (the next paragraph; the default is CI's for the platform,
+  `ciCargoEnv` in `machine/compileCache.ts`). `off: true` turns the cache off and clears what the runners were given. The same on every OS. The daemon reads
   daemon.json live (once a minute) and logs a value it cannot use, once.
 - **Server ports** (`machine/compileCachePorts.ts`). Every runner and every slot has its own sccache server, so its own port,
   and a computer can run several FF Factory instances (BEAST runs three) that share one port space. A port is given once,
-  the lowest free one of 4300 to 4999, and written in a registry file inside the worker install, never in the account's home
+  the lowest free one of 4300 to 4999 except 4369 (Erlang's epmd, which RabbitMQ or CouchDB on the machine may run), and written in a registry file inside the worker install, never in the account's home
   (that is C: on Windows): `<outermost worker root>/cache/sccache-ports/ports.json`, under a lock file (`ports.json.lock`) beside it, in a folder of its own that the shared lock covers (`SHARED_LOCK_CACHE_DIRS`, like `cache/sccache`): a fenced worker can write a file directly in `cache` on macOS (Seatbelt denies the locked paths and no literal for `cache`) and on Linux (Landlock opens the children of `cache` that are not locked), so it could write a port into the registry or take its lock. It is not inside `cache/sccache`, which sccache reads as its disk cache and where a file it never reads is the first it evicts. The outermost root is found
   by walking up from the instance's worker root while the parent, or past an instance's container folder the grandparent,
   is itself a worker root (a `root.json` or a `daemon` folder, as `machine/runnerOwner.ts` recognises instances); BEAST's
@@ -731,8 +735,8 @@ reachable. Workers off that LAN build as they did before.
   `slot:<the instance's worker root>:slotN`, so slot N of two instances are two ports. Only daemons write the file; a
   sandboxed worker's slot ports reach `ffu-slot take` in its environment (`FF_SCCACHE_SLOT_PORTS`, `1:4701,2:4702`). A file
   that cannot be read as a registry is put aside (`.bad-<time>`); a full pool, a lock held longer than 3 s or an unwritable
-  folder gives no port, and that runner or slot builds without the cache. Nothing is removed from the file; a runner that is
-  deleted keeps its entry (there are 700 ports). **Two installs on one machine that are not nested** (separate worker roots, each its own
+  folder gives no port, and that runner or slot builds without the cache; a read that fails for a moment (a sharing violation while another daemon renames the file in) answers the port this daemon last read for the key, never none, and a runner with no port to be given keeps the `FF_SCCACHE_PORT` it has (only `off` clears it). Nothing is removed from the file; a runner that is
+  deleted keeps its entry (there are 699 ports). **Two installs on one machine that are not nested** (separate worker roots, each its own
   outermost) each get their own registry, from 4300 up, and so the same ports: set `FF_SCCACHE_PORTS_FILE` to one path, the same for
   both daemons' environment, before they start, or their runners and slots clash on ports. A port some other program already listens on is not known to it: the slot's
   `take` finds that out when the server cannot be started (below), and the build runs without the cache.
@@ -776,18 +780,51 @@ reachable. Workers off that LAN build as they did before.
   cannot write, with this cap, starts and hits; the panic itself was not reproduced on a small folder). `ALLOW_INCREMENTAL`:
   `take` exports `CARGO_INCREMENTAL=0`, but the slot's docs tell a worker to export 1 for a quick edit loop, and sccache then
   refuses every compile (exit 1, "incremental compilation is prohibited") unless it is allowed; with it a `CARGO_INCREMENTAL=1`
-  build succeeds, its incremental crates simply not cached (measured; hits need `CARGO_INCREMENTAL=0`). **The remote level**
+  build succeeds, but **hits need `CARGO_INCREMENTAL=0`** (measured with 0.20.1: `CARGO_INCREMENTAL` is one of the hashed `CARGO_*`, so a registry dependency that CI filled with 0 misses from a slot with 1, 0 hits and 1 miss against 2 hits and 0 misses with 0; the workspace crates are "Non-cacheable: incremental" at 1). A worker that exports 1 for an edit loop gets no hits from the shared cache for that shell. **The remote level**
   follows when `url` is set and two probes, one try each and no retry, pass: `<url>/v1/health` within 1 s, and a GET of
   `<url>/cache/<prefix>/.sccache_check` within 2 s (2xx or 404 is a working store; `<prefix>` is `Final-Factory_ffu`, the
   repository with `/` as `_`, what the runners' `rust-cache.sh` writes under, or the slot would never hit its entries). The lines:
   `SCCACHE_MULTILEVEL_CHAIN=disk,webdav`, `SCCACHE_WEBDAV_ENDPOINT=<url>/cache` (no trailing slash, as `rust-cache.sh`: sccache
   adds its own), `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, `SCCACHE_WEBDAV_KEY_PREFIX=Final-Factory_ffu`,
   `SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true`, `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`, `SCCACHE_SKIP_CACHE_CHECK=true` and
-  `SCCACHE_CACHE_READ_TIMEOUT_SECS=5`. The last two are for a stalled server: sccache 0.20.1 GETs `<prefix>/.sccache_check`
+  `SCCACHE_CACHE_READ_TIMEOUT_SECS=2`. The last two are for a stalled server: sccache 0.20.1 GETs `<prefix>/.sccache_check`
   after every miss, READ_ONLY too and with no timeout, which would hang the build, so its own check is off (the probe stands in,
-  once) and a read is given 5 s. A server that does not answer leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
+  once) and a read is given 2 s (every miss pays it once on a server that accepts and never answers: measured, a five-crate
+  chain took 25.6 s with 5 s, 0.76 s healthy and 0.22 s with no cache). A server that does not answer leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
   not there, or the slot has no port, `take` adds none of it (a wrapper that cannot open its cache or reach its server fails
-  the build) and prints one warning. The server ends by itself after 10 idle minutes.
+  the build) and prints one warning; in every such case, and when the cache is off, the output is one `unset RUSTC_WRAPPER`
+  line naming every `SCCACHE_*` name and the `cargoEnv` names, so a shell that took before keeps no wrapper, port or
+  variable of the earlier take. The server ends by itself after 10 idle minutes.
+- **CI's CARGO_\* (`cargoEnv`).** sccache 0.20.1 hashes every `CARGO_*` variable of a build into its key (src/compiler/rust.rs:
+  all of them except `CARGO_MAKEFLAGS`, `CARGO_REGISTRIES_*`, `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and `CARGO_ENCODED_RUSTFLAGS`;
+  values are stripped of the base dirs), so a slot hits CI's entries only when its CARGO_* equal CI's. ffu's `ci.yml` `check`
+  job sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only` on every platform and, on its Linux x86_64 leg only,
+  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--compress-debug-sections=zlib"` (it also sets
+  `CARGO_TERM_COLOR`, which sccache does not hash, so a slot does not export it: a worker's terminal is its own). `take`
+  exports `cargoEnv` after the cache lines, **only when the cache is on**, and the default is per platform, exactly that:
+  `ciCargoEnv(platform, arch)` in `machine/compileCache.ts` (`COMPILE_CACHE_CI_CARGO_ENV`, plus
+  `COMPILE_CACHE_CI_CARGO_ENV_LINUX_X64` when the machine is Linux x64; macOS, Windows and Linux arm64 have the first only)
+  (`compileCache.cargoEnv` in daemon.json replaces it, as a machine whose CI differs must; a name that is not `CARGO_*`, one
+  `take` sets itself, `CARGO_HOME`, `CARGO_INCREMENTAL`, `CARGO_TARGET_DIR`, or one sccache does not hash is left out and
+  logged once). The daemon gives its agents the setting as `FF_COMPILE_CACHE_CARGO_ENV` (JSON, only with the cache on). The
+  rest of the shared set is `CARGO_INCREMENTAL=0` (`take`'s own) and `CARGO_HOME`: the slot's own (`<root>/cache/cargo`, or
+  its lease's) and a base dir of the slot's server, so its value is stripped to the same text as CI's (the ci-actions
+  rust-cache action exports `CARGO_HOME` and lists it in its base dirs too). A test fills with
+  CI's environment from one folder and hits from a slot's in another (real sccache, `FF_TEST_SCCACHE`), and misses when
+  `CARGO_PROFILE_DEV_DEBUG` is left out.
+- **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
+  miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
+  started the server. So every 5 s, while any slot's server has the remote level (read from the server's own
+  `--show-stats`, never started for it), the daemon asks `<url>/v1/health` (connect 1 s, 2 s in all). After **two failures in a
+  row** it starts each such server again on **the same port** with the local level alone (the same cache folder, base dirs,
+  temp folder and holder stamp, no WebDAV variables) and logs one line for the trip; builds in flight on that server fail
+  their request and `SCCACHE_IGNORE_SERVER_IO_ERROR` runs them plainly. It leaves `remote-tripped` in the slot's
+  `sccache-tmp`. The remote level comes back **only at the next `take` or `where` after the health answers again** (they
+  find the marker, stop the local-only server and start it with the level, the marker gone; with the health still down the
+  local-only server is kept and the marker stays). It keeps tripping while the server stays down: a server that idled out and was
+  started again by a client from a shell that still exports the WebDAV variables has the remote level back, and is taken from
+  it again at the next look. A server with no remote level, one that is not the slot's (a runner's, READ_WRITE) and a slot with no
+  server are not looked at, and no health check is made while none has the remote level.
 - **Known limit: the loopback route.** The servers listen on 127.0.0.1, and a process of the same user on the machine can point
   `SCCACHE_SERVER_PORT` at another's port. A slot's check above refuses a server that is not its own READ_ONLY one, but a
   process that sets the variable by hand is not stopped from using a runner's server. The runners' servers are READ_WRITE only
@@ -796,8 +833,10 @@ reachable. Workers off that LAN build as they did before.
 - **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME
   shared by the two checkouts gave hits across them with or without `SCCACHE_BASEDIRS`; with a CARGO_HOME of its own for
   each checkout there were no hits even with both listed, so `BASEDIRS` had no effect that could be seen. Slots share one
-  CARGO_HOME, `<root>/cache/cargo`, so they hit one another's entries; under `ffuSlotLease` (w5616) each slot has its own
-  CARGO_HOME, and then the registry crates' paths differ per slot and a slot should be expected to miss them. A build that
+  CARGO_HOME, `<root>/cache/cargo`; under `ffuSlotLease` (w5616) each slot has its own CARGO_HOME, and then a registry crate's
+  path differs per slot and, as measured above, is not hit (the CARGO_HOME variable's own value is stripped of the base dirs
+  and hashes the same). **A slot never writes, so slots do not
+  hit one another's entries: what a slot hits is what the CI runners filled**, which is why its CARGO_* must equal CI's (above). A build that
   gets no hit builds as it did. The Windows form of `SCCACHE_BASEDIRS` (forward slashes, `;`) has not been run on a Windows machine, and nothing here has been run on Linux or Windows.
 
 ## Windows Firewall: ffu-server (w5442)

@@ -48,6 +48,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/compileCacheBreaker.ts|exe': 'the pinned sccache (<root>/tools/sccache-0.20.1), asked only --show-stats --stats-format=json of a slot\'s own server (w7864)',
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
   'machine/daemon.ts|runnerEnvCmd': 'plutil, launchctl and powershell.exe for the macOS and Windows CI runners (machine/runnerEnv.ts, w5999)',
   'scripts/worker/unixTools.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedNode, w6919)",

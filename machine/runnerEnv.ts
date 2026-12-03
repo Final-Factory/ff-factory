@@ -485,13 +485,26 @@ export class RunnerEnv {
       }
       if (!have) continue;
       if (!hasEnv(have, want, this.d.platform)) {
-        // w7864: a configuration that already held the temp folder's names and lacks only the names added since (the compile
-        // cache's FF_*) is past its first restart for the temp folder: what is left is a heal, which runnerEnvHeal "warn" (the
-        // default) does not restart. Decided here, from the configuration read before this pass wrote, since a listener's
-        // environment cannot say it where current() reads the configuration's mtime (Windows), which the write below moves.
-        if (s.done[r.name] !== tmp && (this.d.extraEnv?.(r).length ?? 0) > 0 && hasEnv(have, wantedEnv(tmp, this.d.platform), this.d.platform)) {
-          s.done[r.name] = tmp;
-          changed = true;
+        // w7864 (Windows): a configuration that already held the temp folder's names and lacks only the names added since (the
+        // compile cache's FF_*) is past its first restart for the temp folder when its listener started after the temp folder
+        // was written: what is left is a heal, which runnerEnvHeal "warn" (the default) does not restart. current() reads the
+        // configuration's mtime there, which the write below moves, so it is asked here, before the write; a listener that
+        // started before the temp folder's write (or none idle now) leaves the first restart pending, as without the compile
+        // cache. macOS reads the listener's own environment later (below), so nothing is decided here.
+        if (this.d.platform === 'win32' && s.done[r.name] !== tmp && (this.d.extraEnv?.(r).length ?? 0) > 0 && hasEnv(have, wantedEnv(tmp, this.d.platform), this.d.platform)) {
+          const l = this.idle(r, census);
+          let once = false;
+          if (l) {
+            try {
+              once = (await this.d.current(r, l.pid, wantedEnv(tmp, this.d.platform))) === true;
+            } catch {
+              // not told: the first restart stays pending
+            }
+          }
+          if (once) {
+            s.done[r.name] = tmp;
+            changed = true;
+          }
         }
         try {
           await this.d.configure(r, want);

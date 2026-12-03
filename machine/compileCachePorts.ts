@@ -24,6 +24,8 @@ import { isRoot as isWorkerRoot } from './runnerOwner.ts';
 
 export const POOL_BASE = 4300;
 export const POOL_SPAN = 700;
+/** Ports of the pool never given: 4369 is Erlang's epmd (RabbitMQ, CouchDB and the like), which a machine here may run. */
+const RESERVED_PORTS = new Set([4369]);
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 15_000;
 
@@ -172,12 +174,22 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     }
   };
 
+  // What this process has read or written of each key: a read that fails now (a sharing violation while another process renames
+  // the file in, a lock held too long) must not turn a runner's FF_SCCACHE_PORT into nothing, so the last known port answers.
+  const known = new Map<string, number>();
+  const remember = (key: string, port: number) => {
+    known.set(key, port);
+    return port;
+  };
+
   return {
     port(key) {
       try {
-        const had = readPorts(file).ports.get(key);
-        if (had !== undefined) return had;
-        return locked(() => {
+        const first = readPorts(file);
+        const had = first.ports.get(key);
+        if (had !== undefined) return remember(key, had);
+        if (first.unreadable) return known.get(key);
+        const made = locked(() => {
           const cur = readPorts(file);
           const again = cur.ports.get(key);
           if (again !== undefined) return again;
@@ -192,7 +204,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
           const held = new Set(cur.ports.values());
           let port: number | undefined;
           for (let p = POOL_BASE; p < POOL_BASE + POOL_SPAN; p++) {
-            if (!held.has(p)) {
+            if (!held.has(p) && !RESERVED_PORTS.has(p)) {
               port = p;
               break;
             }
@@ -216,8 +228,9 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
           }
           return port;
         });
+        return made !== undefined ? remember(key, made) : known.get(key);
       } catch {
-        return undefined;
+        return known.get(key);
       }
     },
   };
