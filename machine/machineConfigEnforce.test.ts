@@ -757,14 +757,16 @@ test('w7745 (lothsahn, 2026-12-03): the final write raises below-normal priority
     assert.ok(plain.state === 'read' && !/unityBelowNormal/.test(plain.text), 'no heal asked: nothing raised');
     const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
     const out = await machineConfigWrite(file, again, live, { platform: 'win32', repair: async () => [], heal: true });
-    assert.match(out.join('\n'), /raised 1 portal setting\(s\) in the file .*unityBelowNormal: unset -> true/);
+    assert.match(out.join('\n'), /raised 2 portal setting\(s\) in the file .*unityBelowNormal: unset -> true; slotRepos: unset -> "all"/);
     const now = readMachineConfigFile(file);
     assert.ok(now.state === 'read');
     const portal = (JSON.parse(now.text) as { portal: Record<string, unknown> }).portal;
     assert.equal(portal.unityBelowNormal, true);
+    assert.equal(portal.slotRepos, 'all');
     // The portal takes it: no agreement on the key and the portal unset, so the file's value is the record's.
     const sync = portalConfigSync(portal, { maxSandboxes: 4 }, undefined);
     assert.deepEqual(sync.plan.take.find((t) => t.key === 'unityBelowNormal')?.to, true);
+    assert.deepEqual(sync.plan.take.find((t) => t.key === 'slotRepos')?.to, 'all');
     // The next update finds it there and raises nothing again.
     const third = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
     assert.doesNotMatch((await machineConfigWrite(file, third, live, { platform: 'win32', repair: async () => [], heal: true })).join('\n'), /raised/);
