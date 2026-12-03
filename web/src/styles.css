@@ -4471,6 +4471,33 @@ button.react-chip:hover {
   white-space: nowrap;
 }
 
+/* A request opened from a link (w7954): highlighted for a moment, and marked when the filters would hide it. */
+.work-row.work-row-flash {
+  animation: work-link-flash 2.4s var(--ease);
+}
+
+/* An outline drawn inside the row: the list's rounded box clips a glow outside it, and the row's own parts (its top, its
+   detail) paint over an inset shadow or a background. */
+@keyframes work-link-flash {
+  0%, 65% { outline: 2px solid var(--amber); outline-offset: -2px; }
+  100% { outline: 2px solid transparent; outline-offset: -2px; }
+}
+
+.work-from-link {
+  display: inline-block;
+  margin-right: var(--s-2);
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: var(--fs-sm);
+  vertical-align: 1px;
+}
+
+.ledger-linked {
+  margin-bottom: var(--s-2);
+}
+
 .work-row.open .work-title {
   white-space: normal;
 }

@@ -1,5 +1,6 @@
 import { createContext, useContext, useMemo } from 'react';
 import type { AppState } from '../../../shared/types';
+import { linkedRequestOf, REVEAL_REQUEST_EVENT } from '../../../shared/ledgerLink';
 import { buildIdIndex, isIdCandidate, linkIdsInTree, resolveIdToken, type IdHastNode, type IdIndex, type IdTarget } from '../../../shared/idLinks';
 import { sessionRoute } from '../attention';
 import { sessionIndex, useStore } from '../store';
@@ -66,6 +67,15 @@ export function routeOf(t: IdTarget, app: AppState): Route | undefined {
 
 const KIND_LABEL: Record<IdTarget['kind'], string> = { session: 'worker', sandbox: 'sandbox', machine: 'machine', request: 'request' };
 
+/**
+ * A request's link clicked while the page is already on it (w7954): the hash stays the same, so the browser sends no
+ * hashchange and the Requests tab would not move; tell it to scroll to the row and highlight it again.
+ */
+function revealAgain(to: string) {
+  const id = linkedRequestOf(to);
+  if (id && location.hash === to) window.dispatchEvent(new CustomEvent(REVEAL_REQUEST_EVENT, { detail: id }));
+}
+
 /** A word shaped like an id: a link while this page knows exactly one thing it names, else its text. */
 export function IdRef({ token }: { token: string }) {
   const link = useStore((s) => {
@@ -77,7 +87,7 @@ export function IdRef({ token }: { token: string }) {
   if (!link) return <>{token}</>;
   const [kind, to] = [link.slice(0, link.indexOf(' ')) as IdTarget['kind'], link.slice(link.indexOf(' ') + 1)];
   return (
-    <a className="id-link" href={to} data-id-kind={kind} title={`Open ${KIND_LABEL[kind]} ${token}`}>
+    <a className="id-link" href={to} data-id-kind={kind} title={`Open ${KIND_LABEL[kind]} ${token}`} onClick={kind === 'request' ? () => revealAgain(to) : undefined}>
       {token}
     </a>
   );

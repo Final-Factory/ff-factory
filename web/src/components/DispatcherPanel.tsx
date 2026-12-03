@@ -24,6 +24,7 @@ import { TimersButton } from './Timers';
 import { IntakeApproveCard, WaitingTab } from './WaitingTab';
 import { ownerAnswersFor } from '../../../shared/waiting';
 import { useKeepScroll } from '../scrollKeep';
+import { linkedExtra, REVEAL_REQUEST_EVENT, workRowId } from '../../../shared/ledgerLink';
 import { ReportPage, ReportsTab, WorkReports } from './Reports';
 
 type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'conversation';
@@ -288,21 +289,38 @@ function StateFilter({ live, picked, onChange, testId }: { live: ReadonlyMap<str
 const pickedLabel = (picked: ReadonlySet<WorkLiveState>) => WORK_LIVE_STATES.filter((s) => picked.has(s)).map((s) => WORK_LIVE_LABEL[s].toLowerCase()).join(' or ');
 
 function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe }: { app: AppState; work: WorkItem[]; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number }) {
-  const keep = useKeepScroll('dispatcher:requests');
+  // Opened from a link, the list goes to the request, not back to where it was last scrolled (w7954): the kept place
+  // was put back for 1.5 s as rows drew, undoing the scroll to the row.
+  const keep = useKeepScroll('dispatcher:requests', !focus);
   const live = useWorkLive(app, work, now);
   const [picked, setPicked] = usePickedStates('requests');
   const only = picked.size > 0;
   const [expanded, setExpanded] = useState<string | null>(focus ?? null);
-  const [showClosed, setShowClosed] = useState(() => !!focus && closed.some((w) => w.id === focus));
-  const [showStalled, setShowStalled] = useState(() => !!focus && stalled.some((w) => w.id === focus));
+  const [showClosed, setShowClosed] = useState(false);
+  const [showStalled, setShowStalled] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  // The request a link opened on this visit (w7954, shared/ledgerLink.ts): shown above the list while the filters hide
+  // it, and gone when the tab is left, since this state goes with it; the saved filters are never touched.
+  const [linked, setLinked] = useState<string | undefined>(focus);
+  const [flash, setFlash] = useState<string | undefined>();
   const ledger = app.ledger;
   useEffect(() => {
-    if (!focus) return;
-    setExpanded(focus);
-    if (closed.some((w) => w.id === focus)) setShowClosed(true);
-    if (stalled.some((w) => w.id === focus)) setShowStalled(true);
-    requestAnimationFrame(() => revealRow(document.getElementById(`work-${focus}`)));
+    const reveal = (id: string) => {
+      setLinked(id);
+      setExpanded(id);
+      setFlash(id);
+      // Two frames: the extra row and the opened detail are drawn first, then scrolled to.
+      requestAnimationFrame(() => requestAnimationFrame(() => revealRow(document.getElementById(workRowId(id)))));
+      window.setTimeout(() => setFlash((f) => (f === id ? undefined : f)), 2400);
+    };
+    if (focus) reveal(focus);
+    // The same link clicked again while the page is on it (IdRef): the hash does not change, so it says so here.
+    const again = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (id === focus) reveal(id);
+    };
+    window.addEventListener(REVEAL_REQUEST_EVENT, again);
+    return () => window.removeEventListener(REVEAL_REQUEST_EVENT, again);
     // The focus comes from a link (a notice in a chat): open it once, then leave the rows to the user.
   }, [focus]);
 
@@ -315,9 +333,13 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
       </div>
     );
   }
-  const row = (w: WorkItem) => <WorkRow key={w.id} app={app} w={w} live={live.get(w.id)} open={expanded === w.id} onToggle={() => setExpanded(expanded === w.id ? null : w.id)} now={now} />;
+  const drawRow = (w: WorkItem, fromLink: boolean) => (
+    <WorkRow key={w.id} app={app} w={w} live={live.get(w.id)} open={expanded === w.id} onToggle={() => setExpanded(expanded === w.id ? null : w.id)} now={now} flash={flash === w.id} fromLink={fromLink} />
+  );
+  const row = (w: WorkItem) => drawRow(w, false);
   // States picked: every open and stalled request in one of them, whatever its stored status.
   const shown = only ? [...open, ...stalled].filter((w) => picked.has(live.get(w.id)?.state as WorkLiveState)) : [];
+  const extra = linkedExtra(linked, { open, stalled, closed }, { picked, stateOf: (id) => live.get(id)?.state, showStalled, showClosed });
   return (
     <div className="sa-scroll" ref={keep}>
       {waiting > 0 && (
@@ -329,6 +351,12 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
         </p>
       )}
       {live.size > 0 && <StateFilter live={live} picked={picked} onChange={setPicked} testId="ledger-states" />}
+      {extra && (
+        <div className="ledger-linked" data-testid="ledger-linked">
+          <p className="dim small ledger-none">Your filters hide this request. It shows here because you opened its link, until you leave this page.</p>
+          <div className="run-list">{drawRow(extra, true)}</div>
+        </div>
+      )}
       {only ? (
         shown.length ? <div className="run-list" data-testid="ledger-picked">{shown.map(row)}</div> : <p className="dim small ledger-none">None {pickedLabel(picked)} now.</p>
       ) : open.length ? (
@@ -592,7 +620,7 @@ function deliveryLine(w: WorkItem): string {
   return [d.fixCommit && `fix ${d.fixCommit.slice(0, 10)}`, d.landedAt && 'on master', d.repliedAt && 'replied in Discord', d.closedAt && 'thread closed', d.releasedIn && `live in ${d.releasedIn}`, d.announcedBy && `follow-up ${d.announcedBy}`].filter(Boolean).join(' · ');
 }
 
-function WorkRow({ app, w, live, open, onToggle, now }: { app: AppState; w: WorkItem; live?: WorkLive; open: boolean; onToggle: () => void; now: number }) {
+function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = false }: { app: AppState; w: WorkItem; live?: WorkLive; open: boolean; onToggle: () => void; now: number; flash?: boolean; fromLink?: boolean }) {
   const workers = sessionsByIds(app.sessions, w.sessionIds);
   const spend = useSpendSummary();
   const tone = live ? LIVE_TONE[live.state] : w.approval?.state === 'pending' && isOpenWork(w) ? 'amber' : workTone(w.status);
@@ -601,11 +629,18 @@ function WorkRow({ app, w, live, open, onToggle, now }: { app: AppState; w: Work
   // w4238: another owner's waiting question this owner may answer for them; its card is on the Waiting on input tab.
   const forOwner = live?.state === 'waiting' || w.question || w.flag ? ownerAnswersFor(w, live, app.me, app.owners)?.join(' and ') : undefined;
   return (
-    <div id={`work-${w.id}`} className={`run-row work-row${open ? ' open' : ''}`} data-testid={`work-${w.id}`}>
+    <div id={workRowId(w.id)} className={`run-row work-row${open ? ' open' : ''}${flash ? ' work-row-flash' : ''}`} data-testid={`work-${w.id}`} data-from-link={fromLink || undefined}>
       <button className="run-row-top" onClick={onToggle} aria-expanded={open}>
         <Dot tone={tone} pulse={live?.state === 'working'} title={live ? WORK_LIVE_LABEL[live.state] : workLabel[w.status]} />
         <span className="work-main">
-          <span className="work-title">{w.title}</span>
+          <span className="work-title">
+            {fromLink && (
+              <span className="work-from-link" data-testid="work-from-link">
+                shown from link
+              </span>
+            )}
+            {w.title}
+          </span>
           <span className="work-sub">
             {live ? (
               <span className={`tone-${tone}`} title={live.why} data-testid={`live-${w.id}`}>
