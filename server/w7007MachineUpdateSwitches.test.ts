@@ -131,6 +131,7 @@ test('w7007: ops_worker machine_update carries every daemon.json switch the upda
       const c = camel(k);
       // w7745: the integrity lock's wire value is on/off and worker.ts's flag is daemon.json's own key, a boolean.
       if (c === 'integrityLockGameData') assert.equal(link.workerIntegrityLockGameData, o.integrityLockGameData === 'on', `link: ${c}`);
+      else if (c === 'transcriptLabels') assert.equal(link.workerTranscriptLabels, o.transcriptLabels === 'on', `link: ${c}`);
       else assert.equal(link[c], c === 'devDrive' ? 'on' : (o as Record<string, unknown>)[c], `link: ${c}`);
     }
 
@@ -160,6 +161,11 @@ test('w7745: runner_place and integrity_lock_game_data lowerings reach worker.ts
   assert.deepEqual(machineUpdateSshFlags('win32', lowered), ['-RunnerPlace warn', '-IntegrityLockGameData off']);
   for (const platform of ['darwin', 'linux']) assert.deepEqual(machineUpdateSshFlags(platform, lowered), ['--runner-place warn', '--integrity-lock-game-data off'], platform);
   assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'left out: nothing passed');
+  // w5703, w7745: transcript_labels goes the same way.
+  assert.deepEqual(updateFlagsOf('src', machineUpdateLinkFlags({ transcriptLabels: 'off' })), { source: 'src', workerTranscriptLabels: false });
+  assert.deepEqual(updateFlagsOf('src', machineUpdateLinkFlags({ transcriptLabels: 'on' })), { source: 'src', workerTranscriptLabels: true });
+  assert.deepEqual(machineUpdateSshFlags('win32', { transcriptLabels: 'off' }), ['-TranscriptLabels off']);
+  for (const platform of ['darwin', 'linux']) assert.deepEqual(machineUpdateSshFlags(platform, { transcriptLabels: 'on' }), ['--transcript-labels on'], platform);
 });
 
 /** A client connected to a server that registers these tools as FF Factory does (the in-process SDK server, or /mcp's). */

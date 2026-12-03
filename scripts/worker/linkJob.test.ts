@@ -130,6 +130,9 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'on' }), { source: '/src', workerIntegrityLockGameData: true });
   assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'off' }), { source: '/src', workerIntegrityLockGameData: false });
   assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'warn' as never }), { source: '/src' });
+  assert.deepEqual(updateFlagsOf('/src', { transcriptLabels: 'on' }), { source: '/src', workerTranscriptLabels: true });
+  assert.deepEqual(updateFlagsOf('/src', { transcriptLabels: 'off' }), { source: '/src', workerTranscriptLabels: false });
+  assert.deepEqual(updateFlagsOf('/src', { transcriptLabels: 'warn' as never }), { source: '/src' });
   // w6305: host restage, warn or on from the wire; anything else is dropped.
   for (const m of ['warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { hostRestage: m }), { source: '/src', hostRestage: m });
   assert.deepEqual(updateFlagsOf('/src', { hostRestage: 'off' as never }), { source: '/src' });
