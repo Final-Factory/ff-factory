@@ -15,7 +15,11 @@ lothsahn; they come from finding 1 of the w5450 network audit.
   2026-11-25 ("Drop build signing for now, remind me in 1 week").
 - **One machine's extra hosts.** daemon.json's `pinnedPortalHosts` (a list of names) adds hosts on one machine; an
   entry written as a URL or `host:port` counts as its host, and a trailing dot is ignored (`pinnedHostOf`). A
-  person or the ops worker edits it by hand over ssh: no installer flag writes it; an installer update (`-Update`/`--update`, a reinstall or a migration) keeps it; a full install rerun drops it. Nothing sent over the link can: `patchDaemonConfig` takes only `portalUrl`,
+  person or the ops worker edits it by hand over ssh: no installer flag writes it; an installer update (`-Update`/`--update`, a reinstall or a migration) keeps it; a full install rerun drops it.
+  On a machine whose daemon.json has `machineConfig: "enforce"` (w6949, [machine-config.md](machine-config.md)), every
+  update rewrites `pinnedPortalHosts` from the machine's `machine.json` (`shared/machineConfig.ts`
+  `convergeDaemonConfig`), so the edit goes into `machine.json`'s `daemon` section as well, or the update undoes it.
+  `portalUrl` is not one of the converged keys, so a hand edit of it stays. Nothing sent over the link can: `patchDaemonConfig` takes only `portalUrl`,
   `previousPortalUrl` and `relocatedAt`, and a link update's `LinkUpdateFlags` carry no portal field.
 - **Why a host name, not an IP or a certificate pin.** The tailnet name is what every daemon.json already holds. Node
   checks its HTTPS certificate as it does for any site. A Tailscale certificate is a Let's Encrypt one that renews
@@ -94,8 +98,11 @@ a move. Do it only when a person has decided it is worth that, and in this order
    [machines.md](machines.md) lists those of 2026-11-25). A rename keeps the IPs but changes the MagicDNS names, and an
    ssh alias that names a machine by its `*.tailedfcad.ts.net` name breaks with it.
 3. Rename the tailnet, then bring the portal up on its new name (Tailscale Serve's certificate follows the new name).
-4. Recover every machine with route 2(a) in "Recovery" below, one at a time: the ops worker sshes to the machine **by
-   its tailnet IP**, sets `portalUrl` in daemon.json to the new URL, runs the installer's update, and checks the
+4. Recover every machine with route 2(a) in "Recovery" below, one at a time: the ops worker sshes to the machine by
+   its bare ssh alias (`ssh m3`), never by IP: `fff-ops-ssh` checks host keys strictly (`StrictHostKeyChecking=yes`)
+   and the pinned `known_hosts` lines are keyed by name, so an ssh to the IP is refused. If the alias resolved through
+   the old MagicDNS name, first copy its name's `known_hosts` line under its IP from step 2's list (the same key), or give the alias a
+   `HostName` of that IP. It sets `portalUrl` in daemon.json to the new URL, runs the installer's update, and checks the
    machine is back online in `list_machines` before it moves to the next one. One at a time keeps a mistake to one
    machine.
 5. A `-NoSsh` machine has no route 2: a person at that machine reruns its installer with the new `--portal-url`.
@@ -111,12 +118,21 @@ a move. Do it only when a person has decided it is worth that, and in this order
   reaches the machine:
   1. **The old host still runs.** Merge the new host into `PINNED_PORTAL_HOSTS`, update the machine over its link from
      the old portal, then relocate it.
-  2. **An ssh machine.** The ops worker, over ssh, takes the first of these that fits:
+  2. **An ssh machine whose `from=` still lets the portal in.** The ops worker's ssh starts on the portal host
+     (`deploy/vm/guest/fff-ops-ssh`), and every machine's line for the portal's key carries `from=` with the portal's
+     tailnet addresses (`server/machineSshHttp.ts`; w7957 enforce writes them all and never loosens,
+     [portal-ssh-key.md](portal-ssh-key.md)). So this route reaches a machine only from a portal host whose address
+     is in that line: the same node (a tailnet rename keeps node addresses), or a new node whose addresses were added
+     to every machine's `from=` over the link before the move. **A move to a new node whose addresses no machine
+     knows leaves ssh machines like `-NoSsh` ones: route 1 (keep the old host running) is the only route.** Rewriting
+     `from=` afterwards needs the link, which is down, and on BEAST and LothDesktop an administrator step. Where it
+     fits, the ops worker, over ssh, takes the first of these:
      - **(a) Edit daemon.json, then update.** Set `portalUrl` to the new URL, and add the new host to
        `pinnedPortalHosts` if it is not built in. Then run the installer's update form (`-Update` on Windows,
        `--update` on macOS and Linux), as in [ops-worker.md](ops-worker.md#updating-and-re-running-a-machines-installer-w855).
-       The update reads `portalUrl` from daemon.json (it has no `--portal-url` flag), keeps both fields and the
-       machine's other carried settings, and restarts the daemon. An update alone, without the edit, keeps the old
+       The update reads `portalUrl` from daemon.json (it has no `--portal-url` flag), keeps it and the machine's
+       other carried settings, and restarts the daemon. On a `machineConfig: "enforce"` machine it rewrites
+       `pinnedPortalHosts` from `machine.json`, so put the new host there too (see "One machine's extra hosts"). An update alone, without the edit, keeps the old
        `portalUrl`, and the daemon goes on dialling the dead host.
      - **(b) A full install rerun** with `--portal-url <new URL>` (it needs the machine's credential,
        `-CredentialFile`). It rewrites daemon.json and drops `pinnedPortalHosts` and the other settings only an update
