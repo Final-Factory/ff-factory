@@ -118,3 +118,28 @@ test('a person message queued behind a routine turn shows, the routine turn stil
   const hidden = quietSeqs([...routine, mine, routineDone, say('Still running.'), done(true, ['uh'])]);
   assert.deepEqual([...hidden].sort((x, y) => x - y), seqs([...routine, routineDone]));
 });
+
+test('a turn cut off with no result (a restart, a stop) never hides the reply to a person after it (w7859 review 2)', () => {
+  const orphan = [user(DISPATCH, 'system', 'o1'), tool('mcp__machine__read_work')];
+  const restarted = [user('[app restarted] FF Factory restarted.', 'system', 'o2'), say('-'), done(true, ['o2'])];
+  const ask = user('please merge w7001', 'human', 'o3');
+  const reply = [tool('mcp__machine__update_work'), say('Done.'), done(true, ['o3'])];
+  const hidden = quietSeqs([...orphan, ...restarted, ask, ...reply]);
+  for (const e of [ask, ...reply]) assert.ok(!hidden.has(e.seq), `kind ${e.kind} shows`);
+  // An orphaned person turn, then routine turns: a routine turn goes whole or shows whole, never half.
+  const mine = [user('status?', 'human', 'p1'), say('Looking.')];
+  const r1 = [user(DISPATCH, 'system', 'p2'), say('-'), done(true, ['p2'])];
+  const r2 = [user(UPDATE, 'system', 'p3'), say('-'), done(true, ['p3'])];
+  const h2 = quietSeqs([...mine, ...r1, ...r2]);
+  for (const t of [r1, r2]) assert.ok(t.every((e) => h2.has(e.seq)) || t.every((e) => !h2.has(e.seq)), 'whole');
+  assert.ok(!h2.has(mine[1].seq), 'the person\'s turn shows');
+});
+
+test('a result naming no open turn (delivered out of order) hides nothing of its stretch', () => {
+  const evs = [user(DISPATCH, 'system', 'q1'), say('-'), done(true, ['elsewhere'])];
+  assert.ok(!quietSeqs(evs).has(evs[1].seq));
+});
+
+test('[from another person] always shows', () => {
+  assert.equal(quietSeqs([user('[from another person] Ann sent a message for your worker ab12 "Skip".'), say('-'), done()]).size, 0);
+});

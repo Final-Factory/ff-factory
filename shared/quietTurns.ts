@@ -36,9 +36,9 @@ export function isTrivialReply(text: string): boolean {
 /**
  * Harness lines that need the person though parseNotice does not mark them: a heartbeat (it asks for a status line to them),
  * another owner's note on their work, and the dispatcher's word that a request stalled, may wait forever or was handed to
- * them (each a decision or news that is theirs; server/orchestrators.ts dispatchNotice).
+ * them (each a decision or news that is theirs; server/work.ts dispatchNotice), and a non-owner's note on their work.
  */
-const ALWAYS_SHOWS = /^\[(?:heartbeat|from another owner)\]|^\[dispatch\] w\d+ .*": (?:stalled:|may wait forever:|handed to you\b)/;
+const ALWAYS_SHOWS = /^\[(?:heartbeat|from another (?:owner|person))\]|^\[dispatch\] w\d+ .*": (?:stalled:|may wait forever:|handed to you\b)/;
 
 /** Whether a harness or person line in the transcript makes its turn one the person must see. */
 function userShows(e: Extract<TranscriptEvent, { kind: 'user' }>): boolean {
@@ -71,44 +71,57 @@ function shows(e: TranscriptEvent): boolean {
   }
 }
 
-type Turn = { uuid?: string; events: TranscriptEvent[]; show: boolean };
+type Turn = { uuid?: string; line: TranscriptEvent; show: boolean };
 
 /**
- * The seqs of the events in routine turns: what a quiet chat hides. Each message in (a 'user' event) opens a turn of its own;
- * what the orchestrator does goes to the oldest turn still open (the one the CLI is on), and a 'result' closes the turns it
- * answers (its `answers` uuids: a message queued while a turn ran is answered by a result of its own, server/sessions.ts,
- * w2007), together: one shows them all. A result that names none of them (an older transcript, a message without a uuid)
- * closes every open turn, as one. A turn still running is judged on what it holds so far, so it shows the moment it says
- * something. Events before the first message in (a resumed transcript's tail) are never hidden.
+ * The seqs of the events in routine turns: what a quiet chat hides. Each message in (a 'user' event) opens a turn; what the
+ * orchestrator does after the last 'result' waits for the next one, which closes the turns it answers (its `answers`
+ * uuids: a message queued while a turn ran gets a result of its own, server/sessions.ts, w2007) and takes those events.
+ * Hidden only when nothing in them shows. Where the record is not clean it fails open, hiding nothing of that stretch:
+ * - an older turn the result skips had no result of its own (a restart or a stop cut it off): it and this stretch show;
+ * - a result naming no open turn (a message delivered out of order, w5931): its stretch shows.
+ * A result with no `answers` (an older transcript) closes every open turn, as one. A turn still running is judged on what
+ * it holds so far, so it shows the moment it says something. Events before the first message in are never hidden.
  */
 export function quietSeqs(events: readonly TranscriptEvent[]): Set<number> {
   const hidden = new Set<number>();
   let open: Turn[] = [];
-  const hide = (turns: Turn[]) => {
-    if (turns.some((t) => t.show)) return;
-    for (const t of turns) for (const e of t.events) hidden.add(e.seq);
+  let work: TranscriptEvent[] = [];
+  const settle = (turns: Turn[], stretch: TranscriptEvent[]) => {
+    if (turns.some((t) => t.show) || stretch.some(shows)) return;
+    for (const t of turns) hidden.add(t.line.seq);
+    for (const e of stretch) hidden.add(e.seq);
   };
   for (const e of events) {
     if (e.kind === 'user') {
-      open.push({ uuid: e.uuid, events: [e], show: userShows(e) });
+      open.push({ uuid: e.uuid, line: e, show: userShows(e) });
       continue;
     }
-    if (!open.length) continue;
-    if (e.kind === 'result') {
-      const named = e.answers?.length ? open.filter((t) => t.uuid && e.answers!.includes(t.uuid)) : [];
-      const closing = named.length ? named : open;
-      // The result itself belongs with what it closes; a failed one shows them.
-      closing[0].events.push(e);
-      if (shows(e)) closing[0].show = true;
-      hide(closing);
-      open = open.filter((t) => !closing.includes(t));
+    if (!open.length) {
+      work = [];
       continue;
     }
-    open[0].events.push(e);
-    if (!open[0].show && shows(e)) open[0].show = true;
+    if (e.kind !== 'result') {
+      work.push(e);
+      continue;
+    }
+    const stretch = [...work, e];
+    work = [];
+    if (!e.answers?.length) {
+      settle(open, stretch);
+      open = [];
+      continue;
+    }
+    const named = open.filter((t) => t.uuid && e.answers!.includes(t.uuid));
+    if (!named.length) continue; // answered out of order: shown
+    const last = open.indexOf(named[named.length - 1]);
+    const skipped = open.slice(0, last).filter((t) => !named.includes(t));
+    // A turn cut off with no result: the stretch may hold its events and the next one's, mixed; show them.
+    if (!skipped.length) settle(named, stretch);
+    open = open.filter((t) => !named.includes(t) && !skipped.includes(t));
   }
-  // Still running: each open turn on its own.
-  for (const t of open) hide([t]);
+  // Still running: what is open is judged with what it did so far.
+  if (open.length) settle(open, work);
   return hidden;
 }
 

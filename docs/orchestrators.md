@@ -2644,19 +2644,22 @@ lothsahn, 2026-12-03: "You provide status updates on all jobs. I don't really ne
 have a question for me or when you answer a question of mine. Is there some way to silence a lot of this noise without
 breaking the site?", and: "Make that setting a toggle in case I want to debug, but leave it to hide the noise by default."
 
-- **The setting**: `orchestrator.quietChat`, per person (`{ "lothsahn": true }`; set_app_config, any person's own word, not
-  owner-only), off for anyone not named. Each write is merged into the map in effect, so setting one person's keeps
-  everyone else's; `{ "lothsahn": null }` drops that person (a plain `null` still clears the whole map). It is read live: the page state carries
+- **The setting**: `orchestrator.quietChat`, per person (`{ "lothsahn": true }`; set_app_config, from Ben's or Lothsahn's own orchestrator in
+  a turn they started, or the dispatcher through a request; not owner-only), off for anyone not named. Each write is merged into the map in effect, so setting one person's keeps
+  everyone else's; `{ "lothsahn": null }` drops that person (a plain `null` still clears the whole map). A person whose
+  setting changed gets a `[settings] Quiet chat is now on/off` line in their running orchestrator at once (none is started
+  for it), since the brief line below is built only when an orchestrator starts. It is read live: the page state carries
   `config.quietChat` for the signed-in person (`server/index.ts` appStateIn), so a page shows the change at its next load.
 - **What it hides**: in that person's own chat only, a turn no person started that has nothing for them
   (`quietSeqs`, `shared/quietTurns.ts`). Each message in is a turn of its own, closed by the result that answers it (the
-  result's `answers` uuids: a message queued while a turn ran gets a result of its own, w2007; a result naming none of the
-  open turns closes them all, as one). A turn is hidden, whole (the harness line, the tool calls, the reply), unless it
+  result's `answers` uuids: a message queued while a turn ran gets a result of its own, w2007; a result without `answers`
+  closes them all, as one). Where the record is not clean it fails open: a turn left with no result (a restart or a stop
+  cut it off) shows with the stretch that follows it, and a result naming no open turn hides nothing. A turn is hidden, whole (the harness line, the tool calls, the reply), unless it
   holds any of:
   - a message of a person (theirs, or one that came in mid-turn), or a reaction of theirs;
   - a harness line that needs them (`parseNotice(...).attention`: `[needs you]`, a `[person message]`, a worker's
     permission wait, a dispatcher's question, a blocked editor, a standing agent's delegation), a `[heartbeat]`, a
-    `[from another owner]` note, or a `[dispatch]` that says stalled, may wait forever or hands them a request;
+    `[from another owner]` or `[from another person]` note, or a `[dispatch]` that says stalled, may wait forever or hands them a request;
   - an ask_person call, a permission wait, an error or a failed turn;
   - a reply that says anything: only an empty reply, marks and punctuation ("-", "—", "…") or a bare "ok", "noted",
     "ack", "done", "nothing for you here" or "no action needed" counts as nothing (`isTrivialReply`). A `[for you]`
