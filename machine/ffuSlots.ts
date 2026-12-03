@@ -2137,6 +2137,15 @@ export const rpcBrokerCall =
     return { code: typeof r.code === 'number' ? r.code : 3, ...(typeof r.slot === 'string' ? { slot: r.slot } : {}), say: typeof r.say === 'string' ? r.say : '' };
   };
 
+/**
+ * w7899 (review w7891's P2): what a failed `take` or `where` prints on stdout. `eval "$(ffu-slot take ...)" && cargo test`
+ * evaluated nothing and went on (eval of "" is true), so the build ran outside a slot; `false` stops the `&&` chain. Not for
+ * an agent outside the worker fences (exit 5): it is told to build in its own temp folder, and its fence never refuses that.
+ */
+export function failedSetupStdout(argv: string[], code: number): string {
+  return code !== 0 && code !== EXIT_MEDIUM_REFUSED && (argv[0] === 'take' || argv[0] === 'where') ? 'false\n' : '';
+}
+
 // Run when started directly (the ffu-slot shim).
 if (isMainModule(import.meta.filename)) {
   void (async () => {
@@ -2144,14 +2153,18 @@ if (isMainModule(import.meta.filename)) {
       // w6977: help and a refused flag answer before the deps, so they need no FF_WORKER_ROOT and read no state.
       const argv = process.argv.slice(2);
       const answered = slotArgsAnswer(argv, (s) => void process.stderr.write(s));
-      if (answered !== undefined) process.exit(answered);
+      if (answered !== undefined) process.stdout.write(failedSetupStdout(argv, answered), () => process.exit(answered));
+      if (answered !== undefined) return;
       armRunWatchdog();
       const d = realFfuSlotDeps();
       const local = (dd: FfuSlotDeps = d) => ffuSlotMain(argv, dd);
-      process.exit(brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local());
+      const code = brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local();
+      const stop = failedSetupStdout(argv, code);
+      if (stop) process.stdout.write(stop, () => process.exit(code));
+      else process.exit(code);
     } catch (e) {
       process.stderr.write(`ffu-slot: ${(e as Error).message}\n`);
-      process.exit(2);
+      process.stdout.write(failedSetupStdout(process.argv.slice(2), 2), () => process.exit(2));
     }
   })();
 }

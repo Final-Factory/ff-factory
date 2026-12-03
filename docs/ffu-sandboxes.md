@@ -274,28 +274,39 @@ The `ffu-slot` shim (`machine/ffuSlots.ts`) is written by the machine daemon int
 so 4 × the 16 GB cap is 64 GB at most.
 
 **A cargo build of ffu outside a slot is refused** (w5920, the enforce step after w5885's warn stage; `server/ffuSlotBuildGuard.ts`
-in the PreToolUse guard). A worker that holds no slot and runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench` or
-`nextest` on ffu outside `ffu-sandboxes` is refused, and told to run `ffu-slot take --wait 9 --branch <b>` or set a wake_me
+in the PreToolUse guard). A worker that holds no slot and runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench`,
+`nextest`, `doc`, `rustc`, `fix` or `install --path` on ffu outside `ffu-sandboxes` is refused, and told to run `ffu-slot take --wait 9 --branch <b>` or set a wake_me
 check-in and take again, whatever its target: the w4258 guard's old fallback, "a worker with no slot still builds in its
 temp folder", is gone. That guard no longer judges a worker with no slot at all, so a temp target for another Rust project
 (`CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo build` in a probe crate) passes: whether a build is ffu is decided once, from
-the crate's Cargo.toml, not from letters in a path (review w7889). `cargo -C <dir> build` is read in that folder.
+the crate's Cargo.toml, not from letters in a path (review w7889). `cargo -C <dir> build` (or `-C<dir>`) is read in that folder.
 
-What counts as such a build: `cargo` in a command's place (after `;`, `&&`, `|`, env assignments, `time`, `env`, `nice`,
-`timeout N`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, the body of a heredoc fed to
-anything but a shell: python writing a README, cat writing a PR body), with one of those subcommands, in a folder followed
-through `cd`, `pushd`, `Push-Location`, `--manifest-path` and variables set earlier in the same command, whose Cargo.toml
-names an `ffu-` crate or depends on one (comments do not count; a single crate that is not ffu, with no ffu workspace above
-it, passes whatever its folder is called). A folder not made yet, as in `git clone ... && cd ffu && cargo build`, is judged by
-"ffu" as a word in its path or the command (`ffu`, `ffu2`, `ffu-read`; never `diffusion` or `buffer_ffu_case`). When the folder cannot be known from the text (a
-shell variable set in an earlier command), only a cargo that names an ffu crate (`-p ffu-sim`, `--bin ffu`) or an ffu
-`--manifest-path` counts: a folder name alone proved nothing (the w5920 census found a probe crate in fake `slotN/ffu`
-folders). A cargo build of another Rust project passes. A command that sets the slot up itself (`ffu-slot take` or
-`where`) passes, as does one in or into a slot.
+What counts as such a build: `cargo` in a command's place (after `;`, `&&`, `|`, `if`, `while`, `!`, env assignments, and
+runners with their flags: `time` and `/usr/bin/time -l`, `env -u X`, `nice -n 10`, `timeout -s KILL 600`, `caffeinate -i`,
+`sudo`, `rustup run <toolchain>`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, the body of a
+heredoc fed to anything but a shell: python writing a README, cat writing a PR body), with one of those subcommands, in a
+folder followed through `cd`, `pushd`, `Push-Location`, `cargo -C`, `--manifest-path`, `install --path`, `~` and variables
+set earlier in the same command, whose Cargo.toml is ffu's: a workspace whose members or dependencies are named `ffu-*`, or a
+crate inside one or depending on one. A crate's own name does not count (review w7891): a lone `cargo new ffu-probe`, with no
+ffu workspace above it and no ffu dependency, passes, as does any crate that is not ffu whatever its folder is called. A
+folder with no Cargo.toml yet is ffu only when the same command cloned ffu into it (`git clone .../Final-Factory/ffu.git
+$TMPDIR/eng2 && cd $TMPDIR/eng2 && cargo build`, or `gh repo clone`; the URL or the folder says ffu as a word: `ffu`, `ffu2`,
+never `diffusion`). When the folder cannot be known from the text (a shell variable set in an earlier command), only a cargo
+that names an ffu crate (`-p ffu-sim`, `--bin ffu`) or an ffu `--manifest-path` counts: a folder name alone proved nothing
+(the w5920 census found a probe crate in fake `slotN/ffu` folders). A cargo build of another Rust project passes, and so does
+`cargo install <name>` from the registry.
+
+Setting the slot up in the same command (w7899, review w7891's P2): `eval "$(ffu-slot take --branch <b>)" && cargo test`
+passes, as a build in or into a slot does. When no slot is free, `take` (or `where` with none held) prints `false` on
+stdout as well as its message on stderr, so `eval` fails and the `&&` chain stops: before, `eval ""` was true and the build
+ran in the temp clone. After `;`, `||` or a new line the next command runs wherever the shell was, so it is judged there,
+and a `cd` after the setup to a folder outside the slots is judged as any other. Chain a build to its take with `&&`.
+An agent outside the worker fences (`take` exits 5) gets no `false`: it builds in its own temp folder.
 
 A brief that orders a measured build outside a slot (an A/B's cold target, as the sccache legs w7864, w7872 and w7880 did)
 says so, and the leg puts `FF_FFU_SLOT_FENCE=off` before its cargo (`FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR=... cargo build
-...`, or `export FF_FFU_SLOT_FENCE=off` first): the guard and the note pass that command. It counts
+...`, or `export FF_FFU_SLOT_FENCE=off` earlier in the same command): the guard and the note pass that command. The
+guard reads only the command's own text, so an export in an earlier Bash call does not carry over (review w7891). It counts
 only in a command's place, not inside an echo, and the portal logs every cargo build that uses it ("ffu slot fence: <session>
 ran a cargo build with FF_FFU_SLOT_FENCE=off"), so a use no brief ordered shows up. It is for an ordered measurement only,
 never a way round a busy slot. A temp-folder `CARGO_TARGET_DIR` set by a command that runs no cargo build is not refused.
