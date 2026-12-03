@@ -80,6 +80,36 @@ test('windows (real PowerShell): a restart over ssh asks the live supervisor, wi
   assert.ok(!fs.existsSync(path.join(r.dir, 'logs', win.SUPERVISOR_REQUEST)), 'the request was taken');
 });
 
+// w7797: a start or restart tells a live supervisor by the "at" in its state, never the file's time. Read in the supervisor's
+// swap (Put-File), Get-Item answered a LastWriteTimeUtc of 1601, which ended askSupervisor's tries at once as a stale
+// supervisor (21 of 23 failed asks in a race on LothDesktop), and CI run 46979647356's start went the Task Scheduler route.
+// The file's time is set to disagree with its "at" both ways: only the "at" may decide.
+test('windows (real PowerShell): a start tells a live supervisor by the "at" in its state, not the file time (w7797)', { skip }, async (t) => {
+  const dir = tmpDir('ffsup-ask-', t as never);
+  const logs = path.join(dir, 'logs');
+  fs.mkdirSync(logs);
+  const block = /\$ErrorActionPreference = 'Continue'\n\$viaSupervisor = \$false\n[\s\S]*?\n\$ErrorActionPreference = 'Stop'/.exec(win.controlScript('start', dir))?.[0];
+  assert.ok(block, 'askSupervisor in controlScript');
+  const ask = async (atAgoS: number, fileAgoS: number) => {
+    const state = path.join(logs, win.SUPERVISOR_STATE);
+    // As Beat writes it: ConvertTo-Json of a round-trip ("o") UTC time, seven digits of fraction.
+    const at = new Date(Date.now() - atAgoS * 1000).toISOString().replace('Z', '0000Z');
+    fs.writeFileSync(state, '\ufeff' + JSON.stringify({ pid: process.pid, daemonPid: 4242, abandoned: [], at }));
+    const file = new Date(Date.now() - fileAgoS * 1000);
+    fs.utimesSync(state, file, file);
+    const script = `$F = '${dir.replace(/'/g, "''")}'\n${block}\n'via=' + $viaSupervisor`;
+    return new Promise<string>((resolve, reject) =>
+      execFile(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], (e, o, err) => (e ? reject(new Error(`${e.message}\n${o}\n${err}`)) : resolve(o))),
+    );
+  };
+  const fresh = await ask(0, 3600);
+  assert.match(fresh, new RegExp(`supervisor=${process.pid} daemonPid=4242`), fresh);
+  assert.match(fresh, /via=True/, fresh);
+  const stale = await ask(win.SUPERVISOR_FRESH_S + 60, 0);
+  assert.doesNotMatch(stale, /supervisor=/, stale);
+  assert.match(stale, /via=False/, stale);
+});
+
 test('windows (real PowerShell): a held daemon.log gets daemon.held1.log, and the next rotation keeps both as archives (w6784)', { skip }, async (t) => {
   const dir = tmpDir('ffsup-rot-', t as never);
   const logs = path.join(dir, 'logs');

@@ -283,7 +283,8 @@ function Wait-FFSupervisorStop([DateTime]$Since) {
       if (-not [IO.File]::Exists($sj)) { break }
       $w = $null; $s = $null
       try { $w = [IO.File]::GetLastWriteTimeUtc($sj); $s = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
-      if ($w -and ([DateTime]::UtcNow - $w).TotalSeconds -gt 7) { break }
+      # 1601 is no file: the supervisor's swap (Put-File) was in the way, not a supervisor gone quiet (w7797).
+      if ($w -and $w.Year -gt 1601 -and ([DateTime]::UtcNow - $w).TotalSeconds -gt 7) { break }
       if ($s -and $s.pid -and -not (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue)) { break }
       Start-Sleep -Milliseconds 250
     }
@@ -1396,11 +1397,16 @@ $req = Join-Path $F 'logs\\${SUPERVISOR_REQUEST}'
 $live = $null
 # Up to 5 tries 100 ms apart: the supervisor swaps the file in every few seconds, and a read in the swap finds none or finds it
 # busy (w6792); taken as no supervisor, a restart went the Task Scheduler route (w6784's ssh restart test on CI).
+# Its age is the "at" the supervisor wrote in it, never the file's time: Get-Item in the swap answers a LastWriteTimeUtc of
+# 1601 (no file), 426 years old, and that read as a stale supervisor ended the tries at once (w7797: 21 of 23 failed asks in a
+# race measured on LothDesktop, and CI run 46979647356's start went the Task Scheduler route).
 for ($try = 0; $try -lt 5 -and -not $live; $try++) {
   if ($try) { Start-Sleep -Milliseconds 100 }
   try {
     $s0 = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json
-    $age = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $sj -ErrorAction Stop).LastWriteTimeUtc).TotalSeconds
+    $at = $s0.at
+    if ($at -isnot [DateTime]) { $at = [DateTime]::Parse([string]$at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+    $age = ((Get-Date).ToUniversalTime() - $at.ToUniversalTime()).TotalSeconds
     if ($age -lt ${SUPERVISOR_FRESH_S} -and (Get-Process -Id ([int]$s0.pid) -ErrorAction SilentlyContinue)) { $live = $s0 } else { break }
   } catch { }
 }
