@@ -204,11 +204,6 @@ function ownedRecord(dir: string, owner: number): { file: string; rec: Record<st
   return undefined;
 }
 
-/**
- * Add one binary's tests to the record of its cargo run in dir (`owner`: cargo's pid): the run's `.running.json`, made by its
- * first binary with the checkout's fingerprint, which the daemon sends once that pid has exited. Without an owner, one
- * finished `.json` record. Answers the file. Never throws.
- */
 /** Whether a process runs (kill 0; EPERM: it runs, as another user's). */
 export function pidAlive(pid: number): boolean {
   try {
@@ -219,6 +214,11 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Add one binary's tests to the record of its cargo run in dir (`owner`: cargo's pid): the run's `.running.json`, made by its
+ * first binary with the checkout's fingerprint, which the daemon sends once that pid has exited. Without an owner, one
+ * finished `.json` record. Answers the file. Never throws.
+ */
 export function writeRecord(dir: string, tests: readonly RunnerTest[], started: number, finished: number, mode: string, cwd: string, env: NodeJS.ProcessEnv = process.env, owner?: number): string | undefined {
   try {
     if (!tests.length) return undefined;

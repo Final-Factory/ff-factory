@@ -121,13 +121,13 @@ export type PathKind = 'test' | 'game' | 'other';
 /**
  * A changed path's kind: the tests' own folders, the rest of the game (Assets, Packages, ProjectSettings), or neither. FFU's
  * (w7904): a crate's tests/ folder, a tests.rs or *_test(s).rs file, fuzz/ and the expected outputs (golden/ hashes and
- * traces, lavapipe-captures/ images) are tests; the rest of crates/, the data the engine loads (art/, looks/, as ffu's
- * tools/ci-runners/gate_select.py DATA_DIRS), Cargo.toml, Cargo.lock and the toolchain are the game; tools/, .github/ and
+ * traces, a crate's golden/ images, lavapipe-captures/ images) are tests; the rest of crates/, the data the engine loads (art/, looks/: the part of
+ * ffu's tools/ci-runners/gate_select.py DATA_DIRS the engine loads), Cargo.toml, Cargo.lock and the toolchain are the game; tools/, .github/ and
  * docs/ are neither.
  */
 export function pathKind(p: string): PathKind {
   const f = p.replace(/\\/g, '/');
-  if (/^crates\/[^/]+\/(tests|benches)\//.test(f) || /(^|\/)(tests|[\w-]+_tests?)\.rs$/.test(f) || /(^|\/)tests\/[^/]*\.rs$/.test(f) || /^(fuzz|golden|lavapipe-captures)\//.test(f)) return 'test';
+  if (/^crates\/[^/]+\/(tests|benches)\//.test(f) || /(^|\/)(tests|[\w-]+_tests?)\.rs$/.test(f) || /(^|\/)tests\/[^/]*\.rs$/.test(f) || /^(fuzz|golden|lavapipe-captures)\//.test(f) || /^crates\/[^/]+\/golden\//.test(f)) return 'test';
   if (/^(crates|art|looks)\//.test(f) || /^(Cargo\.(toml|lock)|rust-toolchain(\.toml)?|\.cargo\/config\.toml)$/.test(f)) return 'game';
   if (/^Assets\/(Tests|TestsSlow|Scripts\/PlayModeTests)\//.test(f) || /^Assets\/.*\/(Tests|Editor\/Tests)\//.test(f)) return 'test';
   if (/^(Assets|Packages|ProjectSettings)\//.test(f)) return 'game';

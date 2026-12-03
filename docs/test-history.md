@@ -148,8 +148,8 @@ are left off in two cases:
 
 **Labels.** A gate or local failure is labelled the same way as the game repo's (below), using ffu's paths.
 - Test files: anything under a crate's `tests/` or `benches/`, a `tests.rs`, a `*_test.rs` or `*_tests.rs`, `fuzz/`, and
-  the expected outputs: `golden/` (hashes, traces) and `lavapipe-captures/` (images).
-- Game code: the rest of `crates/`, the data the engine loads (`art/`, `looks/`, as ffu's `gate_select.py` `DATA_DIRS`),
+  the expected outputs: `golden/` (hashes, traces), a crate's `golden/` (images) and `lavapipe-captures/` (images).
+- Game code: the rest of `crates/`, the data the engine loads (`art/`, `looks/`: the part of ffu's `gate_select.py` `DATA_DIRS` the engine loads),
   `Cargo.toml`, `Cargo.lock` and the toolchain files.
 - A pull request's diff is taken against `main`.
 
