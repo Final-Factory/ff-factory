@@ -112,6 +112,8 @@ test('w7032: out-of-range step fields are named, one problem each', () => {
     ['a key into another file', { kind: 'authorize-key', file: 'C:\\Windows\\System32\\drivers\\etc\\hosts', line: PORTAL_LINE }, /the key file .* is not C:\\ProgramData\\ssh\\administrators_authorized_keys/],
     ['a key line with a second line', { kind: 'authorize-key', file: WIN.adminKeysFile, line: `${PORTAL_LINE}\n${OTHER}` }, /the key line is not one portal key line/],
     ['a key line with other options', { kind: 'authorize-key', file: WIN.adminKeysFile, line: `command="calc" ${OTHER}` }, /the key line is not one portal key line/],
+    ['a strict flag that is not true (w7957)', { kind: 'authorize-key', file: WIN.adminKeysFile, line: PORTAL_LINE, strict: 'yes' }, /strict is not true/],
+    ['a strict flag on a revoke (w7957)', { kind: 'revoke-key', file: WIN.adminKeysFile, blob: BLOB, strict: true }, /unknown field\(s\) strict/],
     ['a revoke with no blob', { kind: 'revoke-key', file: WIN.adminKeysFile, blob: '' }, /not one base64 key blob/],
     ['a kind there is none of', { kind: 'run', args: ['calc.exe'] }, /unknown kind "run"/],
     ['an extra field', { kind: 'revoke-key', file: WIN.adminKeysFile, blob: BLOB, exe: 'calc' }, /unknown field\(s\) exe/],
@@ -326,4 +328,9 @@ test('w7075 finding 4: action and sid belong to the read log task alone', () => 
   const ctx = { platform: 'win32' as NodeJS.Platform, adminKeysFile: 'C:\\ProgramData\\ssh\\administrators_authorized_keys', firewallScript: 'x', devDriveScript: 'y' };
   const p = checkSteps([{ kind: 'revoke-key', file: ctx.adminKeysFile, blob: 'AAAAC3NzaC1lZDI1NTE5AAAAIA', sid: 'S-1-5-18', action: 'add' } as never], ctx);
   assert.ok(p.some((x) => /unknown field\(s\) sid, action|unknown field\(s\) action, sid/.test(x)), p.join('; '));
+});
+
+test('w7957: a strict authorize-key step passes the check', () => {
+  assert.deepEqual(checkSteps([{ kind: 'authorize-key', file: WIN.adminKeysFile, line: PORTAL_LINE, strict: true }], WIN), []);
+  assert.deepEqual(checkSteps([{ kind: 'authorize-key', file: WIN.adminKeysFile, line: `from="100.124.172.97,fd7a:115c:a1e0::7b01:ac61",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ssh-ed25519 ${BLOB} fff-portal@fff-portal`, strict: true }], WIN), []);
 });

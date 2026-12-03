@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { KNOWN_HOSTS_MARK, authorizedKeyLine, knownHostsText, parseSshRegistration, portalPublicKey, tailnetAddress, writeKnownHosts } from './machineSsh.ts';
+import { KNOWN_HOSTS_MARK, authorizedKeyLine, portalAddresses, portalSshConfigError, portalSshMessage, portalSshMode, knownHostsText, parseSshRegistration, portalPublicKey, tailnetAddress, writeKnownHosts } from './machineSsh.ts';
 
 // The m3's real ed25519 host key (deploy/vm/guest/machines.ssh, measured w537) and an ecdsa one.
 const ED = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJPzhFYZX4GtbGkBP2Fl8RqwkZaXjQ9fUWN9P+p+/OX3';
@@ -77,4 +77,29 @@ test('machineSsh: the portal\'s own tailnet address comes from tailscale ip -4, 
   assert.equal(await tailnetAddress(async () => ({ code: 0, stdout: '10.0.0.5\n' })), undefined);
   assert.equal(await tailnetAddress(async () => ({ code: 1, stdout: '' })), undefined);
   assert.equal(await tailnetAddress(async () => Promise.reject(new Error('ENOENT'))), undefined);
+});
+
+test('w7957: portalSsh.machines takes warn or enforce per machine id; the mode defaults to warn', () => {
+  assert.equal(portalSshConfigError({ machines: { lothdesktop: 'enforce', beast: 'warn' } }), undefined);
+  assert.match(portalSshConfigError({ machines: { lothdesktop: 'on' } }) ?? '', /not warn or enforce/);
+  assert.match(portalSshConfigError({ machines: ['lothdesktop'] }) ?? '', /must be an object/);
+  assert.match(portalSshConfigError({ machines: { 'a b': 'warn' } }) ?? '', /not a machine id/);
+  assert.match(portalSshConfigError({ mode: 'enforce' }) ?? '', /no setting "mode"/);
+  assert.equal(portalSshMode({ machines: { LothDesktop: 'enforce' } }, 'lothdesktop'), 'enforce');
+  assert.equal(portalSshMode({ machines: { lothdesktop: 'enforce' } }, 'beast'), 'warn');
+  assert.equal(portalSshMode(undefined, 'lothdesktop'), 'warn');
+  assert.equal(portalSshMessage('ssh-ed25519 AAAA x', ['100.1.2.3'], false, 'enforce').mode, 'enforce');
+  assert.equal(portalSshMessage('ssh-ed25519 AAAA x', ['100.1.2.3'], false).mode, 'warn');
+});
+
+test('w7957: the portal keeps its last good tailnet addresses, so a failed read never drops from=', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7957-'));
+  const file = path.join(dir, 'portal-ssh-addrs.json');
+  assert.deepEqual(await portalAddresses(async () => [], file), []);
+  assert.deepEqual(await portalAddresses(async () => ['100.124.172.97', 'fd7a:115c:a1e0::1'], file), ['100.124.172.97', 'fd7a:115c:a1e0::1']);
+  assert.deepEqual(await portalAddresses(async () => [], file), ['100.124.172.97', 'fd7a:115c:a1e0::1']);
+  assert.deepEqual(await portalAddresses(async () => Promise.reject(new Error('ENOENT')), file), ['100.124.172.97', 'fd7a:115c:a1e0::1']);
+  assert.deepEqual(await portalAddresses(async () => ['100.124.172.98'], file), ['100.124.172.98']);
+  assert.deepEqual(await portalAddresses(async () => [], file), ['100.124.172.98']);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -60,7 +60,7 @@ import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machine
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigWritersMode, writersWords, WRITERS_UNREAD, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
-import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
+import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, strictIn, strictSaid, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
@@ -1905,14 +1905,16 @@ export { elevatedCheckContext, elevatedFromFile, runElevatedSteps } from './elev
 export const callerCheckMode = (env: NodeJS.ProcessEnv = process.env): CheckMode => checkMode(env.FFW_ELEVATED_CHECK, 'enforce');
 
 /** The portal's key line for this machine and where it goes (w568), or why not (the step is skipped, never fatal). */
-async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string; failed?: true; noSshd?: true }> {
+async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean; mode: 'warn' | 'enforce'; unused?: true; userFile: string } | { skip: string; failed?: true; noSshd?: true }> {
   if (o.ssh === false) return { skip: 'skipped (--no-ssh)' };
   // lothsahn (w6913): "put the portal's key on Macs and Linux where Remote Login or sshd is already on"; never turned on here.
   if (!(await sshdAnswers())) return { skip: `no sshd answers on this computer (${isWin ? 'the OpenSSH Server service' : isLinux ? 'sshd' : 'Remote Login'} is off), so no key; the next install or update adds it once one runs`, noSshd: true };
   const k = await fetchPortalKey(o.portalUrl, o.token);
   if (!k.ok) return { skip: k.error, failed: true };
   const admin = isWin && !o.sshUser && adminFromProbe(await ps('checking whether this account is an administrator', ADMIN_PROBE_PS));
-  return { file: authorizedKeysFile(process.platform, home, admin), line: k.key.authorizedKey, admin };
+  // w7957: the mode and unused come from the portal (app config portalSsh); userFile is the account's own file, which sshd
+  // ignores for a Windows administrator (Microsoft's OpenSSH key management guide), so enforce removes the key there.
+  return { file: authorizedKeysFile(process.platform, home, admin), line: k.key.authorizedKey, admin, mode: k.key.mode, ...(k.key.unused ? { unused: true as const } : {}), userFile: authorizedKeysFile(process.platform, home, false) };
 }
 
 /** This computer's tailnet name (Tailscale's CLI), or undefined. */
@@ -2229,8 +2231,42 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
     writeManifest(l.root, m);
   }
   if ('skip' in key) say(`The portal's ssh key: not added (${key.skip})${'failed' in key ? '; root.json records it, and the next install or update tries again' : ''}.`);
-  else if (isWin && key.admin) steps.push({ kind: 'authorize-key', file: key.file, line: key.line });
-  else {
+  else if (key.mode === 'enforce' && key.unused) {
+    // w7957, enforce on a machine whose ssh the portal never uses: the key comes out, nothing is added.
+    const blob = keyBlob(key.line)!;
+    try {
+      say(`The portal's ssh key: removed ${revokeIn(key.userFile, blob)} line(s) from ${key.userFile}; the portal does not use this machine's ssh (w7957, enforce).`);
+    } catch (e) {
+      say(`WARNING: The portal's ssh key: could not remove it from ${key.userFile} (${(e as Error).message}); the next update tries again.`);
+    }
+    if (isWin && key.admin) steps.push({ kind: 'revoke-key', file: key.file, blob });
+    m.outside = m.outside.filter((x) => !(x.kind === 'authorized-key' && x.note === blob));
+    delete m.portalKeyPending;
+    writeManifest(l.root, m);
+  } else if (isWin && key.admin) {
+    steps.push({ kind: 'authorize-key', file: key.file, line: key.line, ...(key.mode === 'enforce' ? { strict: true as const } : {}) });
+    if (key.mode === 'enforce') {
+      // w7957: the account's own file is dead for an administrator (sshd reads only the admin file), so a key there is a
+      // line nothing checks and nothing would tighten: it comes out. The admin file's line is written in the step above.
+      try {
+        const n = revokeIn(key.userFile, keyBlob(key.line)!);
+        if (n) say(`The portal's ssh key: removed ${n} line(s) from ${key.userFile}, which sshd ignores for an administrator (w7957, enforce).`);
+      } catch (e) {
+        say(`WARNING: The portal's ssh key: could not remove it from ${key.userFile} (${(e as Error).message}); the next update tries again.`);
+      }
+    }
+  } else if (key.mode === 'enforce') {
+    try {
+      const r = strictIn(key.file, key.line);
+      if (isWin) await must('setting the rights of authorized_keys', 'icacls', aclArgs(key.file, false, f.probe.sid ? `*${f.probe.sid}` : undefined));
+      keyExisted = r.existed;
+      say(`The portal's ssh key: ${strictSaid(key.file, r)}.`);
+    } catch (e) {
+      m.portalKeyPending = { at: now, error: (e as Error).message.slice(0, 300) };
+      writeManifest(l.root, m);
+      say(`WARNING: The portal's ssh key: not written to ${key.file} (${(e as Error).message}); root.json records it, and the next install or update tries again.`);
+    }
+  } else {
     // Never fails the install or update (w6913 fifth review: every update now writes it where an sshd answers): a write
     // that throws is a warning, and root.json records the key as pending, so the next one tries again.
     try {
