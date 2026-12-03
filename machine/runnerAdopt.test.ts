@@ -73,6 +73,17 @@ const credJson = (data: Record<string, unknown> = {}) =>
 const DPAPI = Buffer.concat([Buffer.from('01000000d08c9ddf0115d1118c7a00c04fc297eb', 'hex'), Buffer.from('rest of the blob')]);
 const rsaJson = () => Buffer.from(JSON.stringify(Object.fromEntries(['d', 'dp', 'dq', 'exponent', 'inverseQ', 'modulus', 'p', 'q'].map((k) => [k, 'QUJD+/==']))));
 
+test('ADOPT_SCRIPT pins the installer that has FFU_RUNNER_NO_REPLACE_TASK, commit and SHA-256 changed together (w7772)', () => {
+  assert.match(ADOPT_SCRIPT.commit, /^[0-9a-f]{40}$/);
+  assert.match(ADOPT_SCRIPT.sha256, /^[0-9a-f]{64}$/);
+  // ffu#1548's merge commit on main; the SHA-256 of install-ffu-runner.ps1 there, as fetchScript reads it (gh api raw,
+  // hashed as UTF-8). The pin before it (97e5e210, 029964c0) created the task with /f. A new pin changes both lines.
+  assert.deepEqual(
+    { commit: ADOPT_SCRIPT.commit, sha256: ADOPT_SCRIPT.sha256 },
+    { commit: '525cda6c8a0322f3491038ebc927e11c0b1ac022', sha256: '4f60ebacd755dd74d215e136b18191dd8acdb661a1988c88d84c4551203e31e9' },
+  );
+});
+
 test('runnerAdoptMsgProblem takes a runner name, who asked and a token, nothing else', () => {
   assert.equal(runnerAdoptMsgProblem({ type: 'ffu_runner_adopt', id: 'x', name: NAME, why: 'w', githubToken: 't' }), undefined);
   assert.match(runnerAdoptMsgProblem({ type: 'ffu_runner_adopt', id: 'x', name: NAME, dir: 'C:\\x' })!, /takes no dir/);

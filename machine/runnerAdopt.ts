@@ -46,8 +46,8 @@ import { csHelperAsync, type CscRun } from './csHelper.ts';
 export const ADOPT_SCRIPT = {
   repo: 'Final-Factory/ffu',
   path: 'tools/ci-runners/install-ffu-runner.ps1',
-  commit: '97e5e21068691920aeb83093784d63a685bbc3e8',
-  sha256: '029964c08099b05cd0566e89e66575014c68caaed2fcc832e703fe6f3fe4598c',
+  commit: '525cda6c8a0322f3491038ebc927e11c0b1ac022',
+  sha256: '4f60ebacd755dd74d215e136b18191dd8acdb661a1988c88d84c4551203e31e9',
 } as const;
 
 export interface AdoptProfile {

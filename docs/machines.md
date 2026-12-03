@@ -853,7 +853,9 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
 
   It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env` and the scheduled task
-  (no time limit, the profile's priority, started at logon by its own trigger). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
+  (no time limit, the profile's priority, started at logon by its own trigger). The pin is ffu#1548's merge commit 525cda6c (w7772, the first with
+  `FFU_RUNNER_NO_REPLACE_TASK`). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together, and
+  the pin test in `runnerAdopt.test.ts` with them.
 
   Before anything is installed (w7725), with nothing written but an empty `ffu-runners` where there was none:
   - `<root>\ffu-runners` must be a real folder (no link or junction below the root) that `icacls` (by its System32
