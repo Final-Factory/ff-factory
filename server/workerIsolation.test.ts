@@ -321,11 +321,12 @@ test('w7805: a Windows worker home gets AppData\\Local, Roaming and LocalLow, ma
     assert.deepEqual(lines, [
       `worker home agent3: made ${path.join('AppData', 'Local')}, ${path.join('AppData', 'LocalLow')} (w7805)`,
       `worker home slot2: made ${path.join('AppData', 'Local')}, ${path.join('AppData', 'Roaming')}, ${path.join('AppData', 'LocalLow')} (w7805)`,
+      'WARNING worker home slot9: is a link, left as it is (w7805)',
     ]);
     assert.deepEqual(appData(agent), [true, true, true]);
     assert.deepEqual(appData(mac.dir), [true, true, true]);
     assert.deepEqual(fs.readdirSync(elsewhere), []);
-    assert.deepEqual(healWorkerHomes(root, 'win32'), []);
+    assert.deepEqual(healWorkerHomes(root, 'win32'), ['WARNING worker home slot9: is a link, left as it is (w7805)']);
     // a link where AppData goes is never followed: named, nothing made through it
     const out = path.join(root, 'outside');
     fs.mkdirSync(out);

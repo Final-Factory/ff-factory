@@ -226,8 +226,8 @@ export function ensureWindowsProfileDirs(root: string, home: string, platform: N
 
 /**
  * w7805: at the daemon's start (an update restarts it), gives every existing worker home under <root>/home/workers its
- * AppData folders, so homes made before w7805 are healed without waiting for their next launch. A home that is a link, a
- * file or a name no sandbox can have is skipped and named. Windows only. Answers one line per home it changed or skipped.
+ * AppData folders, so homes made before w7805 are healed without waiting for their next launch. A home that is a link is
+ * skipped with a warning line; a file or a name no sandbox can have is skipped silently. Windows only. Answers one line per home it changed or skipped.
  */
 export function healWorkerHomes(root: string, platform: NodeJS.Platform = process.platform): string[] {
   if (platform !== 'win32') return [];
@@ -244,7 +244,11 @@ export function healWorkerHomes(root: string, platform: NodeJS.Platform = proces
     if (!dir) continue;
     try {
       const st = fs.lstatSync(dir);
-      if (!st.isDirectory() || st.isSymbolicLink() || isLink(dir)) continue;
+      if (st.isSymbolicLink() || isLink(dir)) {
+        lines.push(`WARNING worker home ${name}: is a link, left as it is (w7805)`);
+        continue;
+      }
+      if (!st.isDirectory()) continue;
       const made = ensureWindowsProfileDirs(root, dir, platform);
       if (made.length) lines.push(`worker home ${name}: made ${made.map((m) => path.relative(dir, m)).join(', ')} (w7805)`);
     } catch (e) {
