@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_ENV_LINUX_X64, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, REMOTE_TRIPPED_FILE, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, slotServerOkAsync, startSccacheServerAsync, stopSccacheServerAsync, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -42,7 +42,6 @@ function lines(o: Partial<CompileCacheLinesInput> = {}) {
     checkout: '/w/ffu-sandboxes/slot3/ffu',
     cargoHome: '/w/cache/cargo',
     platform: 'linux',
-    arch: 'arm64', // Linux x64's default has one more variable (its own tests below)
     env: ENV,
     probe: (u) => (probed.push(u), true),
     dirOk: () => true,
@@ -104,12 +103,13 @@ test('take: the local level alone, READ_ONLY, the slot\'s own server port, the c
     'export SCCACHE_ALLOW_INCREMENTAL=1',
     'export SCCACHE_IGNORE_SERVER_IO_ERROR=1',
     'export CARGO_PROFILE_DEV_DEBUG=line-tables-only',
+    "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'",
   ]);
   assert.deepEqual(said, []);
   assert.deepEqual(probed, [], 'no url: no probe');
   assert.equal(started.length, 1, 'one start');
   assert.equal(started[0]!.exe, '/w/tools/sccache-0.20.1/sccache');
-  assert.deepEqual(started[0]!.env, Object.fromEntries(out.slice(1, -1).map((l) => /^export (\w+)=(.*)$/.exec(l)!.slice(1, 3) as [string, string]).map(([k, v]) => [k, v.replace(/^'|'$/g, '')])), 'the server gets the lines\' environment, so it is the one the build will talk to');
+  assert.deepEqual(started[0]!.env, Object.fromEntries(out.slice(1, -2).map((l) => /^export (\w+)=(.*)$/.exec(l)!.slice(1, 3) as [string, string]).map(([k, v]) => [k, v.replace(/^'|'$/g, '')])), 'the server gets the lines\' environment, so it is the one the build will talk to');
   assert.match(lines({ slot: 'slot12' }).out.join('\n'), /SCCACHE_SERVER_PORT=4712/);
   assert.match(lines({ cargoHome: undefined }).out.join('\n'), /SCCACHE_BASEDIRS='\/w\/ffu-sandboxes\/slot3\/ffu'/);
 });
@@ -133,7 +133,7 @@ test('take: SCCACHE_ALLOW_INCREMENTAL=1 on the local level, the remote one and i
 test('take: a server that answers adds the WebDAV level, READ_ONLY too, writes failing quietly, and the same endpoint and key prefix as ci-actions\' rust-cache.sh', () => {
   const { out, probed, started } = lines({ env: { ...ENV, url: 'http://192.168.1.5:8791' } });
   assert.deepEqual(probed, ['http://192.168.1.5:8791'], 'one probe');
-  assert.deepEqual(out.slice(9, -1), [
+  assert.deepEqual(out.slice(9, -2), [
     'export SCCACHE_MULTILEVEL_CHAIN=disk,webdav',
     "export SCCACHE_WEBDAV_ENDPOINT='http://192.168.1.5:8791/cache'",
     'export SCCACHE_WEBDAV_RW_MODE=READ_ONLY',
@@ -160,7 +160,7 @@ test('take: a server that does not answer leaves the local level alone and says 
   let tries = 0;
   const { out, said, started } = lines({ env: { ...ENV, url: 'http://10.0.0.9:8791' }, probe: () => (tries++, false) });
   assert.equal(tries, 1);
-  assert.equal(out.length, 10);
+  assert.equal(out.length, 11);
   assert.ok(!out.some((l) => l.includes('WEBDAV') || l.includes('MULTILEVEL')));
   assert.ok(!Object.keys(started[0]!.env).some((k) => /WEBDAV|MULTILEVEL/.test(k)), 'nor does the server it starts');
   assert.equal(said.length, 1);
@@ -183,7 +183,7 @@ test('take: a slot with no port (an agent the daemon did not start) runs without
   assert.deepEqual(a.started, []);
   assert.match(a.said[0]!, /WARNING: slot3 has no compile cache server port/);
   assert.deepEqual(lines({ env: { sccache: ENV.sccache, dir: ENV.dir } }).out, [UNSET], 'no ports at all');
-  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 10, 'slot03 is slot 3');
+  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 11, 'slot03 is slot 3');
 });
 
 test('slotCacheEnv reads FF_SCCACHE_SLOT_PORTS: whole `n:port` pairs, anything else left out', () => {
@@ -203,13 +203,15 @@ test('take: a missing or unreadable cache folder, or a missing program, adds not
   const b = lines({ sccacheOk: () => false });
   assert.deepEqual(b.out, [UNSET]);
   assert.match(b.said[0]!, /no sccache at \/w\/tools\/sccache-0\.20\.1\/sccache/);
-  assert.deepEqual(lines({ env: {} }).out, [UNSET], 'no FF_SCCACHE: not installed, nothing said, but nothing of an earlier take is left');
+  assert.deepEqual(lines({ env: {} }).out, [], 'nothing configured (no FF_SCCACHE, folder or server): nothing printed, as before the cache');
+  assert.deepEqual(lines({ env: { dir: ENV.dir } }).out, [UNSET], 'a folder but no program: configured, not set up, nothing of an earlier take is left');
+  assert.deepEqual(lines({ env: { url: 'http://h:1' } }).out, [UNSET], 'a server but no program');
   assert.deepEqual(lines({ env: {} }).said, []);
   assert.deepEqual(lines({ env: { sccache: '/s' } }).out, [UNSET]);
   assert.deepEqual(lines({ slot: 'other' }).out, [UNSET]);
   const dir = tmpDir('w7864-');
   assert.deepEqual(lines({ env: { ...ENV, dir: path.join(dir, 'missing') }, dirOk: undefined, sccacheOk: () => true }).out, [UNSET], 'the real folder check');
-  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 10);
+  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 11);
 });
 
 test('take on Windows: the base dirs are joined with ; and every path is written with forward slashes', () => {
@@ -409,7 +411,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   assert.equal(starts.length, 2, 'once with the remote level, once without');
   assert.ok(starts[0]!.SCCACHE_WEBDAV_ENDPOINT && !starts[1]!.SCCACHE_WEBDAV_ENDPOINT);
   assert.deepEqual(calls, ['stop 4703', 'stop 4703'], 'the server on the slot port is stopped before each try');
-  assert.equal(a.out.length, 10, 'the printed lines are the local level\'s');
+  assert.equal(a.out.length, 11, 'the printed lines are the local level\'s');
   assert.ok(!a.out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.match(a.said.join(''), /compile cache server http:\/\/192\.168\.1\.5:8791 could not be used by this slot's sccache: this build uses the local compile cache only/);
   assert.ok(!a.said.join('').includes('WARNING'), 'the local level worked: no warning');
@@ -424,7 +426,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   calls.length = 0;
   const c = lines({ env: web, stop, start: (_e, env) => !env.SCCACHE_MULTILEVEL_CHAIN });
   assert.deepEqual(calls, []);
-  assert.equal(c.out.length, 10);
+  assert.equal(c.out.length, 11);
   // no remote level, no second try
   starts.length = 0;
   lines({ stop, start: (_e, env) => (starts.push(env), false) });
@@ -677,7 +679,9 @@ test('realFfuSlotDeps carries the FF_* the daemon gave the agent into the take, 
   assert.ok(l.includes('export SCCACHE_SERVER_PORT=4701'), 'the port the daemon gave the agent');
   assert.ok(l.some((x) => x.startsWith('export SCCACHE_BASEDIRS=') && x.includes(slotCheckout(root, 'slot1').replace(/\\/g, '/'))));
   const none = realFfuSlotDeps({ FF_WORKER_ROOT: root });
-  assert.deepEqual(cacheLines(none, 'slot1'), [UNSET], 'an agent that started before the daemon set it, or a machine without the cache: no cache, and nothing of an earlier take left in the shell');
+  assert.deepEqual(cacheLines(none, 'slot1'), [], 'an agent that started before the daemon set it, or a machine without the cache: nothing printed, as before the cache (w5616 ffuSlotLease)');
+  const failing = { ...realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SCCACHE: exe, FF_COMPILE_CACHE_DIR: path.join(root, 'missing') }), say: () => {} };
+  assert.deepEqual(cacheLines(failing, 'slot1'), [UNSET], 'configured but failing: the unset line, so nothing of an earlier take is left in the shell');
 });
 
 test('a Medium daemon-less deps (no cache field) adds nothing', () => {
@@ -1247,7 +1251,7 @@ test('RunnerEnv (win32, current() by mtime): a runner whose .env held the temp f
 });
 
 test('compileCacheCargoEnv: CI\'s CARGO_PROFILE_DEV_DEBUG when absent, a setting replaces it, and a name take sets itself, sccache does not hash or that is no CARGO_* name is left out and named', () => {
-  assert.deepEqual(compileCacheCargoEnv(undefined), { env: { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' } });
+  assert.deepEqual(compileCacheCargoEnv(undefined), { env: { ...COMPILE_CACHE_CI_CARGO_ENV } });
   assert.deepEqual(compileCacheCargoEnv({}).env, COMPILE_CACHE_CI_CARGO_ENV);
   assert.deepEqual(compileCacheCargoEnv({ cargoEnv: null }).env, COMPILE_CACHE_CI_CARGO_ENV);
   assert.deepEqual(compileCacheCargoEnv({ cargoEnv: { CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_DEV_OPT_LEVEL: '1' } }), { env: { CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_DEV_OPT_LEVEL: '1' } });
@@ -1276,27 +1280,22 @@ test('compileCacheCargoEnv: CI\'s CARGO_PROFILE_DEV_DEBUG when absent, a setting
   for (const x of ['not json', '', 'null', '[1]']) assert.deepEqual(slotCacheEnv({ FF_COMPILE_CACHE_CARGO_ENV: x }).cargoEnv, x === 'null' || x === '[1]' ? COMPILE_CACHE_CI_CARGO_ENV : undefined, JSON.stringify(x));
 });
 
-test('ciCargoEnv: CI\'s check job env per platform: Linux x86_64 also has its linker flag, every other platform only CARGO_PROFILE_DEV_DEBUG', () => {
-  const flag = { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-Wl,--compress-debug-sections=zlib' };
-  assert.deepEqual(COMPILE_CACHE_CI_CARGO_ENV_LINUX_X64, flag, 'exactly the value ffu ci.yml has');
-  assert.deepEqual(ciCargoEnv('linux', 'x64'), { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', ...flag });
-  for (const [p, a] of [['linux', 'arm64'], ['darwin', 'arm64'], ['darwin', 'x64'], ['win32', 'x64'], ['win32', 'arm64']] as const) assert.deepEqual(ciCargoEnv(p, a), { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, `${p} ${a}`);
-  assert.deepEqual(compileCacheCargoEnv(undefined, 'linux', 'x64').env, ciCargoEnv('linux', 'x64'));
-  assert.deepEqual(compileCacheCargoEnv({ cargoEnv: null }, 'darwin', 'arm64').env, ciCargoEnv('darwin', 'arm64'));
-  assert.deepEqual(compileCacheCargoEnv({ cargoEnv: { CARGO_PROFILE_DEV_LTO: 'off' } }, 'linux', 'x64').env, { CARGO_PROFILE_DEV_LTO: 'off' }, 'a setting replaces the default whole');
+test('ciCargoEnv: CI\'s check job env is the same on every platform, the linker flag too (a job-level variable the Windows leg has as well; it only acts on a Linux x86_64 target)', () => {
+  const ci = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-Wl,--compress-debug-sections=zlib' };
+  assert.deepEqual(COMPILE_CACHE_CI_CARGO_ENV, ci, 'exactly the values ffu ci.yml has');
+  assert.deepEqual(ciCargoEnv(), ci);
+  assert.notEqual(ciCargoEnv(), COMPILE_CACHE_CI_CARGO_ENV, 'a copy');
+  assert.deepEqual([...COMPILE_CACHE_CI_CARGO_NAMES], Object.keys(ci));
+  assert.deepEqual(compileCacheCargoEnv(undefined).env, ci);
+  assert.deepEqual(compileCacheCargoEnv({ cargoEnv: null }).env, ci);
+  assert.deepEqual(compileCacheCargoEnv({ cargoEnv: { CARGO_PROFILE_DEV_LTO: 'off' } }).env, { CARGO_PROFILE_DEV_LTO: 'off' }, 'a setting replaces the default whole');
   // the variable is hashed by sccache (CARGO_*), so the slot must have it for the key to be CI's
   assert.equal(cargoVarUnhashed('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS'), false);
-  // take on Linux x64 exports both, the other platforms one, and an unset names both on every platform
-  const x64 = lines({ arch: 'x64', env: { ...ENV, url: 'http://h:1' } }).out;
-  assert.ok(x64.includes('export CARGO_PROFILE_DEV_DEBUG=line-tables-only'), x64.join('\n'));
-  assert.ok(x64.some((l) => l === `export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'` || l === 'export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-Wl,--compress-debug-sections=zlib'), x64.join('\n'));
-  for (const [p, a] of [['linux', 'arm64'], ['darwin', 'arm64'], ['win32', 'x64']] as const) {
-    const o = lines({ platform: p, arch: a, env: { ...ENV, url: 'http://h:1' } }).out;
-    assert.ok(o.includes('export CARGO_PROFILE_DEV_DEBUG=line-tables-only'), `${p} ${a}`);
-    assert.ok(!o.some((l) => l.includes('X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS')), `${p} ${a}`);
-  }
-  for (const [p, a] of [['linux', 'x64'], ['darwin', 'arm64']] as const) {
-    assert.equal(lines({ platform: p, arch: a, env: {} }).out[0], UNSET, `${p} ${a}: no cache`);
+  for (const platform of ['linux', 'darwin', 'win32'] as const) {
+    const o = lines({ platform, env: { ...ENV, url: 'http://h:1' } }).out;
+    assert.ok(o.includes('export CARGO_PROFILE_DEV_DEBUG=line-tables-only'), `${platform}\n${o.join('\n')}`);
+    assert.ok(o.some((l) => l === "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), `${platform}\n${o.join('\n')}`);
+    assert.equal(lines({ platform, env: { ...ENV, sccache: '/s', dir: '' } }).out[0], UNSET, `${platform}: configured, not set up: unset names both`);
   }
 });
 
@@ -1320,22 +1319,17 @@ test('take: the cargoEnv names are exported after the cache lines, only with the
 
 test('CARGO_* parity with CI: what a slot exports that sccache hashes is exactly CARGO_HOME, CARGO_INCREMENTAL and COMPILE_CACHE_CI_CARGO_ENV; CARGO_HOME is a base dir; CARGO_TERM_COLOR is not exported; none of it with no cache', () => {
   const cargoHome = '/w/cache/cargo';
-  for (const arch of ['arm64', 'x64']) {
-    const on = lines({ arch, cargoHome, env: { ...ENV, url: 'http://h:1' } }).out;
-    const got = envLines('/w', 'slot3', cargoHome, [], on).split('\n').flatMap((l) => /^export (CARGO_\w+)=/.exec(l)?.[1] ?? []).filter((n) => !cargoVarUnhashed(n)).sort();
-    assert.deepEqual(got, ['CARGO_HOME', 'CARGO_INCREMENTAL', ...Object.keys(ciCargoEnv('linux', arch))].sort(), `linux ${arch}`);
-  }
   const cacheOn = lines({ cargoHome, env: { ...ENV, url: 'http://h:1' } }).out;
   const all = envLines('/w', 'slot3', cargoHome, [], cacheOn).split('\n');
   const names = all.flatMap((l) => /^export (CARGO_\w+)=/.exec(l)?.[1] ?? []);
   assert.deepEqual(names.filter((n) => !cargoVarUnhashed(n)).sort(), ['CARGO_HOME', 'CARGO_INCREMENTAL', ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)].sort());
-  for (const [k, v] of Object.entries(COMPILE_CACHE_CI_CARGO_ENV)) assert.ok(all.includes(`export ${k}=${v}`), `${k}=${v}`);
-  assert.ok(!all.some((l) => l.includes('CARGO_TERM_COLOR')), 'CI\'s CARGO_TERM_COLOR is not hashed, and a worker\'s terminal is its own');
+  for (const [k, v] of Object.entries(COMPILE_CACHE_CI_CARGO_ENV)) assert.ok(all.some((l) => l.startsWith(`export ${k}=`) && l.slice(`export ${k}=`.length).replace(/^'|'$/g, '') === v), `${k}=${v}`);
+  assert.ok(!all.some((l) => l.includes('CARGO_TERM_COLOR')), 'CI\'s CARGO_TERM_COLOR is hashed too, but ffu #1639 drops it from the workflow; a worker\'s terminal is its own');
   assert.ok(all.includes(`export CARGO_HOME='${cargoHome}'`) || all.includes(`export CARGO_HOME=${cargoHome}`), all.join('\n'));
   assert.ok(cacheOn.some((l) => l.startsWith('export SCCACHE_BASEDIRS=') && l.includes(cargoHome)), 'CARGO_HOME is a base dir: its value in the key is stripped of it');
   assert.equal(COMPILE_CACHE_CI_CARGO_ENV.CARGO_PROFILE_DEV_DEBUG, 'line-tables-only');
   // no cache: nothing of it exported (CARGO_HOME and CARGO_INCREMENTAL are the slot's own, as before the cache)
-  const off = envLines('/w', 'slot3', cargoHome, [], lines({ env: {} }).out).split('\n');
+  const off = envLines('/w', 'slot3', cargoHome, [], lines({ env: { sccache: '/s' } }).out).split('\n');
   assert.ok(!off.some((l) => l.startsWith('export CARGO_PROFILE_DEV_DEBUG')));
   assert.ok(off.some((l) => l.startsWith('unset RUSTC_WRAPPER ') && l.includes('CARGO_PROFILE_DEV_DEBUG')));
 });
@@ -1416,7 +1410,7 @@ test('breaker: the cache server\'s health is asked every look while a slot serve
   await tick();
   assert.deepEqual(calls.slice(1), ['health http://c:1', 'restart slot1 /w/slot1/ffu', 'restart slot2 /w/slot2/ffu'], 'the same base dirs each server has, never slot3 (no server) ');
   assert.equal(log.length, 1, 'one line per trip');
-  assert.match(log[0]!, /http:\/\/c:1 did not answer 2 health checks in a row: slot1, slot2 on the local level alone until the next ffu-slot take or where after it answers \(w7864\)/);
+  assert.match(log[0]!, /http:\/\/c:1 did not answer 2 health checks in a row: slot1, slot2 on the local level alone until the next ffu-slot take after it answers \(w7864\)/);
   assert.deepEqual([...st.remote], []);
   // nothing has the remote level now: no probe, no line, and the cache server being down is nobody's business
   calls.length = 0;
@@ -1500,6 +1494,18 @@ test('healthAnswers: a 2xx answers; a 503, a closed port and a port that accepts
   assert.equal(await healthAnswers((await cacheStandIn(t, 204, 404)).url + '/'), true, 'a trailing slash is not two');
   assert.equal(await healthAnswers(`http://127.0.0.1:${await freePort()}`), false);
   assert.equal(await healthAnswers('http://127.0.0.1:1x'), false, 'an address that does not parse');
+  // the store behind the health endpoint: GET <url>/cache/<prefix>/.sccache_check, any HTTP code answers, a stall or refusal fails
+  const ok = await cacheStandIn(t, 200, 404);
+  assert.equal(await healthAnswers(ok.url), true, 'a store with no such file (404) works');
+  assert.deepEqual(await ok.paths(), ['/v1/health', `/cache/${COMPILE_CACHE_KEY_PREFIX}/.sccache_check`], 'health first, then the store');
+  assert.equal(await healthAnswers((await cacheStandIn(t, 200, 500)).url), true, 'any HTTP code from the store counts as answering');
+  const stalled = await cacheStandIn(t, 200, 'hang');
+  const t2 = Date.now();
+  assert.equal(await healthAnswers(stalled.url, 300, 700), false, 'health up, store stalled');
+  assert.ok(Date.now() - t2 < 3000, 'within the total of the store request');
+  const down = await cacheStandIn(t, 503, 404);
+  await healthAnswers(down.url);
+  assert.deepEqual(await down.paths(), ['/v1/health'], 'a health that fails ends it: the store is not asked');
   const mute = `http://127.0.0.1:${await muteListener(t)}`;
   const t0 = Date.now();
   assert.equal(await healthAnswers(mute, 300, 700), false);
@@ -1548,7 +1554,7 @@ test('realBreakerDeps (stand-in program): restartLocal starts the server again o
   assert.deepEqual(after, { remote: false, basedirs: ['/w/slot1/ffu', '/w/cache/cargo'] }, 'the same port, the same base dirs, no remote level');
   assert.equal(fakeStats(exe, port)?.effective_cache_mode, 'ReadOnly');
   assert.equal(fakeStats(exe, port)?.tmpdir, tmp, 'the slot\'s own temp folder, not the daemon\'s');
-  assert.ok(fs.existsSync(path.join(tmp, REMOTE_TRIPPED_FILE)), 'the marker the next take or where reads');
+  assert.ok(fs.existsSync(path.join(tmp, REMOTE_TRIPPED_FILE)), 'the marker the next take reads');
   // the next take's own check (the local level, this slot's folder and base dirs) accepts what the breaker left
   assert.equal(slotServerOk(exe, slotEnv(dir, port, { SCCACHE_BASEDIRS: sccacheChain.SCCACHE_BASEDIRS })), true);
   assert.deepEqual(fs.readdirSync(tmp), [REMOTE_TRIPPED_FILE]);
@@ -1559,7 +1565,32 @@ test('realBreakerDeps (stand-in program): restartLocal starts the server again o
   assert.ok(!fs.existsSync(path.join(dead.tmp, REMOTE_TRIPPED_FILE)));
 });
 
-test('take and where bring the remote level back once the cache server answers again (the marker the breaker left); while it does not, the local-only server is kept and the marker stays', () => {
+test('the async start, check and stop (the breaker\'s path) do what the sync ones do and leave the event loop running while a program takes its time', { ...posixOnly }, async (t) => {
+  const dir = tmpDir('w7864-async-', t);
+  const exe = fakeSccache(dir);
+  const port = await freePort();
+  stopAtEnd(t, exe, port);
+  const env = slotEnv(dir, port);
+  assert.equal(await slotServerOkAsync(exe, env), false, 'nothing there');
+  assert.equal(await startSccacheServerAsync(exe, env), true);
+  assert.equal(slotServerOk(exe, env), true, 'a server the sync check accepts');
+  assert.equal(await slotServerOkAsync(exe, env), true);
+  assert.equal(await slotServerOkAsync(exe, slotEnv(path.join(dir, 'elsewhere'), port)), false, 'not this slot\'s folder');
+  await stopSccacheServerAsync(exe, port);
+  assert.equal(await listening(port), false, 'stopped');
+  // a program that never returns: killed at the cap, and this process went on meanwhile (a spawnSync would have held every timer)
+  let ticks = 0;
+  const iv = setInterval(() => ticks++, 50);
+  const t0 = Date.now();
+  assert.equal(await startSccacheServerAsync(exe, { ...slotEnv(dir, await freePort()), FAKE_MODE: 'hang' }, 600), false);
+  clearInterval(iv);
+  const took = Date.now() - t0;
+  assert.ok(took >= 500 && took < 3000, `${took} ms for a cap of 600`);
+  assert.ok(ticks >= 6, `${ticks} timer ticks while it ran`);
+  assert.equal(await startSccacheServerAsync(path.join(dir, 'no-such-sccache'), env), false, 'no program');
+});
+
+test('take brings the remote level back once the cache server answers again (the marker the breaker left), where does not touch the server; while it does not answer, the local-only server is kept and the marker stays', () => {
   const dir = tmpDir('w7864-rearm-');
   const tmp = path.join(dir, 'sccache-tmp');
   fs.mkdirSync(tmp);
@@ -1574,19 +1605,24 @@ test('take and where bring the remote level back once the cache server answers a
     fs.writeFileSync(path.join(tmp, 'server-holder'), 'A');
     fs.writeFileSync(marker, 'tripped');
   };
-  for (const fresh of [true, false]) {
-    reset();
-    const r = o({ fresh });
-    assert.deepEqual(calls, ['stop 4703'], `${fresh ? 'take' : 'where'}: the local-only server is stopped (where too) without being asked whether it is the holder's`);
-    assert.equal(starts.length, 1);
-    assert.equal(starts[0]!.SCCACHE_MULTILEVEL_CHAIN, 'disk,webdav', 'and started again with the remote level');
-    assert.ok(r.out.includes('export SCCACHE_MULTILEVEL_CHAIN=disk,webdav'));
-    assert.ok(!fs.existsSync(marker), 'the marker is gone: it is not done again');
-    // the next one finds no marker: the holder\'s working server is left (take), nothing stopped (where)
-    calls.length = 0;
-    o({ fresh });
-    assert.deepEqual(calls, fresh ? ['check'] : [], fresh ? 'take keeps its holder\'s working server' : 'where stops nothing');
-  }
+  reset();
+  const r = o({ fresh: true });
+  assert.deepEqual(calls, ['stop 4703'], 'take: the local-only server is stopped without being asked whether it is the holder\'s');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]!.SCCACHE_MULTILEVEL_CHAIN, 'disk,webdav', 'and started again with the remote level');
+  assert.ok(r.out.includes('export SCCACHE_MULTILEVEL_CHAIN=disk,webdav'));
+  assert.ok(!fs.existsSync(marker), 'the marker is gone: it is not done again');
+  // the next take finds no marker: the holder's working server is left
+  calls.length = 0;
+  o({ fresh: true });
+  assert.deepEqual(calls, ['check'], 'take keeps its holder\'s working server');
+  // where never stops or starts a server for the remote level (one may be mid-compile): while the marker stands it prints the local level alone, the level that server has
+  reset();
+  const w = o({ fresh: false });
+  assert.deepEqual(calls, [], 'where stops nothing');
+  assert.ok(starts.every((e) => !e.SCCACHE_MULTILEVEL_CHAIN), 'and starts nothing with the remote level');
+  assert.ok(!w.out.some((l) => l.includes('WEBDAV') || l.includes('MULTILEVEL')), 'and prints no remote level');
+  assert.ok(fs.existsSync(marker), 'the marker stays for the next take');
   // the cache server does not answer: local lines, the holder's local-only server kept (take: the check passes, nothing stopped or started), the marker stays
   reset();
   const down = o({ fresh: true, probe: () => false });
@@ -1600,7 +1636,7 @@ test('take and where bring the remote level back once the cache server answers a
   assert.ok(fs.existsSync(marker));
   // the cache server answers but the server will not start with the level: the local level alone, once, and the marker stays for the next look
   reset();
-  const fails = o({ fresh: false, start: (_e, env) => (starts.push(env), !env.SCCACHE_MULTILEVEL_CHAIN) });
+  const fails = o({ fresh: true, check: () => false, start: (_e, env) => (starts.push(env), !env.SCCACHE_MULTILEVEL_CHAIN) });
   assert.equal(starts.length, 2);
   assert.ok(!fails.out.some((l) => l.includes('WEBDAV')));
   assert.ok(fs.existsSync(marker));
@@ -1609,6 +1645,98 @@ test('take and where bring the remote level back once the cache server answers a
   calls.length = 0;
   o({ fresh: false });
   assert.deepEqual(calls, []);
+});
+
+/**
+ * A Windows runner as the daemon sees it: .env has an mtime that every write of it moves (the compile cache's FF_* lines too),
+ * the listener a start time, and current() compares the two as the real one does; startedAfter() answers for the stamp of when the
+ * temp lines last changed. `busyAtFirst`: the listener is busy for the first pass (the FF_* write), idle after.
+ */
+async function winRunner(t: import('node:test').TestContext, o: { mode: 'warn' | 'enforce'; haveTemp: boolean; haveFF: boolean; listenerStart: number; envMtime: number; tempAt?: number; done?: boolean; busyAtFirst?: boolean; stamps?: boolean }) {
+  const { r } = reg(t);
+  const root = 'V:\\ffw\\ffu-runners\\ffu-x';
+  const tmp = `${root}\\_tmp`;
+  const extra = withRunnerPort(PAIRS, root, r, 'win32');
+  const did: string[] = [];
+  let busy = o.busyAtFirst ?? false;
+  let census: RunnerCensus = { listeners: [{ pid: 7, root: root.replace(/\\/g, '/'), busy }], workers: [], leftovers: [] };
+  let state: RunnerEnvState | undefined = o.tempAt !== undefined || o.done ? { restarting: [], done: o.done ? { 'ffu-x': tmp } : {}, ...(o.tempAt !== undefined ? { tempAt: { 'ffu-x': o.tempAt } } : {}) } : undefined;
+  let now = 1_000_000;
+  let envMtime = o.envMtime;
+  let have = new Map([...(o.haveTemp ? wantedEnv(tmp, 'win32') : []), ...(o.haveFF ? extra : [])]);
+  const d: RunnerEnvDeps = {
+    platform: 'win32',
+    runners: async () => [{ name: 'ffu-x', root }],
+    tempDir: () => tmp,
+    configured: async () => have,
+    configure: async (_r, want) => {
+      did.push('configure');
+      have = new Map(want);
+      envMtime = now;
+    },
+    current: async () => o.listenerStart > envMtime,
+    ...(o.stamps === false ? {} : { startedAfter: async (_r: EnvRunner, _pid: number, at: number) => o.listenerStart > at }),
+    seen: async () => 'no FF_SCCACHE',
+    healMode: () => o.mode,
+    restart: async (_r, pid) => {
+      did.push(`restart ${pid}`);
+      census = { listeners: [], workers: [], leftovers: [] };
+    },
+    alive: async () => true,
+    start: async () => 'x',
+    census: async () => census,
+    diag: () => undefined,
+    paused: () => new Set(),
+    held: () => false,
+    opsRunner: () => false,
+    readState: () => (state ? JSON.parse(JSON.stringify(state)) : undefined),
+    writeState: (x) => void (state = JSON.parse(JSON.stringify(x))),
+    log: () => {},
+    now: () => now,
+    extraEnv: () => extra,
+  };
+  const env = new RunnerEnv(d);
+  for (let i = 0; i < 5; i++) {
+    await env.tick();
+    now += 60_000;
+    busy = false;
+    if (census.listeners[0]) census = { ...census, listeners: [{ ...census.listeners[0]!, busy }] };
+  }
+  return { did, state: () => state, restarts: did.filter((x) => x.startsWith('restart')).length, tmp, mtime: () => envMtime };
+}
+
+test('RunnerEnv (win32): the FF_* write moves .env\'s mtime but not the stamp of the temp lines: a listener busy at the write and idle after is not restarted for the temp folder under "warn"; truly new temp lines and an older listener still have their one restart; the idle case is as before', async (t) => {
+  // the listener started (500k) after the temp lines were written (400k, the stamp) and .env was last written at 400k
+  const had = { mode: 'warn' as const, haveTemp: true, haveFF: false, listenerStart: 500_000, envMtime: 400_000 };
+  const busy = await winRunner(t, { ...had, busyAtFirst: true });
+  assert.equal(busy.restarts, 0, `busy at the FF_* write, then idle: ${busy.did.join()}`);
+  assert.ok(busy.did.includes('configure'), 'the compile cache\'s names are written');
+  assert.ok(busy.mtime() > 400_000, 'and .env is newer than the listener now');
+  assert.equal(busy.state()?.tempAt, undefined, 'the temp lines did not change: no stamp is written for FF_* lines');
+  const idle = await winRunner(t, { ...had });
+  assert.equal(idle.restarts, 0, `idle at the write (unchanged): ${idle.did.join()}`);
+  // the stamp alone: the FF_* lines were written long ago by a daemon that never marked done, the listener is newer than the temp lines
+  const stamped = await winRunner(t, { ...had, haveFF: true, envMtime: 600_000, tempAt: 400_000 });
+  assert.equal(stamped.restarts, 0, `a stamp older than the listener: ${stamped.did.join()}`);
+  assert.deepEqual(stamped.did, [], 'and nothing is written');
+  // as origin/main: no stamp and .env newer than the listener (nothing says the listener has the temp lines): the first restart, once
+  const unstamped = await winRunner(t, { ...had, haveFF: true, envMtime: 600_000 });
+  assert.equal(unstamped.restarts, 1, `no stamp: ${unstamped.did.join()}`);
+  // the temp lines truly new, the listener older: written (and stamped), the one restart is pending, as without the compile cache
+  const fresh = await winRunner(t, { mode: 'warn', haveTemp: false, haveFF: false, listenerStart: 100_000, envMtime: 50_000 });
+  assert.equal(fresh.restarts, 1, `temp lines new, listener older: ${fresh.did.join()}`);
+  assert.equal(fresh.state()?.tempAt?.['ffu-x'], 1_000_000, 'stamped when the temp lines changed');
+  const freshBusy = await winRunner(t, { mode: 'warn', haveTemp: false, haveFF: false, listenerStart: 100_000, envMtime: 50_000, busyAtFirst: true });
+  assert.equal(freshBusy.restarts, 1, `busy at the write, idle after: ${freshBusy.did.join()}`);
+  // a listener that started after the new temp lines were written (by hand, or the daemon\'s earlier restart) is not asked again: the stamp is when they changed
+  const after = await winRunner(t, { mode: 'warn', haveTemp: false, haveFF: false, listenerStart: 5_000_000, envMtime: 50_000 });
+  assert.equal(after.restarts, 0, `${after.did.join()}`);
+  // no startedAfter (a program that cannot read start times): the mtime rule alone, as before
+  const plain = await winRunner(t, { ...had, busyAtFirst: true, stamps: false });
+  assert.equal(plain.restarts, 0, `${plain.did.join()}`);
+  // enforce: the listener lacks FF_*, which is a heal: restarted once, never for the temp folder's first restart too
+  const enforce = await winRunner(t, { ...had, mode: 'enforce', busyAtFirst: true });
+  assert.equal(enforce.restarts, 1, enforce.did.join());
 });
 
 for (const platform of ['darwin', 'win32'] as const) {
@@ -1733,7 +1861,7 @@ test('real sccache: a port held by a listener that never answers: take prints no
   const port = await muteListener(t);
   const said: string[] = [];
   const t0 = Date.now();
-  const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, arch: process.arch, env: { sccache: REAL!, dir: cache, gb: 10, ports: { '1': port } }, say: (s) => void said.push(s) });
+  const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports: { '1': port } }, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
   assert.deepEqual(out, [UNSET]);
   assert.equal(said.length, 1);
@@ -1881,7 +2009,7 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
   }
 });
 
-test('real sccache: a cache server that accepts and never answers: the breaker restarts the slot\'s server on its port with the local level alone after two failed health checks, with one log line; the next take or where, once the server answers, has the remote level again', { ...realOnly }, async (t) => {
+test('real sccache: a cache server that accepts and never answers: the breaker restarts the slot\'s server on its port with the local level alone after two failed health checks, with one log line; the next take, once the server answers, has the remote level again', { ...realOnly }, async (t) => {
   const dir = tmpDir('w7864-real-trip-', t);
   const cache = path.join(dir, 'cache');
   fs.mkdirSync(cache);
@@ -1926,9 +2054,13 @@ test('real sccache: a cache server that accepts and never answers: the breaker r
   assert.ok(!down.out.some((l) => l.includes('WEBDAV')));
   assert.ok(fs.existsSync(path.join(tmp, REMOTE_TRIPPED_FILE)), 'the marker stays');
   assert.match(stats().cache_location, /^Local disk/);
-  // the cache server answers again: where brings the remote level back (it stops nothing otherwise) and removes the marker
+  // the cache server answers again: where leaves the server and the marker alone, the next take brings the remote level back and removes the marker
   const store = await cacheStandIn(t, 200, 404);
-  const back = lineOf(store.url, false);
+  const wh = lineOf(store.url, false);
+  assert.ok(!wh.out.some((l) => l.includes('WEBDAV')));
+  assert.match(stats().cache_location, /^Local disk/);
+  assert.ok(fs.existsSync(path.join(tmp, REMOTE_TRIPPED_FILE)));
+  const back = lineOf(store.url, true);
   assert.deepEqual(back.said, [], back.said.join());
   assert.ok(back.out.includes('export SCCACHE_MULTILEVEL_CHAIN=disk,webdav'));
   assert.equal(stats().cache_location, 'Multi-level (2 levels)');

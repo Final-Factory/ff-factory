@@ -4,7 +4,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import {
-  COMPILE_CACHE_START_MS, REMOTE_TRIPPED_FILE, slotLocalPairs, startSccacheServer, stopSccacheServer,
+  COMPILE_CACHE_KEY_PREFIX, COMPILE_CACHE_START_MS, REMOTE_TRIPPED_FILE, slotLocalPairs, startSccacheServerAsync, stopSccacheServerAsync,
 } from './compileCache.ts';
 
 /**
@@ -12,13 +12,15 @@ import {
  * level (SCCACHE_MULTILEVEL_CHAIN, ffu-slot take) reads the LAN cache server on every miss, and a cache server that accepts and
  * never answers holds each of those reads for its timeout (measured: a 5-crate chain 25.6 s against 0.76 s healthy and 0.22 s with
  * no cache), whatever the take found when it started. The daemon owns the slots' servers' ports, so it watches: every 5 s, while
- * any slot's server has the remote level, it asks `<url>/v1/health` (connect 1 s, total 2 s); after two failures in a row it
+ * any slot's server has the remote level, it asks `<url>/v1/health` and then the store, `<url>/cache/<prefix>/.sccache_check` (each: connect 1 s, total 2 s; any HTTP code from the store answers); after two failures in a row it
  * starts each such server again on the same port with the local level alone (the same folder, base dirs, temp folder and holder
  * stamp, no WebDAV variables), so a client whose shell still exports the WebDAV variables goes on using that server, which does
  * not read them. It keeps doing so while the server stays down: a server that idled out and is started again by a client from its
  * shell's environment has the remote level back, and is taken from again at the next look. The remote level comes back only at the
- * next `take` or `where` after the health answers again (compileCacheLines finds the marker file REMOTE_TRIPPED_FILE this leaves in
+ * next `take` after the cache server answers again (compileCacheLines finds the marker file REMOTE_TRIPPED_FILE this leaves in
  * the slot's temp folder). One log line per trip.
+ *
+ * Everything on this path is asynchronous (execFile/spawn with timeouts, fs.promises): the daemon's event loop is never held.
  *
  * Nothing here decides a build's result: a server restarted loses its in-memory state and the compiles in flight on it fail
  * their request, which the client (SCCACHE_IGNORE_SERVER_IO_ERROR) runs plainly.
@@ -110,40 +112,54 @@ export class CacheBreaker {
         this.d.log(`compile cache breaker: ${r.slot.id}: could not start its server again on the local level alone (w7864)`);
       }
     }
-    if (done.length) this.d.log(`compile cache breaker: ${url} did not answer ${this.fails} health checks in a row: ${done.join(', ')} on the local level alone until the next ffu-slot take or where after it answers (w7864)`);
+    if (done.length) this.d.log(`compile cache breaker: ${url} did not answer ${this.fails} health checks in a row: ${done.join(', ')} on the local level alone until the next ffu-slot take after it answers (w7864)`);
   }
 }
 
-/** `<url>/v1/health` answers 2xx: connect within BREAKER_CONNECT_MS, the whole answer within BREAKER_TOTAL_MS. Never throws, never hangs. */
-export function healthAnswers(url: string, connectMs = BREAKER_CONNECT_MS, totalMs = BREAKER_TOTAL_MS): Promise<boolean> {
+/** The HTTP status of a GET (connect within `connectMs`, the whole answer within `totalMs`); undefined on a timeout, a refusal or any error. Never throws, never hangs. */
+function httpStatus(target: string, connectMs: number, totalMs: number): Promise<number | undefined> {
   return new Promise((resolve) => {
     let done = false;
     let req: http.ClientRequest | undefined;
     const timers: NodeJS.Timeout[] = [];
-    const end = (ok: boolean) => {
+    const end = (code: number | undefined) => {
       if (done) return;
       done = true;
       for (const t of timers) clearTimeout(t);
       req?.destroy();
-      resolve(ok);
+      resolve(code);
     };
     try {
-      req = http.get(`${url.replace(/\/+$/, '')}/v1/health`, { agent: false }, (res) => {
+      req = http.get(target, { agent: false }, (res) => {
         res.resume();
-        end((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300);
+        end(res.statusCode ?? undefined);
       });
-      req.on('error', () => end(false));
-      timers.push(setTimeout(() => end(false), totalMs));
+      req.on('error', () => end(undefined));
+      timers.push(setTimeout(() => end(undefined), totalMs));
       req.on('socket', (sock) => {
         if (!sock.connecting) return;
-        const t = setTimeout(() => end(false), connectMs);
+        const t = setTimeout(() => end(undefined), connectMs);
         timers.push(t);
         sock.once('connect', () => clearTimeout(t));
       });
     } catch {
-      end(false);
+      end(undefined);
     }
   });
+}
+
+/**
+ * The cache server answers: `<url>/v1/health` is 2xx, and then the store the slots' servers read, a GET of
+ * `<url>/cache/<prefix>/.sccache_check` (the very request sccache's own check makes), gets an HTTP answer of any code (a 404
+ * is a store that works and has no such file; only a timeout or a refusal fails). A health endpoint can be up while the store
+ * behind it is stalled, and the store is what a compile waits on. Each request: connect within `connectMs`, the answer within
+ * `totalMs`. Never throws, never hangs.
+ */
+export async function healthAnswers(url: string, connectMs = BREAKER_CONNECT_MS, totalMs = BREAKER_TOTAL_MS): Promise<boolean> {
+  const base = url.replace(/\/+$/, '');
+  const h = await httpStatus(`${base}/v1/health`, connectMs, totalMs);
+  if (h === undefined || h < 200 || h >= 300) return false;
+  return (await httpStatus(`${base}/cache/${COMPILE_CACHE_KEY_PREFIX}/.sccache_check`, connectMs, totalMs)) !== undefined;
 }
 
 /** Whether something listens on 127.0.0.1:`port` (the sccache program asked for stats starts a server of its own when none is there, which is never wanted here). */
@@ -206,10 +222,10 @@ export function realBreakerDeps(i: {
       const env: Record<string, string> = Object.fromEntries(slotLocalPairs(dir, basedirs.join(platform === 'win32' ? ';' : ':'), s.port));
       env.TMPDIR = env.TMP = env.TEMP = s.tmp;
       try {
-        fs.mkdirSync(s.tmp, { recursive: true });
-        stopSccacheServer(exe, s.port);
-        if (!startSccacheServer(exe, env, COMPILE_CACHE_START_MS)) return false;
-        fs.writeFileSync(path.join(s.tmp, REMOTE_TRIPPED_FILE), new Date().toISOString());
+        await fs.promises.mkdir(s.tmp, { recursive: true });
+        await stopSccacheServerAsync(exe, s.port);
+        if (!(await startSccacheServerAsync(exe, env, COMPILE_CACHE_START_MS))) return false;
+        await fs.promises.writeFile(path.join(s.tmp, REMOTE_TRIPPED_FILE), new Date().toISOString());
         return true;
       } catch {
         return false;

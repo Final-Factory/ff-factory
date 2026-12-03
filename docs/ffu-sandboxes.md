@@ -720,8 +720,8 @@ reachable. Workers off that LAN build as they did before.
   (`cargoEnv` as the default of macOS, Windows and Linux arm64).
   `url` is the LAN cache server, absent for none, and is
   never built in. `gb` is the cap the runners' servers are given, default 10 (a slot's server is given a cap far above it,
-  below). `cargoEnv` is the CARGO_* the slots export besides their own (the next paragraph; the default is CI's for the platform,
-  `ciCargoEnv` in `machine/compileCache.ts`). `off: true` turns the cache off and clears what the runners were given. The same on every OS. The daemon reads
+  below). `cargoEnv` is the CARGO_* the slots export besides their own (the next paragraph; the default is CI's check job's, the same on every
+  platform, `ciCargoEnv` in `machine/compileCache.ts`). `off: true` turns the cache off and clears what the runners were given. The same on every OS. The daemon reads
   daemon.json live (once a minute) and logs a value it cannot use, once.
 - **Server ports** (`machine/compileCachePorts.ts`). Every runner and every slot has its own sccache server, so its own port,
   and a computer can run several FF Factory instances (BEAST runs three) that share one port space. A port is given once,
@@ -734,7 +734,7 @@ reachable. Workers off that LAN build as they did before.
   and a runner that comes or goes moves nobody's. The keys are `runner:<the runner's folder>` and
   `slot:<the instance's worker root>:slotN`, so slot N of two instances are two ports. Only daemons write the file; a
   sandboxed worker's slot ports reach `ffu-slot take` in its environment (`FF_SCCACHE_SLOT_PORTS`, `1:4701,2:4702`). A file
-  that cannot be read as a registry is put aside (`.bad-<time>`); a full pool, a lock held longer than 3 s or an unwritable
+  that cannot be read as a registry is put aside (`.bad-<time>`); a full pool, a lock held longer than 3 s (500 ms on the daemon's own path: the registry is synchronous, its wait holds the daemon's event loop, and a live holder has the lock for a read and a rename, so a key not given in that time answers the port last known for it, else none, and the next call asks again) or an unwritable
   folder gives no port, and that runner or slot builds without the cache; a read that fails for a moment (a sharing violation while another daemon renames the file in) answers the port this daemon last read for the key, never none, and a runner with no port to be given keeps the `FF_SCCACHE_PORT` it has (only `off` clears it). Nothing is removed from the file; a runner that is
   deleted keeps its entry (there are 699 ports). **Two installs on one machine that are not nested** (separate worker roots, each its own
   outermost) each get their own registry, from 4300 up, and so the same ports: set `FF_SCCACHE_PORTS_FILE` to one path, the same for
@@ -751,7 +751,7 @@ reachable. Workers off that LAN build as they did before.
   **no runner is restarted for this**: the daemon only logs that it would. Under `enforce` an idle listener is restarted
   once, the same keyed heal as the temp folder's (never twice for one set of values, at most 3 a day, never an ops runner, a
   Windows service, a held machine or a busy listener). So until a runner restarts, its builds run without the cache and write
-  nothing; `enforce` (or a restart of the runner) is how a machine's runners are brought across at once.
+  nothing; `enforce` (or a restart of the runner) is how a machine's runners are brought across at once. On Windows the daemon judges a listener's temp folder against `tempAt` in the runner-env state, the time the TMPDIR/TEMP/TMP lines of `.env` last changed (written only when those lines change), never against `.env`'s mtime, which the FF_* write moves too: a listener that was busy at the FF_* write and idle after is not restarted under `warn`. A runner with no stamp whose `.env` already holds the temp lines is satisfied when its listener started after the `.env` mtime, and otherwise decided as before the compile cache.
 - **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `take` starts the slot's sccache
   server itself, with the slot's environment, and prints the lines below only when the server on the slot's port is this
   slot's. A `take` stops a server it finds on the port first and starts one (the start has a hard cap of 4 s, then the program
@@ -792,18 +792,20 @@ reachable. Workers off that LAN build as they did before.
   once) and a read is given 2 s (every miss pays it once on a server that accepts and never answers: measured, a five-crate
   chain took 25.6 s with 5 s, 0.76 s healthy and 0.22 s with no cache). A server that does not answer leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
   not there, or the slot has no port, `take` adds none of it (a wrapper that cannot open its cache or reach its server fails
-  the build) and prints one warning; in every such case, and when the cache is off, the output is one `unset RUSTC_WRAPPER`
+  the build) and prints one warning; in every such case the output is one `unset RUSTC_WRAPPER`
   line naming every `SCCACHE_*` name and the `cargoEnv` names, so a shell that took before keeps no wrapper, port or
-  variable of the earlier take. The server ends by itself after 10 idle minutes.
+  variable of the earlier take; where the compile cache is not configured at all (no sccache placed, no folder, no url) the
+  output is empty: a slot with no cache has nothing of an earlier take to clear, and a `take` is not to print a line for a feature a machine does not have. The server ends by itself after 10 idle minutes.
 - **CI's CARGO_\* (`cargoEnv`).** sccache 0.20.1 hashes every `CARGO_*` variable of a build into its key (src/compiler/rust.rs:
   all of them except `CARGO_MAKEFLAGS`, `CARGO_REGISTRIES_*`, `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and `CARGO_ENCODED_RUSTFLAGS`;
   values are stripped of the base dirs), so a slot hits CI's entries only when its CARGO_* equal CI's. ffu's `ci.yml` `check`
-  job sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only` on every platform and, on its Linux x86_64 leg only,
-  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--compress-debug-sections=zlib"` (it also sets
-  `CARGO_TERM_COLOR`, which sccache does not hash, so a slot does not export it: a worker's terminal is its own). `take`
-  exports `cargoEnv` after the cache lines, **only when the cache is on**, and the default is per platform, exactly that:
-  `ciCargoEnv(platform, arch)` in `machine/compileCache.ts` (`COMPILE_CACHE_CI_CARGO_ENV`, plus
-  `COMPILE_CACHE_CI_CARGO_ENV_LINUX_X64` when the machine is Linux x64; macOS, Windows and Linux arm64 have the first only)
+  job sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
+  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--compress-debug-sections=zlib"` at job level, so every leg
+  has both (the flag only acts on a Linux x86_64 target, but sccache hashes the variable wherever it is set); it also sets
+  `CARGO_TERM_COLOR`, which sccache **does** hash. A slot does not export it (a worker's terminal is its own), so a slot's key
+  matches CI's only once ffu's `CARGO_TERM_COLOR` is dropped (ffu #1639); until that is merged a CI entry and a slot's differ
+  on it and the slot misses. `take` exports `cargoEnv` after the cache lines, **only when the cache is on**, and the default is
+  exactly the two above on every platform: `ciCargoEnv()` in `machine/compileCache.ts` (`COMPILE_CACHE_CI_CARGO_ENV`).
   (`compileCache.cargoEnv` in daemon.json replaces it, as a machine whose CI differs must; a name that is not `CARGO_*`, one
   `take` sets itself, `CARGO_HOME`, `CARGO_INCREMENTAL`, `CARGO_TARGET_DIR`, or one sccache does not hash is left out and
   logged once). The daemon gives its agents the setting as `FF_COMPILE_CACHE_CARGO_ENV` (JSON, only with the cache on). The
@@ -815,13 +817,19 @@ reachable. Workers off that LAN build as they did before.
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
   started the server. So every 5 s, while any slot's server has the remote level (read from the server's own
-  `--show-stats`, never started for it), the daemon asks `<url>/v1/health` (connect 1 s, 2 s in all). After **two failures in a
+  `--show-stats`, never started for it), the daemon asks `<url>/v1/health` (connect 1 s, 2 s in all) and, when that is 2xx, the store behind it, a GET of
+  `<url>/cache/Final-Factory_ffu/.sccache_check` (the request sccache's own check makes; the same 1 s and 2 s): any HTTP code from
+  the store counts as answering (a 404 is a store that works), only a timeout or a refusal fails, since a health endpoint can be
+  up while the store behind it stalls. All of it is asynchronous (execFile and spawn with timeouts, fs.promises): neither the
+  looks nor the restart hold the daemon's event loop. After **two failures in a
   row** it starts each such server again on **the same port** with the local level alone (the same cache folder, base dirs,
   temp folder and holder stamp, no WebDAV variables) and logs one line for the trip; builds in flight on that server fail
   their request and `SCCACHE_IGNORE_SERVER_IO_ERROR` runs them plainly. It leaves `remote-tripped` in the slot's
-  `sccache-tmp`. The remote level comes back **only at the next `take` or `where` after the health answers again** (they
-  find the marker, stop the local-only server and start it with the level, the marker gone; with the health still down the
-  local-only server is kept and the marker stays). It keeps tripping while the server stays down: a server that idled out and was
+  `sccache-tmp`. The remote level comes back **only at the next `take` after the cache server answers again** (it
+  finds the marker, stops the local-only server and starts it with the level, the marker gone; with the cache server still down the
+  local-only server is kept and the marker stays). `where` never stops or starts a server for it, since the server may be
+  mid-compile and a restart would fail those compiles: while the marker stands `where` prints the local level alone, the one
+  the server it finds has, and the level waits for the next `take`. It keeps tripping while the server stays down: a server that idled out and was
   started again by a client from a shell that still exports the WebDAV variables has the remote level back, and is taken from
   it again at the next look. A server with no remote level, one that is not the slot's (a runner's, READ_WRITE) and a slot with no
   server are not looked at, and no health check is made while none has the remote level.

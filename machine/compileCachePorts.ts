@@ -27,6 +27,12 @@ export const POOL_SPAN = 700;
 /** Ports of the pool never given: 4369 is Erlang's epmd (RabbitMQ, CouchDB and the like), which a machine here may run. */
 const RESERVED_PORTS = new Set([4369]);
 const LOCK_WAIT_MS = 3000;
+/**
+ * The wait for the lock on the daemon's path: the registry is synchronous (a wait is an Atomics.wait that holds the daemon's event
+ * loop), and a lock is held for a read and a rename, so 500 ms is long past a live holder; a key not given within it answers
+ * no port this time (the last known one when there is one) and the next call asks again.
+ */
+export const DAEMON_LOCK_WAIT_MS = 500;
 const LOCK_STALE_MS = 15_000;
 
 export interface PortRegistry {

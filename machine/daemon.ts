@@ -146,7 +146,7 @@ import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunners
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheBreaker.ts';
-import { portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
+import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateStore } from './runnerMove.ts';
@@ -441,7 +441,7 @@ export interface DaemonConfig {
   /**
    * w7864: the shared Rust compile cache of the ffu builds (docs/ffu-sandboxes.md "The compile cache", machine/compileCache.ts):
    * `url` the LAN cache server (`http://host:port`; none: no remote level), `gb` the local disk cap (default 10), `off` no cache
-   * at all, `cargoEnv` the CARGO_* the slots export with the cache on (default: CI's check job env of the platform, compileCache.ts ciCargoEnv).
+   * at all, `cargoEnv` the CARGO_* the slots export with the cache on (default: CI's check job env on every platform, compileCache.ts ciCargoEnv).
    * The local folder is always `<root>/cache/sccache`. The same on every OS; read live (at most once a minute), so an
    * edit reaches the runners and the next `ffu-slot take` without a daemon restart.
    */
@@ -1604,7 +1604,7 @@ export class Daemon {
     this.compileEnv = compileEnv;
     this.compileCargoEnv = compileCacheCargoEnvSource(cfg, real);
     const portsFile = real ? portRegistryFile(cfg.root) : undefined;
-    if (portsFile) this.compilePorts = portRegistry(portsFile);
+    if (portsFile) this.compilePorts = portRegistry(portsFile, { lockWaitMs: DAEMON_LOCK_WAIT_MS });
     const compilePorts = this.compilePorts;
     if (real && cfg.root) {
       const root = cfg.root;
