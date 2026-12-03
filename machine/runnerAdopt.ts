@@ -572,9 +572,10 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
 
 /**
  * Whether a worker root is a plain path (w7876):
- * - absolute, and on Windows with a drive letter or a UNC share: a relative root (or "\ffw", on the current drive) names
- *   a different folder for the daemon, the installer (run from its stage folder) and the task (run from wherever it
- *   starts);
+ * - absolute, and on Windows on a drive letter ("V:\..."): a relative root names a different folder for the daemon, the
+ *   installer (run from its stage folder) and the task (run from wherever it starts); "\ffw" may name another drive's
+ *   folder for the task; and a share or device path ("\\srv\share", "\\?\V:\") is one cmd's `cd /d` may not enter, and
+ *   one this adopt's listener check does not read (it takes drive roots only). No worker root is on a share;
  * - with no "." or ".." part and no doubled separator inside it: the installer builds its folder with Join-Path, which
  *   keeps those parts, and the task's action names that folder, while the daemon's target is normalised, so this
  *   install's own task would not read as its own.
@@ -584,7 +585,7 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
  */
 export function plainRoot(root: string, p: { normalize(x: string): string; isAbsolute(x: string): boolean; sep: string } = path): boolean {
   const plain = (x: string) => x.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-  const anchored = p.sep !== '\\' || /^([a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(root);
+  const anchored = p.sep !== '\\' || /^[a-z]:[\\/]/i.test(root);
   return p.isAbsolute(root) && anchored && plain(p.normalize(root)) === plain(root);
 }
 
@@ -746,7 +747,7 @@ export class RunnerAdopt {
     const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
     if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
     if (!plainRoot(d.root))
-      return refuse(`the worker root ${d.root} is not a plain path: a relative root (or one with no drive) names a different folder for the daemon, the installer and the scheduled task, and a "." or ".." part or a doubled separator stays in the task's action, so this install's task could not be told from another's; set the root as a plain absolute path first`);
+      return refuse(`the worker root ${d.root} is not a plain path on a drive: a relative root, or one not on a drive letter (\ffw, a share), may name another folder for the scheduled task than for the daemon, and a "." or ".." part or a doubled separator stays in the task's action, so this install's task could not be told from another's; set the root as a plain path on a drive (V:\ffw) first`);
     const home = path.join(d.root, 'ffu-runners');
     const target = path.join(home, name);
     const sandboxes = path.join(d.root, 'sandboxes');
