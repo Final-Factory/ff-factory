@@ -49,7 +49,7 @@ import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
-import { HEAL, healKeep, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
+import { HEAL, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
 import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -2413,7 +2413,11 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner, trustedSids: await machineConfigTrustedSids(undefined, o.owner) } : {})) say(line);
+    if (mc) {
+      const written = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
+      const heal = machineStandardMode(written.machineStandard) === 'heal' && !o.noCleanup;
+      for (const line of await machineConfigWrite(mc.file, mc.converge, written, { ...(o.owner ? { owner: o.owner, trustedSids: await machineConfigTrustedSids(undefined, o.owner) } : {}), heal })) say(line);
+    }
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -2506,6 +2510,8 @@ export interface UpdateFlags {
   runnerPlace?: 'warn' | 'move' | 'off';
   /** w5557, w7745: daemon.json workerIntegrityLockGameData, Windows only (accepted and written on every OS, read on Windows): keeps the owner's own Final Factory game-data folder Medium under the fence. Its own flag so machineStandardKeep can remember a lowering. */
   workerIntegrityLockGameData?: boolean;
+  /** w5703, w7745: Windows only (accepted and written on every OS, read on Windows): daemon.json workerTranscriptLabels: on labels projects Medium so a Low worker cannot plant a file there; lothsahn's heal (2026-12-03) turns it on, off is the way back. Its own flag so machineStandardKeep can remember a lowering. */
+  workerTranscriptLabels?: boolean;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2830,6 +2836,18 @@ export function applyWorkerIntegrityLockGameData(config: Record<string, unknown>
   return setting === undefined ? config : { ...config, workerIntegrityLockGameData: setting };
 }
 
+/** `--transcript-labels on|off` (w5703, w7745): on is true, off is false in daemon.json; anything else is refused. Exported for tests. */
+export function transcriptLabelsFlag(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'on' && v !== 'off') throw new Error(`--transcript-labels is on or off, not "${v}"`);
+  return v === 'on';
+}
+
+/** daemon.json with workerTranscriptLabels set (false is written too, the way back); written on every platform, read on Windows. Exported for tests. */
+export function applyWorkerTranscriptLabels(config: Record<string, unknown>, setting: boolean | undefined): Record<string, unknown> {
+  return setting === undefined ? config : { ...config, workerTranscriptLabels: setting };
+}
+
 /** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
 export function healExplicit(f: object): string[] {
   return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
@@ -2957,7 +2975,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyFfuSlotLease(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3403,6 +3421,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.workerSsh) say(`worker ssh: ${f.workerSsh}`);
   if (f.runnerPlace) say(`runner place: ${f.runnerPlace}`);
   if (f.workerIntegrityLockGameData !== undefined) say(`worker integrity lock game data: ${f.workerIntegrityLockGameData ? 'on' : 'off'} (Windows only)`);
+  if (f.workerTranscriptLabels !== undefined) say(`worker transcript labels: ${f.workerTranscriptLabels ? 'on' : 'off'} (Windows only)`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.workerIsolation) say(`worker isolation: ${f.workerIsolation}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
@@ -3491,7 +3510,8 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: trusted, ...(owner ? { owner } : {}) })) say(line);
+    const heal = machineStandardMode(after.machineStandard) === 'heal' && !isTestInstall(m, config);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: trusted, ...(owner ? { owner } : {}), heal })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -4152,7 +4172,7 @@ function machineConfigActLines(mc: { file: string; converge: MachineConfigConver
  * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
  * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void } = {}): Promise<string[]> {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void; heal?: boolean } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
   // w7080: a portal write the daemon makes between this read and the rename is never lost: the write is refused then
   // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
@@ -4169,7 +4189,7 @@ function turnOnUnwritten(c: MachineConfigConverge, file: string, out: string[]):
   return [...out, `WARNING: machine config (w7003): enforce is on, but ${file} still differs from daemon.json on ${c.adopted.length} value(s); the next update takes the file as it is and would undo them. Fix the file, or set machine_update machine_config warn and turn enforce on again.`];
 }
 
-async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {
+async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void; heal?: boolean }): Promise<string[] | 'raced'> {
   let base = c.base!;
   const now = readMachineConfigFile(file);
   if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
@@ -4182,6 +4202,11 @@ async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, af
       base = { ...base, portal: p.config.portal };
     }
   }
+  // w7745 (lothsahn, 2026-12-03: "Yes, turn both on everywhere through the installer."): the portal settings the heal
+  // raises go into the file's portal section, which the portal takes (portalConfigSync); unset ones only, so a value the
+  // portal wrote there stays. On the file as it is now, so a race retries with the heal again.
+  const portalHeal = o.heal ? healPortalToStandard((o.platform ?? process.platform) as MachinePlatform, base.portal, { heal: true }) : undefined;
+  if (portalHeal?.raised.length) base = { ...base, portal: portalHeal.portal ?? {} };
   const { config, secretOnly } = machineConfigAfter(base, after);
   let wrote: boolean;
   try {
@@ -4192,6 +4217,7 @@ async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, af
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
+  if (wrote && portalHeal?.raised.length) out.push(`Machine standard (w7745, heal): raised ${portalHeal.raised.length} portal setting(s) in the file to the standard lothsahn approved (2026-12-03), which the portal takes from it: ${portalHeal.raised.join('; ')}.`);
   // w7076: nobody but its owner, administrators and SYSTEM (root) may write it or its folder; the give below comes after.
   out.push(...(await (o.repair ?? ((f: string) => repairMachineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file)));
   // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file
@@ -4858,6 +4884,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--integrity-lock-game-data on|off] (w5557, Windows only; accepted and written on every OS, in effect on Windows: on keeps the owner's own
              Final Factory game-data folder Medium under the worker fence, so a Low worker cannot write there; off, the default, the way back;
              daemon.json workerIntegrityLockGameData; default: as daemon.json has it, off if it has none)
+            [--transcript-labels on|off] (w5703, w7745, Windows only; accepted and written on every OS, in effect on Windows: on labels projects Medium
+             so a Low worker cannot plant a file there; off, the way back; daemon.json workerTranscriptLabels; default: as daemon.json has it, off if it has none)
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
@@ -5052,6 +5080,7 @@ export async function main(argv = process.argv.slice(2)) {
     const workerSsh = flags.has('worker-ssh') ? workerSshFlag('') : workerSshFlag(opts['worker-ssh']);
     const runnerPlace = flags.has('runner-place') ? runnerPlaceFlag('') : runnerPlaceFlag(opts['runner-place']);
     const workerIntegrityLockGameData = flags.has('integrity-lock-game-data') ? integrityLockGameDataFlag('') : integrityLockGameDataFlag(opts['integrity-lock-game-data']);
+    const workerTranscriptLabels = flags.has('transcript-labels') ? transcriptLabelsFlag('') : transcriptLabelsFlag(opts['transcript-labels']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const workerIsolation = flags.has('worker-isolation') ? workerIsolationFlag('') : workerIsolationFlag(opts['worker-isolation']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
@@ -5093,6 +5122,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(workerSsh ? { workerSsh } : {}),
       ...(runnerPlace ? { runnerPlace } : {}),
       ...(workerIntegrityLockGameData !== undefined ? { workerIntegrityLockGameData } : {}),
+      ...(workerTranscriptLabels !== undefined ? { workerTranscriptLabels } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(workerIsolation ? { workerIsolation } : {}),
       ...(readLog ? { readLog } : {}),

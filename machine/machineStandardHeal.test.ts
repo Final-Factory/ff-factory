@@ -88,7 +88,7 @@ test('w7745 (w7780 review F3): a held turn-on writes no enforce, and the next up
     assert.equal(next.mc.converge.held, undefined);
     assert.deepEqual(next.mc.converge.base?.portal, {}, 'the stale disk guard is dropped');
     assert.equal(next.mc.converge.daemon.sandboxIdleStopMinutes, 5, 'the file\'s stale value is not taken');
-    assert.equal(next.mc.converge.daemon.hostRestage, 'warn', 'nor its unapproved hostRestage');
+    assert.equal(next.mc.converge.daemon.hostRestage, 'on', 'hostRestage comes from the heal (lothsahn, 2026-12-03), not the stale file');
   });
 });
 

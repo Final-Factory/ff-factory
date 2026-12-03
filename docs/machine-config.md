@@ -542,16 +542,24 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 - storeLock and runnerPlace wait while the main clone still has worktrees (a sandbox not yet a slot repo); the run says
   `waiting: storeLock (N worktree(s) of the main clone left)` and the next update after the conversion turns them on.
 - A test install (`isTestInstall`, `--no-cleanup`) never heals.
-- **Not healed, only reported:** hostRestage and the Windows `workerTranscriptLabels` and `belowNormal` (questions
-  lothsahn has not answered), the fences, sizing, and the portal's own settings (`portal.slotRepos` is set on the
-  portal, not by the installer).
+- **hostRestage, transcript labels and below-normal priority** (lothsahn, 2026-12-03: "Yes, turn hostRestage on
+  everywhere through the installer." and "Yes, turn both on everywhere through the installer."): `hostRestage` is raised
+  from unset or warn to on on every OS, and Windows' `workerTranscriptLabels` from unset or false to true, as the other
+  switches. Below-normal editor priority is a portal setting (`unityBelowNormal`, list_machines `portal.belowNormal`), so
+  the final write of an install or update under enforce (`machineConfigWrite`) puts `unityBelowNormal: true` into a
+  Windows file's portal section where it is unset, and the portal takes it from the file (`portalConfigSync`: no
+  agreement, or the portal has not moved since). A value the portal wrote there (a person's `unity_below_normal` false
+  on `machine_update`) is never raised again. The run says `raised 1 portal setting(s) in the file`.
+- **Not healed, only reported:** the fences, sizing, and `portal.slotRepos` (set on the portal once a machine's
+  sandboxes are converted, not by the installer).
 - **The way back:** `machine_standard warn` on the ops worker's `machine_update` (by ssh or over the daemon's link), or
   `-MachineStandard warn` (install.ps1) / `--machine-standard warn` (install.sh, worker.ts) on an install or update. It is
   kept in daemon.json (`machineStandard`) and the file, so later updates only warn. `heal` turns it back on. One healed
   switch is turned off with its own flag, and stays off as above. Every healed switch has one, on every route:
   `shared_lock`, `store_lock`, `runner_place`, `update_lock`, `runner_env_heal`, `worker_isolation`, `slot_claude_home`,
-  `worker_ssh` and `integrity_lock_game_data` (Windows) on the ops worker; install.ps1, install.sh and worker.ts take the
-  same (docs/ops-worker.md).
+  `worker_ssh`, `host_restage`, `integrity_lock_game_data` and `transcript_labels` (both Windows) on the ops worker;
+  install.ps1, install.sh and worker.ts take the same (docs/ops-worker.md). Below-normal priority's way back is the
+  portal's own: `machine_update` with `unity_below_normal` false, which the portal writes into the file.
 - The code: `machineStandardBefore` in `scripts/worker/worker.ts` (both the install and the update call it), and
   `HEAL`, `healKeep` and `healToStandard` in `shared/machineStandard.ts`. Its tests: `machine/machineStandardHeal.test.ts`.
 
