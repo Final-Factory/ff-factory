@@ -1781,6 +1781,117 @@ test('RunnerEnv (win32), warn, five passes, .env with the temp lines written at 
   assert.equal(fresh.restarts, 1, `${fresh.did.join()}`);
 });
 
+/**
+ * One runner for nine passes under "warn" with the daemon restarted after the fourth (a new RunnerEnv over the state as it was
+ * saved): its .env/plist holds the temp folder's lines, the listener has them and lacks the compile cache's FF_* names (the idle
+ * Mac runner the daemon never restarted, or the Windows runner whose listener started after the temp lines were written at 400k).
+ * `fail`: the listener's environment/start-time reads (current(), startedAfter()) that fail, by call index (a throw on even
+ * indices, nothing on odd), `lose`: the saves that do not happen (writeState throws), by call index.
+ */
+async function nineWarnPasses(t: import('node:test').TestContext, o: { platform: 'win32' | 'darwin'; older?: boolean; fail?: (n: number) => boolean; lose?: (n: number) => boolean }): Promise<{ restarts: number; wrote: number }> {
+  const { r } = reg(t);
+  const root = o.platform === 'win32' ? 'V:\\ffw\\ffu-runners\\ffu-x' : '/Users/b/ffu-x';
+  const tmp = o.platform === 'win32' ? `${root}\\_tmp` : `${root}/_tmp`;
+  const extra = withRunnerPort(PAIRS, root, r, o.platform);
+  const keys = new Set(wantedEnv(tmp, o.platform).map(([k]) => k));
+  const listenerStart = o.older ? 100_000 : 500_000;
+  let envMtime = 400_000;
+  let now = 1_000_000;
+  let have = new Map(wantedEnv(tmp, o.platform));
+  let census: RunnerCensus = { listeners: [{ pid: 7, root: o.platform === 'win32' ? root.replace(/\\/g, '/') : root, busy: false }], workers: [], leftovers: [] };
+  let saved: RunnerEnvState | undefined;
+  let reads = 0;
+  let writes = 0;
+  let wrote = 0;
+  let restarts = 0;
+  const ask = (answer: () => boolean): boolean | undefined => {
+    const n = reads++;
+    if (o.fail?.(n)) {
+      if (n % 2 === 0) throw new Error('launchctl/powershell failed');
+      return undefined;
+    }
+    return answer();
+  };
+  const d: RunnerEnvDeps = {
+    platform: o.platform,
+    runners: async () => [{ name: 'ffu-x', root, ...(o.platform === 'darwin' ? { plist: '/p.plist' } : {}) }],
+    tempDir: () => tmp,
+    configured: async () => have,
+    configure: async (_r, want) => {
+      wrote++;
+      have = new Map(want);
+      envMtime = now;
+    },
+    current: async (_r, _pid, want) => ask(() => (o.platform === 'win32' ? listenerStart > envMtime : want.every(([k]) => keys.has(k)) && !o.older)),
+    ...(o.platform === 'win32'
+      ? { startedAfter: async (_r: EnvRunner, _pid: number, at: number) => ask(() => listenerStart > at), envChangedAt: async () => envMtime }
+      : {}),
+    seen: async () => 'no FF_SCCACHE',
+    healMode: () => 'warn',
+    restart: async () => {
+      restarts++;
+      census = { listeners: [], workers: [], leftovers: [] };
+    },
+    alive: async () => true,
+    start: async () => 'x',
+    census: async () => census,
+    diag: () => undefined,
+    paused: () => new Set(),
+    held: () => false,
+    opsRunner: () => false,
+    readState: () => (saved ? JSON.parse(JSON.stringify(saved)) : undefined),
+    writeState: (x) => {
+      if (o.lose?.(writes++)) throw new Error('disk full');
+      saved = JSON.parse(JSON.stringify(x));
+    },
+    log: () => {},
+    now: () => now,
+    extraEnv: () => extra,
+  };
+  let env = new RunnerEnv(d);
+  for (let i = 0; i < 9; i++) {
+    if (i === 4) env = new RunnerEnv(d); // the daemon restarts: only what was saved is left
+    await env.tick();
+    now += 60_000;
+  }
+  return { restarts, wrote };
+}
+
+for (const platform of ['win32', 'darwin'] as const) {
+  test(`RunnerEnv (${platform}), warn, nine passes with a daemon restart in the middle: a listener that has the temp folder's lines and lacks only the compile cache's names is never restarted, whichever read fails or save is lost; one older than the temp lines is restarted once, as on main`, async (t) => {
+    const clean = await nineWarnPasses(t, { platform });
+    assert.deepEqual(clean, { restarts: 0, wrote: 1 }, 'every read fine: the names are written once, no restart');
+    // a read that fails at each call index, once, and from then on
+    for (let k = 0; k < 14; k++) {
+      const once = await nineWarnPasses(t, { platform, fail: (n) => n === k });
+      assert.equal(once.restarts, 0, `${platform}: read ${k} fails once`);
+      const from = await nineWarnPasses(t, { platform, fail: (n) => n >= k });
+      assert.equal(from.restarts, 0, `${platform}: reads fail from ${k} on`);
+      const two = await nineWarnPasses(t, { platform, fail: (n) => n === k || n === k + 1 });
+      assert.equal(two.restarts, 0, `${platform}: reads ${k} and ${k + 1} fail`);
+    }
+    // a save that is lost (the daemon dies mid-pass, or the write fails), at each index, once, and from then on
+    for (let k = 0; k < 6; k++) {
+      const once = await nineWarnPasses(t, { platform, lose: (n) => n === k });
+      assert.equal(once.restarts, 0, `${platform}: save ${k} lost`);
+      const from = await nineWarnPasses(t, { platform, lose: (n) => n >= k });
+      assert.equal(from.restarts, 0, `${platform}: saves from ${k} on lost`);
+      const both = await nineWarnPasses(t, { platform, lose: (n) => n === k, fail: (n) => n === k });
+      assert.equal(both.restarts, 0, `${platform}: save ${k} lost and read ${k} fails`);
+    }
+    const older = await nineWarnPasses(t, { platform, older: true });
+    assert.equal(older.restarts, 1, 'a listener that started before the temp lines: the one restart, as on main');
+  });
+}
+
+test('RunnerEnv (win32): the stamp is saved before the FF_* write, and when it cannot be saved the lines are not written that pass', async (t) => {
+  const lost = await nineWarnPasses(t, { platform: 'win32', lose: () => true });
+  assert.equal(lost.wrote, 0, 'no save ever works: .env is never touched, so no mtime moves');
+  assert.equal(lost.restarts, 0);
+  const first = await nineWarnPasses(t, { platform: 'win32', lose: (n) => n === 0 });
+  assert.equal(first.wrote, 1, 'the first save lost: written on the next pass, with the stamp saved before it');
+});
+
 for (const platform of ['darwin', 'win32'] as const) {
   test(`RunnerEnv (${platform}): a listener older than the temp folder's write, a configuration that holds only the temp folder's names and nothing done is restarted once in "warn" over four passes, as before the compile cache (no early done-marking)`, async (t) => {
     const { r } = reg(t);

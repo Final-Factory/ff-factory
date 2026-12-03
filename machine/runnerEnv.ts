@@ -254,6 +254,10 @@ export class RunnerEnv {
   private said = new Set<string>();
   private last = new Map<string, number>();
   private waited = new Map<string, number>();
+  /** Listeners (pids) known to have the temp folder's lines: not asked again for them. */
+  private tempKnown = new Set<number>();
+  /** Listeners whose environment differs only by a heal that runnerEnvHeal "warn" does not act on: not asked again while it stays "warn". */
+  private warned = new Set<number>();
   /** Looks in a row a restarted runner was not there. */
   private misses = new Map<string, number>();
   /** Listener pids already seen with the wanted environment: not asked again. */
@@ -298,11 +302,13 @@ export class RunnerEnv {
     return { restarting: Array.isArray(s?.restarting) ? s.restarting : [], done: s?.done && typeof s.done === 'object' ? s.done : {}, ...(healed ? { healed } : {}), ...(tempAt ? { tempAt } : {}) };
   }
 
-  private save(s: RunnerEnvState) {
+  private save(s: RunnerEnvState): boolean {
     try {
       this.d.writeState(s);
+      return true;
     } catch (e) {
       this.sayOnce('state', `could not write its state (${(e as Error).message})`);
+      return false;
     }
   }
 
@@ -387,6 +393,7 @@ export class RunnerEnv {
     const mode = this.d.healMode?.() ?? 'warn';
     if (mode === 'off') return undefined;
     if (mode === 'warn') {
+      this.warned.add(pid);
       heal(`${r.name}/warn/${key}`, `idle listener pid ${pid} has ${seen}, not what this daemon wrote (${wantText(want)}): would restart it once (${HEAL_WARN_TAIL})`);
       return undefined;
     }
@@ -509,7 +516,8 @@ export class RunnerEnv {
         }
       })();
       if (!tmp) continue;
-      const want = wantedEnv(tmp, this.d.platform, this.d.extraEnv?.(r) ?? []);
+      const extra = this.d.extraEnv?.(r) ?? []; // read once a pass: it asks the port registry
+      const want = wantedEnv(tmp, this.d.platform, extra);
       let have: Map<string, string> | undefined;
       try {
         have = await this.d.configured(r);
@@ -523,13 +531,14 @@ export class RunnerEnv {
       // any FF_* write, so what the mtime says today (its listener started after it, or not) is what is decided for good, as on
       // main, and a later FF_* write changes nothing.
       const tempWant = wantedEnv(tmp, this.d.platform);
-      const cache = this.d.platform === 'win32' && (this.d.extraEnv?.(r).length ?? 0) > 0 && s.done[r.name] !== tmp && hasEnv(have, tempWant, this.d.platform);
+      const cache = this.d.platform === 'win32' && extra.length > 0 && s.done[r.name] !== tmp && hasEnv(have, tempWant, this.d.platform);
+      let mine = false; // this pass changed what must be on disk before the FF_* write
       if (cache && s.tempAt?.[r.name] === undefined && this.d.startedAfter && this.d.envChangedAt) {
         try {
           const at = await this.d.envChangedAt(r);
           if (at !== undefined) {
             (s.tempAt ??= {})[r.name] = at;
-            changed = true;
+            changed = mine = true;
           }
         } catch {
           // no stamp: the pre-write check below decides, or waits
@@ -559,7 +568,7 @@ export class RunnerEnv {
           }
           if (v === true) {
             s.done[r.name] = tmp;
-            changed = true;
+            changed = mine = true;
           } else if (v === undefined && !(known && !l) && this.d.startedAfter) {
             const t = this.waited.get(r.name);
             if (t === undefined || this.d.now() - t >= 3_600_000) {
@@ -569,6 +578,12 @@ export class RunnerEnv {
             continue;
           }
         }
+        // the stamp (and done) are on disk before the write moves .env's mtime: were the write to happen with them only in memory,
+        // a lost state would have the next pass stamp the moved mtime and restart a listener that has the temp lines
+        if (mine) {
+          if (!this.save(s)) continue;
+          changed = false;
+        }
         try {
           await this.d.configure(r, want);
           if (this.d.platform === 'win32' && !hasEnv(have, tempWant, this.d.platform)) {
@@ -577,6 +592,7 @@ export class RunnerEnv {
           }
           this.said.delete(`${r.name}/write`);
           this.ok.clear(); // a listener seen with the old values is asked again (w7013)
+          this.warned.clear();
           this.d.log(`runner env: ${r.name} (${r.root}): wrote ${want.map(([k, v]) => `${k}=${v}`).join(', ')} into ${r.plist ?? '.env'} (w5999)`);
         } catch (e) {
           this.sayOnce(`${r.name}/write`, `${r.name} (${r.root}): could not write its configuration (${(e as Error).message})`);
@@ -594,6 +610,7 @@ export class RunnerEnv {
       // before .env named the ci-park hook (the w7315 install) is restarted once for it (Windows' current() already covers it)
       if (this.d.platform === 'darwin' && (await this.hookRestart(r, l.pid, s))) continue;
       if (this.ok.has(l.pid)) continue;
+      if (this.warned.has(l.pid) && (this.d.healMode?.() ?? 'warn') === 'warn') continue;
       let cur: boolean | undefined;
       try {
         cur = await this.d.current(r, l.pid, want);
@@ -608,15 +625,27 @@ export class RunnerEnv {
       }
       // w7864: the one restart for the temp folder is for the temp folder's names; a listener that has them and lacks only the
       // names added since (the compile cache's FF_*) is a heal, which runnerEnvHeal "warn" (the default) does not restart
-      if (!once && (this.d.extraEnv?.(r).length ?? 0) > 0) {
-        let v: boolean | undefined;
-        try {
-          v = await this.tempOnce(r, l.pid, s, wantedEnv(tmp, this.d.platform));
-        } catch {
-          // not told: the first restart's rule, as before
+      if (!once && extra.length > 0) {
+        if (this.tempKnown.has(l.pid)) once = true;
+        else {
+          let v: boolean | undefined;
+          try {
+            v = await this.tempOnce(r, l.pid, s, wantedEnv(tmp, this.d.platform));
+          } catch {
+            // not told
+          }
+          // an answer that could not be read is "unknown", never a reason to restart: asked again next pass
+          if (v === undefined) {
+            this.sayOnce(`${r.name}/temp`, `${r.name}: could not tell whether listener pid ${l.pid} has its temp folder: not restarted for it`);
+            continue;
+          }
+          if (v) {
+            once = true;
+            this.tempKnown.add(l.pid);
+            s.done[r.name] = tmp; // it has them: what is left is a heal, whatever is lost of the state
+            changed = true;
+          }
         }
-        if (v === undefined && this.d.platform === 'win32' && s.tempAt?.[r.name] !== undefined && this.d.startedAfter) continue; // its start time cannot be read now: not restarted on a guess, asked again
-        once = v === true;
       }
       if (this.d.opsRunner(r.root)) {
         this.sayOnce(`${r.name}/ops`, `${r.name} (${r.root}) is an operations runner: not restarted, it takes TMPDIR=${tmp} at its next start`);
