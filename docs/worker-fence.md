@@ -1234,8 +1234,11 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 
 **One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
 
-- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`; the
-  name `agent-work` itself is no slot
+- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`. A
+  name that is no sandbox id (`SLOT_WRITE_ID`, the portal's own rule: lower case, digits and `-`; so `..`, `a/b`, an
+  empty name or `SLOT1`) and the name `agent-work` itself are no slot and get an empty set, not one entry of it (review
+  w7708 of #1844). Upper case is refused, not folded, since on a Mac's case-insensitive disk it would name another
+  slot's folder
 - its editor's temp, `tmp/editor-<slot>`
 - its cache clones, `cache/slots/<slot>` (w5615)
 - its game data, `gamedata/sandboxes/<slot>`
@@ -1341,6 +1344,11 @@ the first write. That closes only when the per-slot fence shuts the top folder (
 slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`, `.local`, `.unity-mcp`) stay watched.
 The skip is per top-level name, so a file, or a name that is no sandbox id, written at the top of `home/workers` is not
 logged either (unlike `test-history`); only the agent host writes there, outside every fence (review of #1815, P3-2).
+On Windows each home also holds `AppData\Local`, `AppData\Roaming` and `AppData\LocalLow` (w7805,
+`ensureWindowsProfileDirs`): without `AppData\Local`, .NET Framework's `GetFolderPath(LocalApplicationData)` answers "" and
+MSBuild 18's FileTracker fails a C++ build with MSB4018 GetOutOfDateItems. They are made with the home at each launch, and
+the daemon's start (an update restarts it) heals every existing home in `home/workers` (`healWorkerHomes`), one log line
+per home it changed.
 
 **Cargo home** (w5616). With `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone,
 `cache/slots/<sandbox>/cargo`, made from `cache/cargo` like the other slot caches (`machine/slotCaches.ts` `SLOT_CACHE_TOOLS`),

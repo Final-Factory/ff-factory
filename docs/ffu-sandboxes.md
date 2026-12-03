@@ -549,14 +549,22 @@ That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_
    rescue notice, which `tellRescues` then marks told) reaches the worker, each line once (review w7786 3). When the worker that asked hangs up (the rpc server aborts the handler's signal when the
    answer's connection closes unfinished), the wait stops at the next look, and a slot that the run in flight took is
    released again (`release --slot` that slot alone, and only when the session did not hold it before the look, since
-   `take` answers a slot already held on that branch: review w7786 1), so a dropped `take --wait` takes no slot behind it; a run is never killed inside the lock for a
+   `take` answers a slot already held on that branch: review w7786 1), so a dropped `take --wait` takes no slot behind it.
+   A release that is refused (a slot a sweep freed comes back with uncommitted changes) leaves the slot the worker's:
+   the answer is 0 with that slot, seeded, and says so, never "given back" (review w7796 1). A run is never killed inside the lock for a
    hang-up (review w7747 A, w7766 1). Each run stops at `FFU_BROKER_SLACK_MS` (45 min), killed with all it started:
    on a Mac or Linux it leads its own process group (`detached`, which `execFileOffThread` starts with spawn, since
    execFile drops that option) and the group is killed, on Windows `taskkill /T`, so a git it runs is no orphan (review
-   w7766 1). A run that ends 0 just as its limit fires keeps its answer (review w7786 6). Known and left (review w7786 5):
-   `detached` also starts a session of its own, so on a Mac a daemon restart (launchd ends the job's process group) leaves
-   a run in flight going to its end, unmarked as the daemon's for the warn watch; it is one look, at most `LOCK_WAIT_MS`
-   plus its work, and the lease is off. So the shared clone
+   w7766 1). A run that ends 0 just as its limit fires keeps its answer (review w7786 6). `detached` also starts a
+   session of its own, so on a Mac a daemon restart (launchd ends the job's process group) leaves a run in flight going,
+   and the daemon's timer died with it: the run therefore carries its own limit, `FF_FFU_SLOT_RUN_LIMIT_MS`
+   (`FFU_RUN_LIMIT_VAR`, a minute past the daemon's, `FFU_RUN_LIMIT_MARGIN_MS`), and its entry arms a `/bin/sh`
+   watchdog in its own process group (`armRunWatchdog`) that kills the group at that limit (review w7796 2), with `kill -KILL "-<pgid>"` (dash,
+   Linux's sh, refuses it with `--`). A run that ends sends the watchdog TERM, whose trap ends its own `sleep`, so none
+   lives on to the limit (review w7801 1). A timer in
+   the run could not do it, since `ffuSlotMain` is synchronous. Windows arms none (the run is not detached there). Such a
+   run is still unmarked as the daemon's for the warn watch: one look, at most `LOCK_WAIT_MS` plus its work, and the lease
+   is off. So the shared clone
    (`repo`), `slots.json`, `.lock`, `.lock-line` and `hooks` are written by the daemon only. The worker prints what the run
    said and, for a take, writes the same `eval` lines with its own pinned Rust. `where` and `list` write nothing and still
    run in the worker. The call waits through `take --wait` (over node:http, `rpcCallLong`: fetch drops an answer after

@@ -78,6 +78,16 @@ test("slotWriteSet: the slot's own test-history spool folder (w5616), never the 
   for (const bad of ['../x', '', 'a/b', '.hidden']) assert.ok(!slotWriteSet({ root, sandbox: bad }).some((p) => p.includes('test-history')), bad);
 });
 
+test("slotWriteSet: a name that is no sandbox id, or `agent-work` itself, gets nothing (w5616, review w7708 of #1844)", () => {
+  const root = '/w';
+  for (const bad of ['', '..', '../x', 'a/b', '.hidden', 'Slot1', 'SLOT1', 'agent-work', 'Agent-Work', 'AGENT-WORK', '-x', 'x'.repeat(41)]) {
+    assert.deepEqual(slotWriteSet({ root, sandbox: bad, sessions: ['abc'], slotsDir: '/w/unity-slots' }), [], JSON.stringify(bad));
+  }
+  // A light agent folder's own folder, and a 40-character id, still get theirs.
+  assert.equal(slotWriteSet({ root, sandbox: 'agent3' })[0], path.resolve('/w/sandboxes/agent-work/agent3'));
+  assert.equal(slotWriteSet({ root, sandbox: 'a'.repeat(40) })[0], path.resolve(`/w/sandboxes/${'a'.repeat(40)}`));
+});
+
 test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {
   const root = '/w';
   const all = slotFenceWatched({ root, appDir: '/w/daemon' }).map((d) => path.basename(d));

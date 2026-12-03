@@ -78,7 +78,7 @@ import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
-import { ISOLATION_VALUES, ISOLATION_VAR, isolationSetting } from '../server/workerIsolation.ts';
+import { ISOLATION_VALUES, ISOLATION_VAR, healWorkerHomes, isolationSetting } from '../server/workerIsolation.ts';
 import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
@@ -5171,6 +5171,14 @@ export class Daemon {
     else delete process.env[ISOLATION_VAR];
     if (asked !== undefined && setting === undefined) log(`WARNING worker isolation: daemon.json workerIsolation ${JSON.stringify(asked)} is not one of ${ISOLATION_VALUES.join(', ')}: off (w7343)`);
     else if (setting && setting !== 'off') log(this.cfg.root ? `worker isolation: ${setting}: each sandbox agent's own home and configs in ${path.join(this.cfg.root, 'home', 'workers')} (w7343)` : `worker isolation: ${setting} asked, but no worker root: off (w7343)`);
+    // w7805: homes made before AppData was part of one get it now, not at their next launch
+    if (this.cfg.root) {
+      try {
+        for (const line of healWorkerHomes(this.cfg.root)) log(line);
+      } catch (e) {
+        log(`WARNING worker isolation: the worker homes' AppData folders were not checked (${(e as Error).message}) (w7805)`);
+      }
+    }
   }
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);
