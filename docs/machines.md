@@ -964,13 +964,14 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     be read, is named in the answer ("the clean-up left ..."), to be removed by hand ("a task only if its action names
     <folder>, since it may be a person's"): a second ask is refused while the folder or the task is there. A task that
     appeared before the installer ran is left as it is, and the answer says a new ask is refused while it is there.
-    A `/delete` that fails counts as done only when a listing that answered shows the task gone; a listing with no rows
-    or a listing that exits non-zero is no answer, so the task is named as left. Where a task may be a person's (its
-    action could not be read, the tasks could not be listed, or its `/delete` failed), the answer also says a new ask is refused while a task of that name is there; when the second
-    listing before the installer fails, it says whether a task is there is not known (w7876). The action is matched
-    after the installer's settings step (`Set-ScheduledTask`, checked on Windows CI). A worker root with a `.` or `..`
-    part or a doubled separator is refused up front: the installer's `Join-Path` keeps them in the task's action, so the
-    install's own task would read as another's.
+    In the clean-up a listing answers only when it exits 0 with task rows in it; one that does not names the task as
+    left. A `/delete` that fails counts as done only when a listing that answered shows the task gone. Where a task may
+    be a person's (its action could not be read, the tasks could not be listed, or its `/delete` failed), the answer also
+    says a new ask is refused while a task of that name is there; when the second listing before the installer fails,
+    it says whether a task is there is not known (w7876). The action is matched after the installer's settings step
+    (`Set-ScheduledTask`, checked on Windows CI). A worker root that is not absolute, or has a `.` or `..` part or a
+    doubled separator inside it, is refused up front: the installer's `Join-Path` keeps them in the task's action, so
+    the install's own task would read as another's. Trailing separators are fine: the installer trims them.
     One gap stays: schtasks has no delete-if-unchanged, so a task of that name replaced by hand (`/create /f`) between
     the clean-up's read of its action and its `/delete` would be deleted (a second or so, while an adopt that was asked
     fails).

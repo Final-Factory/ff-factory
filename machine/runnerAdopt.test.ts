@@ -772,10 +772,10 @@ test('w7876: a worker root with a "." or ".." part or a doubled separator is ref
   }
 });
 
-test('w7876: plainRoot on Windows paths: drive roots, UNC paths, a trailing separator; not ".", ".." or a doubled separator', () => {
+test('w7876: plainRoot on Windows paths: drive roots, UNC paths, trailing separators; not relative, ".", ".." or a doubled separator inside', () => {
   for (const ok of ['V:\\ffw', 'F:\\ffw', 'v:\\FFW', 'V:\\ffw\\', 'V:\\ffw\\\\', 'V:/ffw/', 'V:\\', '\\\\srv\\share', '\\\\srv\\share\\ffw', 'D:\\work\\ffw'])
     assert.equal(plainRoot(ok, path.win32), true, ok);
-  for (const odd of ['V:\\a\\..\\ffw', 'V:\\.\\ffw', 'V:\\ffw\\.', 'V:\\ffw\\x\\..', 'V:\\\\ffw', 'V:\\a\\\\ffw', '\\\\srv\\share\\\\ffw', 'V:'])
+  for (const odd of ['V:\\a\\..\\ffw', 'V:\\.\\ffw', 'V:\\ffw\\.', 'V:\\ffw\\x\\..', 'V:\\\\ffw', 'V:\\a\\\\ffw', '\\\\srv\\share\\\\ffw', 'V:', '.', '.\\', '..', '..\\ffw', 'ffw', 'V:ffw', 'V:..\\ffw'])
     assert.equal(plainRoot(odd, path.win32), false, odd);
 });
 

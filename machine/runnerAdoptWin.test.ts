@@ -157,7 +157,10 @@ test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of t
   const after = await xml();
   console.log(`task after the settings step: ${after.replace(/\s+/g, ' ').slice(0, 1500)}`);
   assert.match(after, /<LogonTrigger>/);
-  assert.match(after, /<Priority>7<\/Priority>/);
+  // the settings step ran: no time limit (the default is PT72H); priority 7 is Task Scheduler's default, which the XML
+  // leaves out, so no <Priority> element (a priority 4 run showed <Priority>4</Priority>, run 47039586984)
+  assert.match(after, /<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/);
+  assert.doesNotMatch(after, /<Priority>/);
   assert.ok(namesFolder(after, dir), after.slice(0, 2000));
   // a hand install (no switch) still replaces a task of that name
   execFileSync(schtasks, ['/create', '/f', '/tn', name, '/sc', 'once', '/st', '23:59', '/tr', 'cmd.exe /c echo person-made'], { stdio: 'pipe' });

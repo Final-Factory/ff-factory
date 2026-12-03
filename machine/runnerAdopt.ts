@@ -571,14 +571,16 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
 }
 
 /**
- * Whether a worker root is a plain path: no "." or ".." part and no doubled separator, a trailing separator allowed. The
+ * Whether a worker root is a plain path: absolute, with no "." or ".." part and no doubled separator inside it. The
  * installer builds its folder with Join-Path, which keeps those parts, and the task's action names that folder; the
  * daemon's target is normalised, so with such a root this install's own task would not read as its own (w7876).
- * `p` is the path module the root is read with (path.win32 on the machines that adopt).
+ * Trailing separators, one or more, are allowed: the installer trims them all before Join-Path (install-ffu-runner.ps1
+ * line 44, TrimEnd('\', '/')), and so does this check. `p` is the path module the root is read with (path.win32 on the
+ * machines that adopt).
  */
-export function plainRoot(root: string, p: { normalize(x: string): string } = path): boolean {
+export function plainRoot(root: string, p: { normalize(x: string): string; isAbsolute(x: string): boolean } = path): boolean {
   const plain = (x: string) => x.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-  return plain(p.normalize(root)) === plain(root);
+  return p.isAbsolute(root) && plain(p.normalize(root)) === plain(root);
 }
 
 /**
@@ -739,7 +741,7 @@ export class RunnerAdopt {
     const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
     if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
     if (!plainRoot(d.root))
-      return refuse(`the worker root ${d.root} is not a plain path (a "." or ".." part, or a doubled separator), so this install's scheduled task could not be told from another's; set the root as a plain path first`);
+      return refuse(`the worker root ${d.root} is not a plain path (not absolute, a "." or ".." part, or a doubled separator), so this install's scheduled task could not be told from another's; set the root as a plain path first`);
     const home = path.join(d.root, 'ffu-runners');
     const target = path.join(home, name);
     const sandboxes = path.join(d.root, 'sandboxes');
