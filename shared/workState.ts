@@ -42,7 +42,7 @@
 // that request. And a worker that says it waits on the orchestrator for its own work says so in the Stalled line.
 import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
-import { agentState, holdsSandbox, hostFailureText } from './agentState.ts';
+import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
 import { gatesName, gatesOf, onRequest } from './blockers.ts';
 import { admitsPriority, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
@@ -1223,7 +1223,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // Working, between turns (w475, w643): a worker on it has its own work still going (a background job such as CI or a
   // build, or a check-in it set) and comes back to it by itself, also when stopped until that check-in (w509, w640).
   // Not Waiting: nobody else needs to act.
-  const coming = mine.map((s) => ({ s, a: agentState(s, undefined, f.now) })).find((x) => (x.a.state === 'between_turns' && x.a.kind !== 'queued') || x.a.resumes?.startsWith('check-in'));
+  const coming = mine.flatMap((s) => { const a = comesBackByItself(s, f.now); return a ? [{ s, a }] : []; })[0];
   // Its last report says a person must act (w691, the backstop): the check-in it set does not make it Working. A job
   // still running (CI, a build) does: work goes on meanwhile.
   const people = team;
