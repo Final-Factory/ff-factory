@@ -272,10 +272,27 @@ The `ffu-slot` shim (`machine/ffuSlots.ts`) is written by the machine daemon int
 `ff-pr`, which is first on every worker's PATH. Its default is 4 slots per machine (`FFU_SLOTS_DEFAULT_MAX`, a guess),
 so 4 × the 16 GB cap is 64 GB at most.
 
-**A cargo build outside a slot is noted** (w5885, warn-only, `server/ffuSlotBuildHook.ts`): when a worker that holds no slot
-runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench` or `nextest` outside `ffu-sandboxes`, its next step carries a
-note to take a slot or wait for one, at most once per 30 min. A machine with no `ffu-sandboxes` folder is left alone. A
-refusal would come in a later, separate change, by lothsahn's lockout rule (warn first).
+**A cargo build of ffu outside a slot is refused** (w5920, the enforce step after w5885's warn stage; `server/ffuSlotBuildGuard.ts`
+in the PreToolUse guard). A worker that holds no slot and runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench` or
+`nextest` on ffu outside `ffu-sandboxes` is refused, and told to run `ffu-slot take --wait 9 --branch <b>` or set a wake_me
+check-in and take again. The same holds for a temp-folder target for ffu (`CARGO_TARGET_DIR="$TMPDIR/ffu-target"`): the
+w4258 guard's old fallback, "a worker with no slot still builds in its temp folder", is gone.
+
+What counts as such a build: `cargo` in a command's place (after `;`, `&&`, `|`, env assignments, `time`, `env`, `nice`,
+`timeout N`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, a heredoc's text), with one of
+those subcommands, in a folder followed through `cd`, `pushd` and `--manifest-path`, whose Cargo.toml names an `ffu-`
+crate; when the folder cannot be known from the text, the command must say "ffu". A cargo build of another Rust project
+passes. A command that sets the slot up itself (`ffu-slot take` or `where`) passes, as does one in or into a slot.
+
+Left alone (the escapes): a machine with no `ffu-sandboxes` folder, or no `ffu-slot` command on the worker's PATH; an agent
+outside the worker fences (`FF_MEDIUM_AGENT_CACHES` "on", whose `take` exits 5 and which builds in its own temp folder); a
+guard that throws (the command runs).
+
+**The recovery switch, which needs nobody at the machine:** config `ffuSlotFence`, an owner's key (`set_app_config` or the
+portal's settings). `"on"` (unset) refuses; `"warn"` stops refusing, and only w5885's after-the-run note stays
+(`server/ffuSlotBuildHook.ts`, at most once per 30 min, now with the guard's matcher so the two agree). The portal sends the
+mode in each worker's launch spec, so a change reaches a worker at its next turn; a daemon older than w5920 ignores it and
+only warns.
 
 **A git write in a slot you do not hold is refused** (w6038). In w5681 a worker resumed after a long wait, cd'd into a slot
 path from a saved `$TMPDIR` script, and made a merge commit on another worker's branch; five skill lessons had not stopped

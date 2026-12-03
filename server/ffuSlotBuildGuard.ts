@@ -1,0 +1,249 @@
+/**
+ * w5920 (the enforce step of w5885; lothsahn: "Update instructions so workers block on those slots instead of doing builds in
+ * temp directories to workaround and causing space issues"). A worker that holds no ffu slot and runs cargo build, test,
+ * check, clippy, run, bench or nextest on ffu outside `<root>/ffu-sandboxes` is refused in the PreToolUse guard
+ * (server/guard.ts), and told to wait for a slot: `ffu-slot take --wait 9 --branch <b>`, or a wake_me check-in.
+ * w5885's warn stage (server/ffuSlotBuildHook.ts, #1299) noted the same commands after they ran; it now uses this file's
+ * matcher too, so a note and a refusal always agree.
+ *
+ * What counts as such a build (ffuBuildOutsideSlot): `cargo` in a command's place (after `;`, `&&`, `|`, env assignments and
+ * `time`/`env`/`nice`/`timeout N`), never as a word of data (a grep pattern, an echo, a commit message), followed by one of
+ * those subcommands; run in a folder that is not under ffu-sandboxes (the shell's cwd, followed through `cd`/`pushd`/
+ * `--manifest-path`); and on ffu: the Cargo.toml above that folder names an `ffu-` crate, or, when the folder cannot be known
+ * from the text, the command says "ffu". A cargo build of another Rust project passes.
+ *
+ * Escapes, so the fence never locks a machine or an agent out (lothsahn's lockout rule):
+ * - config `ffuSlotFence` "warn" (an owner's key, set from the portal: nobody at the machine) stops the refusals; the
+ *   after-the-run note stays. It reaches a worker at its next turn, as tmpWriteFence does.
+ * - a machine with no `<root>/ffu-sandboxes` folder, or no `ffu-slot` command on the worker's PATH, is left alone;
+ * - an agent outside the worker fences (FF_MEDIUM_AGENT_CACHES "on", whose `take` exits 5) builds in its own temp folder;
+ * - a guard that throws lets the command run.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { expandVars, splitCommands } from './guard.ts';
+import { FFU_SLOTS_DIR, heldSlots, readSlotState } from '../machine/ffuSlots.ts';
+import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
+
+type ShellEnv = Record<string, string | undefined>;
+
+export const FFU_BUILD_SUBCOMMANDS = new Set(['build', 'test', 'check', 'clippy', 'run', 'bench', 'nextest']);
+
+const key = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const inside = (p: string, dir: string) => key(p) === key(dir) || key(p).startsWith(key(dir) + '/');
+
+/** Shell words of one simple command, quotes taken off (a rough split: enough to find the program and its first words). */
+function words(seg: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let has = false;
+  let quote = '';
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (quote) {
+      if (c === quote) quote = '';
+      else cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      if (has) out.push(cur);
+      cur = '';
+      has = false;
+      continue;
+    }
+    cur += c;
+    has = true;
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+const PREFIXES = new Set(['time', 'env', 'nice', 'command', 'exec', 'nohup', 'then', 'do', 'else', '!', '{', '(']);
+
+/** The program's index in a command's words: past env assignments, `time`/`env`/`nice`, `timeout <n>` and a leading `(`. */
+function programAt(w: string[]): number {
+  let i = 0;
+  while (i < w.length) {
+    const x = w[i].replace(/^\(+/, '');
+    if (!x) {
+      i++;
+      continue;
+    }
+    if (/^[A-Za-z_]\w*=/.test(x) || /^\$env:\w+=/i.test(x)) i++;
+    else if (PREFIXES.has(x)) i++;
+    else if (x === 'timeout') {
+      i++;
+      while (i < w.length && (w[i].startsWith('-') || /^\d/.test(w[i]))) i++;
+    } else if (x.startsWith('-') && i > 0) i++;
+    else return i;
+  }
+  return -1;
+}
+
+const isCargo = (w: string) => /(^|[\\/])cargo(\.exe)?$/i.test(w.replace(/^\(+/, ''));
+
+/** The Cargo.toml folder at or above dir (at most 8 levels), and whether it is ffu's workspace (names an `ffu-` crate). */
+export function cargoProjectIsFfu(dir: string, read: (p: string) => string | undefined = readText): boolean | undefined {
+  let d = dir;
+  for (let i = 0; i < 8; i++) {
+    const t = read(path.join(d, 'Cargo.toml'));
+    if (t !== undefined) {
+      if (/\bffu-[a-z]/.test(t) || /^\s*name\s*=\s*"ffu"/m.test(t)) return true;
+      // a crate inside a workspace: keep looking up for the workspace's own Cargo.toml
+      if (/^\s*\[workspace\]/m.test(t)) return false;
+    }
+    const up = path.dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  return undefined;
+}
+
+function readText(p: string): string | undefined {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveIn(base: string | undefined, p: string, env: ShellEnv | undefined): string | undefined {
+  const e = expandVars(p, env);
+  if (e === undefined) return undefined;
+  const q = /^\/[a-zA-Z]\//.test(e) ? `${e[1]}:${e.slice(2)}` : e; // Git Bash /c/x -> c:/x
+  if (/^[a-zA-Z]:[\\/]/.test(q) || q.startsWith('/')) return q;
+  return base ? path.join(base, q) : undefined;
+}
+
+export interface FfuBuild {
+  /** The cargo words as written (`cargo test --workspace`). */
+  text: string;
+  /** The folder it runs in, when the text says (undefined: a `cd` the guard cannot follow). */
+  dir?: string;
+}
+
+/**
+ * The cargo builds of ffu in `cmd` (run in cwd) that run outside `slots` (the machine's `<root>/ffu-sandboxes`). Empty when
+ * there are none: no cargo build in a command's place, every one in a slot, or of another Rust project.
+ */
+export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slots: string, env?: ShellEnv, read: (p: string) => string | undefined = readText): FfuBuild[] {
+  if (!/cargo/i.test(cmd)) return [];
+  // the slot set up in the command itself: `eval "$(ffu-slot where)"` / `take` cds into it
+  if (/ffu-slot(\.cmd)?\s+(where|take)\b/.test(cmd)) return [];
+  const out: FfuBuild[] = [];
+  let dir: string | undefined = cwd;
+  let known = cwd !== undefined;
+  let saidFfu = false;
+  for (const seg of splitCommands(cmd)) {
+    const w = words(seg.trim());
+    const at = programAt(w);
+    if (at < 0) continue;
+    const prog = w[at].replace(/^\(+/, '');
+    if ((prog === 'cd' || prog === 'pushd' || /^(set-location|sl)$/i.test(prog)) && w[at + 1] !== undefined) {
+      const arg = w.slice(at + 1).find((x) => !x.startsWith('-'));
+      if (arg !== undefined) {
+        if (/ffu/i.test(arg)) saidFfu = true;
+        const r = resolveIn(dir, arg, env);
+        dir = r;
+        known = r !== undefined;
+      }
+      continue;
+    }
+    if (!isCargo(prog)) continue;
+    let i = at + 1;
+    if (w[i]?.startsWith('+')) i++;
+    while (w[i] !== undefined && /^-/.test(w[i]) && !/^--manifest-path/.test(w[i])) i++;
+    if (!FFU_BUILD_SUBCOMMANDS.has(w[i] ?? '')) continue;
+    const rest = w.slice(i);
+    let here = known ? dir : undefined;
+    const mi = rest.findIndex((x) => x === '--manifest-path' || x.startsWith('--manifest-path='));
+    if (mi >= 0) {
+      const mp = rest[mi].includes('=') ? rest[mi].slice(rest[mi].indexOf('=') + 1) : rest[mi + 1];
+      const r = mp ? resolveIn(here, mp, env) : undefined;
+      here = r ? path.dirname(r) : undefined;
+      if (mp && /ffu/i.test(mp)) saidFfu = true;
+    }
+    const text = w.slice(at, at + 8).join(' ');
+    if (here !== undefined) {
+      if (inside(here, slots)) continue;
+      const ffu = cargoProjectIsFfu(here, read);
+      // no Cargo.toml found where it runs: judged by the words, as an unknown folder is
+      if (ffu === false || (ffu === undefined && !(saidFfu || /ffu/i.test(seg) || /ffu/i.test(here)))) continue;
+    } else {
+      if (key(seg).includes(key(slots) + '/')) continue;
+      if (!(saidFfu || /ffu/i.test(seg))) continue;
+    }
+    out.push({ text, ...(here !== undefined ? { dir: here } : {}) });
+  }
+  return out;
+}
+
+export interface FfuSlotFenceContext {
+  env?: ShellEnv;
+  /** The machine's worker install folder (where ffu-sandboxes/ is). */
+  root?: string;
+  /** The worker's session (FF_SESSION_ID): a slot's holder. */
+  session?: string;
+  /** Default: whether `ffu-slot` is on env.PATH. */
+  hasFfuSlot?: () => boolean;
+  /** Default: read slots.json for the session's slots. */
+  holds?: () => boolean;
+  read?: (p: string) => string | undefined;
+}
+
+/** Whether the `ffu-slot` command is on the PATH (the shim the daemon writes beside ff-leftovers). */
+export function ffuSlotOnPath(env: ShellEnv | undefined): boolean {
+  const p = env?.PATH ?? env?.Path ?? '';
+  for (const d of p.split(path.delimiter)) {
+    if (!d) continue;
+    for (const f of ['ffu-slot', 'ffu-slot.cmd']) if (fs.existsSync(path.join(d, f))) return true;
+  }
+  return false;
+}
+
+/** The escapes: whether this worker on this machine is fenced at all. */
+export function ffuSlotFenced(ctx: FfuSlotFenceContext): boolean {
+  if (!ctx.root || !ctx.session) return false;
+  if (ctx.env?.[MEDIUM_AGENT_VAR] === 'on') return false;
+  if (!fs.existsSync(path.join(ctx.root, FFU_SLOTS_DIR))) return false;
+  if (!(ctx.hasFfuSlot ?? (() => ffuSlotOnPath(ctx.env)))()) return false;
+  return true;
+}
+
+function holdsSlot(ctx: FfuSlotFenceContext): boolean {
+  if (ctx.holds) return ctx.holds();
+  return heldSlots(readSlotState(ctx.root!), ctx.session!).length > 0;
+}
+
+const branchHint = '<your branch>';
+
+export function ffuSlotRefusal(build: FfuBuild): string {
+  return (
+    `w5920: refused: \`${build.text}\` builds ffu outside an ffu slot${build.dir ? ` (in ${build.dir.replace(/\\/g, '/')})` : ''}, and you hold none. ` +
+    `ffu builds only in a slot, whose warm target is shared: take one with \`eval "$(ffu-slot take --branch ${branchHint})"\`, ` +
+    `then build in its checkout. If none is free (exit 4), wait for one: \`ffu-slot take --wait 9 --branch ${branchHint}\` ` +
+    `(it looks every 30 s), or set a wake_me check-in, end your turn and take again. Never build ffu in your temp folder or a ` +
+    `clone of your own: their targets filled LothDesktop on 2026-11-25 (w5885). A light clone with no cargo build is fine. ` +
+    `ff-factory docs/ffu-sandboxes.md.`
+  );
+}
+
+/** Why the command is refused, or undefined (w5920). Only when the fence is on (config ffuSlotFence, server/guard.ts). */
+export function checkFfuBuildOutsideSlot(cmd: string, cwd: string | undefined, ctx: FfuSlotFenceContext): string | undefined {
+  if (!/cargo/i.test(cmd)) return undefined;
+  try {
+    if (!ctx.root) return undefined;
+    const builds = ffuBuildsOutsideSlots(cmd, cwd, path.join(ctx.root, FFU_SLOTS_DIR), ctx.env, ctx.read);
+    if (!builds.length) return undefined;
+    if (!ffuSlotFenced(ctx) || holdsSlot(ctx)) return undefined;
+    return ffuSlotRefusal(builds[0]);
+  } catch {
+    // a bug in the fence must not lock a worker out of its shell
+    return undefined;
+  }
+}

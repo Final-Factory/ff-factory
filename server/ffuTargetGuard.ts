@@ -8,11 +8,17 @@
  *
  * The guard refuses a command that points cargo at a folder in the worker's temp folder (`CARGO_TARGET_DIR=...` as an
  * assignment, an export or PowerShell's `$env:CARGO_TARGET_DIR = ...`, or `--target-dir ...`) while the worker's session
- * holds a slot in `<install>/ffu-sandboxes/slots.json`. A worker with no slot (all were held) still builds in its temp folder.
+ * holds a slot in `<install>/ffu-sandboxes/slots.json`.
+ *
+ * w5920 dropped the old fallback ("a worker with no slot still builds in its temp folder"): with the ffu slot fence on
+ * (config ffuSlotFence, server/ffuSlotBuildGuard.ts), a worker that holds no slot and points cargo at its temp folder for ffu
+ * (the command says "ffu") is refused too, and told to wait for a slot. The fence's escapes hold here as well: config
+ * ffuSlotFence "warn", a machine with no ffu-sandboxes folder or no ffu-slot command, an agent outside the worker fences.
  */
 import path from 'node:path';
 import { expandVars } from './guard.ts';
 import { heldSlots, readSlotState, slotTarget } from '../machine/ffuSlots.ts';
+import { ffuSlotFenced, ffuSlotRefusal } from './ffuSlotBuildGuard.ts';
 
 type ShellEnv = Record<string, string | undefined>;
 
@@ -24,6 +30,10 @@ export interface FfuTargetContext {
   session?: string;
   /** The slots the session holds (w5885: one per branch), the most recently used first; default: read slots.json. */
   heldSlot?: () => string | string[] | undefined;
+  /** w5920: the ffu slot fence is on (config ffuSlotFence): a worker with no slot gets no temp-folder fallback. */
+  noSlotFence?: boolean;
+  /** w5920: default: ffu-slot on env.PATH (ffuSlotBuildGuard.ts ffuSlotFenced). */
+  hasFfuSlot?: () => boolean;
 }
 
 const VALUE = String.raw`("[^"]*"|'[^']*'|(?:\$\([^)]*\)|[^\s;&|)])+)`;
@@ -46,10 +56,20 @@ export function checkPrivateFfuTarget(cmd: string, ctx: FfuTargetContext): strin
   if (!dirs.length || !ctx.session || !ctx.root) return undefined;
   const got = ctx.heldSlot ? ctx.heldSlot() : heldSlots(readSlotState(ctx.root), ctx.session).map((s) => s.id);
   const ids = (Array.isArray(got) ? got : got ? [got] : []).filter(Boolean);
-  if (!ids.length) return undefined;
-  const held = ids[0];
   const env = ctx.env ?? {};
   const temps = [env.TMPDIR, env.TEMP, env.TMP].filter((x): x is string => !!x);
+  const inTemp = (d: string) => {
+    const e = expandVars(d, env);
+    return e === undefined ? /\$\{?(TMPDIR|TEMP|TMP)\b|\$env:(TEMP|TMP)\b|%(TEMP|TMP)%/i.test(d) : temps.some((t) => inside(path.resolve(e), path.resolve(t)));
+  };
+  if (!ids.length) {
+    // w5920: no slot, and the fence is on: no ffu target in the temp folder either (the old fallback); wait for a slot.
+    if (!ctx.noSlotFence || !/ffu/i.test(cmd)) return undefined;
+    const d = dirs.find(inTemp);
+    if (d === undefined || !ffuSlotFenced({ env: ctx.env, root: ctx.root, session: ctx.session, ...(ctx.hasFfuSlot ? { hasFfuSlot: ctx.hasFfuSlot } : {}) })) return undefined;
+    return ffuSlotRefusal({ text: `cargo target ${d}` });
+  }
+  const held = ids[0];
   const mine = slotTarget(ctx.root, held);
   for (const d of dirs) {
     const e = expandVars(d, env);

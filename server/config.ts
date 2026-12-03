@@ -395,6 +395,13 @@ export interface Config {
    */
   tmpWriteFence?: 'warn' | 'on';
   /**
+   * w5920 (server/ffuSlotBuildGuard.ts): a worker that holds no ffu slot runs cargo build, test, check, clippy, run, bench or
+   * nextest on ffu outside `<root>/ffu-sandboxes`, or points an ffu target into its temp folder. "on" (unset) refuses it in
+   * the PreToolUse guard and tells it to wait for a slot; "warn" only notes it after it ran (the w5885 stage: the recovery
+   * switch). Read when a worker's process starts, so a change reaches each worker at its next turn.
+   */
+  ffuSlotFence?: 'warn' | 'on';
+  /**
    * The address machines (docs/machines.md) reach this portal at, e.g. the Tailscale Funnel URL
    * "https://<host>.<tailnet>.ts.net". Optional: add_machine can be given it instead.
    */
