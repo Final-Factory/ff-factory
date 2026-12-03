@@ -289,6 +289,9 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     // on and off only, off being the setting false (daemon.json's key is a boolean): anything else from the wire is dropped.
     ...(f.integrityLockGameData === 'on' || f.integrityLockGameData === 'off' ? { workerIntegrityLockGameData: f.integrityLockGameData === 'on' } : {}),
     ...(f.transcriptLabels === 'on' || f.transcriptLabels === 'off' ? { workerTranscriptLabels: f.transcriptLabels === 'on' } : {}),
+    // 'true' and 'false' only, daemon.json's key being a boolean: anything else from the wire is dropped, and false is named, not unset.
+    ...(f.editorFence === 'true' || f.editorFence === 'false' ? { editorFence: f.editorFence === 'true' } : {}),
+    ...(f.workerPrefFence === 'true' || f.workerPrefFence === 'false' ? { workerPrefFence: f.workerPrefFence === 'true' } : {}),
     ...(f.liveRunGuard === 'off' || f.liveRunGuard === 'warn' ? { liveRunGuard: f.liveRunGuard } : {}),
     ...(typeof f.workerIsolation === 'string' && isolationSetting(f.workerIsolation) === f.workerIsolation ? { workerIsolation: f.workerIsolation } : {}),
     ...(f.readLog === 'off' || f.readLog === 'warn' ? { readLog: f.readLog } : {}),

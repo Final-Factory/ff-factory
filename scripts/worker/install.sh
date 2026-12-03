@@ -47,6 +47,8 @@
 # --machine-config warn|enforce (w6949, w7007) sets daemon.json machineConfig: whether every update takes this machine's config file over daemon.json (docs/machine-config.md);
 # --slot-fence off|warn|on (w5616) sets the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"): warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing, on is the enforcing fence (not built yet: the daemon runs it as warn), off (the default) stops the watch;
 # --editor-tmpdir on|off (macOS and Linux, w5833) gives each sandbox's Unity editor its own temp folder under the root;
+# --editor-fence true|false (w6340) sets daemon.json editorFence, every OS: true enforces the sandbox editors' fence (macOS Seatbelt, Linux Landlock), false turns it off; left out: daemon.json's own, else the OS's default; turning it on needs lothsahn's go;
+# --worker-pref-fence true|false (macOS only, w6340, w5659) sets daemon.json workerPrefFence: true refuses fenced workers' and sandbox editors' preference writes (cfprefsd), false is the recovery;
 # --path-fence on|off|warn (macOS and Linux, w5863) sets the watch of the unity-slot shims folder on every agent's PATH (off stops it);
 # --medium-agent-folders warn|on (w5862, w5869) moves Medium agents' temp root and cargo home to <root>/tmp-medium and <root>/cache-medium/cargo (on) or only logs the exposure (warn);
 # --daemon-tmpdir on|off (w6000) points the daemon's own TMPDIR at <root>/tmp-daemon (on, the default) or keeps the system temp (off, the recovery);
@@ -113,6 +115,8 @@ while [ $# -gt 0 ]; do
     --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --editor-fence) case "${2:-}" in true|false) EFENCE=$2 ;; *) echo "--editor-fence is true or false, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --worker-pref-fence) case "${2:-}" in true|false) WPFENCE=$2 ;; *) echo "--worker-pref-fence is true or false, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --path-fence) case "${2:-}" in on|off|warn) PFENCE=$2 ;; *) echo "--path-fence is on, warn or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --daemon-tmpdir) case "${2:-}" in on|off) DTMP=$2 ;; *) echo "--daemon-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --medium-agent-folders) case "${2:-}" in warn|on) MFOLDERS=$2 ;; *) echo "--medium-agent-folders is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -282,6 +286,8 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
   [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
   [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")
+  [ -z "${EFENCE:-}" ] || UARGS+=(--editor-fence "$EFENCE")
+  [ -z "${WPFENCE:-}" ] || UARGS+=(--worker-pref-fence "$WPFENCE")
   [ -z "${PFENCE:-}" ] || UARGS+=(--path-fence "$PFENCE")
   [ -z "${MFOLDERS:-}" ] || UARGS+=(--medium-agent-folders "$MFOLDERS")
   [ -z "${DTMP:-}" ] || UARGS+=(--daemon-tmpdir "$DTMP")

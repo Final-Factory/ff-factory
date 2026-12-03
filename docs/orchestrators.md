@@ -4270,6 +4270,13 @@ alone (`personMessageView`, w3297). The orchestrator prompt's "How to work" says
   8-character prefix two sessions share, an id in code, a link or a path stays text. Matcher: `shared/idLinks.ts`
   (tests `server/idLinks.test.ts`); rendering: `web/src/components/IdLink.tsx`, switched on by `OrchestratorView.tsx`
   for the orchestrators' chats only (e2e `e2e/idLinks.spec.ts`).
+- A request's link (`w7814`, here or in a notice) opens the Requests tab scrolled to that request, its row open and
+  highlighted for a moment (w7954); clicked again while the tab is on it, it scrolls and highlights again. When your
+  filters would hide it (a live-state chip it is not in, or a stalled or closed request with that list folded), it is
+  shown anyway above the list, marked "shown from link", for this visit only: your saved filters do not change, and
+  once you leave the tab (another page, another tab) and come back through the sidebar or the Requests tab, the list
+  is as your filters say and the request is gone. Back to the link's own address (`#/dispatcher/w7814`) is the link
+  again. Logic: `shared/ledgerLink.ts` (tests `server/ledgerLink.test.ts`); e2e `e2e/requestLink.spec.ts`.
 - Decisions arrive in your chat as one-line notices ("Merged into w15: “Belts drop items…”") that open the request.
 - A message from another person arrives in your chat as an amber notice, open, with their name and text ("Lothsahn:
   Could you run the firewall script on BEAST?"); Open goes to their chat. Until you open your chat, the sidebar's

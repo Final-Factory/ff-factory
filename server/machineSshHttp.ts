@@ -11,6 +11,11 @@ export interface MachineSshDeps {
   machineOf(authorization: string | undefined): string | undefined;
   publicKey(): string | undefined;
   tailnetAddress(): Promise<string | undefined>;
+  /**
+   * w7957: machine `id`'s mode (app config portalSsh.machines), whether the portal never uses its ssh, and every tailnet
+   * address the portal has (the last good ones when it cannot read them now). Absent: warn for every machine.
+   */
+  strict?(id: string): Promise<{ mode: 'warn' | 'enforce'; unused: boolean; addrs: string[] }>;
   register(id: string, ssh: MachineSsh): Promise<{ host: string; reachable: boolean; detail: string }>;
   /** Whether the portal's ssh gets in now, with what is registered (GET ?check=1, w1592: the join bootstrap's summary). */
   check?(id: string): Promise<{ host: string; reachable: boolean; detail: string }>;
@@ -42,8 +47,15 @@ export async function machineSshHttp(d: MachineSshDeps, req: http.IncomingMessag
   if (req.method === 'GET') {
     const publicKey = d.publicKey();
     if (!publicKey) return send(res, 404, { error: "the portal has no ssh key (~/.ssh/id_ed25519.pub of the portal's account)" });
+    const s = await d.strict?.(id);
+    if (s?.mode === 'enforce') {
+      // w7957: from= every address (IPv4 and IPv6); none known: no from=, and the installer keeps the line it has.
+      const from = s.addrs.length ? s.addrs.join(',') : undefined;
+      return send(res, 200, { publicKey, from: from ?? null, authorizedKey: authorizedKeyLine(publicKey, from), mode: 'enforce', ...(s.unused ? { unused: true } : {}) });
+    }
+    // Warn (the default): the line as before w7957, the portal's IPv4 from `tailscale ip -4` now.
     const from = await d.tailnetAddress();
-    return send(res, 200, { publicKey, from: from ?? null, authorizedKey: authorizedKeyLine(publicKey, from) });
+    return send(res, 200, { publicKey, from: from ?? null, authorizedKey: authorizedKeyLine(publicKey, from), mode: 'warn', ...(s?.unused ? { unused: true } : {}) });
   }
   if (req.method === 'POST') {
     let raw: unknown;
