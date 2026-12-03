@@ -208,8 +208,8 @@ export interface RunnerEnvDeps {
   seen?(r: EnvRunner, pid: number, want: [string, string][]): Promise<string | undefined>;
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts runnerHealMode), read at every look; unset: "warn". */
   healMode?(): RunnerHealMode;
-  /** w7864: the compile cache's pairs for every runner (machine/compileCache.ts compileCacheEnv), read at every look; none: no pair. A change reaches a listener as any other value does: written at once, a restart only while it is idle. */
-  extraEnv?(r: EnvRunner, all: readonly EnvRunner[]): [string, string][];
+  /** w7864: the compile cache's pairs for a runner (machine/compileCache.ts compileCacheEnv, withRunnerPort), read at every look; none: no pair. A change reaches a listener as any other value does: written at once, a restart only while it is idle. */
+  extraEnv?(r: EnvRunner): [string, string][];
   /** w7320, macOS: daemon.json ciHookRestart (machine/hookRestart.ts hookRestartMode), read at every look; no dep: "off". */
   hookRestartMode?(): HookRestartMode;
   /** w7320: the job-started hook a runner's .env names and when .env last changed (hookRestart.ts readHookEnv). */
@@ -464,8 +464,7 @@ export class RunnerEnv {
     const census = await this.d.census();
     const s = this.state();
     let changed = await this.recover(s, census);
-    const every = await this.d.runners(census);
-    const runners = every.filter((r) => this.d.owns?.(r.root) ?? true);
+    const runners = (await this.d.runners(census)).filter((r) => this.d.owns?.(r.root) ?? true);
     for (const r of runners) {
       const tmp = (() => {
         try {
@@ -476,7 +475,7 @@ export class RunnerEnv {
         }
       })();
       if (!tmp) continue;
-      const want = wantedEnv(tmp, this.d.platform, this.d.extraEnv?.(r, every) ?? []);
+      const want = wantedEnv(tmp, this.d.platform, this.d.extraEnv?.(r) ?? []);
       let have: Map<string, string> | undefined;
       try {
         have = await this.d.configured(r);

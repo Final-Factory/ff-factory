@@ -705,34 +705,68 @@ reachable. Workers off that LAN build as they did before.
   it: `MEDIUM_TOOLS`, `SHARED_LOCK_TOOLS`), the installed copy is never run by the installer, and a stamp over the whole
   folder says it is the pinned one. A failed install says `WARNING: sccache: ...` and blocks nothing: the machine builds
   without the cache.
-- **The local level** is `<root>/cache/sccache`, one folder for the machine, always under the root (never C:). It is the
-  `cache` child of the worker root, so workers can write it (a Low worker writes it as the shared lock allows too); read-only
-  below is the clients' rule, not an enforced one.
+- **The local level** is `<root>/cache/sccache`, one folder for the machine, always under the root (never C:). **Only the CI
+  runners write it** (the builds of merged main, whose `rust-cache` action runs sccache read-write): the folder is locked like
+  the cache seeds (`machine/sharedLockPaths.ts` `SHARED_LOCK_CACHE_DIRS`, so no worker child of `cache`): with `sharedLock` on,
+  a sandbox worker cannot write it on Windows (Medium label, the whole folder), macOS (Seatbelt `deny file-write*`) or Linux
+  (Landlock `--except sccache`); `worker.ts tools` makes it. A slot's sccache is READ_ONLY on top of that. What
+  the lock does not do, by design: on Mac and Linux the workers and the runners are the same OS user, and the fences confine
+  the worker's process tree and not the runners (the runners are started by launchd, systemd or the daemon, outside any
+  fence), so only a process in a fence is kept out. Under `sharedLock` off or warn nothing keeps a worker out of the folder
+  but the READ_ONLY setting the slot lines carry.
 - **The setting** is daemon.json `compileCache` (machine.json's `daemon` section, [machine-config.md](machine-config.md)):
   `{ "url": "http://<lan address>:<port>", "gb": 10, "off": false }`. `url` is the LAN cache server, absent for none, and is
-  never built in. `gb` is the local cap, default 10. `off: true` turns the cache off and clears what the runners were given.
-  The same on every OS. The daemon reads daemon.json live (once a minute) and logs a value it cannot use, once.
+  never built in. `gb` is the cap the runners' servers are given, default 10 (a slot's server is given a cap far above it,
+  below). `off: true` turns the cache off and clears what the runners were given. The same on every OS. The daemon reads
+  daemon.json live (once a minute) and logs a value it cannot use, once.
+- **Server ports** (`machine/compileCachePorts.ts`). Every runner and every slot has its own sccache server, so its own port,
+  and a computer can run several FF Factory instances (BEAST runs three) that share one port space. A port is given once,
+  the lowest free one of 4300 to 4999, and written in a registry file inside the worker install, never in the account's home
+  (that is C: on Windows): `<outermost worker root>/cache/sccache-ports.json`, under a lock file. The outermost root is found
+  by walking up from the instance's worker root while the parent, or past an instance's container folder the grandparent,
+  is itself a worker root (a `root.json` or a `daemon` folder, as `machine/runnerOwner.ts` recognises instances); BEAST's
+  `F:\ffw`, `F:\ffw\ben-factory\worker` and `F:\ffw\math-factory\worker` so share `F:\ffw\cache\sccache-ports.json`, and a
+  lone root has its own. The same rule on every OS; `FF_SCCACHE_PORTS_FILE` names another file. It is never renumbered, so a runner that is stopped keeps its port
+  and a runner that comes or goes moves nobody's. The keys are `runner:<the runner's folder>` and
+  `slot:<the instance's worker root>:slotN`, so slot N of two instances are two ports. Only daemons write the file; a
+  sandboxed worker's slot ports reach `ffu-slot take` in its environment (`FF_SCCACHE_SLOT_PORTS`, `1:4701,2:4702`). A file
+  that cannot be read as a registry is put aside (`.bad-<time>`); a full pool, a lock held longer than 3 s or an unwritable
+  folder gives no port, and that runner or slot builds without the cache. Nothing is removed from the file; a runner that is
+  deleted keeps its entry (there are 700 ports). Two installs that are not nested (separate worker roots, each its own
+  outermost) would need `FF_SCCACHE_PORTS_FILE` set to one place. A port some other program already listens on is not known to it: the slot's
+  `take` finds that out when the server cannot be started (below), and the build runs without the cache.
 - **The runners** (the machine's CI runners) are given `FF_SCCACHE` (the program), `FF_COMPILE_CACHE_DIR`,
   `FF_COMPILE_CACHE_GB` and, when `url` is set, `FF_COMPILE_CACHE_URL`, and `FF_SCCACHE_PORT`, the port of the runner's own
-  sccache server: 4300 plus the runner's place in the sorted list of the machine's runners (up to 100; none after that), never
-  one a slot has (slots are 4600 and up). A runner added or removed moves the ports after it, which reaches a listener as any
-  other changed value does. The `rust-cache` action in Final-Factory/ci-actions reads them; nothing is given until the installed sccache's stamp checks. They arrive as the other runner
-  environment does: the Windows runner's `.env` and the macOS plist are written at once by the runner environment step
-  (`machine/runnerEnv.ts`), and the Linux systemd drop-in `ff-runner-compilecache.conf` by `machine/runnerUnits.ts`. A
-  listener that is running keeps the environment it started with, so a changed set reaches it only when the listener is
-  restarted: once, while it is idle, as the same keyed heal as the temp folder's (daemon.json `runnerEnvHeal`: `enforce`
-  restarts, `warn`, the default, only logs that it would; never twice for one set of values, at most 3 a day, never an ops
-  runner, a Windows service, a held machine or a busy listener). A runner is never restarted mid-job, and a machine whose
-  sccache is not placed changes no runner.
-- **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `RUSTC_WRAPPER`, `SCCACHE_DIR`,
-  `SCCACHE_CACHE_SIZE=<gb>G`, `SCCACHE_LOCAL_RW_MODE=READ_ONLY`, `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME,
-  joined with `;` on Windows and `:` elsewhere), `SCCACHE_SERVER_PORT=4600+N` (one server per slot; a CI runner's is `FF_SCCACHE_PORT`, 4300 and up, so none is shared) and
-  `SCCACHE_IDLE_TIMEOUT=600`. A slot never writes, on either level. When `url` is set and `<url>/v1/health` answers within
-  1 s (one try), the lines for the second level follow: `SCCACHE_MULTILEVEL_CHAIN=disk,webdav`, `SCCACHE_WEBDAV_ENDPOINT`,
-  `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, `SCCACHE_WEBDAV_KEY_PREFIX=Final-Factory_ffu`,
+  sccache server (its registry entry). The `rust-cache` action in Final-Factory/ci-actions reads them; nothing is given until
+  the installed sccache's stamp checks. **How they reach a runner:** the daemon writes them where the runner reads its
+  environment: the Windows runner's `.env` and the macOS plist at once (the runner environment step,
+  `machine/runnerEnv.ts`), and the Linux systemd drop-in `ff-runner-compilecache.conf` (`machine/runnerUnits.ts`). **A
+  listener that is running keeps the environment it started with**, so it has them from its next start, whatever the reason
+  for that start (a reboot, an update, a crash, a restart by hand). Under daemon.json `runnerEnvHeal` `warn`, the default,
+  **no runner is restarted for this**: the daemon only logs that it would. Under `enforce` an idle listener is restarted
+  once, the same keyed heal as the temp folder's (never twice for one set of values, at most 3 a day, never an ops runner, a
+  Windows service, a held machine or a busy listener). So until a runner restarts, its builds run without the cache and write
+  nothing; `enforce` (or a restart of the runner) is how a machine's runners are brought across at once.
+- **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `take` starts the slot's sccache
+  server itself, with the slot's environment, and prints the lines below only when a server is up on the slot's port. The
+  start has a hard cap (4 s, and a request to a server that is already there 2 s, then the program is killed): a port held by
+  a listener that never answers cannot hang a take, which prints no sccache line and one warning on stderr, and the build is a
+  plain build. The lines: `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=1000000G`, `SCCACHE_LOCAL_RW_MODE=READ_ONLY`,
+  `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME, joined with `;` on Windows and `:` elsewhere),
+  `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600` and `SCCACHE_ALLOW_INCREMENTAL=1`. A slot never
+  writes, on either level. The cap is not the configured `gb`: a READ_ONLY server whose cap is below the folder's size tries
+  to make room at its start and panics when it cannot delete (sccache's `lru_mod.rs` `make_space`), and the runners fill the
+  folder up to their cap, so the slot's is far above any folder (measured with 0.20.1: a READ_ONLY server on a folder it
+  cannot write, with this cap, starts and hits; the panic itself was not reproduced on a small folder). `ALLOW_INCREMENTAL`:
+  `take` exports `CARGO_INCREMENTAL=0`, but the slot's docs tell a worker to export 1 for a quick edit loop, and sccache then
+  refuses every compile (exit 1, "incremental compilation is prohibited") unless it is allowed; with it a `CARGO_INCREMENTAL=1`
+  build succeeds, its incremental crates simply not cached (measured; hits need `CARGO_INCREMENTAL=0`). When `url` is set and
+  `<url>/v1/health` answers within 1 s (one try), the lines for the second level follow: `SCCACHE_MULTILEVEL_CHAIN=disk,webdav`,
+  `SCCACHE_WEBDAV_ENDPOINT`, `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, `SCCACHE_WEBDAV_KEY_PREFIX=Final-Factory_ffu`,
   `SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`. A server that does not answer
-  leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, or the program is
-  not there, `take` adds none of it (a wrapper that cannot open its cache fails the build) and prints one warning.
+  leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
+  not there, or the slot has no port, `take` adds none of it (a wrapper that cannot open its cache or reach its server fails
+  the build) and prints one warning. The server ends by itself after 10 idle minutes.
 - **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME
   shared by the two checkouts gave hits across them with or without `SCCACHE_BASEDIRS`; with a CARGO_HOME of its own for
   each checkout there were no hits even with both listed, so `BASEDIRS` had no effect that could be seen. Slots share one

@@ -201,8 +201,8 @@ export interface RunnerUnitsDeps {
   startedTmpdir?(pid: number): string | null | undefined;
   /** w7013: DOTNET_EnableDiagnostics as the process started (/proc/<pid>/environ; null unset); undefined when unreadable. */
   startedDiag?(pid: number): string | null | undefined;
-  /** w7864: the compile cache's FF_* pairs for the runner at `root` among the machine's runners `roots` (compileCacheEnv, withRunnerPort); none (or no dep): no drop-in, nothing restarted. */
-  compileEnv?(root: string, roots: readonly string[]): [string, string][];
+  /** w7864: the compile cache's FF_* pairs for the runner at `root` (compileCacheEnv, withRunnerPort); none (or no dep): no drop-in, nothing restarted. */
+  compileEnv?(root: string): [string, string][];
   /** w7864: a listener's environment value as it started (/proc/<pid>/environ); null unset; undefined when unreadable. */
   startedEnv?(pid: number, key: string): string | null | undefined;
   /** w7013: an operations runner (machine/benchRunners.ts isOpsRunner, w3424): never healed. */
@@ -503,7 +503,7 @@ export class RunnerUnits {
     const ccWritten = new Set<string>();
     const ccOf = new Map<string, [string, string][]>();
     for (const u of units) {
-      const cc = this.d.compileEnv?.(u.root, units.map((x) => x.root)) ?? [];
+      const cc = this.d.compileEnv?.(u.root) ?? [];
       const ccText = cc.length ? compileCacheDropin(cc) : undefined;
       ccOf.set(u.unit, cc);
       // w7864: the compile cache's drop-in; a failure is said once and changes nothing else

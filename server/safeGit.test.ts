@@ -96,6 +96,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/unitySlots.ts|run.cmd': "a worker's own batch command (unity-slot run)",
   'machine/unitySlots.ts|process.execPath': 'node',
   'machine/compileCache.ts|process.execPath': "node running one `fetch` of the compile cache server's /v1/health, never git (probeCacheServer, w7864)",
+  'machine/compileCache.ts|exe': "the pinned sccache program (`--start-server`, `--show-stats`), never git (runCapped, w7864)",
   'machine/ffuSlots.ts|process.execPath': 'node (the daemon runs `ffu-slot list --json`, w5912)',
   'machine/ffuSlots.ts|cmd': 'rustc -V, to find rustc for the native slot hook (findRustc, w6062)',
   'machine/ffuSlots.ts|rustc.cmd': 'rustc, building the native slot hook (ensureNativeSlotHooks, w6062)',

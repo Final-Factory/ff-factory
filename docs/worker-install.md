@@ -1120,9 +1120,12 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    cache folder `<root>/cache/sccache` (w7864, `server/agentSccache.ts`, pins in `server/sccachePin.ts`). Placed as step 8a places the
    uv and gh (a stage of this run's own, the pinned SHA-256, run once from the stage, a whole-folder stamp, a Windows label check,
    Medium: `sccache-0.20.1` is in `MEDIUM_TOOLS` and `SHARED_LOCK_TOOLS`), but on Mac and Linux too (musl builds on Linux). A failure prints
-   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. The daemon gives the CI runners
-   `FF_SCCACHE`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB` and `FF_COMPILE_CACHE_URL` once the stamp checks, and `ffu-slot take`
-   the sccache lines for a slot, read-only; daemon.json `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
+   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. The daemon writes `FF_SCCACHE`,
+   `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT` where the CI runners read their
+   environment once the stamp checks; a listener that is running has them from its next start (under the default `runnerEnvHeal`
+   `warn` no runner is restarted for them, `enforce` restarts an idle one once), and `ffu-slot take` starts a slot's sccache
+   server and adds its lines, read-only. `cache/sccache` is locked like the seeds: only the CI runners write it. daemon.json
+   `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

@@ -1,0 +1,188 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { isRoot as isWorkerRoot } from './runnerOwner.ts';
+
+/**
+ * The sccache server ports of the compile cache (w7864, machine/compileCache.ts): one server per CI runner and one per ffu slot,
+ * and a computer may run several FF Factory instances (BEAST runs three, each with its own daemon, worker root and slots), so a
+ * port must be one nobody else here has, and the same each time. Neither can come from a count: a runner's place in a list
+ * moves when another runner is added or goes (and each instance counts only its own), and slot N is slot N in every instance.
+ *
+ * So a port is allocated once, the lowest of POOL_BASE..POOL_BASE+POOL_SPAN-1 no entry holds, and written down in one JSON file
+ * every instance of the machine reads (portRegistryFile: inside the worker install, never the account's home, which is C: on
+ * Windows), under a lock; it is never renumbered, so a runner that is
+ * stopped keeps its port for when it starts again and a runner that goes does not move the others'. Only daemons allocate: a
+ * slot's port reaches `ffu-slot take` in the agent's environment (compileCache.ts FF_SCCACHE_SLOT_PORTS), since a sandboxed
+ * worker may not write the file or even read it.
+ *
+ * A key is the thing the port is for, spelled as the machine spells it: `runner:<the runner's folder>` (a folder is one
+ * runner's, whichever instance owns it) and `slot:<the instance's worker root>:slotN`.
+ *
+ * Never throws: whatever goes wrong (no lock within LOCK_WAIT_MS, an unwritable folder, a full pool) answers no port, and a
+ * build with no port for its server runs without the cache.
+ */
+
+export const POOL_BASE = 4300;
+export const POOL_SPAN = 700;
+const LOCK_WAIT_MS = 3000;
+const LOCK_STALE_MS = 15_000;
+
+export interface PortRegistry {
+  /** The port of `key`: the one it has, else a new one written down; undefined when none can be given. */
+  port(key: string): number | undefined;
+}
+
+/**
+ * The registry file: `cache/sccache-ports.json` of the outermost worker root above this instance's, so every instance of the
+ * machine (BEAST: F:\ffw, F:\ffw\ben-factory\worker, F:\ffw\math-factory\worker) reads one file, and a lone root has its own. An
+ * enclosing root is the parent's or, past an instance's container folder (`ben-factory`), the grandparent's; a folder is a
+ * worker root by machine/runnerOwner.ts's isRoot (a root.json or a daemon folder). `FF_SCCACHE_PORTS_FILE` names another place.
+ * Undefined with no worker root and no override: nothing to give a port from.
+ */
+export function portRegistryFile(workerRoot: string | undefined, d: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; isRoot?: (dir: string) => boolean } = {}): string | undefined {
+  const env = d.env ?? process.env;
+  if (env.FF_SCCACHE_PORTS_FILE) return env.FF_SCCACHE_PORTS_FILE;
+  if (!workerRoot) return undefined;
+  const p = (d.platform ?? process.platform) === 'win32' ? path.win32 : path.posix;
+  const isRoot = d.isRoot ?? isWorkerRoot;
+  let top = p.resolve(workerRoot);
+  for (;;) {
+    const up = p.dirname(top);
+    const up2 = p.dirname(up);
+    const outer = up !== top && isRoot(up) ? up : up2 !== up && isRoot(up2) ? up2 : undefined;
+    if (!outer) break;
+    top = outer;
+  }
+  return p.join(top, 'cache', 'sccache-ports.json');
+}
+
+const spell = (p: string, platform: NodeJS.Platform) => {
+  const k = p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
+  return platform === 'win32' ? k.toLowerCase() : k;
+};
+export const runnerPortKey = (runnerRoot: string, platform: NodeJS.Platform = process.platform) => `runner:${spell(runnerRoot, platform)}`;
+export const slotPortKey = (workerRoot: string, slot: string, platform: NodeJS.Platform = process.platform) => `slot:${spell(workerRoot, platform)}:${slot}`;
+
+export interface PortRegistryDeps {
+  now?: () => number;
+  /** Waits (synchronously) this long; tests give a no-op or a counter. */
+  sleep?: (ms: number) => void;
+  lockWaitMs?: number;
+  lockStaleMs?: number;
+}
+
+const sleepSync = (ms: number) => {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // no wait: the caller's loop just spins until its deadline
+  }
+};
+
+/** What a file holds: `{ ports: { key: port } }`, only entries that are a whole port of the pool, the first holder of a port keeping it. */
+function readPorts(file: string): { ports: Map<string, number>; bad: boolean } {
+  const ports = new Map<string, number>();
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return { ports, bad: (e as NodeJS.ErrnoException).code !== 'ENOENT' };
+  }
+  try {
+    const j = JSON.parse(text.replace(/^﻿/, '')) as { ports?: unknown };
+    const o = j && typeof j === 'object' && j.ports && typeof j.ports === 'object' && !Array.isArray(j.ports) ? (j.ports as Record<string, unknown>) : undefined;
+    if (!o) return { ports, bad: true };
+    const held = new Set<number>();
+    for (const [k, v] of Object.entries(o)) {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < POOL_BASE || v >= POOL_BASE + POOL_SPAN || held.has(v)) continue;
+      held.add(v);
+      ports.set(k, v);
+    }
+    return { ports, bad: false };
+  } catch {
+    return { ports, bad: true };
+  }
+}
+
+/**
+ * The registry in `file`. A key it has is answered from the file at once; a new key takes the lock (a `<file>.lock` made
+ * exclusively; one older than lockStaleMs is a dead process's and is taken over), reads again, picks the lowest port nobody has
+ * and writes the file whole under another name and a rename, so a reader never sees half of it. A file that cannot be read as
+ * a registry is put aside (`<file>.bad-<time>`) and a new one begun: its ports were never trusted.
+ */
+export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegistry {
+  const now = d.now ?? Date.now;
+  const sleep = d.sleep ?? sleepSync;
+  const lock = `${file}.lock`;
+
+  const locked = <T>(f: () => T): T | undefined => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
+    for (;;) {
+      try {
+        fs.closeSync(fs.openSync(lock, 'wx'));
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
+        try {
+          if (now() - fs.statSync(lock).mtimeMs > (d.lockStaleMs ?? LOCK_STALE_MS)) fs.rmSync(lock, { force: true });
+        } catch {
+          // gone already: the next try makes it
+        }
+        if (now() >= until) return undefined;
+        sleep(15);
+      }
+    }
+    try {
+      return f();
+    } finally {
+      try {
+        fs.rmSync(lock, { force: true });
+      } catch {
+        // a stale lock is taken over after lockStaleMs
+      }
+    }
+  };
+
+  return {
+    port(key) {
+      try {
+        const had = readPorts(file).ports.get(key);
+        if (had !== undefined) return had;
+        return locked(() => {
+          const cur = readPorts(file);
+          const again = cur.ports.get(key);
+          if (again !== undefined) return again;
+          if (cur.bad) {
+            try {
+              fs.renameSync(file, `${file}.bad-${now()}`);
+            } catch {
+              // nothing to put aside
+            }
+          }
+          const held = new Set(cur.ports.values());
+          let port: number | undefined;
+          for (let p = POOL_BASE; p < POOL_BASE + POOL_SPAN; p++) {
+            if (!held.has(p)) {
+              port = p;
+              break;
+            }
+          }
+          if (port === undefined) return undefined;
+          cur.ports.set(key, port);
+          const tmp = `${file}.tmp-${process.pid}-${now()}`;
+          try {
+            fs.writeFileSync(tmp, `${JSON.stringify({ ports: Object.fromEntries(cur.ports) }, null, 1)}\n`, { flag: 'wx' });
+            fs.renameSync(tmp, file);
+          } catch (e) {
+            fs.rmSync(tmp, { force: true });
+            throw e;
+          }
+          return port;
+        });
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}

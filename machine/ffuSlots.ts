@@ -207,9 +207,9 @@ export interface FfuSlotDeps {
   rust?: { bin?: string; why?: string; home?: string; before?: string };
   /**
    * w7864: the compile cache this agent's environment names (FF_SCCACHE, FF_COMPILE_CACHE_*, put there by the daemon;
-   * machine/compileCache.ts): `take` adds its RUSTC_WRAPPER lines. The rest is for tests: another health probe, folder and program check, platform.
+   * machine/compileCache.ts): `take` starts the slot's sccache server and adds its RUSTC_WRAPPER lines once it is up. The rest is for tests: another health probe, folder and program check, server start, platform.
    */
-  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; platform?: NodeJS.Platform };
+  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; start?: (exe: string, env: Record<string, string>) => boolean; platform?: NodeJS.Platform };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
   hooks?: string;
   /** Read cleanup-facts.json again (`take --wait` polls with it); absent: the facts stay as given. */
@@ -332,6 +332,7 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string): stri
     ...(c.probe ? { probe: c.probe } : {}),
     ...(c.dirOk ? { dirOk: c.dirOk } : {}),
     ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}),
+    ...(c.start ? { start: c.start } : {}),
     say: d.say,
   });
 }

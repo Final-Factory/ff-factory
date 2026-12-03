@@ -6,9 +6,12 @@
  *
  * Locked: the seeds of the cloned tool caches (machine/slotCaches.ts SLOT_CACHE_TOOLS, checked equal by its test), `players`
  * (the broker installs, the daemon launches) and `seed` (the Library seed, written by `worker.ts install`). In `tools`, the
- * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python, rust and (w7864) sccache-<version>. The last five are
- * placed in `tools` on Windows only; on Mac and Linux they are paths that do not exist, which neither fence minds (Seatbelt
- * matches paths, and Landlock only skips the names it is given). Workers still write
+ * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python, rust and (w7864)
+ * sccache-<version>. uv, gh, python and rust are placed in `tools` on Windows only; on Mac and Linux they are paths that do not
+ * exist, which neither fence minds (Seatbelt matches paths, and Landlock only skips the names it is given); the sccache is
+ * placed on every OS. Also locked (w7864): `cache/sccache`, the compile cache's disk level, which only the CI runners (and
+ * `worker.ts tools`) write: a sandbox worker's slot reads it (READ_ONLY sccache) and no worker can poison what the next main
+ * build takes as a hit. It is a locked folder of its own and no seed (nothing is cloned from it). Workers still write
  * cache/slots, cache/uv-tools, cache/uv-bin, cache/xdg and the other tools children; cache/cargo is a seed (w5616), each slot's
  * CARGO_HOME its own clone.
  *
@@ -23,6 +26,8 @@ import { isLink } from '../server/fsLink.ts';
 
 /** The seeds of the cloned caches, under `<root>/cache` ('/'-separated). */
 export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright', 'cargo'] as const;
+/** w7864: the locked folders of `cache` that are no seed: written by the CI runners alone, read by the slots (sccache's disk level). */
+export const SHARED_LOCK_CACHE_DIRS = ['sccache'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
 export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1'] as const;
 /**
@@ -30,11 +35,11 @@ export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'pytho
  * rest; slotCaches.ts slotCacheDir). On Windows `cache` turns Medium, so a missing one could no longer be made by a worker:
  * the daemon makes them before it labels.
  */
-export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'asset-store', 'determinism-audit', 'xdg', 'sccache'] as const;
+export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'asset-store', 'determinism-audit', 'xdg'] as const;
 
 /** The locked paths relative to the root, '/'-separated. `withTools`: and the tools children (Windows keeps those already). */
 export function sharedLockRel(withTools = true): string[] {
-  return [...SHARED_SEED_DIRS.map((d) => `cache/${d}`), 'players', 'seed', ...(withTools ? SHARED_LOCK_TOOLS.map((t) => `tools/${t}`) : [])];
+  return [...SHARED_SEED_DIRS.map((d) => `cache/${d}`), ...SHARED_LOCK_CACHE_DIRS.map((d) => `cache/${d}`), 'players', 'seed', ...(withTools ? SHARED_LOCK_TOOLS.map((t) => `tools/${t}`) : [])];
 }
 
 /** The locked paths, absolute. */

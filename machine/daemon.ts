@@ -144,7 +144,8 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { compileCacheEnv, withRunnerPort } from './compileCache.ts';
+import { compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
+import { portRegistry, portRegistryFile, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateStore } from './runnerMove.ts';
@@ -950,6 +951,8 @@ export class Daemon {
   readonly runnerUnits: RunnerUnits;
   /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
   private compileEnv: () => [string, string][] = () => [];
+  /** w7864: the machine-wide registry of the compile cache's sccache server ports (machine/compileCachePorts.ts); a daemon of a test has none. */
+  private compilePorts: PortRegistry = { port: () => undefined };
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
   /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
@@ -1349,7 +1352,7 @@ export class Daemon {
     // sees the machine's processes; a test hands it deps.
     const real = !makeSession && !poolDeps && !testRun;
     if (real && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
-      this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(),  log: (line) => log(line) }));
+      this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
     }
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
@@ -1593,6 +1596,9 @@ export class Daemon {
     // w7864: the compile cache's FF_* pairs, daemon.json's compileCache read live (machine/compileCache.ts); empty until sccache is placed
     const compileEnv = compileCacheEnvSource(cfg, real, log);
     this.compileEnv = compileEnv;
+    const portsFile = real ? portRegistryFile(cfg.root) : undefined;
+    if (portsFile) this.compilePorts = portRegistry(portsFile);
+    const compilePorts = this.compilePorts;
     this.runnerUnits = new RunnerUnits({
       units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
@@ -1614,7 +1620,7 @@ export class Daemon {
       },
       startedTmpdir: (pid) => procEnvValue(pid, 'TMPDIR'),
       startedDiag: (pid) => procEnvValue(pid, 'DOTNET_EnableDiagnostics'),
-      compileEnv: (root, roots) => (real && process.platform === 'linux' ? withRunnerPort(compileEnv(), root, roots, 'linux') : []),
+      compileEnv: (root) => (real && process.platform === 'linux' ? withRunnerPort(compileEnv(), root, compilePorts, 'linux') : []),
       startedEnv: (pid, key) => procEnvValue(pid, key),
       opsRunner: (root) => real && isOpsRunner(root),
       healMode: () => runnerEnvHealMode(cfg),
@@ -1661,7 +1667,7 @@ export class Daemon {
           return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
         opsRunner: (root) => isOpsRunner(root),
-        extraEnv: (r, all) => withRunnerPort(compileEnv(), r.root, all.map((x) => x.root), envPlatform),
+        extraEnv: (r) => withRunnerPort(compileEnv(), r.root, compilePorts, envPlatform),
         owns: (root) => owners.mine(root, 'runner env'),
         healMode: () => runnerEnvHealMode(cfg),
         // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
@@ -4140,7 +4146,13 @@ export class Daemon {
     else if (this.cfg.root) env.FF_PINNED_RUST_WHY = this.pinnedRustWhy;
     // w7864: and where the compile cache is (FF_SCCACHE, FF_COMPILE_CACHE_DIR, _GB, _URL), which `ffu-slot take` reads to add
     // its RUSTC_WRAPPER lines. Nothing while the sccache is not placed or the cache is off.
-    for (const [k, v] of this.compileEnv()) if (v) env[k] = v;
+    const cc = this.compileEnv().filter(([, v]) => v);
+    for (const [k, v] of cc) env[k] = v;
+    // and the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot read it
+    if (this.cfg.root && cc.some(([k]) => k === 'FF_SCCACHE')) {
+      const ports = slotPortsText(this.cfg.root, Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => i + 1), this.compilePorts);
+      if (ports) env.FF_SCCACHE_SLOT_PORTS = ports;
+    }
     // w7004: on Mac and Linux, the installer's pinned node's bin (pinnedNodeDecision), so `node` and `npm` are 24.22.1 there too.
     const posixNode = this.pinnedNodeDecision();
     // w7462: and the pinned claude's folder (pinnedClaudeDir), so a plain `claude` in their shells (plugin scripts, `claude

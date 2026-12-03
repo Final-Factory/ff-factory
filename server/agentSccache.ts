@@ -13,7 +13,8 @@ import type { PinnedTarget } from './uvGhPin.ts';
  * labels read and never set), but on every OS: the one archive reader is tar (bsdtar on Windows reads the zip), and the pin is
  * the only thing that differs. `worker.ts tools` puts it there at install and update; only the daemon and `worker.ts tools`
  * write it (MEDIUM_TOOLS in machine/lowIntegrity.ts), so a Low worker reads and runs it and cannot swap what Medium runners run.
- * Also makes `<root>/cache/sccache`, the local disk level, which workers write.
+ * Also makes `<root>/cache/sccache`, the local disk level, which only the CI runners write (a locked folder under the shared
+ * lock: machine/sharedLockPaths.ts SHARED_LOCK_CACHE_DIRS; the slots' sccache is READ_ONLY).
  *
  * Nothing waits on it (lothsahn's lockout rule): a failure only says WARNING and returns undefined, and a machine without it
  * builds as before, with no compile cache. The daemon and `ffu-slot take` use the copy only once its stamp checks

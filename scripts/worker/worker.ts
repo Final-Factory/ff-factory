@@ -3599,7 +3599,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   // w7864: the pinned sccache (server/agentSccache.ts, every OS) and its local cache folder, for the ffu builds' shared compile cache; a WARNING when it cannot be placed, and builds run without the cache.
   const scc = await ensureAgentSccache(l.root, { exec, say, platform: process.platform });
   if (owner) {
-    // The folder only (never /T: its files are the runners' and workers', up to the cache's cap).
+    // The folder only (never /T: its files are the CI runners', up to the cache's cap).
     const own = [...(scc?.status === 'installed' ? [scc.dir] : [])];
     await giveTo(owner, own).catch((e) => say(`WARNING: could not give ${own.join(', ')} to ${owner}: ${(e as Error).message}`));
     await giveTo(owner, [sccacheCacheDir(l.root)], false).catch((e) => say(`WARNING: could not give ${sccacheCacheDir(l.root)} to ${owner}: ${(e as Error).message}`));

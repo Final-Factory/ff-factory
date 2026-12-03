@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
+import { runnerPortKey, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 
 /**
  * The shared Rust compile cache of the ffu builds (w7864, docs/ffu-sandboxes.md "The compile cache"): sccache with a local
@@ -21,15 +22,18 @@ export const COMPILE_CACHE_DEFAULT_GB = 10;
 export const COMPILE_CACHE_ENV = ['FF_SCCACHE', 'FF_COMPILE_CACHE_DIR', 'FF_COMPILE_CACHE_GB', 'FF_COMPILE_CACHE_URL'] as const;
 /** What `take` says to sccache's key prefix: one per repository, so two repositories never share or overwrite a key. */
 export const COMPILE_CACHE_KEY_PREFIX = 'Final-Factory_ffu';
+// Ports (machine/compileCachePorts.ts): a CI runner's sccache server port is FF_SCCACHE_PORT and a slot's is its entry of
+// FF_SCCACHE_SLOT_PORTS, both allocated once from a machine-wide registry, so no two runners or slots of the computer, whichever
+// FF Factory instance they belong to, share one, and none moves when a runner comes or goes.
 /**
- * A slot's sccache server listens on this + the slot's number: one server per slot, never one shared by two builds. The CI
- * runners' servers are below it (RUNNER_PORT_BASE .. +RUNNER_PORT_SPAN), so no runner and no slot on a machine share a port.
+ * What a slot's sccache says its disk cache may hold. A READ_ONLY server never evicts, but one whose cap is below the folder's
+ * size tries to make room at its start and panics when it cannot delete (sccache's lru_mod.rs make_space), and the folder is
+ * the runners', written by others up to their own cap and not deletable here. So the slot's cap is far above anything that
+ * folder can reach (daemon.json's gb is at most 100000): 1000000G, measured to start and hit on a folder it cannot write.
  */
-export const COMPILE_CACHE_PORT_BASE = 4600;
-/** A CI runner's sccache server port is this + the runner's place among the machine's runners (FF_SCCACHE_PORT). */
-export const RUNNER_PORT_BASE = 4300;
-/** How many runners get a port of their own (4300..4399); the 101st and later get none and share nothing. */
-export const RUNNER_PORT_SPAN = 100;
+export const SLOT_CACHE_SIZE = '1000000G';
+/** `take` gives the server this long to start (and, when a server answers already, this long to answer): the whole take stays quick whatever is on the port. */
+export const COMPILE_CACHE_START_MS = 4000;
 /** `take` waits this long for the server's /v1/health, once: a slot never waits on a cache that is not there. */
 export const COMPILE_CACHE_PROBE_MS = 1000;
 
@@ -88,32 +92,23 @@ export function compileCacheEnv(
   return [['FF_SCCACHE', l.exe], ['FF_COMPILE_CACHE_DIR', l.cache], ['FF_COMPILE_CACHE_GB', String(s.gb)], ['FF_COMPILE_CACHE_URL', s.url ?? '']];
 }
 
-const rootKey = (r: string, platform: NodeJS.Platform) => {
-  const k = r.replace(/\\/g, '/').replace(/\/+$/, '');
-  return platform === 'win32' ? k.toLowerCase() : k;
-};
-
 /**
- * The sccache server port of the runner at `root` among the machine's runners `roots`: RUNNER_PORT_BASE + its place in their
- * sorted list, so two runners on one machine never share one, and it follows no name's spelling. A runner added or removed
- * moves the ports after it, which reaches a running listener as any other changed value does (an idle heal). undefined: not
- * among them, or past RUNNER_PORT_SPAN.
+ * compileCacheEnv's pairs plus this runner's FF_SCCACHE_PORT (empty when the pairs are the cleared ones of `off`, or no port
+ * could be given); no pairs, no port. The port is the runner folder's entry of the machine's registry, allocated on first use.
  */
-export function runnerSccachePort(root: string, roots: readonly string[], platform: NodeJS.Platform = process.platform): number | undefined {
-  const all = [...new Set(roots.map((r) => rootKey(r, platform)))].sort();
-  const i = all.indexOf(rootKey(root, platform));
-  return i < 0 || i >= RUNNER_PORT_SPAN ? undefined : RUNNER_PORT_BASE + i;
-}
-
-/**
- * compileCacheEnv's pairs plus this runner's FF_SCCACHE_PORT (empty when the pairs are the cleared ones of `off`, or the runner
- * has no port); no pairs, no port.
- */
-export function withRunnerPort(pairs: [string, string][], root: string, roots: readonly string[], platform: NodeJS.Platform = process.platform): [string, string][] {
+export function withRunnerPort(pairs: [string, string][], root: string, ports: PortRegistry, platform: NodeJS.Platform = process.platform): [string, string][] {
   if (!pairs.length) return pairs;
   const on = pairs.some(([k, v]) => k === 'FF_SCCACHE' && v);
-  const port = on ? runnerSccachePort(root, roots, platform) : undefined;
+  const port = on ? ports.port(runnerPortKey(root, platform)) : undefined;
   return [...pairs, ['FF_SCCACHE_PORT', port === undefined ? '' : String(port)]];
+}
+
+/** The slots' ports as the agents' environment carries them (FF_SCCACHE_SLOT_PORTS): `1:4701,2:4702`, a slot without one left out. */
+export function slotPortsText(workerRoot: string, ids: readonly number[], ports: PortRegistry, platform: NodeJS.Platform = process.platform): string {
+  return ids.flatMap((n) => {
+    const p = ports.port(slotPortKey(workerRoot, `slot${n}`, platform));
+    return p === undefined ? [] : [`${n}:${p}`];
+  }).join(',');
 }
 
 /** What a process was given of it (FF_SCCACHE, FF_COMPILE_CACHE_*): empty or absent names are unset. */
@@ -122,15 +117,23 @@ export interface SlotCacheEnv {
   dir?: string;
   gb?: number;
   url?: string;
+  /** The slots' server ports by slot number (FF_SCCACHE_SLOT_PORTS). */
+  ports?: Record<string, number>;
 }
 
 export function slotCacheEnv(env: NodeJS.ProcessEnv): SlotCacheEnv {
   const gb = Number(env.FF_COMPILE_CACHE_GB);
+  const slotPorts: Record<string, number> = {};
+  for (const m of (env.FF_SCCACHE_SLOT_PORTS ?? '').matchAll(/(?:^|,)\s*(\d+):(\d+)\s*(?=,|$)/g)) {
+    const port = Number(m[2]);
+    if (port >= 1 && port <= 65535) slotPorts[m[1]!] = port;
+  }
   return {
     ...(env.FF_SCCACHE ? { sccache: env.FF_SCCACHE } : {}),
     ...(env.FF_COMPILE_CACHE_DIR ? { dir: env.FF_COMPILE_CACHE_DIR } : {}),
     ...(Number.isFinite(gb) && gb >= 1 ? { gb: Math.floor(gb) } : {}),
     ...(env.FF_COMPILE_CACHE_URL ? { url: env.FF_COMPILE_CACHE_URL } : {}),
+    ...(Object.keys(slotPorts).length ? { ports: slotPorts } : {}),
   };
 }
 
@@ -156,17 +159,18 @@ export const readableDir = (dir: string): boolean => {
 };
 
 export interface CompileCacheLinesInput {
-  /** The slot's id (`slot3`): its number is the port's. */
+  /** The slot's id (`slot3`): its number picks its port among env.ports. */
   slot: string;
   /** The slot's checkout, and the CARGO_HOME it builds with, as written in the other exports ('/'-separated). */
   checkout: string;
   cargoHome?: string;
   platform: NodeJS.Platform;
   env: SlotCacheEnv;
-  /** Tests: another probe, folder check and the program check. */
+  /** Tests: another probe, folder check, program check and server start. */
   probe?: (url: string) => boolean;
   dirOk?: (dir: string) => boolean;
   sccacheOk?: (exe: string) => boolean;
+  start?: (exe: string, env: Record<string, string>) => boolean;
   say: (s: string) => void;
 }
 
@@ -174,14 +178,42 @@ const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const fwd = (p: string) => p.replace(/\\/g, '/');
 
 /**
+ * A hard cap on one run of the sccache program: killed (not asked) at `ms`, no pipe held open for the server it leaves
+ * running (`ignore`), so a server that never answers costs the cap and no more.
+ */
+function runCapped(exe: string, args: string[], env: Record<string, string>, ms: number): boolean {
+  try {
+    const r = spawnSync(exe, args, { env: { ...process.env, ...env }, timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: 'ignore' });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether an sccache server this slot can use is up on its port, starting it with the slot's environment when none is: the
+ * start (exit 0), else, when the port is taken ("Address in use": the slot's own server from an earlier take, or something
+ * else), a stats request that the server there answers. The start within COMPILE_CACHE_START_MS, the request within 2 s; a
+ * listener that never answers is waited on for that long, then killed and said no to. Never throws.
+ */
+export function startSccacheServer(exe: string, env: Record<string, string>, ms = COMPILE_CACHE_START_MS): boolean {
+  return runCapped(exe, ['--start-server'], env, ms) || runCapped(exe, ['--show-stats'], env, Math.min(ms, 2000));
+}
+
+/**
  * The `export` lines `ffu-slot take` adds so a slot's cargo builds go through the compile cache, READ_ONLY on both levels
  * ("Only CI builds of merged main may write; everything else only reads"): nothing when the sccache is not installed or the cache
- * is off (the environment says neither), and nothing, with one warning line, when the local folder is missing or unreadable (a
- * wrapper that cannot open its cache would fail the build). The remote level is added only when the server answers its health
- * check, one try within a second; a server that is not there leaves the slot on the local level alone, as before.
+ * is off (the environment says neither), and nothing, with one warning line, when the local folder is missing or unreadable, the
+ * slot has no port, or no server can be had on it (a wrapper that cannot reach its server or open its cache would fail or hang
+ * the build: a build with no RUSTC_WRAPPER is just a plain build). The server is started here, with the lines' environment, so
+ * RUSTC_WRAPPER is printed only when one is up. The remote level is added only when its server answers its health check, one
+ * try within a second; a server that is not there leaves the slot on the local level alone, as before.
+ *
+ * SCCACHE_ALLOW_INCREMENTAL=1: the slot's lines set CARGO_INCREMENTAL=0, but the docs tell a worker to export 1 for a quick
+ * edit loop, and sccache then refuses every compile (exit 1) unless it is told it may carry on with the non-incremental parts.
  */
 export function compileCacheLines(i: CompileCacheLinesInput): string[] {
-  const { sccache, dir, gb, url } = i.env;
+  const { sccache, dir, url } = i.env;
   if (!sccache || !dir) return [];
   const n = /^slot(\d+)$/.exec(i.slot)?.[1];
   if (n === undefined) return [];
@@ -193,27 +225,36 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     i.say(`ffu-slot: WARNING: the compile cache folder ${fwd(dir)} is missing or not readable: this build runs without the compile cache\n`);
     return [];
   }
+  const port = i.env.ports?.[String(Number(n))];
+  if (port === undefined) {
+    i.say(`ffu-slot: WARNING: ${i.slot} has no compile cache server port (the daemon gives them to the agents it starts): this build runs without the compile cache\n`);
+    return [];
+  }
   const sep = i.platform === 'win32' ? ';' : ':';
-  const lines = [
-    `export RUSTC_WRAPPER=${shq(fwd(sccache))}`,
-    `export SCCACHE_DIR=${shq(fwd(dir))}`,
-    `export SCCACHE_CACHE_SIZE=${shq(`${gb ?? COMPILE_CACHE_DEFAULT_GB}G`)}`,
-    'export SCCACHE_LOCAL_RW_MODE=READ_ONLY',
-    `export SCCACHE_BASEDIRS=${shq([i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep))}`,
-    `export SCCACHE_SERVER_PORT=${COMPILE_CACHE_PORT_BASE + Number(n)}`,
-    'export SCCACHE_IDLE_TIMEOUT=600',
+  const pairs: [string, string][] = [
+    ['SCCACHE_DIR', fwd(dir)],
+    ['SCCACHE_CACHE_SIZE', SLOT_CACHE_SIZE],
+    ['SCCACHE_LOCAL_RW_MODE', 'READ_ONLY'],
+    ['SCCACHE_BASEDIRS', [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep)],
+    ['SCCACHE_SERVER_PORT', String(port)],
+    ['SCCACHE_IDLE_TIMEOUT', '600'],
+    ['SCCACHE_ALLOW_INCREMENTAL', '1'],
   ];
   if (url) {
     if ((i.probe ?? probeCacheServer)(url)) {
-      lines.push(
-        'export SCCACHE_MULTILEVEL_CHAIN=disk,webdav',
-        `export SCCACHE_WEBDAV_ENDPOINT=${shq(`${url.replace(/\/+$/, '')}/cache/`)}`,
-        'export SCCACHE_WEBDAV_RW_MODE=READ_ONLY',
-        `export SCCACHE_WEBDAV_KEY_PREFIX=${COMPILE_CACHE_KEY_PREFIX}`,
-        'export SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true',
-        'export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore',
+      pairs.push(
+        ['SCCACHE_MULTILEVEL_CHAIN', 'disk,webdav'],
+        ['SCCACHE_WEBDAV_ENDPOINT', `${url.replace(/\/+$/, '')}/cache/`],
+        ['SCCACHE_WEBDAV_RW_MODE', 'READ_ONLY'],
+        ['SCCACHE_WEBDAV_KEY_PREFIX', COMPILE_CACHE_KEY_PREFIX],
+        ['SCCACHE_WEBDAV_DISABLE_CREATE_DIR', 'true'],
+        ['SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY', 'ignore'],
       );
     } else i.say(`ffu-slot: the compile cache server ${url} did not answer: this build uses the local compile cache only\n`);
   }
-  return lines;
+  if (!(i.start ?? startSccacheServer)(sccache, Object.fromEntries(pairs))) {
+    i.say(`ffu-slot: WARNING: no sccache server could be had on port ${port} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);
+    return [];
+  }
+  return [`export RUSTC_WRAPPER=${shq(fwd(sccache))}`, ...pairs.map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`)];
 }
