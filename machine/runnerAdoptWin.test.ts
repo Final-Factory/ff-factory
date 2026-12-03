@@ -75,13 +75,14 @@ const NO_REPLACE_BLOCK = [
 
 /**
  * The step install-ffu-runner.ps1 (ffu 525cda6c, lines 223-239) runs on its task after creating it, word for word but for
- * the first lines (its $priority and $logonTask as the adopt profile sets them) and its comments: the task the daemon's
- * clean-up reads is the one after this step (w7876).
+ * the first lines (the installer's parameters, set as the lothlaptop adopt profile passes them: priority 7, a logon task),
+ * its comments and the last line (the test's own marker): the task the daemon's clean-up reads is the one after this
+ * step (w7876).
  */
 const SETTINGS_BLOCK = [
   'param([string]$task)',
   "$ErrorActionPreference = 'Stop'",
-  '$priority = 4',
+  '$priority = 7',
   '$logonTask = $true',
   '$t = Get-ScheduledTask -TaskName $task',
   '$t.Settings.Priority = [int]$priority',
@@ -156,7 +157,7 @@ test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of t
   const after = await xml();
   console.log(`task after the settings step: ${after.replace(/\s+/g, ' ').slice(0, 1500)}`);
   assert.match(after, /<LogonTrigger>/);
-  assert.match(after, /<Priority>4<\/Priority>/);
+  assert.match(after, /<Priority>7<\/Priority>/);
   assert.ok(namesFolder(after, dir), after.slice(0, 2000));
   // a hand install (no switch) still replaces a task of that name
   execFileSync(schtasks, ['/create', '/f', '/tn', name, '/sc', 'once', '/st', '23:59', '/tr', 'cmd.exe /c echo person-made'], { stdio: 'pipe' });

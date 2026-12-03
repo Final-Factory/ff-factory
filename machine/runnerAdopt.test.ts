@@ -13,6 +13,7 @@ import {
   ADOPT_SCRIPT,
   RunnerAdopt,
   installerTail,
+  plainRoot,
   adoptBaseEnv,
   adoptModulePath,
   cscOffThread,
@@ -256,7 +257,9 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck' | 
   /** schtasks /delete answers this exit code instead of 0 (w7876). */
   deleteCode?: number;
   /** After a failed /delete, the next listing: 'none' (no rows, which is no answer), 'gone', or the task still there (default). */
-  listAfterDelete?: 'none' | 'gone';
+  listAfterDelete?: 'none' | 'gone' | 'partial';
+  /** After the installer ran, listings exit 1 with rows that miss the task, as a listing cut off part way would (w7876). */
+  listAfterScript?: 'partial';
   /** More listener folders for the census (listeningIn's are in it too); 'throw' when the processes cannot be read. */
   roots?: string[] | 'throw';
   /** listening() throws from this look on (0-based), as a census error after the task started. */
@@ -324,6 +327,8 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
         if (o.taskList) return o.taskList;
         if (deleteFailed && o.listAfterDelete === 'none') return { code: 0, out: '' };
         if (deleteFailed && o.listAfterDelete === 'gone') return { code: 0, out: TASKS };
+        if (deleteFailed && o.listAfterDelete === 'partial') return { code: 1, out: TASKS };
+        if (made && o.listAfterScript === 'partial') return { code: 1, out: TASKS };
         // the installer makes the task: from its run on it is listed, unless it failed before (taskMadeByScript false)
         const there = o.taskThere || (o.taskAppearsAt !== undefined && lists >= o.taskAppearsAt) || (made && o.taskMadeByScript !== false);
         lists++;
@@ -642,6 +647,9 @@ test('the undo deletes only a task that is there and names the target, before th
       text: /the clean-up left its task \S+ \(schtasks \/delete exit 1, and the tasks could not be listed again\): remove it by hand before asking again \(a task only if its action names \S+, since it may be a person's; a new ask is refused while a task \S+ is there\); the registration stays in \S+$/,
     },
     { o: { scriptCode: 1, deleteCode: 1 }, del: true, text: /the clean-up left its task \S+ \(schtasks \/delete exit 1\): remove it by hand before asking again \(a task only if/ },
+    // a listing with rows that exits non-zero is no answer either: neither after the delete nor before it (w7876)
+    { o: { scriptCode: 1, deleteCode: 1, listAfterDelete: 'partial' }, del: true, text: /the clean-up left its task \S+ \(schtasks \/delete exit 1, and the tasks could not be listed again\): remove it by hand/ },
+    { o: { scriptCode: 1, listAfterScript: 'partial' }, del: false, text: /the clean-up left perhaps a task \S+ \(the tasks could not be listed, schtasks exit 1\): remove it by hand before asking again \(a task only if its action names \S+, since it may be a person's; a new ask is refused while a task \S+ is there\); the registration stays in \S+$/ },
     { o: { scriptCode: 1, deleteCode: 1, listAfterDelete: 'gone' }, del: true, text: /was removed and its task deleted, and the registration stays in \S+, so it can be asked again$/ },
     { o: { scriptCode: 1, taskFolder: 'X' }, del: false, text: /not this install's/ },
     // w7772: a person made the task after the last listing; the installer (FFU_RUNNER_NO_REPLACE_TASK) kept it and stopped
@@ -762,6 +770,13 @@ test('w7876: a worker root with a "." or ".." part or a doubled separator is ref
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('w7876: plainRoot on Windows paths: drive roots, UNC paths, a trailing separator; not ".", ".." or a doubled separator', () => {
+  for (const ok of ['V:\\ffw', 'F:\\ffw', 'v:\\FFW', 'V:\\ffw\\', 'V:\\ffw\\\\', 'V:/ffw/', 'V:\\', '\\\\srv\\share', '\\\\srv\\share\\ffw', 'D:\\work\\ffw'])
+    assert.equal(plainRoot(ok, path.win32), true, ok);
+  for (const odd of ['V:\\a\\..\\ffw', 'V:\\.\\ffw', 'V:\\ffw\\.', 'V:\\ffw\\x\\..', 'V:\\\\ffw', 'V:\\a\\\\ffw', '\\\\srv\\share\\\\ffw', 'V:'])
+    assert.equal(plainRoot(odd, path.win32), false, odd);
 });
 
 test('w7705 F3: a second listing that is no answer stops the installer too (fails closed)', async () => {

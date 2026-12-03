@@ -571,6 +571,17 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
 }
 
 /**
+ * Whether a worker root is a plain path: no "." or ".." part and no doubled separator, a trailing separator allowed. The
+ * installer builds its folder with Join-Path, which keeps those parts, and the task's action names that folder; the
+ * daemon's target is normalised, so with such a root this install's own task would not read as its own (w7876).
+ * `p` is the path module the root is read with (path.win32 on the machines that adopt).
+ */
+export function plainRoot(root: string, p: { normalize(x: string): string } = path): boolean {
+  const plain = (x: string) => x.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  return plain(p.normalize(root)) === plain(root);
+}
+
+/**
  * Whether a task's XML definition holds the installer's action for `dir`: `cd /d "<dir>" && run.cmd`, its quotes kept or
  * dropped (Windows PowerShell 5.1 drops them, w7772), any case and slash, at the end of an <Arguments> element. Only that
  * action: a folder that merely starts with `dir` ("<dir> - Copy", "<dir> old", "<dir>-old"), the same text in a
@@ -727,10 +738,7 @@ export class RunnerAdopt {
     if (!ADOPT_NAME.test(name)) return refuse(`${name} is not an ffu runner's name`);
     const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
     if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
-    // The installer builds its folder with Join-Path, which keeps a "." or ".." part or a doubled separator, and the task's
-    // action names that; the target here is normalised, so this install's own task would not read as its own (w7876).
-    const plainPath = (p: string) => p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-    if (plainPath(path.normalize(d.root)) !== plainPath(d.root))
+    if (!plainRoot(d.root))
       return refuse(`the worker root ${d.root} is not a plain path (a "." or ".." part, or a doubled separator), so this install's scheduled task could not be told from another's; set the root as a plain path first`);
     const home = path.join(d.root, 'ffu-runners');
     const target = path.join(home, name);
@@ -857,9 +865,11 @@ export class RunnerAdopt {
         // The installer makes the task late (after the toolchain), so a failed one often made none; and a task of this name
         // that is not this install's (made by hand meanwhile) is never deleted: only one whose action names the target.
         try {
-          const t = taskListed((await d.task('list', name)).out, name);
-          if (!t.listed) {
-            left.push(`perhaps a task ${name} (the tasks could not be listed)`);
+          // a listing answers only with exit 0 and task rows in it (w7876)
+          const l = await d.task('list', name);
+          const t = taskListed(l.out, name);
+          if (l.code !== 0 || !t.listed) {
+            left.push(`perhaps a task ${name} (the tasks could not be listed, schtasks exit ${l.code})`);
             unsure = true;
           } else if (t.there) {
             const xml = await d.task('xml', name);
@@ -873,11 +883,13 @@ export class RunnerAdopt {
               const del = await d.task('delete', name);
               if (del.code === 0) deleted = true;
               else {
-                // deleted only if a listing that answered shows it gone: a listing with no rows is no answer (w7876)
-                const t3 = taskListed((await d.task('list', name)).out, name);
-                if (t3.listed && !t3.there) deleted = true;
+                // deleted only if a listing that answered (exit 0, with task rows) shows it gone (w7876)
+                const l3 = await d.task('list', name);
+                const t3 = taskListed(l3.out, name);
+                const answered = l3.code === 0 && t3.listed;
+                if (answered && !t3.there) deleted = true;
                 else {
-                  left.push(`its task ${name} (schtasks /delete exit ${del.code}${t3.listed ? '' : ', and the tasks could not be listed again'})`);
+                  left.push(`its task ${name} (schtasks /delete exit ${del.code}${answered ? '' : ', and the tasks could not be listed again'})`);
                   unsure = true;
                 }
               }
