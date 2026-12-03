@@ -180,6 +180,12 @@ export function ensureWorkerHome(
   } catch (e) {
     unity?.warn?.(`worker isolation: no publish-skills checkout marker in ${dir} (${(e as Error).message}): publish-skills will stop there (w7448)`);
   }
+  const platform = unity?.platform ?? process.platform;
+  try {
+    ensureWindowsProfileDirs(root, dir, platform);
+  } catch (e) {
+    unity?.warn?.(`worker isolation: no AppData folders in ${dir} (${(e as Error).message}): an MSBuild 18 build there may fail with MSB4018 (w7805)`);
+  }
   if (unity) {
     try {
       linkUnityLicenses(root, dir, unity.personHome, unity.platform);
@@ -188,6 +194,64 @@ export function ensureWorkerHome(
     }
   }
   return { dir, gitconfig, npmrc, ghDir };
+}
+
+/**
+ * w7805: the profile folders a Windows home must hold. .NET Framework's Environment.GetFolderPath(LocalApplicationData)
+ * answers "" when %USERPROFILE%\AppData\Local is missing, and MSBuild 18's FileTracker (dotnet/msbuild #11663) then throws
+ * IndexOutOfRangeException in FileIsUnderNormalizedPath, which fails a C++ build with MSB4018 GetOutOfDateItems (w7597,
+ * w7697 on lothdesktop). Roaming and LocalLow are made too, so ApplicationData and the LocalLow known folder resolve.
+ */
+export const WINDOWS_PROFILE_DIRS = [
+  ['AppData', 'Local'],
+  ['AppData', 'Roaming'],
+  ['AppData', 'LocalLow'],
+] as const;
+
+/**
+ * w7805: makes AppData\Local, Roaming and LocalLow in a Windows worker home (nothing on another OS). Link-safe like the
+ * rest of the home (ownFolder); throws when one is a link or a file. Returns the folders it made.
+ */
+export function ensureWindowsProfileDirs(root: string, home: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== 'win32') return [];
+  const made: string[] = [];
+  for (const parts of WINDOWS_PROFILE_DIRS) {
+    const d = path.join(home, ...parts);
+    const had = fs.existsSync(d);
+    ownFolder(root, d);
+    if (!had) made.push(d);
+  }
+  return made;
+}
+
+/**
+ * w7805: at the daemon's start (an update restarts it), gives every existing worker home under <root>/home/workers its
+ * AppData folders, so homes made before w7805 are healed without waiting for their next launch. A home that is a link, a
+ * file or a name no sandbox can have is skipped and named. Windows only. Answers one line per home it changed or skipped.
+ */
+export function healWorkerHomes(root: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== 'win32') return [];
+  const base = path.join(root, 'home', WORKER_HOMES_CHILD);
+  let names: string[];
+  try {
+    names = fs.readdirSync(base);
+  } catch {
+    return [];
+  }
+  const lines: string[] = [];
+  for (const name of names.sort()) {
+    const dir = workerHomeDir(root, name);
+    if (!dir) continue;
+    try {
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink() || isLink(dir)) continue;
+      const made = ensureWindowsProfileDirs(root, dir, platform);
+      if (made.length) lines.push(`worker home ${name}: made ${made.map((m) => path.relative(dir, m)).join(', ')} (w7805)`);
+    } catch (e) {
+      lines.push(`WARNING worker home ${name}: no AppData folders (${(e as Error).message}): an MSBuild 18 build there may fail with MSB4018 (w7805)`);
+    }
+  }
+  return lines;
 }
 
 /** w7448: the ff-agents checkout publish-skills reads its path from, at `~/.claude/final-factory-agents-checkout`. */

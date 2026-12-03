@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { removeLink } from './fsLink.ts';
-import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolationSetting, orderedPath, pinnedRustupHome, SKILLS_MARKER, workerHomeDir, writeSkillsMarker, type WorkerHome } from './workerIsolation.ts';
+import { ensureWindowsProfileDirs, ensureWorkerHome, gitconfigText, healWorkerHomes, isolationEnv, isolationParts, isolationSetting, orderedPath, pinnedRustupHome, SKILLS_MARKER, workerHomeDir, writeSkillsMarker, type WorkerHome } from './workerIsolation.ts';
 
 // w7343: each sandbox worker's own home and configs (r411), on every OS.
 
@@ -287,6 +287,54 @@ test("w7448: a worker's own home gets publish-skills' checkout marker naming FF 
     const again = ensureWorkerHome(root, 'slot4', undefined, { personHome: path.join(root, 'nobody'), platform: 'win32', warn: (l) => warned.push(l) });
     assert.equal(again.dir, h.dir);
     assert.match(warned.join('\n'), /no publish-skills checkout marker/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7805: a Windows worker home gets AppData\\Local, Roaming and LocalLow, made new and healed at the daemon start', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7805-'));
+  const appData = (dir: string) => ['Local', 'Roaming', 'LocalLow'].map((n) => fs.statSync(path.join(dir, 'AppData', n)).isDirectory());
+  try {
+    // a new home on Windows gets all three; elsewhere none
+    const h = ensureWorkerHome(root, 'slot1', undefined, { personHome: path.join(root, 'nobody'), platform: 'win32' });
+    assert.deepEqual(appData(h.dir), [true, true, true]);
+    const mac = ensureWorkerHome(root, 'slot2', undefined, { personHome: path.join(root, 'nobody'), platform: 'darwin' });
+    assert.equal(fs.existsSync(path.join(mac.dir, 'AppData')), false);
+    assert.deepEqual(ensureWindowsProfileDirs(root, mac.dir, 'linux'), []);
+    // repeats safely: nothing made the second time
+    assert.deepEqual(ensureWindowsProfileDirs(root, h.dir, 'win32'), []);
+    // an old home without them (slot2, and a light agent folder's) is healed at the daemon's start; links and odd names are left
+    const agent = path.join(root, 'home', 'workers', 'agent3');
+    fs.mkdirSync(path.join(agent, 'AppData', 'Roaming'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'home', 'workers', 'notes.txt'), '');
+    const elsewhere = path.join(root, 'nobody-else');
+    fs.mkdirSync(elsewhere);
+    try {
+      fs.symlinkSync(elsewhere, path.join(root, 'home', 'workers', 'slot9'), 'junction');
+    } catch {
+      t.skip('no links on this machine');
+      return;
+    }
+    assert.deepEqual(healWorkerHomes(root, 'darwin'), []);
+    const lines = healWorkerHomes(root, 'win32');
+    assert.deepEqual(lines, [
+      `worker home agent3: made ${path.join('AppData', 'Local')}, ${path.join('AppData', 'LocalLow')} (w7805)`,
+      `worker home slot2: made ${path.join('AppData', 'Local')}, ${path.join('AppData', 'Roaming')}, ${path.join('AppData', 'LocalLow')} (w7805)`,
+    ]);
+    assert.deepEqual(appData(agent), [true, true, true]);
+    assert.deepEqual(appData(mac.dir), [true, true, true]);
+    assert.deepEqual(fs.readdirSync(elsewhere), []);
+    assert.deepEqual(healWorkerHomes(root, 'win32'), []);
+    // a link where AppData goes is never followed: named, nothing made through it
+    const out = path.join(root, 'outside');
+    fs.mkdirSync(out);
+    fs.rmSync(path.join(agent, 'AppData'), { recursive: true });
+    fs.symlinkSync(out, path.join(agent, 'AppData'), 'junction');
+    assert.match(healWorkerHomes(root, 'win32')[0] ?? '', /^WARNING worker home agent3: .*is a link/);
+    assert.deepEqual(fs.readdirSync(out), []);
+    // a missing home folder is no error
+    assert.deepEqual(healWorkerHomes(path.join(root, 'none'), 'win32'), []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
