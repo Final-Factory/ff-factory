@@ -559,7 +559,9 @@ That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_
    session of its own, so on a Mac a daemon restart (launchd ends the job's process group) leaves a run in flight going,
    and the daemon's timer died with it: the run therefore carries its own limit, `FF_FFU_SLOT_RUN_LIMIT_MS`
    (`FFU_RUN_LIMIT_VAR`, a minute past the daemon's, `FFU_RUN_LIMIT_MARGIN_MS`), and its entry arms a `/bin/sh`
-   watchdog in its own process group (`armRunWatchdog`) that kills the group at that limit (review w7796 2). A timer in
+   watchdog in its own process group (`armRunWatchdog`) that kills the group at that limit (review w7796 2), with `kill -KILL "-<pgid>"` (dash,
+   Linux's sh, refuses it with `--`). A run that ends sends the watchdog TERM, whose trap ends its own `sleep`, so none
+   lives on to the limit (review w7801 1). A timer in
    the run could not do it, since `ffuSlotMain` is synchronous. Windows arms none (the run is not detached there). Such a
    run is still unmarked as the daemon's for the warn watch: one look, at most `LOCK_WAIT_MS` plus its work, and the lease
    is off. So the shared clone

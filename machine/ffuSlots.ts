@@ -1747,20 +1747,24 @@ export const FFU_RUN_LIMIT_VAR = 'FF_FFU_SLOT_RUN_LIMIT_MS';
 export const FFU_RUN_LIMIT_MARGIN_MS = 60_000;
 
 /**
- * Review w7796 2: under FFU_SLOT_LEASE_VAR "run" on a Mac or Linux, a watchdog in the run's own process group: past
- * FFU_RUN_LIMIT_VAR it kills the whole group (the run, the git it started and itself). A timer in the run could not do it:
- * ffuSlotMain is synchronous and holds the loop for the whole run. The run leads its group (runFfuSlotBrokered starts it
- * detached), and the watchdog keeps the group's id from being reused while it waits; a run that ends kills its watchdog.
- * Windows has no process group here (the run is not detached there): nothing is armed. Answers the watchdog's pid, or 0.
- */
-/**
  * The watchdog's script ($1 seconds, $2 the run's pid, which leads its group). `kill -KILL "-<pgid>"`, never with `--` or
  * `-s`: Linux's /bin/sh is dash, whose kill answers "Illegal number" to `kill -KILL -- -<pgid>` and left the group running
  * (PR #1883's Linux CI), and bash's kill refuses `-s KILL -<pgid>`. This form kills the group in dash, bash, zsh and
- * macOS's sh; the lease test runs it under each shell present.
+ * macOS's sh; the lease test runs it under each shell present. Review w7801 1: the `sleep` is the shell's own child, so a
+ * TERM (a run that ends sends one) ends it too through the trap, and no `sleep` outlives its run for the whole limit. The
+ * kill fires only when the sleep ran its course (`wait` answers 0). Left: a TERM between the trap and `s=$!` (the shell's
+ * first microseconds, while a run takes milliseconds) leaves that one sleep to its limit, with nothing to kill after it.
  */
-export const RUN_WATCHDOG_SCRIPT = 'sleep "$1"; kill -KILL "-$2"';
+export const RUN_WATCHDOG_SCRIPT = `trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
 
+/**
+ * Review w7796 2: under FFU_SLOT_LEASE_VAR "run" on a Mac or Linux, a watchdog in the run's own process group: past
+ * FFU_RUN_LIMIT_VAR it kills the whole group (the run, the git it started and itself). A timer in the run could not do it:
+ * ffuSlotMain is synchronous and holds the loop for the whole run. The run leads its group (runFfuSlotBrokered starts it
+ * detached), and the watchdog keeps the group's id from being reused while it waits; a run that ends sends its watchdog
+ * TERM, which ends the watchdog's sleep too (review w7801 1).
+ * Windows has no process group here (the run is not detached there): nothing is armed. Answers the watchdog's pid, or 0.
+ */
 export function armRunWatchdog(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): number {
   const ms = Number(env[FFU_RUN_LIMIT_VAR]);
   if (platform === 'win32' || env[FFU_SLOT_LEASE_VAR] !== 'run' || !(ms > 0)) return 0;
@@ -1771,7 +1775,8 @@ export function armRunWatchdog(env: NodeJS.ProcessEnv = process.env, platform: N
     w.unref();
     process.on('exit', () => {
       try {
-        w.kill('SIGKILL');
+        // TERM, not KILL: the script's trap ends its own sleep (review w7801 1); a KILL left it orphaned for the limit.
+        w.kill('SIGTERM');
       } catch {
         // gone already
       }
