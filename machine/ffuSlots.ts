@@ -336,6 +336,7 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh
     ...(c.stop ? { stop: c.stop } : {}),
     ...(c.mkdir ? { mkdir: c.mkdir } : {}),
     tmp: path.join(slotDir(d.root, id), 'sccache-tmp'),
+    holder: d.session,
     fresh,
     say: d.say,
   });

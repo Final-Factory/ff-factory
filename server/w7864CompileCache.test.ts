@@ -9,9 +9,10 @@ import { pathToFileURL } from 'node:url';
 import { COMPILE_CACHE_ENV, SLOT_CACHE_SIZE, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
-import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { COMPILE_CACHE_DROPIN_NAME, DROPIN, DROPIN_NAME, RunnerUnits, TMPDIR_DROPIN_NAME, compileCacheDropin, type RunnerUnitsDeps } from '../machine/runnerUnits.ts';
 import { RunnerEnv, hasEnv, seenText, wantedEnv, withEnv, type EnvRunner, type RunnerEnvDeps, type RunnerEnvState } from '../machine/runnerEnv.ts';
+import { SHARED_SEED_DIRS, WORKER_CACHE_CHILDREN, sharedLockRel } from '../machine/sharedLockPaths.ts';
 import { DAEMON_CHOICE_KEYS } from '../shared/machineConfig.ts';
 import { FEATURE_KEYS, NON_FEATURE_KEYS } from '../shared/machineBaseline.ts';
 import { sccacheLayout } from './agentSccache.ts';
@@ -97,6 +98,7 @@ test('take: the local level alone, READ_ONLY, the slot\'s own server port, the c
     'export SCCACHE_SERVER_PORT=4703',
     'export SCCACHE_IDLE_TIMEOUT=600',
     'export SCCACHE_ALLOW_INCREMENTAL=1',
+    'export SCCACHE_IGNORE_SERVER_IO_ERROR=1',
   ]);
   assert.deepEqual(said, []);
   assert.deepEqual(probed, [], 'no url: no probe');
@@ -123,29 +125,37 @@ test('take: SCCACHE_ALLOW_INCREMENTAL=1 on the local level, the remote one and i
   }
 });
 
-test('take: a server that answers adds the WebDAV level, READ_ONLY too, writes failing quietly', () => {
+test('take: a server that answers adds the WebDAV level, READ_ONLY too, writes failing quietly, and the same endpoint and key prefix as ci-actions\' rust-cache.sh', () => {
   const { out, probed, started } = lines({ env: { ...ENV, url: 'http://192.168.1.5:8791' } });
   assert.deepEqual(probed, ['http://192.168.1.5:8791'], 'one probe');
-  assert.deepEqual(out.slice(8), [
+  assert.deepEqual(out.slice(9), [
     'export SCCACHE_MULTILEVEL_CHAIN=disk,webdav',
-    "export SCCACHE_WEBDAV_ENDPOINT='http://192.168.1.5:8791/cache/'",
+    "export SCCACHE_WEBDAV_ENDPOINT='http://192.168.1.5:8791/cache'",
     'export SCCACHE_WEBDAV_RW_MODE=READ_ONLY',
     'export SCCACHE_WEBDAV_KEY_PREFIX=Final-Factory_ffu',
     'export SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true',
     'export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore',
+    'export SCCACHE_SKIP_CACHE_CHECK=true',
+    'export SCCACHE_CACHE_READ_TIMEOUT_SECS=5',
   ]);
+  assert.ok(!out.some((l) => /WEBDAV_ENDPOINT=.*\/\/'?$|cache\/'$/.test(l)), 'no trailing slash: sccache adds its own');
+  assert.equal(lines({ env: { ...ENV, url: 'http://h:1/' } }).out.find((l) => l.includes('WEBDAV_ENDPOINT')), "export SCCACHE_WEBDAV_ENDPOINT='http://h:1/cache'");
   assert.equal(started[0]!.env.SCCACHE_MULTILEVEL_CHAIN, 'disk,webdav', 'the server starts with the remote level too');
+  assert.equal(started[0]!.env.SCCACHE_SKIP_CACHE_CHECK, 'true', 'and without its own check of the level, which runs again after every miss with no timeout');
+  assert.equal(started[0]!.env.SCCACHE_CACHE_READ_TIMEOUT_SECS, '5');
   for (const o of [lines(), lines({ env: { ...ENV, url: 'http://h:1' } })]) {
     assert.ok(o.out.includes('export SCCACHE_LOCAL_RW_MODE=READ_ONLY'));
+    assert.ok(o.out.includes('export SCCACHE_IGNORE_SERVER_IO_ERROR=1'));
     assert.ok(!o.out.some((l) => /RW_MODE=READ_WRITE|TOKEN/.test(l)), 'a slot never writes');
   }
+  assert.ok(!lines().out.some((l) => /SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)), 'only with a WebDAV level in the chain');
 });
 
 test('take: a server that does not answer leaves the local level alone and says so once; the probe is never retried', () => {
   let tries = 0;
   const { out, said, started } = lines({ env: { ...ENV, url: 'http://10.0.0.9:8791' }, probe: () => (tries++, false) });
   assert.equal(tries, 1);
-  assert.equal(out.length, 8);
+  assert.equal(out.length, 9);
   assert.ok(!out.some((l) => l.includes('WEBDAV') || l.includes('MULTILEVEL')));
   assert.ok(!Object.keys(started[0]!.env).some((k) => /WEBDAV|MULTILEVEL/.test(k)), 'nor does the server it starts');
   assert.equal(said.length, 1);
@@ -168,7 +178,7 @@ test('take: a slot with no port (an agent the daemon did not start) runs without
   assert.deepEqual(a.started, []);
   assert.match(a.said[0]!, /WARNING: slot3 has no compile cache server port/);
   assert.deepEqual(lines({ env: { sccache: ENV.sccache, dir: ENV.dir } }).out, [], 'no ports at all');
-  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 8, 'slot03 is slot 3');
+  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 9, 'slot03 is slot 3');
 });
 
 test('slotCacheEnv reads FF_SCCACHE_SLOT_PORTS: whole `n:port` pairs, anything else left out', () => {
@@ -193,7 +203,7 @@ test('take: a missing or unreadable cache folder, or a missing program, adds not
   assert.deepEqual(lines({ slot: 'other' }).out, []);
   const dir = tmpDir('w7864-');
   assert.deepEqual(lines({ env: { ...ENV, dir: path.join(dir, 'missing') }, dirOk: undefined, sccacheOk: () => true }).out, [], 'the real folder check');
-  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 8);
+  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 9);
 });
 
 test('take on Windows: the base dirs are joined with ; and every path is written with forward slashes', () => {
@@ -210,7 +220,8 @@ test('take on Windows: the base dirs are joined with ; and every path is written
  * answers and ends itself after 20 s); `--show-stats` asks the server on the port, waits for its answer however long that takes,
  * and with nothing listening prints empty stats, effective_cache_mode null, and exits 0 (commands.rs:810-820); `--stop-server`
  * stops it (exit 2 with none). The server answers with its mode (FAKE_CACHE_MODE, default ReadOnly), version (FAKE_VERSION),
- * cache_location (SCCACHE_DIR, or FAKE_LOCATION as the program spells it) and the TMPDIR it started with, as `tmpdir`.
+ * cache_location (SCCACHE_DIR, or FAKE_LOCATION as the program spells it; with SCCACHE_MULTILEVEL_CHAIN set it is "Multi-level (2 levels)", as the
+ * real one says, which names no folder), `basedirs` (SCCACHE_BASEDIRS, each with a trailing slash, as measured) and the TMPDIR it started with, as `tmpdir`.
  * FAKE_MODE `hang`: `--start-server` never returns.
  */
 function fakeSccache(dir: string): string {
@@ -230,7 +241,9 @@ const ask = (word, then) => {
 };
 const arg = process.argv[2];
 if (arg === '--server') {
-  const body = JSON.stringify({ version: process.env.FAKE_VERSION || '0.20.1', effective_cache_mode: process.env.FAKE_CACHE_MODE || 'ReadOnly', cache_location: 'Local disk: "' + (process.env.FAKE_LOCATION || process.env.SCCACHE_DIR) + '"', tmpdir: process.env.TMPDIR || null });
+  const multi = !!process.env.SCCACHE_MULTILEVEL_CHAIN;
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const body = JSON.stringify({ version: process.env.FAKE_VERSION || '0.20.1', effective_cache_mode: process.env.FAKE_CACHE_MODE || 'ReadOnly', cache_location: multi ? 'Multi-level (2 levels)' : 'Local disk: "' + (process.env.FAKE_LOCATION || process.env.SCCACHE_DIR) + '"', basedirs: process.env.FAKE_BASEDIRS_JSON ? JSON.parse(process.env.FAKE_BASEDIRS_JSON) : (process.env.SCCACHE_BASEDIRS ?? '').split(sep).filter(Boolean).map((x) => x + '/'), tmpdir: process.env.TMPDIR || null });
   net.createServer((c) => {
     c.on('error', () => {});
     c.on('data', (d) => { if (String(d).startsWith('stop')) { c.end('stopped\\n'); process.exit(0); } c.end(body + '\\n'); });
@@ -354,6 +367,98 @@ test('slotServerOk: only a live ReadOnly server of the pinned version on the slo
   assert.equal(slotServerOk(exe, slotEnv('d:/ffw/cache/sccache', win), 2000, 'win32'), true);
   assert.equal(slotServerOk(exe, slotEnv('d:/ffw/cache/sccache', win), 2000, 'linux'), false, 'a path\'s case counts off Windows');
   assert.equal(slotServerOk(exe, { SCCACHE_SERVER_PORT: String(ok) }), false, 'no SCCACHE_DIR to compare with');
+});
+
+test('slotServerOk with a remote level: "Multi-level (2 levels)" names no folder, so the server\'s basedirs are the slot\'s identity; a local-only server does not pass for a remote one', { ...posixOnly }, async (t) => {
+  const dir = tmpDir('w7864-multi-', t);
+  const exe = fakeSccache(dir);
+  const chain = { SCCACHE_MULTILEVEL_CHAIN: 'disk,webdav', SCCACHE_BASEDIRS: '/w/slot1/ffu:/w/cache/cargo' };
+  const mine = await fakeServer(t, exe, { SCCACHE_DIR: dir, ...chain });
+  assert.equal(slotServerOk(exe, slotEnv(dir, mine, chain)), true, 'the same checkout and CARGO_HOME (the program adds a trailing slash to each)');
+  assert.equal(slotServerOk(exe, slotEnv(dir, mine, { ...chain, SCCACHE_BASEDIRS: '/w/cache/cargo:/w/slot1/ffu' })), true, 'order does not matter');
+  assert.equal(slotServerOk(exe, slotEnv(dir, mine, { ...chain, SCCACHE_BASEDIRS: '/w/slot2/ffu:/w/cache/cargo' })), false, 'another slot\'s checkout');
+  assert.equal(slotServerOk(exe, slotEnv(dir, mine, { ...chain, SCCACHE_BASEDIRS: '/w/slot1/ffu' })), false, 'fewer');
+  assert.equal(slotServerOk(exe, slotEnv(dir, mine, { SCCACHE_MULTILEVEL_CHAIN: 'disk,webdav' })), false, 'no base dirs to compare with');
+  assert.equal(slotServerOk(exe, slotEnv(dir, mine)), false, 'a remote-level server is not the answer to a local-only slot (its cache_location names no folder)');
+  const rw = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite', ...chain });
+  assert.equal(slotServerOk(exe, slotEnv(dir, rw, chain)), false, 'READ_WRITE is refused with a remote level too');
+  const old = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_VERSION: '0.19.0', ...chain });
+  assert.equal(slotServerOk(exe, slotEnv(dir, old, chain)), false);
+  const local = await fakeServer(t, exe, { SCCACHE_DIR: dir, SCCACHE_BASEDIRS: chain.SCCACHE_BASEDIRS });
+  assert.equal(slotServerOk(exe, slotEnv(dir, local, chain)), false, 'a local-only server when the remote level is wanted');
+  // Windows: the paths in the program's own spelling (not measured there: any case, either slash) against the slot's
+  const win = await fakeServer(t, exe, { SCCACHE_DIR: dir, ...chain, FAKE_BASEDIRS_JSON: JSON.stringify(['d:/ffw/ffu-sandboxes/slot2/ffu/', 'D:\\ffw\\cache\\cargo\\']) });
+  const wenv = { SCCACHE_MULTILEVEL_CHAIN: 'disk,webdav', SCCACHE_BASEDIRS: 'D:/ffw/ffu-sandboxes/slot2/ffu;D:/ffw/cache/cargo' };
+  assert.equal(slotServerOk(exe, slotEnv(dir, win, wenv), 2000, 'win32'), true);
+  assert.equal(slotServerOk(exe, slotEnv(dir, win, wenv), 2000, 'linux'), false, 'a path\'s case counts off Windows');
+});
+
+test('take with a remote level: a server that is not this slot\'s with it is stopped and the local level alone is tried once; where stops nothing', () => {
+  const calls: string[] = [];
+  const starts: Record<string, string>[] = [];
+  const web = { ...ENV, url: 'http://192.168.1.5:8791' };
+  const stop = (_e: string, port: number) => void calls.push(`stop ${port}`);
+  // the first start (with the remote level) finds no usable server, the second (local only) does
+  const a = lines({ env: web, fresh: true, stop, start: (_e, env) => (starts.push(env), !env.SCCACHE_MULTILEVEL_CHAIN) });
+  assert.equal(starts.length, 2, 'once with the remote level, once without');
+  assert.ok(starts[0]!.SCCACHE_WEBDAV_ENDPOINT && !starts[1]!.SCCACHE_WEBDAV_ENDPOINT);
+  assert.deepEqual(calls, ['stop 4703', 'stop 4703'], 'the server on the slot port is stopped before each try');
+  assert.equal(a.out.length, 9, 'the printed lines are the local level\'s');
+  assert.ok(!a.out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
+  assert.match(a.said.join(''), /compile cache server http:\/\/192\.168\.1\.5:8791 could not be used by this slot's sccache: this build uses the local compile cache only/);
+  assert.ok(!a.said.join('').includes('WARNING'), 'the local level worked: no warning');
+  // neither works: the one warning, and no lines
+  calls.length = 0;
+  starts.length = 0;
+  const b = lines({ env: web, fresh: true, stop, start: (_e, env) => (starts.push(env), false) });
+  assert.equal(starts.length, 2);
+  assert.deepEqual(b.out, []);
+  assert.match(b.said.join(''), /WARNING: no sccache server could be had on port 4703/);
+  // where never stops a server
+  calls.length = 0;
+  const c = lines({ env: web, stop, start: (_e, env) => !env.SCCACHE_MULTILEVEL_CHAIN });
+  assert.deepEqual(calls, []);
+  assert.equal(c.out.length, 9);
+  // no remote level, no second try
+  starts.length = 0;
+  lines({ stop, start: (_e, env) => (starts.push(env), false) });
+  assert.equal(starts.length, 1);
+});
+
+test('take stops the server of another holder or one that does not answer as this slot\'s, and leaves the same holder\'s working one (a re-take mid-build would kill its compiles)', () => {
+  const dir = tmpDir('w7864-holder-');
+  const tmp = path.join(dir, 'sccache-tmp');
+  const calls: string[] = [];
+  const stop = (_e: string, port: number) => void calls.push(`stop ${port}`);
+  const take = (holder: string | undefined, check: boolean, fresh = true) => {
+    calls.length = 0;
+    const r = lines({ fresh, holder, tmp, stop, check: () => (calls.push('check'), check), start: () => (calls.push('start'), true) });
+    assert.ok(r.out.length > 0);
+    return calls.join();
+  };
+  assert.equal(take('A', true), 'stop 4703,start', 'no stamp: a server from before the stamp (an older version\'s, or a take without a holder) is replaced');
+  assert.equal(fs.readFileSync(path.join(tmp, 'server-holder'), 'utf8'), 'A', 'the take that started the server names its holder');
+  assert.equal(take('A', true), 'check', 'the same holder, the server answers as this slot\'s: nothing stopped, nothing started');
+  assert.equal(take('A', false), 'check,stop 4703,start', 'the same holder, but it no longer answers as this slot\'s');
+  assert.equal(take('B', true), 'stop 4703,start', 'another holder: its own server');
+  assert.equal(fs.readFileSync(path.join(tmp, 'server-holder'), 'utf8'), 'B');
+  assert.equal(take(undefined, true), 'stop 4703,start', 'no holder named: as before the stamp');
+  assert.equal(take('B', true, false), 'start', 'where: never stopped, and it makes no stamp of its own');
+  fs.writeFileSync(path.join(tmp, 'server-holder'), 'C');
+  take('B', true, false);
+  assert.equal(fs.readFileSync(path.join(tmp, 'server-holder'), 'utf8'), 'C', 'a where leaves the stamp');
+});
+
+test('cacheLines passes the session as the holder of the slot\'s server', () => {
+  const root = tmpDir('w7864-holderdeps-');
+  const stops: number[] = [];
+  const d = { root, session: 'sess-1', say: () => {}, cache: { env: ENV, platform: 'linux', sccacheOk: () => true, dirOk: () => true, start: () => true, stop: (_e: string, port: number) => void stops.push(port) } } as unknown as FfuSlotDeps;
+  assert.ok(cacheLines(d, 'slot3', '/w/cache/cargo', true).length > 0);
+  assert.equal(fs.readFileSync(path.join(slotDir(root, 'slot3'), 'sccache-tmp', 'server-holder'), 'utf8'), 'sess-1');
+  assert.deepEqual(stops, [4703]);
+  stops.length = 0;
+  cacheLines(d, 'slot3', '/w/cache/cargo', true);
+  assert.deepEqual(stops, [4703], 'start stubbed: the check of a kept server is the real program, which is not there, so it is replaced');
 });
 
 test('startSccacheServer: a listener that never answers does not hang the take: false within the cap, with the program killed', { ...posixOnly }, async (t) => {
@@ -493,6 +598,56 @@ test('probeCacheServer fails fast: a closed port, and a port that accepts and ne
   assert.equal(probeCacheServer(`http://127.0.0.1:${await answeringListener(t)}`, 2000), true, 'a listener that answers 200');
 });
 
+
+/**
+ * A cache server stand-in in a process of its own (the probe blocks this process's event loop): /v1/health answers `health`, the
+ * store's `<prefix>/.sccache_check` answers `check` (a status, or 'hang' for no answer); every request path is printed. Ends by itself after 30 s.
+ */
+async function cacheStandIn(t: { after: (f: () => void) => void }, health: number, check: number | 'hang'): Promise<{ url: string; paths: () => Promise<string[]> }> {
+  const script = `const seen = [];
+require('node:http').createServer((q, r) => {
+  console.log(q.url);
+  if (q.url === '/v1/health') { r.statusCode = ${health}; r.end('ok'); }
+  else if (q.url.endsWith('/.sccache_check')) { if (${check === 'hang'}) return; r.statusCode = ${check === 'hang' ? 0 : check}; r.end('x'); }
+  else { r.statusCode = 404; r.end('x'); }
+}).listen(0, '127.0.0.1', function () { console.log('PORT ' + this.address().port); });
+setTimeout(() => process.exit(0), 30000);`;
+  const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => void child.kill());
+  const got: string[] = [];
+  let buf = '';
+  const port = await new Promise<number>((resolve) => {
+    child.stdout!.on('data', (b) => {
+      buf += String(b);
+      const lines = buf.split('\n');
+      buf = lines.pop()!;
+      for (const l of lines) {
+        const m = /^PORT (\d+)$/.exec(l);
+        if (m) resolve(Number(m[1]));
+        else got.push(l);
+      }
+    });
+  });
+  // the child's lines arrive when this process's loop runs again (a spawnSync probe held it)
+  return { url: `http://127.0.0.1:${port}`, paths: async () => (await new Promise((r) => setTimeout(r, 150)), got.slice()) };
+}
+
+test('probeCacheServer: /v1/health, then the store\'s <prefix>/.sccache_check as ci-actions does (2xx or 404 is a working store); a store that stalls or errors is no remote level, within the caps', async (t) => {
+  const ok404 = await cacheStandIn(t, 200, 404);
+  assert.equal(probeCacheServer(ok404.url), true);
+  assert.deepEqual(await ok404.paths(), ['/v1/health', '/cache/Final-Factory_ffu/.sccache_check'], 'one try each, the store\'s path as sccache reads it');
+  assert.equal(probeCacheServer((await cacheStandIn(t, 200, 200)).url), true, '2xx');
+  assert.equal(probeCacheServer((await cacheStandIn(t, 200, 503)).url), false, 'the store errors');
+  assert.equal(probeCacheServer((await cacheStandIn(t, 200, 403)).url), false, 'the store refuses');
+  const down = await cacheStandIn(t, 500, 404);
+  assert.equal(probeCacheServer(down.url), false, 'health not 2xx');
+  assert.deepEqual(await down.paths(), ['/v1/health'], 'the store is not asked');
+  const stalled = await cacheStandIn(t, 200, 'hang');
+  const t0 = Date.now();
+  assert.equal(probeCacheServer(stalled.url, 1000, 500), false, 'health answers, the store never does: given up at the time asked');
+  const took = Date.now() - t0;
+  assert.ok(took < 6000, `took ${took} ms`);
+});
 
 test('envLines puts the cache lines before the slot\'s own, and without them is what it was', () => {
   const plain = envLines('/w', 'slot3', '/w/cache/cargo', ['export R=1']);
@@ -669,7 +824,7 @@ test('Linux: a changed value is a new heal, and an address taken away (off) clea
   assert.match(w.logs.at(-1)!, /started with FF_COMPILE_CACHE_URL=http:\/\/old:1/);
 });
 
-const reg = (t: { after: (f: () => void) => void }, name = 'sccache-ports.json') => {
+const reg = (t: { after: (f: () => void) => void }, name = 'ports.json') => {
   const file = path.join(tmpDir('w7864-ports-', t), name);
   return { file, r: portRegistry(file) };
 };
@@ -683,7 +838,7 @@ test('port registry: a key gets the lowest free port of the pool, the same each 
   assert.equal(portRegistry(file).port(rk('ffu-2')), POOL_BASE + 1, 'a registry made later over the same file');
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, { [rk('ffu-1')]: POOL_BASE, [rk('ffu-2')]: POOL_BASE + 1 });
   assert.ok(!fs.existsSync(`${file}.lock`), 'the lock is let go');
-  assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ['sccache-ports.json'], 'no temp file left');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ['ports.json'], 'no temp file left');
 });
 
 test('port registry: a runner that is stopped keeps its port, and a runner added later does not take it', (t) => {
@@ -745,7 +900,7 @@ test('port registry: a key is spelled as the machine spells paths (Windows: case
   assert.notEqual(slotPortKey('/w', 'slot1', 'linux'), runnerPortKey('/w', 'linux'));
 });
 
-test('port registry: the file is cache/sccache-ports.json of the outermost worker root, a lone root has its own, FF_SCCACHE_PORTS_FILE overrides', (t) => {
+test('port registry: the file is cache/sccache-ports/ports.json (a locked folder) of the outermost worker root, a lone root has its own, FF_SCCACHE_PORTS_FILE overrides', (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ports-roots-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   // BEAST: <ffw> (a root.json), <ffw>/ben-factory/worker (a root.json) and <ffw>/math-factory/worker (a daemon folder only)
@@ -756,16 +911,21 @@ test('port registry: the file is cache/sccache-ports.json of the outermost worke
   fs.mkdirSync(path.join(math, 'daemon'), { recursive: true });
   fs.writeFileSync(path.join(main, 'root.json'), '{}');
   fs.writeFileSync(path.join(ben, 'root.json'), '{}');
-  const want = path.join(main, 'cache', 'sccache-ports.json');
+  const want = path.join(main, 'cache', 'sccache-ports', 'ports.json');
   for (const root of [main, ben, math]) assert.equal(portRegistryFile(root, { env: {} }), want, root);
+  // in a locked folder, so no fenced worker writes a port or takes the lock (a file directly in `cache` is writable under Seatbelt),
+  // and not in the disk level's own folder, where sccache would count it a cache entry and evict it
+  const dir = path.basename(path.dirname(want));
+  assert.ok(path.dirname(path.dirname(want)).endsWith('cache') && sharedLockRel(false).includes(`cache/${dir}`) && dir !== 'sccache', dir);
+  assert.ok(!(WORKER_CACHE_CHILDREN as readonly string[]).includes(dir) && !(SHARED_SEED_DIRS as readonly string[]).includes(dir));
   // a lone root, with other folders around it that are no root
   const lone = path.join(base, 'solo', 'ffw');
   fs.mkdirSync(lone, { recursive: true });
   fs.writeFileSync(path.join(lone, 'root.json'), '{}');
-  assert.equal(portRegistryFile(lone, { env: {} }), path.join(lone, 'cache', 'sccache-ports.json'));
+  assert.equal(portRegistryFile(lone, { env: {} }), path.join(lone, 'cache', 'sccache-ports', 'ports.json'));
   // never the account's home, whatever the OS
-  assert.equal(portRegistryFile('F:\\ffw\\ben-factory\\worker', { platform: 'win32', env: {}, isRoot: (d) => d === 'F:\\ffw' }), 'F:\\ffw\\cache\\sccache-ports.json');
-  assert.equal(portRegistryFile('F:\\ffw', { platform: 'win32', env: { LOCALAPPDATA: 'C:\\Users\\b\\AppData\\Local' }, isRoot: () => false }), 'F:\\ffw\\cache\\sccache-ports.json');
+  assert.equal(portRegistryFile('F:\\ffw\\ben-factory\\worker', { platform: 'win32', env: {}, isRoot: (d) => d === 'F:\\ffw' }), 'F:\\ffw\\cache\\sccache-ports\\ports.json');
+  assert.equal(portRegistryFile('F:\\ffw', { platform: 'win32', env: { LOCALAPPDATA: 'C:\\Users\\b\\AppData\\Local' }, isRoot: () => false }), 'F:\\ffw\\cache\\sccache-ports\\ports.json');
   assert.equal(portRegistryFile(undefined, { env: {} }), undefined);
   assert.equal(portRegistryFile(lone, { env: { FF_SCCACHE_PORTS_FILE: '/x/p.json' } }), '/x/p.json');
   // two instances through their own registry objects share the ports
@@ -781,7 +941,7 @@ test('port registry: a file that is not a registry is put aside and begun again;
   fs.mkdirSync(path.dirname(bad.file), { recursive: true });
   fs.writeFileSync(bad.file, '{ not json');
   assert.equal(bad.r.port('k'), POOL_BASE);
-  assert.ok(fs.readdirSync(path.dirname(bad.file)).some((f) => f.startsWith('sccache-ports.json.bad-')), 'the old one kept for a look');
+  assert.ok(fs.readdirSync(path.dirname(bad.file)).some((f) => f.startsWith('ports.json.bad-')), 'the old one kept for a look');
   const odd = reg(t, 'odd.json');
   fs.writeFileSync(odd.file, JSON.stringify({ ports: { a: POOL_BASE, b: POOL_BASE, c: 80, d: POOL_BASE + POOL_SPAN, e: 'x', f: POOL_BASE + 1.5, g: POOL_BASE + 2 } }));
   assert.equal(odd.r.port('a'), POOL_BASE);
@@ -845,7 +1005,7 @@ test('port registry: a stale lock is moved aside before it is removed, and a loc
   const old = new Date(Date.now() - 3_600_000);
   fs.utimesSync(lock, old, old);
   assert.equal(portRegistry(file).port('new'), POOL_BASE + 1);
-  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['sccache-ports.json']);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['ports.json']);
 });
 
 test('port registry: a file that cannot be read at all gives no port and is not renamed or replaced; the new file is on disk before its rename', (t) => {
@@ -1026,6 +1186,59 @@ for (const platform of ['darwin', 'win32'] as const) {
   });
 }
 
+test('RunnerEnv (win32, current() by mtime): a runner whose .env held the temp folder and gets only the compile cache\'s names written is not restarted under "warn" (the rollout, and a moved runner on the first pass after the daemon restarts); a .env without the temp folder still has its one restart', async (t) => {
+  const { r } = reg(t);
+  const root = 'V:\\ffw\\ffu-runners\\ffu-x';
+  const tmp = `${root}\\_tmp`;
+  for (const [mode, hadBase, restarts] of [['warn', true, 0], ['enforce', true, 1], ['warn', false, 1]] as const) {
+    const did: string[] = [];
+    let census: RunnerCensus = { listeners: [{ pid: 7, root: root.replace(/\\/g, '/'), busy: false }], workers: [], leftovers: [] };
+    let state: RunnerEnvState | undefined;
+    let now = 1_000_000;
+    let have = new Map(hadBase ? wantedEnv(tmp, 'win32') : []);
+    let written = false;
+    const extra = withRunnerPort(PAIRS, root, r, 'win32');
+    const d: RunnerEnvDeps = {
+      platform: 'win32',
+      runners: async () => [{ name: 'ffu-x', root }],
+      tempDir: () => tmp,
+      configured: async () => have,
+      configure: async (_r, want) => {
+        did.push('configure');
+        have = new Map(want);
+        written = true;
+      },
+      // Windows: whether .env changed after the listener started, whatever names are asked about: true until the write, false after it
+      current: async () => !written && hadBase,
+      seen: async () => 'no FF_SCCACHE',
+      healMode: () => mode,
+      restart: async (_r, pid) => {
+        did.push(`restart ${pid}`);
+        census = { listeners: [], workers: [], leftovers: [] };
+      },
+      alive: async () => true,
+      start: async () => 'x',
+      census: async () => census,
+      diag: () => undefined,
+      paused: () => new Set(),
+      held: () => false,
+      opsRunner: () => false,
+      readState: () => (state ? JSON.parse(JSON.stringify(state)) : undefined),
+      writeState: (x) => void (state = JSON.parse(JSON.stringify(x))),
+      log: () => {},
+      now: () => now,
+      extraEnv: () => extra,
+    };
+    const env = new RunnerEnv(d);
+    for (let i = 0; i < 4; i++) {
+      await env.tick();
+      now += 60_000;
+    }
+    assert.equal(did.filter((x) => x.startsWith('restart')).length, restarts, `${mode}, .env ${hadBase ? 'held' : 'lacked'} the temp folder: ${did.join()}`);
+    if (hadBase) assert.equal(state?.done['ffu-x'], tmp, 'the first restart counts as done: what is left is a heal');
+  }
+});
+
 const REAL = process.env.FF_TEST_SCCACHE;
 const realOnly = { skip: !REAL || spawnSync('rustc', ['--version']).status !== 0 ? 'set FF_TEST_SCCACHE to a real sccache 0.20.1 (and have rustc) to run this' : false };
 
@@ -1137,4 +1350,47 @@ test('real sccache: a server left with a deleted TMPDIR is replaced by the next 
   }
   const b = spawnSync('cargo', ['build', '--target-dir', path.join(dir, 'tgt')], { cwd: crate, env: { ...process.env, ...env, CARGO_INCREMENTAL: '0' }, encoding: 'utf8', timeout: 120_000 });
   assert.equal(b.status, 0, b.stderr);
+});
+
+test('real sccache: with a reachable cache server the slot\'s server runs disk,webdav (cache_location "Multi-level (2 levels)") and is accepted; another holder\'s server is replaced; a server that cannot be used with it falls back to the local level alone', { ...realOnly }, async (t) => {
+  const dir = tmpDir('w7864-real-multi-', t);
+  const cache = path.join(dir, 'cache');
+  fs.mkdirSync(cache);
+  const port = await freePort();
+  const stop = () => run(REAL!, ['--stop-server'], { SCCACHE_SERVER_PORT: String(port) });
+  t.after(stop); // always the slot's own port
+  const store = await cacheStandIn(t, 200, 404); // a child process: the probe blocks this one
+  const slotEnvOf = (url?: string): SlotCacheEnv => ({ sccache: REAL!, dir: cache, gb: 10, ports: { '1': port }, ...(url ? { url } : {}) });
+  const take = (holder: string, url?: string, checkout = path.join(dir, 'co')) => {
+    const said: string[] = [];
+    const out = compileCacheLines({ slot: 'slot1', checkout, cargoHome: path.join(dir, 'cargo'), platform: process.platform, env: slotEnvOf(url), tmp: path.join(dir, 'slot-tmp'), fresh: true, holder, say: (m) => void said.push(m) });
+    return { out, said };
+  };
+  const stats = () => {
+    const r = run(REAL!, ['--show-stats', '--stats-format=json'], { SCCACHE_SERVER_PORT: String(port) });
+    return JSON.parse(r.stdout) as { cache_location: string; effective_cache_mode: string; basedirs: string[] };
+  };
+  const a = take('A', store.url);
+  assert.deepEqual(a.said, [], a.said.join());
+  assert.ok(a.out.includes('export SCCACHE_MULTILEVEL_CHAIN=disk,webdav'), a.out.join('\n'));
+  assert.ok(a.out.includes('export SCCACHE_SKIP_CACHE_CHECK=true') && a.out.includes('export SCCACHE_CACHE_READ_TIMEOUT_SECS=5'));
+  assert.ok(a.out.includes(`export SCCACHE_WEBDAV_ENDPOINT='${store.url}/cache'`));
+  assert.deepEqual((await store.paths()).slice(0, 2), ['/v1/health', '/cache/Final-Factory_ffu/.sccache_check']);
+  const s1 = stats();
+  assert.equal(s1.cache_location, 'Multi-level (2 levels)');
+  assert.equal(s1.effective_cache_mode, 'ReadOnly');
+  assert.ok(s1.basedirs.every((b) => b.endsWith('/')), 'the trailing slash the program adds');
+  // the same holder again: its working server is answered as this slot's and kept (the stand-in test above counts the stops)
+  const again = take('A', store.url);
+  assert.ok(again.out.length > 0);
+  assert.equal(JSON.stringify(stats()), JSON.stringify(s1));
+  // another holder, another checkout: the server is replaced by its own
+  const b = take('B', store.url, path.join(dir, 'co2'));
+  assert.ok(b.out.length > 0 && b.said.length === 0, b.said.join());
+  assert.ok(stats().basedirs.some((x) => x.includes('co2')), 'the new holder\'s server, not the old one');
+  // the remote level gone (the store is down): the local level alone, as the take before it would have said
+  const none = take('B', 'http://127.0.0.1:1');
+  assert.match(none.said.join(''), /did not answer: this build uses the local compile cache only/);
+  assert.equal(stats().cache_location.startsWith('Local disk'), true);
+  assert.ok(!none.out.some((l) => l.includes('WEBDAV')));
 });

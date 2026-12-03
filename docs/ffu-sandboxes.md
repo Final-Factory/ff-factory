@@ -722,18 +722,19 @@ reachable. Workers off that LAN build as they did before.
 - **Server ports** (`machine/compileCachePorts.ts`). Every runner and every slot has its own sccache server, so its own port,
   and a computer can run several FF Factory instances (BEAST runs three) that share one port space. A port is given once,
   the lowest free one of 4300 to 4999, and written in a registry file inside the worker install, never in the account's home
-  (that is C: on Windows): `<outermost worker root>/cache/sccache-ports.json`, under a lock file. The outermost root is found
+  (that is C: on Windows): `<outermost worker root>/cache/sccache-ports/ports.json`, under a lock file (`ports.json.lock`) beside it, in a folder of its own that the shared lock covers (`SHARED_LOCK_CACHE_DIRS`, like `cache/sccache`): a fenced worker can write a file directly in `cache` on macOS (Seatbelt denies the locked paths and no literal for `cache`) and on Linux (Landlock opens the children of `cache` that are not locked), so it could write a port into the registry or take its lock. It is not inside `cache/sccache`, which sccache reads as its disk cache and where a file it never reads is the first it evicts. The outermost root is found
   by walking up from the instance's worker root while the parent, or past an instance's container folder the grandparent,
   is itself a worker root (a `root.json` or a `daemon` folder, as `machine/runnerOwner.ts` recognises instances); BEAST's
-  `F:\ffw`, `F:\ffw\ben-factory\worker` and `F:\ffw\math-factory\worker` so share `F:\ffw\cache\sccache-ports.json`, and a
+  `F:\ffw`, `F:\ffw\ben-factory\worker` and `F:\ffw\math-factory\worker` so share `F:\ffw\cache\sccache-ports\ports.json`, and a
   lone root has its own. The same rule on every OS; `FF_SCCACHE_PORTS_FILE` names another file. It is never renumbered, so a runner that is stopped keeps its port
   and a runner that comes or goes moves nobody's. The keys are `runner:<the runner's folder>` and
   `slot:<the instance's worker root>:slotN`, so slot N of two instances are two ports. Only daemons write the file; a
   sandboxed worker's slot ports reach `ffu-slot take` in its environment (`FF_SCCACHE_SLOT_PORTS`, `1:4701,2:4702`). A file
   that cannot be read as a registry is put aside (`.bad-<time>`); a full pool, a lock held longer than 3 s or an unwritable
   folder gives no port, and that runner or slot builds without the cache. Nothing is removed from the file; a runner that is
-  deleted keeps its entry (there are 700 ports). Two installs that are not nested (separate worker roots, each its own
-  outermost) would need `FF_SCCACHE_PORTS_FILE` set to one place. A port some other program already listens on is not known to it: the slot's
+  deleted keeps its entry (there are 700 ports). **Two installs on one machine that are not nested** (separate worker roots, each its own
+  outermost) each get their own registry, from 4300 up, and so the same ports: set `FF_SCCACHE_PORTS_FILE` to one path, the same for
+  both daemons' environment, before they start, or their runners and slots clash on ports. A port some other program already listens on is not known to it: the slot's
   `take` finds that out when the server cannot be started (below), and the build runs without the cache.
 - **The runners** (the machine's CI runners) are given `FF_SCCACHE` (the program), `FF_COMPILE_CACHE_DIR`,
   `FF_COMPILE_CACHE_GB` and, when `url` is set, `FF_COMPILE_CACHE_URL`, and `FF_SCCACHE_PORT`, the port of the runner's own
@@ -749,30 +750,42 @@ reachable. Workers off that LAN build as they did before.
   nothing; `enforce` (or a restart of the runner) is how a machine's runners are brought across at once.
 - **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `take` starts the slot's sccache
   server itself, with the slot's environment, and prints the lines below only when the server on the slot's port is this
-  slot's. It first stops the server a holder before left on the port (`take` only, never `where`, which a build may be running
-  under; `release` and a sweep stop it too, best effort), starts one (the start has a hard cap of 4 s, then the program is
-  killed), and asks it `--show-stats --stats-format=json` (2 s): the answer must show a live server (`effective_cache_mode`
-  "ReadOnly"; the program prints empty stats with exit 0, mode null, when no server is there, so the exit status says
-  nothing), the pinned version 0.20.1 and `cache_location` the slot's `SCCACHE_DIR`. Anything else is no server: a READ_WRITE
-  one on the port (a runner's, which a local process pointed at) is refused. The server gets its own temp folder,
-  `<root>/ffu-sandboxes/slot<N>/sccache-tmp` (`TMPDIR`, `TMP` and `TEMP` of the server alone, not exported to the build): it
-  outlives the session that started it, and the agent's session folder it would inherit is deleted when the session ends, so
-  the next holder's builds failed "Failed to create temp dir". A port held by a listener that never answers cannot hang a take
-  (the three caps add up to 9 s at most), which prints no sccache line and one warning on stderr, and the build is a
-  plain build. The lines: `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=1000000G`, `SCCACHE_LOCAL_RW_MODE=READ_ONLY`,
-  `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME, joined with `;` on Windows and `:` elsewhere),
-  `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600` and `SCCACHE_ALLOW_INCREMENTAL=1`. A slot never
+  slot's. A `take` stops a server it finds on the port first and starts one (the start has a hard cap of 4 s, then the program
+  is killed), except the same holder's own working one: a stamp in the slot's temp folder (`server-holder`) names the session
+  that started the running server, and a re-take by that session, which finds the server answering as this slot's, leaves it
+  (a re-take in the middle of a build would kill the compiles in flight). `where` never stops one and writes no stamp;
+  `release` and a sweep stop it, best effort. It then asks the server `--show-stats --stats-format=json` (2 s): the answer must
+  show a live server (`effective_cache_mode` "ReadOnly"; the program prints empty stats with exit 0, mode null, when no server
+  is there, so the exit status says nothing), the pinned version 0.20.1 and the slot's place. On the local level alone the
+  place is `cache_location`, `Local disk: "<SCCACHE_DIR>"`. With the remote level `cache_location` is only
+  "Multi-level (2 levels)", which names no folder, so the identity is the server's `basedirs` (the program adds a trailing
+  slash to each) against the slot's `SCCACHE_BASEDIRS`, its own checkout and CARGO_HOME. Anything else is no server: a READ_WRITE
+  one on the port (a runner's, which a local process pointed at) is refused. If the server cannot be had with the remote level, a take
+  stops it and tries once more with the local level alone, and says so; only when that fails too is there no cache. The server
+  gets its own temp folder, `<root>/ffu-sandboxes/slot<N>/sccache-tmp` (`TMPDIR`, `TMP` and `TEMP` of the server alone, not
+  exported to the build): it outlives the session that started it, and the agent's session folder it would inherit is deleted
+  when the session ends, so the next holder's builds failed "Failed to create temp dir". A port held by a listener that never
+  answers cannot hang a take (the caps add up to 9 s at most, 12 s with the retry), which prints no sccache line and one warning on
+  stderr, and the build is a plain build. The lines: `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=1000000G`,
+  `SCCACHE_LOCAL_RW_MODE=READ_ONLY`, `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME, joined with `;` on Windows and
+  `:` elsewhere), `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600`, `SCCACHE_ALLOW_INCREMENTAL=1` and
+  `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (a server's own I/O error does not fail the build). A slot never
   writes, on either level. The cap is not the configured `gb`: a READ_ONLY server whose cap is below the folder's size tries
   to make room at its start and panics when it cannot delete (sccache's `lru_mod.rs` `make_space`), and the runners fill the
   folder up to their cap, so the slot's is far above any folder (measured with 0.20.1: a READ_ONLY server on a folder it
   cannot write, with this cap, starts and hits; the panic itself was not reproduced on a small folder). `ALLOW_INCREMENTAL`:
   `take` exports `CARGO_INCREMENTAL=0`, but the slot's docs tell a worker to export 1 for a quick edit loop, and sccache then
   refuses every compile (exit 1, "incremental compilation is prohibited") unless it is allowed; with it a `CARGO_INCREMENTAL=1`
-  build succeeds, its incremental crates simply not cached (measured; hits need `CARGO_INCREMENTAL=0`). When `url` is set and
-  `<url>/v1/health` answers within 1 s (one try), the lines for the second level follow: `SCCACHE_MULTILEVEL_CHAIN=disk,webdav`,
-  `SCCACHE_WEBDAV_ENDPOINT`, `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, `SCCACHE_WEBDAV_KEY_PREFIX=Final-Factory_ffu`,
-  `SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`. A server that does not answer
-  leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
+  build succeeds, its incremental crates simply not cached (measured; hits need `CARGO_INCREMENTAL=0`). **The remote level**
+  follows when `url` is set and two probes, one try each and no retry, pass: `<url>/v1/health` within 1 s, and a GET of
+  `<url>/cache/<prefix>/.sccache_check` within 2 s (2xx or 404 is a working store; `<prefix>` is `Final-Factory_ffu`, the
+  repository with `/` as `_`, what the runners' `rust-cache.sh` writes under, or the slot would never hit its entries). The lines:
+  `SCCACHE_MULTILEVEL_CHAIN=disk,webdav`, `SCCACHE_WEBDAV_ENDPOINT=<url>/cache` (no trailing slash, as `rust-cache.sh`: sccache
+  adds its own), `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, `SCCACHE_WEBDAV_KEY_PREFIX=Final-Factory_ffu`,
+  `SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true`, `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`, `SCCACHE_SKIP_CACHE_CHECK=true` and
+  `SCCACHE_CACHE_READ_TIMEOUT_SECS=5`. The last two are for a stalled server: sccache 0.20.1 GETs `<prefix>/.sccache_check`
+  after every miss, READ_ONLY too and with no timeout, which would hang the build, so its own check is off (the probe stands in,
+  once) and a read is given 5 s. A server that does not answer leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
   not there, or the slot has no port, `take` adds none of it (a wrapper that cannot open its cache or reach its server fails
   the build) and prints one warning. The server ends by itself after 10 idle minutes.
 - **Known limit: the loopback route.** The servers listen on 127.0.0.1, and a process of the same user on the machine can point

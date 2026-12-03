@@ -485,6 +485,14 @@ export class RunnerEnv {
       }
       if (!have) continue;
       if (!hasEnv(have, want, this.d.platform)) {
+        // w7864: a configuration that already held the temp folder's names and lacks only the names added since (the compile
+        // cache's FF_*) is past its first restart for the temp folder: what is left is a heal, which runnerEnvHeal "warn" (the
+        // default) does not restart. Decided here, from the configuration read before this pass wrote, since a listener's
+        // environment cannot say it where current() reads the configuration's mtime (Windows), which the write below moves.
+        if (s.done[r.name] !== tmp && (this.d.extraEnv?.(r).length ?? 0) > 0 && hasEnv(have, wantedEnv(tmp, this.d.platform), this.d.platform)) {
+          s.done[r.name] = tmp;
+          changed = true;
+        }
         try {
           await this.d.configure(r, want);
           this.said.delete(`${r.name}/write`);

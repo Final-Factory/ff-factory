@@ -34,7 +34,7 @@ test('one list: the seeds are the slot caches\' folders and the tools are the on
   assert.deepEqual([...SHARED_LOCK_TOOLS].sort(), [...MEDIUM_TOOLS].sort());
   const parents = sharedLockParents();
   assert.deepEqual([...parents.keys()].sort(), ['cache', 'cache/nuget', 'tools']);
-  assert.deepEqual([...parents.get('cache')!].sort(), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache', 'upm', 'uv']);
+  assert.deepEqual([...parents.get('cache')!].sort(), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache', 'sccache-ports', 'upm', 'uv']);
   assert.deepEqual([...parents.get('cache/nuget')!], ['packages']);
   for (const c of WORKER_CACHE_CHILDREN) assert.ok(!parents.get('cache')!.has(c), `${c} stays the workers'`);
   // w7864: the compile cache's folder is locked like the seeds (only the CI runners, which no fence confines, write it; a
@@ -148,7 +148,7 @@ test('Linux: "on" leaves players and seed out and opens only the other children 
     for (let k = i + 2; on[k] === '--except'; k += 2) out.push(on[k + 1]);
     return out;
   };
-  assert.deepEqual(children('cache'), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache', 'upm', 'uv']);
+  assert.deepEqual(children('cache'), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache', 'sccache-ports', 'upm', 'uv']);
   assert.deepEqual(children('cache/nuget'), ['packages']);
   // w7004: uv, gh, python and rust are named though this root has none (Mac and Linux keep theirs in the daemon's folder): ff-landlock.py only skips a name it is given.
   assert.deepEqual(children('tools'), ['gh', 'low', 'node', 'python', 'rust', 'sccache-0.20.1', 'unity-low', 'uv']);

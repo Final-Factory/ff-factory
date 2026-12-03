@@ -33,10 +33,16 @@ export interface PortRegistry {
 }
 
 /**
- * The registry file: `cache/sccache-ports.json` of the outermost worker root above this instance's, so every instance of the
+ * The registry file: `cache/sccache-ports/ports.json` of the outermost worker root above this instance's, so every instance of the
  * machine (BEAST: F:\ffw, F:\ffw\ben-factory\worker, F:\ffw\math-factory\worker) reads one file, and a lone root has its own. An
  * enclosing root is the parent's or, past an instance's container folder (`ben-factory`), the grandparent's; a folder is a
- * worker root by machine/runnerOwner.ts's isRoot (a root.json or a daemon folder). `FF_SCCACHE_PORTS_FILE` names another place.
+ * worker root by machine/runnerOwner.ts's isRoot (a root.json or a daemon folder). `FF_SCCACHE_PORTS_FILE` names another place (two
+ * instances that are not nested need it, set to one path for both).
+ *
+ * In a folder of its own, a locked one (machine/sharedLockPaths.ts SHARED_LOCK_CACHE_DIRS): a fenced worker may write the files of
+ * `cache` itself (the Seatbelt profile denies a literal for `cache` and what is under the locked folders only) and would write a
+ * port into the registry, or take its lock. Not inside `cache/sccache`, the disk level itself: sccache reads every file there as
+ * a cache entry and evicts the least recently used ones when a cache over its cap makes room, which a file it never reads is.
  * Undefined with no worker root and no override: nothing to give a port from.
  */
 export function portRegistryFile(workerRoot: string | undefined, d: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; isRoot?: (dir: string) => boolean } = {}): string | undefined {
@@ -53,7 +59,7 @@ export function portRegistryFile(workerRoot: string | undefined, d: { platform?:
     if (!outer) break;
     top = outer;
   }
-  return p.join(top, 'cache', 'sccache-ports.json');
+  return p.join(top, 'cache', 'sccache-ports', 'ports.json');
 }
 
 const spell = (p: string, platform: NodeJS.Platform) => {

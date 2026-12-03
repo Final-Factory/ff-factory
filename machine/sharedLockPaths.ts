@@ -11,7 +11,8 @@
  * exist, which neither fence minds (Seatbelt matches paths, and Landlock only skips the names it is given); the sccache is
  * placed on every OS. Also locked (w7864): `cache/sccache`, the compile cache's disk level, which only the CI runners (and
  * `worker.ts tools`) write: a sandbox worker's slot reads it (READ_ONLY sccache) and no worker can poison what the next main
- * build takes as a hit. It is a locked folder of its own and no seed (nothing is cloned from it). Workers still write
+ * build takes as a hit; and `cache/sccache-ports`, the daemons' port registry (a fenced worker could otherwise write a port into
+ * it or take its lock: a file directly in `cache` is writable under Seatbelt, which denies the locked paths and no literal for `cache`). It is a locked folder of its own and no seed (nothing is cloned from it). Workers still write
  * cache/slots, cache/uv-tools, cache/uv-bin, cache/xdg and the other tools children; cache/cargo is a seed (w5616), each slot's
  * CARGO_HOME its own clone.
  *
@@ -26,8 +27,11 @@ import { isLink } from '../server/fsLink.ts';
 
 /** The seeds of the cloned caches, under `<root>/cache` ('/'-separated). */
 export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright', 'cargo'] as const;
-/** w7864: the locked folders of `cache` that are no seed: written by the CI runners alone, read by the slots (sccache's disk level). */
-export const SHARED_LOCK_CACHE_DIRS = ['sccache'] as const;
+/**
+ * w7864: the locked folders of `cache` that are no seed: `sccache`, the disk level, written by the CI runners alone and read by the
+ * slots; `sccache-ports`, the daemons' registry of the servers' ports (compileCachePorts.ts), written by the daemons and read by nobody else.
+ */
+export const SHARED_LOCK_CACHE_DIRS = ['sccache', 'sccache-ports'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
 export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1'] as const;
 /**
