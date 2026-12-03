@@ -28,8 +28,8 @@ import { DeviceLog, Devices, deviceCookie, deviceId, newDeviceId, type DeviceApp
  *     owner approved for them opens no session but a request an owner answers in the portal; the browser that redeems a
  *     set-password link is approved by it;
  *   - owner device approval (w5524, config ownerDeviceApproval, default "advisory"): an owner's login from outside the
- *     tailnet on a browser no owner approved for them is let in but logged as one that would need approval; over the
- *     tailnet it approves its browser. It never holds or refuses an owner (advisory only; enforcement is a later change).
+ *     tailnet on a browser no owner approved for them is let in but logged as one that would need approval ("advisory"),
+ *     or held for an owner's approval ("enforce", w7465); over the tailnet it is never held and approves its browser.
  */
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -62,6 +62,8 @@ interface SessionRecord {
   expires: number;
   /** SHA-256 of the browser's device cookie, when it sent one: revoking that device ends the session. */
   device?: string;
+  /** Opened over the tailnet (w7474): turning ownerDeviceApproval to "enforce" never ends it. */
+  tailnet?: true;
 }
 
 /** The browser an owner's login is bound to by owner device approval (w5524), and its new device cookie if it had none. */
@@ -148,6 +150,12 @@ export class Auth {
   private readonly onTailnet: (req: http.IncomingMessage) => boolean;
   /** Told when a member's login from a new browser starts waiting for an owner (index.ts: a push to the owners). */
   onDevicePending?: (d: DeviceView) => void;
+  /**
+   * Told the key of each session that ends (w7497: logout, a password change, a removed login, a revoked browser, expiry,
+   * the enforce sweep or the enforce check at use), so index.ts closes the page and live-view sockets opened with it. The
+   * key is the SHA-256 kept in auth-sessions.json, not the cookie; never log it.
+   */
+  onSessionEnded?: (key: string) => void;
 
   /**
    * opts: trustProxy, deviceApproval and ownerDeviceApproval as config has them now (a function reads it live); onTailnet,
@@ -225,11 +233,15 @@ export class Auth {
     rec.role ??= old ? 'owner' : all.length ? 'member' : 'owner';
     this.writeUsers([...all.filter((u) => u.username !== username), rec]);
     // A password change logs that user out everywhere.
-    for (const [id, s] of this.sessions) if (s.username === username) this.sessions.delete(id);
+    for (const [id, s] of this.sessions) if (s.username === username) this.dropSession(id);
     this.persistSessions();
   }
 
-  /** Change a login's display name or role, keeping its password and sessions. */
+  /**
+   * Change a login's display name or role, keeping its password and sessions. Its caller is the user CLI, a process of
+   * its own; a member made an owner under ownerDeviceApproval "enforce" loses their unapproved sessions in the running
+   * portal at their next use (user(), w7486), not here.
+   */
   setProfile(username: string, profile: UserProfile) {
     const all = this.users();
     const old = all.find((u) => u.username === username);
@@ -253,7 +265,7 @@ export class Auth {
     if (theirs.length) writeJsonDurable(this.keysFile, keys.filter((k) => k.user !== username), { indent: 2 });
     this.writeUsers(all.filter((u) => u !== old));
     let sessions = 0;
-    for (const [id, s] of this.sessions) if (s.username === username && this.sessions.delete(id)) sessions++;
+    for (const [id, s] of this.sessions) if (s.username === username && this.dropSession(id)) sessions++;
     if (sessions) this.persistSessions();
     // Its device records too, or a deleted member's pending request would stay in the owners' bar (w10).
     const devices = this.devices.removeUser(username);
@@ -432,14 +444,24 @@ export class Auth {
       return { ok: true, cookie: this.newSession(req, username, sha(dev)) };
     }
     if ((user.role ?? 'owner') === 'owner') {
-      // w5524: owner device approval only records; it never refuses or holds an owner's login. Any error in it (the device
-      // store, the log, the setting) is logged and the login goes on as with the setting off.
-      let seen: OwnerDeviceSeen | undefined;
+      // w5524/w7465: owner device approval. A setting that cannot be read is the default ("advisory"), and a tailnet test
+      // that throws is "not the tailnet". An error in the check itself: in "advisory" (and over the tailnet in any mode)
+      // the login goes on as with the setting off; in "enforce" from outside the tailnet it is refused, since letting in
+      // on an error would let a password alone through (docs/identity.md "Owner device approval", the way back in).
+      const mode = this.ownerMode();
+      const tailnet = this.isTailnet(req);
+      let seen: OwnerDeviceSeen | LoginResult | undefined;
       try {
-        seen = this.ownerDevice(req, username, ip);
+        seen = this.ownerDevice(req, username, ip, mode, tailnet);
       } catch (e) {
-        console.warn(`owner device check for "${username}" from ${quoteForLog(ip)} failed; let in: ${(e as Error)?.message ?? String(e)}`);
+        const why = (e as Error)?.message ?? String(e);
+        if (mode === 'enforce' && !tailnet) {
+          console.warn(`owner device check for "${username}" from ${quoteForLog(ip)} failed; refused (ownerDeviceApproval enforce): ${why}`);
+          return { ok: false, status: 503, error: 'The new-device check failed. Sign in over the tailnet, or have the operator set ownerDeviceApproval to "advisory".' };
+        }
+        console.warn(`owner device check for "${username}" from ${quoteForLog(ip)} failed; let in: ${why}`);
       }
+      if (seen && 'ok' in seen) return seen;
       if (seen) return { ok: true, cookie: this.newSession(req, username, sha(seen.device)), ...(seen.deviceCookie ? { deviceCookie: seen.deviceCookie } : {}) };
     }
     console.log(`login ok for "${username}" from ${quoteForLog(ip)}`);
@@ -447,32 +469,108 @@ export class Auth {
     return { ok: true, cookie: this.newSession(req, username, dev && sha(dev)) };
   }
 
+  /** ownerDeviceApproval now: "off" and "enforce" as set; anything else, or a setting that throws, is the default "advisory". */
+  private ownerMode(): OwnerDeviceApproval {
+    try {
+      const m = this.ownerDeviceApproval();
+      return m === 'off' || m === 'enforce' ? m : 'advisory';
+    } catch (e) {
+      console.warn(`ownerDeviceApproval could not be read; advisory: ${(e as Error)?.message ?? String(e)}`);
+      return 'advisory';
+    }
+  }
+
+  private isTailnet(req: http.IncomingMessage): boolean {
+    try {
+      return this.onTailnet(req);
+    } catch (e) {
+      console.warn(`tailnet test failed; not the tailnet: ${(e as Error)?.message ?? String(e)}`);
+      return false;
+    }
+  }
+
   /**
-   * Owner device approval (w5524) for an owner's right password: the browser to bind the session to, or undefined when
-   * ownerDeviceApproval is off. It only records, and never holds or refuses the login (lothsahn, w5524: advisory only,
-   * enforcement in a later change): an approved browser is seen again; over the tailnet the browser is approved by the
-   * login ("tailnet login"); any other browser gets a pending request for the owners (marked advisory) and a device log
-   * line saying the login would need approval (or would be refused, for a browser an owner denied), and is let in.
+   * Owner device approval (w5524, w7465) for an owner's right password: the browser to bind the session to, a held (202)
+   * or refused (403) answer under "enforce", or undefined when ownerDeviceApproval is off. An approved browser is seen
+   * again; over the tailnet the browser is approved by the login ("tailnet login") and never held, in any mode, so there is
+   * always a way in. Any other browser gets a pending request for the owners and a device log line: under "advisory" it
+   * is let in (would need approval, or would be refused for a browser an owner denied); under "enforce" it waits for an
+   * owner to approve it from a browser already approved, or is refused when an owner denied it.
    */
-  private ownerDevice(req: http.IncomingMessage, username: string, ip: string): OwnerDeviceSeen | undefined {
-    if (this.ownerDeviceApproval() === 'off') return undefined;
+  private ownerDevice(req: http.IncomingMessage, username: string, ip: string, mode: OwnerDeviceApproval, tailnet: boolean): OwnerDeviceSeen | LoginResult | undefined {
+    if (mode === 'off') return undefined;
     const given = deviceId(req);
     const device = given ?? newDeviceId();
-    const seen: OwnerDeviceSeen = { device, ...(given ? {} : { deviceCookie: deviceCookie(device, this.isHttps(req)) }) };
+    const setDevice = given ? undefined : deviceCookie(device, this.isHttps(req));
+    const seen: OwnerDeviceSeen = { device, ...(setDevice ? { deviceCookie: setDevice } : {}) };
     const known = this.devices.find(username, sha(device));
-    if (known?.status === 'approved' || this.onTailnet(req)) {
+    if (known?.status === 'approved' || tailnet) {
       const d = this.devices.upsert(username, sha(device), req, ip, 'approved', 'tailnet login');
       console.log(`login ok for owner "${username}" from ${quoteForLog(ip)} on ${known?.status === 'approved' ? 'approved' : 'tailnet-approved'} device ${d.id}`);
       return seen;
     }
     const refused = known?.status === 'denied';
-    const d = this.devices.upsert(username, sha(device), req, ip, 'pending', undefined, true);
-    this.deviceLog.add({ username, device: d.id, label: d.label, ip, userAgent: d.userAgent, mode: 'advisory', outcome: refused ? 'would-be-refused' : 'would-need-approval' });
-    console.warn(`owner login for "${username}" from ${quoteForLog(ip)} would need approval: device ${d.id} (${d.label}) ${refused ? 'was refused' : 'is not approved'}; let in (ownerDeviceApproval advisory)`);
-    return seen;
+    const d = this.devices.upsert(username, sha(device), req, ip, 'pending', undefined, mode === 'advisory');
+    const line = { username, device: d.id, label: d.label, ip, userAgent: d.userAgent, mode };
+    if (mode === 'advisory') {
+      this.deviceLog.add({ ...line, outcome: refused ? 'would-be-refused' : 'would-need-approval' });
+      console.warn(`owner login for "${username}" from ${quoteForLog(ip)} would need approval: device ${d.id} (${d.label}) ${refused ? 'was refused' : 'is not approved'}; let in (ownerDeviceApproval advisory)`);
+      return seen;
+    }
+    if (refused) {
+      this.deviceLog.add({ ...line, outcome: 'refused' });
+      console.warn(`owner login for "${username}" from ${quoteForLog(ip)}: device ${d.id} was refused (ownerDeviceApproval enforce)`);
+      return { ok: false, status: 403, error: 'An owner refused this device. Ask an owner to approve it in FF Factory, or sign in over the tailnet.' };
+    }
+    this.deviceLog.add({ ...line, outcome: 'held' });
+    console.warn(`owner login for "${username}" from ${quoteForLog(ip)} waits for an owner to approve device ${d.id} (${d.label}) (ownerDeviceApproval enforce)`);
+    if (!known) {
+      // A notification that fails leaves the login held, never an error: the request shows in the owners' bar anyway.
+      try {
+        this.onDevicePending?.(this.view(d));
+      } catch (e) {
+        console.warn(`new-device notice for "${username}" failed: ${(e as Error)?.message ?? String(e)}`);
+      }
+    }
+    return { ok: false, status: 202, pending: true, error: 'This device is new: an owner must approve it in FF Factory from a device already approved, or sign in once over the tailnet. This page signs you in once they do.', ...(setDevice ? { deviceCookie: setDevice } : {}) };
   }
 
-  /** The logins owner device approval would have held, newest first (the owners' Devices list). */
+  /**
+   * Under ownerDeviceApproval "enforce" (w7465), whether this request may approve, deny or revoke a device: only from a
+   * browser already approved for its login, or over the tailnet, so a browser signed in with the password alone (in
+   * advisory, before enforce was turned on) cannot approve itself. Undefined when it may, else why not. Off and advisory:
+   * any owner session, as before.
+   */
+  deviceDecisionRefusal(req: http.IncomingMessage): string | undefined {
+    if (this.ownerMode() !== 'enforce' || this.isTailnet(req)) return undefined;
+    const username = this.user(req);
+    const dev = deviceId(req);
+    try {
+      if (username && dev && this.devices.find(username, sha(dev))?.status === 'approved') return undefined;
+    } catch (e) {
+      console.warn(`device decision check for "${username}" failed; refused: ${(e as Error)?.message ?? String(e)}`);
+    }
+    return 'With ownerDeviceApproval "enforce", devices are approved, denied or revoked from a browser already approved, or over the tailnet.';
+  }
+
+  /**
+   * The whole of POST /api/devices/:id/(approve|deny|revoke) (index.ts, DEVICE_DECISION_PATH) but its HTTP framing, here
+   * so a test runs the route itself (w7474): an owner's session only; under enforce only a browser already approved, or
+   * the tailnet (deviceDecisionRefusal); an unknown device is 404.
+   */
+  deviceDecisionRoute(req: http.IncomingMessage, id: string, action: 'approve' | 'deny' | 'revoke'): { status: 200; device: DeviceView } | { status: 403 | 404; error: string } {
+    const me = this.userInfo(this.user(req));
+    if (me?.role !== 'owner') return { status: 403, error: 'only an owner approves devices' };
+    const refused = this.deviceDecisionRefusal(req);
+    if (refused) return { status: 403, error: refused };
+    try {
+      return { status: 200, device: this.decideDevice(id, action, me.userId) };
+    } catch (e) {
+      return { status: 404, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  /** The logins owner device approval held, refused, or (advisory) would have, newest first (the owners' Devices list). */
   deviceLogList(): DeviceLogEntry[] {
     return this.deviceLog.list().reverse();
   }
@@ -503,16 +601,46 @@ export class Auth {
     const d = this.devices.decide(id, action, by);
     if (action !== 'approve') {
       let n = 0;
-      for (const [k, s] of this.sessions) if (s.username === d.username && s.device === d.sha256 && this.sessions.delete(k)) n++;
+      for (const [k, s] of this.sessions) if (s.username === d.username && s.device === d.sha256 && this.dropSession(k)) n++;
       if (n) this.persistSessions();
     }
     console.log(`device ${d.id} of "${d.username}" (${d.label}): ${action} by ${by}`);
     return this.view(d);
   }
 
+  /**
+   * Under ownerDeviceApproval "enforce" (w7474): end every owner session that was not opened over the tailnet and whose
+   * browser is not approved for its login (sessions opened under advisory or off from an unknown browser, and those with
+   * no device binding), so turning enforce on leaves no session enforce would not have let in. Off and advisory: nothing.
+   * Called when the setting changes to "enforce" (set_app_config) and at the portal's start. Logs and answers the count
+   * only, never an id or a cookie. A session opened before w7474 carries no tailnet mark: it stays only if its browser
+   * is approved (a tailnet login approves its browser in advisory and enforce). A member made an owner later (the user
+   * CLI) is held to the same rule at each session's next use (user(), w7486).
+   */
+  endUnapprovedOwnerSessions(why: string): number {
+    if (this.ownerMode() !== 'enforce') return 0;
+    const now = Date.now();
+    let n = 0;
+    for (const [k, s] of this.sessions) {
+      if (s.expires <= now || s.tailnet) continue;
+      const role = this.userInfo(s.username)?.role;
+      if (role !== 'owner') continue;
+      let approved = false;
+      try {
+        approved = this.ownerSessionApproved(s);
+      } catch (e) {
+        console.warn(`owner session check failed; ended (ownerDeviceApproval enforce): ${(e as Error)?.message ?? String(e)}`);
+      }
+      if (!approved && this.dropSession(k)) n++;
+    }
+    if (n) this.persistSessions();
+    console.log(`ownerDeviceApproval enforce (${why}): ended ${n} owner session(s) not opened over the tailnet on a browser not approved (w7474)`);
+    return n;
+  }
+
   private newSession(req: http.IncomingMessage, username: string, device?: string): string {
     const id = randomBytes(32).toString('hex');
-    this.sessions.set(sha(id), { username, expires: Date.now() + SESSION_TTL_MS, ...(device ? { device } : {}) });
+    this.sessions.set(sha(id), { username, expires: Date.now() + SESSION_TTL_MS, ...(device ? { device } : {}), ...(this.isTailnet(req) ? { tailnet: true as const } : {}) });
     this.persistSessions();
     const secure = this.isHttps(req) ? '; Secure' : '';
     return `${COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${secure}`;
@@ -558,8 +686,25 @@ export class Auth {
 
   logout(req: http.IncomingMessage) {
     const id = this.sessionId(req);
-    if (id && this.sessions.delete(sha(id))) this.persistSessions();
+    if (id && this.dropSession(sha(id))) this.persistSessions();
     return `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+  }
+
+  /** The key a request's session is kept by (sessions' SHA-256 of the cookie), for onSessionEnded; never log it. */
+  sessionKey(req: http.IncomingMessage): string | undefined {
+    const id = this.sessionId(req);
+    return id ? sha(id) : undefined;
+  }
+
+  /** End one session and tell onSessionEnded; the caller persists. A hook that throws is logged and ignored. */
+  private dropSession(key: string): boolean {
+    if (!this.sessions.delete(key)) return false;
+    try {
+      this.onSessionEnded?.(key);
+    } catch (e) {
+      console.warn(`onSessionEnded failed: ${(e as Error)?.message ?? String(e)}`);
+    }
+    return true;
   }
 
   private sessionId(req: http.IncomingMessage) {
@@ -574,17 +719,42 @@ export class Auth {
     const s = this.sessions.get(key);
     if (!s) return undefined;
     if (s.expires < Date.now()) {
-      this.sessions.delete(key);
+      this.dropSession(key);
       this.persistSessions();
       return undefined;
     }
-    if (!this.userInfo(s.username)) {
+    const info = this.userInfo(s.username);
+    if (!info) {
       console.warn(`session of "${s.username}" ended: that login no longer exists`);
-      this.sessions.delete(key);
+      this.dropSession(key);
       this.persistSessions();
       return undefined;
+    }
+    // w7486: under enforce, an owner's session must be one enforce would have let in: opened over the tailnet, or on a
+    // browser approved for the login. The start and set_app_config sweeps catch the owners of that moment; this catches a
+    // member made an owner since (the user CLI writes users.json from a process of its own, read here live). Off and
+    // advisory: nothing. A failed check refuses this request and keeps the session; the log has no name, id or cookie.
+    if (info.role === 'owner' && !s.tailnet && this.ownerMode() === 'enforce') {
+      let approved: boolean;
+      try {
+        approved = this.ownerSessionApproved(s);
+      } catch (e) {
+        console.warn(`owner session check failed; request refused, session kept (ownerDeviceApproval enforce): ${(e as Error)?.message ?? String(e)}`);
+        return undefined;
+      }
+      if (!approved) {
+        this.dropSession(key);
+        this.persistSessions();
+        console.log('ownerDeviceApproval enforce: ended an owner session at its use: not opened over the tailnet, on a browser not approved (w7486)');
+        return undefined;
+      }
     }
     return s.username;
+  }
+
+  /** Whether a session's browser is approved for its login (owner device approval); throws when the store can't be read. */
+  private ownerSessionApproved(s: SessionRecord): boolean {
+    return !!s.device && this.devices.findForSession(s.username, s.device)?.status === 'approved';
   }
 
   private persistSessions() {

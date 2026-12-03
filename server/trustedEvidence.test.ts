@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { checkoutScript, findPrEvidence, refreshTrustedCheckout, resolveTrusted, trustedAgentsCheckout, trustedEvidenceRun, trustedPathValue } from '../machine/evidenceGate.ts';
+import { checkoutScript, findPrEvidence, refreshTrustedCheckout, resolveTrusted, trustedAgentsCheckout, trustedEvidenceRun, trustedPathValue, trustedPython } from '../machine/evidenceGate.ts';
 import { makeGhEvidence } from './guard.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * w5542 (w5451 item 4): the guard's Evidence check runs in the agent host, above the worker fence, and picked the newest
@@ -32,8 +32,8 @@ const plugin = (dir: string, version: string, script: string) => {
   put(path.join(dir, 'skills', 'evidence-gate', 'pr_evidence.py'), script);
 };
 
-test('w5542: a planted 999 pr_evidence.py in the plugin cache, the tools checkout or FF_SKILLS is never run; the trusted copy is', { skip: !hasPython && `no ${PY}` }, () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w5542-root-'));
+test('w5542: a planted 999 pr_evidence.py in the plugin cache, the tools checkout or FF_SKILLS is never run; the trusted copy is', { skip: !hasPython && `no ${PY}` }, async (t) => {
+  const root = tmpDir('w5542-root-', t);
   const marks = path.join(root, 'tmp', 'marks');
   fs.mkdirSync(marks, { recursive: true });
   const appDir = path.join(root, 'daemon');
@@ -63,25 +63,25 @@ test('w5542: a planted 999 pr_evidence.py in the plugin cache, the tools checkou
   assert.equal(findPrEvidence({ env, home: root }), path.join(root, 'claude', 'plugins', 'cache', 'final-factory-agents', 'ff-agents', '999.0.0', 'skills', 'evidence-gate', 'pr_evidence.py'));
   const lines: string[] = [];
   const ev = makeGhEvidence({ prUrl: () => 'https://github.com/Final-Factory/FinalFactory/pull/4328', appDir, refresh: () => undefined, log: (l) => lines.push(l) });
-  assert.equal(ev('4328', 'Final-Factory/FinalFactory', path.join(root, 'sandboxes', 's1'), env), undefined, 'the trusted copy passed it');
+  assert.equal(await ev('4328', 'Final-Factory/FinalFactory', path.join(root, 'sandboxes', 's1'), env), undefined, 'the trusted copy passed it');
   assert.deepEqual(fs.readdirSync(marks).sort(), ['trusted'], 'only the trusted copy ran');
   assert.match(lines.join('\n'), /evidence check Final-Factory\/FinalFactory#4328: .* -s .*exit 0/);
   assert.doesNotMatch(lines.join('\n'), new RegExp(path.join(root, 'unity-slots').replace(/[\\.]/g, '\\$&')), 'not the planted python');
 });
 
-test('w5542: with no trusted copy the merge is refused, even when planted copies are there', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w5542-none-'));
+test('w5542: with no trusted copy the merge is refused, even when planted copies are there', async (t) => {
+  const root = tmpDir('w5542-none-', t);
   plugin(path.join(root, 'tools', 'final-factory-agents', 'plugins', 'ff-agents'), '999.0.0', 'print("PASS")');
   let ran = 0;
   const ev = makeGhEvidence({ prUrl: () => 'https://github.com/Final-Factory/FinalFactory/pull/1', appDir: path.join(root, 'daemon'), refresh: () => 'git clone: network unreachable', run: () => (ran++, { status: 0, stdout: 'PASS', stderr: '' }), log: () => undefined });
-  assert.match(ev('1', undefined, root, { FF_WORKER_ROOT: root }) ?? '', /no pr_evidence\.py found.*the guard's trusted copy: git clone: network unreachable/);
+  assert.match((await ev('1', undefined, root, { FF_WORKER_ROOT: root })) ?? '', /no pr_evidence\.py found.*the guard's trusted copy: git clone: network unreachable/);
   assert.equal(ran, 0);
   // Another repository is not checked at all.
-  assert.equal(makeGhEvidence({ prUrl: () => 'https://github.com/Final-Factory/ff-factory/pull/2', appDir: root, refresh: () => { throw new Error('not asked'); } })('2', undefined, root, {}), undefined);
+  assert.equal(await makeGhEvidence({ prUrl: () => 'https://github.com/Final-Factory/ff-factory/pull/2', appDir: root, refresh: () => { throw new Error('not asked'); } })('2', undefined, root, {}), undefined);
 });
 
-test('w5542: a stale trusted copy is fetched again once and run again; a real FAIL still refuses', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w5542-stale-'));
+test('w5542: a stale trusted copy is fetched again once and run again; a real FAIL still refuses', async (t) => {
+  const root = tmpDir('w5542-stale-', t);
   const appDir = path.join(root, 'daemon');
   put(checkoutScript(trustedAgentsCheckout(appDir)), '');
   const STALE = 'evidence-gate: FAIL\n- this pr_evidence.py is ff-agents 1.37.22, but 1.37.23 is released: update it\n';
@@ -91,10 +91,10 @@ test('w5542: a stale trusted copy is fetched again once and run again; a real FA
     run: () => { const a = answers.shift()!; return { status: a.startsWith('PASS') ? 0 : 1, stdout: a, stderr: '' }; },
   });
   const r1: boolean[] = [];
-  assert.equal(make([STALE, 'PASS'], r1)('9', undefined, root, { FF_WORKER_ROOT: root, PATH: process.env.PATH ?? '' }), undefined);
+  assert.equal(await make([STALE, 'PASS'], r1)('9', undefined, root, { FF_WORKER_ROOT: root, PATH: process.env.PATH ?? '' }), undefined);
   assert.deepEqual(r1, [false, true], 'a check by age, then one forced fetch');
   const r2: boolean[] = [];
-  assert.match(make([STALE, 'evidence-gate: FAIL\n- no \'Not verified:\' line\n'], r2)('9', undefined, root, { FF_WORKER_ROOT: root, PATH: process.env.PATH ?? '' }) ?? '', /no 'Not verified:' line/);
+  assert.match((await make([STALE, 'evidence-gate: FAIL\n- no \'Not verified:\' line\n'], r2)('9', undefined, root, { FF_WORKER_ROOT: root, PATH: process.env.PATH ?? '' })) ?? '', /no 'Not verified:' line/);
   assert.deepEqual(r2, [false, true]);
 });
 
@@ -133,8 +133,8 @@ test('w5542: the run has no PYTHON* setting, -s, the checkout as cwd, and the sa
   assert.match('error' in bad ? bad.error : '', /workers can write/);
 });
 
-test('w5542: the trusted checkout is cloned aside and renamed into place, fetched when old or forced, kept when a fetch fails', () => {
-  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'w5542-co-'));
+test('w5542: the trusted checkout is cloned aside and renamed into place, fetched when old or forced, kept when a fetch fails', async (tc) => {
+  const app = tmpDir('w5542-co-', tc);
   const co = trustedAgentsCheckout(app);
   const calls: string[][] = [];
   let fetchWorks = true;
@@ -145,20 +145,70 @@ test('w5542: the trusted checkout is cloned aside and renamed into place, fetche
     return { code: args.includes('fetch') && !fetchWorks ? 128 : 0, stderr: args.includes('fetch') && !fetchWorks ? 'fatal: unable to access' : '' };
   };
   const deps = { git, now: () => t };
-  assert.equal(refreshTrustedCheckout(co, deps), undefined);
+  assert.equal(await refreshTrustedCheckout(co, deps), undefined);
   assert.equal(calls[0]![0], 'clone');
   assert.notEqual(calls[0]!.at(-1), co, 'cloned into a folder of its own');
   assert.ok(fs.existsSync(path.join(co, '.git', 'HEAD')), 'then renamed into place');
   calls.length = 0;
   // Fresh (the marker's mtime is now; the fake clock is far behind it): no fetch.
   t = Date.now();
-  assert.equal(refreshTrustedCheckout(co, deps), undefined);
+  assert.equal(await refreshTrustedCheckout(co, deps), undefined);
   assert.deepEqual(calls, []);
-  assert.equal(refreshTrustedCheckout(co, deps, { force: true }), undefined);
+  assert.equal(await refreshTrustedCheckout(co, deps, { force: true }), undefined);
   assert.deepEqual(calls.map((a) => a[2]), ['fetch', 'reset']);
   calls.length = 0;
   t = Date.now() + 11 * 60_000;
   fetchWorks = false;
-  assert.match(refreshTrustedCheckout(co, deps) ?? '', /git fetch .*unable to access/);
+  assert.match((await refreshTrustedCheckout(co, deps)) ?? '', /git fetch .*unable to access/);
   assert.ok(fs.existsSync(path.join(co, '.git', 'HEAD')), 'the copy it had stays');
+});
+
+test('w6899: a Microsoft Store app execution alias never wins the lookup, and the refusal says it was skipped', () => {
+  const store = 'C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\WindowsApps';
+  // statSync of an alias is EACCES (measured), so exists() is false; lstat sees it, which is how it is named.
+  const there = (p: string) => p === `${store}\\python.exe`;
+  const skipped: string[] = [];
+  assert.equal(resolveTrusted('python', `${store};C:\\Windows\\System32`, path.win32, () => false, '.EXE', skipped, there), undefined);
+  assert.deepEqual(skipped, [`${store}\\python.exe`]);
+  // Even one statSync could read (an older Windows) is skipped, and a real python after it is found.
+  assert.equal(resolveTrusted('python', `${store};C:\\Python313`, path.win32, () => true, '.EXE'), 'C:\\Python313\\python.exe');
+  assert.equal(resolveTrusted('python', `${store.toLowerCase()}\\;D:\\py`, path.win32, () => true, '.EXE'), 'D:\\py\\python.exe', 'any case, a trailing slash');
+  // POSIX paths are not Windows aliases.
+  assert.equal(resolveTrusted('python3', '/x/Microsoft/WindowsApps', path.posix, () => true), '/x/Microsoft/WindowsApps/python3');
+  const t = trustedPython({ workerEnv: { PATH: store }, host: {}, root: 'F:\\ffw', appDir: 'F:\\ffw\\daemon', platform: 'win32', exists: () => false, there });
+  assert.ok('error' in t);
+  assert.equal(
+    t.error,
+    "no python on a trusted PATH (skipped C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe: a Microsoft Store app execution alias, not a Python); the daemon's own F:\\ffw\\daemon\\python-3.13.17\\python.exe is not there yet, which the next machine update puts there",
+  );
+});
+
+test('w6923: on a Mac or Linux PC the daemon\'s own pinned python (bin/python3, tools.sh) comes before the PATH; FF_PYTHON still wins', () => {
+  const own = '/ffw/daemon/python-3.13.17/bin/python3';
+  const has = new Set([own, '/usr/bin/python3', '/opt/mine/python3']);
+  for (const platform of ['darwin', 'linux'] as NodeJS.Platform[]) {
+    const base = { workerEnv: { PATH: '/usr/bin' }, root: '/ffw', appDir: '/ffw/daemon', platform, exists: (p: string) => has.has(p) };
+    assert.deepEqual(trustedPython({ ...base, host: {} }), { python: own, env: { PATH: '/usr/bin' } });
+    const pinned = trustedPython({ ...base, host: { FF_PYTHON: '/opt/mine/python3' } });
+    assert.equal('python' in pinned && pinned.python, '/opt/mine/python3');
+  }
+  has.delete(own);
+  const fallback = trustedPython({ workerEnv: { PATH: '/usr/bin' }, host: {}, root: '/ffw', appDir: '/ffw/daemon', platform: 'linux', exists: (p) => has.has(p) });
+  assert.equal('python' in fallback && fallback.python, '/usr/bin/python3', 'a machine with no pinned python yet keeps its PATH python3');
+  const none = trustedPython({ workerEnv: { PATH: '/usr/bin' }, host: {}, root: '/ffw', appDir: '/ffw/daemon', platform: 'darwin', exists: () => false });
+  assert.equal('error' in none && none.error, "no python3 on a trusted PATH; the daemon's own /ffw/daemon/python-3.13.17/bin/python3 is not there yet, which the next machine update puts there");
+});
+
+test('w6899: on Windows the daemon\'s own pinned python comes before the PATH; FF_PYTHON still wins, and other platforms keep the PATH', () => {
+  const own = 'F:\\ffw\\daemon\\python-3.13.17\\python.exe';
+  const has = new Set([own, 'C:\\Python310\\python.exe', 'C:\\Mine\\python.exe']);
+  const base = { workerEnv: { PATH: 'C:\\Python310' }, root: 'F:\\ffw', appDir: 'F:\\ffw\\daemon', platform: 'win32' as NodeJS.Platform, exists: (p: string) => has.has(p) };
+  assert.deepEqual(trustedPython({ ...base, host: {} }), { python: own, env: { PATH: 'C:\\Python310' } });
+  const pinned = trustedPython({ ...base, host: { FF_PYTHON: 'C:\\Mine\\python.exe' } });
+  assert.equal('python' in pinned && pinned.python, 'C:\\Mine\\python.exe');
+  has.delete(own);
+  const fallback = trustedPython({ ...base, host: {} });
+  assert.equal('python' in fallback && fallback.python, 'C:\\Python310\\python.exe', 'a machine with no daemon python yet keeps its PATH python');
+  const mac = trustedPython({ workerEnv: { PATH: '/usr/bin' }, host: {}, root: '/ffw', appDir: '/ffw/daemon', platform: 'darwin', exists: (p) => p === '/usr/bin/python3' || p === '/ffw/daemon/python-3.13.17/python.exe' });
+  assert.equal('python' in mac && mac.python, '/usr/bin/python3');
 });

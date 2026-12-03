@@ -22,9 +22,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
-import { findTranscript, projectSlug } from './claudeHome.ts';
+import { findTranscript, projectSlug, SLOT_HOMES_CHILD } from './claudeHome.ts';
 import { sessionIdOf } from './workerFence.ts';
 import { currentAccount, type Exec } from '../machine/lowIntegrity.ts';
+import { isLink, isTrickName, hasTrickName, TRICK_WHY } from './fsLink.ts';
+import { execFileOffThread } from './spawnThread.ts';
 
 /** The folder label (inherited by what is made inside) and the file label. */
 const DIR_LOW = '(OI)(CI)low';
@@ -47,40 +49,93 @@ const realIcacls: IcaclsSync = (args) => {
  * Setting a label needs WRITE_OWNER; where the account has it only through a group ACE icacls answers "Access is denied",
  * and the owner may still grant itself Full first (lowIntegrity.ts labelLow, measured w5402).
  */
-function icaclsLabel(target: string, label: string, icacls: IcaclsSync, account: string | undefined): void {
+function* icaclsLabel(target: string, label: string, account: string | undefined): Steps<void> {
   const args = [target, '/setintegritylevel', label];
-  let r = icacls(args);
+  let r = yield args;
   if (r.code !== 0 && account && /access is denied/i.test(r.out)) {
-    if (icacls([target, '/grant', `${account}:${label.startsWith('(OI)') ? '(OI)(CI)' : ''}F`]).code === 0) r = icacls(args);
+    if ((yield [target, '/grant', `${account}:${label.startsWith('(OI)') ? '(OI)(CI)' : ''}F`]).code === 0) r = yield args;
   }
   if (r.code !== 0) throw new Error(`icacls ${label} on ${target}: ${r.out.trim().slice(-300)}`);
 }
 
-/** A junction, a mount point or a symbolic link: Node's lstat answers each as a link on Windows. Missing: false. */
-export function isLink(p: string): boolean {
-  try {
-    if (fs.lstatSync(p).isSymbolicLink()) return true;
-  } catch {
-    return false;
+/**
+ * A run of icacls calls: each `yield` hands over the arguments of one call and gets its answer back, so one walk serves
+ * both drivers below. The spawner labels one conversation's files and may wait (runSteps); the daemon's first lock labels
+ * every transcript on the machine, hundreds of calls, and must not hold its event loop meanwhile (runStepsAsync): on BEAST
+ * the synchronous first pass held heartbeats for 5.5 minutes and the portal showed it offline (w5703, 2026-11-25).
+ */
+type Steps<T> = Generator<string[], T, { code: number; out: string }>;
+
+/** An icacls runner that may answer later: the daemon's Exec (icaclsOf) or a test's synchronous fake. */
+export type Icacls = (args: string[]) => { code: number; out: string } | Promise<{ code: number; out: string }>;
+
+/** Runs `steps` with a synchronous icacls. */
+function runSteps<T>(steps: Steps<T>, icacls: IcaclsSync): T {
+  let n = steps.next();
+  while (!n.done) n = steps.next(icacls(n.value));
+  return n.value;
+}
+
+/** Runs `steps` one icacls call at a time, each awaited, so timers and the heartbeat run between them. */
+async function runStepsAsync<T>(steps: Steps<T>, icacls: Icacls): Promise<T> {
+  let n = steps.next();
+  while (!n.done) {
+    const r = await icacls(n.value);
+    // A synchronous fake answers at once: give the loop a turn anyway, as a real call does.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    n = steps.next(r);
   }
-  // lstat alone is not enough: on LothDesktop's Node 24.22 it called a junction a plain folder (isSymbolicLink false,
-  // measured, w5774). Where `p` really is (the system resolves every redirect) differs from its folder's place plus its name.
-  try {
-    const real = fs.realpathSync.native(p);
-    return real.toLowerCase() !== path.join(fs.realpathSync.native(path.dirname(p)), path.basename(p)).toLowerCase();
-  } catch {
-    return true;
-  }
+  return n.value;
+}
+
+/** icacls through the daemon's asynchronous Exec: the event loop runs while icacls does. */
+export const icaclsOf =
+  (exec: Exec): Icacls =>
+  async (args) => {
+    try {
+      const r = await exec('icacls', args, { timeoutMs: 60_000 });
+      return { code: r.code ?? 1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+    } catch (e) {
+      return { code: 1, out: (e as Error).message };
+    }
+  };
+
+export { isLink } from './fsLink.ts';
+
+function* setLabelSteps(p: string, label: string, account: string | undefined): Steps<void> {
+  if (isLink(p)) throw new Error(`${p} is a junction or link; not labelled (w5703)`);
+  yield* icaclsLabel(p, label, account);
 }
 
 /** Sets `label` on `p` alone. Refuses a link: icacls labels what a junction or link points at (w5774). */
 export function setLabelSync(p: string, label: string, icacls: IcaclsSync = realIcacls, account = currentAccount()): void {
-  if (isLink(p)) throw new Error(`${p} is a junction or link; not labelled (w5703)`);
-  icaclsLabel(p, label, icacls, account);
+  runSteps(setLabelSteps(p, label, account), icacls);
 }
 
+/** setLabelSync, without holding the event loop. */
+export const setLabel = (p: string, label: string, icacls: Icacls, account = currentAccount()): Promise<void> => runStepsAsync(setLabelSteps(p, label, account), icacls);
+
 /** Whether icacls shows a Low label on `p` (its own or inherited). No label at all is Medium. */
-const labelledLow = (p: string, icacls: IcaclsSync) => /Mandatory Label\\Low Mandatory Level/i.test(icacls([p]).out);
+function* labelledLow(p: string): Steps<boolean> {
+  return /Mandatory Label\\Low Mandatory Level/i.test((yield [p]).out);
+}
+
+/**
+ * w7646: fewer icacls processes for a tree nobody else can have labelled (a slot's plugin stage): each call is a new
+ * process, and on Windows a process start is nearly all of its cost (measured on BEAST, idle: 16 ms to start a process,
+ * 16-17 ms a whole icacls call; one slot's 194 folders took 960 calls, so about 16 s, and about 2 minutes a slot on
+ * LothDesktop at 100% CPU).
+ * - `fresh`: nothing in the tree is Low yet (a stage folder this process just copied, under a Medium folder no Low
+ *   process can write to): the per-folder read that skips a Low folder is not made (a third of a Low walk's calls).
+ * - `oneCall`: `<dir>\*` is labelled with the folders' inheritable label, so a folder's sub-folders take it in that same
+ *   call and none needs one of its own (a file takes the same level; the inherit flags mean nothing on a file; measured:
+ *   194 of 194 such calls answered 0). Same order as before: to Low a sub-folder still gets its label after all inside
+ *   it, to Medium before its entries are read. A folder with a link in it is labelled entry by entry as before.
+ */
+export interface LabelTreeOptions {
+  fresh?: boolean;
+  oneCall?: boolean;
+}
 
 /**
  * Labels the folder `root` and everything in it `level`: files plain, folders `(OI)(CI)`. Never with icacls /T, which follows
@@ -92,63 +147,98 @@ const labelledLow = (p: string, icacls: IcaclsSync) => /Mandatory Label\\Low Man
  * left as it is (nothing Medium is inside one, and walking it could race a worker). A folder with no link in it is labelled
  * with one `<dir>\*` call; its sub-folders get their inheritable label after that.
  */
-export function labelTreeSync(root: string, level: 'low' | 'medium', icacls: IcaclsSync = realIcacls, account = currentAccount()): number {
+function* labelTreeSteps(root: string, level: 'low' | 'medium', account: string | undefined, found?: string[], odd?: string[], opts: LabelTreeOptions = {}): Steps<number> {
   if (isLink(root)) throw new Error(`${root} is a junction or link; not labelled (w5703)`);
+  if (hasTrickName(root)) throw new Error(`${JSON.stringify(root)} has a name ending in a dot or a space, or a device name such as NUL; not labelled (w6380, w6452)`);
   const dirLabel = `(OI)(CI)${level}`;
   let links = 0;
   /** Labels what is inside `dir` (Medium while this runs), not `dir` itself. */
-  const inside = (dir: string) => {
+  function* inside(dir: string): Steps<void> {
     // A link by its listing (every reparse point) or by lstat; never followed.
     const entries = fs.readdirSync(dir, { withFileTypes: true }).map((e) => {
       const p = path.join(dir, e.name);
       const link = e.isSymbolicLink() || isLink(p);
-      return { p, link, dir: !link && e.isDirectory() };
+      // Review w6380: `evil.` (or `evil `) opens as `evil`, perhaps a junction beside it: never handed to icacls, alone or
+      // by `<dir>\*` (which would open it the same way), and not walked. Not a link: not counted, never removed.
+      const trick = isTrickName(e.name);
+      return { p, link: link || trick, trick, dir: !link && !trick && e.isDirectory() };
     });
     const dirs = entries.filter((e) => !e.link && e.dir).map((e) => e.p);
     const skipped = entries.filter((e) => e.link).length;
-    links += skipped;
+    links += entries.filter((e) => e.link && !e.trick).length;
+    found?.push(...entries.filter((e) => e.link && !e.trick).map((e) => e.p));
+    odd?.push(...entries.filter((e) => e.trick).map((e) => e.p));
     if (level === 'medium') {
       if (!entries.length) return;
-      if (skipped) for (const e of entries.filter((x) => !x.link && !x.dir)) icaclsLabel(e.p, level, icacls, account);
-      else icaclsLabel(path.join(dir, '*'), level, icacls, account);
+      if (skipped) for (const e of entries.filter((x) => !x.link && !x.dir)) yield* icaclsLabel(e.p, level, account);
+      else yield* icaclsLabel(path.join(dir, '*'), opts.oneCall ? dirLabel : level, account);
       for (const d of dirs) {
-        icaclsLabel(d, dirLabel, icacls, account);
-        inside(d);
+        if (skipped || !opts.oneCall) yield* icaclsLabel(d, dirLabel, account);
+        // Review w6362: read again before walking it. Its parent is Medium by now, but what was listed is not trusted.
+        if (isLink(d)) {
+          links++;
+          found?.push(d);
+          continue;
+        }
+        yield* inside(d);
       }
       return;
     }
-    const todo = dirs.filter((d) => !labelledLow(d, icacls));
-    for (const d of todo) inside(d);
+    const todo: string[] = [];
+    for (const d of dirs) if (opts.fresh || !(yield* labelledLow(d))) todo.push(d);
+    for (const d of todo) yield* inside(d);
     if (!entries.length) return;
-    if (skipped) for (const e of entries.filter((x) => !x.link && !x.dir)) icaclsLabel(e.p, level, icacls, account);
-    else icaclsLabel(path.join(dir, '*'), level, icacls, account);
-    for (const d of skipped ? todo : dirs) icaclsLabel(d, dirLabel, icacls, account);
-  };
+    if (skipped) for (const e of entries.filter((x) => !x.link && !x.dir)) yield* icaclsLabel(e.p, level, account);
+    else yield* icaclsLabel(path.join(dir, '*'), opts.oneCall ? dirLabel : level, account);
+    if (skipped || !opts.oneCall) for (const d of skipped ? todo : dirs) yield* icaclsLabel(d, dirLabel, account);
+  }
   if (level === 'medium') {
-    icaclsLabel(root, dirLabel, icacls, account);
-    inside(root);
-  } else if (!labelledLow(root, icacls)) {
-    inside(root);
-    icaclsLabel(root, dirLabel, icacls, account);
+    yield* icaclsLabel(root, dirLabel, account);
+    // Review w6362: the root's own parent may be Low, so it could have been swapped for a link since the check above.
+    if (isLink(root)) throw new Error(`${root} turned into a junction or link while it was labelled; not walked (w6362)`);
+    yield* inside(root);
+  } else if (opts.fresh || !(yield* labelledLow(root))) {
+    // Review w6374: likewise here, after the icacls read; a root under a Low parent could have been swapped since.
+    if (isLink(root)) throw new Error(`${root} turned into a junction or link before it was walked; not labelled (w6374)`);
+    yield* inside(root);
+    yield* icaclsLabel(root, dirLabel, account);
   }
   return links;
 }
+
+/** labelTreeSteps with a synchronous icacls (the spawner: one conversation's files). Answers the links skipped. */
+export function labelTreeSync(root: string, level: 'low' | 'medium', icacls: IcaclsSync = realIcacls, account = currentAccount(), found?: string[], odd?: string[], opts: LabelTreeOptions = {}): number {
+  return runSteps(labelTreeSteps(root, level, account, found, odd, opts), icacls);
+}
+
+/**
+ * labelTreeSync, without holding the event loop (the daemon's lock and unlock of every transcript). `found`, given, gets
+ * the path of each link skipped.
+ */
+export const labelTree = (root: string, level: 'low' | 'medium', icacls: Icacls, account = currentAccount(), found?: string[], odd?: string[]): Promise<number> =>
+  runStepsAsync(labelTreeSteps(root, level, account, found, odd), icacls);
 
 /**
  * Takes delete-child back from the account on folder `p` (this folder only, not inherited). A Low process that has it on a
  * folder can move a Medium child aside (the measured way `projects` itself was renamed from inside the Low `claude`, w5703)
  * and put its own in its place. Its own files still delete and rename through their own DELETE right.
  */
-export function denyDeleteChildSync(p: string, icacls: IcaclsSync = realIcacls, account = currentAccount()): void {
+function* denyDeleteChildSteps(p: string, account: string | undefined): Steps<void> {
   if (!account) throw new Error(`no account to deny delete-child on ${p}`);
-  const r = icacls([p, '/deny', `${account}:(DC)`]);
+  const r = yield [p, '/deny', `${account}:(DC)`];
   if (r.code !== 0) throw new Error(`icacls deny delete-child on ${p}: ${r.out.trim().slice(-300)}`);
 }
 
-/** Removes the deny entries denyDeleteChildSync added. */
-export function undenySync(p: string, icacls: IcaclsSync = realIcacls, account = currentAccount()): void {
+export function denyDeleteChildSync(p: string, icacls: IcaclsSync = realIcacls, account = currentAccount()): void {
+  runSteps(denyDeleteChildSteps(p, account), icacls);
+}
+
+export const denyDeleteChild = (p: string, icacls: Icacls, account = currentAccount()): Promise<void> => runStepsAsync(denyDeleteChildSteps(p, account), icacls);
+
+/** Removes the deny entries denyDeleteChild added. */
+async function undeny(p: string, icacls: Icacls, account = currentAccount()): Promise<void> {
   if (!account) return;
-  const r = icacls([p, '/remove:d', account]);
+  const r = await icacls([p, '/remove:d', account]);
   if (r.code !== 0) throw new Error(`icacls remove deny on ${p}: ${r.out.trim().slice(-300)}`);
 }
 
@@ -167,7 +257,10 @@ export function ownFiles(o: { args: string[]; cwd?: string; env: Record<string, 
   const sid = sessionIdOf(o.args);
   const home = o.env.CLAUDE_CONFIG_DIR;
   if (!sid || !home || !path.isAbsolute(home) || !o.cwd) return undefined;
-  const projects = path.join(home, 'projects');
+  // w5616: a slot's own home (<workers' home>\ff-slots\<slot>) keeps its transcripts in the shared projects, through a
+  // junction its Low worker could swap: its files are found and labelled at the shared folder's own path, never through it.
+  const slotHome = path.basename(path.dirname(home)) === SLOT_HOMES_CHILD;
+  const projects = path.join(slotHome ? path.dirname(path.dirname(home)) : home, 'projects');
   const slug = projectSlug(o.cwd);
   const found = findTranscript(projects, slug, sid);
   const file = found ?? path.join(projects, slug, `${sid}.jsonl`);
@@ -206,8 +299,13 @@ export function lowTranscriptSpawner(d: LabelSpawnerDeps = {}) {
   const log = d.log ?? ((l: string) => console.warn(l));
   const label = (p: string, l: string, tree = false) => {
     try {
+      if (hasTrickName(p)) throw new Error(`${JSON.stringify(p)} has a name ending in a dot or a space, or a device name such as NUL; not labelled (w6380, w6452)`);
       if (!tree) setLabelSync(p, l, icacls);
-      else if (labelTreeSync(p, l === DIR_LOW ? 'low' : 'medium', icacls)) log(`transcript labels: skipped a junction or link in ${p}; it is not labelled (w5703)`);
+      else {
+        const odd: string[] = [];
+        if (labelTreeSync(p, l === DIR_LOW ? 'low' : 'medium', icacls, undefined, undefined, odd)) log(`transcript labels: skipped a junction or link in ${p}; it is not labelled (w5703)`);
+        if (odd.length) log(oddWarning(odd.map((o) => JSON.stringify(o))));
+      }
       return true;
     } catch (e) {
       log(`transcript labels: ${(e as Error).message}`);
@@ -215,7 +313,12 @@ export function lowTranscriptSpawner(d: LabelSpawnerDeps = {}) {
     }
   };
   return (o: SpawnOptions): SpawnedProcess => {
-    const own = ownFiles(o);
+    const own0 = ownFiles(o);
+    // Review w6380: a name ending in a dot or a space opens as another path. The slug and the session id never end so
+    // (claudeHome.ts), so this is only a guard: such a conversation is not labelled and its own writes fail, as for a label
+    // that could not be set.
+    const own = own0 && hasTrickName(own0.file) ? undefined : own0;
+    if (own0 && !own) log(`transcript labels: WARNING: ${JSON.stringify(own0.file)} has a name ending in a dot or a space, or a device name such as NUL; its files are not labelled (w6380, w6452)`);
     if (own) {
       const folder = path.dirname(own.file);
       const projects = path.dirname(folder);
@@ -353,9 +456,18 @@ export async function liveSessionIds(exec: Exec): Promise<Set<string> | undefine
   return new Set([...r.stdout.matchAll(/--(?:resume|session-id)[ =]"?([A-Za-z0-9_-]{8,80})/g)].map((m) => m[1]));
 }
 
-/** The project folders in `projects`: real folders only, never a junction or link. */
+/**
+ * The project folders in `projects`: real folders only, never a junction or link, nor one whose name ends in a dot or a
+ * space (review w6380: icacls would open the path without it, perhaps a junction beside it).
+ */
 const projectFolders = (projects: string) =>
-  fs.readdirSync(projects, { withFileTypes: true }).map((s) => path.join(projects, s.name)).filter((p) => !isLink(p) && fs.statSync(p).isDirectory());
+  fs.readdirSync(projects, { withFileTypes: true }).filter((s) => !isTrickName(s.name)).map((s) => path.join(projects, s.name)).filter((p) => !isLink(p) && fs.statSync(p).isDirectory());
+
+/** The WARNING for trick names skipped (review w6380, w6452), each quoted. */
+const oddWarning = (odd: string[]) => `transcript labels: WARNING: skipped ${odd.join(', ')}: ${TRICK_WHY}; not labelled (w6380, w6452)`;
+
+/** The names in `dir` that are trick names (review w6380, w6452), quoted for a log line. */
+const trickNames = (dir: string) => fs.readdirSync(dir).filter(isTrickName).map((n) => JSON.stringify(path.join(dir, n)));
 
 /** The conversation a transcript or conversation folder belongs to, or undefined for anything else (`memory\`, a stray). */
 const conversationOf = (name: string, dir: boolean) => (dir ? (name === 'memory' ? undefined : name) : name.endsWith('.jsonl') ? name.slice(0, -'.jsonl'.length) : undefined);
@@ -380,7 +492,7 @@ export interface LockOptions {
   live?: Set<string>;
   /** Where the pinned conversations are kept between daemon starts: a file only Medium processes can write (the daemon's folder). */
   pins?: string;
-  icacls?: IcaclsSync;
+  icacls?: Icacls;
   account?: string;
 }
 
@@ -401,6 +513,7 @@ export async function lockTranscripts(projects: string, exec: Exec, say: (line: 
   const pin = (p: string, sid: string) => !!o.live?.has(sid) || written(p, o.live ? recentMs : 3 * 86_400_000);
   // After: a pin goes back to Medium only when it is known not to run and was not written lately.
   const keep = (p: string, sid: string) => !o.live || o.live.has(sid) || written(p, recentMs);
+  const ic = o.icacls ?? icaclsOf(exec);
   try {
     fs.mkdirSync(projects, { recursive: true });
     if (isLink(projects)) throw new Error(`${projects} is a junction or link`);
@@ -408,32 +521,36 @@ export async function lockTranscripts(projects: string, exec: Exec, say: (line: 
     if (now.code === 0 && explicitMedium(now.stdout)) {
       let denied = 0;
       for (const f of projectFolders(projects)) {
-        if (deniesDeleteChild((o.icacls ?? realIcacls)([f]).out)) continue;
-        denyDeleteChildSync(f, o.icacls, account);
+        if (deniesDeleteChild((await ic([f])).out)) continue;
+        await denyDeleteChild(f, ic, account);
         denied++;
       }
       const pins = readPins(o.pins);
       const left: string[] = [];
+      const inPins: string[] = [];
       let back = 0;
       for (const p of pins) {
         const dir = !p.endsWith('.jsonl');
         const sid = conversationOf(path.basename(p), dir);
-        if (!sid || !fs.existsSync(p) || path.dirname(path.dirname(p)) !== projects) continue;
+        if (!sid || hasTrickName(p) || !fs.existsSync(p) || path.dirname(path.dirname(p)) !== projects) continue;
         if (keep(p, sid)) left.push(p);
         else if (isLink(p)) continue;
         else {
-          if (dir) labelTreeSync(p, 'medium', o.icacls, account);
-          else setLabelSync(p, 'medium', o.icacls, account);
+          if (dir) await labelTree(p, 'medium', ic, account, undefined, inPins);
+          else await setLabel(p, 'medium', ic, account);
           back++;
         }
       }
       if (o.pins && left.length !== pins.length) fs.writeFileSync(o.pins, JSON.stringify(left));
+      if (inPins.length) say(oddWarning(inPins.map((x) => JSON.stringify(x))));
       if (denied || back)
         say(`transcript labels: ${back} pinned conversation entr${back === 1 ? 'y' : 'ies'} no longer running labelled Medium, ${denied} new project folder${denied === 1 ? '' : 's'} given the delete-child deny; ${left.length} still pinned (w5774)`);
       return true;
     }
     let locked = 0;
     let links = 0;
+    // Review w6380: never handed to icacls; said, not counted as a failure.
+    const odd = trickNames(projects);
     // Every entry gets its own label: what was there before carries an explicit Low (the root's labelLow /T) that a label
     // on `projects` alone does not change (measured on the Windows CI runner).
     const slugs = projectFolders(projects);
@@ -441,15 +558,19 @@ export async function lockTranscripts(projects: string, exec: Exec, say: (line: 
     // Medium folders a Low process may still hold it through the account's Full grant. First, because a DACL change on a
     // folder pushes its inheritable entries down again, the label included: with the deny on `claude` added last, the
     // Windows runner's second run found every transcript writable at Low again.
-    for (const p of [path.dirname(projects), projects, ...slugs]) denyDeleteChildSync(p, o.icacls, account);
+    for (const p of [path.dirname(projects), projects, ...slugs]) await denyDeleteChild(p, ic, account);
     // The folders first: once one is Medium no Low process can put a junction in it, so what is read in it next stays what it
     // is (w5774). A pinned conversation's files keep their explicit Low (the root's labelLow /T) meanwhile.
-    setLabelSync(projects, DIR_MEDIUM, o.icacls, account);
-    for (const folder of slugs) setLabelSync(folder, DIR_MEDIUM, o.icacls, account);
+    await setLabel(projects, DIR_MEDIUM, ic, account);
+    for (const folder of slugs) await setLabel(folder, DIR_MEDIUM, ic, account);
     const pins: string[] = [];
     for (const folder of slugs) {
       for (const e of fs.readdirSync(folder, { withFileTypes: true })) {
         const p = path.join(folder, e.name);
+        if (isTrickName(e.name)) {
+          odd.push(JSON.stringify(p));
+          continue;
+        }
         if (isLink(p)) {
           links++;
           continue;
@@ -457,16 +578,21 @@ export async function lockTranscripts(projects: string, exec: Exec, say: (line: 
         const dir = fs.statSync(p).isDirectory();
         const sid = conversationOf(e.name, dir);
         if (sid && pin(p, sid)) {
-          setLabelSync(p, dir ? DIR_LOW : 'low', o.icacls, account);
+          await setLabel(p, dir ? DIR_LOW : 'low', ic, account);
           pins.push(p);
         } else {
-          if (dir) links += labelTreeSync(p, 'medium', o.icacls, account);
-          else setLabelSync(p, 'medium', o.icacls, account);
+          if (dir) {
+            const inside: string[] = [];
+            links += await labelTree(p, 'medium', ic, account, undefined, inside);
+            odd.push(...inside.map((x) => JSON.stringify(x)));
+          }
+          else await setLabel(p, 'medium', ic, account);
           locked++;
         }
       }
     }
     if (o.pins) fs.writeFileSync(o.pins, JSON.stringify(pins));
+    if (odd.length) say(oddWarning(odd));
     say(`transcript labels: labelled ${projects} Medium (w5703), with ${slugs.length} project folder${slugs.length === 1 ? '' : 's'} and ${locked} transcript${locked === 1 ? '' : 's'} and folders in them; ${pins.length} running or written in the last ${o.live ? `${Math.round(recentMs / 60_000)} min` : "3 days"} kept Low until they stop${links ? `; ${links} junction${links === 1 ? '' : 's'} or link${links === 1 ? '' : 's'} skipped` : ''}`);
     return true;
   } catch (e) {
@@ -481,13 +607,16 @@ export async function lockTranscripts(projects: string, exec: Exec, say: (line: 
  * explicit Medium label lockTranscripts set, and labels `projects` itself last, so a way back that fails half way is
  * tried again at the next start (w5774). Never throws.
  */
-export async function unlockTranscripts(projects: string, exec: Exec, say: (line: string) => void, icacls?: IcaclsSync, account = currentAccount(), pins?: string): Promise<void> {
+export async function unlockTranscripts(projects: string, exec: Exec, say: (line: string) => void, icacls?: Icacls, account = currentAccount(), pins?: string): Promise<void> {
+  const ic = icacls ?? icaclsOf(exec);
   try {
     if (!fs.existsSync(projects) || isLink(projects)) return;
     const now = await exec('icacls', [projects], { timeoutMs: 60_000 });
     if (now.code !== 0 || !explicitMedium(now.stdout)) return;
-    for (const p of [path.dirname(projects), projects, ...projectFolders(projects)]) undenySync(p, icacls, account);
-    const links = labelTreeSync(projects, 'low', icacls, account);
+    for (const p of [path.dirname(projects), projects, ...projectFolders(projects)]) await undeny(p, ic, account);
+    const odd: string[] = [];
+    const links = await labelTree(projects, 'low', ic, account, undefined, odd);
+    if (odd.length) say(oddWarning(odd.map((x) => JSON.stringify(x))));
     if (pins) fs.rmSync(pins, { force: true });
     say(`transcript labels: off; labelled ${projects} and everything in it Low again (w5703)${links ? `; ${links} junction${links === 1 ? '' : 's'} or link${links === 1 ? '' : 's'} skipped` : ''}`);
   } catch (e) {
@@ -501,9 +630,29 @@ export const explicitMedium = (icaclsOut: string) => /Mandatory Label\\Medium Ma
 /**
  * The daemon's check after the lock: a Low process (`lowNode`, a Low-labelled copy of node) tries to make a file in
  * `projects` and in a project folder, and to append to an existing transcript there. Answers what it met, one line.
+ * `env` (w5838: bareEnv, as the copy sits in a folder workers once wrote) is all it gets; else the daemon's own.
  */
-export function probeTranscriptLock(lowNode: string, projects: string, runSync = execFileSync): string {
-  const script = [
+export function probeTranscriptLock(lowNode: string, projects: string, runSync = execFileSync, env?: NodeJS.ProcessEnv): string {
+  try {
+    return String(runSync(lowNode, ['-e', LOCK_PROBE_SCRIPT, projects], { encoding: 'utf8', timeout: 60_000, windowsHide: true, ...(env ? { env } : {}) })).trim();
+  } catch (e) {
+    return `probe failed: ${(e as Error).message.slice(0, 200)}`;
+  }
+}
+
+/**
+ * w6479: probeTranscriptLock, its Low node run off the daemon's event loop (server/spawnThread.ts): the same script and
+ * answer. A run that exits non-zero or cannot start answers `probe failed: ` and its error, as execFileSync's throw does.
+ */
+export function probeTranscriptLockAsync(lowNode: string, projects: string, env?: NodeJS.ProcessEnv, runAsync: typeof execFileOffThread = execFileOffThread): Promise<string> {
+  return new Promise((resolve) =>
+    runAsync(lowNode, ['-e', LOCK_PROBE_SCRIPT, projects], { encoding: 'utf8', timeout: 60_000, windowsHide: true, ...(env ? { env } : {}) }, (err, stdout) =>
+      resolve(err ? `probe failed: ${err.message.slice(0, 200)}` : String(stdout).trim()),
+    ),
+  );
+}
+
+const LOCK_PROBE_SCRIPT = [
     "const fs=require('fs'),path=require('path');const p=process.argv[1];const out=[];",
     "const tryIt=(what,f)=>{try{f();out.push(what+' WRITTEN')}catch(e){out.push(what+' refused ('+e.code+')')}};",
     "const probe=path.join(p,'ff-lock-probe-'+process.pid+'.jsonl');tryIt('plant in projects',()=>fs.writeFileSync(probe,''));try{fs.unlinkSync(probe)}catch{}",
@@ -513,9 +662,3 @@ export function probeTranscriptLock(lowNode: string, projects: string, runSync =
     "break}",
     'console.log(out.join("; "))',
   ].join('');
-  try {
-    return String(runSync(lowNode, ['-e', script, projects], { encoding: 'utf8', timeout: 60_000, windowsHide: true })).trim();
-  } catch (e) {
-    return `probe failed: ${(e as Error).message.slice(0, 200)}`;
-  }
-}

@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { type Deps, type InstanceList, followSelf, listProblem, readState, settingsDiff, stableTarget, tick } from './instance/update-all.ts';
+import { pathToFileURL } from 'node:url';
+import { type Deps, type InstanceList, type State, followSelf, listProblem, lockHeld, logExits, takeLock, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -11,12 +14,15 @@ const LEAD = 'https://lead.test';
 
 /** A computer with instances: each portal answers its commit on its port; git moves HEAD; the portal drains on request. */
 function world(names: string[], o: { headOf?: Record<string, string>; failBuild?: (sha: string) => boolean; noHealth?: Set<string>; onMain?: boolean; ahead?: Set<string>; noControl?: Set<string> } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w14-'));
+  const root = tmpDir('w14-');
   const port: Record<string, number> = {};
   const head: Record<string, string> = {};
   const up: Record<string, boolean> = {};
   const calls: string[] = [];
   const log: string[] = [];
+  /** Tasks now Disabled, and each state the updater saved to disk (a copy). */
+  const off = new Set<string>();
+  const saved: State[] = [];
   let now = Date.parse('2026-11-14T20:00:00Z');
   let lead: string | undefined = B.slice(0, 7);
   const list: InstanceList = { version: 1, leader: { url: LEAD, stableMinutes: 5 }, drainMinutes: 1, healthMinutes: 1, instances: [] };
@@ -58,13 +64,23 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
     },
     async stop(i) {
       calls.push(`${i.name}: stop`);
-      assert.equal(fs.readFileSync(path.join(i.dataDir, 'restart.request'), 'utf8'), '', 'stopped only after the plain request');
+      // After a drain, only once the plain request is there; a heal of a portal that is down stops it with no request (w7265).
+      const req = path.join(i.dataDir, 'restart.request');
+      if (fs.existsSync(req)) assert.equal(fs.readFileSync(req, 'utf8'), '', 'stopped only after the plain request');
       up[i.name] = false;
+      for (const t of rollTasks(i)) off.add(t);
     },
     start(i) {
       calls.push(`${i.name}: start`);
+      for (const t of rollTasks(i)) off.delete(t);
       up[i.name] = true;
     },
+    enable(i) {
+      calls.push(`${i.name}: enable`);
+      for (const t of rollTasks(i)) off.delete(t);
+    },
+    disabled: (i) => rollTasks(i).filter((t) => off.has(t)),
+    save: (st) => saved.push(JSON.parse(JSON.stringify(st))),
     control(i) {
       calls.push(`${i.name}: control`);
       return o.noControl?.has(i.name) ? `this user cannot disable its task ${i.portalTask} (Access is denied.)` : undefined;
@@ -81,7 +97,7 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
     log: (l) => log.push(l),
   };
   return {
-    root, list, d, calls, log, head, port,
+    root, list, d, calls, log, head, port, off, saved, up,
     setLead: (s: string | undefined) => (lead = s),
     advance: (min: number) => (now += min * 60_000),
     data: (n: string) => path.join(root, n, 'data'),
@@ -287,4 +303,816 @@ test('roll: an instance whose task this user cannot disable is not drained or st
   assert.deepEqual(r.rolled, ['lens']);
   assert.equal(w.head.lens, B);
   assert.equal(s.blocked?.lens, undefined);
+});
+
+test('w6603: start-portal.sh: the one-shot raise and a missing raise are named, the current one is not', () => {
+  assert.match(startScriptProblem('portal=$!\nFF_PORTAL_PID=$(cat "/proc/$portal/winpid") powershell.exe -EncodedCommand x\n')!, /one-shot priority raise ff-factory #1508 replaced/);
+  assert.match(startScriptProblem('#!/bin/bash\nexec node server/index.ts\n')!, /raises no priority/);
+  assert.match(startScriptProblem("read -r -d '' PRIO <<'PS'\nx\nPS\n")!, /without the winpid retry/);
+  assert.equal(startScriptProblem("read -r -d '' PRIO <<'PS'\nx\nPS\nfor try in 1 2 3 4 5; do\n"), undefined);
+});
+
+test('w6603: the updater logs a start-portal.sh that lacks the current raise once, and changes nothing', async () => {
+  const w = world(['lens', 'ben']);
+  const old = 'portal=$!\nFF_PORTAL_PID=$(cat "/proc/$portal/winpid") powershell.exe\n';
+  fs.writeFileSync(path.join(w.root, 'lens', 'start-portal.sh'), old);
+  const s = readState('/no/such/file');
+  await tick(w.list, s, w.d);
+  await tick(w.list, s, w.d);
+  const lines = w.log.filter((l) => l.includes('start-portal.sh'));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^lens: start-portal.sh has the one-shot priority raise/);
+  assert.equal(fs.readFileSync(path.join(w.root, 'lens', 'start-portal.sh'), 'utf8'), old);
+  assert.equal(s.scripts?.ben, '');
+  assert.match(s.scripts?.lens ?? '', /^has the one-shot priority raise/);
+});
+
+// ---------------------------------------------------------------- w7265: a roll that dies or fails heals
+
+/** A pass whose lead commit B has held long enough: the next tick rolls. */
+function stableState(root: string): State {
+  const s = readState(path.join(root, 'none.json'));
+  s.leader = { sha: B.slice(0, 7), since: '2026-11-14T19:00:00Z' };
+  return s;
+}
+
+/**
+ * The updater in a process of its own, killed in the middle of its dependency install: its build starts a stand-in for
+ * `npm ci` (a node that sleeps) and the test kills the updater from outside once that has started, as BEAST's power loss
+ * did on 2026-11-30 (Kernel-Power 41 at 17:43Z, in the middle of Lens Scout's web `npm ci`). Only the files survive.
+ */
+const CRASH_CHILD = String.raw`
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const { tick, readState, rollTasks } = await import(cfg.module);
+const w = { head: cfg.A, off: [], up: true };
+const keep = () => fs.writeFileSync(cfg.worldFile, JSON.stringify(w));
+let now = Date.parse('2026-11-14T20:00:00Z');
+const d = {
+  now: () => now,
+  async health(url) { return url === cfg.lead ? cfg.B.slice(0, 7) : w.up ? w.head.slice(0, 7) : undefined; },
+  git(cwd, args) {
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { code: 0, out: w.head };
+    if (args[0] === 'rev-parse') return { code: 0, out: cfg.B };
+    if (args.includes('checkout')) { w.head = args[args.length - 1]; keep(); }
+    return { code: 0, out: '' };
+  },
+  build() {
+    // The stand-in for npm ci: says it started, then sleeps until the test kills this process (and it).
+    spawnSync(process.execPath, ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 20000)', cfg.installingFile], { stdio: 'ignore' });
+  },
+  async stop(i) { w.up = false; w.off = rollTasks(i); keep(); },
+  start(i) { w.up = true; w.off = []; keep(); },
+  enable() { w.off = []; keep(); },
+  disabled: (i) => rollTasks(i).filter((t) => w.off.includes(t)),
+  control: () => undefined,
+  save: (s) => fs.writeFileSync(cfg.stateFile, JSON.stringify(s)),
+  async sleep(ms) {
+    now += ms;
+    const req = path.join(cfg.data, 'restart.request');
+    if (fs.existsSync(req) && fs.readFileSync(req, 'utf8').includes('"drain"')) fs.writeFileSync(path.join(cfg.data, 'drain.done'), '');
+  },
+  log: (l) => fs.appendFileSync(cfg.logFile, l + '\n'),
+};
+const s = readState(cfg.stateFile);
+s.leader = { sha: cfg.B.slice(0, 7), since: '2026-11-14T19:00:00Z' };
+await tick(cfg.list, s, d);
+fs.appendFileSync(cfg.logFile, 'the pass ended (it should have been killed)\n');
+`;
+
+test('w7265: an updater killed in the middle of npm ci leaves a roll marker, and the next pass finishes the roll and enables the tasks', async (t) => {
+  const w = world(['lens']);
+  w.list.instances[0].daemonTask = 'fflens-daemon';
+  w.list.instances[0].daemonInApp = true;
+  const tmp = tmpDir('w7265-', t);
+  const cfg = {
+    module: pathToFileURL(path.resolve(import.meta.dirname, 'instance', 'update-all.ts')).href,
+    list: w.list, A, B, lead: LEAD, data: w.data('lens'),
+    stateFile: path.join(tmp, 'update-all.json'), worldFile: path.join(tmp, 'world.json'),
+    logFile: path.join(tmp, 'update-all.log'), installingFile: path.join(tmp, 'installing'),
+  };
+  fs.writeFileSync(path.join(tmp, 'cfg.json'), JSON.stringify(cfg));
+  fs.writeFileSync(path.join(tmp, 'child.mjs'), CRASH_CHILD);
+  const child = spawn(process.execPath, [path.join(tmp, 'child.mjs'), path.join(tmp, 'cfg.json')], { stdio: 'ignore' });
+  const exited = new Promise<number | null>((r) => child.on('exit', (code) => r(code)));
+  for (let k = 0; k < 300 && !fs.existsSync(cfg.installingFile); k++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(fs.existsSync(cfg.installingFile), 'the stand-in npm ci started');
+  // Killed from outside, as a power loss or a task kill would: no handler of its own runs.
+  child.kill('SIGKILL');
+  await exited;
+  for (let k = 0; k < 20; k++) {
+    try {
+      process.kill(Number(fs.readFileSync(cfg.installingFile, 'utf8')), 'SIGKILL');
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  const log = fs.existsSync(cfg.logFile) ? fs.readFileSync(cfg.logFile, 'utf8') : '';
+  assert.ok(!log.includes('the pass ended'), log);
+  assert.ok(!log.includes('verified'), 'it died before it could say anything: the 2026-11-30 Lens Scout case');
+  const after = JSON.parse(fs.readFileSync(cfg.worldFile, 'utf8'));
+  assert.deepEqual(after.off, ['fflens-portal', 'fflens-daemon'], 'both tasks left disabled');
+  assert.equal(after.head, B, 'the new code checked out');
+  const s = readState(cfg.stateFile);
+  assert.equal(s.rolling?.lens.step, 'update', 'the marker on disk names the step it died in');
+  assert.deepEqual([s.rolling?.lens.from, s.rolling?.lens.to, s.rolling?.lens.attempts], [A, B, 1]);
+
+  // The next pass: the same computer after the crash (the portal down, its tasks disabled, B half installed).
+  w.head.lens = after.head;
+  w.up.lens = false;
+  for (const x of after.off) w.off.add(x);
+  const r = await tick(w.list, s, w.d);
+  assert.deepEqual(r.rolled, ['lens']);
+  assert.equal(r.failed, undefined);
+  assert.match(w.log.join('\n'), /lens: found a roll aaaaaaaaa -> bbbbbbbbb that did not finish .* step "update", run 1/);
+  assert.deepEqual(w.calls.filter((c) => !c.includes('rev-parse') && !c.includes('merge-base')), ['lens: stop', `lens: git checkout ${B}`, 'lens: build b', 'lens: start']);
+  assert.deepEqual([...w.off], [], 'both tasks enabled again');
+  assert.equal(s.rolling, undefined, 'the marker is gone');
+  assert.ok(s.last.lens.ok);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(w.data('lens'), 'update.verified.json'), 'utf8')).sha, B);
+  assert.equal(w.saved.at(-1)?.rolling?.lens, undefined, 'and gone on disk too');
+});
+
+test('w7265: the marker is on disk before the task check and follows each step, and is gone after the roll', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'drain', 'stop', 'update', 'start', 'none']);
+  assert.deepEqual(w.saved[0].rolling?.demo.tasks, ['ffdemo-portal']);
+});
+
+test('w7265: a health check that fails after the roll puts the old commit back, enables the tasks and clears the marker', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha;
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.equal(w.head.demo, A);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts, undefined, 'back on its old commit: nothing for a person');
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'drain', 'stop', 'update', 'start', 'rollback', 'none']);
+});
+
+test('w7265: a rollback that does not come up still enables the tasks and raises an ALERT in the log and the state', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  // It answers before the roll, then never again.
+  let rolled = false;
+  const health = w.d.health;
+  w.d.health = async (url) => (url !== LEAD && rolled ? undefined : health(url));
+  const stop = w.d.stop;
+  w.d.stop = async (i) => {
+    rolled = true;
+    return stop(i);
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.deepEqual([...w.off], [], 'tasks enabled even so');
+  assert.match(s.alerts?.demo ?? '', /rollback did not come up/);
+  assert.equal(w.log.filter((l) => l.startsWith('demo: ALERT:')).length, 1);
+  assert.equal(s.rolling, undefined);
+});
+
+test('w7265: a heal that finds the portal on the target enables the tasks and verifies it; on the old commit, it rolls again', async () => {
+  for (const on of [B, A]) {
+    const w = world(['demo']);
+    w.head.demo = on;
+    const s = stableState(w.root);
+    w.off.add('ffdemo-portal');
+    s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'start', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+    const r = await tick(w.list, s, w.d);
+    assert.deepEqual([...w.off], [], 'enabled');
+    assert.equal(s.rolling, undefined);
+    assert.ok(w.calls.includes('demo: start'), `a Disabled task is enabled and started: ${w.calls.join(' | ')}`);
+    assert.deepEqual(r.rolled, ['demo']);
+    assert.equal(w.head.demo, B);
+    if (on === B) assert.ok(!w.calls.some((c) => c.includes('stop')), 'on the target: nothing rolled again');
+    else assert.ok(w.calls.includes('demo: stop'), 'on the old commit: rolled as usual');
+  }
+});
+
+test('w7265: a heal that died too reverts; after that it only starts the tasks and raises an ALERT', async () => {
+  const w = world(['demo']);
+  w.head.demo = B;
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 2, pid: 1 } };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.equal(w.head.demo, A, 'the previous commit put back');
+  assert.deepEqual([...w.off], []);
+  assert.ok(s.failed[B], 'a commit whose roll died twice is not tried again');
+  assert.equal(s.rolling, undefined);
+
+  const w2 = world(['demo']);
+  w2.head.demo = B;
+  const s2 = stableState(w2.root);
+  w2.up.demo = false;
+  w2.off.add('ffdemo-portal');
+  s2.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'rollback', tasks: ['ffdemo-portal'], attempts: 3, pid: 1 } };
+  await tick(w2.list, s2, w2.d);
+  assert.deepEqual(w2.calls.filter((c) => !c.includes('rev-parse')), ['demo: start'], 'no more building: the tasks only');
+  assert.deepEqual([...w2.off], []);
+  assert.match(s2.alerts?.demo ?? '', /died 3 times/);
+  assert.equal(s2.rolling, undefined);
+});
+
+test('w7265: a heal removes the index.lock a crash in the middle of a checkout left', async () => {
+  const w = world(['demo']);
+  w.head.demo = B;
+  const s = stableState(w.root);
+  w.up.demo = false;
+  const lock = path.join(w.root, 'demo', 'app', '.git', 'index.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, '');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  await tick(w.list, s, w.d);
+  assert.equal(fs.existsSync(lock), false);
+  assert.ok(s.last.demo.ok, w.log.join(' | '));
+});
+
+test('w7265: a step that throws in the middle of a roll is healed at once, not left for the next pass', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  const health = w.d.health;
+  let threw = false;
+  w.d.health = async (url) => {
+    if (url !== LEAD && w.head.demo === B && !threw) {
+      threw = true;
+      throw new Error('fetch blew up');
+    }
+    return health(url);
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.ok(w.log.some((l) => /demo: the roll threw at step "start": Error: fetch blew up/.test(l)), w.log.join(' | '));
+  assert.deepEqual(r.rolled, ['demo'], 'the heal found it on the target');
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+});
+
+test('w7265: a portal that is down with its tasks disabled and no roll of ours is an ALERT, said once, and left alone', async () => {
+  const w = world(['lens']);
+  const s = stableState(w.root);
+  w.up.lens = false;
+  w.off.add('fflens-portal');
+  await tick(w.list, s, w.d);
+  await tick(w.list, s, w.d);
+  assert.equal(w.log.filter((l) => /^lens: ALERT: its portal on :\d+ does not answer and its task\(s\) fflens-portal are Disabled/.test(l)).length, 1, w.log.join(' | '));
+  assert.ok(!w.calls.some((c) => /enable|start|stop|build/.test(c)), 'warn only: a person brings it back');
+  w.up.lens = true;
+  w.off.clear();
+  await tick(w.list, s, w.d);
+  assert.ok(w.log.some((l) => l.startsWith('lens: alert over')));
+  assert.equal(s.alerts?.lens, undefined);
+});
+
+test('w7265: readState keeps the marker, the alerts and the last pass', (t) => {
+  const dir = tmpDir('w7265-state-', t);
+  const f = path.join(dir, 'update-all.json');
+  const s = stableState(dir);
+  s.rolling = { demo: { from: A, to: B, at: 'x', step: 'update', tasks: ['t'], attempts: 1, pid: 1 } };
+  s.alerts = { demo: 'down' };
+  s.lastPass = { at: 'y', result: 'rolled none' };
+  writeJson(f, s);
+  assert.deepEqual(readState(f), s);
+});
+
+/** A process stand-in: logExits only needs on, exit and platform. */
+function fakeProcess(platform: string) {
+  const e = new EventEmitter() as EventEmitter & { platform: string; exit: (code?: number) => void; exited?: number };
+  e.platform = platform;
+  e.exit = (code = 0) => {
+    e.exited = code;
+    e.emit('exit', code);
+  };
+  return e;
+}
+
+test('w7265: every exit the process can see leaves one line: exceptions, rejections, signals, a bad exit code', () => {
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    const lines: string[] = [];
+    const p = fakeProcess(platform);
+    logExits((l) => lines.push(l), p as unknown as NodeJS.Process);
+    p.emit('uncaughtException', new Error('boom'));
+    assert.equal(p.exited, 1);
+    assert.match(lines[0], /^updater: ended by an exception nobody caught: Error: boom/);
+    assert.equal(lines.length, 1, 'the exit after it adds no second line');
+  }
+  const lines: string[] = [];
+  const p = fakeProcess('linux');
+  logExits((l) => lines.push(l), p as unknown as NodeJS.Process);
+  p.emit('unhandledRejection', new Error('nope'));
+  assert.match(lines[0], /promise rejection nobody caught: Error: nope/);
+  for (const [platform, sig, code] of [['linux', 'SIGTERM', 143], ['darwin', 'SIGHUP', 129], ['win32', 'SIGBREAK', 149], ['win32', 'SIGHUP', 129]] as const) {
+    const l2: string[] = [];
+    const q = fakeProcess(platform);
+    logExits((l) => l2.push(l), q as unknown as NodeJS.Process);
+    q.emit(sig);
+    assert.deepEqual([l2, q.exited], [[`updater: ended by ${sig}`], code]);
+  }
+  const l3: string[] = [];
+  const q = fakeProcess('win32');
+  logExits((l) => l3.push(l), q as unknown as NodeJS.Process);
+  q.exit(3);
+  assert.deepEqual(l3, ['updater: exited with code 3']);
+  const l4: string[] = [];
+  const ok = fakeProcess('win32');
+  const done = logExits((l) => l4.push(l), ok as unknown as NodeJS.Process);
+  done();
+  ok.exit(0);
+  assert.deepEqual(l4, [], 'a normal end adds nothing');
+});
+
+test('w7265: a real process that throws at the top level logs it before it exits', (t) => {
+  const tmp = tmpDir('w7265-exit-', t);
+  const logFile = path.join(tmp, 'log');
+  const mod = pathToFileURL(path.resolve(import.meta.dirname, 'instance', 'update-all.ts')).href;
+  for (const [what, body, want] of [
+    ['throw', `throw new Error('top-level boom');`, /exception nobody caught: Error: top-level boom/],
+    ['await', `await Promise.reject(new Error('awaited boom'));`, /nobody caught.*awaited boom/],
+    ['exit', `process.exit(7);`, /exited with code 7/],
+  ] as const) {
+    const f = path.join(tmp, `${what}.mjs`);
+    fs.writeFileSync(f, `import fs from 'node:fs';\nconst { logExits } = await import(${JSON.stringify(mod)});\nlogExits((l) => fs.appendFileSync(${JSON.stringify(logFile)}, l + '\\n'));\n${body}\n`);
+    fs.rmSync(logFile, { force: true });
+    const r = spawnSync(process.execPath, [f], { encoding: 'utf8' });
+    assert.notEqual(r.status, 0, what);
+    assert.match(fs.readFileSync(logFile, 'utf8'), want, what);
+  }
+});
+
+// ---------------------------------------------------------------- w7265 review (w7272): --only, a stale lock, the heal's target
+
+test('w7265: --only leaves the markers of the instances it leaves out, with no alert, for a pass that includes them', async () => {
+  const w = world(['demo', 'lens']);
+  const s = stableState(w.root);
+  s.rolling = { lens: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['fflens-portal'], attempts: 1, pid: 1 } };
+  const only = { ...w.list, instances: w.list.instances.filter((i) => i.name === 'demo') };
+  await tick(only, s, w.d, { listed: ['demo', 'lens'] });
+  assert.deepEqual(Object.keys(s.rolling ?? {}), ['lens'], 'kept');
+  assert.equal(s.alerts?.lens, undefined);
+  assert.ok(w.log.some((l) => /^lens: .*--only leaves it out/.test(l)));
+  // Not in the whole list either: that one is for a person.
+  await tick(only, s, w.d, { listed: ['demo'] });
+  assert.equal(s.rolling, undefined);
+  assert.match(s.alerts?.lens ?? '', /no longer in the list/);
+});
+
+test('w7265: a lock is held only by a live pid that wrote it since the last boot and within the age limit', (t) => {
+  const dir = tmpDir('w7265-lock-', t);
+  const lock = path.join(dir, 'update-all.lock');
+  const now = Date.now();
+  const alive = () => true;
+  assert.equal(lockHeld(lock, { now, bootAt: now - 3600_000, alive }), undefined, 'no lock');
+  fs.writeFileSync(lock, '4242');
+  assert.match(lockHeld(lock, { now, bootAt: now - 3600_000, alive }) ?? '', /another pass \(pid 4242/);
+  assert.equal(lockHeld(lock, { now, bootAt: now - 3600_000, alive: () => false }), undefined, 'its process is gone');
+  assert.equal(lockHeld(lock, { now, bootAt: now + 1000, alive }), undefined, 'written before the last boot: the pid may be reused');
+  assert.equal(lockHeld(lock, { now: now + 8 * 3600_000, bootAt: now - 3600_000, alive }), undefined, 'older than the task can run');
+  fs.writeFileSync(lock, 'junk');
+  assert.equal(lockHeld(lock, { now, bootAt: now - 3600_000, alive }), undefined, 'unreadable');
+});
+
+test('w7265: a heal whose target failed since, or whose lead went back, puts the old commit back instead of finishing', async () => {
+  for (const why of ['failed', 'lead'] as const) {
+    const w = world(['demo']);
+    w.head.demo = B;
+    const s = stableState(w.root);
+    w.up.demo = false;
+    w.off.add('ffdemo-portal');
+    if (why === 'failed') s.failed[B] = { instance: 'other', at: 'x', error: 'boom' };
+    else {
+      const health = w.d.health;
+      w.d.health = async (url) => (url === LEAD ? A.slice(0, 7) : health(url));
+    }
+    s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+    await tick(w.list, s, w.d);
+    assert.equal(w.head.demo, A, why);
+    assert.deepEqual([...w.off], [], why);
+    assert.equal(s.rolling, undefined, why);
+    assert.ok(w.log.some((l) => /putting aaaaaaaaa back rather than finishing the roll/.test(l)), why);
+    if (why === 'lead') assert.equal(s.failed[B], undefined, 'gone back for the lead only: the target is not marked failed');
+  }
+});
+
+test('w7265: a pass that died in the task check only starts the tasks again', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'check', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  await tick(w.list, s, w.d);
+  assert.equal(w.calls.filter((c) => !c.includes('rev-parse'))[0], 'demo: start');
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts, undefined);
+});
+
+test('w7265: a task check the account may not do drops its marker', async () => {
+  const w = world(['demo'], { noControl: new Set(['demo']) });
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.equal(s.rolling, undefined);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'none']);
+});
+
+test('w7265: a heal that finds the portal answering ends the roll for the exit log too', async () => {
+  const lines: string[] = [];
+  const p = fakeProcess('win32');
+  logExits((l) => lines.push(l), p as unknown as NodeJS.Process);
+  const w = world(['demo']);
+  w.head.demo = B;
+  const s = stableState(w.root);
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'start', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  await tick(w.list, s, w.d);
+  p.exit(0);
+  assert.deepEqual(lines, [], 'no "in the middle of rolling" line after a clean pass');
+});
+
+// ---------------------------------------------------------------- w7265 re-review (w7273): a heal never rolls forward to a target that failed
+
+test('w7265: an updater that died in the middle of a rollback is put back on the next pass, never rolled forward', async () => {
+  for (const [head, answers] of [[B, false], [B, true], [A, false]] as const) {
+    const w = world(['demo']);
+    w.head.demo = head;
+    const s = stableState(w.root);
+    w.up.demo = answers;
+    w.off.add('ffdemo-portal');
+    s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'rollback', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+    await tick(w.list, s, w.d);
+    const what = `on ${head.slice(0, 1)}, ${answers ? 'answering' : 'down'}`;
+    assert.equal(w.head.demo, A, what);
+    assert.ok(!w.calls.includes(`demo: git checkout ${B}`), `${what}: never checked out the failed target`);
+    assert.ok(s.failed[B], `${what}: the target is recorded as failed`);
+    assert.deepEqual([...w.off], [], what);
+    assert.equal(s.rolling, undefined, what);
+  }
+});
+
+test('w7265: a rollback that throws in the same pass is healed back, not forward', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  let thrown = false;
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    // In the rollback: its health wait throws once.
+    if (url !== LEAD && !thrown && w.saved.at(-1)?.rolling?.demo?.step === 'rollback') {
+      thrown = true;
+      throw new Error('fetch blew up');
+    }
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha;
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.ok(w.log.some((l) => /the roll threw at step "rollback"/.test(l)), w.log.join(' | '));
+  assert.equal(w.head.demo, A);
+  assert.equal(w.calls.filter((c) => c === `demo: git checkout ${B}`).length, 1, 'B checked out once, by the roll itself');
+  assert.ok(s.failed[B]);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+});
+
+test('w7265: a task check that disables a task and cannot enable it keeps the marker and alerts; the next pass enables it', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.d.control = (i) => {
+    w.off.add(i.portalTask);
+    return `could not enable ${i.portalTask} (Access is denied.)`;
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(s.rolling?.demo.step, 'check');
+  assert.match(s.alerts?.demo ?? '', /left ffdemo-portal Disabled/);
+  assert.ok(!w.calls.includes('demo: stop'));
+  w.d.control = () => undefined;
+  await tick(w.list, s, w.d);
+  assert.ok(w.calls.includes('demo: start'), `a Disabled task is enabled and started: ${w.calls.join(' | ')}`);
+  assert.equal(s.alerts?.demo, undefined);
+});
+
+test('w7265: the rollback step is on disk before the stop that precedes it, so an updater that dies there heals backwards', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha;
+  };
+  // The second stop is the one before the rollback: the state on disk then is what a death during it leaves.
+  const stop = w.d.stop;
+  let stops = 0;
+  let left: State | undefined;
+  w.d.stop = async (i) => {
+    if (++stops === 2) left = JSON.parse(JSON.stringify(w.saved.at(-1)));
+    return stop(i);
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(left?.rolling?.demo.step, 'rollback', 'saved before the stop');
+  // The updater died in that stop: the portal still runs B (or not), its tasks are Disabled. The next pass puts A back.
+  for (const answers of [true, false]) {
+    const v = world(['demo']);
+    v.head.demo = B;
+    v.up.demo = answers;
+    v.off.add('ffdemo-portal');
+    const st: State = { ...stableState(v.root), rolling: JSON.parse(JSON.stringify(left!.rolling)) };
+    await tick(v.list, st, v.d);
+    assert.equal(v.head.demo, A, `answering: ${answers}`);
+    assert.ok(!v.calls.includes(`demo: git checkout ${B}`), 'never rolled forward to the failed target');
+    assert.ok(st.failed[B], 'the target is recorded as failed');
+    assert.equal(st.rolling, undefined);
+    assert.deepEqual([...v.off], []);
+  }
+});
+
+test('w7265: a heal whose enable is refused keeps the marker and the ALERT, and the instance is not rolled, until it can enable', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'check', tasks: ['ffdemo-portal'], attempts: 0, pid: 1 } };
+  s.alerts = { demo: 'the task check left ffdemo-portal Disabled' };
+  const enable = w.d.enable;
+  const start = w.d.start;
+  w.d.enable = () => {
+    throw new Error('Access is denied.');
+  };
+  w.d.start = () => {
+    throw new Error('Access is denied.');
+  };
+  for (let k = 0; k < 2; k++) {
+    await tick(w.list, s, w.d);
+    assert.equal(s.rolling?.demo.step, 'check', `pass ${k}: the marker is kept`);
+    assert.match(s.alerts?.demo ?? '', /could not be enabled again: Access is denied/, `pass ${k}: the ALERT is kept`);
+    assert.ok(!w.calls.includes(`demo: git checkout ${B}`), `pass ${k}: not rolled while a task is Disabled`);
+    assert.deepEqual([...w.off], ['ffdemo-portal']);
+  }
+  w.d.enable = enable;
+  w.d.start = start;
+  await tick(w.list, s, w.d);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.alerts?.demo, undefined, 'the ALERT ends once the task is enabled');
+  assert.equal(w.head.demo, B, 'then rolled as usual');
+  assert.equal(s.rolling, undefined);
+});
+
+test('w7265: a heal that dies in the step it starts in still counts its attempt, so it reverts and then gives up', async () => {
+  for (const step of ['stop', 'rollback'] as const) {
+    let st: State | undefined;
+    const seen: number[] = [];
+    let gaveUp = false;
+    for (let pass = 0; pass < 6 && !gaveUp; pass++) {
+      const w = world(['demo']);
+      w.head.demo = B;
+      w.up.demo = false;
+      w.off.add('ffdemo-portal');
+      const s: State = st ? JSON.parse(JSON.stringify(st)) : { ...stableState(w.root), rolling: { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step, tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } } };
+      seen.push(s.rolling?.demo?.attempts ?? -1);
+      // The updater dies (a power loss, the task's 6 h limit) in the step's own work: what is on disk is the last save,
+      // or the state the pass began with when nothing was saved.
+      let left: State | undefined;
+      const atStart = JSON.stringify(s);
+      const die = () => {
+        left ??= JSON.parse(w.saved.length ? JSON.stringify(w.saved.at(-1)) : atStart);
+      };
+      const build = w.d.build;
+      w.d.build = (a) => {
+        if (s.rolling?.demo?.step === 'rollback' || s.rolling?.demo?.step === 'update') die();
+        return build(a);
+      };
+      const stop = w.d.stop;
+      w.d.stop = async (i) => {
+        die();
+        return stop(i);
+      };
+      await tick(w.list, s, w.d);
+      if (!left) {
+        gaveUp = w.log.some((l) => /ALERT: .*died \d+ times/.test(l));
+        break;
+      }
+      st = left;
+    }
+    assert.ok(gaveUp, `${step}: the heal reaches the give-up and its ALERT; attempts on disk at each pass: ${seen.join(',')}`);
+    assert.deepEqual(seen, [1, 2, 3], `${step}: attempts on disk at the start of each pass`);
+  }
+});
+
+test('w7265: a rollback whose portal comes up but whose daemon task stays Disabled keeps the marker and an ALERT until a heal enables it', async () => {
+  const w = world(['demo']);
+  w.list.instances[0].daemonInApp = true;
+  w.list.instances[0].daemonTask = 'ffdemo-daemon';
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha; // B never answers
+  };
+  // Like realDeps.start: the portal's task is enabled and started, then the daemon's Enable is refused.
+  const start = w.d.start;
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+    w.off.delete(i.portalTask);
+    w.up[i.name] = true;
+    throw new Error(`Enable ${i.daemonTask}: Access is denied.`);
+  };
+  const enable = w.d.enable;
+  w.d.enable = () => {
+    throw new Error('Access is denied.');
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(w.head.demo, A);
+  assert.deepEqual([...w.off], ['ffdemo-daemon']);
+  assert.equal(s.rolling?.demo.step, 'rollback', 'the roll stays open');
+  assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are still Disabled/);
+  assert.ok(s.failed[B]);
+  assert.ok(w.log.some((l) => /back on aaaa.*ffdemo-daemon are still Disabled.*Access is denied/.test(l)), w.log.join(' | '));
+  await tick(w.list, s, w.d);
+  assert.ok(s.rolling?.demo, 'enable refused again: still open');
+  assert.ok(s.alerts?.demo, 'and still an ALERT');
+  w.d.start = start;
+  w.d.enable = enable;
+  await tick(w.list, s, w.d);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts?.demo, undefined);
+  assert.equal(w.head.demo, A, 'B failed here: not rolled again');
+});
+
+/** w7278: a daemon task, a start that acts like realDeps.start when the daemon's Enable is refused (the portal's task is
+ *  enabled and started, then it throws), an enable that is refused, and a control like realDeps.control. */
+function refusing() {
+  const w = world(['demo']);
+  w.list.instances[0].daemonInApp = true;
+  w.list.instances[0].daemonTask = 'ffdemo-daemon';
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+    w.off.delete(i.portalTask);
+    w.up[i.name] = true;
+    if (w.off.has(i.daemonTask!)) throw new Error(`Enable ${i.daemonTask}: Access is denied.; Start ${i.daemonTask}: the task is disabled`);
+  };
+  w.d.enable = () => {
+    throw new Error('Access is denied.');
+  };
+  w.d.control = (i) => {
+    const off = w.d.disabled(i);
+    return off.length ? `its task ${off[0]} is disabled; enable it to let it be rolled` : undefined;
+  };
+  return w;
+}
+
+test('w7265: a portal that answers while its daemon task stays Disabled keeps its ALERT, after a give-up, a died check or a stop that threw', async () => {
+  const marker = (step: 'stop' | 'check', attempts: number): State['rolling'] => ({ demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step, tasks: ['ffdemo-portal', 'ffdemo-daemon'], attempts, pid: 1 } });
+  const cases: [string, () => { w: ReturnType<typeof refusing>; s: State }][] = [
+    ['the heal gave up', () => {
+      const w = refusing();
+      w.up.demo = false;
+      w.off.add('ffdemo-portal').add('ffdemo-daemon');
+      return { w, s: { ...stableState(w.root), rolling: marker('stop', 3) } };
+    }],
+    ['it died in the task check', () => {
+      const w = refusing();
+      w.up.demo = false;
+      w.off.add('ffdemo-portal').add('ffdemo-daemon');
+      return { w, s: { ...stableState(w.root), rolling: marker('check', 1) } };
+    }],
+    ['its stop threw after the disable', () => {
+      const w = refusing();
+      w.d.stop = async (i) => {
+        w.calls.push(`${i.name}: stop`);
+        for (const t of rollTasks(i)) w.off.add(t);
+        throw new Error(`pid 123 still listens on :${i.port}`);
+      };
+      return { w, s: stableState(w.root) };
+    }],
+  ];
+  for (const [what, make] of cases) {
+    const { w, s } = make();
+    for (let pass = 1; pass <= 3; pass++) {
+      await tick(w.list, s, w.d);
+      assert.deepEqual([...w.off], ['ffdemo-daemon'], `${what}, pass ${pass}`);
+      assert.ok(s.alerts?.demo, `${what}, pass ${pass}: a Disabled task with no ALERT: ${w.log.slice(-3).join(' | ')}`);
+    }
+    assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are Disabled/, what);
+  }
+});
+
+test('w7265: the heal that closes a rollback with a Disabled daemon task starts it, not only enables it', async () => {
+  const w = refusing();
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha; // B never answers
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(s.rolling?.demo.step, 'rollback');
+  const n = w.calls.length;
+  // Now the account may enable it: a start enables and starts every task.
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+    for (const t of rollTasks(i)) w.off.delete(t);
+    w.up[i.name] = true;
+  };
+  await tick(w.list, s, w.d);
+  assert.ok(w.calls.slice(n).includes('demo: start'), w.calls.slice(n).join(', '));
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts?.demo, undefined);
+  assert.ok(s.failed[B]);
+});
+
+test('w7285: a lead-only revert that dies in its rollback does not mark the target failed, so the instance follows it again', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  w.head.demo = B;
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  w.setLead(A.slice(0, 7));
+  const health = w.d.health;
+  // Pass 1: the heal goes back because the lead did, and dies while it waits for A's health.
+  w.d.health = async (url) => {
+    if (url !== LEAD && w.head.demo === A) throw new Error('killed while it waited for health');
+    return health(url);
+  };
+  await tick(w.list, s, w.d).catch(() => undefined);
+  const disk = JSON.parse(JSON.stringify(w.saved.at(-1))) as State;
+  assert.equal(disk.rolling?.demo.step, 'rollback');
+  assert.equal(disk.rolling?.demo.leadOnly, true);
+  // Pass 2, from what is on disk: the next heal finishes going back.
+  w.d.health = health;
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  await tick(w.list, disk, w.d);
+  assert.equal(w.head.demo, A);
+  assert.equal(disk.rolling, undefined);
+  assert.equal(disk.failed[B], undefined, 'the target did not fail here');
+  assert.ok(w.log.some((l) => /the lead had gone back to it/.test(l)), w.log.join(' | '));
+  // Pass 3: the lead is on B again; the instance follows it.
+  w.setLead(B.slice(0, 7));
+  disk.leader = { sha: B.slice(0, 7), since: '2026-11-14T19:00:00Z' };
+  const r = await tick(w.list, disk, w.d);
+  assert.deepEqual(r.rolled, ['demo']);
+  assert.equal(w.head.demo, B);
+});
+
+test('w7285: a lead-only go-back that reaches the give-up marks nothing failed, and its ALERT says the portal answers', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'rollback', tasks: ['ffdemo-portal'], attempts: 3, pid: 1, leadOnly: true } };
+  await tick(w.list, s, w.d);
+  assert.equal(s.failed[B], undefined);
+  assert.deepEqual([...w.off], []);
+  assert.match(s.alerts?.demo ?? '', /it answers on aaaaaaa.*gave up/);
+  assert.doesNotMatch(s.alerts?.demo ?? '', /does not answer/);
+});
+
+test('w7285: a task-state read that fails keeps the ALERT of an answering portal whose daemon task is Disabled, and says so', async () => {
+  const w = world(['demo']);
+  w.list.instances[0].daemonInApp = true;
+  w.list.instances[0].daemonTask = 'ffdemo-daemon';
+  w.head.demo = B;
+  w.off.add('ffdemo-daemon');
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are Disabled/);
+  const disabled = w.d.disabled;
+  w.d.disabled = () => {
+    throw new Error('powershell timed out');
+  };
+  await tick(w.list, s, w.d);
+  assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are Disabled/, 'kept while the read fails');
+  assert.ok(w.log.some((l) => /could not be read \(powershell timed out\); its ALERT is kept/.test(l)), w.log.join(' | '));
+  w.d.disabled = disabled;
+  w.off.delete('ffdemo-daemon');
+  await tick(w.list, s, w.d);
+  assert.equal(s.alerts?.demo, undefined, 'a good read with every task enabled ends it');
+});
+
+test('w7265: the lock is created exclusively; a stale one is taken over once and said, a live one is not', (t) => {
+  const dir = tmpDir('w7265-take-', t);
+  const lock = path.join(dir, 'update-all.lock');
+  const now = Date.now();
+  const lines: string[] = [];
+  const o = { now, bootAt: now - 3600_000, alive: (pid: number) => pid === 4242 };
+  assert.equal(takeLock(lock, o, (l) => lines.push(l)), undefined);
+  assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
+  assert.equal(lines.length, 0);
+  fs.writeFileSync(lock, '4242');
+  assert.match(takeLock(lock, o, (l) => lines.push(l)) ?? '', /pid 4242/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), '4242', 'a live lock stays');
+  fs.writeFileSync(lock, '999999');
+  assert.equal(takeLock(lock, o, (l) => lines.push(l)), undefined);
+  assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
+  assert.match(lines.join(' | '), /took over a stale lock \(999999/);
 });

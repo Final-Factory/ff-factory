@@ -155,8 +155,12 @@ export async function useTool(request: APIRequestContext, chatId: string, tool: 
 /** Set fields on a request through the test server's own door (e2e/server.ts): to age it, or give it pull requests. */
 export async function patchWork(request: APIRequestContext, id: string, patch: Record<string, unknown>) {
   const port = Number(new URL(test.info().project.use.baseURL!).port) + 200;
-  const r = await request.post(`http://127.0.0.1:${port}/patch-work`, { data: { id, patch } });
-  expect(r.ok(), await r.text()).toBeTruthy();
+  // Retried: the harness opens this port after the portal's own (e2e/server.ts), and Playwright starts the tests once the
+  // portal answers, so the first test of a slow run met ECONNREFUSED here (w7954, measured on LothDesktop).
+  await expect(async () => {
+    const r = await request.post(`http://127.0.0.1:${port}/patch-work`, { data: { id, patch } });
+    expect(r.ok(), await r.text()).toBeTruthy();
+  }).toPass({ intervals: [100, 250, 500, 1000], timeout: 15_000 });
 }
 
 /** Change the route without reloading the page (the app's routes live in the hash). */
@@ -302,3 +306,28 @@ export function moveViewport(page: Page, inset: number, pan = 0, quiet = false) 
 
 /** A phone's or tablet's own keyboard, over the bottom of the screen (height as on an iPhone). */
 export const ON_SCREEN_KEYBOARD = 336;
+
+/**
+ * A pane's title is drawn like the Orchestrator's beside it (15 px, 650; w6907, w7259). With PANE_STILLS=<folder> it also
+ * saves the page and its header line (the whole width on a desktop, so the Orchestrator's title shows beside the pane's).
+ */
+export async function expectPaneTitle(page: Page, name: string, title: Locator) {
+  const style = (el: Locator) =>
+    el.evaluate((e) => {
+      const s = getComputedStyle(e);
+      return { size: s.fontSize, weight: s.fontWeight, spacing: s.letterSpacing };
+    });
+  await expect(title).toBeVisible();
+  await settle(page);
+  const folder = process.env.PANE_STILLS;
+  if (folder) {
+    await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity));
+    const project = test.info().project.name;
+    await page.screenshot({ path: `${folder}/${project}-${name}.png` });
+    const head = await title.boundingBox();
+    if (head) await page.screenshot({ path: `${folder}/${project}-${name}-header.png`, clip: { x: 0, y: Math.max(0, head.y - 16), width: page.viewportSize()!.width, height: head.height + 32 } });
+  }
+  expect.soft(await style(title), `${name}'s title`).toEqual({ size: '15px', weight: '650', spacing: 'normal' });
+  const orch = page.locator('.orch-compact .orch-name');
+  if (!isMobile(page) && (await orch.count())) expect.soft(await style(title)).toEqual(await style(orch.first()));
+}

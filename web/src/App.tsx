@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { dismissedUserKey, undismissed, unitEventKey } from '../../shared/dismissals';
 import type { AppState, HostStatus } from '../../shared/types';
-import { useAttention } from './attention';
+import { OnYouProvider, useAttention } from './attention';
+import { WaitingPanel } from './components/WaitingPanel';
 import { Login } from './components/Login';
 import { DeviceRequests } from './components/DeviceRequests';
 import { NewSandboxModal } from './components/Modals';
@@ -23,7 +24,7 @@ import { Toasts } from './components/Toasts';
 import { Lightbox } from './components/Images';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
-import { setDrawer, toast, toastError, useStore } from './store';
+import { setDrawer, toast, toastError, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
 import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRoute, type Route } from './util';
 import { brandOf, productOf, useProduct } from './brand';
@@ -41,7 +42,20 @@ export function App() {
       </div>
     );
   }
-  return <Shell app={app} />;
+  return (
+    <OnYouProvider app={app}>
+      <Shell app={app} />
+    </OnYouProvider>
+  );
+}
+
+/** The browser tab's title, with the Waiting on you count in front (w6825: the same count as the panel and the bell). */
+function BrowserTitle({ brand }: { brand: string }) {
+  const waiting = useAttention().length;
+  useEffect(() => {
+    document.title = waiting ? `(${waiting}) ${brand}` : brand;
+  }, [waiting, brand]);
+  return null;
 }
 
 function Shell({ app }: { app: AppState }) {
@@ -52,12 +66,7 @@ function Shell({ app }: { app: AppState }) {
   const [newSandbox, setNewSandbox] = useState(false);
   const [newStanding, setNewStanding] = useState(false);
   const [newMachine, setNewMachine] = useState(false);
-  const waiting = useAttention(app).length;
   const brand = brandOf(app.config?.project);
-
-  useEffect(() => {
-    document.title = waiting ? `(${waiting}) ${brand}` : brand;
-  }, [waiting, brand]);
 
   useEffect(() => {
     if (!mobile) setDrawer(false);
@@ -72,6 +81,7 @@ function Shell({ app }: { app: AppState }) {
 
   return (
     <div className={`shell${drawer ? ' drawer-open' : ''}`}>
+      <BrowserTitle brand={brand} />
       <div className="sidebar-wrap">
         <Sidebar app={app} route={route} onNewSandbox={() => setNewSandbox(true)} onNewStanding={() => setNewStanding(true)} onNewMachine={() => setNewMachine(true)} onNavigate={() => setDrawer(false)} />
       </div>
@@ -137,6 +147,7 @@ function Bar({ kind, text, children, onDismiss, busy, action }: { kind: 'warn' |
 /** The live connection dropped: say so (after a moment, so a quick reconnect does not flash). */
 function ConnectionBanner() {
   const ws = useStore((s) => s.ws);
+  const shell = useStore((s) => s.shell);
   const [show, setShow] = useState(false);
   useEffect(() => {
     if (ws === 'open') {
@@ -147,6 +158,15 @@ function ConnectionBanner() {
     return () => clearTimeout(t);
   }, [ws]);
   if (!show) return null;
+  // w6763: a fresh load drawn from the page's saved copy says how old what it shows is until the live state lands.
+  if (shell !== null) {
+    const at = new Date(shell).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return (
+      <Bar kind="warn" busy text={`Showing the copy saved at ${at}. Connecting…`}>
+        <b>Showing the copy saved at {at}.</b> Connecting…
+      </Bar>
+    );
+  }
   return (
     <Bar kind="warn" busy text="Connection lost. Reconnecting…">
       <b>Connection lost.</b> Reconnecting…
@@ -270,6 +290,11 @@ function HostBanner({ host, app }: { host?: HostStatus; app: AppState }) {
       bars.push({ key: `token-${w.id}`, kind: 'warn', lead: 'A GitHub token needs updating.', rest: w.text, action: { label: 'Re-check now', onClick: () => void recheckGithub() } });
       continue;
     }
+    // A machine's own gh login that GitHub refuses (w5932): a person signs gh in again at that computer.
+    if (w.kind === 'gh-login') {
+      bars.push({ key: `token-${w.id}`, kind: 'warn', lead: 'GitHub refuses a computer\'s gh login.', rest: w.text });
+      continue;
+    }
     // GitHub's rate limit on a token's account (w1186): no permission is missing, so nothing to edit on github.com.
     if (w.kind === 'github-rate-limit') {
       bars.push({ key: `token-${w.id}`, kind: 'warn', lead: 'GitHub is rate limiting us.', rest: w.text, action: { label: 'Re-check now', onClick: () => void recheckGithub() } });
@@ -319,7 +344,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
     // Someone else's own orchestrator, read only; your own is the home page.
     const s = app.sessions.find((x) => x.kind === 'orchestrator' && x.orchestratorRole === 'personal' && x.requestedBy?.userId.toLowerCase() === route.userId.toLowerCase());
     if (!s) return { node: <Missing what="conversation" />, layout: 'single', title: 'Not found' };
-    if (s.id === app.orchestratorId) return { node: null, layout: 'single', title: 'Orchestrator' };
+    if (s.id === app.orchestratorId) return home(app, wide);
     return { layout: 'single', title: s.title, node: <OrchestratorView key={s.id} session={s} readOnly /> };
   }
   if (route.view === 'dispatcher') {
@@ -337,6 +362,11 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
       };
     }
     return { layout: 'single', title: 'Dispatcher', node: panel };
+  }
+  if (route.view === 'waiting') {
+    // From 1280 px the list is the home page's panel; below, its own page (the header's button and the phone's bell open it).
+    if (wide) return home(app, wide);
+    return { layout: 'single', title: 'Waiting on you', node: <WaitingPanel app={app} page /> };
   }
   if (route.view === 'search') {
     return { layout: 'single', title: 'Search', node: <SearchView key={route.q ?? ''} app={app} initial={route.q} /> };
@@ -444,8 +474,8 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
   }
   if (route.view === 'session') {
     const s = app.sessions.find((x) => x.id === route.sessionId);
-    if (!s) return { node: <Missing what="session" />, layout: 'single', title: 'Not found' };
-    if (s.id === app.orchestratorId) return { node: null, layout: 'single', title: 'Orchestrator' };
+    if (!s) return { node: <MissingSession id={route.sessionId} />, layout: 'single', title: 'Session' };
+    if (s.id === app.orchestratorId) return home(app, wide);
     if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide);
     return {
       layout: 'single',
@@ -470,7 +500,38 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
       ),
     };
   }
-  return { node: null, layout: 'single', title: 'Orchestrator' };
+  return home(app, wide);
+}
+
+/**
+ * The home page (w6825, layout B of r228): your orchestrator, and from 1280 px the Waiting on you list as its right panel, with
+ * no click. Below that the chat alone: its header's "N waiting on you" button (or the phone's bell) opens the list's page.
+ * The chat is the same element as on the other split pages, so it stays mounted when another page takes the panel.
+ */
+function home(app: AppState, wide: boolean): { node: ReactNode; layout: string; title: string } {
+  if (!wide) return { node: null, layout: 'single', title: 'Orchestrator' };
+  const orch = app.sessions.find((s) => s.id === app.orchestratorId);
+  return {
+    layout: 'split',
+    title: 'Orchestrator',
+    node: (
+      <>
+        <OrchestratorView session={orch} compact />
+        <WaitingPanel app={app} />
+      </>
+    ),
+  };
+}
+
+/**
+ * A session the page's state does not hold (w5907): a finished one older than the page's window is fetched (wantSession)
+ * and shown once it comes; only one the server has no record of is "no longer exists".
+ */
+function MissingSession({ id }: { id: string }) {
+  const lookup = useStore((s) => s.sessionLookups[id]);
+  useEffect(() => wantSession(id), [id]);
+  if (lookup === 'none') return <Missing what="session" />;
+  return <div className="panel-empty">{lookup === 'loading' ? <p>Loading this older session…</p> : <p>Loading…</p>}</div>;
 }
 
 function Missing({ what }: { what: string }) {

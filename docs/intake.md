@@ -241,8 +241,8 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
   orchestrator (the message endpoint) with the question quoted; it records them on the request with `update_work`, in your
   turn, as it would if you had typed them; the card goes once it has. No new endpoint, no new power. The sidebar's
   "Needs you" list and the phone's bell count the decisions on you, one item each (`decisionsOn`, w1356; w1228 made them
-  one item, "6 requests wait on you", which opened the top of the tab): a click opens this tab scrolled to that request's
-  card, its Approve / Decline or answer box in view (`focusWait`, `WaitingTab`). The tab lists every such decision
+  one item, "6 requests wait on you", which opened the top of the tab): a click opens that card in the Waiting on you list
+  (w6825, "What people see"; before it, this tab scrolled to the card: `focusWait`, `WaitingTab`). The tab lists every such decision
   whatever the request is doing meanwhile: a worker mid-turn on a request makes its live state Working, which `workLive`
   checks first, so the first tab left out a question the sidebar counted (w1356, measured: 10 counted, 8 cards). The
   Dispatcher row opens this tab while any wait, and the Requests tab opens with a "Go through them" link. In the list,
@@ -689,8 +689,12 @@ ledger request, or a line on the request already fixing it.
   after, and end with the usual markers.
 - **A scenario's saves reach a worker on any computer** (w3939: a worker on beast needed `w1440-lifesave-0.50.0.105.zip`,
   which only lothdesktop holds in `<root>/nightly-history/fixtures`, and stalled 3 h). The worker calls
-  `fetch_lab_fixture { sha256, name? }` with the sha256 the scenario's `source` gives and copies the file from its Inbox to
-  `$FF_WORKER_ROOT/nightly-history/fixtures/<name>`. The portal (`server/labFixtures.ts`) reuses a copy its attachment
+  `fetch_lab_fixture { sha256, name? }` with the sha256 the scenario's `source` gives; the file lands in its Inbox, and the
+  caller's daemon also adds it as `$FF_WORKER_ROOT/nightly-history/fixtures/<name>` (w5616, `machine/labFixtures.ts`
+  `installFixture`: never over another file, never through a link, never on drive C:; the portal's answer names the
+  name and the copy line, `install`, which the daemon replaces with what it did). The worker copies it only when the
+  answer still asks it to: a daemon that could not add it says why, and one from before w5616 ignores `install`. Under
+  the per-slot fence only the night's own slot writes `nightly-history` (docs/worker-fence.md). The portal (`server/labFixtures.ts`) reuses a copy its attachment
   store already has (`AttachmentStore.bySha`), else asks the online computers whose hello offered `labFixtures` (a worker
   root with that folder, never on drive C:; `machine/labFixtures.ts` lists regular files only, read-only), makes the
   holder upload the file (15 min), checks the SHA-256 on arrival and grants the caller. When a holder says hello the
@@ -718,7 +722,14 @@ merge, on master, in batches (`.github/workflows/master-batch.yml`, job `Master 
 breaks the suite is therefore found after it merged, and this watch (`server/masterBatch.ts`, `MasterBatchWatch`) hands it
 back to its request.
 
-- **The source.** Every 3 minutes the watch lists the workflow's newest 10 runs on master (`gh api
+- **Every branch on its own** (w6457). The game repo's `master-batch.yml` runs on a push to `pre-1.0` too since w6444
+  (FinalFactory PR #4425), so the watch reads each branch in `masterBatch.branches` (default `["master", "pre-1.0"]`,
+  config.json only) apart: a branch's first read records its runs without filing, "a later run passed" counts only that
+  branch's runs, and the one open hung note is per branch (identity key `master-batch:hung` for master,
+  `master-batch:hung:<branch>` for another). A red `pre-1.0` batch files `pre-1.0 batch red: ...` with its revert from
+  `origin/pre-1.0` and its PR into `pre-1.0`, its source carries `masterBatch.branch`, and the culprit's request is told
+  "broke pre-1.0's batch ... into pre-1.0". Master's requests carry no branch and read as before.
+- **The source.** Every 3 minutes the watch lists the workflow's newest 10 runs on each branch (`gh api
   repos/<repo>/actions/workflows/<workflow>/runs`, on the system payer's GitHub token: the portal's own login lacks
   "Actions: read", portal-on-ffbox-host.md D7). For each run that finished since it last looked it reads the job's log
   and takes the **last** `MASTER_BATCH_VERDICT {json}` line (`parseVerdict`: version 1; `verdict` red, green, flaky,
@@ -726,12 +737,19 @@ back to its request.
   `flaky`; `unresolved`; `runs`, each editor run's label, sha, `ran` (false: it gave no results), `hung` and `infra`, the
   reason it gave none, w5413). The log is data: every field is checked, a culprit without a full sha is dropped, a bad PR number
   becomes null, texts are cleaned and cut, and what reaches a brief sits in a fence. Runs that ended cancelled or timed
-  out have no verdict and are skipped.
+  out have no verdict and are skipped. A run that **failed** with no verdict line (a setup step, the runner, the editor
+  before the suite; run 45331613110 failed in 10 minutes and nobody heard of it) tells the ops people (`OPS_PEOPLE`, else
+  the system payer) once, as ffu's post-merge watch does for a culprit job with no verdict (w7754), unless a later batch
+  passed.
 - **A red run, a culprit.** For each culprit merge, **one** request, source `master-batch` (key `master-batch:<merge
   sha>`; a later red run naming the same merge while that request is open adds a line to it, a closed one does not
-  swallow it), titled `Master batch red: revert #<pr> (<PR title>)`, **urgent**, triage `regression`, billed to the
+  swallow it), titled `Master batch red: revert #<pr> (<PR title>)` (since w7754 `Master batch red: re-land #<pr> (FF
+  Factory reverts it in #<revert>) (<PR title>)` when FF Factory opened the revert, next section), **urgent**, triage `regression`, billed to the
   system payer, with the constraint "Do not touch Steam branches or the release lane." The brief has the run, the tip, the
-  merge and PR link, the failing tests (20 shown), the unresolved ones, the linked request(s), and the method in order:
+  merge and PR link, the failing tests (20 shown), the unresolved ones, the linked request(s), and the method in order.
+  With FF Factory's revert open: do not revert it yourself, and once the revert is on the branch re-land the fix (a branch
+  from it, `git revert -m 1 <the revert's merge commit>`, the fix, a new PR); by hand only if the ops people are told the
+  revert could not merge. Without one (no PR number, or GitHub refused it, the reason in the brief):
   revert first (`git revert -m 1 <merge sha>` on a `revert-<pr>` branch, a PR whose description carries `Part of: <this
   request>` and `Reverts #<pr>`, merged on a green Test in editmode), then re-land the fix on a new PR with the failing tests
   green locally, or hand it back to the linked request's worker; never loosen or skip the failing test. The worker rules
@@ -754,7 +772,8 @@ back to its request.
   game repo (`requestsForPr`: the repo is checked, PR numbers repeat across repos); with none, the requests named by
   `Request:` / `Part of:` lines in the PR's description (`gh pr view`). Each gets one log line (`Orchestrators.tellMasterBatch`), a
   worker busy on it is told, and its person's orchestrator hears "Your PR #N (wNNN) broke master's batch: <tests>. Filed
-  wMMM to revert it first." A closed request is only logged and told: nothing reopens it. A request nobody asked for by
+  wMMM to revert it first." (with FF Factory's revert open: "FF Factory opened its revert, PR #R, and merges it on green;
+  wMMM lands the fix again."). A closed request is only logged and told: nothing reopens it. A request nobody asked for by
   name (an intake one) tells no person.
 - **Auto-approve.** `masterBatch.autoApprove` (default on, 10 a day). The culprit's own request is in flight on the same
   words, so the usual "strong overlap in flight" rule is not applied to these requests, only the daily count (and 20 filed in
@@ -775,6 +794,39 @@ back to its request.
   config.json only. A dry run polls nothing. The read failing (no token, the workflow absent) is logged at the start and every
   30 minutes.
 
+## Reverting a batch culprit
+
+lothsahn, 2026-12-02 (w7754): "Do what you think is best. Be consistent for FF1 and FFU." When a post-merge batch names the
+merge that broke a branch, in the game repo (master batch, above) or ffu (post-merge, below), **FF Factory opens the revert
+as a pull request and merges it once its checks pass** (`server/batchRevert.ts`, `BatchReverts`, shared by both watches).
+Before w7754 the game repo filed an urgent request whose worker reverted by hand (median 20 minutes from red to revert
+merged, worst 48), and ffu's culprit job pushed its own revert straight to `main` (its revert of #994 broke main itself). A
+pull request runs the same required checks any merge does, and opening it needs no worker.
+
+- **Open.** GitHub's own revert (GraphQL `revertPullRequest` on the culprit PR's node id, the PR must be MERGED), on the
+  system payer's token, with a body that says `Reverts #<pr>.`, which run named it and why, and "Do not merge another revert
+  beside it". Once per repo and culprit PR, ever (`<dataDir>/batch-reverts.json`, the last 400): a later run naming the same
+  PR while the revert is open only adds a line; after it closed, nothing is opened again (a person reads it). A culprit with
+  no PR number, a dry run or a refusal (a revert that does not apply) opens nothing: the master batch's request reverts by
+  hand with the reason in its brief, and ffu's run goes to the ops people.
+- **Merge.** Every 2 minutes each open revert is read (`gh pr view`: state, head, mergeable) and its checks at that head
+  (`ghChecks`). Green: `gh pr merge --merge --match-head-commit <head>`, a plain merge and not the Evidence-gated one, since a
+  revert restores the trunk before the culprit and has no still to show. Merged by a person: dropped. A refusal that passes
+  (a required check not reported yet, gh's "the base branch policy prohibits the merge", the base just moved, a GitHub 5xx or time-out: `passingRefusal`) is tried again on
+  the next ticks, 5 tries in all (`MERGE_TRIES`); any other refusal, or the fifth, is final.
+- **A person must look.** Red, closed, conflicting, or a final merge refusal: the ops people (`OPS_PEOPLE`) get
+  `[batch revert] A person must look: …` once, it is dropped and never merged by FF Factory, and each culprit request the
+  watch attached (`attach()`: the master batch's re-land request, ffu's reverted PR's request) hears it too
+  (`Orchestrators.revertFailed`, mark `batch revert PR #R of PR #N not merged`): one blocked on the revert PR is unblocked
+  so its worker resumes, a done one is reopened, and its worker reverts by hand (fix the revert PR or close it and open its
+  own). The ops line names who was told and who could not be (a request closed another way); with none told, a person
+  reverts it. Unblocking ends every gate of that request: its worker resumes and sets again any wait it still has. Checks
+  still pending, or the revert unreadable, after 3 hours: only the ops people hear, once, and FF Factory keeps waiting (it
+  may still merge, so no worker reverts beside it).
+- **ffu.** ffu's `culprit` job runs `postmerge_culprit.py --name-only` (ffu PR for w7754, after the w7742 pause), so CI pushes
+  nothing to `main` and prints verdict `named`; the watch opens the revert from that. Until ffu's change merges, its job
+  still pushes its own revert (`reverted`, below) and nothing is opened twice.
+
 ## ffu post-merge reverts
 
 lothsahn, 2026-11-20 (w4923): "Run crosscompare and the mac-only checks after merge, reverting on red". ffu's `ci.yml`
@@ -789,7 +841,11 @@ master batch, the revert is done already: what is left is landing the fix again.
   each finished run attempt not seen before, the `culprit` job's log; a run without that job, or with it skipped (the checks
   were green), is only recorded. The **last** `POSTMERGE_VERDICT` line is read (`parsePostMergeVerdict`): the tip must be a
   full sha, a bad culprit, revert or PR number becomes null, texts are cleaned and cut. The log is data.
-- **reverted.** The reverted PR's request: one log line and a note (its next worker's brief) saying to land the fix again
+- **named** (w7754). FF Factory opens the culprit's revert PR ("Reverting a batch culprit" above), and the culprit PR's
+  request is told the same way as for `reverted`, with mark `ffu post-merge revert PR #R of PR #N`: do not revert it
+  yourself; once the revert is on `main`, land the fix again (`git revert -m 1 <the revert's merge commit>` on a new branch,
+  the fix, a new PR). No PR number, no revert module, or a revert GitHub refused: the ops people.
+- **reverted.** (Before w7754: the job pushed the revert itself.) The reverted PR's request: one log line and a note (its next worker's brief) saying to land the fix again
   (a new branch from `origin/main`, `git revert <revert sha>` to start from the change, fix what the run's check shows, a
   new PR). A **done** request is **reopened** (its earlier DONEs and the reverted PR no longer count, w731) and the dispatcher
   told; an open one keeps its state and a worker busy on it is told; its people hear it (`Orchestrators.tellPostMergeRevert`,
@@ -851,8 +907,10 @@ shouldn't assume silence means a successful (or failed) run." The Windows tasks 
   first. The night inherits them from the worker's start command in either mode (w1099). Like every `*_KEY` of a launch spec it is redacted from transcripts and logs (`secrets.ts` `SECRET_ENV`; the
   portal registers it too), and it never appears in a brief, a file on the machine or the Intake tab. The worker is found
   by its title (`w901: ...`) as well as by link, because its first process starts before the ledger links it. After a
-  portal restart a worker that already had the key gets none (the lab's running night keeps the valid one), and a night
-  whose worker never had it gets a fresh one. No person or ops worker handles the key, and no daemon update is needed:
+  portal restart (the key lives only in the portal's memory) a worker that already had the key gets an extra one,
+  `nightly-run.<time>`, beside it, so the night that holds the first keeps it valid; the next fire's key (`nightly-run`)
+  revokes every extra one. A night whose worker never had it gets a fresh one. (w6761: until 2026-11-28 such a worker got
+  none, so a worker FF Factory started again after a restart had no key and the night printed "NOT DELIVERED".) No person or ops worker handles the key, and no daemon update is needed:
   the daemons already pass a launch spec's environment on. A key in `~/.config/ffnightly/ffactory.json` on a lab still
   works for nights run by hand.
 - **Every night reports** (`POST /api/intake/nightly`): a green night too, with `status` passed, failed or broken, `counts`, a
@@ -997,6 +1055,25 @@ Ben's goal (2026-09-29) is that the ledger shows all dev work. Besides people's 
   - **Every item shows its request number, on a phone too** (w2143). A row's number has a column of its own above its age
     (it used to end the one-line state, which a phone cut off); a waiting card names it in its info line, linked to the
     request (`#/dispatcher/<id>`).
+- **Waiting on you** (w6825, layout B of report r228; Ben: "the intake more front and center in the experience instead of me
+  having to click dispatcher -> waiting on input"): everything a person can act on, as one list in one order
+  (`shared/waiting.ts` `onYou`, worked out once per state by `OnYouProvider` in `web/src/attention.tsx`): permission
+  prompts, then standing agents' requests for a worker, then requests that hold up a worker, then the rest, oldest first
+  inside each. Your orchestrator's own questions and a worker's declared `[needs you]` wait are in it; `[for you]` messages
+  are not (they stay in the bubble over the reply box).
+  - **Where it shows.** On a window 1280 px or wider the orchestrator page's right panel is the list, with no click
+    (`WaitingPanel`); another page (Dispatcher, a computer, an agent) takes the panel and its Close returns to the list.
+    Between 861 and 1279 px a "N waiting on you" button in the chat's header opens it as a page (`#/waiting`); on a phone
+    the bell does, full screen.
+  - **One open card.** Permission prompts sit on top in full. Every other item is a folded row (its question in two lines,
+    what it is, how long it has waited, a "A worker waits" chip), with no answer buttons on it: a mis-click would be sent
+    as the person's message. One card is open in full, the same card the tab shows; answering it leaves a one-line receipt
+    ("You answered: ...", kept 15 minutes) and opens the next. A click sends exactly what the same click on the tab sends
+    (`e2e/waitingPanel.spec.ts`).
+  - **One count.** The panel's header, the sidebar's Needs you block (the list's first four rows, then "N more"), the
+    Waiting on input tab's "Waiting on you" section, the phone's bell, the header button and the browser title ("(N)
+    FF Factory") all read the same list. The tab stays the view of everyone's waits; the panel links to it and lists waits
+    on someone else in a line (rows when nothing waits on you).
 - **`list_work`**: `source: intake | discord | ffbox | people`, `status: needs_human`; one request shows its source,
   triage, approval, design question and delivery.
 - **The heartbeat**: an Intake line with what needs a human, design questions for that person, FFBox branches to
@@ -1042,7 +1119,7 @@ setting under the same guard as `intake.ffbox`, and it applies at once, with no 
   "lookbackDays": 14
 },
 "providers": { "ffbox": { "enabled": false, "sendWork": false, "devRequests": { "enabled": true, "perHour": 20, "maxFiles": 10, "maxRequestMB": 500 } } },
-"masterBatch": { "enabled": true, "autoApprove": { "enabled": true, "maxPerDay": 10 }, "repo": "Final-Factory/FinalFactory", "workflow": "master-batch.yml" }
+"masterBatch": { "enabled": true, "autoApprove": { "enabled": true, "maxPerDay": 10 }, "repo": "Final-Factory/FinalFactory", "workflow": "master-batch.yml", "branches": ["master", "pre-1.0"] }
 "ffuPostMerge": { "enabled": true, "repo": "Final-Factory/ffu", "workflow": "ci.yml" }
 ```
 

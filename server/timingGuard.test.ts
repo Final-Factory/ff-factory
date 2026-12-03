@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { ownTimedHold } from '../machine/benchLock.ts';
-import { readBenchState, readUntimed } from '../machine/benchState.ts';
+import { readBenchState, readUntimed, readUntimedAll } from '../machine/benchState.ts';
 import { benchGlance, untimedText } from '../shared/benchGlance.ts';
+import { RpcRefused, RpcUnavailable, RPC_ENV, TOKEN_ENV } from '../machine/daemonRpc.ts';
 import { sandboxGuard } from './guard.ts';
-import { checkTiming, logTiming, performanceTestsIn, timingMarkers, timingWork } from './timingGuard.ts';
+import { checkTiming, logTiming, performanceTestsIn, timingMarkers, timingWork, type TimingSend } from './timingGuard.ts';
 
 /**
  * w1923 (lothsahn, 2026-10-23: "How do we make sure workers aren't timing things without exclusive locks?"): w1892's worker
@@ -198,4 +200,98 @@ test("w1923: the machine's bench state, the machine view and system_status show 
   assert.equal(g?.untimed, untimedText(b));
   assert.match(g?.hint ?? '', /timing outside an exclusive ticket: .*refused unity-bridge\.py eval_file bench\.cs/);
   assert.equal(untimedText(readBenchState(path.join(w.root, 'none'), now, () => true)), '', 'an empty queue says nothing');
+});
+
+/** An env that names a daemon rpc.json, made in the test's own folder (never the runner's FF_DAEMON_RPC). */
+const rpcEnv = (dir: string): Record<string, string> => {
+  const f = path.join(dir, 'rpc.json');
+  fs.writeFileSync(f, JSON.stringify({ v: 1, port: 9, pid: 1, at: 'x' }));
+  return { [RPC_ENV]: f, [TOKEN_ENV]: 'not-a-token' };
+};
+const settle = () => new Promise((r) => setImmediate(r));
+
+test("w5616: logTiming sends the line to the daemon's bench/timing call and writes no file of its own, and falls back to the old folder only when the daemon cannot take it", async (t) => {
+  const w = world(t);
+  const rec = { via: 'mcp execute_code', outcome: 'refused' as const, found: ['Stopwatch', 'a', 'b', 'c', 'd', 'e', 'f'], why: 'w', session: 'ffb56863', sandbox: 'slot4', host: 'beast' };
+  const sent: TimingSend[] = [];
+  const env = rpcEnv(w.root);
+  logTiming(w.root, rec, Date.now(), { env, send: async (r) => void sent.push(r) });
+  await settle();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], { via: 'mcp execute_code', outcome: 'refused', what: '', markers: ['Stopwatch', 'a', 'b', 'c', 'd', 'e'], ticket: '', why: 'w', host: 'beast', by: 'ff-factory guard' });
+  assert.ok(!('session' in sent[0]) && !('sandbox' in sent[0]), 'the daemon takes both from the token');
+  assert.deepEqual(w.log(), [], 'no direct write when the daemon takes it');
+  // No rpc info (an env without the daemon's file, or none at all): the direct append, as before.
+  logTiming(w.root, rec, Date.now(), { env: {}, send: async () => assert.fail('no daemon to ask') });
+  logTiming(w.root, rec, Date.now());
+  assert.equal(w.log().length, 2);
+  assert.equal(w.log()[0].session, 'ffb56863');
+  fs.rmSync(path.join(w.qdir, 'timing.jsonl'));
+  // An older daemon (404) or none answering: the direct append. Another refusal, or any other error: nothing is written.
+  for (const fail of [new RpcRefused('no such call', 404), new RpcUnavailable('down')]) {
+    logTiming(w.root, rec, Date.now(), { env, send: async () => Promise.reject(fail) });
+    await settle();
+  }
+  assert.equal(w.log().length, 2, 'both fell back');
+  fs.rmSync(path.join(w.qdir, 'timing.jsonl'));
+  for (const fail of [new RpcRefused('bad outcome', 400), new RpcRefused('no', 403), new Error('boom')]) {
+    logTiming(w.root, rec, Date.now(), { env, send: async () => Promise.reject(fail) });
+    await settle();
+  }
+  assert.deepEqual(w.log(), []);
+  logTiming(w.root, rec, Date.now(), { env, send: () => {
+    throw new Error('sync');
+  } });
+  assert.equal(w.log().length, 1, 'a send that throws at once falls back too');
+});
+
+test("w5616: checkTiming sends through the env it was given, to a daemon on loopback, and its refusal stands without waiting for the answer", async (t) => {
+  const w = world(t);
+  const got: { url?: string; body: Record<string, unknown> }[] = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      got.push({ url: req.url, body: JSON.parse(raw) });
+      res.setHeader('content-type', 'application/json');
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => void server.close());
+  const f = path.join(w.root, 'rpc.json');
+  fs.writeFileSync(f, JSON.stringify({ v: 1, port: (server.address() as { port: number }).port, pid: 1, at: 'x' }));
+  const env = { [RPC_ENV]: f, [TOKEN_ENV]: 'not-a-token', TMPDIR: w.tmp };
+  const o = { project: w.sandbox, cwd: w.sandbox, env, root: w.root, session: 'ffb56863', sandbox: 'slot4', ownHold: () => undefined };
+  const cmd = { command: 'python scripts/unity-bridge.py eval_file --project-path "$PWD" "$TMPDIR/bench.cs" --no-safety-checks --timeout 120' };
+  assert.match(checkTiming('Bash', cmd, o) ?? '', /^Refused \(w1923\)/);
+  for (let i = 0; i < 100 && !got.length; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(got.length, 1);
+  assert.equal(got[0].url, '/v1/bench/timing');
+  assert.equal(got[0].body.outcome, 'refused');
+  assert.deepEqual(got[0].body.markers, ['Stopwatch']);
+  assert.ok(!('session' in got[0].body), 'the token names the session, not the body');
+  assert.deepEqual(w.log(), [], 'the old folder gets nothing');
+});
+
+test('w5616: the untimed list reads the daemon\'s timing.jsonl and the legacy one together, newest first', (t) => {
+  const w = world(t);
+  const now = Date.now();
+  const daemonQ = path.join(w.root, 'daemon', 'bench.queue');
+  const put = (dir: string, ts: number, via: string, outcome = 'refused') => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'timing.jsonl'), JSON.stringify({ ts: Math.round(ts / 100) / 10, via, outcome, session: 's' }) + '\n');
+  };
+  put(w.qdir, now - 50 * 60_000, 'legacy old');
+  put(daemonQ, now - 40 * 60_000, 'daemon old');
+  put(w.qdir, now - 30 * 60_000, 'legacy new');
+  put(daemonQ, now - 20 * 60_000, 'daemon new');
+  put(daemonQ, now - 10 * 60_000, 'daemon ticket', 'ticket');
+  put(daemonQ, now - 2 * 3_600_000, 'daemon too old');
+  assert.deepEqual(readUntimedAll([daemonQ, w.qdir], now).map((u) => u.via), ['daemon new', 'legacy new', 'daemon old', 'legacy old']);
+  assert.deepEqual(readUntimed(w.qdir, now).map((u) => u.via), ['legacy new', 'legacy old'], 'one folder as before');
+  assert.deepEqual(readUntimedAll([path.join(w.root, 'none'), daemonQ], now).map((u) => u.via), ['daemon new', 'daemon old']);
+  const b = readBenchState(w.root, now, () => true);
+  assert.equal(b?.untimedCount, 4);
+  assert.deepEqual(b?.untimed?.map((u) => u.via), ['daemon new', 'legacy new', 'daemon old', 'legacy old']);
 });

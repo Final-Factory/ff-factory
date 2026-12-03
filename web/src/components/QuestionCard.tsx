@@ -5,7 +5,7 @@ import { isVideoPath } from '../../../shared/imagePaths';
 import { holdReload } from '../freshness';
 import { reportStill, watchStill } from '../mediaTrouble';
 import { useKeptState } from '../keep';
-import { openLightbox, toast } from '../store';
+import { noteAnswered, openLightbox, toast } from '../store';
 import { clearPending } from '../upload';
 import { fmtBytes } from '../util';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
@@ -44,9 +44,13 @@ export function Previews({ media, session }: { media: CardMedia[]; session?: str
         </figure>
       ))}
       {stills.map(({ m, it }, i) => (
-        <button key={m.url} type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
-          <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
-        </button>
+        // w6825: the file's name under the still, as under a clip, so a still that is still loading is not a blank frame.
+        <figure key={m.url} className="qc-still-fig">
+          <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
+            <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
+          </button>
+          <figcaption className="small dim qc-cap">{m.url.split(/[\\/]/).pop()}</figcaption>
+        </figure>
       ))}
     </div>
   );
@@ -73,7 +77,7 @@ export interface QuestionCardProps {
   id: string;
   testId: string;
   title: string;
-  /** Structured questions, shown one at a time. Empty: `question` is asked in words alone. */
+  /** Structured questions, shown one at a time (a wait of several gives each its own card, w6925: WaitingTab WaitCard). Empty: `question` is asked in words alone. */
   asks: Ask[];
   /** The question when there are no structured ones (a free-text question, cleaned). */
   question: string;
@@ -114,7 +118,7 @@ export interface QuestionCardProps {
   busy?: boolean;
   /** What it is, who acts and since when, and what follows the answer (w1868): shown under the answers, in place of the title. */
   summary?: CardSummary;
-  /** The question speaks of "this" (an intake approval): what it is about goes right under it, not down with the rest. */
+  /** What it is about goes right under the question, above the answers, not down with the rest (an intake approval, w7369: every card). */
   subject?: boolean;
   /** Answering it lets a worker go on (w2856): said beside who acts. */
   holds?: boolean;
@@ -123,6 +127,8 @@ export interface QuestionCardProps {
    * in plain words, at the top of the card.
    */
   lead?: ReactNode;
+  /** w6925: this card is one of a wait's several questions, each a card of its own: which one, said above it. */
+  part?: { index: number; of: number };
 }
 
 /**
@@ -200,6 +206,7 @@ export function QuestionCard(p: QuestionCardProps) {
     const ok = await p.onAnswer!(text, next, sentFiles.flatMap((f) => (f.ref ? [f.ref.id] : [])));
     setSending(false);
     if (ok) {
+      noteAnswered(p.id, p.asks[0]?.question || p.question || p.title, n > 1 ? next.join('; ') : text);
       clearPending(filesKey, sentFiles);
       setKept('[]');
       setTyped('');
@@ -214,6 +221,7 @@ export function QuestionCard(p: QuestionCardProps) {
     const ok = await p.onAnswer!(given[given.length - 1] ?? '', given, attachments.flatMap((f) => (f.ref ? [f.ref.id] : [])));
     setSending(false);
     if (ok) {
+      noteAnswered(p.id, p.asks[0]?.question || p.question || p.title, given.join('; '));
       clearPending(filesKey, attachments);
       setKept('[]');
       setTyped('');
@@ -223,7 +231,7 @@ export function QuestionCard(p: QuestionCardProps) {
   // The recommended answer first, whatever order it came in (shared/ask.ts checkAsk puts it there too).
   const options = [...(ask?.options ?? [])].sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended));
   const pickedHere = answers[step];
-  const progress = n > 1 && (
+  const progress = n > 1 ? (
     <div className="qc-progress" data-testid="qc-progress">
       <span className="small dim">
         Question {step + 1} of {n}
@@ -244,6 +252,14 @@ export function QuestionCard(p: QuestionCardProps) {
         </button>
       )}
     </div>
+  ) : (
+    p.part && (
+      <div className="qc-progress" data-testid="qc-part">
+        <span className="small dim">
+          Question {p.part.index + 1} of {p.part.of} on this request
+        </span>
+      </div>
+    )
   );
   const optionButtons = options.length > 0 && (
     <div className="qc-options" role="group" aria-label={`Answers to: ${q}`}>
@@ -365,7 +381,8 @@ export function QuestionCard(p: QuestionCardProps) {
   // one with no words of its own leads with its one step, else with what it is.
   const top = q || sum?.step || sum?.what || p.title;
   const stepOnTop = !q && !!sum?.step;
-  const subject = p.subject && sum ? sum.what : undefined;
+  // w7369: what it is goes right under the question, above the answers, on every card that says it (it once sat below them).
+  const subject = p.subject && sum && top !== sum.what ? sum.what : undefined;
   const whatBelow = sum && !subject && top !== sum.what ? sum.what : undefined;
   return (
     <article className={`qc${p.mine ? ' mine' : ''}${p.holds ? ' qc-holding' : ''}`} data-testid={p.testId}>

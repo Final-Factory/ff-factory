@@ -1,5 +1,6 @@
 import { redactInPlace, redactValue } from './secrets.ts';
-import { SnapshotFile, dataRecoveries, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
+import { declineStore, type DeclineStore } from './declines.ts';
+import { SnapshotFile, dataRecoveries, stringifyPrettyPieces, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -191,6 +192,8 @@ export class Store {
   assistantText?: (sessionId: string, text: string) => string;
   /** The work ledger (docs/orchestrators.md), kept in its own file, data/work.json. */
   readonly work = new Map<string, WorkItem>();
+  /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
+  workRev = 0;
   /** The number of the last work item ("w12" is 12). */
   workSeq = 0;
   /** The dispatcher's session id (the key keeps its old name: it was the one shared orchestrator). */
@@ -204,6 +207,8 @@ export class Store {
   readonly meters: MeterStates;
   /** w5563: each of the portal's own conversations' transcript seal (server/transcriptSeal.ts). */
   readonly seals: SealStore;
+  /** w7316: what people decided against (server/declines.ts), data/declines.json. */
+  readonly declines: DeclineStore;
   private readonly seqs = new Map<string, number>();
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
@@ -217,9 +222,13 @@ export class Store {
     this.uploadDir = path.join(dataDir, 'uploads');
     this.meters = meterStates(path.join(dataDir, 'meters'));
     this.seals = sealStore(path.join(dataDir, 'transcript-seals'));
+    this.declines = declineStore(path.join(dataDir, 'declines.json'));
     fs.mkdirSync(this.transcriptDir, { recursive: true });
-    this.stateFile = new SnapshotFile(file, () => JSON.stringify(this.persisted(), null, 2), { ...STATE_SAVE, label: 'state' });
-    this.workFile = new SnapshotFile(workFile, () => JSON.stringify({ seq: this.workSeq, items: [...this.work.values()] }, null, 2), { ...WORK_SAVE, label: 'work ledger' });
+    // w6381: the background writes serialize in slices (stringifyPrettyPieces, the same text in pieces): one go held the portal 0.5-1.7 s.
+    // The lists are taken at the start; each record is written whole as it is when its turn comes. flushSync stays one go.
+    const workSnapshot = () => ({ seq: this.workSeq, items: [...this.work.values()] });
+    this.stateFile = new SnapshotFile(file, () => JSON.stringify(this.persisted(), null, 2), { ...STATE_SAVE, label: 'state' }, () => stringifyPrettyPieces(this.persisted()));
+    this.workFile = new SnapshotFile(workFile, () => JSON.stringify(workSnapshot(), null, 2), { ...WORK_SAVE, label: 'work ledger' }, () => stringifyPrettyPieces(workSnapshot()));
     const p = readJsonDurable<Persisted>(file, { check: checkState });
     if (p) {
       this.leftoverSandboxes.push(...p.sandboxes);
@@ -328,9 +337,19 @@ export class Store {
   putWork(w: WorkItem) {
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
+    // w6863: a request saved as `new` carries its undecided mark from then (its updatedAt, as the blocker watch would set
+    // it), so the watch's next tick (Orchestrators.undecidedBound) has nothing to write. Set by that tick, the mark changed
+    // requests nobody touched up to 60 s after they were filed, unseen by any page offline over the tick, which then had
+    // them resent on its reconnect (e2e/reconnectParts.spec.ts failed on it on WebKit, PR #1589).
+    if (w.status !== 'new') delete w.undecided;
+    else if (!w.undecided && w.approval?.state !== 'pending') {
+      const now = Date.now();
+      w.undecided = { since: new Date(Math.min(now, Date.parse(w.updatedAt) || now)).toISOString() };
+    }
     // Its log lines, DONE reports, [needs you] text and notes: never a secret in work.json or on screen (w1584).
     redactInPlace(w);
     this.work.set(w.id, w);
+    this.workRev++;
     this.saveWork();
     emit({ type: 'work', item: w });
   }
@@ -338,6 +357,7 @@ export class Store {
   /** Forget work items (pruning closed ones); no event: pages drop them at their next state. */
   dropWork(ids: string[]) {
     for (const id of ids) this.work.delete(id);
+    if (ids.length) this.workRev++;
     if (ids.length) this.saveWork();
   }
 

@@ -1,7 +1,9 @@
 import { run } from './proc.ts';
+import { clearStaleIndexLock, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
 import { parseStatus } from './gitStatus.ts';
 import { restoreCommittedBytes } from './committedBytes.ts';
 import { savedBranch } from './saveWork.ts';
+import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
 
 const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const SHARED = /^(master|main|develop)$/;
@@ -25,7 +27,7 @@ async function git(dir: string, args: string[], timeoutMs = 120_000, net?: NodeJ
 
 async function must(dir: string, args: string[], what: string, timeoutMs?: number, net?: NodeJS.ProcessEnv) {
   const r = await git(dir, args, timeoutMs, net);
-  if (r.code !== 0) throw new Error(`${what} failed: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')}`);
+  if (r.code !== 0) throw new Error(`${what} failed: ${gitFailure(r, timeoutMs ?? 120_000)}`);
   return r.stdout;
 }
 
@@ -67,13 +69,23 @@ export async function switchBranch(opts: {
 
   // Before the dirty check: a stale CRLF copy of a -text file whose stat changed reads as an uncommitted change (w1275).
   const restored = await restoreCommittedBytes(dir, (a) => git(dir, a)).catch(() => [] as string[]);
-  const st = parseStatus(await must(dir, ['status', '--porcelain=v2', '--branch'], 'git status'));
+  // w6432: a lock a crashed git left fails the switch, and a status that must re-hash the LFS files (stale stat data, as a
+  // dedup's new times left) takes minutes at 100% CPU: w6431's start in lothdesktop/slot1 timed out at 120 s.
+  const unlocked = await clearStaleIndexLock(dir);
+  if (unlocked) notes.push(unlocked);
+  const st = parseStatus(await must(dir, ['status', '--porcelain=v2', '--branch'], 'git status', STATUS_TIMEOUT_MS));
   if (st.dirty) {
     const files = (await must(dir, ['status', '--porcelain'], 'git status')).split('\n').filter((l) => l && !l.startsWith('??'));
     throw new Error(`the working tree has ${st.dirty} uncommitted change(s) (${files.slice(0, 5).map((l) => l.slice(3)).join(', ')}${files.length > 5 ? ', …' : ''}). Commit or put them aside first; nothing was switched.`);
   }
   const from = st.branch;
   if (from === branch) return { from, to: branch, notes: [`already on ${branch}`] };
+  // w6099: the switch pushes and fetches origin.
+  const no = await guardRemote(async (a) => {
+    const g = await git(dir, a);
+    return g.code === 0 ? g.stdout : undefined;
+  }, `the switch's push and fetch in ${dir}`);
+  if (no) throw new Error(`${no}; nothing was switched`);
 
   // Commits on the current branch that no remote has would be stranded: push them first.
   if (from !== 'detached HEAD') {
@@ -84,10 +96,10 @@ export async function switchBranch(opts: {
         // w5068: a push to the branch cancels its pull request's CI run in progress (w5067: 6d6488f046 cancelled PR #4137's).
         // The commits go to a side branch: kept on origin, and the branch itself is pushed by its worker when CI is done.
         const side = savedBranch(from, (await must(dir, ['rev-parse', '--short=10', 'HEAD'], 'reading HEAD')).trim());
-        await must(dir, ['push', 'origin', `HEAD:refs/heads/${side}`], `pushing ${from}'s commits to ${side} (${from} is not pushed while ${opts.holdPush})`, 5 * 60_000, opts.env);
+        await must(dir, ['push', 'origin', `HEAD:refs/heads/${side}`], `pushing ${from}'s commits to ${side} (${from} is not pushed while ${opts.holdPush})`, 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
         notes.push(`${unpushed} unpushed commit(s) of ${from} were pushed to the side branch ${side}, not to ${from} (${opts.holdPush}: a push there would cancel the run, w5068); ${from} here is still ahead of origin`);
       } else {
-        const pushed = await git(dir, ['push', '-u', 'origin', `${from}:${from}`], 5 * 60_000, opts.env);
+        const pushed = await git(dir, ['push', '-u', 'origin', `${from}:${from}`], 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
         if (pushed.code === 0) notes.push(`pushed ${unpushed} unpushed commit(s) of ${from} first`);
         else if (REJECTED.test(pushed.stderr)) {
           // w2079: another worker pushed the branch meanwhile (m5/slot3 kept 41 commits of a duplicate of w1903's worker on
@@ -95,14 +107,14 @@ export async function switchBranch(opts: {
           // kept on origin, never merged into the owner's branch, and the switch goes on.
           const sha = (await must(dir, ['rev-parse', '--short=10', 'HEAD'], 'reading HEAD')).trim();
           const backup = backupBranch(from, sha);
-          await must(dir, ['push', 'origin', `HEAD:refs/heads/${backup}`], `pushing ${from}'s commits to ${backup}`, 5 * 60_000, opts.env);
+          await must(dir, ['push', 'origin', `HEAD:refs/heads/${backup}`], `pushing ${from}'s commits to ${backup}`, 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
           notes.push(`${from} on origin has commits this one lacks (another worker pushed it), so its ${unpushed} unpushed commit(s) were pushed to the backup branch ${backup}, not to ${from}`);
         } else throw new Error(`pushing ${from} failed: ${(pushed.stderr || pushed.stdout).trim().split('\n').slice(-3).join(' ')}`);
       }
     }
   }
 
-  await lock(() => must(dir, ['fetch', '--prune', 'origin'], 'git fetch', 5 * 60_000, opts.env));
+  await lock(() => must(dir, ['fetch', '--prune', 'origin'], 'git fetch', 5 * 60_000, { ...opts.env, ...guardedNetEnv() }));
   const has = async (ref: string) => (await git(dir, ['show-ref', '--verify', '--quiet', ref])).code === 0;
   let r;
   if (await has(`refs/heads/${branch}`)) {

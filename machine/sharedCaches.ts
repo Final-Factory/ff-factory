@@ -2,7 +2,11 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { agentRustToolchainBin, pinnedRustReady } from '../server/agentRust.ts';
+import { agentGhDir, agentUvDir, pinnedGhReady, pinnedUvReady } from '../server/agentUvGh.ts';
 import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
+import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from '../server/rustPin.ts';
+import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 
 /**
  * The machine's shared caches inside the worker install folder (w5281). Before it, every `uv run --with pillow ...` the
@@ -139,13 +143,34 @@ export function workerToolCacheEnv(root: string, platform: NodeJS.Platform = pro
 /**
  * Where a Unity editor the daemon starts keeps its temp files on Windows (w5297): `<root>/tmp/unity` in place of the
  * person's `%LOCALAPPDATA%\Temp` (the editor's crash folders, Bee's and the shader compiler's scratch). Windows only:
- * there Unity's licensing client talks over a named pipe, not a file in the temp folder; on macOS and Linux its socket's
- * place was not checked, so their editors keep the system temp (an exception in docs/worker-root.md 2.6). Empty without a root.
+ * there Unity's licensing client talks over a named pipe, not a file in the temp folder. macOS and Linux: editorTmpdirEnv
+ * (w5833), behind a switch. Empty without a root.
  */
 export function editorTempEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Record<string, string> {
   if (platform !== 'win32' || !env.FF_WORKER_ROOT) return {};
   const t = path.join(env.FF_WORKER_ROOT, 'tmp', 'unity');
-  return { TMP: t, TEMP: t };
+  // TMPDIR too (w6000): Git Bash, Python and the tools the editor starts read it, and inherited it would be the daemon's
+  // own <root>/tmp-daemon, closed to a fenced (Low) editor.
+  return { TMP: t, TEMP: t, TMPDIR: t };
+}
+
+/** w5833: the longest TMPDIR a sandbox editor gets. Unix socket paths stop at 104 bytes (macOS; 108 on Linux), and the editor's .NET binds `<TMPDIR>/dotnet-diagnostic-<pid>-<start>-socket` (up to 51 more bytes) and `<TMPDIR>/<random>.xyu/ipc_<pid>_htc_1` there (measured on biscuit). */
+export const EDITOR_TMPDIR_MAX = 50;
+
+/**
+ * A sandbox editor's temp folder on macOS and Linux (w5833, lothsahn: "under no circumstances should workers write outside
+ * of ffw", "And not just Windows, Mac and Linux too"): TMPDIR=`<root>/tmp/editor-<sandbox>` when daemon.json
+ * `editorTmpdir` is "on" (`ops_worker machine_update editor_tmpdir`; off by default, and off is the recovery). Measured on
+ * biscuit (Unity 6000.3.19f1, a batch editor of the game under strace, 2026-11-25): the editor finds the licensing client,
+ * UPM, the shader compiler and ILPP on fixed `/tmp` paths whatever TMPDIR says, and licensed and resolved its packages with
+ * it moved; what follows TMPDIR is .NET's diagnostic and IPC sockets, Roslyn's VBCSCompiler folder, UnityCBMCrashes and
+ * `Path.GetTempPath()` (the game's tests). Windows has editorTempEnv. Empty when off, on Windows, without a root, or past
+ * EDITOR_TMPDIR_MAX.
+ */
+export function editorTmpdirEnv(root: string | undefined, sandbox: string, on: boolean, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  if (!on || platform === 'win32' || !root) return {};
+  const t = path.join(root, 'tmp', `editor-${sandbox}`);
+  return t.length > EDITOR_TMPDIR_MAX ? {} : { TMPDIR: t };
 }
 
 /**
@@ -268,6 +293,116 @@ export function findUv(env: NodeJS.ProcessEnv = process.env, home = os.homedir()
   return uvCandidates(env, home, platform).find((p) => exists(p));
 }
 
+/**
+ * The pinned uv 0.13.10 (server/uvGhPin.ts PINNED_UV) the worker install places and only the daemon writes, as the daemon
+ * runs it: the Unity MCP's uvx, the cache warm-up and the prune (w7004 step 3b). Windows: `<root>\tools\uv\uv.exe` and
+ * `uvx.exe`, only when pinnedUvReady says the files there are the stamped ones, never just because the folder exists. Mac and
+ * Linux: `<appDir>/uv-<version>/uv` and `uvx` (DAEMON_UV_FOLDER), both files; workers cannot write the daemon's folder, so
+ * there is no stamp to check (scripts/worker/tools.sh hashed the tarball). Undefined otherwise, and `d.why` is told why (for a
+ * log line, not an error): the daemon then keeps the computer's uv, as before step 3b.
+ *
+ * The daemon asks once per process (machine/daemon.ts pinnedUvDecision), because `uv cache prune` of uv 0.13.10 deletes every
+ * bucket of uv 0.11 and 0.12 and theirs those of 0.13.10 (the bucket names differ): the uvx agents run, the warm-up that fills
+ * their cache and the prune of it must be one uv.
+ */
+export function pinnedUv(
+  root: string | undefined,
+  appDir: string,
+  platform: NodeJS.Platform = process.platform,
+  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+): { uv: string; uvx: string } | undefined {
+  const no = (why: string) => {
+    d.why?.(why);
+    return undefined;
+  };
+  if (platform === 'win32') {
+    if (!root) return no('no worker root');
+    const r = (d.ready ?? ((x: string) => pinnedUvReady(x)))(root);
+    if (!r.ok) return no(r.why);
+    const dir = agentUvDir(root);
+    return { uv: path.win32.join(dir, 'uv.exe'), uvx: path.win32.join(dir, 'uvx.exe') };
+  }
+  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned uv ${PINNED_UV.version} for ${platform}`);
+  const isFile = d.isFile ?? ((p: string) => fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true);
+  const uv = path.join(appDir, DAEMON_UV_FOLDER, 'uv');
+  const uvx = path.join(appDir, DAEMON_UV_FOLDER, 'uvx');
+  const missing = [uv, uvx].filter((p) => !isFile(p));
+  return missing.length ? no(`no file at ${missing.join(' or ')}`) : { uv, uvx };
+}
+
+/**
+ * w7004 step 4: the pinned gh the daemon and agents run, as pinnedUv: Windows `<root>\tools\gh\bin\gh.exe` only when
+ * pinnedGhReady's whole-tree stamp checks, Mac and Linux `<daemon folder>/gh-<version>/bin/gh` (tools.sh ff_gh_dir) when it is
+ * a file; else undefined, and `why` says why. Never throws.
+ */
+export function pinnedGh(
+  root: string | undefined,
+  appDir: string,
+  platform: NodeJS.Platform = process.platform,
+  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+): string | undefined {
+  const no = (why: string) => {
+    d.why?.(why);
+    return undefined;
+  };
+  if (platform === 'win32') {
+    if (!root) return no('no worker root');
+    const r = (d.ready ?? ((x: string) => pinnedGhReady(x)))(root);
+    return r.ok ? path.win32.join(agentGhDir(root), 'bin', 'gh.exe') : no(r.why);
+  }
+  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned gh ${PINNED_GH.version} for ${platform}`);
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  const gh = path.join(appDir, DAEMON_GH_FOLDER, 'bin', 'gh');
+  return isFile(gh) ? gh : no(`no file at ${gh}`);
+}
+
+/**
+ * w7004: the rustc and cargo of the pinned Rust toolchain (server/rustPin.ts) the baseline probe runs, as pinnedGh: Windows
+ * <root>/tools/rust (agentRustToolchainBin: rustup/toolchains/<toolchain>-<triple>/bin) only when pinnedRustReady's whole-tree stamp checks, Mac and
+ * Linux the same folder under `<daemon folder>/rust-<toolchain>` (tools.sh ff_rust_dir) when both are files; else undefined, and
+ * `why` says why. Warn-only: nothing runs them but the probe, and no PATH holds them. `arch` is process.arch by default. Never throws.
+ */
+export function pinnedRust(
+  root: string | undefined,
+  appDir: string,
+  platform: NodeJS.Platform = process.platform,
+  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void; arch?: string } = {},
+): { rustc: string; cargo: string } | undefined {
+  const no = (why: string) => {
+    d.why?.(why);
+    return undefined;
+  };
+  const arch = d.arch ?? process.arch;
+  if (platform === 'win32') {
+    if (!root) return no('no worker root');
+    const r = (d.ready ?? ((x: string) => pinnedRustReady(x, arch)))(root);
+    if (!r.ok) return no(r.why);
+    const bin = agentRustToolchainBin(root, arch);
+    return bin ? { rustc: path.win32.join(bin, 'rustc.exe'), cargo: path.win32.join(bin, 'cargo.exe') } : no(`no pinned rustup ${PINNED_RUSTUP.version} build for win32-${arch}`);
+  }
+  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned Rust ${PINNED_RUST.toolchain} for ${platform}`);
+  const target = `${platform}-${arch}` as RustTarget;
+  if (!PINNED_RUSTUP.assets[target]) return no(`no pinned rustup ${PINNED_RUSTUP.version} build for ${target}`);
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  const bin = path.join(appDir, DAEMON_RUST_FOLDER, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin');
+  const rustc = path.join(bin, 'rustc');
+  const cargo = path.join(bin, 'cargo');
+  const missing = [rustc, cargo].filter((p) => !isFile(p));
+  return missing.length ? no(`no file at ${missing.join(' or ')}`) : { rustc, cargo };
+}
+
 /** The bytes `uv cache prune` says it removed ("Removed 67 files (527.2KiB)"), 0 when it removed nothing. */
 export function prunedBytes(out: string): number {
   const m = /Removed\s+[\d,]+\s+files?\s+\(([\d.]+)\s*([KMGT]?i?B)\)/i.exec(out);
@@ -283,6 +418,8 @@ export interface UvPruneDeps {
   run(uv: string, args: string[], timeoutMs: number): Promise<{ out: string; error?: string }>;
   log(line: string): void;
   now?: () => number;
+  /** Runs the prune as the daemon's own write, for the shared-lock warn watch (w6314: m5 logged its deletes as a worker's). */
+  around?: <T>(f: () => Promise<T>) => Promise<T>;
 }
 
 /** One `uv cache prune` of the machine's shared uv cache at a time, daily (hourly while space is low), never blocking a pass. */
@@ -316,8 +453,8 @@ export class UvCachePruner {
       this.d.log(`uv cache prune: no uv found (PATH, ~/.local/bin, ~/.cargo/bin, Homebrew); ${this.d.dir} not pruned`);
       return undefined;
     }
-    const p = this.d
-      .run(uv, ['cache', 'prune', '--cache-dir', this.d.dir], UV_PRUNE_TIMEOUT_MS)
+    const prune = () => this.d.run(uv, ['cache', 'prune', '--cache-dir', this.d.dir], UV_PRUNE_TIMEOUT_MS);
+    const p = (this.d.around ? this.d.around(prune) : prune())
       .then(({ out, error }) => {
         if (error) {
           this.d.log(`uv cache prune of ${this.d.dir}: ${error.slice(0, 200)}`);
@@ -353,11 +490,14 @@ export function runQuiet(bin: string, args: string[], timeoutMs: number): Promis
  * (lowIntegrity.ts lowEnv), so uv finds no managed Python there, picks another one from PATH and needs other packages, and
  * a cache warmed under the daemon's own APPDATA still had no Unity MCP bridge for them (BEAST, w5402).
  */
-export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string }): Promise<string | undefined> {
+export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }): Promise<string | undefined> {
   if (!runs) return undefined;
   // w5542: the entry may come from <root>/claude/.claude.json, which workers can write, and this runs at the daemon's level:
-  // never a uvx or a --from package inside the worker root (outside the daemon's folder).
-  const planted = trust && [command, ...runs.online].find((a) => workerWritable(a.replace(/^(git\+)?file:\/\//, ''), trust.root, trust.appDir));
+  // never a uvx or a --from package inside the worker root (outside the daemon's folder). w7004 step 3b: except the pinned
+  // uvx (`pinnedUvx`: <root>\tools\uv\uvx.exe on Windows, which only the daemon writes and pinnedUv checked against its stamp),
+  // exactly that path as the command and no other uvx in the root; the --from arguments stay checked.
+  const pinned = trust?.pinnedUvx !== undefined && samePath(command, trust.pinnedUvx, trust.root);
+  const planted = trust && [command, ...runs.online].find((a, i) => !(i === 0 && pinned) && workerWritable(fileUrlPath(a), trust.root, trust.appDir));
   if (planted) return `unity mcp: did not warm the uv cache${forWhom === 'agents' ? '' : ` for ${forWhom}`}: ${planted} is in a folder workers can write (w5542)`;
   const env: NodeJS.ProcessEnv = { ...process.env, ...agentEnv, UV_CACHE_DIR: cacheDir };
   // A Low agent's APPDATA is inside the root: its uv.toml is a worker's file, so the daemon's run reads no uv config.
@@ -366,6 +506,23 @@ export async function warmUvCache(command: string, runs: { offline: string[]; on
   if (!(await run(command, runs.offline, env)).error) return `unity mcp: its package is in ${cacheDir}${tag}`;
   const online = await run(command, runs.online, env);
   return online.error ? `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: ${online.error.slice(0, 300)}` : `unity mcp: filled ${cacheDir} with its package${tag}`;
+}
+
+/**
+ * The path of a `file://` or `git+file://` argument, else the argument. A Windows file URL keeps its drive and loses the
+ * slash before it (`file:///V:/x` is `V:/x`): left as `/V:/x`, Windows resolved it onto the current drive, outside the
+ * root, and a package a worker planted in the root was warmed (w5810, found by the daily Windows run).
+ */
+export function fileUrlPath(a: string): string {
+  return a.replace(/^(git\+)?file:\/\//, '').replace(/^\/([A-Za-z]:[\\/])/, '$1');
+}
+
+/** Whether two absolute paths are the same file, by the root's flavour of path (a Windows one without regard to case). */
+function samePath(a: string, b: string, root: string): boolean {
+  const win = /^[A-Za-z]:[\\/]|^\\\\/.test(root);
+  const P = win ? path.win32 : path.posix;
+  const fold = (x: string) => (win ? x.toLowerCase() : x);
+  return P.isAbsolute(a) && P.isAbsolute(b) && fold(P.resolve(a)) === fold(P.resolve(b));
 }
 
 /** w5542: whether `p` is an absolute path inside the worker root and outside the daemon's folder (where workers can write). */

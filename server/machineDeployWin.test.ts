@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
 import * as win from './machineDeployWin.ts';
-import { bundle, daemonConfig, macControlScript, parseWinProbe, pickRepo, platformOfUname, probeSlug } from './machineDeploy.ts';
+import { KEEPER_MARK } from '../machine/longRuns.ts';
+import { bundle, daemonConfig, macControlScript, parseWinProbe, pickRepo, platformOfUname, probeSlug, TASK_ALREADY_RUNNING, winControlAnswer } from './machineDeploy.ts';
 import { SSH_REACHABLE_ARGS, daemonLogPath, machineForPath } from './machines.ts';
 import { checkShell } from './guard.ts';
 import { DAEMON_YIELD_EXIT, keepAwakeCommand } from '../machine/daemon.ts';
@@ -15,6 +16,10 @@ import { editorBinary, editorLogPath, editorTree, editorsFor, parseWinProcs, rep
 import { ROOT } from './config.ts';
 import { powershell } from './testPowershell.ts';
 import { listArchives, maintainLogs } from '../machine/logRetention.ts';
+import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
+import { tmpDir } from './testTmp.ts';
+import { startFileText } from '../machine/runnerStart.ts';
+import { RUNNER_ALREADY_RUNS, runnerRestartScript } from '../machine/hostGuard.ts';
 
 // Windows machines (docs/machines.md, "Windows machines"): the scripts the portal sends over ssh, the platform
 // branching, and (on a Windows CI runner only) the scripts run for real by Windows PowerShell.
@@ -82,7 +87,9 @@ test('windows: scripts are pure ASCII even for a user named Björn (the input ma
 
 test('windows: the stop spares the Unity editor and Hub (the user\'s), and holds the task off while it kills', () => {
   const s = win.controlScript('stop');
-  assert.match(s, /-notmatch '\^Unity\( Hub\)\?\\\.exe\$'/, 'Unity and Unity Hub and their children are left running');
+  assert.ok(s.includes(`$Agents.IsPresent '${win.KEEPER_RX}'`), 'a long run\'s keeper is spared like an agent host (w6367), by its exact form');
+  assert.ok(!s.includes(`$hosts += '${KEEPER_MARK}'`), 'not by the mark anywhere in a command line (review w7429)');
+  assert.match(s, /-notmatch '\^\(Unity\( Hub\)\?\|Runner\\\.\(Listener\|Worker\)\)\\\.exe\$'/, 'Unity and Unity Hub, a CI runner (w7269), and their children are left running');
   assert.ok(s.indexOf('Disable-ScheduledTask') < s.indexOf('Stop-Process -Id') && s.indexOf('Stop-Process -Id') < s.indexOf('Enable-ScheduledTask'), 'disabled while killing, so restart-on-failure cannot bring it back');
   assert.match(s, /'app\\machine\\daemon\.ts'/);
   assert.match(s, /run-daemon\.ps1/);
@@ -99,6 +106,17 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     { ProcessId: 760, ParentProcessId: 748, Name: 'node.exe', CommandLine: 'node -e shell', At: 1791655211 },
     { ProcessId: 764, ParentProcessId: 760, Name: 'conhost.exe', CommandLine: 'conhost.exe 0x4', At: 1791655211 },
     { ProcessId: 770, ParentProcessId: 748, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\agentHost.ts x', At: 1791655212 },
+    // w6367: a long run's keeper (KEEPER_SCRIPT opens with KEEPER_MARK) and the night under it
+    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/const{spawn}=require(1)" bash.exe`, At: 1791655213 },
+    { ProcessId: 782, ParentProcessId: 780, Name: 'bash.exe', CommandLine: 'bash.exe nightly_run.sh', At: 1791655213 },
+    // the same through the Low node copy (machine/lowIntegrity.ts LOW_COPY_NAME), its path quoted
+    { ProcessId: 784, ParentProcessId: 748, Name: 'node-123-456-2.exe', CommandLine: `"C:\\ff\\tools\\low\\node-123-456-2.exe" -e "/*${KEEPER_MARK}*/const{spawn}=require(1)" bash.exe`, At: 1791655213 },
+    // review w7429: the mark elsewhere is no keeper. A git grep under the daemon goes with it; outside the daemon's tree,
+    // -Agents takes neither a node with the mark in a later argument nor one whose mark is in other case
+    { ProcessId: 786, ParentProcessId: 748, Name: 'git.exe', CommandLine: `git.exe grep ${KEEPER_MARK}`, At: 1791655213 },
+    { ProcessId: 794, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe C:\\t\\x.js C:\\a\\node.exe -e "/*${KEEPER_MARK}*/x"`, At: 1791655213 }, // review w7430 minor 1
+    { ProcessId: 790, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe -e "1" "/*${KEEPER_MARK}*/"`, At: 1791655213 },
+    { ProcessId: 792, ParentProcessId: 600, Name: 'NODE.EXE', CommandLine: `C:\\x\\NODE.EXE -e "/*${KEEPER_MARK.toUpperCase()}*/"`, At: 1791655213 },
     { ProcessId: 772, ParentProcessId: 748, Name: 'Unity.exe', CommandLine: 'Unity.exe -projectPath D:\\FF', At: 1791655212 },
     { ProcessId: 860, ParentProcessId: 748, Name: 'wininit.exe', CommandLine: '', At: 1791615601 },
     { ProcessId: 976, ParentProcessId: 860, Name: 'services.exe', CommandLine: '', At: 1791615602 },
@@ -108,11 +126,11 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     const script = `${win.KILL_SET}
 $procs = ConvertFrom-Json $env:FF_PROCS
 $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
-(Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'}) -join ','`;
+(Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}') -join ','`;
     return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs) }, encoding: 'utf8' }).trim();
   };
-  assert.equal(run(false), '748,760,764', 'the daemon, its shell and the shell\'s console; not the agent host, Unity, nor wininit and the runner below it');
-  assert.equal(run(true), '748,760,770,764', 'a stop with -Agents takes the host too');
+  assert.equal(run(false), '748,760,786,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
+  assert.equal(run(true), '748,780,784,760,770,786,782,764', 'a stop with -Agents takes the host and the long runs\' keepers too, but no node whose mark is out of place or in other case (790, 792)');
 });
 
 test('windows: the task runs at logon of this user, in their session, not elevated, at normal priority, forever', () => {
@@ -159,10 +177,44 @@ test('windows: the supervisor finds its own folder, passes the config, restarts 
   // w2038: each run's log is kept under its own stamp (never one .prev that the next restart overwrites).
   assert.doesNotMatch(s, /\.prev/);
   assert.match(s, /ToString\("yyyyMMdd'T'HHmmssfff'Z'"\)/);
-  assert.match(s, /Move-Item -LiteralPath \$p -Destination \$to/);
+  assert.match(s, /Move-Item -LiteralPath \$f\.FullName -Destination \$to/);
   // w1918: a daemon that ended for a newer one of its machine (DAEMON_YIELD_EXIT) is not started again.
-  assert.match(s, new RegExp(`if \\(\\$proc\\.ExitCode -eq ${DAEMON_YIELD_EXIT}\\) \\{[^}]*; break \\}`));
+  assert.match(s, new RegExp(`if \\(\\$proc\\.ExitCode -eq ${DAEMON_YIELD_EXIT} -and -not \\$asked\\) \\{[^}]*; break \\}`));
 });
+
+// w6784: BEAST's daemon was stuck mid-exit for hours after the freeze watch's SIGKILL (2026-11-28 07:41Z) while run-daemon.ps1
+// sat in a bare $proc.WaitForExit() and logged nothing. The wait is now in steps and says when a daemon that wrote its ending
+// marker has not exited $stuckAfter s later (warn only).
+test('windows: the supervisor waits in steps, removes a stale ending marker, and logs a daemon stuck mid-exit (w6784)', () => {
+  const s = win.supervisorScript('C:\\nodejs\\node.exe', false);
+  assert.doesNotMatch(s, /\$proc\.WaitForExit\(\)/, 'no unbounded wait');
+  assert.match(s, /while \(-not \$proc\.WaitForExit\(\$waitStepMs\)\)/);
+  assert.match(s, new RegExp(`\\$marker = Join-Path \\$logs '${DAEMON_ENDING_MARKER.replace('.', '\\.')}'`));
+  assert.match(s, new RegExp(`\\$stuckAfter = ${win.SUPERVISOR_STUCK_AFTER_S}\\n`));
+  const removed = s.indexOf('Remove-Item -LiteralPath $marker');
+  assert.ok(removed > 0 && removed < s.indexOf('$proc = Start-Process'), "a marker of the last run is gone before the next starts");
+  assert.ok(s.indexOf('while (-not $proc.WaitForExit') < s.indexOf('if ($proc.ExitCode -eq'), 'the exit code is read once it exited');
+});
+
+// w6784: BEAST's machine_daemon start at 2026-11-28 08:20Z answered "started" and changed nothing: the task was already
+// running (one instance), its supervisor waiting on a daemon stuck mid-exit.
+test('windows: a start reads the task\'s state and the supervisor\'s last daemon first, and says when the task was already running (w6784)', () => {
+  const s = win.controlScript('start');
+  // w6785's review: Get-ScheduledTask is CIM, which hung on BEAST: it runs in a child with a time bound.
+  const state = s.indexOf(`'state=' + (Invoke-FFBounded "(Get-ScheduledTask -TaskName 'FFFactoryDaemon' -ErrorAction SilentlyContinue).State" ${win.TASK_STATE_WAIT_MS})`);
+  assert.ok(state > 0 && state < s.indexOf('Start-FFDaemon;'), 'before the start');
+  assert.match(s, /Select-String 'started the daemon, pid \(\\d\+\)'/, 'the line run-daemon.ps1 writes');
+  assert.match(win.supervisorScript('C:\\n\\node.exe', false), /Say "started the daemon, pid \$\(\$proc\.Id\)"/);
+  assert.doesNotMatch(win.controlScript('restart'), /state=/, 'a restart stopped it first');
+  assert.equal(winControlAnswer('state=Ready\nstarted=True\n'), 'started the FFFactoryDaemon task');
+  assert.equal(winControlAnswer('state=Running\r\ndaemonPid=16100 alive=True\r\nstarted=True\r\n'), `the FFFactoryDaemon task ${TASK_ALREADY_RUNNING}; its supervisor's last daemon is pid 16100, still running`);
+  assert.equal(winControlAnswer('state=Running\nstarted=True\n'), `the FFFactoryDaemon task ${TASK_ALREADY_RUNNING}`);
+  assert.equal(winControlAnswer('state=\nstarted=False\n'), 'nobody is logged on there, so the daemon starts at the next logon');
+  assert.equal(winControlAnswer('stopped=2\nstarted=True\n'), 'stopped the FFFactoryDaemon task (2 process(es) ended; Unity editors left running); started the FFFactoryDaemon task');
+  assert.ok(/^[\x00-\x7F]*$/.test(s), 'pure ASCII (psq)');
+});
+
+// w6784: the supervisor's wait, its recovery and the ssh route are run whole by real PowerShell in supervisorWin.test.ts.
 
 test('windows: the probe output is parsed (CRLF too), and the shortest clone wins unless one was given', () => {
   const p = parseWinProbe(
@@ -210,7 +262,7 @@ test('windows: a deploy that knows its clone does not search for one; the probe 
 test('windows (real PowerShell): a reinstall or restart stops the daemon and its other children but leaves the agent hosts and what they run; a stop or uninstall ends them too (w605)', { skip: process.platform !== 'win32' && 'Windows only', timeout: 3 * 60_000 }, async (t) => {
   // Only stand-ins of its own, under a throwaway folder, and a task name that does not exist: so it runs on any Windows
   // box, never touching the computer's real daemon (service.only: no other daemon folder is looked at).
-  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffwin-stop-'));
+  const appDir = tmpDir('ffwin-stop-');
   const service = { task: 'FFW605StopTest', only: true };
   const daemonMark = path.join(appDir, 'app', 'machine', 'daemon.ts');
   const hostMark = path.join(appDir, 'app', 'machine', 'agentHost.ts');
@@ -227,8 +279,11 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
   spawn(process.execPath, ['-e', daemon, daemonMark, out], { stdio: 'ignore', windowsHide: true, env: withoutCoverage() }).unref();
   const pids: number[] = [];
   t.after(() => {
-    // Only real ids: on Windows node's kill of pid 0 ends this very process (libuv takes 0 as the current one).
-    for (const p of pids.filter((x) => x > 0)) {
+    // Only real ids: on Windows node's kill of pid 0 ends this very process (libuv takes 0 as the current one). And only the
+    // stand-ins themselves (w7382): an id whose process ended may already be a newcomer's.
+    const ids = pids.filter((x) => x > 0);
+    const now = ids.length ? starts(ids) : [];
+    for (const p of ids.filter((x, i) => now[i] !== '0' && now[i] === born.get(x))) {
       try {
         process.kill(p, 'SIGKILL');
       } catch {
@@ -237,14 +292,16 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
     }
     fs.rmSync(appDir, { recursive: true, force: true });
   });
-  const alive = (p: number) => {
-    try {
-      process.kill(p, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  // w7382: a stand-in runs while a process with its id AND its start runs, never by its id alone: the agent ends with its host
+  // (node puts a plain child in a job that ends it when its parent goes), so its id is free for the rest of the stop, and
+  // Windows reuses ids (w906). A newcomer that drew it read as the agent "still alive" (run 46592605145: [false, true]).
+  // StartTime ticks as text (they pass 2^53), '0' for no such process.
+  const starts = (ids: number[]): string[] =>
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(@(${ids.join(',')}) | ForEach-Object { $q = Get-Process -Id $_ -ErrorAction SilentlyContinue; if ($q) { [string]$q.StartTime.ToUniversalTime().Ticks } else { '0' } }) -join ','`], { encoding: 'utf8', env: withoutCoverage(), windowsHide: true })
+      .trim()
+      .split(',');
+  const born = new Map<number, string>();
+  const alive = (...ids: number[]) => starts(ids).map((s, i) => s !== '0' && s === born.get(ids[i]));
   // Until both files hold their ids, not merely exist: one read between its creation and its write gave agent pid 0, and
   // alive(0) and a kill of 0 are this test's own process (w906: the whole file died silently, exit 1).
   const read = () => {
@@ -266,20 +323,22 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
   const p = got;
   const agent = got.agent;
   pids.push(p.daemon, p.shell, p.host, agent);
+  starts(pids).forEach((s, i) => born.set(pids[i], s));
+  assert.ok([...born.values()].every((s) => s !== '0'), `the stand-ins run: ${JSON.stringify([...born])}`);
 
   const restart = await runPs(win.stopScript(false, appDir, service), { timeoutMs: 60_000 });
   assert.equal(restart.code, 0, restart.stderr);
   // The daemon and its shell, and the console hosts Windows gives console programs.
   assert.ok(Number(/stopped=(\d+)/.exec(restart.stdout)?.[1]) >= 2, restart.stdout);
-  assert.deepEqual([alive(p.daemon), alive(p.shell)], [false, false], 'the daemon and its shell are stopped');
+  assert.deepEqual(alive(p.daemon, p.shell), [false, false], 'the daemon and its shell are stopped');
   // Gone, so out of the clean-up's list: Windows reuses ids, and a kill by a stale one ends a stranger (w906).
   pids.splice(0, 2);
-  assert.deepEqual([alive(p.host), alive(agent)], [true, true], 'the agent host and its agent run on');
+  assert.deepEqual(alive(p.host, agent), [true, true], 'the agent host and its agent run on');
 
   // A stop (or the uninstall): the host too, though its daemon is gone and it is nobody's child any more.
   const stop = await runPs(win.stopScript(true, appDir, service), { timeoutMs: 60_000 });
   assert.equal(stop.code, 0, stop.stderr);
-  assert.deepEqual([alive(p.host), alive(agent)], [false, false], 'a stop ends the host and its agent');
+  assert.deepEqual(alive(p.host, agent), [false, false], `a stop ends the host and its agent: ${stop.stdout.trim()}`);
   pids.length = 0;
   assert.match(win.controlScript('stop'), /Stop-FFDaemon -Agents/);
   assert.match(win.uninstallScript(), /Stop-FFDaemon -Agents/);
@@ -290,8 +349,7 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
 test('windows (real PowerShell): the probe survives a repo without an origin, and without a slug it searches nothing',{ skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
   // Read-only, so it runs on any Windows box, not only CI: a throwaway home with the clone and a repo that has no
   // origin (as BEAST has), searched as the home folder; the drives' own repos may show up too and are ignored.
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ffwin-probe-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const home = tmpDir('ffwin-probe-', t);
   const clone = path.join(home, 'games', 'SomeGame');
   const bare = path.join(home, 'scratch', 'no-origin');
   for (const d of [clone, bare]) execFileSync('git', ['init', '-q', d]);
@@ -472,7 +530,7 @@ function withoutCoverage(env: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 test('withoutCoverage: a node started with it writes no coverage, though node copies NODE_V8_COVERAGE into every child (w906)', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffwin-nocov-'));
+  const dir = tmpDir('ffwin-nocov-');
   const before = process.env.NODE_V8_COVERAGE;
   process.env.NODE_V8_COVERAGE = before || dir;
   try {
@@ -494,7 +552,10 @@ function runPs(script: string, opts: { data?: string; env?: NodeJS.ProcessEnv; t
   return new Promise((resolve) => {
     const line = win.psCommand().join(' ');
     const [exe, ...args] = opts.shell === 'cmd' ? ['cmd.exe', '/c', line] : opts.shell === 'powershell' ? ['powershell.exe', '-c', line] : win.psCommand();
-    const child = spawn(exe, args, { env: withoutCoverage(opts.env), windowsHide: true });
+    // w6864: a temp USERPROFILE without AppData\Local made PowerShell write its module cache into the working directory
+    // (the repo); testEnv.ts pins PSModuleAnalysisCachePath to the real cache file (not 'nul', w6895: minutes per test on
+    // a runner), and the temp folder is the working directory.
+    const child = spawn(exe, args, { env: withoutCoverage(opts.env), cwd: os.tmpdir(), windowsHide: true });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
@@ -521,7 +582,7 @@ test('windows (real PowerShell): every script parses', { skip: !onWindowsCi && '
     win.controlScript('restart'),
     win.uninstallScript(),
   ];
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffwin-parse-'));
+  const dir = tmpDir('ffwin-parse-');
   try {
     all.forEach((s, i) => fs.writeFileSync(path.join(dir, `${i}.ps1`), s));
     const check =
@@ -572,7 +633,17 @@ test('remote failures say the exit code, whether the timeout killed it, and both
 
 test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir, the daemon says hello as win32, stop, uninstall', { skip: !onWindowsCi && 'Windows CI only', timeout: 12 * 60_000 }, async (t) => {
   // A user folder with a non-ASCII name, as a Björn would have.
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ffwin-hömé-'));
+  // w7197: each step's time, said in the log, so a slow run shows which step it was.
+  let mark = Date.now();
+  const took = (step: string) => {
+    t.diagnostic(`${step}: ${((Date.now() - mark) / 1000).toFixed(1)} s`);
+    mark = Date.now();
+  };
+  // w7197: on the runner's work drive (RUNNER_TEMP, D:), not the tests' temp folder on C:. npm ci writes about 6,200 files
+  // here, and on C: unpacking them took 45 of its 46 s (run 46366875041; zod alone 41 s), most of a 167 s run that put this
+  // file over its 180 s limit. On D: the same npm ci takes 8 s and the test 26-27 s (runs 46368514684, 46370036297). Off the
+  // system drive the install folder also gets the read fence's label, as on our machines' F: and V:. t.after removes it.
+  const home = process.env.RUNNER_TEMP ? fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'ffwin-hömé-')) : tmpDir('ffwin-hömé-');
   const env = { USERPROFILE: home };
   // The daemon's folder elsewhere than %USERPROFILE%\.ff-factory (add_machine app_dir, e.g. D:\work\.ff-factory).
   const appDir = path.join(home, 'work drive', '.ff-factory');
@@ -597,6 +668,7 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.ok(p.git, 'git found');
   assert.equal(p.tar, true);
   assert.deepEqual(p.repos.map(real), [real(clone)]);
+  took('probe');
 
   // The bundle as scp leaves it (a file), unpacked and then deleted.
   const tgz = path.join(home, '.ff-factory-upload-1.tgz');
@@ -605,10 +677,27 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.equal(up.code, 0, up.stderr);
   assert.ok(fs.existsSync(path.join(appDir, 'app.new', 'machine', 'daemon.ts')));
   assert.ok(!fs.existsSync(tgz), 'the uploaded bundle is deleted after unpacking');
+  // w5980: app.new carries the read fence's give-back label of its own (inherited by what tar made), so the rename to app
+  // keeps it readable to Low workers under a No-Read-Up daemon folder.
+  // On the system drive (the runner's temp folder) it is skipped and said: the fence labels nothing there.
+  const lab = execFileSync('icacls', [path.join(appDir, 'app.new')], { encoding: 'utf8' });
+  if (path.parse(appDir).root.slice(0, 2).toLowerCase() === (process.env.SystemDrive || 'C:').slice(0, 2).toLowerCase()) {
+    assert.match(up.stdout, /read-back label on .* skipped: on the system drive/, up.stdout);
+    assert.doesNotMatch(lab, /Mandatory Label/, lab);
+  } else {
+    assert.match(lab, /Mandatory Label\\Medium Mandatory Level:\(OI\)\(CI\)\(NW\)/, lab);
+  }
+  assert.doesNotMatch(up.stdout, /read-back label .* not set/, up.stdout);
+  took('bundle and unpack');
 
-  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir), { env, timeoutMs: 8 * 60_000 });
+  // w7197: npm's own timing log, so a slow step says which of npm's phases it was (the cache is warm: C:\\npm\\cache under
+  // the test's home too, run 46364033483).
+  const npmLogs = path.join(home, 'npm-logs');
+  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir), { env: { ...env, npm_config_timing: 'true', npm_config_logs_dir: npmLogs }, timeoutMs: 8 * 60_000 });
+  npmTimes(t, npmLogs, path.join(appDir, 'app.new', 'node_modules'));
   assert.equal(npm.code, 0, npm.stderr || npm.stdout);
   assert.equal(fs.readFileSync(path.join(appDir, 'app.new', 'machine', 'VERSION'), 'utf8').trim(), 'abc1234');
+  took('npm ci');
 
   // A stand-in portal: the daemon must connect and say hello as a Windows machine.
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/machine' });
@@ -625,16 +714,20 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.match(inst.stdout, /started=(True|False)/);
   assert.ok(fs.existsSync(path.join(appDir, 'app', 'machine', 'daemon.ts')), 'app.new became app');
   assert.ok(!fs.existsSync(path.join(home, '.ff-factory')), 'nothing went to the default folder');
+  took('install');
   assert.equal(execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-ScheduledTask -TaskName '${win.TASK_NAME}').Principal.LogonType`], { encoding: 'utf8' }).trim(), 'Interactive');
   // The runner may have no desktop session (started=False), or one the task does not start in: then run the
   // supervisor as the task would.
   const within = <T,>(pr: Promise<T>, ms: number) => Promise.race([pr, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms))]);
+  took('task check');
   let h = /started=True/.test(inst.stdout) ? await within(hello, 30_000) : undefined;
+  took(`hello from the task (${/started=\w+/.exec(inst.stdout)?.[0]}, ${h ? 'came' : 'none'})`);
   if (!h) {
     const sup = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', path.join(appDir, 'run-daemon.ps1')], { detached: true, stdio: 'ignore', windowsHide: true, env: withoutCoverage() });
     sup.unref();
     h = await within(hello, 90_000);
   }
+  took('hello from the supervisor run by hand');
   assert.ok(h, `no hello from the daemon; logs:\n${logs(appDir)}`);
   const info = h.info as { platform?: string; os?: string };
   assert.equal(info.platform, 'win32');
@@ -644,7 +737,34 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.equal(stop.code, 0, stop.stderr);
   const n = Number(/stopped=(\d+)/.exec(stop.stdout)?.[1]);
   assert.ok(n >= 2, `the supervisor and the daemon were stopped (${stop.stdout.trim()})`);
+  took('stop');
 });
+
+/** w7197: npm's slowest phases from its debug log, and how many files it wrote, as diagnostics. */
+function npmTimes(t: { diagnostic: (m: string) => void }, logsDir: string, modules: string) {
+  try {
+    const log = fs.readdirSync(logsDir).filter((f) => f.endsWith('-debug-0.log')).map((f) => fs.readFileSync(path.join(logsDir, f), 'utf8')).join('\n');
+    const phases = [...log.matchAll(/timing (\S+) Completed in (\d+)ms/g)].map((m) => [m[1], Number(m[2])] as const).sort((a, b) => b[1] - a[1]);
+    t.diagnostic(`npm phases: ${phases.slice(0, 8).map(([n, ms]) => `${n} ${(ms / 1000).toFixed(1)} s`).join(', ') || '(none logged)'}`);
+  } catch (e) {
+    t.diagnostic(`npm phases: no log (${(e as Error).message})`);
+  }
+  let files = 0;
+  let bytes = 0;
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(path.join(d, e.name));
+      else {
+        files++;
+        bytes += fs.statSync(path.join(d, e.name)).size;
+      }
+    }
+  };
+  try {
+    walk(modules);
+  } catch {}
+  t.diagnostic(`npm wrote ${files} files, ${Math.round(bytes / 1e6)} MB, into ${modules}`);
+}
 
 function logs(appDir: string) {
   const dir = path.join(appDir, 'logs');
@@ -658,9 +778,9 @@ function logs(appDir: string) {
 // w1532: the tray app the daemon builds and starts on a Windows PC (machine/tray.ts, machine/tray/FFFactoryTray.cs). Built
 // with the C# compiler every Windows PC has, it says hello with its low-level input hooks, counts a key that SendInput
 // injected (an agent driving the game, a test) as injected and never as a person's, sends no `input` for it, and ends on quit.
-test('windows (real tray app): built with the in-box csc, it starts, counts a SendInput key as injected (never a person), and quits (w1532)', { skip: process.platform !== 'win32' && 'Windows only', timeout: 3 * 60_000 }, async (t) => {
+test('windows (real tray app): built with the in-box csc, it starts, counts a SendInput key as injected (never a person), keeps the foreground lock timeout at 0 (w6350), and quits (w1532)', { skip: process.platform !== 'win32' && 'Windows only', timeout: 3 * 60_000 }, async (t) => {
   const { buildTray, traySourceDir, trayInstance } = await import('../machine/tray.ts');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-tray-'));
+  const dir = tmpDir('ff-tray-');
   // One hook, the tray ended before its folder goes (w1758): Windows refuses to delete the exe of a running process, and a
   // throwing after hook skips the ones after it, so a failed test left the tray running with its pipes holding the file's
   // process open until the run's deadline.
@@ -794,6 +914,60 @@ $null = [Console]::In.ReadLine()
     const input = await next('input');
     assert.ok(input.kind === 'key' || input.kind === 'click', `the tray sent the person's input (${JSON.stringify(input)})`);
   } else t.diagnostic(`the tray's input hooks did not install here (${String(hello.hooks)}): the injected-key check is skipped`);
+  // w6350: the foreground lock guard. The live ForegroundLockTimeout is set to Windows' logon value (2147483647) the way a
+  // logon does, the state turns the guard on, and the tray must put 0 back by itself, then what the computer had is put back.
+  // On a CI runner the guard must win; elsewhere a refused set (error 5 from a Low process, as an agent's) is a diagnostic.
+  {
+    const since = (from: number, type: string, ok: (l: Record<string, unknown>) => boolean = () => true, ms = 15_000) => async () => {
+      const end = Date.now() + ms;
+      for (;;) {
+        const hit = lines.slice(from).find((l) => l.type === type && ok(l));
+        if (hit) return hit;
+        if (Date.now() > end) throw new Error(`no ${type} from the tray; it said: ${JSON.stringify(lines.slice(from))}`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    };
+    const flt = async (set?: number) => {
+      const from = lines.length;
+      tray.stdin.write(`${JSON.stringify(set === undefined ? { type: 'flt' } : { type: 'flt', set })}\n`);
+      return since(from, 'flt')();
+    };
+    const state = (fltGuard: boolean) => tray.stdin.write(`${JSON.stringify({ type: 'state', paused: false, why: 'x', schedule: 'none', work: 'x', settings: { schedule: { enabled: false, start: '22:00', end: '08:00', days: [0] }, activity: { enabled: false, idleMinutes: 90 } }, machine: 'test', fltGuard })}\n`);
+    const had = Number((await flt()).live);
+    t.diagnostic(`the live ForegroundLockTimeout here: ${had} ms`);
+    // Only a caller that may force the foreground can set the value (SystemParametersInfo, SPI_SETFOREGROUNDLOCKTIMEOUT:
+    // "The calling thread must be able to change the foreground window, otherwise the call fails"), and the tray in the
+    // background may only once the lock has expired (SetForegroundWindow's rules), which at 0 it always has. So the test
+    // arms it only from 0; a value Windows already armed (a hosted runner that logged on just before, w6366) is used as it
+    // is: a direct set of it is refused with error 87, and the guard must still repair it.
+    const armed = had === 0 ? await flt(2147483647) : { type: 'flt', live: had, set: true, error: 0 };
+    t.diagnostic(had === 0 ? `set to 2147483647: ${JSON.stringify(armed)}` : `already armed at ${had} ms: the guard leg starts from it`);
+    if (armed.set !== true || armed.live !== (had === 0 ? 2147483647 : had)) {
+      assert.ok(!process.env.CI, `a CI runner must let the tray set the live ForegroundLockTimeout: ${JSON.stringify(armed)}`);
+      t.diagnostic('the live value could not be set here (an agent at Low integrity): the guard leg is skipped');
+    } else {
+      const from = lines.length;
+      state(true);
+      const on = await since(from, 'flt_guard', (l) => l.on === true)();
+      t.diagnostic(`guard on: ${JSON.stringify(on)}`);
+      // A failing line is one attempt, not the verdict: the guard tries again every 2 s, and its momentary window waits for
+      // 3 s without input, so an attempt right after the test's own injected key and click reports failing: 1 (w6366).
+      const fixed = await since(from, 'flt_guard', (l) => l.live === 0, 60_000)();
+      t.diagnostic(`guard: ${JSON.stringify(fixed)}; its log: ${JSON.stringify(lines.slice(from).filter((l) => l.type === 'log').map((l) => l.text))}`);
+      assert.equal(fixed.live, 0, `the guard put 0 back: ${JSON.stringify(fixed)}`);
+      assert.equal((await flt()).live, 0, 'the live value read afterwards is 0');
+      const off = lines.length;
+      state(false);
+      await since(off, 'flt_guard', (l) => l.on === false)();
+      // Off, it no longer repairs: Windows' value set again stays.
+      if ((await flt(2147483647)).live === 2147483647) {
+        await new Promise((r) => setTimeout(r, 4_000));
+        assert.equal((await flt()).live, 2147483647, 'off, the guard leaves the live value alone');
+      }
+    }
+    const back = await flt(had);
+    t.diagnostic(`put back ${had}: ${JSON.stringify(back)}`);
+  }
   tray.stdin.write(`${JSON.stringify({ type: 'quit' })}\n`);
   const code = await new Promise<number | null>((r) => tray.on('exit', (c) => r(c)));
   assert.equal(code, 0);
@@ -802,9 +976,10 @@ $null = [Console]::In.ReadLine()
 // w2038: the supervisor's rotation, run for real (the rest of retention: logRetention.test.ts).
 test('logs: the real supervisor block, run by PowerShell over many restarts, keeps every run', { skip: process.platform !== 'win32' && 'PowerShell runs the Windows supervisor' }, () => {
   const s = win.supervisorScript('C:\\nodejs\\node.exe', false);
-  const block = /  # Each run's output is kept[\s\S]*?\n  \}\n(?=  \$started)/.exec(s)?.[0];
-  assert.ok(block, 'the rotation block of supervisorScript');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fflogs-'));
+  const fn = /function Rotate-Out\(\$base\) \{[\s\S]*?\n\}\n/.exec(s)?.[0];
+  assert.ok(fn, 'Rotate-Out in supervisorScript (w6784)');
+  const block = `${fn}$null = Rotate-Out 'daemon'\n$null = Rotate-Out 'daemon.err'\n`;
+  const dir = tmpDir('fflogs-');
   // The same second twice (a fast crash loop) must not overwrite either.
   const script = `$logs = $env:FFLOGS\n${block}`;
   for (let i = 0; i < 6; i++) {
@@ -818,4 +993,154 @@ test('logs: the real supervisor block, run by PowerShell over many restarts, kee
   assert.equal(listArchives(dir).filter((x) => x.base === 'daemon.err.log').length, 3, 'empty err logs are not archived');
   maintainLogs(dir, { platform: 'win32' });
   assert.equal(listArchives(dir).filter((x) => x.base === 'daemon.log' && x.gz).length, 5);
+});
+
+test('w5980: the staged app.new gets the read fence give-back label before tar unpacks into it', () => {
+  for (const s of [win.uploadScript(), win.uploadScript('D:\ff', '.ff-factory-upload-1.tgz')]) {
+    const label = s.indexOf("[FfStageLabel]::Set($new, 'S:(ML;OICI;NW;;;ME)')");
+    assert.ok(label > s.indexOf("New-Item -ItemType Directory -Force $new"), 'after app.new is made');
+    assert.ok(label < s.indexOf("'-xzf'"), 'before tar makes its files, so they inherit it');
+    assert.match(s, /^"@$/m, 'the here-string closes at column 0');
+  }
+});
+
+// The label for real, under a parent closed as on closes the daemon's folder: the files made in app.new after it is set
+// read as given back (their first label is NW, not NW NR). SystemDrive is pointed elsewhere for the child only, so the
+// runner's temp folder (on C:) stands in for a work drive; a Low process cannot set a Medium label (1299), so skipped there.
+test('w5980 (Windows): app.new labelled before tar keeps its files given back under a No-Read-Up daemon folder', { skip: process.platform !== 'win32' ? 'Windows only' : /S-1-16-4096\b/.test(execFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'whoami.exe'), ['/groups'], { encoding: 'utf8' })) ? 'this process is Low' : false }, async () => {
+  const { labelScript, NO_READ_UP } = await import('../machine/lowIntegrity.ts');
+  const ps = (script: string, env: NodeJS.ProcessEnv = process.env) => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(`$ProgressPreference = 'SilentlyContinue'\n${script}`, 'utf16le').toString('base64')], { encoding: 'utf8', env });
+  // Windows names are any case (Git Bash passes SYSTEMDRIVE): one key, or the first one wins.
+  const withSystemDrive = (v: string) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'systemdrive')), SystemDrive: v });
+  const d = tmpDir('ff-w5980-stage-');
+  try {
+    assert.match(ps(labelScript([{ path: d, sddl: NO_READ_UP.dir }])), /^ok 0/m);
+    const stage = path.join(d, 'app.new');
+    fs.mkdirSync(stage);
+    const out = ps(`$ErrorActionPreference = 'Stop'\n$new = '${stage.replace(/'/g, "''")}'\n${win.readBackScript('$new')}\n'end'`, withSystemDrive('Q:'));
+    assert.doesNotMatch(out, /read-back label/, out);
+    fs.mkdirSync(path.join(stage, 'machine'));
+    fs.writeFileSync(path.join(stage, 'machine', 'ghApp.ts'), 'x');
+    for (const x of [stage, path.join(stage, 'machine'), path.join(stage, 'machine', 'ghApp.ts')]) {
+      const first = execFileSync('icacls', [x], { encoding: 'utf8' }).split(/\r?\n/).find((l) => /Mandatory Label/.test(l)) ?? '';
+      assert.match(first, /Medium Mandatory Level:.*\(NW\)/, `${x}: ${first}`);
+      assert.doesNotMatch(first, /\(NR\)/, `${x}: ${first}`);
+    }
+    // And on the system drive it is skipped: the same folder, with SystemDrive left as it is when that is its drive.
+    const sysOut = ps(`$new = '${stage.replace(/'/g, "''")}'\n${win.readBackScript('$new')}`, withSystemDrive(stage.slice(0, 2)));
+    assert.match(sysOut, /skipped: on the system drive/, sysOut);
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+// w7269: a runner whose listener runs (it may be running a job) is never started again, by the logon start file or by the
+// daemon's restart script; one with no listener is started. A copy of node named Runner.Listener.exe inside the runner's bin
+// stands in for the listener.
+function w7269Runner(t: { after: (fn: () => void) => void }) {
+  const dir = fs.realpathSync.native(tmpDir('ffw7269-', t));
+  const root = path.join(dir, 'ffu-test');
+  fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
+  const marker = path.join(root, 'started.txt');
+  fs.writeFileSync(path.join(root, 'run.cmd'), '@echo started>"%~dp0started.txt"\r\n');
+  const listener = path.join(root, 'bin', 'Runner.Listener.exe');
+  fs.copyFileSync(process.execPath, listener);
+  const listen = () => {
+    const p = spawn(listener, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+    t.after(() => p.kill());
+    return p;
+  };
+  const started = async () => {
+    for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((r) => setTimeout(r, 100));
+    return fs.existsSync(marker);
+  };
+  return { dir, root, marker, listen, started };
+}
+
+test('w7269 (real cmd and PowerShell): the start file skips a runner whose listener runs, starts one with none, logs each', { skip: process.platform !== 'win32' && 'needs cmd.exe' }, async (t) => {
+  const r = w7269Runner(t);
+  const startDir = path.join(r.dir, 'runner-start');
+  fs.mkdirSync(startDir);
+  const file = path.join(startDir, 'start-runner.cmd');
+  fs.writeFileSync(file, startFileText('win32'));
+  const log = path.join(startDir, 'start-runner.log');
+  const p = r.listen();
+  await new Promise((res) => setTimeout(res, 500));
+  execFileSync('cmd.exe', ['/d', '/c', 'call', file, r.root], { stdio: 'ignore' });
+  assert.equal(await new Promise((res) => setTimeout(() => res(fs.existsSync(r.marker)), 2000)), false, 'run.cmd must not run beside a live listener');
+  assert.match(fs.readFileSync(log, 'utf8'), new RegExp(`skip .*ffu-test: its runner already runs \\(pid ${p.pid}\\), not started again \\(w7269\\)`));
+  p.kill();
+  await new Promise((res) => p.once('exit', res));
+  execFileSync('cmd.exe', ['/d', '/c', 'call', file, r.root], { stdio: 'ignore' });
+  assert.equal(await r.started(), true, 'with no listener the start file starts run.cmd');
+  assert.match(fs.readFileSync(log, 'utf8'), /start .*ffu-test: no listener of it runs \(w7269\)/);
+});
+
+// The start with no listener (a scheduled task, else Start-Process run.cmd) is w3721's, unchanged; it is not run here, as
+// Start-Process of a .cmd never returns in a sandboxed worker's session (measured on BEAST for w7269).
+test('w7269 (real PowerShell): the restart script starts nothing while the runner\'s listener runs, and says so', { skip: process.platform !== 'win32' && 'needs Windows processes' }, async (t) => {
+  const r = w7269Runner(t);
+  const p = r.listen();
+  await new Promise((res) => setTimeout(res, 500));
+  const busy = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(r.root)], { encoding: 'utf8', timeout: 60_000 }).trim();
+  assert.ok(busy.startsWith(RUNNER_ALREADY_RUNS), busy);
+  assert.ok(busy.includes(`pid ${p.pid}`), busy);
+  await new Promise((res) => setTimeout(res, 1000));
+  assert.equal(fs.existsSync(r.marker), false, 'run.cmd did not run');
+  p.kill();
+  await new Promise((res) => p.once('exit', res));
+});
+
+test('w7269 (real PowerShell): the daemon stop leaves a CI runner the daemon started, and what it runs, alone', { skip: !powershell && 'no PowerShell here' }, () => {
+  const procs = [
+    { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\daemon.ts', At: 1791655210 },
+    { ProcessId: 760, ParentProcessId: 748, Name: 'powershell.exe', CommandLine: 'powershell.exe -Command start', At: 1791655211 },
+    { ProcessId: 770, ParentProcessId: 760, Name: 'cmd.exe', CommandLine: 'cmd.exe /c "F:\\ffw\\ffu-runners\\ffu-beast\\run.cmd"', At: 1791655212 },
+    { ProcessId: 771, ParentProcessId: 770, Name: 'cmd.exe', CommandLine: 'cmd.exe /c ""F:\\ffw\\ffu-runners\\ffu-beast\\run-helper.cmd""', At: 1791655212 },
+    { ProcessId: 772, ParentProcessId: 771, Name: 'Runner.Listener.exe', CommandLine: '"F:\\ffw\\ffu-runners\\ffu-beast\\bin\\Runner.Listener.exe" run', At: 1791655213 },
+    { ProcessId: 780, ParentProcessId: 748, Name: 'Runner.Worker.exe', CommandLine: '"F:\\ffw\\ffu-runners\\ffu-beast\\bin\\Runner.Worker.exe" spawnclient 1 2', At: 1791655214 },
+    { ProcessId: 781, ParentProcessId: 780, Name: 'cargo.exe', CommandLine: 'cargo test', At: 1791655215 },
+  ];
+  const script = `${win.KILL_SET}
+$procs = ConvertFrom-Json $env:FF_PROCS
+$all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
+(Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $false) -join ','`;
+  const out = execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs) }, encoding: 'utf8' }).trim();
+  assert.equal(out, '748,760', 'the daemon and its shell; not the runner\'s run.cmd, run-helper.cmd, listener, worker, nor the job\'s cargo');
+});
+
+test('windows (real PowerShell): a keeper no live long-runs record names is still spared, and named (w7687 warn only; review w7430 minor 1)', { skip: !powershell && 'no PowerShell here' }, () => {
+  const now = Math.floor(Date.now() / 1000);
+  const procs = [
+    { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\daemon.ts', At: now - 7200 },
+    // listed: its record's startedAt is a second after the keeper started
+    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 3600 },
+    // unlisted: no live record has its pid
+    { ProcessId: 784, ParentProcessId: 748, Name: 'node-123-456-2.exe', CommandLine: `"C:\\ff\\tools\\low\\node-123-456-2.exe" -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 3600 },
+    // a reused pid: a record names 788, but this process started an hour after that record (no keeper of it)
+    { ProcessId: 788, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/x" bash.exe`, At: now - 1800 },
+  ];
+  const dir = tmpDir('keeper-runs-');
+  const lr = path.join(dir, 'long-runs');
+  fs.mkdirSync(lr, { recursive: true });
+  const iso = (s: number) => new Date(s * 1000).toISOString();
+  fs.writeFileSync(path.join(lr, 'lr-a.json'), JSON.stringify({ id: 'lr-a', pid: 780, startedAt: iso(now - 3599) }));
+  fs.writeFileSync(path.join(lr, 'lr-b.json'), JSON.stringify({ id: 'lr-b', pid: 788, startedAt: iso(now - 5400) }));
+  fs.writeFileSync(path.join(lr, 'lr-old.json'), JSON.stringify({ id: 'lr-old', pid: 784, startedAt: iso(now - 22 * 3600) }));
+  fs.writeFileSync(path.join(lr, 'lr-bad.json'), '{ half');
+  fs.writeFileSync(path.join(lr, 'other.json'), JSON.stringify({ pid: 784, startedAt: iso(now - 3599) }));
+  const run = (agents: boolean, runs: string) => {
+    const script = `${win.KILL_SET}
+$FFDirs = @($env:FF_DIR)
+$procs = ConvertFrom-Json $env:FF_PROCS
+$all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
+${runs}
+$k = (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}' $runs) -join ','
+"$k|$($script:FFKeeperUnlisted -join ',')|$(@($runs | ForEach-Object { $_.pid }) -join ',')"`;
+    return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs), FF_DIR: dir }, encoding: 'utf8' }).trim();
+  };
+  assert.equal(run(false, '$runs = @(Get-FFKeeperRuns)'), '748|784,788|780,788', 'a record past 21 h, a half-written one and a file of another name name nothing; 784 and the reused 788 are spared and named');
+  assert.equal(run(true, '$runs = @(Get-FFKeeperRuns)'), '748,780,784,788||780,788', 'with -Agents every keeper ends, as before, and none is named');
+  assert.equal(run(false, '$runs = $null'), '748||', 'no records asked (migrate.ts, the old call): nothing named');
+  assert.doesNotMatch(win.KILL_SET, /FFKeeperUnlisted[^\n]*(Enqueue|\$kill\.Add)/, 'warn only: a keeper is never queued for being unlisted');
 });

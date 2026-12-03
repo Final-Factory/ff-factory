@@ -1,0 +1,1 @@
+- Docs: worker, machine, installer, updater, CI-script and runner-tooling changes are built for Windows, macOS and Linux together and end on for every worker; a fix found on one machine goes into the shared code, installer or updater (lothsahn, w6996). The rule is in docs/worker-install.md, with pointers in CLAUDE.md, machines.md, machine-config.md, ops-worker.md and ci.md.

@@ -1,3 +1,4 @@
+import './testLocalRemotes.ts'; // w6099: these checkouts' origins are bare repositories in a temp folder
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -111,4 +112,21 @@ test("w5068: while the branch's pull request CI runs, its unpushed commits go to
   assert.match(res.notes.join('; '), /1 unpushed commit\(s\) of sandbox\/a were pushed to the side branch ff-saved\/sandbox\/a-\w+, not to sandbox\/a \(CI runs on Final-Factory\/FinalFactory#4137/);
   assert.equal(res.to, '098-belts', 'the switch goes on');
   assert.equal(r.git(r.work, 'log', '-1', '--format=%s', 'sandbox/a'), 'made after the CI wait began', 'the local branch keeps it');
+});
+
+test('w7790: the switch\'s push and fetch run under the daemon\'s protocol list, which a local origin swapped in after the check cannot pass', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  // The test kit lets the guard pass this local origin; the list a daemon uses (https and ssh only) stands for a URL
+  // a worker changed after the check: git refuses the transport, and nothing reaches the repository.
+  (globalThis as { ffTestAllowProtocol?: string }).ffTestAllowProtocol = 'https:ssh';
+  t.after(() => delete (globalThis as { ffTestAllowProtocol?: string }).ffTestAllowProtocol);
+  r.git(r.work, 'commit', '-q', '--allow-empty', '-m', 'work in progress');
+  await assert.rejects(switchBranch({ dir: r.work, branch: 'other' }), /transport 'file' not allowed/);
+  assert.throws(() => r.git(r.origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/a'), 'nothing was pushed');
+  // With nothing to push, the fetch is refused the same way.
+  r.git(r.work, 'switch', '-q', 'master');
+  r.git(r.work, 'switch', '-q', '-c', 'sandbox/b');
+  await assert.rejects(switchBranch({ dir: r.work, branch: 'other' }), /git fetch failed: .*transport 'file' not allowed/s);
+  assert.equal(r.git(r.work, 'branch', '--show-current'), 'sandbox/b', 'nothing switched');
 });

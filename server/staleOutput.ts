@@ -40,6 +40,21 @@ export interface StaleOutputSettings {
   nightlyKeep: number;
   /** The nightly lab's roots; default FF_NIGHTLY_ROOT, else the worker root's nightly/ (defaultNightlyRoots). */
   nightlyRoots?: string[];
+  /**
+   * w6290: an ffu slot's cargo target a pass kept over ffuSlotTargetCapGB because a build or a test ran from it is judged again
+   * every ffuBusyRetryMinutes until the next pass (machine/ffuBusyRetry.ts), by the same rule, so the trim lands in the first idle
+   * gap between builds. on (the default since w6290's enforce step, after a day of warn lines with zero bad plans): remove (with
+   * the stale-output mode on too); warn: plan and log what it would trim, remove nothing; off: no re-check.
+   */
+  ffuBusyRetry: 'off' | 'warn' | 'on';
+  ffuBusyRetryMinutes: number;
+  /**
+   * w6484: a stale ffu slot (its holder finished, stopped or idle past its limit; machine/ffuSlots.ts slotFree) is freed by the
+   * daemon's own `ffu-slot sweep` after the slot report names it (machine/ffuSlotAutoSweep.ts), not only by the next take.
+   * on (the default since w6484's enforce step; lothsahn: "Turn it on everywhere: free stale slots by themselves."): sweep;
+   * warn: log what it would free, free nothing; off: nothing.
+   */
+  ffuSlotSweep: 'off' | 'warn' | 'on';
 }
 
 export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
@@ -51,6 +66,9 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   logRetentionDays: 14,
   tempHours: 6,
   nightlyKeep: 2,
+  ffuBusyRetry: 'on',
+  ffuBusyRetryMinutes: 5,
+  ffuSlotSweep: 'on',
 };
 
 /** The settings in force: the defaults under whatever config gave (unknown or ill-typed values ignored). */
@@ -66,6 +84,9 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
     logRetentionDays: n('logRetentionDays', 1, 365),
     tempHours: n('tempHours', 1, 24 * 30),
     nightlyKeep: n('nightlyKeep', 1, 20),
+    ffuBusyRetry: r.ffuBusyRetry === 'off' || r.ffuBusyRetry === 'warn' || r.ffuBusyRetry === 'on' ? r.ffuBusyRetry : STALE_OUTPUT_DEFAULTS.ffuBusyRetry,
+    ffuBusyRetryMinutes: n('ffuBusyRetryMinutes', 1, 60),
+    ffuSlotSweep: r.ffuSlotSweep === 'off' || r.ffuSlotSweep === 'warn' || r.ffuSlotSweep === 'on' ? r.ffuSlotSweep : STALE_OUTPUT_DEFAULTS.ffuSlotSweep,
     ...(Array.isArray(r.nightlyRoots) ? { nightlyRoots: r.nightlyRoots.filter((x): x is string => typeof x === 'string' && x.trim() !== '') } : {}),
   };
 }
@@ -291,6 +312,31 @@ export function withoutOverlap<A extends { path: string }, B extends { path: str
   return { first: kept, own: own.items.filter((i) => !kept.some((r) => within(i.path, r.path))) };
 }
 
+/**
+ * w6044 stage 3: the released ffu slots' first step alone, at low, while a pass that is not low runs (CleanupRunner firstAlone;
+ * the daemon's ffuFirstAlone). Mode off: nothing, so recovery needs nobody at the machine. Mode on removes (stage 3b; 3a, #1384,
+ * only said it), each slot re-checked by busyNow right before its rename; dry-run says the plan.
+ */
+export async function firstAlonePass(o: {
+  mode: StaleOutputSettings['mode'];
+  root?: string[];
+  guard: CleanupGuard;
+  first: NonNullable<Parameters<typeof cleanupPass>[0]['first']>;
+  busyNow?: (it: CleanupItem) => Promise<string | undefined>;
+}): Promise<CleanupRun | undefined> {
+  if (o.mode === 'off' || !o.root?.[0]) return undefined;
+  return cleanupPass({
+    opts: { stale: false, dryRun: false },
+    guard: o.guard,
+    mode: o.mode,
+    regular: async () => [],
+    stale: async () => ({ items: [], listed: [] }),
+    first: o.first,
+    busyNow: o.busyNow,
+    root: o.root,
+  });
+}
+
 export async function cleanupPass(o: {
   opts: PassOptions;
   guard: CleanupGuard;
@@ -302,11 +348,21 @@ export async function cleanupPass(o: {
    * plan, so an idle target over the cap stayed up to a day). Run when the stale plan is not due and the mode is on.
    */
   cap?: () => Promise<StalePlan>;
+  /**
+   * The released ffu slots' cargo targets, planned first, before every slower step (w6044: on BEAST, 2026-11-26, three released
+   * targets held 190.6 GB while the passes were cut off in their regular step, before the ffu rule ran in the stale or cap
+   * step). With the mode on, the plan is removed at once, before own and regular are planned (busyNow re-checks each item
+   * right before its rename); in dry-run mode it is only said. report gets the fenced plan, the time to plan it, and the
+   * removal (absent when nothing was removed); a report that throws costs the pass nothing.
+   */
+  first?: { plan(): Promise<StalePlan>; report?(items: CleanupItem[], ms: number, run?: CleanupRun): void };
   /** FF Factory's own leftovers (server/ownLeftovers.ts, w626): the caller passes them only while free space is low. */
   own?: { plan(): Promise<OwnLeftoverPlan>; run(plan: OwnLeftoverPlan): Promise<CleanupRun> };
   /** Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends); not in a dry run. */
   /** Asked right before an item's removal: a reason to keep it now, or undefined (w5502: a runner's job started since the plan). */
   busyNow?: (it: CleanupItem) => Promise<string | undefined>;
+  /** Wraps each removal (w6314: the daemon counts one inside the shared-lock folders as its own write). */
+  removing?: <T>(items: CleanupItem[], f: () => Promise<T>) => Promise<T>;
   endStrays?: (strays: NonNullable<StalePlan['strays']>) => Promise<void>;
   /**
    * The machine's worker install folder (root.json's root; w896, lothsahn: "in general we should only be clearing data in the
@@ -324,34 +380,88 @@ export async function cleanupPass(o: {
     outside.push(...f.outside);
     return f.inside;
   };
-  const regular = fence(await o.regular());
-  const planned: StalePlan = o.opts.stale && o.mode !== 'off' ? await o.stale() : o.mode === 'on' && o.cap ? await o.cap() : { items: [], listed: [] };
-  const plan = { ...planned, items: fence(planned.items) };
+  // w5795: each step timed, for the summary (LothDesktop's low passes took over an hour to plan, longer than its daemon ran).
+  const phasesMs: Record<string, number> = {};
+  // What this pass has removed so far: each step's plan goes as soon as the step is planned (w5795), so the marker says it too.
+  const r: CleanupRun = { removed: [], failed: [], bytes: 0 };
+  const add = (x: CleanupRun) => {
+    r.removed.push(...x.removed);
+    r.failed.push(...x.failed);
+    r.bytes += x.bytes;
+  };
+  const timed = async <T>(name: string, f: () => Promise<T>): Promise<T> => {
+    const t = Date.now();
+    o.opts.step?.(name, { ...phasesMs }, { removed: r.removed.length, bytes: r.bytes });
+    try {
+      return await f();
+    } finally {
+      phasesMs[name] = Date.now() - t;
+    }
+  };
   const none: OwnLeftoverPlan = { items: [], listed: [] };
+  const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow)) : runCleanup(items, o.guard, o.busyNow));
+  // What a step's removal has tried so far: own's removal keeps clear of it (withoutOverlap).
+  const attempted: CleanupItem[] = [];
+  // The first step's items: removed before own was planned, so an own item inside one is dropped outright (withoutOverlap
+  // would keep own's and drop the first item, which is gone already).
+  const firstTaken: CleanupItem[] = [];
+  // w6044: the released ffu slots' targets first, removed at once with the mode on, before any slower step can cut the pass off.
+  const first = o.first;
+  if (first && o.mode !== 'off' && !o.opts.dryRun) {
+    const t0 = Date.now();
+    const fp = await timed('ffu first', () => first.plan().catch(() => ({ items: [], listed: [] }) as StalePlan));
+    const items = o.root ? fenceToRoot(fp.items, o.root).inside : fp.items;
+    const ms = Date.now() - t0;
+    let run: CleanupRun | undefined;
+    if (o.mode === 'on' && items.length) {
+      attempted.push(...items);
+      firstTaken.push(...items);
+      run = await timed('ffu firstRemove', () => remove(items).catch((e) => ({ removed: [], failed: items.map((i) => ({ path: i.path, why: (e as Error).message })), bytes: 0 }) as CleanupRun));
+      add(run);
+    }
+    try {
+      first.report?.(items, ms, run);
+    } catch {
+      // the log line only
+    }
+  }
   // A failure there must not cost the regular pass: nothing of it is removed then.
-  const own0 = o.own ? await o.own.plan().catch(() => none) : none;
+  const ownPlan = o.own;
+  // Planned first (w5795): the removals of each step below keep clear of what it keeps or removes itself (withoutOverlap).
+  const own0 = ownPlan ? await timed('own', () => ownPlan.plan().catch(() => none)) : none;
   const own = { ...own0, items: fence(own0.items) };
+  const dry = !!o.opts.dryRun;
+  // Each step's plan removed at once, not after every step is planned (w5795): LothDesktop's low passes planned for about
+  // 55 min, its daemon restarted about hourly, and four passes in a row were cut off having removed nothing.
+  const removeNow = async (name: string, items: CleanupItem[]) => {
+    if (dry || !items.length) return;
+    const { first } = withoutOverlap(items, own);
+    attempted.push(...first);
+    if (first.length) add(await timed(name, () => remove(first)));
+  };
+  const regular = fence(await timed('regular', o.regular));
+  await removeNow('remove', regular);
+  const planned: StalePlan = o.opts.stale && o.mode !== 'off' ? await timed('stale', o.stale) : o.mode === 'on' && o.cap ? await timed('cap', o.cap) : { items: [], listed: [] };
+  const plan = { ...planned, items: fence(planned.items) };
+  if (!dry && o.mode === 'on') {
+    // Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends).
+    if (plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
+    await removeNow('removeStale', plan.items);
+  }
   const listed: NonNullable<CleanupRun['listed']> = [];
   // On Windows nothing off the install drive is measured or listed (w1755, lothsahn: "You need to only look at v:.  Stop
   // messing with my c:"): a listed C: folder was a clean-up worker's cue to measure it.
   const roots = o.root ? (Array.isArray(o.root) ? o.root : [o.root]) : [];
   const onDrive = (p: string) => !roots.length || roots.some((r) => onInstallDrive(p, r));
-  for (const l of [...plan.listed, ...own.listed, ...outside]) if (onDrive(l.path)) listed.push({ ...l, bytes: await sizeOf(l.path, 300_000) });
+  await timed('listed', async () => {
+    for (const l of [...plan.listed, ...own.listed, ...outside]) if (onDrive(l.path)) listed.push({ ...l, bytes: await sizeOf(l.path, 300_000) });
+  });
   listed.sort((a, b) => b.bytes - a.bytes);
   const held = (plan.held ?? []).filter((h) => onDrive(h.path)).sort((a, b) => b.bytes - a.bytes);
-  const kept = held.length ? { held } : {};
-  if (o.opts.dryRun) return { removed: [], failed: [], bytes: 0, planned: await sizePlan([...regular, ...plan.items, ...own.items]), listed, ...kept };
-  const live = o.mode === 'on' ? plan.items : [];
-  if (o.mode === 'on' && plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
-  const { first, own: ownItems } = withoutOverlap([...regular, ...live], own);
-  own.items = ownItems;
-  const r = await runCleanup(first, o.guard, o.busyNow);
-  if (o.own && own.items.length) {
-    const r2 = await o.own.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun);
-    r.removed.push(...r2.removed);
-    r.failed.push(...r2.failed);
-    r.bytes += r2.bytes;
-  }
+  const kept = { ...(held.length ? { held } : {}), phasesMs };
+  if (dry) return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular, ...plan.items, ...own.items])), listed, ...kept };
+  own.items = withoutOverlap(attempted, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
+  if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
   return { ...r, ...(o.mode === 'dry-run' && plan.items.length ? { planned: await sizePlan(plan.items) } : {}), listed, ...kept };
 }
 

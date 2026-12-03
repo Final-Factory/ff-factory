@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { benchQueueDir, newestBenchQueueScript, pythonExe, queueTickets, supportsPlace, trustedBenchRun, type BenchMode, type TrustedBench } from './benchQueue.ts';
+import { benchQueueDir, newestBenchQueueScript, pythonExe, queueTickets, refreshTrustedBenchAsync, supportsPlace, trustedBenchRun, trustedBenchScript, type BenchMode, type TrustedBench } from './benchQueue.ts';
 import { RpcRefused, type Caller } from './daemonRpc.ts';
 
 const HANDLE = /^h[0-9a-f]{16}$/;
@@ -52,6 +52,9 @@ export interface BenchProxyDeps {
 
 export type ProxyState = { kind: 'waiting' | 'granted' | 'failed'; line: string; ticket?: string; warn?: string; exit?: number };
 
+/** w5616: timing.jsonl rotates to timing.1.jsonl above this size; a line keeps at most this many markers. */
+const TIMING_LOG_MAX = 2 * 1024 * 1024;
+const TIMING_MARKERS_MAX = 6;
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
 
 export class BenchProxy {
@@ -71,11 +74,30 @@ export class BenchProxy {
     }
   }
 
+  /** w6595: read() off the loop, for bench/state and register (bench/state is asked every few seconds per ticket). */
+  private async readAsync(h: string): Promise<BenchHandleRecord | undefined> {
+    try {
+      return JSON.parse(await fs.promises.readFile(this.rec(h), 'utf8')) as BenchHandleRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** The caller's own handle, or a refusal. */
   private own(c: Caller, b: Record<string, unknown>): BenchHandleRecord {
     const h = str(b.handle, 40);
     if (!HANDLE.test(h)) throw new RpcRefused(`not a bench handle: "${h}"`);
-    const r = this.read(h);
+    return this.ownOf(c, h, this.read(h));
+  }
+
+  /** own() with the record read off the loop (w6595). */
+  private async ownAsync(c: Caller, b: Record<string, unknown>): Promise<BenchHandleRecord> {
+    const h = str(b.handle, 40);
+    if (!HANDLE.test(h)) throw new RpcRefused(`not a bench handle: "${h}"`);
+    return this.ownOf(c, h, await this.readAsync(h));
+  }
+
+  private ownOf(c: Caller, h: string, r: BenchHandleRecord | undefined): BenchHandleRecord {
     if (!r) throw new RpcRefused(`no bench handle ${h} here (released, or from before a cleanup)`, 404);
     if (r.session !== c.session) throw new RpcRefused(`bench handle ${h} is another session's`, 403);
     return r;
@@ -87,13 +109,22 @@ export class BenchProxy {
     if (!mode) throw new RpcRefused('mode: "shared" or "exclusive"');
     const ownerPid = Number(b.ownerPid);
     if (!Number.isInteger(ownerPid) || ownerPid <= 0) throw new RpcRefused('ownerPid: the process the ticket follows, a positive integer');
-    if (!this.d.alive(ownerPid)) throw new RpcRefused(`ownerPid ${ownerPid} is not running`);
+    // w6744: Git Bash's bench_lock (quiet_gate.sh) sends its MSYS pid as ownerPid, which no Windows process has, and its
+    // Windows pid as ownerWinpid, which the helper follows (bench_queue.py: `owner = args.owner_winpid or args.owner_pid`):
+    // either one running is the owner running.
+    const ownerWinpid = Number(b.ownerWinpid);
+    const winpidGiven = Number.isInteger(ownerWinpid) && ownerWinpid > 0;
+    if (!this.d.alive(ownerPid) && !(winpidGiven && this.d.alive(ownerWinpid))) throw new RpcRefused(`ownerPid ${ownerPid}${winpidGiven ? ` (ownerWinpid ${ownerWinpid})` : ''} is not running`);
     const lock = this.d.lock();
     if (!lock) throw new RpcRefused('no worker root here to keep the bench queue under');
     const cwd = c.sandbox ? this.d.sandboxPath(c.sandbox) : undefined;
     // The ticket says who asked from the token alone. The daemon's own token and secrets stay out of the helper.
     const { FF_DAEMON_TOKEN: _t, FF_DAEMON_RPC: _r, FF_BENCH_TICKET: _h, ...base } = process.env;
     const askEnv: NodeJS.ProcessEnv = { ...base, FF_SESSION_ID: c.session, FF_SANDBOX_ID: c.sandbox ?? '', FF_BENCH_SESSION: '', ...(cwd ? { FF_SANDBOX_PATH: cwd } : {}) };
+    // w5973: an old copy is fetched first without holding the daemon's loop; then trustedBenchRun finds it fresh.
+    const fetchFailed = this.d.trusted ? await refreshTrustedBenchAsync(this.d.trusted, this.d.root) : undefined;
+    // With no copy at all, what the fetch said is the refusal (not "fetching": it has just failed).
+    if (fetchFailed && this.d.trusted && !fs.existsSync(trustedBenchScript(this.d.trusted.appDir))) throw new RpcRefused(`no trusted bench_queue.py in the daemon's folder (w5572): ${fetchFailed}`);
     const tr = this.d.trusted ? trustedBenchRun(this.d.trusted, this.d.root, askEnv) : undefined;
     if (tr && 'why' in tr) throw new RpcRefused(tr.why);
     const script = tr ? tr.script : newestBenchQueueScript([cwd], this.d.root);
@@ -101,16 +132,15 @@ export class BenchProxy {
     // A script owner's revoked turn is stopped by the helper (SIGTERM to the owner and what it started, w1656): only for
     // an owner that runs under the caller's own session, so no worker can point a revoke at another's process.
     let ownerKind: 'script' | 'service' = b.ownerKind === 'script' ? 'script' : 'service';
-    const ownerWinpid = Number(b.ownerWinpid);
     if (ownerKind === 'script') {
-      const of = await this.d.sessionOf(Number.isInteger(ownerWinpid) && ownerWinpid > 0 ? ownerWinpid : ownerPid).catch(() => undefined);
+      const of = await this.d.sessionOf(winpidGiven ? ownerWinpid : ownerPid).catch(() => undefined);
       if (of !== c.session) ownerKind = 'service';
     }
     this.sweep();
     fs.mkdirSync(this.d.dir, { recursive: true });
     const handle = `h${randomBytes(8).toString('hex')}`;
     const args = [script, '--lock', lock, 'hold', '--mode', mode, '--what', str(b.what, 200) || `${c.session}`, '--owner-pid', String(ownerPid), '--status', this.status(handle)];
-    if (Number.isInteger(ownerWinpid) && ownerWinpid > 0) args.push('--owner-winpid', String(ownerWinpid));
+    if (winpidGiven) args.push('--owner-winpid', String(ownerWinpid));
     const start = str(b.ownerStart, 60);
     if (start && /^[\w.:-]+$/.test(start)) args.push('--owner-start', start);
     const maxMin = Number(b.maxMin);
@@ -137,21 +167,21 @@ export class BenchProxy {
   }
 
   /** What the helper says now (the lines BenchTicket.state reads), and its warning line. */
-  state(c: Caller, b: Record<string, unknown>): ProxyState {
-    return this.stateOf(this.own(c, b));
+  async state(c: Caller, b: Record<string, unknown>): Promise<ProxyState> {
+    return this.stateOf(await this.ownAsync(c, b));
   }
 
-  private stateOf(r: BenchHandleRecord): ProxyState {
-    const read = (f: string) => {
+  /** w6595: its three small files read off the loop (on a busy disk these reads held the daemon's loop up to 8.5 s). */
+  private async stateOf(r: BenchHandleRecord): Promise<ProxyState> {
+    const read = async (f: string) => {
       try {
-        return fs.readFileSync(f, 'utf8').trim();
+        return (await fs.promises.readFile(f, 'utf8')).trim();
       } catch {
         return undefined;
       }
     };
-    const line = (read(this.status(r.handle)) ?? '').split(/\r?\n/)[0] ?? '';
-    const warn = read(`${this.status(r.handle)}.warn`);
-    const exitText = read(`${this.status(r.handle)}.exit`);
+    const [statusText, warn, exitText] = await Promise.all([read(this.status(r.handle)), read(`${this.status(r.handle)}.warn`), read(`${this.status(r.handle)}.exit`)]);
+    const line = (statusText ?? '').split(/\r?\n/)[0] ?? '';
     const exit = exitText !== undefined && /^-?\d+$/.test(exitText) ? Number(exitText) : undefined;
     const extra = { ...(warn ? { warn } : {}), ...(exit !== undefined ? { exit } : {}) };
     const g = /^granted (t\d{8})/.exec(line);
@@ -174,7 +204,7 @@ export class BenchProxy {
   }
 
   /** Note a process started inside the ticket (bench_queue.py register_pid: a game player), so a revoked turn stops it too. */
-  register(c: Caller, b: Record<string, unknown>): { ticket?: string } {
+  async register(c: Caller, b: Record<string, unknown>): Promise<{ ticket?: string }> {
     const pid = Number(b.pid);
     if (!Number.isInteger(pid) || pid <= 0) throw new RpcRefused('pid: a positive integer');
     const lock = this.d.lock();
@@ -183,7 +213,7 @@ export class BenchProxy {
     // ticket must be granted, live and taken for the caller's own session (its info.json says whose, as its helper wrote it).
     let ticket: string | undefined;
     if (b.handle !== undefined) {
-      const s = this.stateOf(this.own(c, b));
+      const s = await this.stateOf(await this.ownAsync(c, b));
       if (s.kind !== 'granted' || !s.ticket) throw new RpcRefused(`bench handle ${String(b.handle)} holds no ticket (${s.line})`);
       ticket = s.ticket;
     } else {
@@ -196,6 +226,28 @@ export class BenchProxy {
     const start = str(b.start, 60);
     fs.appendFileSync(path.join(benchQueueDir(lock), ticket, 'pids'), `${pid} ${/^[\w.:-]+$/.test(start) ? start : ''}\n`);
     return { ticket };
+  }
+
+  /**
+   * w5616: one line of the queue's timing.jsonl, the audit log of timing measurements (server/timingGuard.ts logTiming,
+   * the game repo's timing_gate.py). It sits in the daemon's folder, which workers cannot write, so they send the line
+   * here. The time is the daemon's, and the session and sandbox are the token's: a worker cannot write as another session.
+   */
+  timing(c: Caller, b: Record<string, unknown>): Record<string, never> {
+    const lock = this.d.lock();
+    if (!lock) throw new RpcRefused('no bench queue on this machine', 404);
+    const outcome = b.outcome;
+    if (outcome !== 'ticket' && outcome !== 'refused' && outcome !== 'not-timing') throw new RpcRefused('outcome: "ticket", "refused" or "not-timing"');
+    const now = this.now();
+    const markers = Array.isArray(b.markers) ? b.markers.slice(0, TIMING_MARKERS_MAX).map((m) => str(m, 80)) : [];
+    const line = { at: new Date(now).toISOString().slice(0, 19) + 'Z', ts: Math.round(now / 100) / 10, via: str(b.via, 80), outcome, what: str(b.what, 200), markers, ticket: str(b.ticket, 80), why: str(b.why, 200), session: c.session, host: str(b.host, 80), sandbox: c.sandbox ?? '', by: str(b.by, 40) || 'worker' };
+    const dir = benchQueueDir(lock);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'timing.jsonl');
+    // As the game repo's timing_gate.py: over 2 MiB, the log becomes timing.1.jsonl (the older one goes).
+    if ((fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0) > TIMING_LOG_MAX) fs.renameSync(file, path.join(dir, 'timing.1.jsonl'));
+    fs.appendFileSync(file, JSON.stringify(line) + '\n');
+    return {};
   }
 
   /** Records of helpers that ended long ago, and their files, go. */
@@ -228,6 +280,7 @@ export class BenchProxy {
       'bench/state': (c, b) => this.state(c, b),
       'bench/release': (c, b) => this.release(c, b),
       'bench/register': (c, b) => this.register(c, b),
+      'bench/timing': (c, b) => this.timing(c, b),
     };
   }
 }

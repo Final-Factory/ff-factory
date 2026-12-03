@@ -1,16 +1,19 @@
 import { useEffect, useState } from 'react';
 import { benchGlance } from '../../../shared/benchGlance';
 import { playGlance } from '../../../shared/personPlay';
+import { runnerHoldText } from '../../../shared/runnerHold';
 import { machineKind, type AppState, type Machine } from '../../../shared/types';
 import { api, type JoinAnswer } from '../api';
 import { attempt, sessionsByIds, toast, upsertMachine } from '../store';
 import { displayName, fmtRelative, isUnused, machineGlance, machineLabel, machineTone, navigate, useNow } from '../util';
 import { BenchStopButtons } from './BenchStop';
+import { FfuSlotsSection } from './FfuSlots';
 import { GitFacts } from './Git';
 import { DetailsSection, DetailsSheet, PanelHeader, useDetailsOpen } from './PanelChrome';
 import { Chip, Confirm, CopyButton, Icon, Modal, StateText } from './ui';
 import { currentProduct } from '../brand';
 import { PAUSED_STATE } from '../../../shared/availability.ts';
+import { selfRebootChip, selfRebootEligibility } from '../../../shared/selfReboot.ts';
 
 const midTurn = (status: string) => status === 'running' || status === 'starting' || status === 'waiting_permission';
 
@@ -160,6 +163,22 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
               {m.statusDetail && m.status === 'ready' ? ` · ${m.statusDetail}` : ''}
             </span>
           </div>
+          {/* w6792: whether it reboots itself when its daemon stays stuck, and when it last did (or, warn only, would have). */}
+          {m.selfReboot && (
+            <div className="unity-bar" data-testid="machine-self-reboot" title={selfRebootEligibility(m.selfReboot)}>
+              <Chip tone={selfRebootChip(m.selfReboot).tone}>Self-reboot {selfRebootChip(m.selfReboot).label}</Chip>
+              <span className="dim small ellipsis">
+                {[
+                  m.selfReboot.stuckSince && `daemon stuck since ${fmtRelative(m.selfReboot.stuckSince, now)}`,
+                  m.selfReboot.skip && `held: ${m.selfReboot.skip.why}`,
+                  m.selfReboot.last && `${m.selfReboot.last.mode !== 'live' ? 'would have rebooted itself (warn only)' : m.selfReboot.last.failed ? `tried to reboot itself and could not (${m.selfReboot.last.failed})` : 'rebooted itself'} ${fmtRelative(m.selfReboot.last.at, now)}: ${m.selfReboot.last.why}`,
+                  m.selfReboot.why,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            </div>
+          )}
           {bench && (
             <div className="unity-bar" data-testid="machine-bench" data-mode={bench.mode} title={bench.hint}>
               <Chip tone={bench.tone}>Bench lock {bench.label}</Chip>
@@ -175,6 +194,15 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
               <span className="dim small ellipsis" title={`game pid ${play.pids.join(', ') || 'none now'}`}>
                 {playGlance(play)}: no new work goes there; {play.editorsClosed} editor(s) closed, {play.playersAsked} player(s) asked to quit, {play.buildsLowered} build(s) at idle priority
                 {play.until ? '' : `; work resumes ${play.graceMinutes} min after the game closes`}
+              </span>
+            </div>
+          )}
+          {/* A person's hold drains its CI runners (w5916): busy ones finish their job, then none takes another until it lifts. */}
+          {m.runnerHold && runnerHoldText(m.runnerHold) && (
+            <div className="unity-bar" data-testid="machine-runner-hold">
+              <Chip tone="amber">{m.runnerHold.busy.length ? 'CI draining' : 'CI stopped'}</Chip>
+              <span className="dim small ellipsis" title={`held: ${m.runnerHold.why}`}>
+                {runnerHoldText(m.runnerHold)}: they start again when the hold lifts
               </span>
             </div>
           )}
@@ -202,6 +230,8 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
             </div>
           </DetailsSection>
         )}
+        {/* Its ffu build slots (w5912), their own set beside the game sandboxes. */}
+        {m.online && app.machineStats?.[m.id]?.ffuSlots && <FfuSlotsSection app={app} report={app.machineStats[m.id]!.ffuSlots!} now={now} />}
       </DetailsSheet>
 
       <div className="panel-empty">

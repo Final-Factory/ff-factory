@@ -29,7 +29,7 @@ test('w4258: the slot target, a worker without a slot, and text that only mentio
   const slot = path.join(root, 'ffu-sandboxes', 'slot2', 'target');
   for (const cmd of [`export CARGO_TARGET_DIR=${slot}`, 'eval "$(ffu-slot where)"', 'cargo test -p ffu-sim', 'echo $CARGO_TARGET_DIR', 'CARGO_TARGET_DIR= cargo build'])
     assert.equal(checkPrivateFfuTarget(cmd, holds), undefined, cmd);
-  assert.equal(checkPrivateFfuTarget('export CARGO_TARGET_DIR="$TMPDIR/ffu-target"', { ...holds, heldSlot: () => undefined }), undefined, 'all slots were held: the temp folder is the fallback');
+  assert.equal(checkPrivateFfuTarget('export CARGO_TARGET_DIR="$TMPDIR/ffu-target"', { ...holds, heldSlot: () => undefined }), undefined, 'no slot held: not judged here; w5920\'s fence (ffuSlotBuildGuard.ts) refuses the ffu build itself');
   assert.equal(checkPrivateFfuTarget('export CARGO_TARGET_DIR="$TMPDIR/ffu-target"', { env, root, session: 'aaaa1111' }), undefined, 'no slots.json: no slot held');
   assert.deepEqual(targetDirsIn(`CARGO_TARGET_DIR='a b' cargo build --target-dir c`), ['a b', 'c']);
 });
@@ -49,4 +49,10 @@ test('w4258: a clean-up item with members removes each member, never the folder,
   );
   assert.deepEqual(r.removed, [{ path: target, bytes: 150, rule: 'ffu-slot-target', why: 'stale' }]);
   assert.ok(!fs.existsSync(a) && !fs.existsSync(b) && fs.existsSync(keep) && fs.existsSync(outside) && fs.existsSync(target));
+});
+
+test('w5885: a worker holding two slots builds in either target; the refusal names both and says a second branch takes a second slot', () => {
+  const two = { ...holds, heldSlot: () => ['slot2', 'slot3'] };
+  for (const id of ['slot2', 'slot3']) assert.equal(checkPrivateFfuTarget(`export CARGO_TARGET_DIR=${path.join(root, 'ffu-sandboxes', id, 'target')}`, two), undefined, id);
+  assert.match(checkPrivateFfuTarget('export CARGO_TARGET_DIR="$TMPDIR/ffu-target-bug"', two) ?? '', /you hold ffu slot2 and slot3.*ffu-slot take --branch <that branch>.*never counts as another worker's/s);
 });

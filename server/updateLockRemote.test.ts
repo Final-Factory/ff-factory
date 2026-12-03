@@ -1,0 +1,431 @@
+// w7143: the ssh deploy's remote update lock (server/updateLockRemote.ts, scripts/worker/updateLockHold.ts), run for real in
+// scratch folders on this computer: the Windows holder through the same PowerShell bootstrap the deploy uses (win.LOCAL),
+// the Mac holder through `bash -s`, and two deploys that overlap.
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import * as win from './machineDeployWin.ts';
+import * as lockRemote from './updateLockRemote.ts';
+import { hold } from '../scripts/worker/updateLockHold.ts';
+import { updateLockFile } from '../scripts/worker/updateLock.ts';
+import { ROOT } from './config.ts';
+
+const made: string[] = [];
+const scratch = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'w7143-'));
+  made.push(d);
+  return d;
+};
+// The tests' temp folder must be empty after them (w6835); a holder just ended may still hold a file for a moment on Windows.
+after(() => {
+  for (const d of made) fs.rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+});
+/** The code as the deploy ships it, read from this working tree (lockCode reads HEAD, which a test of uncommitted code lacks). */
+const code = () => {
+  const files: Record<string, string> = { 'package.json': '{ "type": "module" }\n' };
+  for (const f of lockRemote.LOCK_CODE_FILES) files[f] = fs.readFileSync(path.join(ROOT, f), 'utf8');
+  return lockRemote.packCode(files);
+};
+const flag = Number(process.versions.node.split('.')[0]) < 23 || (Number(process.versions.node.split('.')[0]) === 22 && Number(process.versions.node.split('.')[1]) < 18);
+const holderPid = (dir: string) => JSON.parse(fs.readFileSync(updateLockFile(dir), 'utf8')).pid as number;
+const until = async (ok: () => boolean, ms = 30_000) => {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 100));
+  }
+};
+
+function winSession(dir: string, what: string): lockRemote.HoldSession {
+  const [cmd, args] = win.scriptCommand(win.LOCAL);
+  return {
+    cmd,
+    args,
+    stdin: win.stdinOf(lockRemote.winHoldScript({ appDir: dir, node: process.execPath, flag, what }), code()),
+    keepOpen: false,
+    release: async () => {
+      const r = await win.psScript(win.LOCAL, lockRemote.winReleaseScript(dir), { timeoutMs: 60_000 });
+      if (r.code !== 0) throw new Error(win.failureDetail(r));
+    },
+  };
+}
+
+const bash = process.platform === 'win32' ? spawnSync('bash', ['-c', 'exit 0']).status === 0 : true;
+function macSession(dir: string, what: string): lockRemote.HoldSession {
+  const d = `'${dir.replace(/\\/g, '/')}'`;
+  return {
+    cmd: 'bash',
+    args: ['-s'],
+    stdin: lockRemote.macHoldScript({ dir: d, node: process.execPath.replace(/\\/g, '/'), flag, what, code: code() }),
+    keepOpen: true,
+    release: async () => {
+      const r = spawnSync('bash', ['-s'], { input: lockRemote.macReleaseScript(d) });
+      if (r.status !== 0) throw new Error(String(r.stderr));
+    },
+  };
+}
+
+test('Windows: the deploy holds the lock through the PowerShell bootstrap and lets go on release', { skip: process.platform !== 'win32' && 'PowerShell 5.1 runs on Windows only' }, async () => {
+  const dir = scratch();
+  const said: string[] = [];
+  const lock = await lockRemote.holdLock(winSession(dir, 'deploy A'), (l) => said.push(l));
+  assert.deepEqual([lock.held, lock.how], [true, 'took'], said.join('\n'));
+  const pid = holderPid(dir);
+  assert.notEqual(pid, process.pid, 'the lock is the holder process\'s, not the portal\'s');
+  assert.ok(fs.existsSync(path.join(dir, lockRemote.LOCK_CODE_DIR, 'scripts', 'worker', 'updateLock.ts')), 'the code was unpacked');
+  await lock.release();
+  assert.equal(fs.existsSync(updateLockFile(dir)), false, 'released');
+  assert.equal(fs.existsSync(path.join(dir, lockRemote.RELEASE_FILE)), false, 'the release file is cleaned up');
+});
+
+test('Windows: a second deploy waits for the first, then takes the lock', { skip: process.platform !== 'win32' && 'PowerShell 5.1 runs on Windows only' }, async () => {
+  const dir = scratch();
+  const a = await lockRemote.holdLock(winSession(dir, 'deploy A'), () => undefined);
+  assert.equal(a.held, true);
+  const said: string[] = [];
+  const bP = lockRemote.holdLock(winSession(dir, 'deploy B'), (l) => said.push(l));
+  await until(() => said.some((l) => /deploy A/.test(l)));
+  assert.match(said.join('\n'), /deploy A.*is updating this daemon; waiting for it/, 'B says whom it waits for');
+  await a.release();
+  const b = await bP;
+  assert.deepEqual([b.held, b.how], [true, 'waited'], said.join('\n'));
+  await b.release();
+  assert.equal(fs.existsSync(updateLockFile(dir)), false);
+});
+
+test('Mac script: the holder takes the lock under bash -s and lets go on release', { skip: !bash && 'no bash' }, async () => {
+  const dir = scratch();
+  const said: string[] = [];
+  const s = macSession(dir, 'deploy M');
+  const lock = await lockRemote.holdLock(s, (l) => said.push(l));
+  assert.deepEqual([lock.held, lock.how], [true, 'took'], said.join('\n'));
+  assert.ok(fs.existsSync(updateLockFile(dir)));
+  await lock.release();
+  assert.equal(fs.existsSync(updateLockFile(dir)), false, 'released by the release file');
+});
+
+test('Mac script: a portal that dies mid-deploy leaves no live lock (the session\'s stdin closes)', { skip: !bash && 'no bash' }, async () => {
+  const dir = scratch();
+  const child = spawn('bash', ['-s'], { windowsHide: true });
+  const closed = new Promise((r) => child.on('close', r));
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stdin.write(macSession(dir, 'deploy P').stdin);
+  await until(() => /FFLOCK took held=true/.test(out));
+  assert.ok(fs.existsSync(updateLockFile(dir)));
+  child.stdin.end(); // ssh's channel closing, as when the portal's ssh client dies
+  await until(() => !fs.existsSync(updateLockFile(dir)), 15_000);
+  await closed;
+});
+
+test('a holder that cannot run: the deploy goes on without the lock and says why', async () => {
+  const said: string[] = [];
+  const lock = await lockRemote.holdLock({ cmd: process.execPath, args: ['-e', 'console.error("no node here"); process.exit(3)'], stdin: '', keepOpen: false, release: async () => undefined }, (l) => said.push(l));
+  assert.deepEqual([lock.held, lock.how], [false, 'none']);
+  assert.match(said.join('\n'), /WARNING: update lock \(w7143, warn\).*exit code 3: no node here.*goes on without the lock/);
+  await lock.release();
+});
+
+test('a holder that never answers: the deploy goes on after its answer time and ends the session', async () => {
+  const said: string[] = [];
+  const lock = await lockRemote.holdLock({ cmd: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], stdin: '', keepOpen: true, release: async () => undefined }, (l) => said.push(l), { answerMs: 300, exitWaitMs: 200 });
+  assert.equal(lock.held, false);
+  assert.match(said.join('\n'), /no answer and no line from the lock's holder/);
+});
+
+test('hold: lets go at its deadline, so a deploy that never released leaves no lock (nobody at the machine)', async () => {
+  const dir = scratch();
+  const said: string[] = [];
+  const why = await hold(dir, 'deploy D', path.join(dir, lockRemote.RELEASE_FILE), 300, { say: (l) => said.push(l), pollMs: 50 });
+  assert.equal(why, 'deadline');
+  assert.equal(fs.existsSync(updateLockFile(dir)), false);
+  assert.match(said.join('\n'), /FFLOCK took held=true[\s\S]*released by the deadline/);
+});
+
+test('hold: a session that ends lets go at once', async () => {
+  const dir = scratch();
+  let end!: (why: string) => void;
+  const p = hold(dir, 'deploy E', path.join(dir, lockRemote.RELEASE_FILE), 60_000, { say: () => undefined, pollMs: 20, ended: new Promise((r) => (end = r)) });
+  await until(() => fs.existsSync(updateLockFile(dir)));
+  end('SIGHUP');
+  assert.equal(await p, 'SIGHUP');
+  assert.equal(fs.existsSync(updateLockFile(dir)), false);
+});
+
+test('hold: warn goes on past another updater after its wait, and says held=false', async () => {
+  const dir = scratch();
+  // Another updater on the machine: a live pid (this one) under a lock this process never took, so it is not reentrant.
+  fs.writeFileSync(updateLockFile(dir), JSON.stringify({ pid: process.pid, what: 'the installer', at: new Date().toISOString(), host: os.hostname(), nonce: 'someone-else' }));
+  const said: string[] = [];
+  const why = await hold(dir, 'deploy W', path.join(dir, lockRemote.RELEASE_FILE), 100, { say: (l) => said.push(l), pollMs: 20, waitMs: 300 });
+  assert.equal(why, 'deadline');
+  assert.match(said.join('\n'), /would be refused under enforce[\s\S]*FFLOCK warned held=false/);
+  assert.equal(JSON.parse(fs.readFileSync(updateLockFile(dir), 'utf8')).nonce, 'someone-else', 'the other updater\'s lock is left alone');
+});
+
+test('the shipped code imports nothing outside itself and node builtins', () => {
+  for (const f of lockRemote.LOCK_CODE_FILES) {
+    const src = fs.readFileSync(path.join(ROOT, f), 'utf8');
+    for (const m of src.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)) {
+      const spec = m[1];
+      if (spec.startsWith('node:')) continue;
+      const target = path.relative(ROOT, path.resolve(path.dirname(path.join(ROOT, f)), spec)).replace(/\\/g, '/');
+      assert.ok(lockRemote.LOCK_CODE_FILES.includes(target), `${f} imports ${spec}, which the deploy does not ship`);
+    }
+  }
+});
+
+test('w7143 review: a second deploy\'s holder starting cannot remove the release the first deploy just wrote', async () => {
+  const dir = scratch();
+  const a = lockRemote.releaseFileFor('deploy-a');
+  const b = lockRemote.releaseFileFor('deploy-b');
+  assert.notEqual(a, b);
+  const aP = hold(dir, 'deploy A', path.join(dir, a), 60_000, { say: () => undefined, pollMs: 200 });
+  await until(() => fs.existsSync(updateLockFile(dir)));
+  fs.writeFileSync(path.join(dir, a), ''); // deploy A lets go...
+  const bP = hold(dir, 'deploy B', path.join(dir, b), 100, { say: () => undefined, pollMs: 20, waitMs: 60_000 }); // ...as B's holder starts
+  assert.equal(await aP, 'released', 'A saw its own release');
+  assert.equal(await bP, 'deadline');
+  assert.equal(fs.existsSync(updateLockFile(dir)), false);
+});
+
+test('w7143 review: lock code that cannot be read is gone past with a warning, like a holder that cannot run', async () => {
+  const said: string[] = [];
+  const code = await lockRemote.packedLockCode('/nowhere', (l) => said.push(l), async () => { throw new Error('not in HEAD'); });
+  assert.equal(code, undefined);
+  assert.match(said.join('\n'), /WARNING: update lock \(w7143, warn\): could not read the lock's code \(not in HEAD\); the deploy goes on without the lock/);
+  assert.deepEqual([lockRemote.NO_LOCK.held, lockRemote.NO_LOCK.how], [false, 'none']);
+  assert.ok((await lockRemote.packedLockCode(ROOT, () => undefined))?.length, 'this checkout\'s HEAD has the code');
+});
+
+test('w7143 review: the release file names stay plain file names', () => {
+  assert.equal(lockRemote.releaseFileFor('1a2b-3c'), 'update-lock.1a2b-3c.release');
+  assert.equal(lockRemote.releaseFileFor("x/../'y"), 'update-lock.xy.release');
+  assert.match(lockRemote.macReleaseScript("'/d'", 'update-lock.q.release'), /\$F\/update-lock\.q\.release/);
+  assert.match(lockRemote.winReleaseScript('C:\d', 'update-lock.q.release'), /'update-lock\.q\.release'/);
+});
+
+// w7189: the renew file, the liveness signal that works whatever the ssh server does with a session that drops.
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('w7189 Windows: a portal that dies mid-deploy (its session killed) leaves the holder running, and the stale renew file ends it', { skip: process.platform !== 'win32' && 'PowerShell 5.1 runs on Windows only' }, async () => {
+  const dir = scratch();
+  const renewFile = lockRemote.renewFileFor('deploy-k');
+  const [cmd, args] = win.scriptCommand(win.LOCAL);
+  const child = spawn(cmd, args, { windowsHide: true });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stdin.on('error', () => undefined);
+  child.stdin.end(win.stdinOf(lockRemote.winHoldScript({ appDir: dir, node: process.execPath, flag, what: 'deploy K', renewFile, staleMs: 3_000 }), code()));
+  await until(() => /FFLOCK took held=true/.test(out));
+  const pid = holderPid(dir);
+  assert.ok(fs.existsSync(path.join(dir, renewFile)), 'the holder made its renew file at the take');
+  // 'exit', not 'close': the holder inherits the session's stdout, so 'close' comes only once the holder itself has gone.
+  const exited = new Promise((r) => child.on('exit', r));
+  child.kill(); // the session's PowerShell ends, as when sshd drops a dead portal's session
+  await exited;
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(alive(pid), 'measured: on Windows the holder outlives its session (the reason for w7189)');
+  const t0 = Date.now();
+  await until(() => !fs.existsSync(updateLockFile(dir)), 15_000);
+  assert.ok(Date.now() - t0 < 10_000, 'released by the stale renew file, not the 40 min deadline');
+  await until(() => !alive(pid), 10_000);
+  assert.equal(fs.existsSync(path.join(dir, renewFile)), false, 'the renew file is cleaned up');
+});
+
+test('w7189 Windows: a deploy that renews keeps the lock past the stale time, then lets go on release', { skip: process.platform !== 'win32' && 'PowerShell 5.1 runs on Windows only' }, async () => {
+  const dir = scratch();
+  const renewFile = lockRemote.renewFileFor('deploy-r');
+  const s = winSession(dir, 'deploy R');
+  s.stdin = win.stdinOf(lockRemote.winHoldScript({ appDir: dir, node: process.execPath, flag, what: 'deploy R', renewFile, staleMs: 3_000 }), code());
+  let renewals = 0;
+  s.renew = async () => {
+    const r = await win.psScript(win.LOCAL, lockRemote.winRenewScript(dir, renewFile), { timeoutMs: 60_000 });
+    if (r.code !== 0) throw new Error(win.failureDetail(r));
+    renewals++;
+  };
+  const lock = await lockRemote.holdLock(s, () => undefined, { renewMs: 700 });
+  assert.equal(lock.held, true);
+  await new Promise((r) => setTimeout(r, 6_000));
+  assert.ok(fs.existsSync(updateLockFile(dir)), `still held after twice the stale time (${renewals} renewals)`);
+  assert.ok(renewals >= 2);
+  await lock.release();
+  assert.equal(fs.existsSync(updateLockFile(dir)), false);
+  const r = await win.psScript(win.LOCAL, lockRemote.winRenewScript(dir, renewFile), { timeoutMs: 60_000 });
+  assert.equal(r.code, 0, 'a late renewal after the release is harmless');
+  assert.equal(fs.existsSync(path.join(dir, renewFile)), false, 'and makes no file');
+});
+
+test('w7189 Mac script: with its stdin still open, a deploy that stops renewing loses the lock at the stale time', { skip: !bash && 'no bash' }, async () => {
+  const dir = scratch();
+  const d = `'${dir.replace(/\\/g, '/')}'`;
+  const renewFile = lockRemote.renewFileFor('deploy-m');
+  const child = spawn('bash', ['-s'], { windowsHide: true });
+  const closed = new Promise((r) => child.on('close', r));
+  let out = '';
+  child.stdout.on('data', (x) => (out += x));
+  child.stdin.write(lockRemote.macHoldScript({ dir: d, node: process.execPath.replace(/\\/g, '/'), flag, what: 'deploy M', code: code(), renewFile, staleMs: 2_000 }));
+  await until(() => /FFLOCK took held=true/.test(out));
+  const r1 = spawnSync('bash', ['-s'], { input: lockRemote.macRenewScript(d, renewFile) });
+  assert.equal(r1.status, 0, String(r1.stderr));
+  await until(() => !fs.existsSync(updateLockFile(dir)), 15_000);
+  // The holder deletes the lock file and only then prints its release line (scripts/worker/updateLockHold.ts), so wait for
+  // the line too: on a busy CI runner it came after the file was gone (#1382's Windows tests, 2026-11-30).
+  await until(() => /FFLOCK released/.test(out), 15_000);
+  assert.match(out, /FFLOCK released renew stale/);
+  const r2 = spawnSync('bash', ['-s'], { input: lockRemote.macRenewScript(d, renewFile) });
+  assert.equal(r2.status, 0, 'a renewal after the holder let go exits 0');
+  assert.equal(fs.existsSync(path.join(dir, renewFile)), false, 'and makes no file');
+  child.stdin.end();
+  await closed;
+});
+
+test('w7189 hold: lets go when the renew file goes stale, keeps holding while it is touched', async () => {
+  const dir = scratch();
+  const renew = path.join(dir, lockRemote.renewFileFor('h'));
+  const said: string[] = [];
+  const t = setInterval(() => fs.existsSync(renew) && fs.utimesSync(renew, new Date(), new Date()), 100);
+  const p = hold(dir, 'deploy H', path.join(dir, lockRemote.releaseFileFor('h')), 60_000, { say: (l) => said.push(l), pollMs: 20, renewFile: renew, staleMs: 500 });
+  await until(() => fs.existsSync(updateLockFile(dir)));
+  await new Promise((r) => setTimeout(r, 1_500));
+  assert.ok(fs.existsSync(updateLockFile(dir)), 'renewed: still held after three stale times');
+  clearInterval(t);
+  assert.equal(await p, 'renew stale');
+  assert.equal(fs.existsSync(updateLockFile(dir)), false);
+  assert.equal(fs.existsSync(renew), false);
+  assert.match(said.join('\n'), /stopped renewing.*released/);
+});
+
+test('w7189 holdLock: renews only while held and stops at release; a failed renewal is said and retried', async () => {
+  let n = 0;
+  const said: string[] = [];
+  const lock = await lockRemote.holdLock(
+    {
+      cmd: process.execPath,
+      args: ['-e', 'console.log("FFLOCK took held=true"); setTimeout(() => {}, 60_000)'],
+      stdin: '',
+      keepOpen: false,
+      release: async () => undefined,
+      renew: async () => {
+        if (++n === 1) throw new Error('ssh flapped');
+      },
+    },
+    (l) => said.push(l),
+    { renewMs: 50, exitWaitMs: 100 },
+  );
+  await until(() => n >= 3);
+  await lock.release();
+  const at = n;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(n <= at + 1, 'no renewals after the release');
+  assert.match(said.join('\n'), /could not renew the lock \(ssh flapped\)/);
+
+  let m = 0;
+  const none = await lockRemote.holdLock({ cmd: process.execPath, args: ['-e', 'console.log("FFLOCK warned held=false"); setTimeout(() => {}, 60_000)'], stdin: '', keepOpen: false, release: async () => undefined, renew: async () => void m++ }, () => undefined, { renewMs: 50, exitWaitMs: 100 });
+  await new Promise((r) => setTimeout(r, 300));
+  await none.release();
+  assert.equal(m, 0, 'nothing to renew without the lock');
+});
+
+test('w7121 enforce: the holder refuses past a live updater, leaves its lock, and the deploy stops', async () => {
+  const dir = scratch();
+  fs.writeFileSync(path.join(dir, 'daemon.json'), JSON.stringify({ updateLock: 'enforce' }));
+  fs.writeFileSync(updateLockFile(dir), JSON.stringify({ pid: process.pid, what: 'the installer', at: new Date().toISOString(), host: os.hostname(), nonce: 'someone-else' }));
+  const said: string[] = [];
+  const why = await hold(dir, 'deploy R', path.join(dir, lockRemote.RELEASE_FILE), 60_000, { say: (l) => said.push(l), pollMs: 20, waitMs: 200 });
+  assert.equal(why, 'refused');
+  assert.match(said.join('\n'), /Not updating:[\s\S]*FFLOCK refused held=false/);
+  assert.equal(JSON.parse(fs.readFileSync(updateLockFile(dir), 'utf8')).nonce, 'someone-else', 'the other updater\'s lock is left alone');
+
+  const lock = await lockRemote.holdLock({ cmd: process.execPath, args: ['-e', 'console.log("Not updating: the installer is updating this daemon"); console.log("FFLOCK refused held=false")'], stdin: '', keepOpen: false, release: async () => undefined }, () => undefined);
+  assert.deepEqual([lock.held, lock.how], [false, 'refused']);
+  assert.throws(() => lockRemote.stopIfRefused(lock), /Not deploying: another update holds this machine's update lock/);
+  assert.doesNotThrow(() => lockRemote.stopIfRefused({ held: false, how: 'warned', release: async () => undefined }), 'warn goes on');
+});
+
+test('w7192 holdLock: each renewal is timed from the start of the one before, so a slow renewal does not push the next', async () => {
+  const starts: number[] = [];
+  const lock = await lockRemote.holdLock(
+    {
+      cmd: process.execPath,
+      args: ['-e', 'console.log("FFLOCK took held=true"); setTimeout(() => {}, 60_000)'],
+      stdin: '',
+      keepOpen: false,
+      release: async () => undefined,
+      // A renewal that takes most of the period (an ssh that hangs to its timeout, scaled down).
+      renew: async () => {
+        starts.push(Date.now());
+        await new Promise((r) => setTimeout(r, 150));
+      },
+    },
+    () => undefined,
+    { renewMs: 200, exitWaitMs: 100 },
+  );
+  await until(() => starts.length >= 5);
+  await lock.release();
+  const gaps = starts.slice(1).map((t, i) => t - starts[i]!).sort((a, b) => a - b);
+  // From the start: about 200 ms apart. From the end (before w7192): about 350 ms.
+  assert.ok(gaps[Math.floor(gaps.length / 2)]! < 290, `median gap between renewal starts ${gaps.join(', ')} ms`);
+});
+
+test('w7192 holdLock: renewing stops once the holder session closes (it let go by itself), before the deploy releases', async () => {
+  let n = 0;
+  const lock = await lockRemote.holdLock(
+    { cmd: process.execPath, args: ['-e', 'console.log("FFLOCK took held=true"); setTimeout(() => {}, 150)'], stdin: '', keepOpen: false, release: async () => undefined, renew: async () => void n++ },
+    () => undefined,
+    { renewMs: 30, exitWaitMs: 100 },
+  );
+  await new Promise((r) => setTimeout(r, 600));
+  const at = n;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(n, at, 'no renewals after the holder session closed');
+  await lock.release();
+});
+
+test('w7192 holdLock: a holder that keeps saying it waits is answered for past answerMs (a silent one is gone past: the test above)', async () => {
+  const said: string[] = [];
+  const chatty = await lockRemote.holdLock(
+    {
+      cmd: process.execPath,
+      args: ['-e', 'let i = 0; const t = setInterval(() => { if (++i < 8) console.log("Update lock (w7121): waiting " + i); else { clearInterval(t); console.log("FFLOCK waited held=true"); setTimeout(() => {}, 60_000); } }, 100)'],
+      stdin: '',
+      keepOpen: false,
+      release: async () => undefined,
+    },
+    (l) => said.push(l),
+    { answerMs: 400, exitWaitMs: 100 },
+  );
+  assert.deepEqual([chatty.held, chatty.how], [true, 'waited'], 'answered after 800 ms of lines with a 400 ms answer wait');
+  assert.match(said.join('\n'), /waiting 7/);
+  await chatty.release();
+});
+
+test('w7198 holdLock: lines restart the answer wait only up to its cap, and empty lines restart nothing', async () => {
+  const forever = (line: string) => ({ cmd: process.execPath, args: ['-e', `setInterval(() => console.log(${JSON.stringify(line)}), 50)`], stdin: '', keepOpen: true, release: async () => undefined });
+  const said: string[] = [];
+  const began = Date.now();
+  const chatty = await lockRemote.holdLock(forever('Update lock (w7121): waiting'), (l) => said.push(l), { answerMs: 200, answerCapMs: 700, exitWaitMs: 100 });
+  const took = Date.now() - began;
+  assert.deepEqual([chatty.held, chatty.how], [false, 'none']);
+  assert.ok(took >= 650, `a holder that prints forever is answered for until the cap (${took} ms)`);
+  assert.match(said.join('\n'), /no answer from the lock's holder in \d+ min, the most the deploy waits/);
+  await chatty.release();
+  const said2: string[] = [];
+  const began2 = Date.now();
+  const blank = await lockRemote.holdLock(forever(''), (l) => said2.push(l), { answerMs: 200, answerCapMs: 5_000, exitWaitMs: 100 });
+  const took2 = Date.now() - began2;
+  assert.deepEqual([blank.held, blank.how], [false, 'none']);
+  assert.ok(took2 < 2_000, `empty lines did not restart the answer wait (${took2} ms)`);
+  assert.match(said2.join('\n'), /no answer and no line from the lock's holder/);
+  await blank.release();
+});

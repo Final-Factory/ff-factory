@@ -961,6 +961,8 @@ export interface VaultContext {
   usageOf?: (fingerprint: string) => PlanUsage | undefined;
   /** Live processes on a token, not counting `exceptSession`'s own. */
   liveOn?: (fingerprint: string, exceptSession?: string) => number;
+  /** w6381: liveOn for one pick, counted in one pass (secrets.ts liveCounter); used before liveOn when set. */
+  liveOnNow?: () => (fingerprint: string, exceptSession?: string) => number;
   /** The system-wide pool limits in effect (config vault.pool), read at each pick. */
   limits?: PoolLimitsOf;
   /** Whether a Claude entry (by fingerprint) is also the dispatcher's credential or the host token, and for whom its reserve is kept (w971). */
@@ -970,6 +972,11 @@ export interface VaultContext {
   payer?: () => string | undefined;
   /** Whose Claude pool a person's work runs on (w1717, poolOwnerOf over AppSettings.pool); unset, their own. */
   poolOf?: (person: string) => string;
+  /**
+   * The credential key ("token:<fingerprint>") the dispatcher's live process runs on (w5891): on a pool ("pool:<login>") its
+   * reserve is kept on the token it is on now. Unset or not running: no reserve.
+   */
+  dispatcherOn?: () => string | undefined;
   /** A run that wanted a vault Claude token and fell back, or an entry that would not open: for the log and system_status. */
   onProblem?: (line: string) => void;
   /** Whether a GitHub token may be handed out (not refused by GitHub, not expired: server/githubTokens.ts, w868). */

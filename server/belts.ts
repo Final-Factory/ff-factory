@@ -13,6 +13,19 @@ export interface BeltTool {
   handler: (args: Record<string, unknown>) => Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }>;
 }
 
+/**
+ * w7007: the tools whose unknown parameters are refused, by name, instead of dropped. The MCP SDK parses a raw shape as a
+ * plain z.object, which strips a key it does not know without a word: ops_worker machine_update was sent machine_config
+ * "enforce" by a portal that did not have it yet and answered "with no setting changed". A strict tool's call with such a
+ * key fails before its handler runs, with "Unrecognized key" and the key's name.
+ */
+export const STRICT_TOOLS: ReadonlySet<string> = new Set(['ops_worker']);
+
+/** The input schema a tool is registered with (the in-process SDK servers and /mcp): its raw shape, or a strict object of it. */
+export const inputSchemaOf = (t: { name: string; schema: z.ZodRawShape }): z.ZodRawShape =>
+  // The SDKs take a whole zod object as well as a raw shape (createSdkMcpServer passes it on to McpServer.registerTool).
+  STRICT_TOOLS.has(t.name) ? (z.object(t.schema).strict() as unknown as z.ZodRawShape) : t.schema;
+
 /** A person's own orchestrator: read-only visibility, plus a few (server/toolManifest.ts lists which). */
 export const PERSONAL_TOOLS: ReadonlySet<string> = new Set(toolsOf('personal'));
 
@@ -31,6 +44,7 @@ export const USER_ASKED_TOOLS: ReadonlySet<string> = new Set([
   'delete_sandbox',
   'request_app_update',
   'set_app_config',
+  'hold_machine',
   'set_ffbox_config',
   'republish_public',
   'add_machine',
@@ -42,6 +56,12 @@ export const USER_ASKED_TOOLS: ReadonlySet<string> = new Set([
   'delete_standing_agent',
   'approve_delegation',
 ]);
+
+/**
+ * w5896: the USER_ASKED_TOOLS that delete or remove something: they run for a request only when its person asked in a
+ * turn of their own, never on an earlier message of theirs quoted later (WorkItem.askedFromRecord).
+ */
+export const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set(['delete_sandbox', 'remove_machine', 'delete_standing_agent']);
 
 export type BeltRole = 'dispatcher' | 'personal' | 'remote' | 'ops';
 
@@ -58,7 +78,7 @@ export const ALWAYS_LOADED: Readonly<Record<'dispatcher' | 'personal', ReadonlyS
  * The tools of a role. `guard` (dispatcher) is asked before a user_asked tool runs, with the work_id it was given;
  * it answers why not, or undefined. Those tools gain an optional work_id for it.
  */
-export function beltFor<T extends BeltTool>(role: BeltRole, all: readonly T[], guard?: (tool: string, workId: string | undefined) => string | undefined): T[] {
+export function beltFor<T extends BeltTool>(role: BeltRole, all: readonly T[], guard?: (tool: string, workId: string | undefined, args?: Record<string, unknown>) => string | undefined): T[] {
   if (role !== 'dispatcher') return all.filter((t) => hasTool(role, t.name));
   // A tool the manifest does not list yet is the dispatcher's alone (toolManifest.test.ts fails until it is listed).
   return all
@@ -69,7 +89,7 @@ export function beltFor<T extends BeltTool>(role: BeltRole, all: readonly T[], g
         ...t,
         schema: 'work_id' in t.schema ? t.schema : { ...t.schema, work_id: z.string().optional().describe('The request (w12) this serves, when a person asked for it through their orchestrator.') },
         handler: async (args: Record<string, unknown>) => {
-          const why = guard(t.name, typeof args.work_id === 'string' ? args.work_id : undefined);
+          const why = guard(t.name, typeof args.work_id === 'string' ? args.work_id : undefined, args);
           if (why) return { content: [{ type: 'text' as const, text: `ERROR: ${why}` }], isError: true };
           return t.handler(args);
         },

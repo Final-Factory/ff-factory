@@ -41,6 +41,9 @@ const HOLDS_SANDBOX = new Set(['starting', 'running', 'waiting_permission', 'idl
 const EDITOR_HELD = new Set(['running', 'starting', 'blocked']);
 /** A grow that failed is tried again after this long, not on every look. */
 export const GROW_RETRY_MS = 30 * 60_000;
+/** w5906: a pending grow's reason is said again when what holds it changes, at most this often (logged; the portal's report less often). */
+export const GROW_NOTE_LOG_MS = 2 * 60_000;
+export const GROW_NOTE_REPORT_MS = 15 * 60_000;
 
 /** What the guard sees of the daemon and asks of it. */
 export interface MachineGuardPorts {
@@ -63,6 +66,22 @@ export interface MachineGuardPorts {
    * wrote from the pool's values and every update carried, then held a Dev Drive at a floor nobody could change.
    */
   poolFloor?(): { warnGB: number; criticalGB: number } | undefined;
+  /**
+   * w5906: why an agent between turns must still hold its sandbox through a grow (a timed run of its own), or undefined
+   * when nothing of it would lose work. A pending check-in is not such a reason (w7656): it outlives the stop. Without
+   * stopIdle every idle agent holds, as before.
+   */
+  idleHold?(sessionId: string): string | undefined;
+  /**
+   * w5906: stop an idle agent's host through the daemon's own stop op (as a pause does), so a grow need not wait for the
+   * portal's idle release; it resumes at its next message as any stopped worker does. Resolves true once its host is gone.
+   */
+  stopIdle?(sessionId: string): Promise<boolean>;
+  /**
+   * w5916: these runners' listeners ended in a grow while a person's hold is on (machine/loadRunners.ts): answers true when
+   * the hold takes them, to start when it lifts; false (or absent) and the guard starts them again at once.
+   */
+  deferRunners?(roots: string[]): boolean;
 }
 
 /**
@@ -97,6 +116,12 @@ export const sameDrive = (a: string, b: string) => {
 };
 const runnerName = (root: string) => flatLower(root).split('/').pop() ?? root;
 
+/** w7269: how runnerRestartScript's answer begins when the runner already runs and it started nothing. */
+export const RUNNER_ALREADY_RUNS = 'not started: its runner already runs';
+
+/** w7269: a start's answer as a log line's verb: "started (how)", or what runnerRestartScript said when it started nothing. */
+export const startedText = (how: string, verb = 'started') => (how.startsWith(RUNNER_ALREADY_RUNS) ? how : `${verb} (${how})`);
+
 /**
  * Start a runner's listener again, as a PowerShell script (w3721): the scheduled task whose action names the runner's
  * folder (LothDesktop starts ffu-lothdesktop-1 and -2 through tasks of those names, run in the person's own session), else
@@ -104,9 +129,14 @@ const runnerName = (root: string) => flatLower(root).split('/').pop() ?? root;
  */
 export function runnerRestartScript(root: string): string {
   const win = root.replace(/\//g, '\\').replace(/\\+$/, '');
-  if (!/^[a-z]:\\/i.test(win) || /['\r\n]/.test(win)) throw new Error(`${root} is not a runner folder to start`);
+  // a whitelist, not a quote check (w6163's review): PowerShell ends a single-quoted string at U+2018..U+201B as well as at '
+  if (!/^[a-z]:\\[A-Za-z0-9 _.\\-]+$/i.test(win)) throw new Error(`${root} is not a runner folder to start`);
   return [
     `$root = '${win}'`,
+    // w7269: never a second listener beside one that runs (it may be running a job): a Runner.Listener or Runner.Worker
+    // whose program is inside the folder ends the script here, started nothing, and says so (RUNNER_ALREADY_RUNS)
+    `$busy = @(Get-Process -Name Runner.Listener,Runner.Worker -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root + '\\', [StringComparison]::OrdinalIgnoreCase) })`,
+    `if ($busy.Count) { [Console]::Out.Write("${RUNNER_ALREADY_RUNS} (pid $(($busy | ForEach-Object { $_.Id }) -join ', ')), not started again (w7269)"); exit 0 }`,
     `$re = [regex]::Escape($root) + '(?![\\w.-])'`,
     `$t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re } | Select-Object -First 1`,
     `if ($t) { Start-ScheduledTask -InputObject $t; [Console]::Out.Write("scheduled task $($t.TaskName)") }`,
@@ -124,8 +154,11 @@ export class MachineGuard {
   private readonly ports: MachineGuardPorts;
   /** The Dev Drive's maximum being grown to (w1918): new agents and editors wait meanwhile. */
   private growing?: number;
-  /** The last grow that waited or failed, said once each (the portal hears it), and when a failed one is tried again. */
-  private growNote?: string;
+  /**
+   * The last grow that waited or failed: said at once for each wanted size and outcome, and again (rate-limited, w5906)
+   * when what holds it changes, so the line never names agents that left long ago. And when a failed one is tried again.
+   */
+  private growNote?: { key: string; text: string; loggedAt: number; reportedAt: number; reported: string };
   private growRetryAt = 0;
   /** The config the monitor judges by: a grow raises its devDriveMaxGB, so the VHDX's room is the new maximum's (w1947). */
   private readonly cfg: Config;
@@ -170,7 +203,7 @@ export class MachineGuard {
   }
 
   /** Why a new agent or editor in a sandbox must wait (the drive is gone or growing, disk space is low), or undefined. */
-  blockReason(kind: 'editor' | 'agent', o: { diskCleanup?: boolean } = {}): string | undefined {
+  blockReason(kind: 'editor' | 'agent', o: { diskCleanup?: boolean; commit?: string } = {}): string | undefined {
     if (this.growing) return `the Dev Drive is being grown to ${this.growing} GB (detached for a minute or two, w1918); try again in a few minutes`;
     return this.monitor.blockReason(kind, o);
   }
@@ -198,27 +231,48 @@ export class MachineGuard {
 
   /**
    * Grow the Dev Drive to its wanted maximum through ffsb-helper-grow (w1918, lothsahn: "having the daemon drop and recreate
-   * the drive when the setting changes and there's no active workers also seems fine"): only when no agent and no editor is
-   * in a sandbox and the drive is there; new ones wait (blockReason) until it is back. Until then it is pending, and says why
-   * once. ReFS cannot shrink, so a smaller maximum is not done here: making the drive again is a reinstall.
+   * the drive when the setting changes and there's no active workers also seems fine"): only when nothing in a sandbox
+   * would lose work and the drive is there; new ones wait (blockReason) until it is back. An agent mid-turn, waiting on a
+   * permission, mid-tool or with a timed run, or an editor up, holds it. An agent between turns with none of those does
+   * not (w5906, lothsahn: "An agent host pid was blocking the grow"), nor does its pending check-in or blocked_on wait
+   * (w7656): once nothing else holds the grow, its host is stopped through the daemon's stop op and the grow runs in the
+   * same look; the check-in is the portal's and resumes it afterwards. Until then it is pending, and says
+   * why, again whenever that changes. ReFS cannot shrink, so a smaller maximum is not done here: making the drive again is a
+   * reinstall.
    */
   private async growIfIdle() {
     const p = this.pendingGrow();
     if (!p) return void (this.growNote = undefined);
     const now = this.fx.now?.() ?? Date.now();
-    // Once per wanted size and outcome, not at every change of who is in the sandboxes.
+    // At once for each wanted size and outcome; again when the reason changes, rate-limited (w5906: the one line named
+    // slot2 and slot5 long after they had cleared).
     const say = (title: string, text: string) => {
       const key = `${title} ${p.wantGB}`;
-      if (this.growNote === key) return;
-      this.growNote = key;
-      this.ports.log(`host guard: ${text}`);
-      this.ports.report(title, text);
+      const n = this.growNote;
+      if (n?.key !== key) {
+        this.ports.log(`host guard: ${text}`);
+        this.ports.report(title, text);
+        this.growNote = { key, text, loggedAt: now, reportedAt: now, reported: text };
+        return;
+      }
+      if (n.text !== text && now - n.loggedAt >= GROW_NOTE_LOG_MS) {
+        this.ports.log(`host guard: ${text}`);
+        Object.assign(n, { text, loggedAt: now });
+      }
+      if (n.reported !== text && now - n.reportedAt >= GROW_NOTE_REPORT_MS) {
+        this.ports.report(title, text);
+        Object.assign(n, { reported: text, reportedAt: now });
+      }
     };
-    const agents = this.ports.sessions().filter((s) => s.sandboxId && HOLDS_SANDBOX.has(s.status));
+    const sessions = this.ports.sessions().filter((s) => s.sandboxId && HOLDS_SANDBOX.has(s.status));
+    // An agent between turns that nothing of its own keeps (w5906); without the daemon's stop, every agent holds.
+    const holdOf = (s: SessionInfo) => (s.status !== 'idle' ? s.status : s.activeTool ? `mid-tool, ${s.activeTool.name}` : this.ports.idleHold?.(s.id));
+    const idle = this.ports.stopIdle ? sessions.filter((s) => !holdOf(s)) : [];
+    const agents = sessions.filter((s) => !idle.includes(s));
     const editors = this.ports.sandboxes().filter((s) => EDITOR_HELD.has(s.unity.state));
     if (agents.length || editors.length) {
-      const what = [agents.length ? `${agents.length} agent(s) (${agents.map((s) => s.sandboxId).join(', ')})` : '', editors.length ? `${editors.length} editor(s) (${editors.map((s) => s.id).join(', ')})` : ''].filter(Boolean).join(' and ');
-      return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once no agent or editor is in a sandbox; ${what} there now`);
+      const what = [agents.length ? `${agents.length} agent(s) (${agents.map((s) => `${s.sandboxId}: ${holdOf(s) ?? s.status}`).join(', ')})` : '', editors.length ? `${editors.length} editor(s) (${editors.map((s) => s.id).join(', ')})` : ''].filter(Boolean).join(' and ');
+      return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once no agent that would lose work and no editor is in a sandbox; ${what} there now`);
     }
     if (this.monitor.status.sandboxRoot !== 'ok' || now < this.growRetryAt) return;
     // w3721: the grow detaches the drive, which ends every process run from it, CI runners' listeners included (LothDesktop's
@@ -228,6 +282,16 @@ export class MachineGuard {
     const onDrive = runners.filter((r) => sameDrive(r.root, this.cfg.sandboxRoot));
     const jobs = onDrive.filter((r) => r.busy);
     if (jobs.length) return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once no CI job runs on a runner on the drive; ${jobs.length} runner(s) (${jobs.map((r) => runnerName(r.root)).join(', ')}) run one now`);
+    // w5906: only now, with nothing else in the way, are the idle agents' hosts stopped; one still up waits for the next look.
+    if (idle.length) {
+      this.ports.log(`host guard: stopping ${idle.length} idle agent(s) (${idle.map((s) => `${s.id.slice(0, 8)} in ${s.sandboxId}`).join(', ')}) for the Dev Drive grow; each resumes at its next message`);
+      const gone = await Promise.all(idle.map((s) => this.ports.stopIdle!(s.id).catch(() => false)));
+      const up = idle.filter((_, i) => !gone[i]);
+      if (up.length) return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once the idle agent(s) it stopped have ended; ${up.length} (${up.map((s) => s.sandboxId).join(', ')}) still up`);
+      // One that started a turn meanwhile holds it again.
+      const back = this.ports.sessions().filter((s) => s.sandboxId && HOLDS_SANDBOX.has(s.status) && !idle.some((x) => x.id === s.id));
+      if (back.length) return;
+    }
     this.growing = p.wantGB;
     this.ports.log(`host guard: growing the Dev Drive from ${p.maxGB} to ${p.wantGB} GB (ffsb-helper-grow); new agents and editors wait`);
     try {
@@ -254,12 +318,20 @@ export class MachineGuard {
   private async restartRunners(roots: string[]) {
     const up = new Set(((await this.fx.runners?.().catch(() => [])) ?? []).map((r) => flatLower(r.root)));
     const gone = roots.filter((r) => !up.has(flatLower(r)));
-    if (!gone.length || !this.fx.restartRunner) return;
+    if (!gone.length) return;
+    // w5916: a held machine's runners stay off: the hold starts them when it lifts.
+    if (this.ports.deferRunners?.(gone)) {
+      const text = `the grow ended ${gone.length} CI runner listener(s) on the drive (${gone.map(runnerName).join(', ')}); this machine is held, so they start again when the hold lifts`;
+      this.ports.log(`host guard: ${text}`);
+      this.ports.report('Dev Drive: CI runners wait for the hold', text);
+      return;
+    }
+    if (!this.fx.restartRunner) return;
     const lines: string[] = [];
     let failed = 0;
     for (const root of gone) {
       try {
-        lines.push(`${runnerName(root)}: started again (${await this.fx.restartRunner(root)})`);
+        lines.push(`${runnerName(root)}: ${startedText(await this.fx.restartRunner(root), 'started again')}`);
       } catch (e) {
         failed++;
         lines.push(`${runnerName(root)}: could not start it again (${(e as Error).message.slice(0, 200)})`);

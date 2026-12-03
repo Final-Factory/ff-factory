@@ -1,14 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 type PlatformPath = typeof path.posix;
-import { evidenceGated, evidencePython, evidenceVerdict, fetchHudData, findPrEvidence, portalPrEvidence, type GitRun } from '../machine/evidenceGate.ts';
+import { evidenceGated, installPythonShim, repointPythonShim, repointPythonShims, trustedGh, useDaemonGh, evidencePython, evidenceVerdict, fetchHudData, findPrEvidence, portalPrEvidence, type GitRun } from '../machine/evidenceGate.ts';
 import { prMain, type PrDeps, type Ran } from '../machine/prFlow.ts';
 import { ghMerge } from './blockerWatch.ts';
 import { checkShell, type EvidenceResolver } from './guard.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * w3088: no merge path skips the game repo's Evidence check. #3180 (w3080, the rejoin census fix) merged on green CI with its
@@ -229,9 +230,9 @@ test('w3088: findPrEvidence picks the newest copy by plugin.json version (sort -
  * #3187 and ffu #237 (2026-11-04, workers on BEAST) were refused on green with "no pr_evidence.py found". The portal now
  * keeps its own checkout of final-factory-agents (portalPrEvidence) and runs the script from it.
  */
-test('w3110: the merge-on-green pilot on the portal runs pr_evidence.py from its own checkout: refuses a FAIL, merges a PASS', async () => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'w3110-data-'));
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'w3110-home-'));
+test('w3110: the merge-on-green pilot on the portal runs pr_evidence.py from its own checkout: refuses a FAIL, merges a PASS', async (t) => {
+  const dataDir = tmpDir('w3110-data-', t);
+  const home = tmpDir('w3110-home-', t);
   const co = path.join(dataDir, 'tools', 'final-factory-agents');
   const script = path.join(co, 'plugins', 'ff-agents', 'skills', 'evidence-gate', 'pr_evidence.py');
   // The bug: the portal's own environment finds no script.
@@ -295,6 +296,7 @@ test("w3190: the portal's merge-on-green hands pr_evidence.py the game repo's HU
   let pinsRead = '';
   let base = 'master';
   let api = { code: 0, stdout: PINS, stderr: '' };
+  const hudDirs: string[] = [];
   const run = async (cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
     calls.push([cmd, ...args]);
     if (cmd === 'gh' && args.includes('baseRefName')) return { code: 0, stdout: JSON.stringify({ baseRefName: base }), stderr: '' } as never;
@@ -304,12 +306,14 @@ test("w3190: the portal's merge-on-green hands pr_evidence.py the game repo's HU
     const dir = opts?.env?.FF_HUD_DATA;
     if (!dir || !fs.existsSync(path.join(dir, 'hud-pins.json'))) return { code: 1, stdout: '', stderr: W2998 } as never;
     pinsRead = fs.readFileSync(path.join(dir, 'hud-pins.json'), 'utf8');
+    hudDirs.push(dir);
     return { code: 0, stdout: PASS, stderr: '' } as never;
   };
 
   // #3229 (w3156, the Power Distributor window): checked with master's pins, then merged.
   await ghMerge('Final-Factory/FinalFactory#3229', SHA, run, () => 'pe.py');
   assert.equal(pinsRead, PINS, "the script read the base branch's hud-pins.json");
+  assert.deepEqual(hudDirs.filter((d) => fs.existsSync(d)), [], 'w6476: the fetched pins folder is gone once the script ran');
   assert.ok(calls.some((c) => c.join(' ') === `gh api -H Accept: application/vnd.github.raw+json repos/Final-Factory/FinalFactory/contents/scripts/nightly/ui_layout/hud-pins.json?ref=master`));
   assert.deepEqual(calls.at(-1), ['gh', 'pr', 'merge', '3229', '-R', 'Final-Factory/FinalFactory', '--merge', '--match-head-commit', SHA]);
 
@@ -410,4 +414,116 @@ test('w4926: other refusals never update the plugin', () => {
   d.updatePlugin = () => { updates++; return undefined; };
   assert.equal(prMain(['merge', '--pr', '3180'], d), 1);
   assert.equal(updates, 0);
+});
+
+test('w5836: a python shim runs python3 where a macOS or Linux machine has only python3, and nowhere else', { skip: process.platform === 'win32' && 'POSIX shim' }, (t) => {
+  const dir = tmpDir('pyshim-', t);
+  const bin = path.join(dir, 'bin');
+  const usr = path.join(dir, 'usr');
+  fs.mkdirSync(usr);
+  const exe = (name: string, body: string) => {
+    fs.writeFileSync(path.join(usr, name), `#!/bin/sh\n${body}\n`);
+    fs.chmodSync(path.join(usr, name), 0o755);
+  };
+  exe('python3', 'echo "py3 $*"');
+  const PATH = `${bin}:${usr}:/usr/bin:/bin`;
+  // /usr/bin may hold a real python on the test machine: look only at bin and usr.
+  const only = (p: string) => p.startsWith(usr) && fs.existsSync(p);
+  assert.equal(installPythonShim(bin, `${bin}:${usr}`, 'linux', only), 'written');
+  const r = spawnSync('python', ['pr_evidence.py', '--pr', '7'], { env: { PATH }, encoding: 'utf8' });
+  assert.equal(r.stdout.trim(), 'py3 pr_evidence.py --pr 7', r.stderr);
+  assert.equal(installPythonShim(bin, `${bin}:${usr}`, 'win32', only), 'none');
+  exe('python', 'echo real');
+  assert.equal(installPythonShim(bin, `${bin}:${usr}`, 'linux', only), 'removed');
+  assert.ok(!fs.existsSync(path.join(bin, 'python')));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w7004 step 4: trustedGh is the daemon\'s pinned gh once the daemon names it, and PATH\'s otherwise', () => {
+  const before = trustedGh('V:\\nowhere', 'V:\\nowhere\\daemon');
+  try {
+    useDaemonGh('V:\\ffw\\tools\\gh\\bin\\gh.exe');
+    assert.equal(trustedGh(), 'V:\\ffw\\tools\\gh\\bin\\gh.exe');
+    assert.equal(trustedGh('V:\\nowhere', 'V:\\nowhere\\daemon'), 'V:\\ffw\\tools\\gh\\bin\\gh.exe');
+  } finally {
+    useDaemonGh(undefined);
+  }
+  assert.equal(trustedGh('V:\\nowhere', 'V:\\nowhere\\daemon'), before, 'unset again: PATH as before');
+});
+
+test('w7004 step 6d: a late hit points our python shim at the pinned python, never removes it, even when the pinned folder has its own python', () => {
+  const bin = path.join(tmpDir('ffpyrepoint-'), 'shims');
+  {
+    const usr = '/usr/bin';
+    const pinned = '/ffw/daemon/agent-python-3.13.17/bin';
+    let runs = new Set([`${usr}/python3`]);
+    const can = (p: string) => runs.has(p);
+    const shim = path.join(bin, 'python');
+    const read = () => fs.readFileSync(shim, 'utf8');
+    assert.equal(installPythonShim(bin, `${bin}:${usr}`, 'linux', can), 'written', 'at start: python3 only');
+    assert.match(read(), /exec "\/usr\/bin\/python3"/);
+    // The pinned folder has python and python3 (uv's builds do): the start-time rule would remove the shim; this keeps it.
+    runs = new Set([`${usr}/python3`, `${pinned}/python3`, `${pinned}/python`]);
+    assert.equal(installPythonShim(bin, `${pinned}:${usr}`, 'linux', can), 'removed', 'what a rewrite with the start-time rule did');
+    assert.equal(installPythonShim(bin, `${bin}:${usr}`, 'linux', (p) => p === `${usr}/python3`), 'written');
+    assert.equal(repointPythonShim(bin, pinned, 'linux', can), 'written');
+    assert.ok(fs.existsSync(shim), 'the shim stays: agents started before the hit have no pinned folder on PATH');
+    assert.ok(read().includes(`exec "${pinned}/python3"`), read());
+    // Only a plain python in the pinned folder: the shim runs it.
+    runs = new Set([`${pinned}/python`]);
+    assert.equal(repointPythonShim(bin, pinned, 'linux', can), 'written');
+    assert.ok(read().includes(`exec "${pinned}/python"`), read());
+    // Nothing runnable there, a shim that is not ours, no shim, or Windows: left as it is.
+    runs = new Set();
+    assert.equal(repointPythonShim(bin, pinned, 'linux', can), 'none');
+    assert.ok(read().includes(`exec "${pinned}/python"`));
+    runs = new Set([`${pinned}/python3`]);
+    assert.equal(repointPythonShim(bin, pinned, 'win32', can), 'none');
+    fs.writeFileSync(shim, '#!/bin/sh\nexec /opt/mine/python "$@"\n');
+    assert.equal(repointPythonShim(bin, pinned, 'linux', can), 'none');
+    assert.match(read(), /opt\/mine/, 'a person\'s own python is never touched');
+    fs.rmSync(shim);
+    assert.equal(repointPythonShim(bin, pinned, 'linux', can), 'none');
+    assert.ok(!fs.existsSync(shim), 'no shim was written at start (the computer has python): none now');
+  }
+  // One folder that fails is logged, and the folders after it are still pointed.
+  const done: string[] = [];
+  const logs: string[] = [];
+  repointPythonShims(['a', 'b', 'c'], '/p', (l) => logs.push(l), (b) => {
+    if (b === 'b') throw new Error('EACCES');
+    done.push(b);
+  });
+  assert.deepEqual(done, ['a', 'c']);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /shim in b .*EACCES/);
+});
+
+test('w7004 step 6e: a shim write after the pinned python is placed (the retry of a failed start write) points the shim at it and never removes it', () => {
+  const bin = path.join(tmpDir('ffpyretry-'), 'shims');
+  const usr = '/usr/bin';
+  const pinned = '/ffw/daemon/agent-python-3.13.17/bin';
+  let runs = new Set([`${usr}/python3`, `${pinned}/python3`, `${pinned}/python`]);
+  const can = (p: string) => runs.has(p);
+  const shim = path.join(bin, 'python');
+  const read = () => fs.readFileSync(shim, 'utf8');
+  // A python3-only computer, the pinned python placed with a python of its own: wanted, and it runs the pinned python3.
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'written');
+  assert.ok(read().includes(`exec "${pinned}/python3"`), read());
+  assert.match(read(), /pinned python once placed \(w7004\)/, 'the comment says what it runs');
+  // Written again (the retry each minute): still there, still the pinned one. Before, the pinned folder's python on the
+  // PATH it was given removed it.
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'written');
+  assert.ok(read().includes(`exec "${pinned}/python3"`));
+  // No pinned python yet: the computer's python3.
+  assert.equal(installPythonShim(bin, usr, 'linux', can, undefined), 'written');
+  assert.match(read(), /exec "\/usr\/bin\/python3"/);
+  // Pinned folder with nothing runnable: the computer's python3.
+  runs = new Set([`${usr}/python3`]);
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'written');
+  assert.match(read(), /exec "\/usr\/bin\/python3"/);
+  // The computer gets a python of its own: removed, as before (the pinned folder comes before it on new agents' PATH).
+  runs = new Set([`${usr}/python3`, `${usr}/python`, `${pinned}/python3`]);
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'removed');
+  assert.ok(!fs.existsSync(shim));
+  assert.equal(installPythonShim(bin, usr, 'win32', can, pinned), 'none');
 });

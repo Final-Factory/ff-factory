@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
-import { answerMessage, answersText, cardMedia, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, plainQuestion } from '../../../shared/questionCard';
+import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
 import { FLAG_LABEL, type AppState, type WorkDigest, type WorkItem } from '../../../shared/types';
-import { holdsWorker, intakeRecommendation, ownerAnswersFor, waitAge, waitOrder, type AskItem, type WaitingItem } from '../../../shared/waiting';
+import { holdsWorker, intakeRecommendation, ownerAnswersFor, receiptFor, waitAge, waitOrder, type AskItem, type WaitingItem } from '../../../shared/waiting';
 import { APPROVE_LABEL, DECLINE_LABEL, FILE_HANDUPS_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
 import { digestCaption, digestHeading, digestMissing, digestRows } from '../../../shared/intakeDigest';
 import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
 import { api } from '../api';
-import { sessionRoute } from '../attention';
+import { promptFrom, sessionRoute, useOnYou } from '../attention';
 import { handUpCardOf } from '../../../shared/workState';
 import { attempt, focusWait, sessionsByIds, toast, useStore } from '../store';
 import { fmtClock, fmtRelative, href, navigate } from '../util';
@@ -15,6 +15,7 @@ import { LocalImages, Markdown } from './Markdown';
 import { DetailLine, Previews, QuestionCard, type CardSummary } from './QuestionCard';
 import { PermissionCard } from './Transcript';
 import { Icon } from './ui';
+import { OnYouCard, countLine } from './WaitingPanel';
 import { currentProduct } from '../brand';
 
 const AGE_TONE = { fresh: 'grey', old: 'amber', stale: 'red' } as const;
@@ -26,27 +27,36 @@ const AGE_TONE = { fresh: 'grey', old: 'amber', stale: 'red' } as const;
  * clear it: Approve, Decline with a reason, Answer (sent to the viewer's own orchestrator, the way they would say it),
  * or Open. The same endpoints the Intake tab and the orchestrator chat use; nothing new is allowed here.
  */
-export function WaitingTab({ app, items, asks = [], now }: { app: AppState; items: WaitingItem[]; asks?: AskItem[]; now: number }) {
-  const mine = items.filter((i) => i.mine);
+export function WaitingTab({ app, now }: { app: AppState; now: number }) {
+  // w6825: the list and order every count of what waits on the viewer reads (shared/waiting.ts onYou): this section, the
+  // orchestrator page's panel, the sidebar, the bell and the browser title show the same items in the same order.
+  const { list } = useOnYou();
+  const items = list.queue;
+  const asks = list.items.filter((i) => i.kind === 'ask');
+  const byId = new Map(app.sessions.map((s) => [s.id, s]));
   // w4238: another owner's waiting questions an owner may answer for them, by the owner(s) they wait on ("Waiting on Ben").
   const forOwner = (i: WaitingItem) => (i.mine ? undefined : ownerAnswersFor(i.w, i.live, app.me, app.owners));
-  const owned = items.filter((i) => !!forOwner(i));
+  const owned = list.others.filter((i) => !!forOwner(i));
   // w4352: handed-up follow-ups an orchestrator has yet to file are its backlog, not a wait on a person.
-  const backlog = items.filter((i) => !i.mine && !forOwner(i) && !!i.live.backlog);
-  const others = items.filter((i) => !i.mine && !forOwner(i) && !i.live.backlog);
+  const backlog = list.others.filter((i) => !forOwner(i) && !!i.live.backlog);
+  const others = list.others.filter((i) => !forOwner(i) && !i.live.backlog);
+  const mine = list.items.filter((i) => i.kind === 'wait');
   const ownerGroups = [...new Set(owned.map((i) => forOwner(i)!.join(' and ')))].map((who) => ({ who, items: owned.filter((i) => forOwner(i)!.join(' and ') === who) }));
-  // w2856: the questions that hold up a worker first (one answer and it goes on), then the rest, oldest first within each.
-  // The viewer's own orchestrator's open questions (w1868) sit among their own requests' cards.
+  // w2856: what holds up an agent or a worker first (one answer and it goes on), then the rest, oldest first within each.
   const holds = (w: AskItem['w']) => holdsWorker(w, app.sessions);
-  const ownCards = waitOrder([
-    ...mine.map((i) => ({ at: i.since, holds: holds(i.w), key: `w:${i.w.id}`, el: <WaitCard key={`w:${i.w.id}`} app={app} item={i} now={now} holds={holds(i.w)} /> })),
-    ...asks.map((a) => ({ at: a.a.at, holds: holds(a.w), key: `a:${a.sessionId}:${a.a.seq}`, el: <AskWaitCard key={`a:${a.sessionId}:${a.a.seq}`} app={app} item={a} now={now} holds={holds(a.w)} /> })),
-  ]);
+  const ownCards = list.items.map((it) => {
+    if (it.kind !== 'permission') return { holds: it.holds, key: it.key, el: <OnYouCard key={it.key} app={app} it={it} now={now} /> };
+    const s = byId.get(it.sessionId);
+    const p = s?.pendingPermissions.find((x) => x.requestId === it.requestId);
+    const el = s && p ? <PermissionCard key={it.key} sessionId={s.id} requestId={p.requestId} toolName={p.toolName} input={p.input} {...(p.reason ? { reason: p.reason } : {})} pending who={promptFrom(s, app)} /> : null;
+    return { holds: true, key: it.key, el };
+  });
   const ownerCards = ownerGroups.map((g) => ({ who: g.who, cards: waitOrder(g.items.map((i) => ({ at: i.since, holds: holds(i.w), key: `o:${i.w.id}`, el: <WaitCard key={`o:${i.w.id}`} app={app} item={i} now={now} holds={holds(i.w)} forOwner={forOwner(i)} /> }))) }));
   const otherCards = waitOrder(others.map((i) => ({ at: i.since, holds: holds(i.w), key: i.w.id, el: <WaitCard key={i.w.id} app={app} item={i} now={now} holds={holds(i.w)} /> })));
   const backlogCards = waitOrder(backlog.map((i) => ({ at: i.since, holds: false, key: `b:${i.w.id}`, el: <WaitCard key={`b:${i.w.id}`} app={app} item={i} now={now} holds={false} /> })));
   const holding = ownCards.filter((c) => c.holds).length;
-  const onYou = mine.length + asks.length;
+  const onYou = list.items.length;
+  const prompts = list.items.filter((i) => i.kind === 'permission' || i.kind === 'delegation');
   // A "Needs you" item names the request it is about (w1356): put its card at the top, with its buttons in view, and flash it.
   const focusId = useStore((s) => s.focusWaitId);
   const root = useRef<HTMLDivElement>(null);
@@ -63,8 +73,8 @@ export function WaitingTab({ app, items, asks = [], now }: { app: AppState; item
   return (
     <div className="sa-scroll waiting-tab" data-testid="waiting-tab" ref={root}>
       <p className="dim small ledger-none" data-testid="waiting-summary">
-        {items.length || asks.length
-          ? `${items.length} ${items.length === 1 ? 'request waits' : 'requests wait'} on input: ${mine.length} on you, ${owned.length ? `${owned.length} on another owner that you may answer, ` : ''}${others.length} on someone else${backlog.length ? `, ${backlog.length} in an orchestrator's backlog` : ''}.${asks.length ? ` Your orchestrator asks you ${asks.length} more question${asks.length > 1 ? 's' : ''}.` : ''} ${holding ? `First the ${holding === 1 ? 'one' : holding} that ${holding === 1 ? 'holds' : 'hold'} up a worker, then the rest; oldest first.` : 'The oldest waits first.'}`
+        {items.length || onYou
+          ? `${prompts.length ? `${countLine(prompts)} ${prompts.length === 1 ? 'waits' : 'wait'} on you. ` : ''}${items.length} ${items.length === 1 ? 'request waits' : 'requests wait'} on input: ${mine.length} on you, ${owned.length ? `${owned.length} on another owner that you may answer, ` : ''}${others.length} on someone else${backlog.length ? `, ${backlog.length} in an orchestrator's backlog` : ''}.${asks.length ? ` Your orchestrator asks you ${asks.length} more question${asks.length > 1 ? 's' : ''}.` : ''} ${holding ? `First the ${holding === 1 ? 'one' : holding} that ${holding === 1 ? 'holds' : 'hold'} up a worker, then the rest; oldest first.` : 'The oldest waits first.'}`
           : 'Nothing waits on input.'}
       </p>
       <h3 className="intake-h">Waiting on you · {onYou}</h3>
@@ -365,9 +375,20 @@ function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: 
   );
 }
 
-function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[] }) {
+export function WaitCard(props: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[]; promptsOnTop?: boolean; part?: CardPart }) {
+  // w6925 (lothsahn: "Do one option per card, for all my cards please"): a wait of several questions is a card per question,
+  // each with its own buttons; one given its part (the Waiting on you list splits them itself, shared/waiting.ts onYou) is one.
+  const parts = props.part || props.item.ask === 'approve' || handUpCardOf(props.item.w) ? [] : cardParts(props.item.w);
+  if (parts.length) return <>{parts.map((part) => <OneWaitCard key={part.index} {...props} part={part} />)}</>;
+  return <OneWaitCard {...props} />;
+}
+
+function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[]; promptsOnTop?: boolean; part?: CardPart }) {
   const { w, ask, mine } = item;
-  const [sent, setSent] = useState(false);
+  const cardId = partCardId(w.id, part);
+  // w6825: kept in the store, so the panel's card keeps its "Sent" line when the panel gives way to another page and comes
+  // back; only for the wait it answered (receiptFor), so a later question on the same request gets its buttons.
+  const sent = useStore((s) => !!receiptFor(s.answered, cardId, item.since));
   const workers = sessionsByIds(app.sessions, w.sessionIds);
   // A worker of it streams its Live view (w1430): the wait is often "drag the knobs", so the card opens it in one click.
   const live = app.config.live?.enabled ? app.live?.find((v) => v.state !== 'stopped' && w.sessionIds.includes(v.sessionId)) : undefined;
@@ -383,8 +404,11 @@ function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: Wa
   const cq = cardQuestions(w);
   // A wait with no question of its own (a worker's permission, a report that ends asking): the summary's question.
   const question = cq.asks.length ? '' : cq.text || sum.question || plainQuestion(item.text);
-  // A free-text list of decisions is asked one at a time, each answered in words.
-  const asks = cq.asks.length ? cq.asks : (legacySteps(question) ?? []);
+  // w6925: one question's own card asks that question alone. A free-text list of decisions is asked one at a time, each
+  // answered in words (its parts have no record to be answered one by one).
+  const own = part ? cq.asks[cq.index.indexOf(part.index)] : undefined;
+  const asks = own ? [own] : cq.asks.length ? cq.asks : (legacySteps(question) ?? []);
+  const first = !part || cq.index[0] === part.index;
   // w4238: or another owner's question, answered for them (shared/waiting.ts ownerAnswersFor gave `forOwner`).
   const answerable = (mine || !!forOwner?.length) && (ask === 'answer' || (ask === 'check' && !!r && !r.answered));
   const whom = forOwner?.join(' and ');
@@ -394,15 +418,16 @@ function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: Wa
     if (!app.orchestratorId) return false;
     const words = answersText(asks, answers);
     const left = asks.length > 1 && answers.length < asks.length ? asks.map((_, i) => i + 1).slice(answers.length) : [];
-    const message = whom ? ownerAnswerMessage(w, words, forOwner!, left) : answerMessage(w, words);
+    const message = whom ? ownerAnswerMessage(w, words, forOwner!, left, own ? part : undefined) : answerMessage(w, words, own ? part : undefined);
     const ok = await attempt(api.sendMessage(app.orchestratorId, message, undefined, files));
     if (ok === undefined) return false;
     toast(whom ? `Sent to your orchestrator: it records your answer on ${w.id} for ${whom}, who is told.` : `Sent to your orchestrator: it records the answer on ${w.id}.`);
-    setSent(true);
     return true;
   };
   const permissions =
     ask === 'check' &&
+    !promptsOnTop &&
+    first &&
     workers.flatMap((x) =>
       x.pendingPermissions.map((p) => (
         <div key={p.requestId}>
@@ -417,7 +442,7 @@ function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: Wa
     </button>
   );
   const done = sent ? (
-    <p className="small tone-green" data-testid={`wait-sent-${w.id}`}>
+    <p className="small tone-green" data-testid={`wait-sent-${w.id}${part && !first ? `-q${part.index + 1}` : ''}`}>
       {whom ? `Sent to your orchestrator as your answer for ${whom}. The card goes when it has recorded it.` : 'Sent to your orchestrator. The card goes when it has recorded the answer.'}
     </p>
   ) : r?.answered ? (
@@ -427,10 +452,11 @@ function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: Wa
   ) : undefined;
   return (
     <QuestionCard
-      id={`wait.${w.id}`}
-      testId={`wait-${w.id}`}
+      id={cardId}
+      testId={partTestId(w.id, part, first)}
       title={w.title}
       asks={asks}
+      {...(own && part ? { part } : {})}
       question={question}
       previews={r && !r.answered ? r.previews : []}
       {...(r?.worker ? { mediaSession: r.worker } : {})}
@@ -445,6 +471,7 @@ function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: Wa
       details={details}
       summary={summary}
       holds={!!holds}
+      subject
     />
   );
 }
@@ -454,15 +481,17 @@ function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: Wa
  * clips, and what follows. A click answers it exactly as the click in the chat does (POST /api/sessions/<id>/answer: the
  * person's own message, the question quoted); typed words go as a reply to it. The card goes once the server sees the answer.
  */
-function AskWaitCard({ app, item, now, holds }: { app: AppState; item: AskItem; now: number; holds?: boolean }) {
+export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: AskItem; now: number; holds?: boolean }) {
   const { a, w, sessionId } = item;
-  const [sent, setSent] = useState(false);
+  const sent = useStore((s) => !!s.answered[`ask.${sessionId}.${a.seq}`]);
   const me = app.me?.displayName ?? 'you';
   const summary: CardSummary = {
-    what: w ? whatOf(w) : 'A question from your orchestrator, in your chat with it.',
+    // w7369: the orchestrator's own line on what it is and why it asks now, else the request's.
+    what: a.ask.about ?? (w ? whatOf(w) : 'A question from your orchestrator, in your chat with it.'),
     meta: (
       <span className={waitAge(a.at, now) === 'fresh' ? '' : `tone-${AGE_TONE[waitAge(a.at, now)]}`}>
         {me} must act · waiting {waitedFor(a.at, now)} · asked by your orchestrator{a.request ? ` about ${a.request}` : ''}
+        {item.closedRequest && w ? ` (${w.status === 'stalled' ? 'stalled' : 'closed'} since; the question still waits)` : ''}
       </span>
     ),
     after: a.after ?? 'Your orchestrator carries on with your answer, as if you had clicked it in your chat.',
@@ -472,7 +501,6 @@ function AskWaitCard({ app, item, now, holds }: { app: AppState; item: AskItem; 
     const ok = i >= 0 ? await attempt(api.answer(sessionId, a.seq, i, files)) : await attempt(api.sendMessage(sessionId, text, undefined, files, a.seq));
     if (ok === undefined) return false;
     toast('Sent to your orchestrator as your answer.');
-    setSent(true);
     return true;
   };
   const details = (
@@ -507,6 +535,7 @@ function AskWaitCard({ app, item, now, holds }: { app: AppState; item: AskItem; 
       details={details}
       summary={summary}
       holds={!!holds}
+      subject
     />
   );
 }

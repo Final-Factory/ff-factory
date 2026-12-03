@@ -1,24 +1,42 @@
+import './testLocalRemotes.ts'; // w6099: these checkouts' origins are bare repositories in a temp folder
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, realFfuSlotDeps, slotBin, slotCheckout, slotTarget, takeSlot, releaseSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { spawn, spawnSync } from 'node:child_process';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
+import type { ProcPlace } from './procPlaces.ts';
+import { busySlotsOf } from '../machine/ffuBusyRetry.ts';
+import { FfuSlotAutoSweep } from '../machine/ffuSlotAutoSweep.ts';
 
 /**
  * w3764: ffu slots, per-machine ffu worktrees with warm cargo targets (machine/ffuSlots.ts), and the clean-up rule for their
  * targets (server/installLeftovers.ts, ffu-slot-target). The leases run real git against a local "origin".
  */
 
+// w5991: no automatic gc or maintenance in the fixture repositories: every fetch and commit started a detached
+// `git maintenance run --auto` (61 git processes in this file), which only made the run slower on a busy machine.
+{
+  const n = Number(process.env.GIT_CONFIG_COUNT ?? 0) || 0;
+  [['maintenance.auto', 'false'], ['gc.auto', '0']].forEach(([k, v], i) => {
+    process.env[`GIT_CONFIG_KEY_${n + i}`] = k;
+    process.env[`GIT_CONFIG_VALUE_${n + i}`] = v;
+  });
+  process.env.GIT_CONFIG_COUNT = String(n + 2);
+}
+
 const NOW = Date.now();
 const HOUR = 3_600_000;
 
+/** The tests' own git is no worker's: no FF_SESSION_ID, so the slot hooks (w6038) check nothing. */
+const GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'FF_SESSION_ID'));
+
 function git(args: string[], cwd?: string) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
   return r.stdout.trim();
 }
@@ -76,13 +94,20 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   assert.match(cfg, /^\[build\]$/m);
   assert.match(cfg, /^incremental = false$/m, 'w5499: a slot builds with incremental off, as ffu CI does');
   assert.ok(cfg.includes(`target-dir = ${JSON.stringify(slotTarget(root, id).split(path.sep).join('/'))}`), cfg);
+  // w7904: binaries run through the slot's own copy of FF Factory's test runner, on the node FF Factory runs.
+  const runner = path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'ffu-test-runner.ts');
+  assert.ok(fs.readFileSync(runner, 'utf8').includes('FF_TEST_HISTORY_DIR'), 'the runner is copied into the slot');
+  // w7946: on the workers' node (slotRunnerNode): this temp root has no tools/node, so on Windows the slot has no runner.
+  const want = slotRunnerNode(root);
+  if (want) assert.ok(cfg.includes(`runner = [${JSON.stringify(want.split(path.sep).join('/'))}, ${JSON.stringify(runner.split(path.sep).join('/'))}]`), cfg);
+  else assert.doesNotMatch(cfg, /^runner/m, cfg);
   fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
   fs.writeFileSync(path.join(slotTarget(root, id), 'debug', 'warm.rlib'), 'x');
 
   const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'] });
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot2', 'a running holder keeps slot1: the next worker gets a new slot');
 
-  assert.equal(releaseSlot(a), 'slot1');
+  assert.deepEqual(releaseSlot(a), ['slot1']);
   const c = deps(root, 'cccc3333', { live: ['bbbb2222', 'cccc3333'] });
   assert.equal(takeSlot(c, { remote }), 'slot1', 'the released slot, used last, before a new one');
   assert.ok(fs.existsSync(path.join(slotTarget(root, 'slot1'), 'debug', 'warm.rlib')), 'its cargo target stays warm');
@@ -90,13 +115,13 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot1')?.holder, 'cccc3333');
 });
 
-test("w3764: a stopped holder's slot frees itself only when its work is pushed; all slots held answers exit 3", (t) => {
+test("w3764: a stopped holder's slot frees itself when its work is pushed, and with work stays its own through a short wait; all slots held answers exit 4 (w5885)", (t) => {
   const { root, remote } = world(t);
   const a = deps(root, 'aaaa1111');
   takeSlot(a, { branch: 'feat', remote });
   fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
   const b = deps(root, 'bbbb2222', { live: ['bbbb2222'], max: 1 });
-  assert.equal(ffuSlotMain(['take', '--branch', 'feat'], { ...b, git: b.git }), 3, 'the only slot holds a stopped worker\'s uncommitted work');
+  assert.equal(ffuSlotMain(['take', '--branch', 'feat'], { ...b, git: b.git }), 4, 'the only slot holds a stopped worker\'s uncommitted work');
   assert.match(b.said.join(''), /uncommitted change/);
   assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')), 'its work is untouched');
 
@@ -105,6 +130,16 @@ test("w3764: a stopped holder's slot frees itself only when its work is pushed; 
   const stale = deps(root, 'bbbb2222', { live: ['bbbb2222'], max: 1, factsAt: NOW - 2 * HOUR });
   assert.throws(() => takeSlot(stale, { remote }), /all 1 ffu slots are held/);
   assert.equal(takeSlot(b, { remote }), 'slot1', 'stopped holder, nothing unpushed: the slot is free');
+});
+
+test("w5991: ffu-slot's own git runs no hook but on a push, and keeps the caller's config entries", () => {
+  const env = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c' };
+  const e = slotGitEnv(['-C', 'x', 'checkout', '--quiet', 'feat'], env);
+  assert.equal(e.GIT_CONFIG_COUNT, '2');
+  assert.equal(e.GIT_CONFIG_KEY_0, 'a.b');
+  assert.equal(e.GIT_CONFIG_KEY_1, 'core.hooksPath');
+  assert.ok(fs.statSync(e.GIT_CONFIG_VALUE_1 ?? '').isFile(), 'a regular file: git finds no hook there');
+  assert.equal(slotGitEnv(['push', '--quiet', 'origin', 'x'], env), env, "a push keeps git-lfs's pre-push");
 });
 
 test('w3764: no new slot below the free-disk floor, and take prints the lines eval runs', (t) => {
@@ -122,6 +157,16 @@ test('w3764: no new slot below the free-disk floor, and take prints the lines ev
   // w5501: the machine's cargo home inside the root, where a fenced worker can fetch a new crate.
   assert.match(lines, /^export CARGO_HOME='.*\/cache\/cargo'$/m);
   assert.match(lines, /^cd '.*ffu-sandboxes\/slot1\/ffu'$/m);
+  // w5947: an agent outside the fences (the daemon set MEDIUM_AGENT_VAR) keeps its own CARGO_HOME, never the workers' one.
+  for (const medium of ['warn', 'on'] as const) {
+    for (const cmd of ['take', 'where']) {
+      const m = Object.assign(deps(root, 'aaaa1111'), { medium });
+      ffuSlotMain([cmd], m);
+      assert.doesNotMatch(m.out.join(''), /CARGO_HOME/, `${medium} ${cmd}`);
+    }
+  }
+  assert.equal(slotCargoHome({ cargoHome: '/w/cache/cargo', medium: 'warn' }), undefined);
+  assert.equal(slotCargoHome({ cargoHome: '/w/cache/cargo' }), '/w/cache/cargo');
 });
 
 // ---- the clean-up rule
@@ -150,7 +195,7 @@ function target(root: string, slot: string, ageH: number, incBytes = 10, depsByt
   return t;
 }
 
-async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' } = {}) {
+async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-busy-retry'; slots?: string[] } = {}) {
   const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes')], inUse: o.inUse ?? [], home: path.join(root, 'home') };
   return planInstallLeftovers({
     root,
@@ -158,6 +203,7 @@ async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; inUse?
     tempRoots: [path.join(root, 'tmp')],
     guard,
     procs: o.procs ?? [],
+    places: o.places ?? [],
     settings: installLeftoverSettings(o.settings ?? {}),
     now: NOW,
     localWork: async () => false,
@@ -166,6 +212,7 @@ async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; inUse?
     alive: () => true,
     runnerLog: () => undefined,
     ...(o.scope ? { scope: o.scope } : {}),
+    ...(o.slots ? { slots: o.slots } : {}),
   });
 }
 
@@ -222,33 +269,120 @@ function unitTarget(root: string, slot: string, oldAgeH = 24 * 4) {
   return t;
 }
 
-test('w4258: a test binary running from a slot target no longer keeps it whole: units nothing current uses go, its own stay', async (t) => {
+test('w4258, w6240: a test binary running from a slot target keeps it whole now: no sweep, no trim, held or released', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w4258c-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const tg = unitTarget(root, 'slot1');
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'live0004' }] }));
   const checkout = path.join(root, 'ffu-sandboxes', 'slot1', 'ffu');
-  // LothDesktop, 2026-11-15: `cargo test` in the checkout, past its build, running a long test binary from deps/.
+  const inUse = [path.join(root, 'tmp', 'ffa-live0004')];
+  // LothDesktop, 2026-11-15: `cargo test` in the checkout, past its build, running a long test binary from deps/. w4258 swept
+  // beside it; w6240 (biscuit slot4 lost 62 of 257 test binaries under a running test run) keeps the whole target.
   const procs: ProcLite[] = [
     { pid: 10, ppid: 1, cmd: `bash -c "cd ${checkout} && cargo test -p ffu-sim"` },
     { pid: 11, ppid: 10, cmd: 'cargo test -p ffu-sim' },
     { pid: 12, ppid: 11, cmd: `${tg}/debug/deps/golden-5555555555555555 --nocapture` },
   ];
-  const p = await plan(root, { procs, inUse: [path.join(root, 'tmp', 'ffa-live0004')] });
-  const it = p.items.find((i) => i.rule === 'ffu-slot-target');
-  assert.ok(it, `the sweep runs beside the test binary: ${JSON.stringify(p.items.map((i) => i.rule))} ${JSON.stringify((p as { held?: unknown }).held)}`);
-  assert.equal(rel(root, it.path), 'ffu-sandboxes/slot1/target', 'one item for the target...');
-  const gone = [...new Set((it.members ?? []).map((m) => /-([0-9a-f]{16})/.exec(path.basename(m))![1]))].sort();
-  assert.deepEqual(gone, ['2222222222222222', '4444444444444444'], '...whose members are the old sim and the dependency only it used');
-  assert.match(it.why, /stale build output/);
+  const p = await plan(root, { procs, inUse });
+  assert.deepEqual(ffuItems(root, p), [], 'nothing goes while a test binary runs from it');
+  // Low and over the cap: still nothing, and the kept target says why.
+  const low = await plan(root, { procs, inUse, low: true, settings: { ffuSlotTargetCapGB: 1000 / 1024 ** 3 } });
+  assert.deepEqual(ffuItems(root, low), []);
+  const kept = (low as { held?: { path: string; why: string }[] }).held?.find((h) => rel(root, h.path) === 'ffu-sandboxes/slot1/target');
+  assert.match(kept?.why ?? '', /a running process names it \(pid 1[02]/);
+  // Released (no live holder) with the binary still running: kept too.
+  const released = await plan(root, { procs: [procs[2]], low: true });
+  assert.deepEqual(ffuItems(root, released), []);
+  // Once nothing runs from it, the sweep takes the old sim and the dependency only it used, as before.
+  const idle = await plan(root, { inUse });
+  const it = idle.items.find((i) => i.rule === 'ffu-slot-target');
+  assert.ok(it?.members, JSON.stringify(idle.items.map((i) => i.rule)));
+  assert.deepEqual([...new Set(it.members.map((m) => /-([0-9a-f]{16})/.exec(path.basename(m))![1]))].sort(), ['2222222222222222', '4444444444444444']);
+});
 
-  // With a rustc running, the target is still building: nothing goes.
-  const building = await plan(root, { procs: [...procs, { pid: 13, ppid: 11, cmd: `rustc --crate-name ffu_sim --out-dir ${tg}/debug/deps` }], inUse: [path.join(root, 'tmp', 'ffa-live0004')] });
-  assert.deepEqual(ffuItems(root, building), []);
+/**
+ * w6240, the biscuit case (2026-11-27T00:23:32Z, ffu slot4): `cargo test --workspace --all-features --locked --no-run`, then
+ * `python3 tools/run_tests_parallel.py` in the checkout over the built test binaries. Cargo rewrote only the units that changed
+ * (here ffu_sim, 20 min ago, past the settle time); the alarms test binary was current but three hours old, and a pass over
+ * the cap narrowed the window to 15 min, which took it.
+ */
+function biscuitTarget(root: string) {
+  const tg = unitTarget(root, 'slot4');
+  const sim: FakeUnit = { name: 'ffu_sim', hash: '7777777777777777', fp: 12_000_000_000_000_000_013n, workspace: true, ageH: 0.33 };
+  const alarms: FakeUnit = { name: 'alarms', hash: 'bdd02d47710ae4cf', fp: 11_000_000_000_000_000_015n, deps: [sim], workspace: true, ageH: 3 };
+  const alarmsOld: FakeUnit = { name: 'alarms', hash: 'a0a0a0a0a0a0a0a0', fp: 10_000_000_000_000_000_017n, workspace: true, ageH: 24 * 4 };
+  for (const u of [sim, alarms, alarmsOld]) writeCargoUnit(tg, u, NOW);
+  // the test binary cargo links: `<name>-<hash>` with its exec bit, `.exe` on Windows (where Node shows no exec bit; w6475)
+  const exe = (name: string, ageH: number) => {
+    const f = path.join(tg, 'debug', 'deps', process.platform === 'win32' ? `${name}.exe` : name);
+    fs.writeFileSync(f, Buffer.alloc(500));
+    fs.chmodSync(f, 0o755);
+    fs.utimesSync(f, (NOW - ageH * HOUR) / 1000, (NOW - ageH * HOUR) / 1000);
+    return f;
+  };
+  const fresh = exe('alarms-bdd02d47710ae4cf', 3);
+  const old = exe('alarms-a0a0a0a0a0a0a0a0', 24 * 4);
+  for (const d of [tg, path.join(tg, 'debug'), ...['deps', '.fingerprint'].map((x) => path.join(tg, 'debug', x))]) fs.utimesSync(d, (NOW - 0.33 * HOUR) / 1000, (NOW - 0.33 * HOUR) / 1000);
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot4', holder: '5d11b00b' }] }));
+  return { tg, fresh, old, checkout: path.join(root, 'ffu-sandboxes', 'slot4', 'ffu'), inUse: [path.join(root, 'tmp', 'ffa-5d11b00b')] };
+}
 
-  // A held target over the cap even after the sweep and its incremental cache stays whole while the test runs.
-  const over = await plan(root, { procs, inUse: [path.join(root, 'tmp', 'ffa-live0004')], settings: { ffuSlotTargetCapGB: 1000 / 1024 ** 3 } });
-  assert.ok(!over.items.some((i) => i.rule === 'ffu-slot-target' && !i.members && rel(root, i.path) === 'ffu-sandboxes/slot1/target'), 'never whole while held or running');
+test("w6240: the latest build's test binaries stay at the 15 min window however old; an older one of the same name goes", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w6240a-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const { fresh, old, inUse } = biscuitTarget(root);
+  // A low pass narrows the window to 15 min (installLeftovers.ts, the windows loop), as the cap did on biscuit.
+  const p = await plan(root, { low: true, inUse });
+  const it = p.items.find((i) => i.rule === 'ffu-slot-target' && i.members);
+  assert.ok(it?.members, JSON.stringify(p.items.map((i) => [i.rule, i.why])));
+  assert.match(it.why, /no workspace build of the last 15 min uses/);
+  const members = it.members.map((m) => path.basename(m));
+  assert.ok(!members.includes(path.basename(fresh)), `the current test binary stays: ${members.join(', ')}`);
+  assert.ok(!members.some((m) => m.includes('bdd02d47710ae4cf')), 'and its fingerprint and files with it');
+  assert.ok(!members.some((m) => m.includes('7777777777777777')), 'and the unit it was built from');
+  assert.ok(members.includes(path.basename(old)), 'the four-day-old binary of the same name still goes');
+});
+
+test('w6240: a test run whose only trace is its working folder in the checkout, or its children running from the target, keeps the slot whole; unreadable processes keep it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w6240b-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const { tg, checkout, inUse } = biscuitTarget(root);
+  // The runner as biscuit had it: a relative script path, no target or checkout in its argv.
+  const runner: ProcLite = { pid: 900, ppid: 1, cmd: 'python3 tools/run_tests_parallel.py' };
+  const child: ProcLite = { pid: 901, ppid: 900, cmd: 'redteam_race-b158fae8531a6a53 --test-threads 1' };
+  const settings = { ffuSlotTargetCapGB: 1000 / 1024 ** 3 };
+  const before = await plan(root, { low: true, inUse, settings, procs: [runner], places: [{ pid: 900, exe: '/usr/bin/python3' }] });
+  assert.ok(ffuItems(root, before).length, 'without the working folder nothing names the run: the sweep goes ahead (the bug)');
+  const byCwd = await plan(root, { low: true, inUse, settings, procs: [runner], places: [{ pid: 900, exe: '/usr/bin/python3', cwd: checkout }] });
+  assert.deepEqual(ffuItems(root, byCwd), [], 'its working folder in the checkout keeps the target whole');
+  assert.match((byCwd as { held?: { why: string }[] }).held?.[0]?.why ?? '', /a process works in it \(pid 900, working folder .*python3 tools\/run_tests_parallel\.py/);
+  const byExe = await plan(root, { low: true, inUse, settings, procs: [runner, child], places: [{ pid: 901, exe: path.join(tg, 'debug', 'deps', 'redteam_race-b158fae8531a6a53') }] });
+  assert.deepEqual(ffuItems(root, byExe), [], "a child's executable in the target keeps it");
+  const unread = await planInstallLeftovers({
+    root,
+    sandboxes: [],
+    tempRoots: [path.join(root, 'tmp')],
+    guard: { keep: [path.join(root, 'sandboxes')], inUse, home: path.join(root, 'home') },
+    procs: [runner],
+    places: async () => undefined,
+    settings: installLeftoverSettings(settings),
+    now: NOW,
+    localWork: async () => false,
+    low: true,
+    heldMinBytes: 0,
+    alive: () => true,
+    runnerLog: () => undefined,
+  });
+  assert.deepEqual(ffuItems(root, unread), [], 'places that cannot be read keep it');
+  assert.match(unread.held?.find((h) => /slot4/.test(h.path))?.why ?? '', /could not be read, so a program running from it cannot be ruled out/);
+
+  // The re-check before the removal sees a run that started after the plan, for a sweep item too (not only a first-step one).
+  const { ffuSlotBusyNow } = await import('./installLeftovers.ts');
+  const sweep = { path: tg, rule: 'ffu-slot-target', why: 'stale build output', members: [path.join(tg, 'debug', 'deps', 'x')] };
+  const guard = () => ({ keep: [], inUse, home: path.join(root, 'home') });
+  assert.equal(await ffuSlotBusyNow(root, async () => [], guard, () => NOW, async () => [])(sweep), undefined, 'nothing runs: it goes');
+  assert.match((await ffuSlotBusyNow(root, async () => [runner], guard, () => NOW, async () => [{ pid: 900, cwd: checkout }])(sweep)) ?? '', /^since the plan: a process works in it/);
+  assert.match((await ffuSlotBusyNow(root, async () => [runner], guard, () => NOW, async () => undefined)(sweep)) ?? '', /could not be read/);
 });
 
 test("w4258: a slot holder's private cargo target in its temp folder goes once cargo is done with it; another worker's small one stays", async (t) => {
@@ -305,7 +439,8 @@ test('w5442: ffu-server has a firewall path in every slot an ffu machine can mak
   assert.match(ps, new RegExp(String.raw`\$FfuGroup = '` + FFU_SERVER_GROUP + `'`), 'the group name matches machine/ffuSlots.ts');
   assert.match(ps, /Get-NetFirewallRule -Group \$FfuGroup/, 'a re-run and -Remove delete the group first');
   assert.match(ps, /\$Tailnet = @\('100\.64\.0\.0\/10', 'fd7a:115c:a1e0::\/48'\)/, 'the tailnet only, never the internet');
-  assert.match(ps, /-Program \$exe -Protocol \$Protocol `\s*-RemoteAddress \$script:Tailnet/, 'inbound by program, from the tailnet');
+  assert.match(ps, /-Program \$exe -Protocol \$Protocol `\s*-RemoteAddress \$script:Tailnet /, 'inbound by program, from the tailnet');
+  assert.doesNotMatch(ps, /AnyAddress/, 'ffu-server is always tailnet only, and since w6913 the agent node too');
   assert.match(ps, /\[string\]\$Protocol = 'TCP'/, 'TCP unless a caller says otherwise (ffu-server says nothing: TCP; w5581)');
   const worker = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
   assert.match(worker, /'-FfuServer', ffuServerExes\(l\.root\)\.join\(';'\)/, 'the install and firewallRepair pass the paths');
@@ -391,4 +526,1091 @@ test('w5503: the hourly pass (scope cargo-cap) caps the ffu slots too, not only 
   assert.deepEqual(ffuItems(root, hourly), ['ffu-sandboxes/slot1/target/debug/incremental'], 'the idle cache goes on the hourly pass');
   const tight = await plan(root, { inUse, scope: 'cargo-cap', settings: { ffuSlotTargetCapGB: 5_000 / 1024 ** 3 } });
   assert.deepEqual(ffuItems(root, tight), ['ffu-sandboxes/slot1/target'], 'and the sweep, with the cache in its members');
+});
+
+test('w5796: a stray ffu/target in a slot checkout goes once idle past ffuSlotKeepHours (held) or the settle time (released); a busy or recent one stays', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w5796s-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  // LothDesktop, 2026-11-25: ffu/target/compat-base (828-920 MB) in held slots 1-3, untouched for 5-9 days, which no rule took.
+  const stray = (slot: string, ageH: number) => {
+    target(root, slot, 1);
+    const st = path.join(root, 'ffu-sandboxes', slot, 'ffu', 'target');
+    fs.mkdirSync(path.join(st, 'compat-base', 'release'), { recursive: true });
+    fs.writeFileSync(path.join(st, 'compat-base', 'CACHEDIR.TAG'), TAG);
+    fs.writeFileSync(path.join(st, 'compat-base', 'release', 'ffu-headless.exe'), Buffer.alloc(100));
+    fs.writeFileSync(path.join(root, 'ffu-sandboxes', slot, 'ffu', '.gitignore'), '/target\n');
+    fs.writeFileSync(path.join(root, 'ffu-sandboxes', slot, 'ffu', 'keep.rs'), 'work');
+    const at = (NOW - ageH * HOUR) / 1000;
+    const walk = (p: string) => {
+      if (fs.statSync(p).isDirectory()) for (const e of fs.readdirSync(p)) walk(path.join(p, e));
+      fs.utimesSync(p, at, at);
+    };
+    walk(st);
+    return st;
+  };
+  stray('slot1', 9 * 24); // held, idle 9 days: goes
+  stray('slot2', 20); // held, idle 20 h: stays (inside 48 h)
+  stray('slot3', 1); // released, idle 1 h: goes (past the settle time)
+  const s4 = stray('slot4', 9 * 24); // held, idle, but a build runs in it: stays
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: ['slot1', 'slot2', 'slot4'].map((id, i) => ({ id, holder: `live000${i}` })) }));
+  const inUse = [0, 1, 2].map((i) => path.join(root, 'tmp', `ffa-live000${i}`));
+  const procs: ProcLite[] = [{ pid: 42, ppid: 1, cmd: `cargo build --release --target-dir ${s4}/compat-base` } as ProcLite];
+  const p = await plan(root, { inUse, procs });
+  const strays = ffuItems(root, p).filter((x) => x.includes('/ffu/'));
+  assert.deepEqual(strays, ['ffu-sandboxes/slot1/ffu/target', 'ffu-sandboxes/slot3/ffu/target']);
+  assert.ok(!p.items.some((i) => /slot\d\/ffu$/.test(rel(root, i.path))), 'the checkout itself is never an item');
+});
+
+// ---- w5885: stale holders give their slot up, their work saved first; a worker with no slot waits
+
+type Owners = NonNullable<NonNullable<FfuSlotDeps['facts']>['owners']>;
+
+/** Worker `session` at `at` ms, with the portal's owners (absent: the portal never said). */
+function at(root: string, session: string, when: number, o: { live?: string[]; owners?: Owners; max?: number } = {}) {
+  const d = deps(root, session, { live: o.live, max: o.max ?? 1, factsAt: when });
+  d.now = () => when;
+  if (o.owners) Object.assign(d.facts!, { owners: o.owners });
+  return d;
+}
+const own = (status: string): Owners[string] => ({ requests: [{ id: 'w1', status, with: true }] });
+/** Date a slot's git files and target to NOW, as if nothing touched it since the take (the git steps above take real minutes). */
+function settle(root: string, id: string) {
+  const wt = slotCheckout(root, id);
+  const gd = path.resolve(wt, fs.readFileSync(path.join(wt, '.git'), 'utf8').replace(/^gitdir:\s*/, '').trim());
+  const t = NOW / 1000;
+  for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), t, t);
+  for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
+}
+
+test('w5885: a finished holder loses its slot at once; its uncommitted work is committed onto a pushed rescue branch and it is told', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { branch: 'feat', remote });
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+  const b = at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners: { bbbb2222: own('active') } });
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1', 'aaaa1111 is on no open request: finished, even while its process still runs');
+  assert.ok(!fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')), 'the checkout is reset for the new holder');
+  const r = readSlotState(root).rescues?.[0];
+  assert.ok(r && r.holder === 'aaaa1111' && r.pushed && r.from === 'feat', JSON.stringify(r));
+  assert.match(r.branch, /^rescue\/ffu-slot\/slot1-aaaa1111-[0-9a-f]{8}$/);
+  assert.equal(git(['show', `${r.branch}:wip.rs`], remote), '// not committed', 'the work is on origin');
+  assert.match(b.said.join(''), /saved aaaa1111's work in slot1 .* pushed to origin/);
+  const a = at(root, 'aaaa1111', NOW + 120_000, { live: ['aaaa1111', 'bbbb2222'], owners: { aaaa1111: own('active'), bbbb2222: own('active') }, max: 2 });
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot2');
+  assert.match(a.said.join(''), /your slot slot1 went to another worker .* on branch rescue\/ffu-slot\/slot1-aaaa1111-/);
+  assert.equal(readSlotState(root).rescues?.[0].told, true, 'told once');
+});
+
+test('w5885: a waiting holder keeps its slot for the short-wait grace, then gives it up with its unpushed commit saved', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { branch: 'feat', remote });
+  const wt = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wt, 'more.rs'), '// committed, never pushed\n');
+  git(['add', '.'], wt);
+  git(['-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-qm', 'local only'], wt);
+  const sha = git(['rev-parse', 'HEAD'], wt);
+  settle(root, 'slot1');
+  const owners = { aaaa1111: own('blocked'), bbbb2222: own('active') };
+  const early = at(root, 'bbbb2222', NOW + FFU_SLOT_WAIT_GRACE_MS - 60_000, { live: ['aaaa1111', 'bbbb2222'], owners });
+  assert.equal(ffuSlotMain(['take'], early), 4, 'inside the grace a waiting holder keeps it');
+  const said = early.said.join('');
+  assert.match(said, /which waits, used 29 min ago/);
+  assert.match(said, /Do not build ffu anywhere else/, 'the refusal says to wait');
+  assert.doesNotMatch(said, /Build in your temp folder|ffu-target/, 'and no longer says to build in the temp folder');
+  const late = at(root, 'bbbb2222', NOW + FFU_SLOT_WAIT_GRACE_MS + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners });
+  assert.equal(takeSlot(late, { remote }), 'slot1');
+  const r = readSlotState(root).rescues?.[0];
+  assert.equal(r?.sha, sha, 'the unpushed commit itself is the rescue tip');
+  assert.equal(git(['rev-parse', `refs/heads/${r?.branch}`], remote), sha);
+});
+
+test('w5885: a holder still working keeps an unused slot up to the idle limit; a stopped one with no facts of the portal waits the grace', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { remote });
+  settle(root, 'slot1');
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  assert.throws(() => takeSlot(at(root, 'bbbb2222', NOW + FFU_SLOT_IDLE_MS - 60_000, { live: ['aaaa1111', 'bbbb2222'], owners }), { remote }), /which runs, used 119 min ago/);
+  assert.equal(takeSlot(at(root, 'bbbb2222', NOW + FFU_SLOT_IDLE_MS + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners }), { remote }), 'slot1', 'unused 2 h: it moved to other work');
+  // no owners (the portal not connected): a stopped holder with work keeps it for the grace only
+  const c = at(root, 'cccc3333', NOW + FFU_SLOT_IDLE_MS + 2 * 60_000, { live: ['cccc3333'] });
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), 'x');
+  settle(root, 'slot1');
+  assert.throws(() => takeSlot(c, { remote }), /stopped and used 1 min ago .* uncommitted change/);
+  assert.deepEqual(sweepSlots(at(root, 'cccc3333', NOW + FFU_SLOT_IDLE_MS + FFU_SLOT_WAIT_GRACE_MS + 3 * 60_000, { live: ['cccc3333'] })), ['slot1'], 'sweep frees it past the grace');
+  const st = readSlotState(root);
+  assert.equal(st.slots[0].holder, undefined);
+  assert.equal(st.rescues?.[0].holder, 'bbbb2222');
+});
+
+test('w5885: take --wait waits for a slot to free instead of building elsewhere, and gives up with exit 4 at its limit', (t) => {
+  const { root, remote } = world(t);
+  const a = at(root, 'aaaa1111', NOW);
+  takeSlot(a, { remote });
+  let clock = NOW + 60_000;
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  const b = at(root, 'bbbb2222', clock, { live: ['aaaa1111', 'bbbb2222'], owners });
+  b.now = () => clock;
+  let slept = 0;
+  b.sleep = (ms) => {
+    clock += ms;
+    if (++slept === 3) releaseSlot(a); // the holder pushes and releases while b waits
+  };
+  assert.equal(ffuSlotMain(['take', '--wait', '9'], b), 0);
+  assert.equal(slept, 3, 'it looked again every 30 s until the slot freed');
+  assert.match(b.said.join(''), /no slot is free; waiting up to 9 min/);
+  assert.match(b.out.join(''), /^export FFU_SLOT='slot1'$/m);
+
+  const c = at(root, 'cccc3333', clock, { live: ['bbbb2222', 'cccc3333'], owners: { bbbb2222: own('active'), cccc3333: own('active') } });
+  c.now = () => clock;
+  c.sleep = (ms) => void (clock += ms);
+  assert.equal(ffuSlotMain(['take', '--wait', '2'], c), 4, 'still held at the limit: exit 4, nothing built anywhere');
+  assert.match(c.said.join(''), /wake_me/);
+});
+
+test("w5885: one worker, two branches: each checkout gets its own slot and target and both build at once; its own slot never counts as another worker's", async (t) => {
+  const { root, remote } = world(t);
+  const a = deps(root, 'aaaa1111', { max: 4 });
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'map.rs'), '// the map branch, not committed\n');
+  // lothsahn's note (w5475): a second checkout on another branch leases a second slot instead of waiting on the worker's own.
+  assert.equal(takeSlot(a, { branch: 'bug-report', remote }), 'slot2', 'a second branch gets a second slot');
+  assert.match(a.said.join(''), /took slot2.*beside your slot1|made slot2/s);
+  assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'map.rs')), 'the first checkout is untouched');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], slotCheckout(root, 'slot2')), 'bug-report');
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1', 'each branch keeps its own slot');
+  assert.equal(takeSlot(a, { branch: 'bug-report', remote }), 'slot2');
+  const cfg = (id: string) => fs.readFileSync(path.join(root, 'ffu-sandboxes', id, '.cargo', 'config.toml'), 'utf8');
+  assert.ok(cfg('slot1').includes(JSON.stringify(slotTarget(root, 'slot1').split(path.sep).join('/'))));
+  assert.ok(cfg('slot2').includes(JSON.stringify(slotTarget(root, 'slot2').split(path.sep).join('/'))), 'two targets, never one shared');
+
+  // Both build at once: two processes, one per checkout, each writing its target as cargo would, alive together.
+  const build = (id: string) =>
+    new Promise<number>((res) => {
+      const p = spawn(process.execPath, ['-e', `const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true});fs.writeFileSync(process.argv[1]+'/started','');const t=Date.now();while(!fs.existsSync(process.argv[2]+'/started')&&Date.now()-t<10000);fs.writeFileSync(process.argv[1]+'/built',process.argv[3]);process.exit(fs.existsSync(process.argv[2]+'/started')?0:1)`, path.join(slotTarget(root, id), 'debug'), path.join(slotTarget(root, id === 'slot1' ? 'slot2' : 'slot1'), 'debug'), id], { cwd: slotCheckout(root, id), stdio: 'ignore' });
+      p.on('exit', (c) => res(c ?? 1));
+    });
+  assert.deepEqual(await Promise.all([build('slot1'), build('slot2')]), [0, 0], 'each saw the other running: in parallel');
+  assert.equal(fs.readFileSync(path.join(slotTarget(root, 'slot1'), 'debug', 'built'), 'utf8'), 'slot1');
+  assert.equal(fs.readFileSync(path.join(slotTarget(root, 'slot2'), 'debug', 'built'), 'utf8'), 'slot2');
+
+  // where --branch gives each one's lines; plain where the last used.
+  const w = deps(root, 'aaaa1111', { max: 4 });
+  assert.equal(ffuSlotMain(['where', '--branch', 'feat'], w), 0);
+  assert.match(w.out.join(''), /^export FFU_SLOT='slot1'$/m);
+  assert.equal(ffuSlotMain(['where', '--branch', 'nope'], w), 1);
+  assert.match(w.said.join(''), /none of your slots \(slot2 on bug-report, slot1 on feat\) is on nope/);
+
+  // At the per-worker cap with work in both: a third branch waits (exit 4) and names the worker's own slots as its own.
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot2'), 'bug.rs'), '// not committed\n');
+  const c = deps(root, 'aaaa1111', { max: 4 });
+  assert.equal(FFU_SLOTS_PER_WORKER, 2);
+  assert.equal(ffuSlotMain(['take', '--branch', 'third'], c), 4);
+  assert.match(c.said.join(''), /you hold 2 ffu slots, the most one worker may \(slot2 on bug-report: .*uncommitted.*slot1 on feat: .*uncommitted/s);
+  assert.doesNotMatch(c.said.join(''), /held by aaaa1111/, "its own hold is never listed as another worker's");
+
+  // Another worker holds the rest: the wait names the real holder.
+  const b = deps(root, 'bbbb2222', { max: 3, live: ['aaaa1111', 'bbbb2222'] });
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot3');
+  fs.rmSync(path.join(slotCheckout(root, 'slot2'), 'bug.rs'));
+  fs.rmSync(path.join(slotCheckout(root, 'slot1'), 'map.rs'));
+  // Under the cap with no other slot free, a clean slot of its own switches branch, as before.
+  const e = deps(root, 'aaaa1111', { max: 3, live: ['aaaa1111', 'bbbb2222'] });
+  assert.equal(releaseSlot(e, { slot: 'slot2' })[0], 'slot2');
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'map.rs'), '// work again\n');
+  const f = deps(root, 'bbbb2222', { max: 3, live: ['aaaa1111', 'bbbb2222'] });
+  assert.equal(takeSlot(f, { branch: 'bug-report', remote }), 'slot2', 'b leases the slot a released');
+  assert.equal(ffuSlotMain(['take', '--branch', 'third'], e), 4);
+  assert.match(e.said.join(''), /no other ffu slot is free for third \(slot2: held by bbbb2222.*slot3: held by bbbb2222.*\), and yours have work \(slot1 on feat/s);
+
+  // release with no argument gives back every slot without work, and keeps (and names) the one with work.
+  assert.throws(() => releaseSlot(e), /slot1: .*uncommitted.*a slot with work stays yours/);
+  assert.deepEqual(releaseSlot(f).sort(), ['slot2', 'slot3']);
+});
+
+// w6044: the first step of a pass (scope 'ffu-slots') takes released slots only: BEAST's released slot1, slot3 and slot4
+// targets (49.2, 57.7 and 83.6 GB) waited behind slower steps that a restart cut off, while held slot2 must stay warm.
+test('w6044: the ffu-slots scope takes a released slot whole on a low pass, at once; a held, running or recent one is left to the later step', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w6044-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  target(root, 'slot1', 2, 2000, 5000); // released, settled
+  target(root, 'slot2', 2, 2000, 5000); // held by a running worker
+  const t3 = target(root, 'slot3', 2); // released, a program runs from it
+  target(root, 'slot4', 0); // released, written within the settle time
+  target(root, 'slot5', 2); // its holder stopped for good
+  target(root, 'slot6', 8 * 24); // released, idle 8 days
+  // A stray in-checkout ffu/target in held slot2, idle past ffuSlotKeepHours: the w5796 rule's, never the first step's.
+  const stray = path.join(root, 'ffu-sandboxes', 'slot2', 'ffu', 'target');
+  fs.mkdirSync(path.join(stray, 'debug'), { recursive: true });
+  fs.writeFileSync(path.join(stray, 'CACHEDIR.TAG'), TAG);
+  const old = (NOW - 30 * 24 * HOUR) / 1000;
+  for (const p of [path.join(stray, 'debug'), path.join(stray, 'CACHEDIR.TAG'), stray]) fs.utimesSync(p, old, old);
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', holder: 'live0002' }, { id: 'slot5', holder: 'gone0005' }] }));
+  const inUse = [path.join(root, 'tmp', 'ffa-live0002')];
+  const procs: ProcLite[] = [{ pid: 43, ppid: 1, cmd: `${t3}/debug/deps/golden-1234 --test-threads 4` } as ProcLite];
+  const low = await plan(root, { low: true, inUse, procs, scope: 'ffu-slots' });
+  assert.deepEqual(ffuItems(root, low), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot5/target', 'ffu-sandboxes/slot6/target']);
+  assert.ok(low.items.every((i) => /taken first in the pass \(w6044\)/.test(i.why)));
+  assert.ok(!low.items.some((i) => /slot2/.test(i.path)), 'a held slot is never taken in the first step, not even its incremental cache or a stray ffu/target');
+  assert.deepEqual(low.items.map((i) => i.ffuSlot), [{ id: 'slot1', mark: '@@' }, { id: 'slot5', mark: 'gone0005@@' }, { id: 'slot6', mark: '@@' }], 'the slot mark rides the item for the re-check');
+  // Any other pass: only a released target idle ffuSlotIdleDays, whole; over the cap or not, its sweep and trims stay with the
+  // cap step (review of #1353: the first step planned them twice in one pass), and a held one is not looked at.
+  const hourly = await plan(root, { inUse, procs, scope: 'ffu-slots', settings: { ffuSlotTargetCapGB: 3000 / 1024 ** 3 } });
+  assert.deepEqual(ffuItems(root, hourly), ['ffu-sandboxes/slot6/target']);
+  assert.match(hourly.items[0].why, /nothing in it was written for 7 days; taken first in the pass \(w6044\)/);
+});
+
+// w6044 stage 2: the first step removes at once, so the re-check right before the rename sees a slot taken since the plan, or a
+// build or a program started in it, and keeps the target.
+test('w6044: ffuSlotBusyNow keeps a target whose slot was taken, or that a build or a program started in, since the plan', async (t) => {
+  const { ffuSlotBusyNow } = await import('./installLeftovers.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w6044b-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const t1 = target(root, 'slot1', 2);
+  const state = path.join(root, 'ffu-sandboxes', 'slots.json');
+  fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1' }] }));
+  const it = { path: t1, rule: 'ffu-slot-target', why: 'test', ffuSlot: { id: 'slot1', mark: '@@' } };
+  let procs: ProcLite[] | undefined = [];
+  const guard = { keep: [], inUse: [] as string[], home: path.join(root, 'home') };
+  const check = ffuSlotBusyNow(root, async () => procs, () => guard, () => NOW, async () => []);
+  assert.equal(await check(it), undefined, 'unchanged: it goes');
+  assert.equal(await check({ path: t1, rule: 'ffu-runner-work', why: 'x' }), undefined, 'another item passes');
+  procs = [{ pid: 7, ppid: 1, cmd: `${t1}/debug/deps/golden-1 --test-threads 4` } as ProcLite];
+  assert.match((await check(it)) ?? '', /since the plan: a running process names it/);
+  procs = [{ pid: 8, ppid: 1, cmd: `cargo build --manifest-path ${path.join(root, 'ffu-sandboxes', 'slot1', 'ffu', 'Cargo.toml')}` } as ProcLite];
+  assert.match((await check(it)) ?? '', /since the plan: a running process names it/, 'a cargo build in the checkout names the slot (w6240)');
+  procs = undefined;
+  assert.match((await check(it)) ?? '', /process list could not be read/);
+  procs = [];
+  fs.writeFileSync(state, JSON.stringify({ slots: [{ id: 'slot1', holder: 'new00001', takenAt: '2026-11-26T12:00:00Z' }] }));
+  assert.match((await check(it)) ?? '', /ffu slot1 was taken since the plan/);
+  // The same session takes its slot back: takeSlot keeps takenAt then, but usedAt moves.
+  const down = { slots: [{ id: 'slot1', holder: 'down0001', takenAt: '2026-11-20T00:00:00Z', usedAt: '2026-11-20T00:00:00Z' }] };
+  fs.writeFileSync(state, JSON.stringify(down));
+  const held = { ...it, ffuSlot: { id: 'slot1', mark: 'down0001@2026-11-20T00:00:00Z@2026-11-20T00:00:00Z' } };
+  assert.equal(await check(held), undefined, 'its holder still down: it goes');
+  fs.writeFileSync(state, JSON.stringify({ slots: [{ ...down.slots[0], usedAt: '2026-11-26T12:00:00Z' }] }));
+  assert.match((await check(held)) ?? '', /ffu slot1 was taken since the plan/, 'a same-session re-take');
+  // The holder runs again with no take yet: a fresh guard says it.
+  fs.writeFileSync(state, JSON.stringify(down));
+  guard.inUse.push(path.join(root, 'tmp', 'ffa-down0001'));
+  assert.match((await check(held)) ?? '', /holder down0001 runs or can resume again/);
+  assert.match((await ffuSlotBusyNow(root, async () => [], () => { throw new Error('x'); })(held)) ?? '', /sessions could not be read again/);
+  assert.match((await ffuSlotBusyNow(undefined, async () => [])(it)) ?? '', /no install root/);
+});
+
+test('w6290: a slot a pass kept over the cap for a running build is judged again alone; busy it is kept, idle it gets what the pass would plan', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w6290-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  // Both over a 3000-byte cap; a rustc writes into slot1 (LothDesktop slot2, 2026-11-27 03:16: 16.1 GB kept for an ffu_sim rustc).
+  const capGB = 3000 / 1024 ** 3;
+  const t1 = target(root, 'slot1', 1, 2000, 2000);
+  target(root, 'slot2', 1, 2000, 2000);
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'live0290' }] }));
+  const inUse = [path.join(root, 'tmp', 'ffa-live0290')];
+  const procs: ProcLite[] = [{ pid: 42, ppid: 1, cmd: `rustc --out-dir ${t1}/debug/deps` } as ProcLite];
+  const settings = { ffuSlotTargetCapGB: capGB };
+  const pass = await plan(root, { procs, inUse, settings, scope: 'cargo-cap' });
+  assert.ok(!ffuItems(root, pass).some((p) => p.startsWith('ffu-sandboxes/slot1/')), 'the pass keeps the busy slot whole');
+  assert.deepEqual(busySlotsOf(pass.held, root), ['slot1'], JSON.stringify(pass.held));
+
+  // Still building: the re-check keeps it again and names it busy; slot2 is not read at all.
+  const still = await plan(root, { procs, inUse, settings, scope: 'ffu-busy-retry', slots: ['slot1'] });
+  assert.deepEqual(ffuItems(root, still), []);
+  assert.deepEqual(busySlotsOf(still.held, root), ['slot1']);
+
+  // The build ended: the re-check plans for slot1 exactly what an idle pass plans there, and nothing elsewhere.
+  const idle = await plan(root, { procs: [], inUse, settings, scope: 'ffu-busy-retry', slots: ['slot1'] });
+  const idlePass = await plan(root, { procs: [], inUse, settings, scope: 'cargo-cap' });
+  assert.deepEqual(ffuItems(root, idle), ffuItems(root, idlePass).filter((p) => p.startsWith('ffu-sandboxes/slot1/')));
+  assert.deepEqual(ffuItems(root, idle), ['ffu-sandboxes/slot1/target/debug/incremental']);
+  assert.deepEqual(busySlotsOf(idle.held, root), []);
+});
+
+/** Date a slot's take and its git files and target to `when`, as if nothing touched it since (w6484). */
+function age(root: string, id: string, when: number) {
+  const st = readSlotState(root);
+  const s = st.slots.find((x) => x.id === id)!;
+  s.takenAt = s.usedAt = new Date(when).toISOString();
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify(st, null, 2));
+  const wt = slotCheckout(root, id);
+  const gd = path.resolve(wt, fs.readFileSync(path.join(wt, '.git'), 'utf8').replace(/^gitdir:\s*/, '').trim());
+  const t = when / 1000;
+  for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), t, t);
+  for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
+}
+
+test("w6484: the daemon's report frees 2026-11-27's stale holds by itself (a finished holder's pushed slot, a stopped one's 10 uncommitted changes rescued); a live one stays, and a running holder's stale slot is left to a take", async (t) => {
+  const { root, remote } = world(t);
+  const OLD = NOW - 255 * 60_000;
+  // BEAST slot4 / m5 slot1: on no open request, its work pushed
+  assert.equal(takeSlot(at(root, 'aaaa1111', OLD, { max: 4 }), { branch: 'feat', remote }), 'slot1');
+  // BEAST slot3: stopped, unused 255 min, 10 uncommitted changes
+  assert.equal(takeSlot(at(root, 'bbbb2222', OLD, { live: ['aaaa1111', 'bbbb2222'], max: 4 }), { remote }), 'slot2');
+  for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(slotCheckout(root, 'slot2'), `wip${i}.rs`), `// ${i}\n`);
+  // a live holder working in its slot now
+  assert.equal(takeSlot(at(root, 'cccc3333', NOW, { live: ['aaaa1111', 'bbbb2222', 'cccc3333'], max: 4 }), { branch: 'feat', remote }), 'slot3');
+  // w6495's review: a holder that still runs but is on no open request (BEAST slot4's 5493f091 ran so), writing in its slot
+  assert.equal(takeSlot(at(root, 'dddd4444', NOW, { live: ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'], max: 4 }), { branch: 'feat', remote }), 'slot4');
+  for (const id of ['slot1', 'slot2', 'slot3']) fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
+  age(root, 'slot1', OLD);
+  age(root, 'slot2', OLD);
+  const owners = { bbbb2222: own('blocked'), cccc3333: own('active') };
+  const judge = () => {
+    const d = at(root, '', NOW, { live: ['cccc3333', 'dddd4444'], owners, max: 4 });
+    Object.assign(d.facts!, { resumable: ['bbbb2222'] });
+    return d;
+  };
+  const report = slotsReport(judge());
+  assert.deepEqual(report.slots.map((s) => [s.id, s.stale, s.holderIs]), [['slot1', true, 'gone'], ['slot2', true, 'stopped'], ['slot3', false, 'live'], ['slot4', true, 'live']], JSON.stringify(report.slots.map((s) => s.why)));
+  const holders = () => readSlotState(root).slots.map((s) => s.holder ?? '-');
+  assert.deepEqual(holders(), ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'], 'reading the slots frees nothing: before w6484 only a take or a hand-run sweep did');
+  const logs: string[] = [];
+  let mode: 'warn' | 'on' = 'warn';
+  const sweep = async () => {
+    const d = judge();
+    const code = ffuSlotMain(['sweep'], d);
+    return { ok: code === 0, out: d.said.join('') + d.out.join('') };
+  };
+  const auto = new FfuSlotAutoSweep({ mode: () => mode, sweep, log: (s) => void logs.push(s) });
+  assert.deepEqual(await auto.onReport(report), ['slot1', 'slot2']);
+  assert.deepEqual(holders(), ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'], 'warn-only frees nothing');
+  assert.equal(logs.filter((l) => /would free/.test(l)).length, 2);
+  mode = 'on';
+  assert.deepEqual(await auto.onReport(report), ['slot1', 'slot2'], logs.join('\n'));
+  assert.deepEqual(holders(), ['-', '-', 'cccc3333', 'dddd4444'], 'both stale holds freed; the live one and the running stale one kept');
+  const r = readSlotState(root).rescues ?? [];
+  assert.equal(r.length, 1, 'only the stopped holder had work to save');
+  assert.ok(r[0].holder === 'bbbb2222' && r[0].pushed, JSON.stringify(r[0]));
+  const files = git(['ls-tree', '--name-only', r[0].branch], remote).split('\n').filter((f) => f.startsWith('wip'));
+  assert.equal(files.length, 10, 'all 10 uncommitted changes are on the pushed rescue branch');
+  assert.ok(logs.some((l) => l.startsWith("ffu slots: auto sweep: saved bbbb2222's work in slot2") && l.includes(`on branch ${r[0].branch}, pushed to origin`)), logs.join('\n'));
+  for (const id of ['slot1', 'slot2', 'slot3']) assert.ok(fs.existsSync(path.join(slotTarget(root, id), 'debug')), `${id}'s target stays warm`);
+  // The running holder writes on after the sweep; the next take that needs its slot saves that work before it resets it.
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot4'), 'after-sweep.rs'), '// written after the sweep\n');
+  const busy = { ...owners, eeee5551: own('active'), eeee5552: own('active') };
+  // The first take on feat gets released slot1; the next prefers slot4, already on feat, to slot2 and frees it.
+  const taker = (h: string) => at(root, h, NOW, { live: ['cccc3333', 'dddd4444', 'eeee5551', 'eeee5552'], owners: busy, max: 4 });
+  assert.equal(takeSlot(taker('eeee5551'), { branch: 'feat', remote }), 'slot1');
+  assert.equal(takeSlot(taker('eeee5552'), { branch: 'feat', remote }), 'slot4');
+  const saved = (readSlotState(root).rescues ?? []).find((x) => x.holder === 'dddd4444');
+  assert.ok(saved?.pushed, JSON.stringify(readSlotState(root).rescues));
+  assert.ok(git(['ls-tree', '--name-only', saved!.branch], remote).split('\n').includes('after-sweep.rs'), 'what the running holder wrote after the sweep is on its rescue branch');
+});
+
+test("w6484: the daemon's sweep process (runFfuSlotSweep, no session) frees a finished holder's pushed slot from cleanup-facts.json", async (t) => {
+  const { root, remote } = world(t);
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { max: 3 }), { branch: 'feat', remote }), 'slot1');
+  assert.equal(takeSlot(at(root, 'bbbb2222', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 3 }), { branch: 'feat', remote }), 'slot2');
+  const factsFile = path.join(root, 'cleanup-facts.json');
+  // aaaa1111 has gone; bbbb2222 still runs, though on no open request: the sessionless sweep leaves it to a take (w6495)
+  fs.writeFileSync(factsFile, JSON.stringify({ at: new Date().toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: ['bbbb2222'], resumable: [], open: [], closed: [], owners: {} }));
+  const r = await runFfuSlotSweep({ root, factsFile, max: 3 });
+  assert.equal(r.ok, true, r.out);
+  assert.match(r.out, /ffu-slot: freed slot1: held by aaaa1111, which is on no open request, and its work is pushed/);
+  assert.doesNotMatch(r.out, /freed slot2/);
+  assert.deepEqual(readSlotState(root).slots.map((s) => s.holder), [undefined, 'bbbb2222']);
+});
+
+test('w6484: a holder that resumes after a sweep freed its slot keeps the work it wrote there: the next take rescues it first (w6510)', async (t) => {
+  const { root, remote } = world(t);
+  const OLD = NOW - 255 * 60_000;
+  assert.equal(takeSlot(at(root, 'aaaa1111', OLD, { max: 2 }), { branch: 'feat', remote }), 'slot1');
+  age(root, 'slot1', OLD);
+  // aaaa1111 waits on CI, stopped past the grace: the daemon's sweep (no session) frees its pushed slot with nothing to save
+  const owners = { aaaa1111: own('blocked'), bbbb2222: own('active') };
+  const sweeper = at(root, '', NOW, { live: ['bbbb2222'], owners, max: 2 });
+  Object.assign(sweeper.facts!, { resumable: ['aaaa1111'] });
+  assert.deepEqual(sweepSlots(sweeper), ['slot1']);
+  assert.deepEqual(readSlotState(root).rescues ?? [], []);
+  // aaaa1111 resumes and goes on in its old checkout: a commit on no branch of origin, and an uncommitted file
+  const wt = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wt, 'committed.rs'), '// 1\n');
+  git(['add', 'committed.rs'], wt);
+  git(['-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '-m', 'resumed'], wt);
+  fs.writeFileSync(path.join(wt, 'uncommitted.rs'), '// 2\n');
+  const listed = slotsReport(at(root, 'bbbb2222', NOW, { live: ['aaaa1111', 'bbbb2222'], owners, max: 2 })).slots[0];
+  assert.ok(listed.free && !listed.stale && /released; its checkout has .* saved on a rescue branch first/.test(listed.why ?? ""), listed.why ?? "");
+  // another worker takes it: the work is saved under aaaa1111's name before the reset
+  assert.equal(takeSlot(at(root, 'bbbb2222', NOW, { live: ['aaaa1111', 'bbbb2222'], owners, max: 2 }), { branch: 'feat', remote }), 'slot1');
+  const r = readSlotState(root).rescues ?? [];
+  assert.equal(r.length, 1, JSON.stringify(r));
+  assert.ok(r[0].holder === 'aaaa1111' && r[0].pushed && r[0].branch.startsWith('rescue/ffu-slot/slot1-aaaa1111-'), JSON.stringify(r[0]));
+  const files = git(['ls-tree', '--name-only', r[0].branch], remote).split('\n');
+  assert.ok(files.includes('committed.rs') && files.includes('uncommitted.rs'), files.join(' '));
+  assert.ok(!fs.existsSync(path.join(wt, 'uncommitted.rs')), 'the checkout is reset for its new holder');
+  assert.equal(readSlotState(root).slots[0].freedFrom, undefined);
+});
+
+/** w6803: a GitHub stand-in for a test's pushes: refused while `down` says why, and GH007 for a pushed tip whose author or committer email is not a noreply one. */
+function github<D extends FfuSlotDeps>(d: D, o: { down?: string; gh007?: boolean }): D {
+  const real = d.git;
+  d.git = (args, cwd) => {
+    const i = args.indexOf('push');
+    if (i < 0) return real(args, cwd);
+    if (o.down) return { code: 1, out: '', err: o.down };
+    if (o.gh007) {
+      const src = args[args.length - 1].split(':')[0];
+      const who = real(['log', '-1', '--format=%ae %ce', src], cwd).out.trim().split(' ');
+      if (who.some((e) => !/@users\.noreply\.github\.com$/.test(e))) return { code: 1, out: '', err: 'remote: error: GH007: Your push would publish a private email address.\nTo github.com:x/ffu.git\n ! [remote rejected] (push declined due to email privacy restrictions)' };
+    }
+    return real(args, cwd);
+  };
+  return d;
+}
+
+test("w6803: the rescue commit is made as a noreply identity, not the machine's own; a push GitHub refuses is reported and tried again by a later sweep until it is on origin", (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { branch: 'feat', remote });
+  // m5's case: the machine's own identity is a private address (here the shared clone's config, which its checkouts read).
+  git(['config', 'user.email', 'someone@private.example'], path.join(root, 'ffu-sandboxes', 'repo'));
+  git(['config', 'user.name', 'Some One'], path.join(root, 'ffu-sandboxes', 'repo'));
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+  const gh = { down: 'remote: Internal Server Error' };
+  const b = github(at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners: { bbbb2222: own('active') } }), gh);
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
+  const r = readSlotState(root).rescues?.[0];
+  assert.ok(r && !r.pushed && /Internal Server Error/.test(r.pushError ?? ''), JSON.stringify(r));
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>', r.branch], repo), `${RESCUE_GIT_IDENTITY.name} <${RESCUE_GIT_IDENTITY.email}>|${RESCUE_GIT_IDENTITY.name} <${RESCUE_GIT_IDENTITY.email}>`, 'author and committer are the noreply identity');
+  assert.match(b.said.join(''), /ffu-slot: rescue push failed: rescue\/ffu-slot\/slot1-aaaa1111-[0-9a-f]{8} \(aaaa1111's work from slot1, [0-9a-f]{8}\) is in .* only, tried again on a later sweep: remote: Internal Server Error/);
+  assert.deepEqual(slotsReport(b).unpushedRescues?.map((x) => [x.branch, x.due]), [[r.branch, false]], 'the report names it; not due right after the try');
+
+  gh.down = '';
+  const early = github(at(root, 'cccc3333', NOW + 60_000 + RESCUE_RETRY_MS - 1, { live: ['bbbb2222', 'cccc3333'] }), gh);
+  sweepSlots(early);
+  assert.equal(readSlotState(root).rescues?.[0].pushed, false, 'not tried again before RESCUE_RETRY_MS');
+  assert.equal(slotsReport(at(root, 'cccc3333', NOW + 60_000 + RESCUE_RETRY_MS)).unpushedRescues?.[0].due, true, 'due once RESCUE_RETRY_MS passed');
+  const late = github(at(root, 'cccc3333', NOW + 60_000 + RESCUE_RETRY_MS, { live: ['bbbb2222', 'cccc3333'] }), gh);
+  sweepSlots(late);
+  const after = readSlotState(root).rescues?.[0];
+  assert.ok(after?.pushed && !after.pushError && !after.pushedAs, JSON.stringify(after));
+  assert.equal(git(['show', `${r.branch}:wip.rs`], remote), '// not committed', 'the work is on origin');
+  assert.match(late.said.join(''), /rescue pushed: aaaa1111's work from slot1 .* is on origin as rescue\/ffu-slot\/slot1-aaaa1111-/);
+  assert.equal(slotsReport(late).unpushedRescues, undefined);
+  assert.ok(git(['rev-parse', '--verify', `refs/heads/${r.branch}`], repo), 'the local branch stays');
+});
+
+test("w6803: a rescue made before the fix as a private address (m5's slot2-5a78ddd2-7e2a4052) is made again as the noreply identity on <branch>-noreply and pushed; the original stays local", (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { branch: 'feat', remote });
+  const wt = slotCheckout(root, 'slot1');
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  fs.writeFileSync(path.join(wt, 'wip.rs'), '// not committed\n');
+  git(['add', '-A'], wt);
+  git(['-c', 'user.name=Some One', '-c', 'user.email=someone@private.example', 'commit', '-qm', 'ffu-slot rescue: what aaaa1111 left uncommitted in slot1 on feat (w5885)'], wt);
+  const sha = git(['rev-parse', 'HEAD'], wt);
+  const branch = `rescue/ffu-slot/slot1-aaaa1111-${sha.slice(0, 8)}`;
+  git(['branch', '-f', branch, sha], repo);
+  git(['checkout', '-q', '--detach'], wt);
+  const file = path.join(root, 'ffu-sandboxes', 'slots.json');
+  const st = JSON.parse(fs.readFileSync(file, 'utf8'));
+  st.slots[0].freedFrom = st.slots[0].holder;
+  delete st.slots[0].holder;
+  st.rescues = [{ holder: 'aaaa1111', slot: 'slot1', branch, sha, from: 'feat', pushed: false, at: new Date(NOW).toISOString(), told: true }];
+  fs.writeFileSync(file, JSON.stringify(st));
+  const d = github(at(root, 'cccc3333', NOW + 60_000, { live: ['cccc3333'] }), { gh007: true });
+  sweepSlots(d);
+  const r = readSlotState(root).rescues?.[0];
+  assert.ok(r?.pushed && r.pushedAs === `${branch}-noreply`, JSON.stringify(r));
+  assert.equal(git(['rev-parse', `${branch}-noreply^{tree}`], remote), git(['rev-parse', `${sha}^{tree}`], repo), 'the same work');
+  assert.equal(git(['rev-parse', `${branch}-noreply^`], remote), git(['rev-parse', `${sha}^`], repo), 'on the same parent');
+  assert.equal(git(['log', '-1', '--format=%ae %ce', `${branch}-noreply`], remote), `${RESCUE_GIT_IDENTITY.email} ${RESCUE_GIT_IDENTITY.email}`);
+  assert.equal(git(['rev-parse', `refs/heads/${branch}`], repo), sha, 'the original stays local, unchanged');
+  assert.equal(spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: remote, env: GIT_ENV }).status, 1, 'the private address never reached origin');
+});
+
+test("w6803: a refused push of someone's own commit is never rewritten: it stays unpushed and reported", (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { branch: 'feat', remote });
+  const wt = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wt, 'mine.rs'), '// a worker commit\n');
+  git(['add', '-A'], wt);
+  git(['-c', 'user.name=Some One', '-c', 'user.email=someone@private.example', 'commit', '-qm', 'my own work'], wt);
+  const b = github(at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners: { bbbb2222: own('active') } }), { gh007: true });
+  takeSlot(b, { branch: 'feat', remote });
+  const r = readSlotState(root).rescues?.[0];
+  assert.ok(r && !r.pushed && !r.pushedAs && /GH007/.test(r.pushError ?? ''), JSON.stringify(r));
+  assert.match(b.said.join(''), /rescue push failed: .*GH007/);
+});
+
+test('w6803: rescueIdentity takes the run\'s own noreply identity (a worker\'s take), else the rescue bot\'s, never a private address', () => {
+  const env = (email: string) => ({ GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'gc.auto', GIT_CONFIG_VALUE_0: '0', GIT_CONFIG_KEY_1: 'user.name', GIT_CONFIG_VALUE_1: 'Final Factory', GIT_CONFIG_KEY_2: 'user.email', GIT_CONFIG_VALUE_2: email });
+  assert.deepEqual(rescueIdentity(env('481770+bryding@users.noreply.github.com')), { name: 'Final Factory', email: '481770+bryding@users.noreply.github.com' });
+  assert.deepEqual(rescueIdentity(env('someone@private.example')), { ...RESCUE_GIT_IDENTITY });
+  assert.deepEqual(rescueIdentity({}), { ...RESCUE_GIT_IDENTITY }, "the daemon's sweep: no identity of its own");
+  assert.match(RESCUE_GIT_IDENTITY.email, /@users\.noreply\.github\.com$/);
+});
+
+// ---- w7295: the holder is the session, not its process; a take never resets a dirty tree
+
+test("w7295: a holder stopped on a check-in (or restarting on an FF Factory update) with its request open keeps its slot, dirty or clean, however long the stop; it resumes with its changes in place", (t) => {
+  const { root, remote } = world(t);
+  const OLD = NOW - 255 * 60_000;
+  // biscuit, 2026-11-30: dfb35944 (w7254) held slot3 and stopped on a 90 min wake_me; its request stayed open (Working)
+  assert.equal(takeSlot(at(root, 'aaaa1111', OLD, { max: 2 }), { branch: 'feat', remote }), 'slot1');
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'notes.md'), '# not committed\n');
+  age(root, 'slot1', OLD);
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  const sweeper = at(root, '', NOW, { live: ['bbbb2222'], owners, max: 2 });
+  Object.assign(sweeper.facts!, { resumable: ['aaaa1111'] });
+  assert.deepEqual(sweepSlots(sweeper), [], "the daemon's sweep leaves it: before w7295 it freed it (stopped, unused 255 min)");
+  const report = slotsReport(sweeper);
+  assert.deepEqual(report.slots.map((s) => [s.id, s.free, s.stale]), [['slot1', false, false]], JSON.stringify(report.slots.map((s) => s.why)));
+  assert.match(report.slots[0].why ?? '', /held by aaaa1111, stopped until its check-in or restart with its request open/);
+  const other = at(root, 'bbbb2222', NOW, { live: ['bbbb2222'], owners, max: 1 });
+  Object.assign(other.facts!, { resumable: ['aaaa1111'] });
+  assert.throws(() => takeSlot(other, { branch: 'feat', remote }), /all 1 ffu slots are held .*stopped until its check-in or restart/, "and another worker's take leaves it too");
+  assert.deepEqual(readSlotState(root).slots.map((s) => s.holder), ['aaaa1111']);
+  // it resumes (live again) on the new code and takes its branch again: the same checkout, the change still there
+  const back = at(root, 'aaaa1111', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners, max: 2 });
+  assert.equal(takeSlot(back, { branch: 'feat', remote }), 'slot1');
+  assert.equal(fs.readFileSync(path.join(slotCheckout(root, 'slot1'), 'notes.md'), 'utf8'), '# not committed\n');
+  assert.deepEqual(readSlotState(root).rescues ?? [], []);
+  // a waiting holder (blocked on CI or a person) still gives a slot up past the grace, its work rescued (w5885, unchanged)
+  const waiting = at(root, '', NOW, { live: ['bbbb2222'], owners: { aaaa1111: own('blocked'), bbbb2222: own('active') }, max: 2 });
+  Object.assign(waiting.facts!, { resumable: ['aaaa1111'] });
+  age(root, 'slot1', OLD);
+  assert.deepEqual(sweepSlots(waiting), ['slot1']);
+  assert.equal(readSlotState(root).rescues?.[0]?.holder, 'aaaa1111');
+});
+
+test('w7295: the session a sweep freed gets its slot back as it left it, with what it wrote there since; never reset onto a rescue branch', (t) => {
+  const { root, remote } = world(t);
+  const OLD = NOW - 255 * 60_000;
+  assert.equal(takeSlot(at(root, 'aaaa1111', OLD, { max: 2 }), { branch: 'feat', remote }), 'slot1');
+  age(root, 'slot1', OLD);
+  const owners = { aaaa1111: own('blocked'), bbbb2222: own('active') };
+  const sweeper = at(root, '', NOW, { live: ['bbbb2222'], owners, max: 2 });
+  Object.assign(sweeper.facts!, { resumable: ['aaaa1111'] });
+  assert.deepEqual(sweepSlots(sweeper), ['slot1'], 'a waiting holder past the grace, its work pushed');
+  // w7254 resumed and wrote its docs in the released checkout; the hook refused its commit, and it took its branch again
+  const wt = slotCheckout(root, 'slot1');
+  fs.mkdirSync(path.join(wt, 'docs'));
+  fs.writeFileSync(path.join(wt, 'docs', 'G6i.md'), '# measured\n');
+  fs.appendFileSync(path.join(wt, 'Cargo.toml'), '# edited\n');
+  const a = at(root, 'aaaa1111', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners: { aaaa1111: own('active'), bbbb2222: own('active') }, max: 2 });
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  assert.match(a.said.join(''), /gave you back slot1 on feat, which a sweep freed while you were stopped; its checkout is as you left it/);
+  assert.equal(fs.readFileSync(path.join(wt, 'docs', 'G6i.md'), 'utf8'), '# measured\n', 'the untracked file stays');
+  assert.match(fs.readFileSync(path.join(wt, 'Cargo.toml'), 'utf8'), /# edited/, 'and the uncommitted edit');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), 'feat');
+  assert.deepEqual(readSlotState(root).rescues ?? [], [], 'nothing moved to a rescue branch');
+  const s = readSlotState(root).slots[0];
+  assert.ok(s.holder === 'aaaa1111' && s.freedFrom === undefined, JSON.stringify(s));
+});
+
+test('w7295: a take never resets a dirty released checkout: its changes become a WIP commit on a pushed rescue branch, and when that commit fails the take is refused with the tree as it was', (t) => {
+  const { root, remote } = world(t);
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { max: 1 }), { branch: 'feat', remote }), 'slot1');
+  assert.deepEqual(releaseSlot(at(root, 'aaaa1111', NOW, { max: 1 })), ['slot1']);
+  // written after the release (a process that went on in its old cd): before w7295 the next take's reset and clean deleted it
+  const wt = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wt, 'late.rs'), '// after the release\n');
+  // the WIP commit fails: the take is refused, the file and the slot's state stay
+  const refused = at(root, 'bbbb2222', NOW, { live: ['bbbb2222'], owners, max: 1 });
+  const real = refused.git;
+  refused.git = (args, cwd, env) => (args.includes('commit') ? { code: 1, out: '', err: 'fatal: unable to write new index file' } : real(args, cwd, env));
+  assert.throws(() => takeSlot(refused, { remote }), /git commit/);
+  assert.equal(fs.readFileSync(path.join(wt, 'late.rs'), 'utf8'), '// after the release\n', 'refused: the checkout is untouched');
+  assert.equal(readSlotState(root).slots[0].holder, undefined);
+  // the commit works: saved first, then reset for the new holder
+  const b = at(root, 'bbbb2222', NOW, { live: ['bbbb2222'], owners, max: 1 });
+  assert.equal(takeSlot(b, { remote }), 'slot1');
+  const r = readSlotState(root).rescues ?? [];
+  assert.equal(r.length, 1, JSON.stringify(r));
+  assert.ok(r[0].pushed && r[0].from === 'feat', JSON.stringify(r[0]));
+  assert.equal(git(['show', `${r[0].branch}:late.rs`], remote), '// after the release');
+  assert.match(b.said.join(''), /saved released's work in slot1 \([0-9a-f]{8}\) on branch rescue\/ffu-slot\/slot1-released-/);
+  assert.ok(!fs.existsSync(path.join(wt, 'late.rs')), 'reset only once saved');
+});
+
+test("w5616 (review w7445): a free slot goes first to a taker whose CARGO_HOME built it, before a warmer one; a take with another home is told its dependencies rebuild", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const fwd = (p: string) => p.split(path.sep).join('/');
+  const a = { ...deps(root, 'aaaa1111', { live: ['aaaa1111', 'bbbb2222'] }), cargoHome: home('slotA') };
+  const b = { ...deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'] }), cargoHome: home('slotB'), now: () => Date.now() + 60_000 };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot1')?.cargoHome, fwd(home('slotA')));
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  assert.deepEqual(releaseSlot(b), ['slot2']);
+  const a2 = { ...deps(root, 'cccc3333', { live: ['cccc3333'] }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(a2, { remote }), 'slot1', "slotA's home built slot1: it goes first though slot2 was used later");
+  assert.doesNotMatch(a2.said.join(''), /another CARGO_HOME/);
+  const c = { ...deps(root, 'dddd4444', { live: ['cccc3333', 'dddd4444'] }), cargoHome: home('slotC') };
+  assert.equal(takeSlot(c, { remote }), 'slot2');
+  assert.match(c.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
+  assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot2')?.cargoHome, fwd(home('slotC')), 'it now records the new home');
+});
+
+test("w5616 (review w7454): a same-home slot whose last holder left work is not taken before a clean slot; the clean one goes, and nothing is rescued", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+  const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  assert.deepEqual(releaseSlot(b), ['slot2']);
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+  const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['aaaa1111', 'cccc3333'], owners: { cccc3333: own('active') }, max: 2 }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(c, { remote }), 'slot2', "slot1 was built with slotA's home, but its finished holder's work would have to be rescued");
+  assert.deepEqual(readSlotState(root).rescues ?? [], [], 'no rescue');
+  assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')), "aaaa1111's work stays where it was");
+  assert.match(c.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
+});
+
+test("w5616 (reviews w7454, w7455): a Medium agent's take records the CARGO_HOME it keeps: a non-sandbox worker with the same one is told of no rebuild, a sandbox taker is", (t) => {
+  const { root, remote } = world(t);
+  const shared = path.join(root, 'cache', 'cargo');
+  const fwd = (p: string) => p.split(path.sep).join('/');
+  const m = { ...deps(root, 'aaaa1111', { live: ['aaaa1111'] }), cargoHome: shared, medium: '1', keptCargoHome: shared };
+  assert.equal(takeSlot(m, { remote }), 'slot1');
+  assert.ok(!m.out.join('').includes('CARGO_HOME'), 'take still exports no CARGO_HOME to a Medium agent (w5947)');
+  assert.equal(readSlotState(root).slots[0].cargoHome, fwd(shared));
+  assert.deepEqual(releaseSlot(m), ['slot1']);
+  const w = { ...deps(root, 'bbbb2222', { live: ['bbbb2222'] }), cargoHome: shared };
+  assert.equal(takeSlot(w, { remote }), 'slot1');
+  assert.doesNotMatch(w.said.join(''), /another CARGO_HOME/, 'the same folder: nothing rebuilds');
+  assert.deepEqual(releaseSlot(w), ['slot1']);
+  const m2 = { ...deps(root, 'cccc3333', { live: ['cccc3333'] }), medium: '1', keptCargoHome: undefined };
+  assert.equal(takeSlot(m2, { remote }), 'slot1');
+  assert.equal(readSlotState(root).slots[0].cargoHome, '(inherited)', 'a Medium home that is not known');
+  assert.deepEqual(releaseSlot(m2), ['slot1']);
+  const s = { ...deps(root, 'dddd4444', { live: ['dddd4444'] }), cargoHome: path.join(root, 'cache', 'slots', 'slotA', 'cargo') };
+  assert.equal(takeSlot(s, { remote }), 'slot1');
+  assert.match(s.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
+});
+
+test("w5616 (review w7456): one take runs git status at most once per free slot for the order, and on the branch's slots only when the branch has one", (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444', 'eeee5555'];
+  const takers = live.slice(0, 4).map((s, i) => at(root, s, NOW + i * 60_000, { live, max: 4 }));
+  takers.forEach((d, i) => assert.equal(takeSlot(d, { branch: i === 3 ? 'feat' : undefined, remote }), `slot${i + 1}`));
+  for (const d of takers) releaseSlot(d);
+  const statuses = (branch: string | undefined) => {
+    const e = at(root, 'eeee5555', NOW + 300_000, { live, max: 4 });
+    const n: Record<string, number> = {};
+    const real = e.git;
+    e.git = (args, cwd, env) => {
+      const k = /slot\d+/.exec(cwd ?? '')?.[0] ?? 'elsewhere';
+      if (args.includes('status')) n[k] = (n[k] ?? 0) + 1;
+      return real(args, cwd, env);
+    };
+    const id = takeSlot(e, { branch, remote });
+    releaseSlot(e);
+    return { id, n };
+  };
+  // The taken slot's checkout also gets the three a take ran before this PR (measured on main: 3, on the taken slot only).
+  const feat = statuses('feat');
+  assert.equal(feat.id, 'slot4');
+  assert.deepEqual(feat.n, { slot4: 4 }, "the branch has a clean slot: the other checkouts are not looked at, and slot4's once for the order");
+  const any = statuses(undefined);
+  for (const [id, k] of Object.entries(any.n)) assert.equal(k, id === any.id ? 4 : 1, `${id}: git status once for the order`);
+  assert.equal(Object.keys(any.n).length, 4, 'every free slot is looked at once');
+});
+
+test("w5616 (review w7455): a RELEASED same-home slot written to after its release is not taken before a clean slot; the clean one goes, and nothing is rescued", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+  const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  assert.deepEqual(releaseSlot(b), ['slot2']);
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// written after the release\n');
+  const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['cccc3333'], max: 2 }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(c, { remote }), 'slot2', "slot1 was built with slotA's home, but what is in it would have to be rescued");
+  assert.deepEqual(readSlotState(root).rescues ?? [], [], 'no rescue');
+  assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')), 'the work stays where it was');
+});
+
+for (const left of ['held by a finished holder', 'released'] as const) {
+  test(`w5616 (review w7455): the branch's only slot needs a rescue (${left}) and was built with another home: a clean slot built with the taker's home is taken instead, with no rescue`, (t) => {
+    const { root, remote } = world(t);
+    const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+    const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+    const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+    assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+    assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot2');
+    assert.deepEqual(releaseSlot(b), ['slot2']);
+    if (left === 'released') assert.deepEqual(releaseSlot(a), ['slot1']);
+    fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+    const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['aaaa1111', 'cccc3333'], owners: { cccc3333: own('active') }, max: 2 }), cargoHome: home('slotA') };
+    assert.equal(takeSlot(c, { branch: 'feat', remote }), 'slot2', 'slot1 is on feat, but it needs a rescue and was built with slotB\'s home');
+    assert.deepEqual(readSlotState(root).rescues ?? [], [], 'no rescue');
+    assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')));
+    assert.doesNotMatch(c.said.join(''), /another CARGO_HOME/);
+  });
+}
+
+test("w5616 (review w7454): when no slot on the branch was built with the taker's home, a clean one built with it is taken instead", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+  const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+  assert.equal(takeSlot(a, { branch: 'other', remote }), 'slot1');
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot2');
+  releaseSlot(a);
+  releaseSlot(b);
+  const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['cccc3333'], max: 2 }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(c, { branch: 'feat', remote }), 'slot1', "slot2 is on feat, but slot1 was built with slotA's home");
+  assert.doesNotMatch(c.said.join(''), /another CARGO_HOME/);
+});
+
+// w7548: the slots' lock and the line for a slot (LothDesktop, 2026-12-01: nine workers waited 30-60 min on four held slots).
+
+test('w7548: a lock left by a stopped take is taken over at once when its process is gone, and after LOCK_STALE_MS when not known', (t) => {
+  const { root, remote } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, 'owner'), `dead1234 ${new Date().toISOString()} pid=4242\n`);
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = (p) => p !== 4242;
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 0, 'no wait for a gone owner');
+  assert.match(a.said.join(''), /took over the slots' lock: its owner \(process 4242\) no longer runs/);
+  assert.ok(!fs.existsSync(lock), 'the lock is given back after the take');
+
+  // An owner that runs (or an old lock with no pid) holds it: `take --wait` looks again past LOCK_WAIT_MS instead of giving up
+  // (exit 3 was w7515's and w7539's), and the lock goes once it is older than LOCK_STALE_MS.
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner'), `live5678 ${new Date().toISOString()}\n`);
+  let clock = Date.now();
+  const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'], max: 2 });
+  b.now = () => clock;
+  b.sleep = (ms) => void (clock += ms);
+  assert.equal(ffuSlotMain(['take', '--wait', '30'], b), 0, b.said.join(''));
+  assert.match(b.said.join(''), /held over 15 min/);
+  assert.ok(clock - Date.now() >= 14 * 60_000, 'it waited for the stale line, not less');
+});
+
+test('w7548: contenders for the lock go in the order they came; a gone contender\'s ticket is dropped', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const older = path.join(line, `${String(Date.now() - 5000).padStart(15, '0')}-${String(777).padStart(10, '0')}-aaaaaa`);
+  const gone = path.join(line, `${String(Date.now() - 9000).padStart(15, '0')}-${String(4242).padStart(10, '0')}-bbbbbb`);
+  fs.writeFileSync(older, 'xxxx pid=777\n');
+  fs.writeFileSync(gone, 'yyyy pid=4242\n');
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = (p) => p !== 4242;
+  let slept = 0;
+  a.sleep = () => {
+    if (++slept === 3) fs.rmSync(older); // the one before it takes and gives back the lock
+  };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 3, 'it waited its turn behind the running contender, not behind the gone one');
+  assert.ok(!fs.existsSync(gone), "the gone contender's ticket was dropped");
+  assert.deepEqual(fs.readdirSync(line), [], 'its own ticket is gone too');
+});
+
+test('w7548: a freed slot goes to the worker that waited longest; one that stopped asking holds nothing back', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active'), cccc3333: own('active') };
+  const a = at(root, 'aaaa1111', NOW, { live, owners });
+  takeSlot(a, { remote });
+  const b = at(root, 'bbbb2222', NOW + 60_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], b), 4, 'b asks first and is refused');
+  const c = at(root, 'cccc3333', NOW + 90_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], c), 4, 'c asks after b');
+  assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['bbbb2222', 'cccc3333']);
+  releaseSlot(a);
+  // c (a repeat taker) looks first after the release: the slot is b's, who is still asking.
+  const c2 = at(root, 'cccc3333', NOW + 120_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], c2), 4);
+  assert.match(c2.said.join(''), /1 worker\(s\) asked for an ffu slot before you and still wait \(bbbb2222\)/);
+  const b2 = at(root, 'bbbb2222', NOW + 150_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], b2), 0, b2.said.join(''));
+  assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['cccc3333'], 'b left the line with its slot');
+  const l = at(root, 'cccc3333', NOW + 150_000, { live, owners });
+  assert.equal(ffuSlotMain(['list'], l), 0);
+  assert.match(l.out.join(''), /^waiting\tcccc3333\t/m);
+
+  // b gives it back; d asks, while c stopped asking 4 min ago (a wake_me): d is not held back by c.
+  releaseSlot(b2);
+  const d = at(root, 'dddd4444', NOW + 150_000 + 4 * 60_000, { live: [...live, 'dddd4444'], owners: { ...owners, dddd4444: own('active') } });
+  assert.equal(ffuSlotMain(['take'], d), 0, d.said.join(''));
+});
+
+test('w7581: back-to-back waits keep their place: a slot freed in the gap between two takes stays the waiter\'s', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active'), cccc3333: own('active') };
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners }), { remote });
+  // b waited long (its first refusal 40 min ago, asking again every few minutes), then its take --wait ended.
+  for (let m = 0; m <= 40; m += 5) assert.equal(ffuSlotMain(['take'], at(root, 'bbbb2222', NOW + m * 60_000, { live, owners })), 4);
+  // The slot frees 90 s after b's wait ended, and c, new, asks first: refused, b is still in line and counted as asking.
+  releaseSlot(at(root, 'aaaa1111', NOW + 41 * 60_000, { live, owners }));
+  assert.equal(ffuSlotMain(['take'], at(root, 'cccc3333', NOW + 41.5 * 60_000, { live, owners })), 4);
+  // b's next wait starts 2.5 min after the last: it gets the slot.
+  const b = at(root, 'bbbb2222', NOW + 42.5 * 60_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], b), 0, b.said.join(''));
+});
+
+test('w7581: the slot report names the waiters in line, and take --wait says once, after 20 min, that a move needs a turn end', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 1 }), { remote });
+  let clock = NOW + 60_000;
+  const b = at(root, 'bbbb2222', clock, { live, owners, max: 1 });
+  b.now = () => clock;
+  b.sleep = (ms) => void (clock += ms);
+  assert.equal(ffuSlotMain(['take', '--branch', 'w7581-b', '--wait', '25'], b), 4);
+  const said = b.said.join('');
+  assert.equal(said.match(/FF Factory can move you/g)?.length, 1, said);
+  assert.match(said, /you have waited 20 min in line here; .*between turns/);
+  const r = slotsReport(b);
+  assert.deepEqual(r.waiters?.map((w) => [w.session, w.since, w.branch]), [['bbbb2222', new Date(NOW + 60_000).toISOString(), 'w7581-b']]);
+});
+
+test('w7548: a refused take fetches the shared clone at most every FETCH_FRESH_MS; a take that gets a slot always fetches', (t) => {
+  const { root, remote } = world(t);
+  const count = (d: FfuSlotDeps) => {
+    let n = 0;
+    const g = d.git;
+    d.git = (args, cwd, env) => {
+      if (args[0] === 'fetch') n++;
+      return g(args, cwd, env);
+    };
+    return () => n;
+  };
+  const a = deps(root, 'aaaa1111', { max: 1 });
+  a.now = () => Date.now();
+  const fa = count(a);
+  takeSlot(a, { remote });
+  assert.equal(fa(), 1);
+  const b = deps(root, 'bbbb2222', { max: 1, live: ['aaaa1111', 'bbbb2222'] });
+  b.now = () => Date.now();
+  const fb = count(b);
+  for (let i = 0; i < 3; i++) assert.equal(ffuSlotMain(['take'], b), 4);
+  assert.equal(fb(), 0, 'three refused takes within 2 min of the last fetch: none fetched');
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(fa(), 2, 'a take that gets (or keeps) a slot fetches even when the last fetch is fresh');
+});
+
+test('review w7552 P2-1: a waiter is never set aside a slot it holds itself, so another worker may take it', () => {
+  const slot = (id: string, holder?: string) => ({ id, ...(holder ? { holder } : {}) });
+  const w = (session: string) => ({ session, since: '2026-12-01T22:00:00Z', seen: '2026-12-01T22:00:00Z' });
+  // H holds slot1 (free for others: stale, its work rescued first) and waits for a second slot: slot1 is no use to H.
+  assert.deepEqual(setAside([w('hhhh')], [slot('slot1', 'hhhh')], 0), { left: [slot('slot1', 'hhhh')], makeable: 0, served: 0 });
+  // Two waiters, two free slots, one held by the first: each gets one it can use, nothing is left for a third.
+  const two = setAside([w('hhhh'), w('wwww')], [slot('slot1', 'hhhh'), slot('slot2')], 0);
+  assert.deepEqual([two.left.length, two.served], [0, 2]);
+  // A new slot the cap allows goes to a waiter when no free one suits it.
+  assert.deepEqual(setAside([w('hhhh')], [slot('slot1', 'hhhh')], 1), { left: [slot('slot1', 'hhhh')], makeable: 0, served: 1 });
+});
+
+test('review w7552 P2-2: a lock ticket nobody rewrote for a minute is dropped even if its pid runs again (Windows reuses pids)', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const old = Date.now() - 5 * 60_000;
+  const reused = path.join(line, `${String(old).padStart(15, '0')}-${String(777).padStart(10, '0')}-aaaaaa`);
+  fs.writeFileSync(reused, `xxxx pid=777 seen=${old}\n`);
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = () => true;
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 0, 'it did not wait behind the stale ticket');
+  assert.ok(!fs.existsSync(reused));
+});
+
+test('w7548 EPERM: a live ticket caught mid-rewrite (empty) is kept, not dropped as stale', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const old = Date.now() - 5 * 60_000;
+  const live = path.join(line, `${String(old).padStart(15, '0')}-${String(777).padStart(10, '0')}-aaaaaa`);
+  fs.writeFileSync(live, ''); // the waiter's writeFileSync has truncated it and not yet written
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = () => true;
+  let slept = 0;
+  a.sleep = () => {
+    slept++;
+    if (slept === 2) fs.rmSync(live); // the waiter ahead goes
+  };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.ok(slept >= 2, 'it waited behind the live ticket');
+});
+
+test('w7548 EPERM: fileBusy names the Windows errors of a file in use', () => {
+  const err = (code: string) => Object.assign(new Error(code), { code });
+  assert.ok(fileBusy(err('EPERM')) && fileBusy(err('EBUSY')) && fileBusy(err('EACCES')));
+  assert.ok(!fileBusy(err('ENOENT')) && !fileBusy(new Error('x')));
+});
+
+test('review w7566: an empty ticket ages by its mtime; a dead pid drops it at once; an unreadable one is still aged', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const old = Date.now() - 5 * 60_000;
+  const name = (pid: number, tag: string) => path.join(line, `${String(old).padStart(15, '0')}-${String(pid).padStart(10, '0')}-${tag}`);
+  // A take killed mid-write whose pid runs again (Windows reuse): its empty ticket last changed 5 min ago, so it is dropped.
+  const reused = name(777, 'aaaaaa');
+  fs.writeFileSync(reused, '');
+  fs.utimesSync(reused, old / 1000, old / 1000);
+  // A dead pid's empty ticket, written just now: dropped at once by the pid check.
+  const dead = name(888, 'bbbbbb');
+  fs.writeFileSync(dead, '');
+  // A ticket whose read fails EPERM every time (another account's ACL), stale by mtime: dropped, not kept for good.
+  const locked = name(999, 'cccccc');
+  fs.writeFileSync(locked, 'x');
+  fs.utimesSync(locked, old / 1000, old / 1000);
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (p === locked) throw Object.assign(new Error('EPERM'), { code: 'EPERM', path: locked });
+    return (read as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = (pid) => pid !== 888;
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 0, 'it waited behind none of them');
+  assert.ok(!fs.existsSync(reused) && !fs.existsSync(dead) && !fs.existsSync(locked));
+});
+
+const busy = (code: string, p: string) => Object.assign(new Error(`${code}, busy: '${p}'`), { code, path: p });
+
+test('review w7568: a lock folder that fails busy a few times is polled, and one that keeps failing is said with its code', (t) => {
+  const { root, remote } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  const mkdir = fs.mkdirSync;
+  let fails = 2;
+  t.mock.method(fs, 'mkdirSync', (p: fs.PathLike, ...rest: unknown[]) => {
+    if (p === lock && fails > 0) {
+      fails--;
+      throw busy('EPERM', lock);
+    }
+    return (mkdir as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 2, 'it polled past the delete-pending folder');
+  // A folder that fails every time: the take ends within seconds of polls, naming the code, not after 10 min as a held lock.
+  fails = Infinity;
+  const b = deps(root, 'bbbb2222');
+  slept = 0;
+  b.sleep = () => void slept++;
+  assert.throws(() => takeSlot(b, { remote }), /could not be made: EPERM 20 times in a row/);
+  assert.equal(slept, 19);
+});
+
+test('review w7568: an owner file that cannot be written leaves no ownerless lock behind', (t) => {
+  const { root, remote } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  const owner = path.join(lock, 'owner');
+  const write = fs.writeFileSync;
+  let fails = 1;
+  t.mock.method(fs, 'writeFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (p === owner && fails > 0) {
+      fails--;
+      throw busy('EBUSY', owner);
+    }
+    return (write as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  let slept = 0;
+  a.sleep = () => {
+    slept++;
+    assert.ok(!fs.existsSync(lock), 'the ownerless lock was removed before the next poll');
+  };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 1, 'one poll, not a 10 min wait behind itself');
+  // Any other owner-file error is thrown, and the lock is still removed.
+  t.mock.method(fs, 'writeFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (p === owner) throw busy('ENOSPC', owner);
+    return (write as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  assert.throws(() => takeSlot(deps(root, 'bbbb2222'), { remote }), /ENOSPC/);
+  assert.ok(!fs.existsSync(lock));
+});
+
+test('review w7568: take --wait rides out 5 lock-file errors in a row, then names a permissions problem', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (typeof p === 'string' && path.dirname(p) === line) throw busy('EACCES', p);
+    return (write as (...a: unknown[]) => unknown)(p, ...rest);
+  });
+  const a = deps(root, 'aaaa1111');
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.throws(() => takeSlotWaiting(a, { remote }, 9), /failed 6 times in a row: EACCES.*permissions/s);
+  assert.equal(slept, 5);
+  assert.equal(a.said.filter((s) => /a file error on the slots' lock/.test(s)).length, 5);
+});
+
+test('w5616 (review w7766 2): a lock held past its wait answers 5 to the daemon\'s one-try run, so it looks again, and 3 elsewhere', (t) => {
+  const { root } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, 'owner'), `live5678 ${new Date().toISOString()}\n`);
+  const before = process.env.FF_FFU_SLOT_LEASE;
+  t.after(() => (before === undefined ? delete process.env.FF_FFU_SLOT_LEASE : (process.env.FF_FFU_SLOT_LEASE = before)));
+  for (const [lease, code] of [[undefined, 3], ['run', 5]] as const) {
+    if (lease === undefined) delete process.env.FF_FFU_SLOT_LEASE;
+    else process.env.FF_FFU_SLOT_LEASE = lease;
+    let clock = Date.now();
+    const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'], max: 2 });
+    b.now = () => clock;
+    b.sleep = (ms) => void (clock += ms);
+    assert.equal(ffuSlotMain(['take'], b), code, `${lease ?? 'no lease'}: ${b.said.join('')}`);
+  }
+});
+
+
+test("w7946: a slot's cargo runner starts the workers' node, never the daemon's, and a runner node that is gone is caught and rewritten", (t) => {
+  // LothDesktop, 2026-12-03: the daemon's slot report wrote its own node (V:/ffw/daemon/node-v24.22.1, closed to Low workers)
+  // into every slot, and `cargo test` there failed with "Access is denied".
+  const R = 'V:\\ffw';
+  const agent = path.win32.join(R, 'tools', 'node', 'node.exe');
+  const daemonNode = path.win32.join(R, 'daemon', 'node-v24.22.1', 'node.exe');
+  const has = (...files: string[]) => (p: string) => files.includes(p);
+  assert.equal(slotRunnerNode(R, 'win32', has(agent, daemonNode), daemonNode), agent, "the daemon's report names the agent node");
+  assert.equal(slotRunnerNode(R, 'win32', has(agent), agent), agent, "a worker's take names the same node");
+  assert.equal(slotRunnerNode(R, 'win32', has(daemonNode), daemonNode), undefined, 'no agent node yet: no runner, never the daemon node');
+  const posixNode = '/srv/ffw/daemon/node-v24/bin/node';
+  assert.equal(slotRunnerNode('/srv/ffw', 'linux', has(posixNode), posixNode), posixNode, 'macOS and Linux: the node the shims run');
+  assert.equal(slotRunnerNode('/srv/ffw', 'darwin', has(), '/gone/node'), undefined, 'a node that is gone is never named');
+
+  assert.equal(cargoConfigRunnerNode('[build]\nincremental = false\n'), undefined);
+  assert.equal(cargoConfigRunnerNode(`[target.'cfg(all())']\nrunner = ["V:/ffw/daemon/node-v24.22.1/node.exe", "--experimental-strip-types", "V:/ffw/ffu-sandboxes/slot2/.cargo/ffu-test-runner.ts"]\n`), 'V:/ffw/daemon/node-v24.22.1/node.exe');
+
+  const { root } = world(t);
+  const cfgFile = path.join(root, 'ffu-sandboxes', 'slot2', '.cargo', 'config.toml');
+  fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+  const gone = path.join(root, 'daemon', 'node-v0.0.0', 'node.exe').split(path.sep).join('/');
+  fs.writeFileSync(cfgFile, `[build]\nincremental = false\n[target.'cfg(all())']\nrunner = [${JSON.stringify(gone)}, "runner.ts"]\n`);
+  assert.match(slotRunnerProblem(root, 'slot2') ?? '', /slot2's cargo runner names .*node-v0\.0\.0/, 'the check catches a runner node that is not there');
+  // the same code path the take and the daemon's slot report (refreshSlotCargoConfigs) run, so an update repairs every slot
+  writeSlotCargoConfig(root, 'slot2');
+  assert.equal(slotRunnerProblem(root, 'slot2'), undefined, 'the rewrite names a node that is there, or none');
+  assert.doesNotMatch(fs.readFileSync(cfgFile, 'utf8'), /node-v0\.0\.0/);
+  assert.equal(slotRunnerProblem(root, 'slot9'), undefined, 'a slot with no config has no problem');
+
+  // the parser reads what the writer writes, node flags included
+  const fake = path.join(root, 'fake-node', 'node');
+  fs.mkdirSync(path.dirname(fake), { recursive: true });
+  fs.writeFileSync(fake, '');
+  writeSlotCargoConfig(root, 'slot2', fake, undefined, ['--experimental-strip-types']);
+  assert.equal(cargoConfigRunnerNode(fs.readFileSync(cfgFile, 'utf8')), fake.split(path.sep).join('/'));
+  assert.equal(slotRunnerProblem(root, 'slot2'), undefined);
+  // a Windows runner in the daemon's folder is caught even where a Low worker's existence check answers true
+  const inDaemon = path.join(root, 'daemon', 'node-v24.22.1', 'node.exe');
+  fs.mkdirSync(path.dirname(inDaemon), { recursive: true });
+  fs.writeFileSync(inDaemon, '');
+  writeSlotCargoConfig(root, 'slot2', inDaemon);
+  assert.match(slotRunnerProblem(root, 'slot2', fs.existsSync, 'win32') ?? '', /in the daemon's folder/);
+  assert.equal(slotRunnerProblem(root, 'slot2', fs.existsSync, 'linux'), undefined, "off Windows the daemon's node is the shims' node");
 });

@@ -18,7 +18,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { heldNotStarted, unitySlotsLine } from '../shared/fleet.ts';
-import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, HELD_WAIT_CAP_MS, RpcBenchTicket, type BenchMode, type TicketLike } from './benchQueue.ts';
+import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, sessionTempOf, HELD_WAIT_CAP_MS, RpcBenchTicket, type BenchMode, type TicketLike } from './benchQueue.ts';
 import { asWorkPriority, priorityRank, raiseOne, type PairRaise, type UnitySlotsReport, type WorkPriority } from '../shared/types.ts';
 import { benchLockDir, foreignTimedHold } from './benchLock.ts';
 import { editorBenchSession } from './benchRaise.ts';
@@ -26,6 +26,7 @@ import { personHoldReason } from './personPlay.ts';
 import { batchUnityLogFile } from './sharedCaches.ts';
 import { beeAccessDenied, compilerServerAdvice, compilerServers, logFileArg, logTail } from './compilerServer.ts';
 import { rpcAvailable, rpcCall, RpcRefused, RpcUnavailable, type Caller } from './daemonRpc.ts';
+import { isMainModule } from './isMain.ts';
 
 /**
  * The pointer a worker-root install (w513, scripts/worker/worker.ts) leaves for scripts outside the daemon: its mailbox
@@ -86,11 +87,63 @@ export function editorStatusEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...env, UNITY_MCP_STATUS_DIR: dir };
 }
 
+/**
+ * w5961: on a Mac whose Seatbelt worker fence is on, the daemon gives sandbox agents FF_UNITY_EDITOR_HOME, `<root>/home`
+ * (daemon.ts slotEnv), the home its own fenced editors get (machine/unity.ts macEditorFenceFor). A second editor a worker
+ * opens under `unity-slot run` (a peer run's ParrelSync clone) inherits the worker's profile, and with the real home Unity
+ * is refused its window layout in ~/Library/Preferences/Unity/Editor-5.x and stops on a hidden "Moving file failed" modal
+ * with no MCP bridge (measured on m5 in w5806: log ends at `[LAYOUT] About to save layout` + `Curl error 23`, 10+ minutes;
+ * HOME alone did not help, Foundation's home follows CFFIXED_USER_HOME). So an interactive Unity editor run gets HOME and
+ * CFFIXED_USER_HOME at that folder (it loaded in 10.6 s and its bridge came up so). Only the editor binary itself, and never
+ * a `-batchmode` run: a script keeps the person's home for git and the rest, and a batch run under a moved home with no
+ * licensing client already running starts its own there and quits unlicensed (machine/unity.ts licensingClientRunning).
+ */
+export function editorHomeEnv(rest: string[], env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const home = env.FF_UNITY_EDITOR_HOME;
+  const [cmd = '', ...args] = rest;
+  if (!home || platform !== 'darwin' || !isUnityBinary({ cmd, name: '' }, 'darwin') || args.some((a) => /^-batchmode$/i.test(a))) return env;
+  try {
+    fs.mkdirSync(home, { recursive: true });
+  } catch {
+    // the daemon's fenced editor start makes it too
+  }
+  return { ...env, HOME: home, CFFIXED_USER_HOME: home };
+}
+
+/**
+ * w7441: on a Mac, a run whose HOME is a home of its own (a worker's, server/workerIsolation.ts) gets CFFIXED_USER_HOME there
+ * too, unless it has one. Unity reads HOME for its licenses and Mono, but Foundation's home follows only CFFIXED_USER_HOME:
+ * a batch Unity under a worker HOME still wrote ~/Library/Application Support/Unity/CoreBusinessMetrics.db and
+ * .../DefaultCompany/<project> in the person's real home, which the Seatbelt write fence refuses ("attempt to write a
+ * readonly database" twice at the top of every batch run, and "CreateDirectory ... Operation not permitted"). With it the
+ * writes land in the worker home and both messages are gone (measured on m5, w7441). EditorPrefs still go through cfprefsd to
+ * the real plist (machine/unity.ts SeatbeltEditorFence), so the daemon's Burst pref still applies. A run under the person's
+ * own home (`realHome`) is left alone. Only unity-slot's children: the worker as a whole keeps Foundation's home (keychain).
+ */
+export function foundationHomeEnv(env: NodeJS.ProcessEnv, realHome: string = os.userInfo().homedir, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const home = env.HOME;
+  if (platform !== 'darwin' || !home || env.CFFIXED_USER_HOME || path.posix.resolve(home) === path.posix.resolve(realHome)) return env;
+  return { ...env, CFFIXED_USER_HOME: home };
+}
+
 /** w5324: the pid Unity wrote to a project's Library/EditorInstance.json at boot ({"process_id": n, ...}), or undefined. */
 export function editorInstancePid(projectPath: string): number | undefined {
-  const pid = readJson<{ process_id?: unknown }>(path.join(projectPath, 'Library', 'EditorInstance.json'))?.process_id;
-  return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  return instancePidOf(readJson<{ process_id?: unknown }>(path.join(projectPath, 'Library', 'EditorInstance.json')));
 }
+
+/** editorInstancePid off the loop (w6595). */
+export async function editorInstancePidAsync(projectPath: string): Promise<number | undefined> {
+  try {
+    return instancePidOf(JSON.parse(await fs.promises.readFile(path.join(projectPath, 'Library', 'EditorInstance.json'), 'utf8')) as { process_id?: unknown });
+  } catch {
+    return undefined;
+  }
+}
+
+const instancePidOf = (j: { process_id?: unknown } | undefined) => {
+  const pid = j?.process_id;
+  return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : undefined;
+};
 
 // ---------------------------------------------------------------- which processes are Unity editors
 
@@ -277,6 +330,8 @@ export interface AssessInput {
   now: number;
   ramPct?: number;
   ramLimitPct?: number;
+  /** w6411: Windows' commit charge beside the RAM figure in a wait ("commit 123.0 of 127.8 GB"). */
+  ramWords?: string;
   holderWaitMs?: number;
   /**
    * A waiting request's priority by its session (w4620; lothsahn: "The factory should be using strict priority queues"),
@@ -592,7 +647,7 @@ export function assess(input: AssessInput): Assessment {
       raised(r) +
       (r === head
         ? ramBlocked && r.count <= free
-          ? `RAM ${input.ramPct}% used; new Unity launches wait below ${input.ramLimitPct ?? UNITY_RAM_PCT}%`
+          ? `RAM ${input.ramPct}% used${input.ramWords ? ` (${input.ramWords})` : ''}; new Unity launches wait below ${input.ramLimitPct ?? UNITY_RAM_PCT}%`
           : `needs ${r.count}, ${Math.max(0, free)} free (${limit === undefined ? used : `${limit - Math.max(0, free) - (free < 0 ? free : 0)} of ${limit}`} in use)${heldBy.length ? `; held by ${heldBy.join(', ')}` : ''}${takes}`
         : `behind ${i} earlier request${i === 1 ? '' : 's'}`),
   }));
@@ -637,6 +692,20 @@ export const arbiterFile = (dir: string) => path.join(dir, 'arbiter.json');
 /** When this process started, in ms: of two daemons of one machine on one mailbox, the newer stays (w1918). */
 const PROCESS_STARTED = Math.round(Date.now() - process.uptime() * 1000);
 
+/** What the arbiter writes when it grants a request. */
+export interface GrantFile {
+  id: string;
+  grantedAt: string;
+  /**
+   * w6870: the bench priority of the run's session when it was granted (`level ?? priority` of priorities.json; a `waiting`
+   * pair leg's own priority, not its raise). The bench turn ranks the build by the higher of this and the session's mark now,
+   * so a build started for an urgent request keeps that rank after its worker is sent a lower one (servedBy, w6850).
+   */
+  priority?: WorkPriority;
+  /** w6870: the requests that session served then (priorities.json `requests`), for the logs. */
+  requests?: string[];
+}
+
 /** What a client writes. */
 export interface RequestFile {
   v: 1;
@@ -651,20 +720,25 @@ export interface RequestFile {
   createdAt: string;
 }
 
-/** The run requests in a mailbox with the session each recorded (w1874: the reaper's owner rule). Reads only. */
-export function runsIn(dir: string): { pid: number; session?: string }[] {
+/**
+ * The run requests in a mailbox with the session each recorded (w1874: the reaper's owner rule), and the priority its grant
+ * recorded at the run's start (w6870: GrantFile.priority). Reads only.
+ */
+export function runsIn(dir: string): { pid: number; session?: string; priority?: WorkPriority }[] {
   let names: string[] = [];
   try {
     names = fs.readdirSync(dir);
   } catch {
     return [];
   }
-  const out: { pid: number; session?: string }[] = [];
+  const out: { pid: number; session?: string; priority?: WorkPriority }[] = [];
   for (const n of names) {
     const m = /^req-(.+)\.json$/.exec(n);
     if (!m || !ID.test(m[1])) continue;
     const f = readJson<RequestFile>(path.join(dir, n));
-    if (f && Number.isInteger(f.pid) && f.pid > 0) out.push({ pid: f.pid, ...(typeof f.session === 'string' && f.session ? { session: f.session.slice(0, 64) } : {}) });
+    if (!f || !Number.isInteger(f.pid) || f.pid <= 0) continue;
+    const priority = asWorkPriority(readJson<GrantFile>(grantFile(dir, m[1]))?.priority);
+    out.push({ pid: f.pid, ...(typeof f.session === 'string' && f.session ? { session: f.session.slice(0, 64) } : {}), ...(priority ? { priority } : {}) });
   }
   return out;
 }
@@ -709,6 +783,39 @@ function writeAtomic(file: string, data: string) {
   }
 }
 
+/**
+ * writeAtomic off the loop (w6695): the same file, written whole the same way. In the arbiter's look one write held BEAST's
+ * daemon 14.7 s (2026-11-28 04:28Z, a busy disk).
+ */
+async function writeAtomicAsync(file: string, data: string, beforeRename?: () => boolean): Promise<boolean> {
+  const tmp = `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, data);
+  } catch (e) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    throw e;
+  }
+  // Last before the rename, on the loop: what reads the file it replaces (the arbiter's look reads another arbiter's
+  // arbiter.json here, so nothing it writes meanwhile is overwritten unseen). False: the file is left as it is.
+  if (beforeRename && !beforeRename()) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    return false;
+  }
+  for (let i = 0; ; i++) {
+    try {
+      await fs.promises.rename(tmp, file);
+      return true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (i >= 20 || !(code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+        throw e;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 function readJson<T>(file: string): T | undefined {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
@@ -732,6 +839,10 @@ export interface ArbiterDeps {
   places(): Place[];
   ramPct(): number | undefined;
   ramLimitPct?: number;
+  /** w6411: Windows' commit charge for the RAM wait messages ("commit 123.0 of 127.8 GB"); undefined: not known. */
+  ramWords?(): string | undefined;
+  /** w6411: a grant is being written: the daemon's commit check says what it would have refused (warn-only). */
+  onGrant?(r: { label: string; holder: string; count: number }): void;
   holderWaitMs?: number;
   staleMs?: number;
   /**
@@ -777,7 +888,7 @@ export class UnitySlots {
   private yielded = false;
   /** Other arbiters already reported, by instance. */
   private readonly foreign = new Set<string>();
-  private last?: { a: Assessment; reqs: SlotRequest[]; ramPct?: number; at: number };
+  private last?: { a: Assessment; reqs: SlotRequest[]; ramPct?: number; ramWords?: string; at: number };
   /** w4620: the priority jumps already logged ("<winner id>><overtaken id>"), so a poll does not repeat one. */
   private readonly jumpsLogged = new Set<string>();
   private overSince = 0;
@@ -884,48 +995,72 @@ export class UnitySlots {
     const procs = await this.d.procs();
     const now = this.d.now();
     const ramPct = this.d.ramPct();
-    const a = assess({ platform: this.d.platform, procs, requests: reqs, places: this.places(), limit: this.d.limit(), now, ramPct, ramLimitPct: this.d.ramLimitPct, holderWaitMs: this.d.holderWaitMs, ...this.work() });
+    let ramWords: string | undefined;
+    try {
+      ramWords = this.d.ramWords?.();
+    } catch {
+      ramWords = undefined; // w6414: only words for a message; a failure changes no wait
+    }
+    const work = this.work();
+    const a = assess({ platform: this.d.platform, procs, requests: reqs, places: this.places(), limit: this.d.limit(), now, ramPct, ramLimitPct: this.d.ramLimitPct, ramWords, holderWaitMs: this.d.holderWaitMs, ...work });
     if (this.closed) return a;
     this.preempt(a, reqs, now);
     const byId = new Map(reqs.map((r) => [r.id, r]));
     this.logJumps(a, byId);
     for (const id of a.grant) {
-      writeAtomic(grantFile(this.d.dir, id), JSON.stringify({ id, grantedAt: new Date(now).toISOString() }));
       const r = byId.get(id)!;
+      const pair = work.pairOf?.(r.session);
+      const requests = work.requestsOf?.(r.session) ?? [];
+      const grant: GrantFile = { id, grantedAt: new Date(now).toISOString(), ...(r.session ? { priority: pair?.half === 'waiting' ? pair.from : work.priorityOf?.(r.session) } : {}), ...(requests.length ? { requests } : {}) };
+      await writeAtomicAsync(grantFile(this.d.dir, id), JSON.stringify(grant));
       r.grantedAt = now;
       this.d.log?.(`unity slots: granted ${r.count} to "${r.label}" (${r.holder})`);
+      try {
+        this.d.onGrant?.({ label: r.label, holder: r.holder, count: r.count });
+      } catch (e) {
+        // w6414: the commit check is warn-only: a bug in it never skips the grants, denies or events after it
+        this.d.log?.(`unity slots: the grant hook failed, ignored: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
     for (const x of a.deny) {
-      writeAtomic(denyFile(this.d.dir, x.id), JSON.stringify({ id: x.id, why: x.why, at: new Date(now).toISOString() }));
+      await writeAtomicAsync(denyFile(this.d.dir, x.id), JSON.stringify({ id: x.id, why: x.why, at: new Date(now).toISOString() }));
       const r = byId.get(x.id)!;
       r.denied = x.why;
       const text = `refused "${r.label}" (${r.holder}, ${r.count} slot(s)): ${x.why}`;
       this.d.log?.(`unity slots: ${text}`);
       this.d.onEvent?.(text);
     }
-    this.last = { a, reqs, ramPct, at: now };
+    this.last = { a, reqs, ramPct, ramWords, at: now };
     this.notices(a, now);
     // Another live arbiter on this mailbox (a second daemon on the same home folder, a test's daemon) grants past the
-    // limit: the orchestrator hears of it once per arbiter, so it can be stopped.
-    const cur = readJson<ArbiterFile>(arbiterFile(this.d.dir));
-    const other = !!cur?.instance && cur.instance !== this.instance && now - Date.parse(cur.at) <= ARBITER_FRESH_MS && this.d.alive(cur.pid);
-    if (other && this.d.onNewerTwin && this.d.machine && cur!.machine === this.d.machine && cur!.startedAt && Date.parse(cur!.startedAt) > this.started) {
-      // The same machine's newer daemon (an update started it beside this one): it keeps the mailbox, this one ends.
-      if (!this.yielded) {
-        this.yielded = true;
-        this.d.onNewerTwin(cur!.pid);
+    // limit: the orchestrator hears of it once per arbiter, so it can be stopped. Read just before this look's own
+    // arbiter.json replaces it (w6695: the write is awaited, and one read before it missed a twin written meanwhile).
+    let checked = false;
+    const twin = (): boolean => {
+      checked = true;
+      const cur = readJson<ArbiterFile>(arbiterFile(this.d.dir));
+      const other = !!cur?.instance && cur.instance !== this.instance && now - Date.parse(cur.at) <= ARBITER_FRESH_MS && this.d.alive(cur.pid);
+      if (other && this.d.onNewerTwin && this.d.machine && cur!.machine === this.d.machine && cur!.startedAt && Date.parse(cur!.startedAt) > this.started) {
+        // The same machine's newer daemon (an update started it beside this one): it keeps the mailbox, this one ends.
+        if (!this.yielded) {
+          this.yielded = true;
+          this.d.onNewerTwin(cur!.pid);
+        }
+        return false;
       }
-      return a;
-    }
-    if (other && !this.foreign.has(cur!.instance!)) {
-      this.foreign.add(cur!.instance!);
-      this.d.onEvent?.(`another process (pid ${cur!.pid}${cur!.machine ? `, machine "${cur!.machine}"` : ''}${cur!.startedAt ? `, started ${cur!.startedAt}` : ''}) is answering this machine's Unity slots mailbox ${this.d.dir} too, so launches may be granted past the limit. Stop it: a second daemon on the same home folder, or a test's daemon left running.`);
-    }
+      if (other && !this.foreign.has(cur!.instance!)) {
+        this.foreign.add(cur!.instance!);
+        this.d.onEvent?.(`another process (pid ${cur!.pid}${cur!.machine ? `, machine "${cur!.machine}"` : ''}${cur!.startedAt ? `, started ${cur!.startedAt}` : ''}) is answering this machine's Unity slots mailbox ${this.d.dir} too, so launches may be granted past the limit. Stop it: a second daemon on the same home folder, or a test's daemon left running.`);
+      }
+      return true;
+    };
     try {
-      writeAtomic(arbiterFile(this.d.dir), JSON.stringify(this.arbiterFile(), null, 1));
+      await writeAtomicAsync(arbiterFile(this.d.dir), JSON.stringify(this.arbiterFile(), null, 1), twin);
     } catch (e) {
       // The next look writes it again; clients count it as gone only after a minute without one.
       this.d.log?.(`unity slots: could not write ${arbiterFile(this.d.dir)}: ${(e as Error).message}`);
+      // A failed temporary write never reached the twin check: it runs on its own then, as before.
+      if (!checked) twin();
     }
     return a;
   }
@@ -1010,7 +1145,7 @@ export class UnitySlots {
       if (!this.ramSince) this.ramSince = now;
       else if (this.ramSince > 0 && now - this.ramSince > 10 * 60_000) {
         this.ramSince = -1; // told once per episode
-        this.d.onEvent?.(`${a.waiting.length} Unity launch(es) have waited 10 min on RAM (${this.last?.ramPct}% used; they start below ${this.d.ramLimitPct ?? UNITY_RAM_PCT}%). ${line}.`);
+        this.d.onEvent?.(`${a.waiting.length} Unity launch(es) have waited 10 min on RAM (${this.last?.ramPct}% used${this.last?.ramWords ? `, ${this.last.ramWords}` : ''}; they start below ${this.d.ramLimitPct ?? UNITY_RAM_PCT}%). ${line}.`);
       }
     } else this.ramSince = 0;
   }
@@ -1271,12 +1406,13 @@ export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: ()
       o.filed?.();
       return { id, holder: body.holder };
     },
-    'slots/touch': (c, b) => {
+    // w6695: the touch off the loop (it came right after a 6.9 s block on BEAST, 2026-11-28 04:28Z).
+    'slots/touch': async (c, b) => {
       const { id, f } = own(c, b);
       if (f) {
         const t = new Date(now());
         try {
-          fs.utimesSync(reqFile(dir, id), t, t);
+          await fs.promises.utimes(reqFile(dir, id), t, t);
         } catch {
           // released meanwhile
         }
@@ -1567,12 +1703,12 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     if (!o.rest.length) throw new Error('run needs a command after --');
     return startDetached(argv, o, dir, env, d.say);
   }
-  if (cmd === 'wait') return waitJob(dir, o.rest[0], d.sleep);
+  if (cmd === 'wait') return waitJob(dir, o.rest[0], d.sleep, env);
   if (cmd === 'run') {
     if (!o.rest.length) throw new Error('run needs a command after --');
     // w4740: a detached run (run --detach) says how it ended in its job's exit file, which `unity-slot wait` reads.
     const ended = (code: number) => {
-      if (job) writeAtomic(jobExitFile(dir, job), JSON.stringify({ code, ended: new Date().toISOString() }));
+      if (job) writeAtomic(jobExitFile(dir, job, env), JSON.stringify({ code, ended: new Date().toISOString() }));
       return code;
     };
     let h: Held | undefined;
@@ -1645,7 +1781,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     const logFile = batchUnityLogFile(o.rest, env, o.label ?? 'batch');
     if (logFile) d.say(`no -logFile given: Unity logs to ${logFile} (w5297: never the person's own Editor.log)`);
     const run = commandToSpawn(logFile ? [...o.rest, '-logFile', logFile] : o.rest, process.platform, env);
-    const { FF_UNITY_SLOT_JOB: _job, ...childEnv } = editorStatusEnv(env);
+    const { FF_UNITY_SLOT_JOB: _job, ...childEnv } = foundationHomeEnv(editorHomeEnv(run.shell ? [] : [run.cmd, ...run.args], editorStatusEnv(env)));
     const child = spawn(run.cmd, run.args, {
       stdio: 'inherit',
       shell: run.shell,
@@ -1702,7 +1838,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
         ticket?.release();
         // w5347: a failed run on Windows names a Low-integrity compiler server, the known cause of CS2012 under Library/Bee.
         if (code !== 0 && !revoked && process.platform === 'win32') {
-          const advice = compilerServerAdvice(beeAccessDenied(logTail(logFile ?? logFileArg(o.rest))), compilerServers());
+          const advice = compilerServerAdvice(beeAccessDenied(logTail(logFile ?? logFileArg(o.rest))), compilerServers(), env.FF_WORKER_ROOT || undefined);
           if (advice) d.say(advice);
         }
         resolve(ended(revoked ? EXIT_REVOKED : (code ?? (sig ? 128 : 1))));
@@ -1806,9 +1942,19 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
 
 /** A detached run's job id (w4740). */
 export const JOB_ID = /^[0-9a-z]{6,12}-j-[0-9a-f]{6}$/;
-const jobsDir = (dir: string) => path.join(dir, 'jobs');
-export const jobFile = (dir: string, id: string) => path.join(jobsDir(dir), `job-${id}.json`);
-export const jobExitFile = (dir: string, id: string) => path.join(jobsDir(dir), `job-${id}.exit.json`);
+/**
+ * Where a detached run's job files are written (w5616, the per-slot write fence): the caller's own session temp,
+ * `<TMPDIR>/unity-slot-jobs`, when its TMPDIR is a `ffa-<id>` folder (a session keeps its TMPDIR when it moves to another
+ * sandbox, so the session temp and not a sandbox subfolder); else `<slots>/jobs`, the one folder every slot wrote.
+ */
+const jobsDir = (dir: string, env: NodeJS.ProcessEnv = process.env) => {
+  const own = sessionTempOf(env);
+  return own ? path.join(own, 'unity-slot-jobs') : legacyJobsDir(dir);
+};
+/** The folder a job started before w5616 is in. */
+const legacyJobsDir = (dir: string) => path.join(dir, 'jobs');
+export const jobFile = (dir: string, id: string, env: NodeJS.ProcessEnv = process.env) => path.join(jobsDir(dir, env), `job-${id}.json`);
+export const jobExitFile = (dir: string, id: string, env: NodeJS.ProcessEnv = process.env) => path.join(jobsDir(dir, env), `job-${id}.exit.json`);
 
 interface JobFile {
   id: string;
@@ -1830,7 +1976,7 @@ interface JobFile {
 function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.ProcessEnv, say: (l: string) => void): number {
   const id = `${Date.now().toString(36)}-j-${randomBytes(3).toString('hex')}`;
   const log = o.log ?? path.join(env.TMPDIR || env.TEMP || os.tmpdir(), `unity-slot-${id}.log`);
-  fs.mkdirSync(jobsDir(dir), { recursive: true });
+  fs.mkdirSync(jobsDir(dir, env), { recursive: true });
   fs.mkdirSync(path.dirname(log), { recursive: true });
   // The same arguments without --detach (only before the command's --: the command's own are its own).
   const sep = argv.indexOf('--');
@@ -1851,7 +1997,7 @@ function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.Proc
   }
   if (!pid) throw new Error('run --detach: the job did not start');
   const f: JobFile = { id, pid, label: labelOf(o), log, ...(env.FF_SESSION_ID ? { session: env.FF_SESSION_ID } : {}), started: new Date().toISOString() };
-  writeAtomic(jobFile(dir, id), JSON.stringify(f));
+  writeAtomic(jobFile(dir, id, env), JSON.stringify(f));
   process.stdout.write(`${id}\n`);
   say(`started as job ${id} (pid ${pid}), apart from this call: it waits for its slot and runs on its own, output in ${log}. Wait for it with \`unity-slot wait ${id}\` (a background task; run it again if that is cut off).`);
   return 0;
@@ -1861,10 +2007,13 @@ function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.Proc
 const WAIT_TAIL_BYTES = 16 * 1024;
 
 /** w4740: follow a detached run's log and return its command's exit code (1 when its job ended without one). */
-async function waitJob(dir: string, id: string | undefined, sleep: (ms: number) => Promise<void>): Promise<number> {
+async function waitJob(dir: string, id: string | undefined, sleep: (ms: number) => Promise<void>, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   if (!id || !JOB_ID.test(id)) throw new Error('wait needs the job id run --detach printed');
-  const f = readJson<JobFile>(jobFile(dir, id));
-  if (!f) throw new Error(`no detached run ${id} here (${jobsDir(dir)})`);
+  // w5616: the session's own folder first, then <slots>/jobs (a job started before the update, or by a caller with no session temp).
+  const folders = [...new Set([jobsDir(dir, env), legacyJobsDir(dir)])];
+  const at = folders.find((d) => readJson<JobFile>(path.join(d, `job-${id}.json`)));
+  const f = at ? readJson<JobFile>(path.join(at, `job-${id}.json`)) : undefined;
+  if (!at || !f) throw new Error(`no detached run ${id} here (looked in ${folders.join(' and ')})`);
   let pos = 0;
   try {
     const size = fs.statSync(f.log).size;
@@ -1889,7 +2038,7 @@ async function waitJob(dir: string, id: string | undefined, sleep: (ms: number) 
   };
   for (let gone = 0; ; ) {
     follow();
-    const exit = readJson<{ code: number }>(jobExitFile(dir, id));
+    const exit = readJson<{ code: number }>(path.join(at, `job-${id}.exit.json`));
     if (exit) {
       follow();
       process.stderr.write(`[unity-slot] job ${id} (${f.label}) ended: exit ${exit.code}\n`);
@@ -1929,7 +2078,11 @@ export function shimScripts(node: string, nodeArgs: string[], script: string): {
 
 /** Write the shims into <dir>/bin; returns that folder. */
 export function installShims(dir: string, node = process.execPath, nodeArgs = process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script = import.meta.filename): string {
-  const bin = path.join(dir, 'bin');
+  return writeShims(path.join(dir, 'bin'), node, nodeArgs, script);
+}
+
+/** Write the shims into `bin` itself (w5838, w6101: `<root>/tools-medium/shims` on Windows, a folder Low workers cannot write); returns it. */
+export function writeShims(bin: string, node = process.execPath, nodeArgs = process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script = import.meta.filename): string {
   fs.mkdirSync(bin, { recursive: true });
   const s = shimScripts(node, nodeArgs, script);
   writeAtomic(path.join(bin, 'unity-slot'), s.sh);
@@ -1939,7 +2092,7 @@ export function installShims(dir: string, node = process.execPath, nodeArgs = pr
 }
 
 // Run when started directly (the shim, or node machine/unitySlots.ts ...).
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
+if (isMainModule(import.meta.filename)) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (e) => {

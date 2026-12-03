@@ -3,7 +3,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
@@ -27,9 +26,11 @@ import { copyTree, removeTree, run } from './proc.ts';
 import { readGitStatus } from './gitStatus.ts';
 import type { Config } from './config.ts';
 import type { ImageInput, Machine, PermissionMode, Sandbox, SandboxPoolSettings, SessionInfo, SystemStats } from '../shared/types.ts';
+import { tmpDir } from './testTmp.ts';
+import './testLocalRemotes.ts'; // w7773: provision now guards the store's origin; this test's origin is a temp bare repo
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
-process.env.FF_UNITY_SLOTS = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-slots-'));
+process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
 
 const GB = 1024 ** 3;
 const T = '2026-09-29T10:00:00.000Z';
@@ -44,7 +45,7 @@ const until = async (what: string, cond: () => boolean, ms = 60_000) => {
 
 /** A bare origin, the base clone, and two worktrees made the way this host's own pool made them (git worktree add). */
 function hostRepos() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-beast-'));
+  const root = tmpDir('ff-beast-');
   const origin = path.join(root, 'origin.git');
   const base = path.join(root, '_base');
   const git = (dir: string, ...a: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { stdio: 'pipe' }).toString().trim();
@@ -305,7 +306,7 @@ test("beast machine: its agents run on the vault token of the person their work 
 });
 
 test('beast machine: add_machine local takes its settings from the config, deploys without ssh, and is the only one', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-local-'));
+  const dir = tmpDir('ff-local-');
   let store: Store | undefined;
   t.after(() => {
     store?.flush();
@@ -418,7 +419,7 @@ test('beast machine: no agent ends the daemon\'s task; the reaper never touches 
 test('beast machine: a standing agent on it keeps the workers\' account; its daemon cleans nothing even before the first welcome', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, 'standing.ts'), 'utf8');
   assert.match(src, /machineRunEnv\(this\.cfg, m \?\? a\.machineId/, 'the machine record, so the local rule applies');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-dclean-'));
+  const dir = tmpDir('ff-dclean-');
   try {
     const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'beast', token: 't', repoPath: dir, appDir: dir, maxEventsFile: null, cleanup: { everyMinutes: 0, softFreeGB: 0 } }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
     assert.deepEqual((d as unknown as { cleanupSettings: unknown }).cleanupSettings, { everyMinutes: 0, softFreeGB: 0 });
@@ -430,10 +431,12 @@ test('beast machine: a standing agent on it keeps the workers\' account; its dae
 });
 
 test('w469: a daemon gives its agents the Unity slots mailbox, their holder and unity-slot first on their PATH', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-dslot-'));
+  const dir = tmpDir('ff-dslot-');
   try {
     const slots = path.join(dir, 'slots');
     const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'lothdesktop', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: dir, maxEventsFile: null, unitySlotsDir: slots }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+    // No pinned claude (w7462 puts its folder on PATH otherwise; its own test is below).
+    (d as unknown as { pinnedClaudeDirMemo: null }).pinnedClaudeDirMemo = null;
     assert.deepEqual(d.slotEnv({ sandbox: 'sb1', cwd: path.join(dir, 'ffsb', 'sb1') }, {}), { FF_UNITY_SLOTS: slots, FF_UNITY_HOLDER: 'sandbox:sb1', UNITY_MCP_STATUS_DIR: path.join(dir, 'unity-mcp', 'sb1') }, 'before start wrote the commands: no PATH change (w5650: its own Unity MCP status folder)');
     // w5557: under a data root override, a sandbox agent gets its sandbox's own folder; no sandbox, the root stays as it is.
     const gd = path.join(dir, 'gamedata');
@@ -457,8 +460,48 @@ test('w469: a daemon gives its agents the Unity slots mailbox, their holder and 
   }
 });
 
+test('w7462: the pinned claude\'s folder goes on the agents\' PATH ahead of the profile\'s; a missing pin leaves PATH as it was and logs why', (t) => {
+  const dir = tmpDir('ff-dclaude-');
+  const lines: string[] = [];
+  t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.map(String).join(' ')));
+  try {
+    const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH')!;
+    const make = (pin: string | null) => {
+      const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'mx', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: path.join(dir, 'mx'), maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+      // The claude decision as agentClaude makes it: the pinned file, or null for none.
+      (d as unknown as { pinnedClaudeMemo: string | null }).pinnedClaudeMemo = pin;
+      return d;
+    };
+    const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
+    // The SDK's package as npm places it: claude and its metadata.
+    const sdk = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-agent-sdk-x');
+    fs.mkdirSync(sdk, { recursive: true });
+    for (const f of [exe, 'package.json', 'README.md', 'LICENSE.md']) fs.writeFileSync(path.join(sdk, f), '');
+    const on = make(path.join(sdk, exe)).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {});
+    const parts = on[key].split(path.delimiter);
+    assert.equal(parts[0], sdk, 'first of the front, ahead of every profile folder on the PATH it had');
+    assert.equal(on[key], [sdk, process.env[key]].filter(Boolean).join(path.delimiter), 'the PATH it had kept whole behind it (warn-only)');
+    assert.ok(lines.some((l) => l.includes(`a plain \`claude\` in agents' shells is the pinned one, ${sdk}`)), 'logged');
+    // Recovery, unattended: a pin that is gone (deleted after the decision) or never there leaves PATH as it was.
+    lines.length = 0;
+    const gone = make(path.join(dir, 'gone', exe)).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {});
+    assert.equal(gone[key], undefined, 'no PATH change');
+    assert.ok(lines.some((l) => l.includes("claude: agents' PATH left as it was for claude: cannot read") && l.includes('(w7462)')), lines.join('\n'));
+    lines.length = 0;
+    assert.equal(make(null).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {})[key], undefined, 'no pinned claude: no PATH change');
+    assert.ok(lines.some((l) => l.includes("claude: agents' PATH left as it was for claude: no pinned claude (w7462)")), lines.join('\n'));
+    // A folder holding another command would shadow it: left off PATH.
+    lines.length = 0;
+    fs.writeFileSync(path.join(sdk, process.platform === 'win32' ? 'node.exe' : 'node'), '');
+    assert.equal(make(path.join(sdk, exe)).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {})[key], undefined, 'a folder with more than claude: no PATH change');
+    assert.ok(lines.some((l) => l.includes('also holds node') && l.includes("which would shadow the agents' own")), lines.join('\n'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('w536: a daemon manages nothing in its main clone: unity and switch there are refused, no git status, no slot place or holder, no Unity MCP outside a sandbox', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-dmain-'));
+  const dir = tmpDir('ff-dmain-');
   try {
     const d = new Daemon(
       { portalUrl: 'http://127.0.0.1:1', id: 'm5', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: dir, maxEventsFile: null, unitySlotsDir: path.join(dir, 'slots'), unityMcpServer: { command: 'uvx', args: ['mcp-for-unity'] } },
@@ -480,6 +523,7 @@ test('w536: a daemon manages nothing in its main clone: unity and switch there a
     assert.deepEqual(inside.slots.d.places().map((p) => p.holder), [], "no 'main' slot place");
     // A standing agent: no holder and no UnityMCP, but the slots mailbox like every agent.
     const standing = { cwd: path.join(dir, 'agents', 'nightly') };
+    (d as unknown as { pinnedClaudeDirMemo: null }).pinnedClaudeDirMemo = null; // no pinned claude on PATH here (w7462)
     assert.deepEqual(d.slotEnv(standing), { FF_UNITY_SLOTS: path.join(dir, 'slots') });
     assert.equal(d.stdioMcpFor({ unityMcp: true }), undefined);
     assert.ok(d.stdioMcpFor({ unityMcp: true, sandbox: 'sb1' })?.UnityMCP, 'a sandbox agent still gets its bridge');
@@ -490,7 +534,7 @@ test('w536: a daemon manages nothing in its main clone: unity and switch there a
 });
 
 test('w536: a daemon refuses every agent in its main clone, and checks a standing agent against the agent cap the portal sends', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-d0-'));
+  const dir = tmpDir('ff-d0-');
   try {
     type Inside = { startRefusal(s: unknown): string | undefined; onMessage(m: unknown): void; entries: Map<string, unknown> };
     const make = (id: string, extra: Record<string, unknown> = {}) =>
@@ -520,7 +564,7 @@ test('w536: a daemon refuses every agent in its main clone, and checks a standin
 });
 
 test('w3626: the daemon refuses a switch while a night runs in the sandbox or a unity-slot run holds its slot, and switches once neither does', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-dhold-'));
+  const dir = tmpDir('ff-dhold-');
   try {
     const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'lothdesktop', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: path.join(dir, 'app'), root: dir, maxEventsFile: null, unitySlotsDir: path.join(dir, 'slots') }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
     const sbPath = path.join(dir, 'sandboxes', 'slot1');
@@ -561,7 +605,7 @@ test('w3626: the daemon refuses a switch while a night runs in the sandbox or a 
 });
 
 test('w5545: the daemon arbitrates slots in its own folder, not the workers\' mailbox, and gives each agent a token naming its session and sandbox', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-drpc-'));
+  const dir = tmpDir('ff-drpc-');
   try {
     const appDir = path.join(dir, 'daemon');
     const mailbox = path.join(dir, 'unity-slots');

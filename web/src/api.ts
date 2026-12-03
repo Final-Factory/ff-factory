@@ -1,5 +1,5 @@
 import { SOCKET_PING_MS } from '../../shared/types';
-import { SOCKET_CONNECT_TIMEOUT_MS, socketBackoffMs, socketVerdict } from '../../shared/socketPolicy';
+import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
 import type {
   Report,
   ReportHit,
@@ -123,11 +123,11 @@ export interface DeviceInfo {
   decidedAt?: string;
   decidedBy?: string;
   lastSeenAt?: string;
-  /** An owner's login let in by ownerDeviceApproval "advisory" that would need approval. */
+  /** An owner's login let in by ownerDeviceApproval "advisory" that enforce would have held. */
   advisory?: boolean;
 }
 
-/** An owner's login advisory device approval let in that would need approval (w5524). */
+/** A login owner device approval held, refused or (advisory) would have (w5524). */
 export interface DeviceLogInfo {
   at: string;
   username: string;
@@ -136,13 +136,13 @@ export interface DeviceLogInfo {
   label: string;
   ip: string;
   userAgent: string;
-  mode: 'off' | 'advisory';
-  outcome: 'would-need-approval' | 'would-be-refused';
+  mode: 'off' | 'advisory' | 'enforce';
+  outcome: 'would-need-approval' | 'would-be-refused' | 'held' | 'refused';
 }
 
 export interface DevicesView {
   deviceApproval: 'off' | 'members';
-  ownerDeviceApproval: 'off' | 'advisory';
+  ownerDeviceApproval: 'off' | 'advisory' | 'enforce';
   devices: DeviceInfo[];
   /** This browser's own device record, if it has one. */
   current?: string;
@@ -157,6 +157,10 @@ export const api = {
   logout: () => request<unknown>('POST', '/api/logout'),
   /** `timeoutMs`: give up after it (the socket's failure check, w5318); absent, wait as long as the browser does. */
   state: (timeoutMs?: number) => request<AppState>('GET', '/api/state', undefined, { timeoutMs }),
+  /** Who this login is (w6336: the socket's failure check once the page has a state; 401 when signed out). */
+  me: (timeoutMs?: number) => request<{ username?: string }>('GET', '/api/me', undefined, { timeoutMs }),
+  /** w5907: sessions the page's state left out (older finished ones), by id; unknown ids are left out of the answer. */
+  sessions: (ids: string[]) => request<SessionInfo[]>('GET', `/api/sessions?ids=${ids.map(enc).join(',')}`),
   // What work costs (w859, docs/spend.md): each request's cost, one request in full, and the analysis.
   spendSummary: () => request<SpendSummaryReply>('GET', '/api/spend/summary'),
   /** Reports (w2541, docs/reports.md): search them with every filter, and read one at a revision (the latest by default). */
@@ -279,6 +283,8 @@ export const api = {
   removeMachine: (id: string) => request<{ note: string }>('DELETE', `/api/machines/${enc(id)}`),
   machineSandboxUnity: (machine: string, sandbox: string, action: 'start' | 'stop') =>
     request<{ note: string }>('POST', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`, { action }),
+  // w6993: a sandbox's every agent (the page's state names only those at work).
+  machineSandboxSessions: (machine: string, sandbox: string) => request<{ sessionIds: string[] }>('GET', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/sessions`),
   machineSandboxLog: (machine: string, sandbox: string, lines = 200) =>
     request<{ lines: string[] }>('GET', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity-log?lines=${lines}`),
   createStanding: (req: StandingAgentInput) => request<StandingAgent>('POST', '/api/standing', req),
@@ -333,6 +339,17 @@ export interface SocketHandlers {
   onReconnect: () => void;
   /** Fired after a failed attempt; return false to stop reconnecting (e.g. logged out). */
   onFailure: () => Promise<boolean>;
+  /** w5907: the sessionsRev to send on a reconnect after a gap this long (ms), so the server sends only what changed. */
+  have?: (gapMs: number) => string | undefined;
+  /** w6336: the hashes of the parts the page holds (shared/pageParts.ts partsHave), so a reconnect resends only what changed. */
+  parts?: () => string | undefined;
+  /**
+   * w6763: what a page's first socket sends from its saved copy (shared/pageCache.ts bootQuery): the copy's rev, its
+   * parts' hashes and whose it is, so a fresh load gets only what changed since the copy was saved.
+   */
+  boot?: () => { have?: string; parts?: string; u: string } | undefined;
+  /** w6763: for the ready report, when the saved copy was on screen and when the page's script began (ms since load). */
+  timing?: () => { shell?: number; script?: number };
 }
 
 /** Heard nothing (not even the server's ping) for this long: the socket is dead, even if it still reads open. */
@@ -345,11 +362,19 @@ export function connectSocket(h: SocketHandlers): () => void {
   let attempt = 0;
   let everOpened = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** When the wait in `timer` (retryLater) ends; 0 while no wait is pending (w7668, review note 1). */
+  let retryAt = 0;
   /** When the open socket last delivered anything. */
   let heard = 0;
   /** When the attempt in `ws` started, and whether it has opened. */
   let startedAt = 0;
   let opened = false;
+  // w7545: an attempt past SOCKET_CONNECT_TIMEOUT_MS is kept here, still connecting, while a new one tries beside it;
+  // whichever opens first is the page's socket and the other is closed. On 2026-12-01 lothsahn's attempts took 7-9.5 s
+  // to reach the portal, and closing each at 10 s threw away ones the server had already taken: one reconnect became
+  // two or three of them, 15-30 s. A hung one (w5318) still never holds the page: the new attempt goes on without it.
+  let spare: WebSocket | null = null;
+  let spareAt = 0;
   // Why the next socket opens, told to the server in its URL so its log can explain a drop (w4723, server/pageSockets.ts):
   // first, closed (the socket closed; code is the close code this page saw), error (an attempt never opened), stale (the
   // watchdog heard nothing for SOCKET_STALE_MS), visible (a tab coming back found its socket silent), online (the network
@@ -359,6 +384,15 @@ export function connectSocket(h: SocketHandlers): () => void {
   let lostAt = 0;
   /** Attempts that failed since the page last had an open socket (w5318: the log then says how hard it tried). */
   let tries = 0;
+  /**
+   * w7668: attempts in a row that timed out (still connecting past their timeout): the portal is up but slow. Each one
+   * gives the next attempt longer to open (socketConnectTimeoutMs) and waits longer before it (socketBackoffMs), so a
+   * stalled portal is not handed a new socket, and a new whole-state build, every 10 s by every page.
+   */
+  let slow = 0;
+  /** This attempt's own timeout, and the spare's (w7668). */
+  let connectMs = SOCKET_CONNECT_TIMEOUT_MS;
+  let spareMaxMs = SOCKET_SPARE_MAX_MS;
 
   const base = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`;
   const url = () => {
@@ -366,34 +400,64 @@ export function connectSocket(h: SocketHandlers): () => void {
     if (lastCode !== undefined) q.set('code', String(lastCode));
     if (lostAt) q.set('gap', String(Date.now() - lostAt));
     if (tries) q.set('tries', String(tries));
+    // w6762: this page's clock as the attempt begins; the server sets its own beside it (when the upgrade arrived).
+    q.set('at', String(Date.now()));
+    const boot = everOpened ? undefined : h.boot?.();
+    const have = everOpened && lostAt ? h.have?.(Date.now() - lostAt) : boot?.have;
+    if (have) q.set('have', have);
+    const parts = everOpened ? h.parts?.() : boot?.parts;
+    if (parts) q.set('parts', parts);
+    if (boot && (have || parts)) q.set('u', boot.u);
     return `${base}?${q}`;
   };
 
   const retryLater = () => {
     clearTimeout(timer);
-    const delay = socketBackoffMs(attempt, Math.random());
+    const delay = socketBackoffMs(attempt, Math.random(), slow);
     attempt++;
+    retryAt = Date.now() + delay;
     timer = setTimeout(open, delay);
   };
 
   const open = () => {
     if (stopped) return;
     clearTimeout(timer);
+    retryAt = 0;
     h.onStatus('connecting');
     opened = false;
     startedAt = Date.now();
+    connectMs = socketConnectTimeoutMs(slow, Math.random());
     const sock = new WebSocket(url());
     ws = sock;
+    // w6336: this attempt's phases (performance.now()), told to the server once its first state is on screen.
+    const began = performance.now();
+    const firstConnect = !everOpened;
+    let openAt = 0;
+    let openEpoch = 0;
+    let told = false;
     // A hung attempt (w5318: a failing Funnel takes the connection and never answers) fires no close for minutes.
     const hung = setTimeout(() => {
       if (ws === sock && sock.readyState === WebSocket.CONNECTING) abandon('timeout', false);
-    }, SOCKET_CONNECT_TIMEOUT_MS);
+    }, connectMs);
     sock.onopen = () => {
       clearTimeout(hung);
-      if (ws !== sock) return;
+      if (sock === spare) {
+        // The slow attempt won: it is the page's socket now, and the one tried beside it (or the wait for it) goes.
+        spare = null;
+        if (ws) drop(ws);
+        clearTimeout(timer);
+        ws = sock;
+      } else if (ws !== sock) return;
+      else if (spare) {
+        drop(spare);
+        spare = null;
+      }
       opened = true;
+      openAt = performance.now();
+      openEpoch = Date.now();
       attempt = 0;
       tries = 0;
+      slow = 0;
       heard = Date.now();
       h.onStatus('open');
       if (everOpened) h.onReconnect();
@@ -402,16 +466,35 @@ export function connectSocket(h: SocketHandlers): () => void {
     sock.onmessage = (m) => {
       if (ws !== sock) return;
       heard = Date.now();
+      const inAt = performance.now();
+      const stateEpoch = heard;
       let ev: ServerEvent;
       try {
         ev = JSON.parse(typeof m.data === 'string' ? m.data : '');
       } catch {
         return;
       }
-      if (ev.type !== 'ping') h.onEvent(ev);
+      if (ev.type === 'ping') return;
+      h.onEvent(ev);
+      if (ev.type === 'state' && !told) {
+        told = true;
+        tellReady(sock, { open: openAt - began, state: inAt - openAt, parse: performance.now() - inAt, openEpoch, stateEpoch }, inAt, firstConnect);
+      }
     };
     sock.onclose = async (e) => {
       clearTimeout(hung);
+      if (sock === spare) {
+        // The kept slow attempt failed after all: the attempt beside it carries on. If none is in flight and the page is
+        // waiting out a backoff, the far end closed it (a portal restart drops every connection): try once soon rather
+        // than sitting out a wait of up to 45 s (w7668, review note 1).
+        spare = null;
+        const left = retryAt - Date.now();
+        if (!ws && !stopped && left > 0) {
+          clearTimeout(timer);
+          timer = setTimeout(open, socketRetryAfterSpareClosedMs(left, Math.random()));
+        }
+        return;
+      }
       if (ws !== sock) return;
       ws = null;
       if (stopped) return;
@@ -419,7 +502,11 @@ export function connectSocket(h: SocketHandlers): () => void {
       why = wasOpen ? 'closed' : 'error';
       lastCode = e.code;
       if (wasOpen) lostAt = Date.now();
-      else tries++;
+      else {
+        tries++;
+        // Refused at once (a portal down or restarting), not hung by a slow one: the slow waits start again (w7668).
+        slow = socketSlowAfterFailure(slow, Date.now() - startedAt);
+      }
       h.onStatus('closed');
       if (!wasOpen) {
         const keepGoing = await h.onFailure().catch(() => true);
@@ -429,8 +516,40 @@ export function connectSocket(h: SocketHandlers): () => void {
     };
   };
 
-  // Replace the socket in `ws` now: an open one gone silent, or an attempt that hung. Its onclose, if it ever comes, is
-  // then ignored (ws no longer points at it). `now`: try again at once (a tab coming back), else after the backoff.
+  // w6336: once the first state is applied and drawn (the event batch flushes on the next frame; a task after it runs
+  // after that frame's paint), the server logs every phase of this connect (server/pageSockets.ts ready). A hidden tab
+  // draws no frames: it says nothing rather than a render time that is only how long it stayed hidden.
+  const tellReady = (sock: WebSocket, t: { open: number; state: number; parse: number; openEpoch: number; stateEpoch: number }, inAt: number, firstConnect: boolean) => {
+    if (document.visibilityState === 'hidden') return;
+    requestAnimationFrame(() =>
+      setTimeout(() => {
+        if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+        const now = performance.now();
+        const render = now - inAt - t.parse;
+        try {
+          sock.send(JSON.stringify({ type: 'ready', ...t, render, ...(firstConnect ? { load: now, ...h.timing?.() } : {}) }));
+        } catch {
+          // Closing as it was sent: the next open says it.
+        }
+      }, 0),
+    );
+  };
+
+  /** Close an attempt or socket the page no longer wants, without its close counting as a failure. */
+  const drop = (sock: WebSocket) => {
+    sock.onopen = null;
+    sock.onclose = null;
+    sock.onmessage = null;
+    try {
+      sock.close();
+    } catch {
+      // Already closing.
+    }
+  };
+
+  // Replace the socket in `ws` now: an open one gone silent, or an attempt that is slow or hung. An open one is closed
+  // (its onclose, if it ever comes, is then ignored: ws no longer points at it); an attempt still connecting is kept as
+  // the spare (w7545) and the oldest spare closed. `now`: try again at once (a tab coming back), else after the backoff.
   const abandon = (reason: 'stale' | 'visible' | 'timeout', now: boolean) => {
     const dead = ws;
     if (!dead || stopped) return;
@@ -443,10 +562,13 @@ export function connectSocket(h: SocketHandlers): () => void {
       lostAt = heard;
       now = true;
     } else {
-      dead.onclose = null;
-      dead.close();
+      if (spare) drop(spare);
+      spare = dead;
+      spareAt = startedAt;
+      spareMaxMs = connectMs * 3;
       why = 'timeout';
       tries++;
+      slow++;
       h.onStatus('closed');
     }
     if (now) {
@@ -462,6 +584,7 @@ export function connectSocket(h: SocketHandlers): () => void {
       heard,
       now: Date.now(),
       staleMs: SOCKET_STALE_MS,
+      connectMs,
     });
 
   // A socket that died without a close (a laptop asleep, a phone that suspended the tab, a dropped
@@ -483,6 +606,11 @@ export function connectSocket(h: SocketHandlers): () => void {
   document.addEventListener('visibilitychange', wake);
   window.addEventListener('online', wake);
   const watchdog = setInterval(() => {
+    // A spare that has had two timeouts' time and still not opened has hung (w5318): it goes.
+    if (spare && socketSpareExpired(spareAt, Date.now(), spareMaxMs)) {
+      drop(spare);
+      spare = null;
+    }
     const v = verdict();
     if (v !== 'keep') abandon(v, false);
   }, SOCKET_PING_MS);
@@ -495,5 +623,7 @@ export function connectSocket(h: SocketHandlers): () => void {
     document.removeEventListener('visibilitychange', wake);
     window.removeEventListener('online', wake);
     ws?.close();
+    if (spare) drop(spare);
+    spare = null;
   };
 }

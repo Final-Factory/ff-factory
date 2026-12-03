@@ -25,7 +25,7 @@ A person's own orchestrator (Lothsahn's or Ben's) has the `ops_worker` tool:
 
 | action | what it does |
 |---|---|
-| `send` (`text`, `follow_up`, `fresh`) | gives it a job. **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
+| `send` (`text`, `follow_up`, `fresh`, `diagnose`) | gives it a job. `diagnose: true` is a read-only diagnosis job, which opens in any turn of the orchestrator with no person's words or card (w7289, [below](#c-on-every-machine-read-always-never-write-w7015)). **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
 | `deploy` (`text`: the person's words) | a portal deploy by hand (`fffctl update`); merged code also deploys by itself, [Automatic deploys](#automatic-deploys-w1634). Only in a turn the person started with their own message: never a check-in, a timer, a relayed report or a job's follow-up. See [Deploys](#deploys) |
 | `status` | its state, the job and whose it is, its limits, and its last 20 steps |
 | `interrupt` | ends its turn |
@@ -75,14 +75,21 @@ To update a machine's worker install, it runs the update there (w613, [worker-in
 daemon; and says what changed and what the portal sees:
 
 ```bash
-ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw'
-ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root C:\ffw"'
+ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw --machine-config warn'
+ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root C:\ffw -MachineConfig warn"'
 ```
 
 `<commit>` is the portal's full commit, the `commit` field of `/api/health` (w5516): never `main`, whose head may be code
 nobody verified. `machine_update` writes it in itself ([worker-install.md](worker-install.md), "Updating").
 
 An update needs no new credential: never `fffctl credential issue` for one (issuing cuts the running daemon off).
+
+**A Windows heal after a declined prompt needs the ssh update, not `machine_update`** (w6948, 2026-11-29). `machine_update`
+goes over the daemon's own link whenever it has one (`server/machineRollout.ts` `viaLink`), and that run is not elevated. Once
+the heal's desktop prompt was declined or got no answer (error 1223), such an update skips the heal until something new is off
+(`scripts/worker/helperAsks.ts`, `<root>/helper-heal.json`): w7062's two link updates left BEAST's and LothDesktop's slot and
+editor rules open to any address. Run the installer update over ssh as above: an administrator's ssh session is elevated, so
+it makes the rules with no prompt and clears the record (8d8b80ba, exit 0 on both).
 
 ### Updating and re-running a machine's installer (w855)
 
@@ -91,6 +98,22 @@ instructions.  Stop doing that.  When we say update the machines, do the update,
 It covers a daemon update, a sandbox count on a worker-root install (add_machine refuses `max_sandboxes` there and now
 says so), an agent or editor limit that the installer owns, and a reinstall. w847 (raising biscuit to 3 sandboxes) asked
 Ben to run it; it should have been this.
+
+**A hand fix is a stopgap, not the fix** (lothsahn, 2026-11-29, w6996: "If we run into a problem on one worker and solve
+it, it should be solved for all workers"): what the ops worker does by hand on one machine to get it working is reported, and
+the requester hands up the change that builds it into the shared code, installer or updater for every worker
+([worker-install.md](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
+
+**Standard upgrades come only from the installer or updater, never a hand step** (w7777, lothsahn: "No manual or ops
+worker changes for standard upgrade paths.  The ops worker should only be used to resolve problems"; [the
+rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)). A switch, protection, tool or layout change meant
+for every worker reaches each machine through its installer and updater (the portal's own rollout after a deploy, or
+`machine_update` and the installer run again, which stay this worker's job), with per-machine values from its config, never through a `send`
+job that makes the change by hand on one machine after another. A machine that drifted or lags the others is brought up
+by its update or installer run; drift the update cannot clear is an installer gap, not a broken machine, and is reported,
+not fixed by hand. A hand step is only for a broken machine that needs working now, and the installer or updater change
+it shows is missing is reported for the requester to hand up. A job that asks this worker to carry a
+standard upgrade or a feature's rollout step by hand is answered with that missing change instead.
 
 The route has two halves. The dispatcher makes the settings it can (`add_machine` `max_unity`, `max_agents_per_sandbox`,
 `max_sandbox_agents`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.
@@ -103,6 +126,15 @@ machine, by itself ([After a verified deploy](#after-a-verified-deploy-w887)). "
 such call per machine, with no setting named. An update never needs a drain or a wait (w605): it stops only the daemon, and
 the agents in their agent hosts, mid-turn ones included, run on and are adopted by the new daemon
 ([worker-install.md](worker-install.md), "An update does not stop running work").
+
+Every daemon.json switch the installer's update takes (`worker_fence`, `long_runs`, `slot_fence`, `machine_config`, …) is
+a `machine_update` parameter of the same name in snake case, and the portal passes it on by the daemon link and by ssh on
+Windows, macOS and Linux; `server/w7007MachineUpdateSwitches.test.ts` fails when the installer gains a switch the tool
+lacks, or stops passing one on to worker.ts. `machine_config enforce` goes only over the daemon link: only the link's
+update job puts daemon.json back if the new daemon does not come back (machine-config.md, "The recovery"), so with the
+daemon not connected the portal refuses it and runs nothing; `warn` goes by either route. `machine_config_writers`
+(w7076) goes the same way: `enforce` only over the link, `warn` (the way back) by either. `machine_standard` (w7745, `warn` or `heal`) goes by either route: `warn` stops the machine standard's heal on this machine, `heal` turns it on again. `runner_place` (`warn`, `move` or `off`; daemon.json runnerPlace) and `integrity_lock_game_data` (`on` or `off`; daemon.json workerIntegrityLockGameData, Windows only: accepted for any machine and written to its daemon.json, in effect on Windows) are the two machine-standard switches that had no flag of their own: each goes by either route (installer `--runner-place`, `-RunnerPlace`; `--integrity-lock-game-data on|off`, `-IntegrityLockGameData`), so a value below the standard is remembered against the heal (`machineStandardKeep`) and `integrity_lock_game_data off` reaches the daemon over the link as `false`. `transcript_labels` (`on` or `off`; daemon.json workerTranscriptLabels; w5703, w7745) goes beside it the same way (installer `--transcript-labels on|off`, `-TranscriptLabels`): Windows only, accepted and written on every OS, read on Windows; on labels projects Medium so a Low worker cannot plant a file there, lothsahn's heal (2026-12-03) turns it on, off is the way back and reaches the daemon over the link as `false`. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
+`machine_config` sent to a portal that did not have it yet was dropped, and the update said "with no setting changed").
 
 **Over the daemon's link first** (w1596, lothsahn: "Yes, move updates and restarts onto the daemon link; drop the SSH
 need"): when the machine's daemon offers it (a worker root install from w1596 on, connected), `machine_update` does not give
@@ -136,6 +168,26 @@ Its `ssh`, `scp`, `sftp`, `fffctl` and `fff-machine-ssh` are wrappers on its PAT
 `list_sandboxes` and `system_status` (read only), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
 `update_timer`, `cancel_timer`; [Polls and waits](#polls-and-waits-timers-w1106)). `ops_worker status` lists its timers.
 
+### Starting Steam on a Windows PC (w6727)
+
+Action **`steam_start`**, with `machine` and exactly one `work_ids` entry (one of the caller's person's own open requests,
+as for `machine_update`), asks that PC's daemon to start the installed Steam client in the desktop session. It opens no
+job and runs no command of the caller's: the daemon does one named thing and answers in the same call (already running,
+started and signed in as whom, refused and why, or failed and what was up). Windows PCs only. What it does and refuses:
+[machines.md](machines.md), "Starting the Steam client".
+
+### Adopting a registered ffu runner on a Windows PC (w7650)
+
+Action **`ffu_runner_adopt`**, with `machine`, `runner` (an ffu runner's name, `ffu-[a-z0-9-]+`) and exactly one
+`work_ids` entry (one of the caller's person's own open requests, as for `steam_start`). It asks that PC's daemon to
+finish the install of a runner a worker registered in its sandbox. The daemon copies the registration into
+`<root>\ffu-runners\<name>`, runs ffu's installer from a pinned commit (checked by SHA-256), writes the machine's fixed
+`.env` extras and starts the scheduled task. Like `steam_start`, it opens no job and runs no command of the caller's,
+and it answers in the same call (adopted, already, refused or failed, and why). A runner whose `<root>\ffu-runners\<name>`
+exists already (adopted before, or installed by hand) answers `already`, refused, and nothing is touched. It can take up to 25 min on a first
+install. Windows PCs with a profile in `machine/runnerAdopt.ts` only. What it does and refuses:
+[machines.md](machines.md), "Adopting a registered ffu runner".
+
 ## Git and GitHub jobs (w1869)
 
 lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that
@@ -147,13 +199,18 @@ The VM keeps no git and no GitHub token of its own: its network reaches only Ant
 (`fff-ops@.service` `IPAddressDeny=any`), and a token there would be one more secret in a shell that people's
 orchestrators drive. The route is the machines' own logins, over the ssh the worker already has:
 
-- **Where**: m3 first (its gh login), else beast (Ben's gh login, docs/vault.md section 13); never a machine on hold or
-  one the job rules out. Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
+- **Where**: m3 first (its gh login), else biscuit; never a machine on hold or one the job rules out, and never a
+  Windows PC (beast, lothdesktop). gh on Windows keeps its login in Credential Manager, which an ssh session signed in
+  with a key cannot read: gh then sends no token and says "The token in default is invalid" (HTTP 401) while the login
+  is good (w5546, 2026-11-26; docs/machines.md, "A login GitHub refuses"). Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
   and `gh api repos/OWNER/REPO --jq .permissions`. A Mac's non-interactive ssh shell has no Homebrew on its PATH, hence the
   export.
 - **A branch delete** needs no clone: `gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha` (it is there),
   `gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH`, then `git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH`
   prints nothing. This is the sequence the w1788 job ran (the portal's journal, 2026-10-23 15:16Z).
+  Since w6815 (2026-11-28) a sandbox worker deletes a feature branch itself, by the same API call or `git push origin
+  --delete`, so such a job comes here only when no worker holds the request. Master, main and the release branches in
+  `server/protectedBranches.ts` are refused to workers; deleting one is a person's call, made in their words.
 - **A job that needs a clone** makes it in a new `mktemp -d` folder on the machine, never in a person's clone or a sandbox.
 - Only what the job names is deleted, closed or merged; no token is printed (`grep -v Token` on `gh auth status`).
 
@@ -284,6 +341,57 @@ fffctl user delete w1021-test --by lothsahn    # --by: the person whose job this
 - It prints what went: key names and counts, never a key or a password (only their hashes were ever kept). A person runs
   `sudo fffctl user delete ID --by LOGIN` for any login but the last owner and their own.
 
+## Windows machines: PowerShell over ssh and a wedged WSL (w6010)
+
+Learned on BEAST, 2026-11-26:
+
+- `ssh beast 'powershell -NoProfile -Command -' < script.ps1` silently drops a block that spans lines (an `if (...) {`
+  over several lines never runs, and nothing says so). For a script with blocks, scp it into a scratch folder under the
+  worker root (`F:\ffw\...`), run it with `powershell -NoProfile -ExecutionPolicy Bypass -File <path>`, and delete it
+  after.
+- When `wslservice.exe` leaks handles (BEAST had 162k after 12 days, fed by a Codex app that runs `wsl.exe` every
+  30-50 s), `wsl -l -v` and `wsl --shutdown` both hang. Run every `wsl.exe` call through `Start-Process -PassThru` and
+  `WaitForExit(<ms>)`, and kill only that call when it times out. `Restart-Service WSLService -Force` hangs in
+  StopPending as well; `Stop-Process -Id <the wslservice pid> -Force` works, and the service starts again by itself
+  within seconds (handles back to a few hundred).
+- A script started with `&` over ssh is blocked on a Windows machine with a restrictive execution policy
+  (LothDesktop; w6797). Run it as `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>`, the way the
+  ffsb-helper tasks themselves run.
+- Restarting the service does not give back the kernel's paged pool (it stayed at about 19 GB): only a reboot does, and
+  that is a person's call.
+- The WSL distros and their disk folders, without `wsl.exe`: `HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss`
+  (each key's `DistributionName` and `BasePath`).
+
+## A multi-step job on a machine: check each step (w6797)
+
+Check that each install or change step worked before the next one, for example by reading a scheduled task's arguments
+back after registering it. On LothDesktop's forced test of the nightly dedup self-repair (w6597) an install failed
+unnoticed and the next step ran the repair in the wrong mode. It did no harm, but it could have. Report each check's
+result with the step.
+
+## C: on every machine: read always, never write (w7015)
+
+lothsahn, 2026-11-29: "Please change my never touch C to allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on and not be blocked that way. This is just for reads." The never-touch-C: rule
+(w896, w1755, [self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755)) binds the sandbox workers. The ops
+worker may always read C: on every machine over ssh, LothDesktop included: listings, logs, config files, scheduled tasks.
+It never writes, modifies or deletes there (no delete, move, rename, copy into it, registry or task change); what the
+worker installer itself does there is unchanged. The dispatcher sends a C: read to the requesting person's orchestrator,
+who hands it to the ops worker (`ops_worker`); it does not decline one as "never touch C:" (it did, for w7011). Its brief
+says the same (`server/opsWorker.ts`).
+
+**Reading to diagnose needs no approval (w7289).** lothsahn, 2026-11-30: "The ops workers should be able to read the c: to
+diagnose problems without approval. Please make that change to the rules and harness. The workers should not." A new ops job
+otherwise opens only in a turn its person started (w1133); a read-only diagnosis opens in any turn. `ops_worker send` with
+`diagnose: true` opens one in any turn of Lothsahn's or Ben's own orchestrator, a check-in, a `[dispatch]`, a relayed worker
+report or a timer included, with no card, no "may the ops worker read" question and no person's words. The harness heads
+that job's text, and every later message to it that the person's own words did not send, with `opsDiagnoseHeader`: read
+anything on any machine (C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records,
+config, scheduled tasks, services, the registry), change nothing (no write, copy into, move, rename or delete; no registry,
+task, service, power or setting change; no install, update, restart, kill, reboot or deploy), and run scripts inline
+(`powershell -NoProfile -Command -` on stdin over ssh), never as a script file put on C:. A change the diagnosis finds is
+reported and waits for a job the person asks for; a follow-up in the person's own turn lifts the read-only limit. Deploys,
+restarts and machine updates keep their own gates. The sandbox workers' C: rules, the worker fences and the read log are
+unchanged.
 
 ## How it runs
 
@@ -847,16 +955,19 @@ plugin's version before and after, per machine.
   `WARNING: <why>; nothing in it was overwritten; this run publishes from a fresh clone (1 of 3 publishes in a row ...)`
   and the publish goes on (w5597). The same fault on 3 publishes in a row (files but no `.git`: at once) moves the
   checkout to `<root>/tools-medium/final-factory-agents.broken`, the one backup kept, and clones it again (w5776,
-  `server/agentTools.ts` REPAIR_AFTER); the count is in `final-factory-agents.repair.json` beside it. Nobody repairs it by hand.
+  `server/agentTools.ts` REPAIR_AFTER); the count is in `final-factory-agents.repair.json` beside it. The new clone is
+  made first in `final-factory-agents.new` and swapped in only once it worked, so a repair with no network leaves the old
+  checkout in place, keeps the count and tries again next publish (w5787's review). Nobody repairs it by hand.
 - **A failure on one machine** (`Agent tools FAILED: <why>`, with the run's own lines under it as `tools: ...`) changes
   nothing about its daemon, rolls nothing back, and the next machine carries on. The report's last line asks for a line to
   the user when any machine says FAILED, NOT PUBLISHED or OFFLINE.
 - **Running agents keep running**: a plugin update leaves their cached copy on disk and they keep the version they
   started with; new sessions load the new one. No drain, no wait.
 - **The report line**, for example: `- beast: updated. 494f867 → 30482ef. Limits unchanged. Agents: 2 of 2 adopted by the
-  new daemon, none ended. Agent tools: ff-agents 1.29.19 → 1.29.20, ff-speckit 1.0.2, ff-discord not installed
-  (final-factory-agents a8449abd8); every installed plugin on master.` ff-discord is installed only where a person asked
-  for it (`registerAgents.sh --plugin ff-discord`); "not installed" there is not a failure.
+  new daemon, none ended. Agent tools: ff-agents 1.29.19 → 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7
+  (final-factory-agents a8449abd8); every installed plugin on master.` Every machine has all three plugins (w6603;
+  lothsahn, 2026-11-27: "Install the Discord plugin on every machine through the installer"), so a "not installed" is a
+  failure.
 - Off with config `machines.publishAgentToolsAfterDeploy: false` (the daemon updates go on); a rollout state written
   before this change never publishes. Tests: `server/machineRollout.test.ts` (the `w1476:` cases) and
   `server/agentTools.test.ts`.
@@ -1101,7 +1212,7 @@ VM shows its side, and `journalctl -u fff-ops.socket` any dropped connection.
   (only in the person's own turn, the grant, the report after the restart) and a plain restart (w974, [Restarts](#restarts-w974)),
   and its timers (w1106): a timer set in a job carries that job's person and requests, a fire reopens the job (a fresh
   conversation when it had ended), the guard refuses background polls.
-- `server/orchestrators.test.ts`, "w1106": a repeating ops-worker timer set through its own belt, the portal restarted on
+- `server/orchestrators*.test.ts`, "w1106": a repeating ops-worker timer set through its own belt, the portal restarted on
   the same data folder (a new Store, SessionManager and Agents) with a fire due meanwhile: the next fire is delivered once,
   as lothsahn's job for its request, and the one after it on schedule.
 - `server/timers.test.ts`: fires of two people's timers go in two messages, each with its own authority.

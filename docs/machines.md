@@ -50,10 +50,200 @@ without a pong. Either side judges the other only on a heartbeat that ran on tim
 means its own event loop was blocked, so it pings and judges on the next beat (`linkBeat`, `server/loopWatch.ts`; the
 portal since w1377, the daemon since w4926, after BEAST dropped eight times in 96 minutes on 2026-11-20). The daemon's own
 loop watch writes `event loop: blocked for N s ...: the daemon answered nothing meanwhile` to daemon.log for any block of
-5 s or more, and a 10-minute summary line. If a daemon still has not come back 2 minutes after the portal started or after it
+5 s or more, and a 10-minute summary line. That line comes only once the block is over, so the freeze watch
+(`machine/freezeWatch.ts`, w6555) says it during one: a thread of the daemon's own, with an event loop of its own, reads a
+beat the main loop writes once a second. Once `freezeWatch.afterMin` minutes (daemon.json, default 3) pass with no beat it
+writes `event loop: frozen for N s so far ...: the daemon answers nothing` straight to daemon.log, then
+`event loop: frozen: the daemon's main thread is in <function (file:line)> < ...`, the stack V8 gives at the main thread's
+next JavaScript step (the in-process inspector, no port), and both again every `repeatMin` (default 5) while it lasts. On
+2026-11-27 BEAST's daemon held its loop 891 s in a synchronous realpath (w6546) and its log said nothing for those 15 minutes.
+Once a freeze reaches `exitMin` (default 3) the watch writes `... ending it so its supervisor starts a fresh one`, reads the
+stack once more (5 s at most), looks again, and ends the process with SIGKILL (TerminateProcess on Windows), since a frozen
+main thread runs no exit of its own: `event loop: ending the daemon now (SIGKILL)` is its last line. A loop that came free
+in that moment is left running (`came free before it was ended`; the last look waits two beats), and a gap the watch's own
+thread shares (the computer slept, the clock jumped) is no freeze: a freeze is counted from the later of the last beat
+and that wake. Its supervisor starts a fresh daemon: `run-daemon.ps1`
+restarts on every exit but 75, 10 s later after a run of over 5 minutes (`server/machineDeployWin.ts`); a Mac's LaunchAgent
+has KeepAlive true and ThrottleInterval 10 (`server/machineDeploy.ts`); Linux's unit has `Restart=always`, `RestartSec=10`
+and `KillMode=process` (`server/machineDeployLinux.ts`). Agent hosts run detached in their own process group, so they and
+their editors run on and the fresh daemon finds them, as after a daemon update. `freezeWatch: { exitMin: false }` or
+`FF_FREEZE_WATCH=log` only logs; `freezeWatch: false` or `FF_FREEZE_WATCH=off` turns the watch off. Before BEAST froze (2026-11-28) agent hosts failed to start three times in eleven minutes, so the daemon counts its agent hosts' starts across all sandboxes (`machine/startStreak.ts`, w6784): 3 failed in a row (an error from the spawn, or no heartbeat in 60 s) log one `early warning (w6784, warn-only)` line in daemon.log, again every 3 further failures, and a host that comes alive logs `early warning cleared`. It only logs. If a daemon still has not come back 2 minutes after the portal started or after it
 dropped, and its Mac answers ssh, the portal redeploys it by itself (as `add_machine` does), at most
 every 30 minutes and never while its agents are running. So after a restart, give daemons a minute
 before redeploying by hand.
+
+**A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
+user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
+watch ended it at 07:41:25Z, and pid 16100 was still there hours later (two threads), with `run-daemon.ps1` waiting on it and
+so starting nothing, about 15 WMI and perf-counter PowerShells hung beside it, and `machine_daemon start` answering
+"started". What now happens (stage 1, warn only, #1570; stage 2, the recovery, w6784's second change):
+- The daemon writes `logs\daemon-ending.json` (`{pid, at, why}`, `machine/freezeWatch.ts` `DAEMON_ENDING_MARKER`) just
+  before the freeze watch's SIGKILL and at every exit it runs. The freeze watch's thread says
+  `event loop: the daemon (pid N) is still running N s after its SIGKILL; trying it again` every 10 s (one timer) if it is
+  still there to say it.
+- `run-daemon.ps1` removes that file before each start and waits for the daemon in 5 s steps instead of one unbounded
+  `WaitForExit()`. When the file names the running pid and is `SUPERVISOR_STUCK_AFTER_S` (120) s old, the supervisor ends
+  the daemon again itself (through the process handle it holds from starting it, which a live daemon cannot refuse, then 15 s
+  to go: the supervisor owns the kill and its check), and if it is still there
+  writes `the daemon, pid N, is still there: it is stuck mid-exit; left behind, a fresh one starts beside it (w6784)` and
+  starts a fresh daemon 10 s later. A left-behind pid is listed in `logs\supervisor.json` (`abandoned`) while it is there.
+  Off switch, no reinstall: a file `supervisor-warn-only` in the daemon's folder; then it only logs `... it is stuck mid-exit;
+  ... says warn only, so this supervisor goes on waiting for it` (stage 1's behaviour), and `has exited after all` if it does.
+- A stuck process keeps its handles, daemon.log among them. A log the supervisor cannot move aside is left, and the next
+  daemon writes `daemon.held1.log` (`daemon.err.held1.log`; `held2` and on for more), said in supervisor.log; the next
+  rotation that can move them files every one as `daemon.log.<stamp>`, which log retention keeps and prunes as usual.
+- **A start route without the Task Scheduler or WMI.** On BEAST both hung (`Get-ScheduledTask`, `schtasks` and the task's
+  start all hung), and every other route went through them. The supervisor already runs in the user's interactive session
+  (which Unity needs) and now rewrites `logs\supervisor.json` (`{pid, daemonPid, abandoned, at}`) every 5 s step, its back-off
+  included. A `machine_daemon restart` over ssh (a daemon without a link) first asks a live supervisor (that file under 30 s
+  old and its pid running) by writing `logs\daemon-restart-request.json`: the supervisor takes it at its next step, ends its
+  daemon (left behind as above if it does not go) and starts a fresh one at once, and the restart answers `its supervisor (pid
+  S) started a fresh daemon, pid N, in place of pid M, without the Task Scheduler`. A start asks it only while it has no
+  daemon (it skips its back-off), else answers that the supervisor is live and has daemon pid M, and that a restart asks it for
+  a fresh one. Only with no live supervisor, or none that answered in 60 s, does it go the old way (Stop-FFDaemon and the
+  task). A machine whose supervisor is gone too still needs the task, or a logon: nothing else may start a program in a
+  user's interactive session from an ssh session.
+- `machine_daemon start` on Windows reads the task's state (in a child given 15 s, `Invoke-FFBounded`: `Get-ScheduledTask`
+  is CIM) and the supervisor's last daemon first. A task already running answers `the FFFactoryDaemon task was already
+  running, so this start changed nothing; its supervisor's last daemon is pid N, still running|gone` (Task Scheduler runs one
+  instance), and with no daemon connected it adds that its supervisor or daemon is stuck.
+- Stop-FFDaemon (stop, restart, deploy, unload) also asks every supervisor to end itself (w6862): it writes a fresh id into
+  `logs\supervisor-stop.json`, and each supervisor ends, with its daemon, at its next 5 s step once the id is not the one it
+  read at its own start (a supervisor started later runs on). It then waits up to 25 s for them. It asks only after the kill
+  loop, once every step that can hang in WMI (w6784) has returned: a hang before that leaves the old daemon and its
+  supervisor up, so a stuck stop never leaves a link-only machine with no supervisor (review w6866). On a PC or runner with UAC
+  off the supervisor runs High and an update or unload job runs at Medium (w6662), which can neither read the supervisor's
+  command line nor end it: the kill left it running, and it started the daemon again after its back-off (Worker update CI run
+  46196699062: three supervisors outlived an unload over the link, and two started daemons 40 s later).
+- Stop-FFDaemon (stop, restart, deploy) no longer refuses over a process that took its Stop-Process and is still there 15 s
+  later: that process is stuck in the kernel and runs no code, so it cannot answer beside the next daemon (the w1918 refusal
+  stays for one that refused Stop-Process). It is named in the answer: `pid(s) N took Stop-Process and are still there, stuck
+  mid-exit (they run no code); left behind`.
+  Not yet known (w6790): whether Windows answers that Stop-Process on a process already ending with access denied, which
+  would file BEAST's kind of stuck pid as refused on this route; the supervisor's route (above) does not depend on it.
+- A fresh daemon beside a stuck one would not yield to it: the newer-twin handshake (`machine/unitySlots.ts`, w1918) yields
+  only to a twin with a later start whose `arbiter.json` is fresh (`ARBITER_FRESH_MS`), and a stuck process writes nothing;
+  daemonRpc and the live port listen on port 0 (OS-picked), so nothing to bind twice.
+
+**A machine that reboots itself when its daemon stays stuck (w6792).** lothsahn, 2026-11-28: "If the daemon is stuck, can
+we reboot after 15minutes? That way it fixes any stuck issues?" When the recovery above has not brought back a working
+daemon, a reboot is the one fix left that needs nobody at the machine, but only on a machine that comes back by itself.
+It came in two reviewed stages (lothsahn's lockout rule): stage 1 only logged `would reboot now (warn only)`; stage 2
+reboots ("Build the live stage now; it gets its own independent review before it merges", lothsahn). The switch is
+`SUPERVISOR_REBOOT_LIVE` in `server/machineDeployWin.ts`; set to false, the supervisor goes back to warn only.
+- **A stuck episode** begins when `run-daemon.ps1` finds its daemon stuck mid-exit (its marker named it and it is still there,
+  counted from the marker's time) or a restart asked of it ends nothing. It ends when the daemon running then says it works:
+  every 30 s the daemon writes `logs\daemon-alive.json` (`{pid, at, linked}`, `machine/selfReboot.ts`), and one from the
+  supervisor's current daemon, linked to the portal and at most 90 s old, ends it (`self-reboot: the daemon, pid N, works
+  (linked to the portal) N min after the stuck state began: the episode is over, no reboot (w6792)`). A fresh daemon that
+  starts but never links (BEAST's hung WMI and Task Scheduler, 2026-11-28) does not end it. "Linked" means the portal
+  welcomed this link, not only that a socket opened.
+- **After 15 minutes** (`SUPERVISOR_REBOOT_AFTER_S`, from when the stuck state began) of an episode still going, the
+  supervisor reboots the machine, once per episode, unless a guard holds it, said once per guard: `self-reboot: stuck N
+  min, no reboot: <why> (w6792)`. The guards, in order: a file `supervisor-no-reboot` in the daemon's folder (the off
+  switch); the machine would not come back by itself, or that is not read yet (below); a daemon started under 2 minutes
+  ago (it gets as long as a link takes); a daemon that works but cannot reach the portal (below); another session at the
+  console; the console's idle time unreadable; keyboard or mouse input at the console in the last 30 minutes
+  (`GetLastInputInfo`, the console session's own reading); a reboot of its own in the last 6 hours (`lastLiveAt`, kept
+  across reboots).
+- **The portal down is no reason to reboot** (w6809's review). The heartbeat carries `portalUnreachable {at, why}`: the
+  last try to link that got no HTTP answer, or a 502, 503 or 504, cleared when a link is welcomed. While that try is under
+  2 minutes old (`SUPERVISOR_PORTAL_HOLD_S`) the reboot waits (`no reboot: the daemon works but cannot reach the portal
+  (...)`): every machine would otherwise reboot during a portal outage, and none of them would bring it back. A daemon the
+  portal answers but never welcomes stops holding it 2 minutes after its last failed try.
+- **The reboot.** It logs `self-reboot: rebooting now, reason: the daemon was stuck N min (...) and this supervisor's own
+  recovery brought back no working daemon (w6792)` and writes the reason to `logs\supervisor-reboot.json` first, then runs
+  `%SystemRoot%\System32\shutdown.exe /r /f /t 0 /d u:0:5 /c "FF Factory: ..."` (apps closed without asking, reason "Other
+  Failure: System Unresponsive" in the System event log, event 1074), which needs neither the Task Scheduler nor WMI, both
+  hung on BEAST. If shutdown.exe answers anything but 0, or nothing in 60 s, or the machine is still up 10 minutes after it
+  said yes (`SUPERVISOR_REBOOT_FALLBACK_S`; not when the daemon works again or someone used the console since, who may
+  have called it off with `shutdown /a`), the supervisor calls `NtShutdownSystem` (ntdll, after enabling the user's own
+  shutdown privilege), which reboots at once without asking any service (nothing running is told first). A failure of that too is logged (`self-reboot: this
+  machine did not reboot: ...`) and kept as `last.failed`; the rate guard counts the try either way.
+- **Comes back by itself** is detected, never configured by machine name, at the supervisor's start and every hour after
+  (never during an episode), in a runspace so a hung schtasks cannot stop the supervisor: Winlogon `AutoAdminLogon` is 1;
+  `AutoLogonSID`, when set, is this daemon's user; `DefaultUserName` names this user (a Microsoft account's address is
+  matched by the group SID the user's token carries); a stored password, seen without reading it: a `DefaultPassword`
+  value by its name, or, for one kept as an LSA secret (Sysinternals Autologon, netplwiz) that only an administrator can
+  see, the last boot logged this user on by itself (within 120 s of the boot and 5 s of the console connecting) with
+  `AutoAdminLogon` still 1 (Windows sets it to 0 when it finds no password, KB 324737); and `schtasks /query` finds the
+  `FFFactoryDaemon` logon task (15 s bound; a hung Task Scheduler keeps the last answer). Logged when it changes:
+  `self-reboot: eligible|not eligible: <why>; mode live (w6792)`. A `DefaultPassword` value alone is not enough (it can be
+  stale or wrong): the last boot must have logged this user on by itself as well. A check that does not answer in 2
+  minutes is stopped, and no new one starts until that stop has gone through. BEAST, 2026-11-28 (measured): automatic
+  logon to its user with the password in the LSA, logged on 11 s after boot and 2.3 s after the console connected.
+- **macOS and Linux are not eligible** and say why on the machine's panel: launchd (KeepAlive) and systemd
+  (Restart=always) restart their daemon and no supervisor of ours watches it, a reboot needs root, and on a Mac with
+  FileVault the disk stays locked after a restart until someone types the password.
+- **The portal shows it.** The supervisor writes `logs\supervisor-reboot.json` (mode, eligible and why, the episode, the guard
+  holding it, the last reboot or would-be reboot, `lastLiveAt`); the daemon sends it (`self_reboot`) when it changes and
+  after each hello, the portal logs `machine X: self-reboot: ...` and `machine X: rebooted itself at T: ...` (or `tried to
+  reboot itself at T and could not (...)`), and the machine's panel shows a **Self-reboot** chip (on, off, stuck) with the
+  last one and why. After the reboot the next daemon reports the same file, so the panel says when and why it rebooted.
+- Workers gain nothing: the supervisor runs at the user's own level from its logon task and reboots from one named step
+  (`Reboot-Now`, called only by its own 15-minute check after the guards); no file, request or link message asks for it
+  (w6784's restart request asks only for a restart of the daemon; a test checks both), and a worker's shutdown command
+  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: their rig (`supervisorWinRig.ts`) replaces both
+  calls with fakes and refuses a script that still has either.
+
+**The offline backstop (w6784).** The offline redeploy above never touches a worker root install (BEAST: started on its
+computer, never redeployed over ssh). BEAST stayed offline from 07:41Z on 2026-11-28 until a person acted. So for a root
+install's daemon that has been offline 10 minutes, has not dialled the portal for 5 minutes, and whose computer answers
+ssh, the portal runs one `machine_daemon restart` at most every 30 minutes (`server/machines.ts` `backstop`,
+`DAEMON_BACKSTOP`). On Windows that asks its supervisor for a fresh daemon, as above. It is warn-only first: it posts
+`[machines] backstop (w6784, warn-only): ... would run machine_daemon restart` instead. `FF_DAEMON_BACKSTOP=enforce` in
+the portal's environment (or `DAEMON_BACKSTOP.mode`) makes it act, and `off` turns it off. It leaves alone a daemon
+stopped on purpose, relocated or waiting for its installer, a computer ssh does not reach, and a `noSsh` install (w4674).
+It holds while an update job over the daemon's link is under way (that job waits for, restarts or rolls back its own
+daemon, w7646), and while the daemon's own log, read over ssh, shows a start after the drop that still writes (below).
+
+What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
+- **A daemon that still dials is running.** The only two warnings (LothDesktop at 09:17Z and Biscuit at 09:32Z on
+  2026-11-30) were wrong. They came while the portal itself was failing: its event loop stalled for seconds at a time,
+  `/api/health` did not answer, and it was restarted about every 10 minutes after the 8cf5e26e3 rollback. Every daemon
+  (m5, BEAST, LothDesktop and Biscuit) kept dialling about every 30 s and lost each link 2 to 3 s later. A restart would
+  not have helped. The portal now notes each dial (an opened link, or one the tailnet gate refused) and holds the backstop
+  until a daemon has been silent for `dialMs` (5 min). BEAST's daemon stuck mid-exit on 11-28 dialled nothing.
+- **Root installs only.** An ordinary ssh install is the redeploy's, even between its 30-minute tries. Before, the
+  backstop also reached those, so enforce would have alternated redeploys and restarts (w6801's finding). "One with agents
+  running" never applied while offline: a dropped link marks every agent there not live (`liveFlag`), so the redeploy
+  treats that machine like any other.
+- **The 30 minutes hold across portal restarts.** When it last acted is kept on the machine record (`backstopAt`). Before,
+  it was kept in memory, so a portal restart let it act again 10 minutes later.
+- **A daemon that is still starting is not stuck (the second look, 2026-12-01 to 12-02).** The one warning in the first
+  day after #1810 (LothDesktop, 07:42Z on 2026-12-02) was wrong too. A `machine_update` at 07:31Z restarted the daemon,
+  which then spent 26 minutes filling its slot Claude homes under a full CPU before it connected (w7646). It dialled
+  nothing, so the dial hold did not apply. The update job's own restarts at 07:34, 07:39 and 07:42Z each began that
+  start again, and an enforced restart would have done the same. The backstop now reads the tail of the daemon's log over
+  ssh (`daemonLogTail`; on Windows the newest of `daemon.log` and `daemon.held<N>.log`) with the machine's own time, and
+  holds while it shows a start of its own (the probe guard's line) at or after the drop, at most `DAEMON_LOOP_STARTS` (2)
+  of them, with a stamped line under `DAEMON_BUSY_MS` (5 min) old (`server/daemonStartLog.ts`, shared with the update
+  job's `daemonLogWatch`). `skewMs` (2 min) allows for the two clocks. A daemon stuck mid-exit started before the drop,
+  so it never counts, whatever it still writes. A crash loop does not count either, and a log it cannot read leaves the
+  rule as it was. The journal says once per reason why it holds: `[machines] backstop: <id> is offline; holding: ...`.
+- **Agents keep running through a restart because agent hosts are detached (w605), not because of a check.** Measured on
+  BEAST on 2026-10-07 ("Why detached" below): node's own job ends only its plain children, and Task Scheduler's stop ends
+  only the task's process. `controlDaemon`'s live-agent refusal does not fire for an offline machine (its count is 0).
+  Before enforce, run `machine_daemon restart` once on a root install (BEAST) with an agent running there, and check that
+  the supervisor brings the daemon back and the agent runs on.
+
+**The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
+(`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,
+else its program, arguments and folder. One whose answer has not come 3 minutes after its timeout (execFile answers only once
+it has exited, so it is still there past its kill) lingers (w6807: it was 10 s, but on BEAST under load 52 probes took
+longer to exit after their kill, up to 81 s, and every one did exit), and the daemon log says `probe guard: <probe> (pid N), started ...,
+has not ended ... it lingers`. While one of a kind lingers, `FF_PROBE_GUARD` (in the daemon's environment) decides what a new
+one of that kind does: `enforce` (the default since w6807) answers its caller at once with code -1 and why, lets one retry
+through every 15 minutes while fewer than 3 of it linger, and answers the caller of a probe that lingers as timed out; `warn`
+(the default from w6784 until w6807) starts it and says once per 10 minutes per kind that it would not be under enforce;
+`off` tracks nothing. The daemon's start line `probe guard: <mode>` says which is in force. Why enforce (w6807): with the
+3-minute bar, two days of warn-only on BEAST and LothDesktop (11-29 16:41Z to 12-01 12:07Z) logged lingering probes only in
+one machine-wide stall on BEAST (12-01 07:15Z to 07:41Z, 39 probes of every kind, each ended by itself, the longest after
+601 s); every probe started in it also hung past its timeout, so enforce would have answered those callers the same timeout
+at once. New starts of a kind stop once its first probe lingers (its timeout plus 3 minutes after it started); the ones
+started before that can still hang, so a stall can still leave more than 3 of a kind (about 4 to 6 of a 60 s probe on a
+60 s timer), but fewer than warn's 9 Win32_Process PowerShells there. To go back to warn on one computer, set `FF_PROBE_GUARD=warn` in its
+daemon.json `"env"`.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
@@ -82,7 +272,8 @@ before redeploying by hand.
   them under enforce: set `machineLinkTailnet` to `"warn"` before such a move. `fffctl migrate --cut-over` checks this
   itself (w5716, `machineLinkPreflight` in `server/vmMigration.ts`): on the config the new portal will start on, under
   enforce, it goes on only when the daemons are sent to a tailnet URL: a `publicUrl` whose host is a Tailscale address
-  or a `*.ts.net` name (and, with Tailscale Serve in front, `trustProxy` on in the VM's config.json). Serve being on is
+  or a `*.ts.net` name (and, with Tailscale Serve in front, `trustProxy` on in the VM's config.json: `set_app_config trustProxy true` on the
+  VM's portal; an https `*.ts.net` URL counts as Serve in front even with `--no-tailscale`, w5786). Serve being on is
   not enough by itself (w5771: a LAN `publicUrl` sends the daemons past it). Otherwise it stops with exit code 4 before
   the typed confirmation, with BEAST and the VM's portal untouched, saying to set `"warn"` first or to use a tailnet URL;
   the final copy is checked again after the drain, and a lockout there rolls back.
@@ -204,6 +395,28 @@ before redeploying by hand.
   mid-turn only, and a message that finds them full waits in the portal's queue instead of being refused; the daemon's
   own start check counts the same way, and idle finished workers are stopped by the portal's reaper
   ([orchestrators.md](orchestrators.md#agent-limits-and-idle-workers), w384).
+- **Count census** (w5972, warn only). The two counts can disagree. On 2026-11-26 placement counted beast at "2 of 6"
+  while its daemon counted six agent hosts it had adopted at start, some of them stale copies of moved requests. The
+  daemon's agent-cap refusals now name the agents they counted (`; counted: 11a84ee9 (slot1, running), d732483b (slot3,
+  running, no process)`, `describeCounted` in `server/agentCensus.ts`). Its `stats` (every 15 s) carry `agents`, the list
+  its `runningIn` counts. The portal compares that list with its own count of the machine (sessions reported mid-turn,
+  plus turns sent but not yet reported) by session id (`CensusWatch`, `noteCensus` in `server/machines.ts`). A
+  difference that outlasts 60 s and two reports is logged as one `agent count:` warning naming each id counted on only
+  one side and what the portal holds of it. The warning repeats when the set changes and every 30 minutes, and one
+  line follows when the counts agree again. Nothing is stopped, dropped or placed by it.
+- **Placement on the daemon's count** (w5985, off by default). The owner's setting `placementAgentCount` "on" (set_app_config,
+  read live) makes placement (`Agents.placesNow`, through `MachineManager.placementCount` and `placementCountOf` in
+  `server/agentCensus.ts`) count a machine as its agent cap does (`midTurnTotal`: reported mid-turn, turns sent and not
+  yet reported, standing agents too; `runningIn` per sandbox for its seats), and take the larger of that and its daemon's
+  last census while that is under 45 s old (`CENSUS_FRESH_MS`). Replayed on beast's 2026-11-26 case
+  (`server/w5985PlacementCount.test.ts`): "2 of 6" becomes 6 of 6, so placement sends nothing its daemon would refuse. It
+  only keeps work off a machine: it never stops or ends an agent (lothsahn's lockout rule). An agent only the daemon
+  counts that the portal holds on another computer (a moved request's stale copy, as 716b6111 was) stays counted until it
+  ends; stopping it is w5950's `movedAwayWorkers` "on" at its daemon's next hello, and the `agent count:` warning names
+  that setting's mode beside it. Recovery needs nobody at the machine: `placementAgentCount` "off" (or `null`) puts back
+  the old count at once, and a census gone stale (a daemon that stopped reporting) or never sent (a daemon before w5972)
+  is ignored by itself. The journal of 2026-11-26 13:24 to 2026-11-27 05:00 (local) held only lothdesktop mismatches, all
+  the portal counting more (turns sent, not yet reported) for about a minute; "on" counts those already, as capFull does.
 - **Awake.** While any agent process is live the daemon holds `caffeinate -i`.
 - **Clean-up.** The daemon cleans its machine's disk by itself (the continuous clean-up,
   [self-recovery.md](self-recovery.md#5-continuous-clean-up)): a pass every hour, every 15 minutes while
@@ -222,12 +435,25 @@ before redeploying by hand.
   off the install drive (C:) is read, measured, listed or named in a notice, and a worker's scan there is refused, apart from
   reading the game's AppData `Never Games` folders, which nothing modifies
   ([self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755), w1755).
+  That binds the sandbox workers: the ops worker may always read C: on every machine over ssh (listings, logs, config,
+  scheduled tasks) and never writes, modifies or deletes there (lothsahn, 2026-11-29, w7015;
+  [ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)); a C: read goes to it through a
+  person's orchestrator, as a read-only diagnosis that needs nobody's approval (`ops_worker send` with `diagnose: true`,
+  w7289).
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
   (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
   (`~/.ff-factory/agents/<id>` by default) on that Mac, runs wait (like a full slot) while the machine is offline, and budgets work unchanged.
 
 ## Setup and updates, from this host
+
+**Every worker gets the same build** (w6996): a change to the daemon, the installers or the update is built for Windows,
+macOS and Linux together and ends on for every worker; a fix found on one machine goes into the shared code, installer or
+updater, never stays a hand fix there; machines differ only in their config files
+([the rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)). A standard upgrade reaches a machine only by
+its installer or update (w7777): a machine that drifted or lags is brought up by its update (drift it cannot clear is an
+installer gap), and the ops worker, or a person by hand, only fixes a broken machine that needs working now, never
+carries a standard upgrade or a rollout step.
 
 `add_machine` (orchestrator tool, and a button in the UI) does everything over ssh with this host's
 existing keys: finds node (≥ 22.6) and the FF clone, copies the portal's own code
@@ -525,6 +751,273 @@ log on again. A deploy while nobody is logged on installs everything and says so
   `app_dir`) is protected in every spelling (`C:\Users\x\.ff-factory`, `~/.ff-factory`, `%USERPROFILE%`,
   `$env:USERPROFILE`, Git Bash's `/c/Users/...`; `D:\work\.ff-factory`, `D:/work/...`, `/d/work/...`).
 
+### Starting the Steam client (w6727)
+
+One narrow, named operation of the Windows daemon (`machine/steamStart.ts`, lothsahn 2026-11-27: "Great.  Do it"): start the
+installed Steam client in the desktop session. Workers run at Low, where Steam stops at its "registry not writable, Repair?"
+dialog, and ssh lands in session 0, off the desktop; the daemon runs at Medium as the logged-in user in that user's session,
+so it is the one place a Steam can start the way a person's double-click starts it.
+
+- **What it starts.** Only the exe named by Steam's own install record (`HKCU\Software\Valve\Steam` `SteamExe`, else
+  `SteamPath\steam.exe`), which must be an absolute path to a `steam.exe` that exists. The `steam_start` message carries
+  `id` and a short `why` and nothing else: a path, arguments or any other field is refused. Steam gets no arguments.
+- **When it refuses.** Unless the daemon runs at Medium (never Low, never High or System) in a session other than 0, and
+  Windows' own `quser` shows that session as the daemon's own user's, logged in (active, or its remote desktop
+  disconnected). Windows' tools run by their System32 paths. Anything it cannot read refuses too.
+- **Already running:** it does nothing and says so.
+- **How it starts it.** It hands the exe to the user's Explorer in that session (`explorer.exe <steam.exe>`), so Steam starts
+  outside the daemon's scheduled-task job, as the shell starts a program. If no Explorer runs there (it had crashed on BEAST,
+  2026-11-27), the daemon starts the exe itself, detached, in Steam's folder, with the daemon's environment less FF Factory's
+  own variables and anything named like a credential. It then waits, bounded (2 min for a person's call), for steam.exe and
+  its sign-in, hands it off once more if no steam.exe showed in 20 s, and answers what it saw: signed in as whom, connected
+  or not, and any Steam or crash-reporter window title that is up. It reads windows and never clicks one: never press Repair.
+- **Nothing lasting.** No scheduled task, service, registry value, file, firewall or network change; it reads with `reg
+  query`, `tasklist`, `whoami` and `quser`, and starts nothing but that exe.
+- **Who calls it.** A person's orchestrator, through `ops_worker` action `steam_start` with `machine` and one of that
+  person's own open requests in `work_ids` (docs/ops-worker.md). The daemon offers it in its hello (`steamStart`).
+
+**Self-healing.** Before the players broker starts a player on a Windows PC (`players/launch`: every players run and pair
+run), the daemon checks Steam. Installed but not running, it starts it as above and waits up to 45 s, inside the game
+repo's 120 s broker wait. The check runs before the broker's queue and its `players/` write mark, so a Steam wait
+holds up no other sandbox's install or launch. One start runs at a time: a launch that finds one under way (a person's,
+or another launch's) waits for it at most 45 s and spends no try; only the launch that began a start counts its failure. A try that leaves Steam not
+running refuses that launch with a clear error; the next automatic try waits 2, then 10, then 30 minutes, and there are at
+most 4 in 6 hours, until Steam is seen running again or a person starts it. A launch that cannot try (no desktop user,
+Steam not installed, backing off, at the cap) starts the player as before. The daemon log has a line for every try.
+
+Left out, on purpose: clicking or closing any Steam dialog (never press Repair; driving another program's window is
+not safe to do blind); ending a Steam that hangs (it may be updating, or be a person's own Steam); timed runs (a start
+would skew the timing, and solo runs need no Steam); and a watcher that restarts Steam whenever it stops (it would restart
+a Steam a person closed on purpose, on their own PC).
+
+### Adopting a registered ffu runner (w7650)
+
+One narrow, named operation of the Windows daemon (`machine/runnerAdopt.ts`). It finishes the install of an ffu CI runner
+that a worker registered. A worker at Low can run `config.cmd`, which needs no admin, but it cannot finish the install.
+The runners' home, `<root>\ffu-runners`, is Medium (`lowIntegrity.ts` CI_CHILDREN), and a scheduled task or Startup
+entry that a Low process makes starts the runner at Low. The daemon runs at Medium as the desktop user, so it can do
+what `install-ffu-runner.ps1` does from a person's shell. The first users were w7643's runners `ffu-lothlaptop-1` and
+`-2`: registered and offline in `V:\ffw\sandboxes\agent-work\agent1\ffu-runners\<name>`.
+
+- **What the caller names.** Only the machine and the runner's name (`^ffu-[a-z0-9-]{1,40}$`). The `ffu_runner_adopt`
+  message carries `id`, `name`, a short `why` and the person's vault GitHub token. Any other field is refused. Nothing
+  from the caller reaches a shell, a command line or the `.env`.
+- **What it adopts.** The one folder `<root>\sandboxes\**\ffu-runners\<name>` that holds a `.runner` registered as
+  `<name>` in the ffu-machines group or Final-Factory/ffu (`runnerPlace.ts` isFfuRunner). The search:
+  - follows no link or junction;
+  - looks at most 4 folders down;
+  - skips project, repo and build folders.
+
+  Two such folders or a runner listening in the source refuse the operation. An existing `<root>\ffu-runners\<name>`
+  refuses it first, before any search, with state `already` and a word on whether a runner listens there: nothing is
+  read beyond that, written, deleted, stopped or started (lothsahn installed LothLaptop's two by hand on 2026-12-02, and
+  they run jobs; an adopt must never touch a runner that is installed already). A scheduled task named `<name>` that
+  exists already (a runner started from another folder) is refused the same way, before anything is written (the
+  installer would stop on it too, w7772, but only after its toolchain download). So is a runner of that name listening from any other
+  folder (the runner census, by folder name or by its `.runner`'s `agentName`): a copy would be a second listener on the
+  same registration. A listener in a sandbox is refused as `refused` ("end it first"). Both checks fail closed: a census
+  that cannot be read, or a `schtasks /query /fo csv /nh` that exits non-zero or lists no task at all, refuses with
+  nothing changed, so only a listing that came back without `\<name>` counts as "no such task". A `Runner.Listener.exe`
+  whose command line cannot be read or parsed (another user's process, a protected one), or whose folder is not a
+  drive-rooted path (started by hand as `bin\Runner.Listener.exe`, a `\\?\` or UNC path), makes the census unknown
+  too: where it runs from cannot be told, so the adopt is refused (w7705, `adoptListenerRoots`).
+- **The daemon log.** The line it writes for an adoption, the caller's `why` and the answer's text both, has its control
+  characters (line breaks, a lone CR, escapes) turned into spaces, so neither can forge a second log line (w7705,
+  `logSafe`).
+- **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
+  - be a plain file with no other hard link, at most 64 KB, read through one handle whose volume and file id match the
+    look before it (w7725, `readPlainFile`), so a link or another file swapped in before the open is refused, not read;
+  - carry only the fields a registration has;
+  - name GitHub Actions' own hosts (`*.actions.githubusercontent.com`, the broker, `github.com/Final-Factory`), with
+    `_work` as its work folder;
+  - for `.credentials_rsaparams`, be a DPAPI blob or a JSON RSA key.
+
+  The runner's programs come from the official zip, which the script checks by its SHA-256. No registration token is used.
+- **The installer.** ffu's own `tools/ci-runners/install-ffu-runner.ps1` at a pinned commit, fetched with `gh api` (the
+  machine's login, then a GitHub App token, then the person's vault token) and run only when its SHA-256 matches the pin
+  (`ADOPT_SCRIPT`). It runs as `powershell.exe -File <script> <labels> -Name <name>` with:
+  - `FFU_RUNNER_SKIP_CONFIG=1` (ffu#1492: no token and no `config.cmd`);
+  - `FFU_RUNNER_NO_START=1`;
+  - `FFU_RUNNER_LOGON_TASK=1`: no Startup file. lothsahn's rules are "never touch C:" and "Anything outside ffw on a
+    worker machine shouldn't be written by our tooling", so the task's one trigger is the user's own logon, 2 minutes
+    after it (a Dev Drive root attaches about 30 s after boot). A user who is not an administrator may give a task a
+    logon trigger for themselves only (MS-TSCH 3.2.5.1.1), which is the case here. It also clears the AC-power-only
+    conditions `schtasks` leaves on (DisallowStartIfOnBatteries, StopIfGoingOnBatteries): the task is a laptop's only
+    start route;
+  - `FFU_RUNNER_NO_REPLACE_TASK=1` (ffu#1548, w7772): the task is created without `/f`, `N` piped into schtasks' "replace
+    it (Y/N)?" prompt. Over a task of that name, schtasks says "Invalid input" and exits 1, and the installer stops with
+    `schtasks /create <name> failed (1), so nothing of the task was changed` before anything of the task is set (measured
+    on GitHub's Windows runner, `runnerAdoptWin.test.ts`). With a stdin nothing writes to (an open pipe), schtasks waited on that prompt until killed at 30 s;
+    hence the `N`. The answer carries the installer's message without PowerShell's position record ("At ... char:" to the blank line
+    after it, also when the "At" line wraps: `installerTail`; checked on GitHub's Windows runner at width 120, and on
+    the same output wrapped at 80 and 60). An exit 0 is checked against the task's action, which must be this install's;
+  - `FFU_RUNNER_TASK_PRIORITY` from the profile;
+  - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
+
+  It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env` and the scheduled task
+  (no time limit, the profile's priority, started at logon by its own trigger). The pin is ffu#1548's merge commit 525cda6c (w7772, the first with
+  `FFU_RUNNER_NO_REPLACE_TASK`). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together, and
+  the pin test in `runnerAdopt.test.ts` with them.
+
+  Before anything is installed (w7725), with nothing written but an empty `ffu-runners` where there was none:
+  - `<root>\ffu-runners` must be a real folder (no link or junction below the root) that `icacls` (by its System32
+    path) reads and does not read labelled Low or Untrusted, and so must every folder above it up to the drive root,
+    none of them a link (`lowIntegrity.ts` runnerStageCheck over `folderChainProblem`, the walk the PATH check below
+    makes; w7768): a folder a Low agent could write would let it plant a file the Medium installer or runner runs, and a
+    Low folder above a Medium one lets a Low process rename the Medium one away and put its own in its place. Else
+    refused, with the folder and the reason. The runner move's staging folder (`<root>\tmp-daemon\runner-place`, w7229)
+    goes through the same check, so a root that lies below a junction is refused there too.
+  - The installer is staged in a fresh folder for each run, `<root>\tmp-daemon\runner-adopt-XXXXXX` (`mkdtemp`),
+    checked the same way and holding only the script and its `tmp` (the installer's TEMP), so the
+    `grant-runner-task.ps1` the installer calls from beside itself is never one a run before, or anyone, left there (it
+    is absent, and the installer only notes that). It is removed after the run, except after a timeout whose end is not
+    confirmed (below), when the answer names it.
+  - The installer's PATH is fixed first: `System32`, the Windows folder, `Wbem`, Windows PowerShell and
+    `%ProgramFiles%\Git\cmd`, then each folder of the daemon's own PATH that is drive-rooted, has no `..`, `%` or quote,
+    exists, and that `icacls` reads as neither Low nor Untrusted, with every folder above it up to the drive root no
+    link and neither Low nor Untrusted (a link's target and the folders above it checked the same way; `adoptPath`,
+    `keepPathEntry`): a Low-labelled folder anywhere above lets a Low process rename the entry away and put its own in
+    its place, whatever the entry's own label (w5717). So a Medium folder kept inside a Low one is left out too. Each
+    entry left out is its own daemon log line with the reason (`runner adopt: <name>: the installer's PATH leaves out
+    <dir>: <why>`, through logSafe, at most 40 and then a count; w7768, `droppedPathLines`). The
+    daemon's folders stay as the tail because the installer copies this PATH into the runner's `.path`, and ffu's
+    Windows jobs run python, gh, node and cmake from it.
+  - The installer's environment is an allow-list (w7768, `ADOPT_ENV_KEYS`, `adoptBaseEnv`): Windows' own variables
+    (`SystemRoot`, `windir`, `ComSpec`, `PATHEXT`, the profile and `ProgramFiles` folders, the processor's), then that
+    PATH, TEMP and TMP. Not `steamEnv`, the deny-list the daemon starts Steam with: a deny-list passes what it does not
+    name, and the daemon's environment can hold `FFU_RUNNER_OUTSIDE_ROOT` and `FFU_RUNNER_GROUP` (the installer's own
+    switches), `RUSTUP_DIST_SERVER` (where rustup-init downloads the toolchain from) and `PSModulePath` (where
+    PowerShell loads `Compress-Archive` and `Get-FileHash` from). `PSModulePath` is set to Windows PowerShell's own
+    `System32\WindowsPowerShell\v1.0\Modules` (`adoptModulePath`): with none, powershell.exe builds it from the registry,
+    with every folder a program put modules in (review of #1874). `PSModuleAnalysisCachePath` is passed on: without the
+    machine's own cache the first command the run looks up re-reads every module, which took over 20 s on GitHub's Windows
+    image and let the 15 s kill test time out before the script's first line (measured, #1874's first Windows run).
+  - The helper (`machine/winRunnerAdopt.cs`, below) is built first, by `csHelperAsync`: csc runs as a child process the
+    daemon awaits, started from the spawn thread (`server/proc.ts` run, w6077), so its up to 120 s no longer hold the
+    daemon's event loop (w7768; it was `spawnSync`). A helper that
+    cannot be built refuses the adoption before anything is fetched, staged or written, and the daemon log says why.
+  - A refused ask's log line (`runner adopt: refused: ...`) goes through logSafe, so a message key with a line break in
+    it cannot forge a second line (w7768, `adoptRefusedLine`).
+
+  Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
+  while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
+  is removed. A task made by hand after that listing, during the toolchain download, that runs another folder is kept
+  (one a person points at the daemon's own target folder, a hand install of the same name under the same root, is taken
+  as this install's and goes with the clean-up, folder and all; the person's install and the daemon's would share that
+  folder anyway): the installer creates its
+  task without `/f` (`FFU_RUNNER_NO_REPLACE_TASK=1`, w7772), so it fails on that task and exits non-zero. The failed-installer
+  clean-up below then deletes a task only if its action names the new folder, so the person's task stays, and the
+  answer says so ("a task <name> that does not name <folder> was kept (not this install's, so not deleted ...)"), apart
+  from anything the clean-up left to remove by hand. Up to w7772 the
+  pinned installer ran `schtasks /create /f ... | Out-Null` and replaced such a task.
+
+  The installer gets 25 min (`SCRIPT_TIMEOUT_MS`, w7705 `runKillingTree`). On a timeout the daemon looks up its
+  `powershell.exe` in a fresh process listing (its own child whose command line names the staged script), ends the whole
+  tree with `%SystemRoot%\System32\taskkill.exe /T /F /PID <pid>` (the pid as its own argument), then aborts the run
+  and gives it 1 min (`ABORT_GRACE_MS`) to answer. An abort after powershell has exited does nothing, and the run waits
+  for every process that still holds its output, so the daemon never waits on it unbounded; execFile's own timeout, 5
+  min later, is the backstop that ends that wait. The kill goes through `machine/winRunnerAdopt.cs` (`kill`, built by
+  `csHelperAsync` into `<app>\bin`): it opens the process by pid, and while it holds that handle Windows gives the pid to no
+  other process; on that handle it reads the parent pid (`NtQueryInformationProcess` class 0), which must be the
+  daemon's own, and the command line (class 60), which must still name the staged script, and runs taskkill only then.
+  A Low process cannot start a child of the daemon, so it cannot plant a match; a pid that ended and was reused between
+  the listing and the kill is answered "nothing was ended" (reviews of #1850).
+  - Only when taskkill answered 0 and the run then answered does the clean-up above remove the folder (and a task that
+    names it).
+  - Otherwise (no pid found, taskkill failed, or no answer after the abort) something of the install may still run and
+    write, so the folder and any task are kept, and the answer says so: end it and remove the folder by hand, and the
+    task only if its action names the folder (it may be a person's, w7772), before asking again.
+  - An installer that ends by itself while its pid is looked up is answered as it is, and nothing is killed.
+- **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
+  hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
+  - labels `ffu-windows,ffu-gpu`, priority 7 (BelowNormal);
+  - the NVIDIA card only (`WGPU_ADAPTER_NAME=NVIDIA`, `VK_LOADER_DRIVERS_DISABLE=amd-vulkan64.json`);
+  - one build slot, 4 build jobs, 2 test jobs, a 12 GB target limit;
+  - FF Factory's stamped python first on the runner's PATH when `tools\python`'s stamp checks.
+
+  The `.env`'s TEMP, TMP, TMPDIR, CARGO_HOME and RUSTUP_HOME must all lie inside the root. Each is checked by its last
+  value, its name matched in any case, as the runner's listener reads the file (w7705, `lastEnvValue`).
+- **Start and clean-up.** The daemon runs `schtasks /run /tn <name>` and waits up to 3 min for a listener in the new
+  folder. Only once the listener is up does it delete the registration files in the worker's folder, after re-checking
+  that folder and the files, so the runner's private key then lives only in the Medium copy. Each file's final path is
+  checked just before its own delete, and deleted by handle (w7725; lothsahn: "for the delete race, check each file's
+  final path just before deleting"): `machine/winRunnerAdopt.cs` (`delete`) opens the file once without following a
+  reparse point, checks on that handle that it is a plain file with one link whose final path is in the folder it
+  checked, and deletes it on that same handle with POSIX semantics (w7768: `FileDispositionInfoEx`, `DELETE |
+  POSIX_SEMANTICS`): the name goes at once, even while another program holds the file open, and no other handle can
+  take the delete back. Where the volume answers that it has no POSIX delete (error 1, 50 or 87), the handle is marked
+  for delete the old way (`FileDispositionInfo`) and, once it is closed, the file must be gone from the folder's
+  listing, else the deletes stop there ("is still there after its delete (another program holds it open)"): the old way
+  leaves the name until the last handle closes. That listing is read on a handle to the folder itself (no reparse point
+  followed, a folder whose final path is the one checked), so a junction swapped in for the folder cannot answer for it. Worker roots on Windows are ReFS Dev Drives (`dev-drive.yml`), so which
+  of the two runs there is not measured (the Windows CI test measures the POSIX delete on its runner's temp volume); the
+  answer is correct either way. A
+  junction put in place of the folder, or a link in place of a file, stops the deletes there, and the answer names
+  where; one swapped in after the open changes nothing, since the file deleted is the file checked. If the helper
+  cannot be built, nothing is deleted and the answer says so.
+  - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
+    so it can be asked again (once a kept task of that name is gone: below). It deletes a task only if one of that name is listed now and its action
+    (`schtasks /query /tn <name> /xml`) is the installer's `cd /d <new folder> && run.cmd`, quoted or not (`namesFolder`;
+    a folder that only starts with the new one's name, such as `<folder> - Copy`, is not it): the installer makes the task late, so a failed one often
+    made none, and a task made by hand meanwhile is not this install's: that one is named as kept ("was kept (not this
+    install's ...)"), never as something to remove. A step of that clean-up that fails, or a task whose action could not
+    be read, is named in the answer ("the clean-up left ..."), to be removed by hand ("a task only if its action names
+    <folder>, since it may be a person's"): a second ask is refused while the folder or the task is there. A task that
+    appeared before the installer ran is left as it is, and the answer says a new ask is refused while it is there.
+    In the clean-up a listing answers only when it exits 0 with task rows in it; one that does not names the task as
+    left. A `/delete` that fails counts as done only when a listing that answered shows the task gone. Where a task may
+    be a person's (its action could not be read, the tasks could not be listed, or its `/delete` failed), the answer also
+    says a new ask is refused while a task of that name is there; when the second listing before the installer fails,
+    it says whether a task is there is not known (w7876). The action is matched after the installer's settings step
+    (`Set-ScheduledTask`, checked on Windows CI). A worker root not on a drive letter is refused up front: a relative
+    root names a different folder for the daemon, the installer and the task, `\ffw` may name another drive's folder for
+    the task, and a share or a `\\?\` device path is one the task's `cd /d` may not enter, and a runner there is one the
+    listener check (drive roots only) cannot place, which stops every later adopt. So is a root with a `.` or `..` part
+    or a doubled separator inside it, which the installer's `Join-Path` keeps in the task's action, so the install's own
+    task would read as another's. Trailing separators are fine: the installer trims them.
+    One gap stays: schtasks has no delete-if-unchanged, so a task of that name replaced by hand (`/create /f`) between
+    the clean-up's read of its action and its `/delete` would be deleted (a second or so, while an adopt that was asked
+    fails).
+  - From `schtasks /run` on nothing is removed: whatever it answers (a timeout, an error after the start), the runner
+    may have started, so a failed `/run` answers `failed` and keeps the folder and the task. (Looking for its listener
+    cannot settle it: a listener shows seconds after the start, and the daemon's process list is cached up to 5 s.)
+  - If the task starts but no listener comes up, it keeps both. Asking again then answers `already` and changes
+    nothing; once the runner listens, the worker deletes its own copy of the registration.
+  - Once `schtasks /run` has succeeded nothing is removed or deleted any more: an error after it (the census, the
+    clean-up of the worker's copy) answers `failed` and keeps the folder, the task and the source registration.
+- **Known gaps.**
+  - The runner starts 2 minutes after the user's logon, not at boot: the task runs with the user's interactive token
+    (`schtasks /it`), which exists only once they log on. A root that attaches later than that misses the start, until
+    the next logon or a `schtasks /run`.
+  - `runnerStart.ts` finds no Startup entry for an adopted runner and says so once in the daemon log (`no logon start
+    entry found`); it changes nothing.
+  - The task runs at priority 7. `runnerPriority.ts` enforces Normal only on LothDesktop; on LothLaptop it is in `warn`
+    mode and logs the 7 once, changing nothing.
+  - Writes outside ffw (lothsahn: "Anything outside ffw on a worker machine shouldn't be written by our tooling"). The
+    daemon's own writes stay in the root, but the adoption makes three outside it that it cannot move:
+    - the scheduled task itself, in the Task Scheduler's store (`%SystemRoot%\System32\Tasks` and the registry);
+    - rustup-init's entry under `HKCU` (`Software\Microsoft\Windows\CurrentVersion\Uninstall\Rustup`), with
+      CARGO_HOME and RUSTUP_HOME inside the root;
+    - Windows PowerShell's module analysis cache under `%LOCALAPPDATA%\Microsoft\Windows\PowerShell`, which every
+      `powershell.exe` run updates.
+  - A Low process can block adoptions: a `Runner.Listener.exe` it starts with a relative path (or one whose command
+    line cannot be read) makes every adopt refuse, naming the pid, until it ends.
+  - `taskkill /T` ends the installer's descendants by parent pid, so a process whose parent already exited (re-parented)
+    is missed. If it still holds the run's pipes, the run does not answer in the grace, and the folder and task are kept
+    with an answer that says so. If it holds none, the run answers, the answer is "ended", and the folder is removed
+    while that process may still run.
+  - The installer's PATH checks folders, not files: a single file labelled Low inside a kept PATH folder (a `git.cmd`
+    a Low process could rewrite) is not looked for. Only a process at Medium or above can put one in a Medium folder.
+  - The timeout kill holds the installer's process open while it checks that its parent is the daemon and its command
+    line names the staged script; a process the installer started that is not its child any more is not looked at.
+  - schtasks' output is read as UTF-8 text with NULs and a leading BOM dropped (`schtasksText`), so a listing or
+    definition that comes as UTF-16 reads too; a task name or folder that is not ASCII would still read wrong, and then
+    matches nothing (a folder not named is "not this install's", so its task is kept). `machine/runnerAdoptWin.test.ts`
+    reads real output on Windows CI and prints whether it came as UTF-16.
+- **Who calls it.** Lothsahn's or Ben's own orchestrator, through `ops_worker` action `ffu_runner_adopt` with `machine`,
+  `runner` and one of that person's own open requests in `work_ids` (docs/ops-worker.md). One adoption runs at a time,
+  and it may take up to 25 min on a first install (the toolchain download).
+
 ### Setting up a Windows PC (for its owner)
 
 Once, on the PC, as the user whose desktop the agents should run in. Commands are for an **administrator**
@@ -603,6 +1096,102 @@ Host lothdesktop
 `ssh_host: lothdesktop` (or the Add button in the sidebar) does the rest; `list_machines` shows the progress.
 
 
+## The machine baseline (w6603)
+
+Every machine of one OS should run the same tools and features; only sizing (agents, editors, sandboxes, disk and RAM
+thresholds) and its folders may differ. Each daemon reports, in its hello (probed at most once an hour):
+
+- `tools`: the versions of its own node, the agents' node (`tools/node` where installed), claude (its configured one, else
+  the Agent SDK's own binary the sessions start), git and bash (`tools/git` on Windows where installed), gh, python
+  (the one the daemon runs its trusted scripts with, below; `missing (only the Microsoft Store alias)` when that alias is
+  all it found) and uv; `missing` or `failed (exit N)` when a tool does not answer.
+- `flags`: its daemon.json feature keys (`FEATURE_KEYS` in shared/machineBaseline.ts: the fences, locks, guards and
+  similar; sandboxCacheTrim only as `on`/`off`, its numbers being sizing), each as JSON with paths under its root written
+  `<root>`; `unset` when absent. Every other DaemonConfig key is listed in `NON_FEATURE_KEYS`, and a test fails on a new key
+  in neither list. The report is taken at each hello (a link that stays up keeps the one from its connect).
+- with the flags, the helpers the installer put outside its root. On Windows they are read from the machine itself,
+  unelevated (w6913, machine/helperBaseline.ts, docs/worker-install.md "The helper baseline"): `install.nodeRule`,
+  `install.slotRules`, `install.ffuRules`, `install.unityRules`, `install.slotFile` and `install.portalSsh`, each `ok`
+  (`tailnet` for the node rule) when the machine has what the installer gives every Windows worker; list_machines also
+  says `helpers off the baseline (w6913): ...` for a Windows machine off it, and when its heal prompt was declined. On macOS and Linux they are read
+  from the machine too (`readUnixHelpers`, the same check on every OS): `install.slotFile` (`~/.config/finalfactory/player-slots.json`
+  points at this root's players with its pair count; a test install, which writes none, is `ok (a test install makes none)`)
+  and `install.portalSsh` (`ok` when an sshd answers on 127.0.0.1:22 and `~/.ssh/authorized_keys` holds the portal's key,
+  `ok (no sshd)` when none answers: Remote Login and sshd are never turned on). There are no firewall rules there. A daemon
+  older than this reports root.json's `install.firewallGroups` and a yes/no `install.portalSsh`, which the card never judges.
+
+list_machines compares each machine with every other machine of its OS that has a report (an offline one by its last
+report), adding the portal's own sandbox
+settings for it (Library seed set or not, editors below normal, slot repos, commit check), and prints
+`baseline (w6603, warn only): off its Windows PC baseline: <key> <its value> (<other value> on <machines>)`. A key only one
+machine reports is no drift. It changes and refuses nothing: the fix for a difference is the installer/updater or the
+portal setting, never a hand edit on one machine.
+
+**The machine config (w6949, warn only).** Each worker's chosen values (daemon.json's feature keys and choices, the
+portal's record and per-machine settings, its holds) are to live in one `machine.json` at the OS's config place, outside
+the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949, warn only): ...` where the daemon or the
+portal is off that file, and names the drift above that the file does not hold. A machine whose daemon.json says
+`machineConfig: enforce` shows `machine config (w7002, enforce): ...` instead. Once its daemon has checked the file (the
+fence on, a trusted owner, its own id), the portal takes the file's values and sends the daemon a person's changes to
+write into the file, and that line says what it took (`the portal took from the file: maxUnity 3 -> 2`), what it keeps as
+its own (out of its bounds), what the file gets and why a write was not made. Until the file is checked, or when it is held, the line shows the drift and `the portal
+takes nothing from the file: <why>` (docs/machine-config.md, "The portal's values").
+
+**The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
+shared/machineBaseline.ts: the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1, and FF_NODE_VERSION in
+scripts/worker/tools.sh on a Mac or Linux; a test keeps them equal), on every OS since w7004.
+
+**The pinned tools (w7004, warn only).** `PINNED_TOOLS` in shared/machineBaseline.ts holds each OS's pinned version of the
+daemon's and agents' node, the daemon's python (`DAEMON_PYTHON`), the agents' git on Windows (`AGENT_GIT`) and claude (the
+Agent SDK's own binary, `claudeCodeVersion` of the locked SDK); tests keep each equal to its source. The daemon also reports
+where each tool it probed is, as `<tool>.from` in its tools: `ffw` (under the root or the daemon's folder), `profile` (under
+the user's home) or `system`. list_machines starts the line with each tool off its pin, or in `ROOT_TOOLS` and not run from
+the root, even when every machine of its OS agrees: `off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; uv
+from profile` (lothsahn, 2026-11-29: "Dependencies that the workers use like python and UV and such should be installed
+and updated by the installer"). gh and uv have no version pin yet; git and bash on a Mac or Linux come from the system.
+Nothing acts on the line.
+
+The Windows installer and every update put the daemon on it (`installDaemonWin`, scripts/worker/worker.ts):
+`ensureDaemonNode` places the daemon's own copy at `<root>\daemon\node-<version>\node.exe`, in the daemon's folder that no
+daemon labels Low, unpacked from the zip the agents' node keeps in `<root>\daemon\agent-node` (one download for both) and
+hashed against the pin before it is used. It is not `<root>\tools\node`, which a rollout swaps (when its node fails a check or
+the pin changed, w7898) while agents run from it. A copy there that hashes to the pin is kept as it is (the running daemon holds it open); anything else is replaced.
+npm ci and `run-daemon.ps1` then use that node. When it cannot be placed (no download, a wrong hash), the install says
+`WARNING: Daemon node: ...`, keeps the node the daemon had, and the next update tries again: a machine is never left with
+no node for its daemon.
+
+Low workers start that node too: ff-pr, ff-leftovers, ffu-slot, the Unity slot shims and the gh shim and its credential
+helper all run the daemon's `process.execPath`, and Windows needs read access to start an exe. So the read fence gives
+`node-<version>` back to reads (`FENCE_READ_ALLOW`, server/daemonReads.ts; machine/readFenceGaps.test.ts checks every
+node the shims start), and `ensureDaemonNode` sets the folder's own plain Medium label before it moves it into place.
+
+**The daemon's python (w6899).** The daemon runs `bench_queue.py` (every `unity-slot run`'s bench ticket) and the guard's
+`pr_evidence.py` at its own level with a python it trusts (`trustedPython`, machine/evidenceGate.ts). Before w6899 that
+was whatever `python` its PATH had once worker folders were dropped: Ben's profile Python 3.10 on BEAST, a 3.12 on
+LothDesktop, and on LothLaptop only the Microsoft Store alias, so every `unity-slot run` there was refused (`no python on a
+trusted PATH`). No machine had a python from the installer (lothsahn, 2026-11-29: "Python and every worker tool get
+installed into ffw by the installer or updater, and machines are identical per OS").
+
+The Windows installer and every update now put python.org's own 3.13.17 package (NuGet `python`, the full installer
+layout; `DAEMON_PYTHON` in server/daemonPythonPin.ts) at `<root>\daemon\python-3.13.17\python.exe` (`ensureDaemonPython`,
+server/daemonPython.ts), the same way as the daemon's node: the package's SHA-256 checked and kept in
+`<root>\daemon\python-package`, unpacked with Windows' tar.exe into a stage, labelled plain Medium (the read fence gives the
+folder back, `FENCE_READ_ALLOW`), every file hashed against the pin (Python's own `__pycache__` folders left out), run once
+(`-I -V`) and renamed into place. A copy that hashes to the pin is kept; anything else is replaced; when it cannot be
+placed the install says `WARNING: Daemon python: ...` and the daemon finds its python as before.
+
+On Windows with no `FF_PYTHON`, `trustedPython` takes that copy first, then the trusted PATH. A Microsoft Store app
+execution alias (any `...\Microsoft\WindowsApps` folder) never wins the lookup on any Windows machine: `resolveTrusted`
+skips the folder, and the refusal names the alias it skipped and the daemon python the next update puts there.
+Without that label, the new folder stays closed to Low reads like the rest of the daemon's folder until the restarted daemon's
+label pass reaches it, which took minutes on LothDesktop (w5980). A label it cannot set counts as a failed placement
+(review w6655).
+
+Recovery needs nobody at the machine: the install keeps the supervisor it replaces as `run-daemon.ps1.old`, and the update
+job's rollback (`rollbackScript`, server/machineDeployWin.ts; scripts/worker/linkJob.ts puts the old code back when the
+new daemon does not come up) puts it back with `app.old`, so the old code starts on the node it ran on before. The one
+that failed stays as `run-daemon.ps1.failed`. A node folder of another version goes once neither supervisor names it.
+
 ## The daemon's logs
 
 A machine daemon logs to `<app_dir>/logs/` on its machine: `<root>/daemon/logs` on a worker install (`F:\ffw\daemon\logs`
@@ -634,6 +1223,10 @@ on that machine ... a schedule that you can configure ... If someone clicks the 
 unpause after 90 minutes of inactivity. Unpausing via the taskbar should prevent any such pausing for 30 seconds after
 unpausing in the taskbar. When pausing, workers should be instructed to finish up their work, commit anything unfinished, and
 hand their jobs back to the dispatcher to be scheduled on other computers."). Windows only for now.
+
+A pause stops work, never maintenance (w6873): the rollout after a deploy, ops_worker `machine_update`, its fence and tool
+settings and the drift check reach a paused, online computer, which stays paused; "Offline and paused computers take no
+work" below lists what it does and does not block.
 
 - **The tray app** (`machine/tray/FFFactoryTray.cs`, `machine/tray.ts`). The daemon builds it with the C# compiler .NET
   Framework 4 puts on every Windows 10 and 11 PC (`Framework64\v4.0.30319\csc.exe`: C# 5, no SDK, no binary in the
@@ -733,7 +1326,7 @@ hand their jobs back to the dispatcher to be scheduled on other computers."). Wi
   worker's temp folder, and spares a person's own game and an interactive editor (w1894); the editors closed are the
   sandboxes' own, never the main clone's. Tests: `server/machinePause.test.ts` (the notice, a nonresponsive worker
   interrupted at 60 s and stopped at 75 s), `server/pauseStop.test.ts` (timed runs at once, a worker that ignores the stop, an
-  editor and leftovers at 90 s, a real three-process tree ended whole), `server/orchestrators.test.ts` "w2443".
+  editor and leftovers at 90 s, a real three-process tree ended whole), `server/orchestrators*.test.ts` "w2443".
 - **Its requests wait Blocked on the pause and resume in their own sandboxes** (`Orchestrators.pausedOff`,
   `WorkBlocker.pause`). When a worker's turn ends on a paused machine (or its process is gone, or it was between turns with nothing pending to resume it: on LothLaptop's live check, 2026-10-29, a target that had ended its turn with a background job going was stopped and saved but left Stalled, so nothing resumed it), its sandbox's uncommitted work
   is saved on its branch and pushed (w656's `save_work`; while the daemon still sees its agent running there and refuses,
@@ -776,6 +1369,39 @@ keep their requests and their shells run on.
   and `machines.personPlay.who` (a name), each with an optional `machine`; sent to the daemon with the bench priorities each
   minute. Tests: `server/personPlay.test.ts`.
 
+## A person's drain (w5878)
+
+A person who asks to hold new work off a computer and let the workers there finish (lothsahn on w5814, "Hold new work on
+LothDesktop and let the running workers finish") gets a **drain**: the dispatcher calls
+`hold_machine` (dispatcher only, a user-asked tool: `belts.ts` `USER_ASKED_TOOLS`; `server/machineDrain.ts`, kept as `Machine.drain` and across a re-register) with their words quoted, who
+said them, and optionally `hours` (it lifts by itself) and `except` (requests that may still go there).
+
+- `Agents.placement()` merges it into `placement.hold` beside a coming build's and a person's game's holds, so every path
+  that reads holds skips the computer: `start_agent` (`awayProblem`), the w2046 room move, the agent-cap move and the
+  cross-machine re-placement (`moveDecision` through `holdReason`), priority reclaims, pair legs (`startPairLegs`, which refuses a leg on a drained computer; a config hold, a build or a person's game there is not checked for pair legs, as before), the
+  Capacity block's HELD line and Queued reasons.
+- `placement(false)` leaves it out, so `machineHold` never holds the resumes of the workers already there: they finish.
+- Work pinned to the computer (`machinePin`, `pin_words`) still starts there (`awayProblem`) and its pair legs too; an automatic move to it (`moveDecision`) waits for the lift. Timed runs read
+  `placement(false)` and are not held by it.
+- Recovery needs nobody at the computer: `hold_machine lift`, or `hours`. Before it, such a hold lived only in the
+  dispatcher's notes, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop between 17:54 and 19:12
+  (-07:00) on 2026-11-25, each logging "first with room in placement.prefer" with no hold named.
+
+### A person's hold reaches what sets it, and is read back (w5895)
+
+lothsahn answered w5814's card at 22:08 UTC on 2026-11-25 ("Hold new work on LothDesktop and let the running workers
+finish"); LothDesktop was held only at 03:47 the next day. Each cause and its fix:
+
+| Cause | Fix |
+|---|---|
+| The orchestrator recorded the words as a note outside lothsahn's own turn, so `humanAsked` was false and every `set_app_config` of the dispatcher's (22:08, 23:50, 01:54) was refused by the `USER_ASKED_TOOLS` guard. | `update_work hold {machine, action, except?}` with the person's words (`Orchestrators.holdAsked`): in their own turn it drains the machine at once (`Agents.holdMachine`, the same path as `hold_machine`); otherwise it is kept as `WorkItem.holdAsk`, the result says **HOLD ASKED, NOT SET**, and the dispatcher's notice names the `hold_machine` call. `userAskedProblem` lets `hold_machine` through for an unset ask of the same machine and action on that request, even after a later note cleared `humanAsked`. A lift ask also passes the guard; a lift with no ask keeps the old rule. |
+| The worker's "It needs the hold set by the orchestrator" (03:42) matched no `[orchestrator step]` route (w2870), and workers have no hold tool. | `orchestratorAskIn` (`shared/workState.ts`, `ORCHESTRATOR_HOLD`) routes such a line to the orchestrator, and `orchestratorStepText` tells it to use `update_work hold`. |
+| Nothing showed the decision as unset: system_status and list_machines showed LothDesktop NOT held. | `Agents.unsetHoldAsks`: a `HOLD ASKED, NOT SET: wNNN …` line in system_status and under the machine in list_machines, naming the `hold_machine` call, until the machine is held (by any route). |
+| Nothing read the state back after a change. | `hold_machine` and `update_work hold` end with `Read back live:` (`holdReadback` in `server/machineDrain.ts`, from `placement()` and the store). `set_app_config` re-reads the live config (`readBackSetting`, `server/appConfig.ts`) and fails loudly on a mismatch; `placement.hold` adds each named machine's read-back. The `hold_machine` and `update_work hold` descriptions say to check it before telling the person (the briefs are at their size caps). |
+| The 03:47 config hold excepted w5475, w5586, w5656 and w5796, whose workers were stopped; a config hold's `holdExcept` lets those requests' workers resume, so w5475's resumed at its check-in (04:39). | The read-back names each excepted request with no running worker there ("w5475: worker … stopped; will resume here at its check-in 04:39Z"). A drain now defaults to `resumes: 'running'`: it snapshots the workers mid-turn (`MachineDrain.running`), and only those (over as many turns as they need) and the excepted requests' workers resume. **Enforced since w5937** (warn-only in #1307 first, lothsahn's lockout rule): `Agents.machineHold` returns `drainWouldHold`'s reason when no other hold applies, so any other worker's resume there (a check-in, CI, a reply, message_agent) waits in the send queue, Blocked on its machine, retried every 30 s; it stays there (its drain reason is none `roomMove` moves, which is right: the drain means nobody else resumes, and every release needs nobody at the machine), and leaves on a lift, a hold set again with resumes 'all', or the drain's hours running out; when its worker has no open request left, a check-in or gate resume is dropped as stale (w1128) and any other held message (a reply, message_agent, CI) is dropped too and said in its transcript (`Agents.drainOrphan`, w6058's review); a `message_agent` naming a request links it to the worker as soon as the send returns, before the queue's first pass, a message parked on its Claude pool (w2231) included (it is then Blocked on the pool with the rest), so it is not taken for an orphan's once the worker's own request closes (w6092); a send refused outright links nothing, so it sends no notice, closes no card and releases no other session (w6180); a drain set again keeps the `running` list of the one in force and adds the workers mid-turn now (w6055 F1); a worker holding a bench ticket there still goes on (w3715). `machineHold` logs `drain: worker … resume held` once per worker and drain, and the read-back marks the resume HELD. `resumes: 'all'` is w5878's behavior, and a drain set before w5895 counts as `'all'`. |
+
+Recovery needs nobody at the computer: `hold_machine lift`, `update_work hold {action: lift}`, the hold set again with `resumes: 'all'` (it keeps the machine drained and lets its workers resume), or `hours`. Each releases a held resume on the send queue's next pass (`server/w5895HoldReadback.test.ts`, the w5937 tests).
+
 ## Offline and paused computers take no work
 
 One rule, in `shared/availability.ts` and `server/machineAway.ts`, holds on every path that picks or plans a computer:
@@ -799,8 +1425,44 @@ Capacity block's "Next ..." lines.
   there and nowhere else, and while every computer it is pinned to is unavailable its state is **Blocked**, "needs
   lothlaptop, which is paused: it is pinned there (...) and starts by itself when one is back" (`pinnedAway`,
   `shared/workState.ts`). That wait is never a question to a person; `decide_work pin none` lifts the pin.
+- **A pause stops work dispatch, never maintenance (w6873).** Lothsahn, 2026-11-28: "Please update ff factory so it can
+  run updates on paused clients. It just shouldn't dispatch work items". What a paused, online computer still gets, and
+  still is paused afterwards (nothing on these paths reads `Machine.pause` or the pause's hold; `server/w6873PausedMaintenance.test.ts`
+  fails if one starts to):
+  - **the automatic rollout after a verified deploy** (`server/machineRollout.ts`): its daemon update over the link and the
+    agent tools publish. Its only gates are a connected daemon that said hello, a timed run holding the bench, a full disk;
+    measured on 2026-11-28, LothLaptop, paused since w1532, took update job c43d1cd9 to 3a9e6c92 at 16:30:35-07:00 and was
+    unpaused only at 16:44:14;
+  - **ops_worker `machine_update`** (`server/opsWorker.ts` `machineInstall`) with its settings (fences, caps, locks) over
+    the link, or the installer over the portal's ssh where the machine has it, elevated (the firewall groups, the
+    portal's key);
+  - **the daemon's own side**: `self_update` and `daemon_control` take no notice of the pause (`machine/daemon.ts`), the
+    pause's 90 s stop (`machine/pauseStop.ts`) ends worker sessions, sandbox editors and timed runs but spares the update
+    job (its command line names the daemon's folder, `machine/leftovers.ts` protected paths), and the hello, with its
+    baseline probe for the per-OS drift check, is sent paused or not.
 
-Tests: `server/w4870AwayMachines.test.ts`, `server/w2544AwayMachines.test.ts`.
+  What it still stops: new requests and resumes there (`placement()`: the pause is a hold, and it drops a person's
+  `holdExcept` for that computer), pair legs (`startPairLegs`), moves, timed runs and builds, and the workers already there
+  stop and push (above, "Pausing a machine"). A request pinned there for a step a worker or a person must do at the
+  computer (an installer's administrator prompt on a `-NoSsh` machine, as w6665's helpers on LothLaptop) still waits for the
+  unpause: a worker there would be ended by the pause's stop. A person's machine hold (`hold_machine`, config
+  `placement.hold`) is separate and unchanged; an update needs neither lifted.
+- **A check-in nothing can deliver is said, then resumed (w6768).** A worker's own `wake_me` that comes due while its
+  worker is gone (removed with a deleted sandbox) or its computer is away past the grace is reported by the Waker
+  (`onLost`, after its last retry) and recorded on the request (`WorkItem.lostCheckIn`): it reads **Stalled**, "its
+  check-in at 09:45Z is due, and worker e41a69e8 is gone", and the dispatcher is told once. Unless another worker on
+  the request carries it (mid-turn, its own check-in, a CI wait or a job), `moveAwayWork` then resumes it each minute it
+  can (`resumeLost`): a stopped worker on an away computer is moved as above with the check-in's note as its message, and
+  a gone worker is replaced by a fresh worker where the work fits (its pin kept, placed as `start_agent` places it: its
+  workflows push, Live view, player build or timed run), its prompt leading with the note and its handover saying it
+  was restarted; a stopped worker whose computer is here (back before a move found room, or its wake refused at the
+  agent limit) is woken again where it is with the note, once (w6774), unless its request's gate holds its resumes (the
+  gate's own resume wakes it then) or a message already waits for it (w6782). A start that fails or finds no room, or a wake
+  refused, is tried again after 10 min, and a `start_agent` and FF Factory's own start see each other's (`startUnderWay`). Its next turn or a new worker on the request ends it.
+  `lostCheckIns` (set_app_config, owner-only, read live) is `"on"` (unset) or `"warn"`, the recovery switch that only
+  shows Stalled and tells the dispatcher. Since w6768, deleting a sandbox no longer removes the workers that released it.
+
+Tests: `server/w4870AwayMachines.test.ts`, `server/w2544AwayMachines.test.ts`, `server/w6768LostCheckIn.test.ts`.
 
 ## Work that draws a window
 
@@ -819,7 +1481,21 @@ offscreen Metal renders run; on a locked Windows session GDI capture fails or is
   log in for a window (`screenUnlockAskProblem`); the worker hands the windowed step to a computer whose screen is
   unlocked.
 
-Tests: `server/w4868LockedScreen.test.ts`.
+- **Linux reads its lock too** (w6311: w6282's windowed pair leg went on biscuit behind a locked GNOME desktop and drew
+  no frames). The daemon asks GNOME first, `gdbus call --session --dest org.gnome.ScreenSaver --object-path
+  /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive` (`(true,)` is locked) on the user's bus
+  (`/run/user/<uid>/bus` when its environment names none), else `loginctl` for the user's graphical session
+  (`show-user <uid> -p Display`), whose `LockedHint` or `IdleHint` `yes` counts as locked; neither answering is
+  `via: "none"`, which counts as locked for work that draws a window only (`readLinuxDesktop`, `machine/steamClient.ts`).
+  The daemon log line reads `steam client: ...; screen: locked (gnome)`. `LINUX_LOCK_ENFORCED` (`shared/desktop.ts`) is
+  on: a locked or unreadable Linux desktop takes no work that draws a window and no pair leg that clicks the game's
+  menus (they wait Queued for an unlocked computer), while headless work still goes there. It shipped warn-only first
+  (#1432), and biscuit's live daemon read `screen locked (gnome, warn-only)`. Recovery needs nobody: the reading is
+  taken again every 2 minutes, so an unlocked desktop takes windowed work at the next one; setting the flag false goes
+  back to warn-only, where the portal log says `would not place: <machine> screen locked`. Without GNOME, an idle
+  (`IdleHint`) but unlocked session counts as locked: such work waits for another computer rather than risk drawing nothing.
+
+Tests: `server/w4868LockedScreen.test.ts`, `server/w6311LinuxLock.test.ts`.
 
 ## Closing Firefox to free RAM
 
@@ -872,6 +1548,39 @@ then "Closing Firefox should be off by default"). Code: `machine/firefox.ts` and
   exited with code 0, and the same windows and tabs were running again after a restart; that person's Firefox kept its
   processes. The real tray showed no item by default and the item once allowed.
 
+## The foreground lock guard (w6350)
+
+Windows 11 25H2 leaks a kernel token object (pool tag `Toke`) for every process that creates a process while win32k's
+*foreground lock* is armed: `win32kfull!CForegroundLaunch::_CheckAllowForeground` references the creator's primary token and
+never releases it, so the dead token stays until the next reboot. The public trace, with the reference ledgers, is
+[bentoner/windows-token-leak](https://github.com/bentoner/windows-token-leak). FF Factory starts processes all day (the
+daemon's probes, git, gh, Unity's `bee_backend` chains, the ffu runners' cargo builds), so the leak follows its load: BEAST
+and LothDesktop each held about 4 million dead tokens after 12 days of uptime (2026-11-27), BEAST gaining 1,000 to 1,400 a
+minute after a reboot. Each one holds its slot in the table `NtCreateUserProcess` walks under a lock, so process starts
+slow down and paged pool grows until the reboot.
+
+The lock is armed for `ForegroundLockTimeout` ms after the last input, and Windows sets that live value to 2147483647
+(24.9 days) at every logon and every Remote Desktop connect or disconnect, whatever `HKCU\Control Panel\Desktop` says. At 0
+it is armed only within the clock tick that input arrives, and the leak stops while nobody is typing. So the tray app keeps
+the live value at 0 (`ForegroundLockGuard` in `machine/tray/FFFactoryTray.cs`): it reads it every 10 s (every 2 s for 15
+minutes after it starts and after each logon, unlock or Remote Desktop change) and sets it back when Windows changed it.
+win32k refuses the set with error 87 unless the caller may take the foreground, so a repair tries the direct call, the call
+with its input attached to the foreground window's thread, and, after 3 s with no input, the call from a 1x1 window of its
+own that takes the foreground for about half a second and gives it back. It never writes the registry value.
+
+- **The cost:** the old focus-stealing tweak. Any program may bring its window to the front, for example a Unity editor an
+  agent starts while a person types elsewhere.
+- **Turning it off:** `daemon.json` `"foregroundLockGuard": false`, then restart the daemon. Windows puts its own value
+  back at the next logon. The guard runs only with the tray (`"tray": false` turns off both).
+- **Checking it:** the daemon log's `tray: foreground lock guard:` lines say each change and each repair. The live value and
+  the leak can be read without elevation: `SystemParametersInfo(SPI_GETFOREGROUNDLOCKTIMEOUT)`, and the `Toke` pool tag's
+  paged allocations minus frees from `NtQuerySystemInformation(SystemPoolTagInformation)`.
+- **What it cannot do:** release the tokens already leaked. Only a reboot (a Restart, not a Shut down with Fast Startup)
+  clears them. While a person moves the mouse or types, the lock is armed within those ticks and a few tokens still leak.
+- **Low integrity:** a Low process (an agent's tools) is refused the set with error 5, so agents cannot change it. The guard
+  runs in the tray, a Medium process of the daemon, and changes nothing about the Low fence, the restricted tokens or the
+  read fence.
+
 ## Machine sandboxes
 
 A machine with a `sandbox_root` holds a pool of sandboxes (the portal's own computer included, through its own daemon): each a **git worktree of the
@@ -894,6 +1603,7 @@ change applies on the next reconnect; omitted on a redeploy: kept):
 | `disk_warn_gb` | Below this many GB free on the sandbox volume: no new sandboxes, no new sandbox editors, and on a machine whose daemon runs the host guard (a Dev Drive install: lothdesktop's V:, BEAST) no new agent processes either (w1581) | 15 |
 | `disk_critical_gb` | Below this: idle sandbox editors stop, and agents mid-turn in sandboxes are asked to commit, push and end their turn | 10 |
 | `slot_repos` | `new`: new sandboxes are slot repos; `all`: also each free, idle worktree sandbox becomes one in place; `off`: worktrees again for new ones ([Slot repos](#slot-repos-w5614)) | off |
+| `commit_check` | Windows only (w6411): before an editor start or a unity-slot grant the daemon compares the room in the commit charge (RAM plus page file: `Win32_PerfRawData_PerfOS_Memory` CommitLimit less CommittedBytes, read every 15 s) with 10 GB per editor, a 4 GB reserve and 8 GB per CI job running on the machine's runners. `warn`: it logs `commit check (warn-only, nothing refused): would refuse ...` (or `... admitted, commit X of Y GB ...`) and refuses nothing; `off`: no check. A failed read falls back to RAM only. The commit figure also goes beside RAM in the editor's RAM refusal and the unity slots' RAM wait. Sent in the welcome, so it changes with nobody at the machine. Refusing is a later change | warn |
 
 **10 / 15 / 20 GB since w1951** (lothsahn, 2026-10-23: "Let's set 10,15,20 as defaults in code for all new installs.
 For existing machines let them adopt the default but set BEAST to 40GB cleanup"): critical 10, warn 15 and the clean-up
@@ -1011,8 +1721,15 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   with its own work going or stopped but coming back to its sandbox (`holdsSandbox`); when it is the current worker of an
   open request (the latest of the request's workers that still holds it, `holdsOf`), whatever its process does; or when
   it waits on a person. A worker that waits on a person comes first. The rest (finished: idle with nothing pending and no
-  open request; stopped or failed on a closed request) fold behind "+N older", the newest first, which opens them in
-  place. The chat you have open is always listed. Nothing is deleted. The rule is `chatMatters` and `chatLedger` in
+  open request; stopped or failed on a closed request) are not listed at all: w6993 (lothsahn: "We should just display
+  the folder and agents that are doing work or are somehow paused but still have work in the folder") dropped the
+  "+N older" fold, and the portal no longer sends them in the page's state. A sandbox's `sessionIds` there are only the
+  agents at work in it (`Agents.agentIdsAtWork`: live, busy, asking, holding its place, or in a game sandbox
+  `holdsSandbox`; in a light agent folder, stopped but not released with its work not over). A light folder's
+  stopped workers keep `releaseDue` for good (the release pass skips light folders), so `holdsSandbox` alone would list
+  every worker the folder id ever had. The sandbox's own panel still reads its whole history
+  (`GET /api/machines/<id>/sandboxes/<sb>/sessions`), and `agent_transcript` and `search_transcripts` still read every
+  session. The chat you have open is always listed. Nothing is deleted. The rule is `chatMatters` and `chatLedger` in
   `shared/fleet.ts`. On the portal VM, `node scripts/sidebar-chats.ts data --as Ben` prints each sandbox's counts before
   and after it.
 - **"Live view: go" and "Needs you" under a slot** (w1430, Ben: "if there is work waiting for live view workflow, it
@@ -1087,6 +1804,31 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
     waits for it.
   A busy holder is still pre-empted by the queue's own turn limit when an equal or higher-priority waiter waits (w1832),
   and keeps the lock while only lower-priority work waits (w1860).
+  **An exclusive ticket never pre-empts higher-priority work** (w6850, lothsahn): it waits for a running build, Unity slot
+  run or player of a higher priority to end instead of stopping it, and an urgent job queued behind a lower-priority
+  exclusive ticket goes first (priority first, then arrival); equal or lower priority keeps the rules above. Each ticket's
+  priority is its worker's in `priorities.json` (`Agents.benchPriorities`): since w6850 the top of the open requests its
+  current turn serves (`servedBy`, shared/workState.ts: the request it was last sent, and any linked after), not of every
+  request it holds; with none of those open, the top of all it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held
+  w6814 (high) and w6778 (urgent, done in substance), so w6814's timed tickets ran as urgent and its exclusive turn
+  stopped the urgent pair run w6535's build twice (20:23Z, 21:18Z). The daemon's turn ranks a build by the session that
+  started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn"). Only a
+  worker's turn is ranked so: a person's turn (w1894) and a turn with no worker session (a person's own timed run) still
+  close every worker's editor and ask their players to quit, whatever their priority (w6856's review).
+  **A build keeps the priority it started at** (w6870, lothsahn): a worker sent a lower request after it started a build
+  would otherwise lower that build's rank with it. The Unity slot arbiter writes the run's session priority into its
+  `grant-*.json` (`priority`, `requests`; a waiting pair leg's own priority, not its raise), and the turn ranks the build
+  by the higher of that and the session's mark now (`benchBuildExempt`, `startPriority`). The bench queue does the same
+  for a shared ticket once it is granted (bench_queue.py `priority_of`: the higher of the mark now and `priority` recorded
+  at take; a ticket still waiting ranks by the mark now, so it never ends a holder's turn the old rules kept; not for an
+  exclusive ticket or an editor's or player's life ticket; a pair run's waiting leg records `pair.from` at take, frantic as
+  release; RULES_VERSION 10). And a pair leg that holds its side counts one level up against the turn, as the Unity slot
+  gate counts it (`heldSideKept`, w5341), unless the turn's holder is an older pair's waiting leg. Neither counts in a
+  person's turn or a turn with no worker session (`ranked` false, w6884): those still get the quiet machine.
+  Since w6897 w6850's own term does not count there either: in a person's turn every batch build but the nightly's drops
+  to idle priority, and in a session-less timed run every one but the nightly's and a frantic one (its worker marked
+  frantic or started at frantic, as urgent releases run: lothsahn, "Keep frantic builds running during my own timed run;
+  stop the rest.") stops (it went behind a warn-only stage first, #1624, that logged `would lower` / `would stop` for those builds).
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):
@@ -1108,7 +1850,7 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   selecting a Performance test, a `manage_profiler` capture or timing read, and a shell `unity-bridge.py eval`/`eval_file`
   or Performance `-runTests` without a ticket, unless the worker's session holds a granted exclusive one
   (`machine/benchLock.ts` `ownTimedHold`); the game repo's `unity-bridge.py` and `unity_slot.py` check the same
-  (`scripts/bench/timing_gate.py`, its `Documentation/Bench-Lock.md`). Each check is a line in the queue's `timing.jsonl`.
+  (`scripts/bench/timing_gate.py`, its `Documentation/Bench-Lock.md`). Each check is a line in the queue's `timing.jsonl` (the daemon's, `<root>/daemon/bench.queue`, through its `bench/timing` call; w5616).
   The refused calls and those let through by a `// ff-not-timing:` comment in the last hour are the bench row's
   "N timing calls outside an exclusive ticket in the last hour" (and one line each in the hover), and the machine's line
   in `system_status` and `list_machines` ends with the same words (`BenchState.untimed`, `readUntimed`), so an
@@ -1158,9 +1900,30 @@ agent `FF_UNITY_MCP_EDITOR_STATUS_DIR`, and `unity-slot run` passes it to what i
 reads from its start (`workerEditorStatusDir`, `machine/unityMcp.ts`): `~/.unity-mcp` on macOS (a Seatbelt named
 exception, and where the server's preflight looks), `<root>/home/.unity-mcp` on Linux and Windows (the root child
 `home` is open to the Landlock lock and to Low workers). With no daemon editor running in the sandbox, its synced folder
-follows the editor whose pid the project's `Library/EditorInstance.json` holds (`mcpPlaces`), under the same
-written-since-first-seen rule, so a dead editor's file is never copied. No fence changed. A second editor of a peer run
-in another project (a ParrelSync clone) is still not in any sandbox's folder.
+follows the editor whose pid the project's `Library/EditorInstance.json` holds (`mcpPlaces`), only while that pid is a
+live Unity process whose `-projectPath` is this sandbox (`unityProcesses`, read every 5 s; a pid that is merely alive
+may be reused by any process, w5779), and only status written strictly after the look that first saw it (no mtime
+allowance), so a dead editor's file is never copied. No fence changed.
+
+**A peer run's second editor** (w5799): a ParrelSync clone of the sandbox (`<sandbox>_clone_<n>`, beside it) is no place
+of the daemon's, so nothing followed it. Now every Unity process whose `-projectPath` is exactly such a clone of a
+sandbox (`cloneEditors`, `machine/unityMcp.ts`) has its newest status file copied into that sandbox's own folder,
+beside the sandbox editor's, under the same strict written-since-first-seen rule, keyed by project and pid; it goes when
+the process does. The legacy `unity-mcp-port.json` stays the sandbox editor's. The worker's server lists it as
+`<sandbox>_clone_<n>@<hash>`, and the guard lets a worker pin its own sandbox's clones (`server/guard.ts`) and no
+other. No fence changed.
+
+**A clone editor's home on a fenced Mac** (w5961, found in w5806): a second editor a worker opens itself under
+`unity-slot run` inherits the worker's Seatbelt profile but not the fenced editor's environment, so with the real home
+Unity is refused its window layout in `~/Library/Preferences/Unity/Editor-5.x` and stops on a hidden "Moving file failed"
+modal with no MCP bridge (measured on m5: the log ends at `[LAYOUT] About to save layout` and `Curl error 23`, 10+
+minutes; HOME alone did not help, Foundation's home follows `CFFIXED_USER_HOME`). Now `slotEnv` gives a sandbox agent on
+a Mac with the worker fence on `FF_UNITY_EDITOR_HOME` (`<root>/home`, the home `macEditorFenceFor` gives the daemon's own
+fenced editors), and `unity-slot run` sets `HOME` and `CFFIXED_USER_HOME` to it when its command is the Unity editor
+binary without `-batchmode` (`editorHomeEnv`, `machine/unitySlots.ts`). A script keeps the person's home (git, gh); a
+script that opens an editor itself can pass `FF_UNITY_EDITOR_HOME` on. A batch run keeps it too: under a moved home with
+no licensing client running, Unity starts its own there and quits unlicensed. No fence changed; `<root>/home` is already
+writable to every worker.
 
 **Protocol 5.** The `welcome` carries the pool settings; `sandbox` messages (create, delete, log), a `sandbox` field
 on `switch` and `unity`, and the daemon's `sandboxes` snapshots, `sandbox_result` and `sandbox_event` (the disk guard,
@@ -1173,7 +1936,7 @@ Stage 1 of the per-slot isolation design w5544 (report r384, lothsahn). With `sl
 git repository** whose `.git` is a folder, not a worktree pointer. Its `.git/objects/info/alternates` names the main
 clone's `objects` folder, so it borrows every object the clone has and copies none (`git count-objects` reads 0 in a
 new one). A commit, a branch, a stash, a `git config` or a hook in a sandbox writes only into that sandbox's `.git`:
-nothing in the clone (`machine/slotRepo.ts`; the w5614 tests in `server/machineSandboxes.test.ts` check that the
+nothing in the clone (`machine/slotRepo.ts`; the w5614 tests in `server/machineSandboxes*.test.ts` check that the
 clone's object count and branches are unchanged after a commit). Setting it: `add_machine` with `slot_repos`; an
 older daemon ignores it and keeps making worktrees.
 
@@ -1191,6 +1954,16 @@ older daemon ignores it and keeps making worktrees.
   sandbox's own folder (`.git` to `.git.worktree`, `.git.new` to `.git`); a restart cut between them is finished by
   `finishConversion` when the daemon loads its sandboxes. Then the clone's `worktrees/<name>` record is removed, so
   the branch is free there. The old pointer stays as `.git/worktree-pointer`.
+- **A placement converts too** (`SandboxPool.switch`, w5614 fix): on a busy machine a sandbox is free only between a
+  release and the next placement, so the 2-minute look may never see it free (BEAST's slot2 and slot3, 2026-11-26).
+  With `all`, a worktree becomes a slot repo when a worker is placed in it (the switch to its branch), under the same
+  checks except the live agent (the placed one waits on the switch). A failure leaves the worktree whole and the switch
+  goes on. The look logs why it passes a worktree by ("not becoming a slot repo yet: an agent is live there"), once
+  each time the reason changes. Limits at a placement (w6086's review): up to 90 s waiting for the main clone's lock
+  (past it nothing is done and nothing is held against the sandbox), then up to 90 s of conversion once it holds the
+  lock, plus up to 10 s for a cut git call to end. A conversion that fails or times out after taking the lock is skipped
+  at that sandbox's placements for 6 h (`CONVERT_BACKOFF_MS`); the idle look still tries. A cut that lands after the
+  swap leaves a whole slot repo and logs "became a slot repo".
 - **One branch, one sandbox**: git no longer refuses a branch another sandbox holds, since they share no refs, so the
   pool does (`slotBranchHolder`): `switch_branch` and `create_sandbox` to a branch a slot-repo sandbox holds are
   refused with "branch X is checked out in sandbox Y". Between two worktrees git still refuses in its own words.
@@ -1213,8 +1986,49 @@ older daemon ignores it and keeps making worktrees.
   it (its branches and stash are kept in the clone, above) and creating it again (the w5614 test "the way back").
   Do that before a daemon older than w5614 runs on the machine: its delete removes a slot repo's folder without
   keeping its branches, and its dev-drive move and rehome would leave the alternates naming the old path.
-- **Not in stage 1**: a sandbox can still write the clone's files and another sandbox's `.git` (no ACL or integrity
-  label yet); stage 2 (w5615) locks the clone down and stage 3 (w5616) the other slots.
+- **The store lock** (`machine/storeLock.ts`): once every sandbox is a slot repo, no worker needs to write the clone,
+  so the worker fences stop letting them. `ops_worker` `machine_update` `store_lock` (daemon.json `storeLock`, every OS):
+  - `off` (the default): nothing changes.
+  - `warn`: nothing is refused. The daemon watches the clone's git folder and logs each write it did not make itself,
+    once per path an hour: "store lock (warn): … changed while the daemon ran no git". At start it also logs whether
+    `on` would apply now, or what holds it off.
+    It watches the git folder's own files, `refs` whole and the top of `objects`, `hooks` and `info`, not the whole tree:
+    on Linux a recursive watch costs an inotify watch per folder, and the LFS store alone can hold tens of thousands.
+  - `on`: the lock applies only when nothing needs the clone writable: every sandbox a slot repo, no worktree of the
+    clone left, and the clone at `<root>/repo`. Otherwise it stays off, says why, and warns as `warn` does.
+  - While it holds:
+    - macOS Seatbelt (`fenceFor`) and Linux Landlock (`writeLockArgs`) leave `repo` out of the write set.
+    - On Windows, the clone's git folder is labelled Medium instead of Low (`lowTargets` `medium`; integrity labels
+      only, no ACEs, the w5599 lesson), so a Low worker reads the objects and LFS files and cannot write them.
+    - New sandboxes are slot repos whatever `slot_repos` says.
+    - On Windows the daemon reads the label back after labelling and logs "store lock: NOT in force on Windows" when the
+      store does not read Medium.
+  - The daemon writes the clone as before, unfenced: the fetch before a new sandbox, kept branches and stash, the
+    prune guard.
+  - Like the fences, it is decided once per daemon process.
+  - Way back: `store_lock off` (or `worker_fence off`) and the daemon restart that the update makes. The next workers'
+    fences open `repo` again, and on Windows `lowSetup` labels its git folder Low again.
+  - It touches neither the daemon's self-update nor the bundles the portal sends. Its switch rides `machine_update`, so
+    it ships `warn` first (lothsahn's lockout rule).
+  - Tests: `server/storeLock.test.ts`. Its live legs run in CI: Landlock on Linux; on Windows a Low `cmd.exe` writing
+    into the Medium clone. Both commit in a slot repo, and both see the clone's config, refs and objects refused.
+- **Medium agents' folders** (w5862, w5869; `machine/mediumFolders.ts`): `ops_worker` `machine_update` `medium_agent_folders`
+  (`warn` or `on`, every OS) writes daemon.json `mediumAgentFolders`; the daemon restarts with it. `on` moves Medium agents
+  to `<root>/tmp-medium` and `<root>/cache-medium/cargo`, `warn` only logs the exposure (docs/worker-root.md, "Medium
+  agents' temp folders and cargo home"). There is no `off`: unset is `on` since w5869, and `warn` is the off switch.
+- **A virtual disk in a Low tools child** (w5959; docs/worker-root.md "The enforce switch"): `ops_worker` `machine_update`
+  `tools_disk_lock` (`warn` or `on`, Windows only) writes daemon.json `toolsDiskLock`; the daemon restarts with it. `on`
+  keeps a `<root>\tools` child that holds a `.vhd`/`.vhdx` Medium, so workers cannot write there; `warn` (unset) only logs it
+  and is the way back.
+- **CI jobs go first on a Windows CI-first machine** (w6110; docs/self-recovery.md "CI jobs go first on LothDesktop"):
+  `ops_worker` `machine_update` `win_ci_first` (`off`, `warn` or `enforce`, Windows only) writes daemon.json `winCiFirst`;
+  the daemon restarts with it. `enforce` lowers agents' tools to Idle while a CI job runs (the jobs themselves run BelowNormal); `warn` (unset) only logs
+  what they use and raises back anything lowered, the way back.
+- **The ffu CI runners at Normal priority** (w6163, machine/runnerPriority.ts): `ops_worker` `machine_update` `runner_priority` (`off`, `warn` or `enforce`, Windows only) writes daemon.json `runnerPriority`;
+  the daemon restarts with it. `enforce` sets the runners' scheduled tasks to priority 4 and raises their listeners to Normal; `warn` (the default everywhere but the machines in `RUNNER_PRIORITY_ENFORCE`, and the recovery) only logs what it reads; `off` stops it. Unset leaves it as it is.
+- **Not yet**: a sandbox can still write another sandbox's `.git` (`sandboxes` is one open folder); stage 3 (w5616,
+  per-slot fences on macOS and Linux) closes that there. Windows stops at stage 3 (lothsahn: "Stop after stage 3 on Windows"),
+  so it keeps the shared folder.
 
 ### Git in a worker's checkout runs no program the worker named (w5541)
 
@@ -1229,8 +2043,15 @@ file; `--no-ext-diff --no-textconv` on `diff`/`log`/`show`; and keys a repositor
 diff `textconv`, a merge driver, a credential helper, `core.sshCommand`, git-lfs transfer agents) read by one `git config`
 call and set back to the user's or system's value, else a neutral one (git-lfs's own filter for `filter.lfs.*`).
 That last part has a race: a key written between the scan and the call wins, so it narrows the gap without closing it.
+A scan that does not end by itself (its output over 4 MiB, its 15 s timeout, a signal, an unexpected exit) refuses the call (w6632): rows read before a cut are not the whole config.
 A repository-set `url.<base>.insteadOf` cannot be overridden by value (the longest prefix wins and the repository's entry
-wins a tie), so a fetch, push, clone or ls-remote in a checkout that sets one is refused (w5573). Not covered: `lfs.url`
+wins a tie), so a fetch, push, clone or ls-remote in a checkout that sets one is refused (w5573). git keeps the first value
+of `remote.<name>.uploadpack`, `remote.<name>.receivepack` and `core.gitProxy` (w6570), so an override does nothing for them:
+fetch, pull and ls-remote of one remote get `--upload-pack=` and push `--receive-pack=` instead, and the calls no option
+reaches are refused in a checkout whose own config sets uploadpack (`--all`, `--multiple`, a remote group, `fetch.all`,
+push, whose git-lfs pre-push hook runs `ls-remote`, `remote show|prune|update`, submodule and git-lfs's transfers), or any call
+that reaches a remote with `core.gitProxy` set; every other call there runs with `GIT_NO_LAZY_FETCH=1`. A refusal names the
+`git config --local` (or `--worktree`) command that removes the key. Not covered: `lfs.url`
 in a repository's config (git-lfs would send LFS objects there; the GitHub token's helper answers only github.com).
 
 `worker.ts tools` (w5573, `server/agentTools.ts`) still brings `<root>/tools-medium/final-factory-agents` (w5597: in a root child only Medium writes; it was `<root>/tools`, which workers write) to origin/master with every hook off, but
@@ -1239,6 +2060,75 @@ runs `registerAgents.sh` from a fresh shallow clone in a new temp folder, made w
 `server/safeGit.test.ts` fails on a git spawn that skips the helper and shows with a marker file that the daemon's status,
 diff, commit and log calls run no planted fsmonitor, filter, textconv, `diff.external` or hook, in a `git worktree` and
 behind a `.git` file.
+
+### Light agent folders (w5924)
+
+lothsahn's request (w5924): work that needs only an agent slot gets a light working folder instead of a game sandbox,
+counted against the machine's agent cap only, so "a machine whose game sandboxes are all full but has an agent slot free
+takes such work".
+
+- **What one is.** An empty folder of its own, `<sandbox_root>/agent-work/agentN` (`machine/lightFolders.ts`
+  `LightFolders`, `LIGHT_DIR`, ids `agent1`, `agent2`, ...): no game checkout, no Library, no Unity editor. The daemon
+  reports them in its `sandboxes` message with `kind: 'light'` (`MachineSandbox.kind`), and its hello says it makes them
+  (`lightFolders: true`); `MachineManager.offersLight` reads that. They sit inside the sandbox root, which every OS's fence
+  already opens to workers (Landlock, Seatbelt, the Windows integrity label), so **the fence, its link and its update path
+  are unchanged**: no new allowed folder. Writes stay inside ffw.
+- **Who gets one.** A request whose `needs` is `agent` (any repo that is not the game's, FFU, a review: `needsOf`),
+  started without `extra_agent` and outside a pair run. start_agent (`server/agents.ts` `lightTarget`) takes the computer
+  of the sandbox or machine named, makes a new folder there (`MachineManager.createLightFolder`, op `create` with no
+  branch), and starts the worker in it. Its brief (`machineSandboxBrief`, `isLight`) says it is a light folder: clone here
+  or in `$TMPDIR`, ffu builds still take an ffu slot (`ffu-slot take`), never `unity` or `switch_branch` (both refuse:
+  `LIGHT_NO_UNITY`, and `MachineManager.switchBranch`), and leave nothing unpushed. No Unity MCP server is set up for it
+  (`unityMcp: !isLight(sb)`). Game work, and a computer whose daemon is older (no `lightFolders` in its hello), place as
+  before.
+- **What it counts against.** Only the agent cap: a light folder is never a FREE game sandbox (`Agents.free`), is never
+  counted in max_sandboxes (`createSandbox`, `places`, `sandboxUseText`), and where its daemon makes them the computer's
+  `agentSeats` is unset, so `hasAgentRoom` is the agent cap less mid-turn agents. The Capacity block's line ends
+  `; light folders: F free of N, a new one made per agent-only start` (`server/placement.ts` `capacityLines`);
+  `list_sandboxes` lists them under each computer after its game sandboxes ("Light agent folders (w5924; ...)"), and
+  system_status's `sandboxes:` line counts them apart (`shared/sandboxKind.ts` `lightUseText`). The page shows them as
+  their own "Light agent folders" group under each computer, after the game sandboxes (`shared/fleet.ts`
+  `FleetComputer.lights`, `web/src/components/Fleet.tsx`), and the capacity line adds "N light".
+- **What a game sandbox gave that it keeps.** The worker fence and write scope (the guard's own path is the folder), the
+  transcript lock, the agent caps (the send queue and the daemon's own count), the urgent keep-between-turns rule (w5260;
+  `keepFor` reads the request, not the folder), holds (`placement.hold`, its except list, a pause, a drain or a coming
+  build: start_agent's `awayProblem` refuses a light start on a held computer before `createLightFolder` makes the folder),
+  the locked-screen and leg holds, and the FFU low-disk check (`cargoShortOf`, on the light folder's computer).
+- **Resume.** A stopped worker in its own light folder is never released for other work (the release pass skips it: the
+  folder holds no game sandbox) and resumes there. **An agent-only worker already in a game sandbox** (FFU workers placed
+  before w5924) moves when it next resumes (`PlaceAgain.lightDue`, then `toLight`): only once it is stopped, holds no
+  permission, and its computer makes light folders. Its clones live in its temp folder (`ffa-<session>`), which stays;
+  the game sandbox's tree and branch are not its, and uncommitted files left there fall to the orphan save (w2358), as for
+  any release, so nothing is lost. It is told so (`movedNote`, `movedFrom.light`).
+- **Clean-up.** Each release pass (`PlaceAgain.lightSweep`) deletes a light folder older than `LIGHT_GRACE_MS` (15 min)
+  whose workers are all stopped with their work over, or that holds none. Those workers are marked released first, so a
+  reopen places them in a new folder. The daemon refuses the delete while a repository in the folder holds uncommitted or
+  untracked files, commits on no remote branch, or a stash (`unsavedWork`), and nothing is deleted then; the portal says
+  so once and tries again after `LIGHT_RETRY_MS` (6 h). A game sandbox is never deleted or recreated by any of this.
+- **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
+  it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
+  folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a
+  new folder (seat(), toLight), never in a folder being deleted or one made after it left (`madeAfter`). `lightSweepLeft`
+  (set_app_config, owner-only, read live) decides:
+  - `"on"` (unset, since w7077) deletes such a folder. The daemon's unpushed-work refusal still applies. A left worker
+    that is live, not stopped, asking, or has a check-in or queued message ahead still holds the folder
+    (`leftLightFolder`). The deletes are journalled as `deleting the light agent folder <machine>/<id>: ... or left it
+    earlier with work open elsewhere (<ids>; lightSweepLeft "on", w6993)`.
+  - `"warn"` keeps the folder and journals, once per folder, `place again: would delete the light agent folder
+    <machine>/<id> (lightSweepLeft "warn", w6993): only workers that left it hold it: <ids>`. It is the way back:
+    an owner sets it with set_app_config, nobody at the machine. A value the portal does not know reads as `"warn"`.
+  - `"off"` keeps the folder with no line.
+  - Warn mode ran from 19:05Z to the w7077 merge on 2026-11-29 and journalled no folder at all. In that hour the sweep
+    deleted over 20 folders by the rule above it (every worker stopped with its work over): a folder held only by
+    workers that left it is rare.
+
+  A released worker resumes in its own folder (`seat`) only while it is the folder it left: never one the sweep is
+  deleting (`dropping`), whose files would go with it, and never one made after the worker was released
+  (`madeAfter`: the same id reused for another worker). Either way it gets a new folder of its own.
+
+  Tests: `server/lightFolders.test.ts` (w6993) and `server/appConfig.test.ts`.
+- Tests: `server/lightFolders.test.ts` (the store, the refusal, a real daemon and portal, counting, the Capacity line,
+  the move on resume, the sweep).
 
 ### Placing work
 
@@ -1379,7 +2269,7 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
      process ends when the leftovers sweep ends the stopped session's processes.
   `placement.prefer` plays no part in timed placement (`timedEligible` reads hold and avoid only): LothLaptop is left out of
   prefer on purpose and is still first for timed work. Tests: `server/w2168TimedPlacement.test.ts`, and the w2168 test in
-  `server/orchestrators.test.ts`.
+  `server/orchestrators*.test.ts`.
 - **Timed requests move too, a fallback "here" expires, and an idle small computer is kept for timed work** (w2277;
   lothsahn, 2026-10-26: "Why are we doing timed runs on beast when LothLaptop is idle?"). From the journal of 2026-10-26:
   w2257 heard timed_place "here" on BEAST at 06:27Z as w2048's fallback (LothLaptop was paused from its tray), and that
@@ -1401,7 +2291,7 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
      `timedLegRelocateFor` would move there, or a fallback "here" it would withdraw.
   4. An unpause from the tray kicks the blocker watch at once, so the steps above look straight away, not up to 60 s later.
   5. `TIMED_WORDS` (`shared/capacity.ts`) also matches profiling, p95/p99 frames, and FPS drops or before/after.
-  Tests: the w2277 test in `server/orchestrators.test.ts`.
+  Tests: the w2277 test in `server/orchestrators*.test.ts`.
 - **How long "offline" is waited for** (w2048, `unavailableWait`; lothsahn: "If the fleet is idle it should wait far less
   than if the fleet is busy"). The load is the agents mid-turn plus the requests Queued, over the online computers' agent
   slots (`fleetLoad`). At 50% load or less the wait is 5 minutes, at 100% or more 60 minutes, and between the two it grows
@@ -1435,7 +2325,7 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   the idle rule with "needs LothLaptop's G-SYNC panel" in its what; w2499 ("Must run on LothLaptop ...; no other
   machine" in its constraints) was moved to m3 by the room move, which read only `queuedFor.needs`; w2448's worker on
   biscuit put "Must run on LothLaptop" in `same_machine` and heard "here". Tests: `w2521MachinePin.test.ts` and the w2521
-  case in `orchestrators.test.ts`.
+  case in `orchestrators*.test.ts`.
 - **A result follows its request** (w2411; lothsahn: "File a fix so timed-run results follow the request to its new
   worker"). A run's messages go to the worker that filed it only while that worker still holds one of the run's requests;
   once FF Factory has moved the request off it, they go to the request's newest live worker (`server/timedDelivery.ts`
@@ -1570,8 +2460,25 @@ functionality needed"), it takes one named operation and nothing else:
    (`tNNNNNNNN/info.json`, `granted`, `bench.lock/owner`), held by the daemon's own process: a play-only machine has no checkout
    or python for `bench_queue.py`, so the bench row and `readBenchLock` show it like any other ticket. Each leg is the game
    repo's `scripts/bench/probe_ab_win.sh` leg with its fixed arguments (`legArgs`: solo, the save, the perf probe after the
-   settle, quit after the dwell). Before a leg it waits up to 2 minutes for the rest of the machine to drop below 25% CPU, and
-   it samples the CPU every 2 s during the leg. A leg that runs past its bound is ended. A leg during which a person used the
+   settle, quit after the dwell, and vsync and the frame cap held off through `-ffFeelProbe -ffFeelVsync 0 -ffFeelFps -1` as
+   probe_ab_win.sh does unless CAPPED=1, w6744; a variant that passes its own `-ffFeelVsync 1` measures capped).
+   A machine setting, `playerMaxFps` (w7026; add_machine and, since w7114, ops_worker machine_update `player_max_fps`, 30 to 1000, 0 clears it,
+   machine.json's `portal.playerMaxFps`; unset: no cap), caps every player its daemon starts for a leg: the daemon ends the
+   arguments with `-ffFeelFps <cap>`, after the variant's own (the game takes the last), or with the variant's own fps when
+   that is positive and lower. It is for a computer that powers off under uncapped legs (LothLaptop, 2 to 4 minutes into
+   a leg). The leg's `launch.txt`, the run's `contention.txt` and log, and the last line of `summary.tsv` then say "frame
+   rate capped at N by this machine's playerMaxFps (w7026)", and the leg's `fpsCap` carries N. The cap reaches the
+   daemon in the pool settings (`playerMaxFps`); an older daemon ignores it and plays uncapped.
+   A second machine setting, `playerRefusedArgs` (w7026; add_machine and, since w7114, ops_worker machine_update `player_refused_args`, which writes the record only and runs no update, up to 16 flags
+   of up to 64 characters each, each starting with "-"; `[]` clears it; machine.json's `portal.playerRefusedArgs`), lists
+   launch flags this computer never starts a player with. LothLaptop powered off hard three times, each on a leg started
+   with `-force-device-index 1` (its Radeon iGPU); its config sets `["-force-device-index"]`. The portal refuses a
+   `timed_run` whose variant holds a refused flag (a token compared case-insensitively and whole, so `-force-device-index=1`
+   is not one) when it is named for that computer, and never picks that computer for it by default or when it moves a run
+   (`refusedVariantText`); the message names the computer, the flag and w7026 and says to place the run on another computer.
+   The daemon checks again before each leg (`TimedRunner`, for an older portal) and fails the leg and its run with the same
+   message. Both flags and the cap work alike on Windows, macOS and Linux.
+   Before a leg it waits up to 2 minutes for the rest of the machine to drop below 25% CPU, and it samples the CPU every 2 s during the leg. A leg that runs past its bound is ended. A leg during which a person used the
    computer (the tray's last input) carries a note. The legs run in probe_ab_win.sh's order, flipped on even rounds. The daemon's
    own clean-up waits while a run plays.
 3. **The logs come back** as one `timed-<run>.tar.gz` (ustar, gzipped) in probe_ab_win.sh's layout
@@ -1641,6 +2548,21 @@ fewest agent slots. On a worker computer the daemon (`machine/timedRunner.ts` `w
   `scripts/nightly/player_slots.py` lease rules), the only folders whose firewall rules exist. The run leases them for its
   turn and marks `slot.json` with a fingerprint no build has (`linkInto`), so `player_slots.py` refills the slot at that
   sandbox's next launch.
+- **A power cut leaves nothing that holds a slot or the bench** (w7132, lothlaptop 2026-11-29: four leases from runs a power
+  cut killed held slot1 for 12 h, two of their pids answering EPERM after the reboot). A lease, a bench ticket or a long run's
+  record of this host written before its last boot is dead (`lockDeadSinceBoot` in machine/pids.ts): every holder ended
+  with the boot, so a pid that answers now is another process's. The boot is the earliest `wall clock - os.uptime` seen
+  in this boot (`bootedAtMs`), kept in `<root>/daemon/boot-anchor.json` across daemon restarts and sampled each minute:
+  a wall clock set forward moves `os.uptime`'s boot later by the step, and would make a live lock read as older than the
+  boot. A process with no anchor (anything but the daemon) keeps the old answer. The run's leases carry no `pid_created`: the
+  daemon reads its owner's start from `ps -o lstart` (local time, so wrong by an hour in the repeated hour of a
+  daylight-saving change, and moved by a Linux clock step), and `player_slots.py` would then free the live lease. EPERM still means a process with that pid runs (Windows: OpenProcess refused access; macOS and Linux: another
+  user's), so it counts for a lock written after the boot. Only one written within 10 minutes before the boot (a clock
+  stepped forward since) is kept, and only while its pid runs as one the daemon may signal. A slot's earlier fill is kept
+  only when it finished after the boot and its files are still the build folder's (the same file, or a copy written after
+  it); a fill from before the boot (that power cut left slot1-0's files the right sizes and all zeros, its marker still
+  `ready`) is laid out again. A player folder that fails the launch check is laid out again from the cache once, then
+  checked again (`launchCheck`, `refillSlot`). Only the build folder and `<slot>/player` are removed for it.
 - **Checked by content before it runs** (w5574, from w5542's audit): those folders and the piece cache are in the worker
   root, so a worker could leave a file of the same size there. A build is kept from an earlier run, and a leg's player
   starts, only while its folder holds exactly the order's files, each piece hashing to the SHA-256 the order names, and
@@ -1723,6 +2645,21 @@ LothDesktop and Beast, not just when BEAST is full").
   fallback to general placement, and w2046's resume moves (`resumeMove.ts`), get the tiers through `pickComputer`. Every
   start through `start_agent` logs `placement: <id> ... started on <computer>; placement named <computer> (<why>); every
   online computer's load now: ...`, and the why lists each computer's load.
+- **FFU work goes where an ffu build slot is free** (w7548; on the evening of 2026-12-01 about 9 FFU workers on lothdesktop
+  waited 30 to 60 minutes each on its 4 held slots while m5 had slot3 free). Each daemon reports its ffu slots
+  (`MachineStats.ffuSlots`, `machine/ffuSlots.ts` `slotsReport`); a computer whose slots are all held (none `free`, and as
+  many as its max) is `Computer.ffuSlotsFull` (`shared/capacity.ts` `ffuSlotsFullOf`). For an FFU request (`isCargoRepo`) it
+  loses to a computer it may use (room, not held, not avoided) whose report shows a slot to take or room to make one, ahead
+  of `placement.prefer` and the spread: in `pickComputer` (`forFfu`: lost check-ins, resume moves, the start note), in the
+  Queued room and its shares (`ffuSlotsPass` beside `unfitWhy`: "lothdesktop: all 4 of its ffu build slots are held ...; m5
+  has room and an ffu slot to take"), and in a Capacity line "Next FFU work (w7548)" shown while some computer is full. It is
+  soft: with no such computer, or no report, FFU work is placed as before, and `start_agent` refuses nothing for it. Pins
+  and holds keep their precedence. The report comes every 2 minutes, so the FFU workers started on a computer since its
+  last report that hold no slot in it (`ffuPlacedSince`) use up its slots to take: once they do, it counts as full too,
+  and a burst of FFU work does not all go to the one computer with a free slot. The Queued line, its WRONG flag and
+  `decide_work queue` read the ffu pass the room shares made against the room older work leaves (`RoomShare.ffuPassed`), so
+  the second of two FFU requests, with m5's one seat going to the first, is told lothdesktop, as its share says. A pair run
+  is left out everywhere: its room, its start note, its lost check-in, and its resume and agent-cap moves.
 - **A hold** (w1089, lothsahn, 2026-10-12, after five of his requests were blocked on "a free sandbox: all in use except
   the m5's (Ben testing)"): `placement.hold`, set with `set_app_config` and kept across restarts, names computers that take
   **no** new work at all, game or not, even when every other computer is busy, each with who holds it and why:
@@ -1758,6 +2695,32 @@ LothDesktop and Beast, not just when BEAST is full").
     - New placement on a held computer was never refused, only noted ("… is held …"), so `start_agent` for w1785 there
       needs no exception.
     - Tests: the w1863 cases in `server/resumeRules.test.ts` and `server/appConfig.test.ts`.
+  - **A hold drains the computer's CI runners (w5916).** lothsahn, 2026-11-26: "Make it so a portal hold shuts down CI
+    workers when they finish." A person's hold (`placement.hold`, or a drain, "A person's drain" above) goes to the
+    computer's daemon (`runner_hold`, at each connect, when it changes and every 10 minutes: `MachineManager.syncRunnerHolds`).
+    The daemon's CI load gate (`machine/loadRunners.ts` `LoadGate.setHold`) then suspends each self-hosted runner's listener
+    once it is idle and settled, the game runners and the `ffu-<machine>-N` runners alike, by the same steps as the CPU gate
+    (w3305: NtSuspendProcess on Windows, SIGSTOP elsewhere; a fresh listing after the suspend resumes one that took a job in
+    that instant). A listener running a job finishes it and is suspended after. An operations runner (`ff-ops-runner`) is never
+    held, so deploys still land. Nothing on GitHub changes: no runner is deregistered, and no configuration or token is touched.
+    - **Shown beside the hold.** `list_machines` has a `CI runners (w5916): ...` line, `list_sandboxes` adds `; CI ...` to the
+      machine's header, and the machine page has a CI chip: "runners draining (1 busy: ffu-lothdesktop-2; 2 stopped)", then
+      "runners stopped by hold (actions-runner, ffu-lothdesktop-1, ffu-lothdesktop-2)". From the daemon's `runner_hold` report.
+    - **A restart keeps them stopped.** The hold and the suspended pids are kept in `<root>/tmp/ci-load-gate.json`, each pid
+      written before its suspend, so a daemon that dies between the two still resumes it. A restarted daemon keeps them
+      suspended until the portal speaks; a restarted portal sends the hold again at the connect.
+    - **The lift always brings them back, with nobody at the machine.** The portal sends `why: null` at once (a config change,
+      `hold_machine` lift), and at every connect, so a hold lifted while the link was down lifts when it comes back. Each
+      suspended listener is resumed. If the portal is gone for good, the daemon lets a hold it has not heard repeated for 12 h
+      lapse (`HOLD_LAPSE_MS`). A Dev Drive grow while held (it ends every process on the drive, w3721) leaves its runners in
+      `startOnLift`; the lift starts them (`runnerRestartScript`), and one that fails is tried again at each look.
+    - **A hold of weeks costs no registration.** GitHub removes a non-ephemeral runner it has not seen connect for 14 days
+      ([changelog 2022-08-03](https://github.blog/changelog/2022-08-03-github-actions-remove-offline-self-hosted-runners)), so a
+      listener suspended 7 days (`RECONNECT_AFTER_MS`) is resumed for 10 minutes to reconnect; it may take a job then and is
+      suspended again after it.
+    - **A timed run's pause is left to it.** A listener the bench paused (w3112) counts as stopped and is not touched; a turn's
+      end never continues one the hold suspended. Tests: `server/w5916RunnerHold.test.ts`; the real suspend, crash and lift on
+      a fake `Runner.Listener.exe`: the PR's evidence.
 - **A computer can be reserved for higher work** (w1643, lothsahn, 2026-10-20: "Instead of a single setting, let's make
   the setting the minimum priority work that can go to a machine. If normal (all work), if high, high and urgent, if
   urgent, urgent only"). `placement.minPriority`, set with `set_app_config` and kept across restarts, names each computer's
@@ -1799,7 +2762,7 @@ LothDesktop and Beast, not just when BEAST is full").
     (`BuildPlans`' release target) counts as urgent: what reaches players is never kept off a computer by a reservation,
     and a computer cleared for it is held anyway.
   - Tests: `server/w1643MinPriority.test.ts` (each level, no overflow, a priority change, resumes, the Capacity block),
-    `server/orchestrators.test.ts` ("w1643: …": start_agent, message_agent, decide_work queue, the WRONG flag),
+    `server/orchestrators*.test.ts` ("w1643: …": start_agent, message_agent, decide_work queue, the WRONG flag),
     `server/appConfig.test.ts` (set and clear).
 - **Work that needs no Unity editor is placed by agent slot alone** (w1098, lothsahn, 2026-10-12: "Yes, please tell the
   dispatcher that.  Please update the rules to also indicate that--FFBox and FF Factory updates don't need unity editors").
@@ -1876,9 +2839,24 @@ LothDesktop and Beast, not just when BEAST is full").
     `machines.githubFromVault` is on: such a machine counts as able for them (`GithubTokens.entryFor`), and the brief names
     the vault entry instead. Its Workflows permission (required of every vault token, 13.2) cannot be probed without
     writing, so the brief says what to do if GitHub refuses the push anyway.
+  - **A login GitHub refuses (401)** (w5932): gh 2.102.0 answers an invalid, expired or revoked token with exit 0,
+    `"state":"error"`, an empty login and an error naming "401 Unauthorized" in its JSON form, and "Failed to log in … The
+    token in keyring is invalid." in its text form (measured on BEAST with a made-up token). Both read as "GitHub refused
+    the token (HTTP 401 …)" (`REFUSED_401`, `ghLoginRefused`), and a connected machine with such a reading gets a
+    `WARNING: gh login (w5932)` line in system_status (`ghLoginStatusLines`) and an owners' banner (`ghLoginBanner`, kind
+    `gh-login`). **A 401 over ssh is not a bad login**: on 2026-11-26 the ops worker's `ssh beast 'gh api …'` got
+    "Requires authentication (HTTP 401)" ("The token in default is invalid", the same on 2026-11-08) while beast's daemon
+    read `bryding (gist, read:org, repo, workflow)` at 05:14Z and 06:19Z and a worker's `gh api user` there answered 200.
+    A Windows ssh session with key sign-in cannot read Credential Manager (a Mac's ssh cannot read the login Keychain), so
+    gh sends no token at all; GitHub's "Bad credentials" is the sign of a token that is really refused. Check a machine's
+    gh from its daemon's reading (list_machines) or a worker there, never over ssh. "default" is gh's own name for that
+    case (gh's `TokenForUser` returns `TokenSourceDefault` when neither its keyring nor hosts.yml gave a token), so a
+    reading with that source says `REFUSED_NO_TOKEN` ("gh found no token it could read"), still a refused login with
+    its warning, never `REFUSED_401` (w5546). The ops worker's GitHub route skips the Windows PCs for this reason
+    (docs/ops-worker.md, "Where").
   - **Fixing a machine:** on it, as its user, `gh auth refresh -h github.com -s workflow` (a browser sign-in); the daemon
     sees the hosts file change within a minute. Tests: `server/ghLogin.test.ts`, and the w1463 case in
-    `server/orchestrators.test.ts` (a daemon with a stand-in gh whose output carries a token, through list_machines,
+    `server/orchestrators*.test.ts` (a daemon with a stand-in gh whose output carries a token, through list_machines,
     start_agent and the brief).
 - **Work that needs a Live view goes to BEAST first** (w1600, Ben, 2026-10-19: "can you prioritize beast for stuff that
   needs live view? live view is often too slow"; the w1466 Siege Carapace view had run at about 3 fps on lothdesktop). A
@@ -1922,7 +2900,7 @@ LothDesktop and Beast, not just when BEAST is full").
     `player_slots.py` (every scripted launch) and ff-agents `record_clip` check the same lock and can wait
     (`--bench-wait`, `FF_BENCH_WAIT_S`): the game repo's `Documentation/Bench-Lock.md`, "No players or clips beside a timed
     run". Tests: `server/benchBusy.test.ts`.
-  - Tests: `server/placement.test.ts`, `server/benchLock.test.ts`, the w1600 case in `server/orchestrators.test.ts`.
+  - Tests: `server/placement.test.ts`, `server/benchLock.test.ts`, the w1600 case in `server/orchestrators*.test.ts`.
 - **Builds run on BEAST first, and a coming build clears it** (w1606, Ben, 2026-10-20: "when you know builds are coming
   up, we also prioritize using beast for builds because its faster. so when it's coming time, move work off beast, or
   when apropriate, pause work and finish the build, then resume. make this a rule of FFF").
@@ -1940,7 +2918,7 @@ LothDesktop and Beast, not just when BEAST is full").
     to pause at a safe point; `build_plan start` goes at once (w1656: the paused workers' editors are stopped; the release's bench tickets go at its request's priority, `frantic` first after the turn running now, w4620, docs/orchestrators.md); `done`
     resumes them. The paused workers' resumes are held by `machineHold` (`BuildPlans.resumeHold`), not by the computer's
     hold, so the builder and a running Live view go on. Details: [orchestrators.md](orchestrators.md), "Builds clear BEAST".
-  - Tests: `server/buildPlans.test.ts`, the w1606 cases in `server/placement.test.ts` and `server/orchestrators.test.ts`,
+  - Tests: `server/buildPlans.test.ts`, the w1606 cases in `server/placement.test.ts` and `server/orchestrators*.test.ts`,
     `server/w1628Placement.test.ts`.
 - **A leg for a named computer is its own queue entry** (w1863, lothsahn, 2026-10-23: "Why did they hang if the m5 was
   free?"). That morning the dispatcher queued three m5 timing legs (w1789, w1785, w1788) while each request's own worker
@@ -1963,7 +2941,26 @@ LothDesktop and Beast, not just when BEAST is full").
   - The Capacity block names it on the computer's line ("the ledger holds a leg for it: w1789 (since 06:45Z)"). "Next
     timed work" counts it as that computer's queued timed work (`pickTimed`) and lists every held leg, with "has ROOM:
     start it now" where its computer has room.
-  - Tests: the two w1863 cases in `server/orchestrators.test.ts`.
+  - Tests: the two w1863 cases in `server/orchestrators*.test.ts`.
+- **A held leg keeps its place in the queue** (w5860, lothsahn's rule from w4620: every queue is strict priority, then oldest
+  first). On 2026-11-26 w5833 (high) had a leg Queued for biscuit from 23:50Z while freed biscuit places went to later work of
+  the same priority (w5855 at 00:04Z, w5859): no placement path read `WorkItem.legs`.
+  - `Agents.legHoldProblem(machine, w, takes)`: a computer's next free sandbox (when the legs ahead are game work and as
+    many free sandboxes are left as they need) or its next agent slot is held for the legs of other open requests that are
+    ahead of `w` (higher priority, or the same priority and filed earlier, by `createdAt`). Higher work, the leg's own
+    request and older work pass. It lapses `LEG_HOLD_MS` (30 minutes, a judgment) after that computer's room began
+    (`roomFacts().since`), as the pair and timed holds do, so a leg nobody starts never keeps a computer idle.
+  - Read by `start_agent` (refused for the dispatcher, with the leg to start first or drop), by `heldFor` (the room/WRONG
+    flag, room moves, timed starts) and by `reclaimPressure` (a priority reclaim does not take a slot a leg ahead waits for).
+  - The leg is not started by itself: its request usually has a worker running elsewhere, so a second one is the
+    dispatcher's call (`start_agent` with `work_id`, `override_duplicate` when that worker still runs).
+  - Moves (w2046, the agent-cap move, resume into another sandbox): a request's legs pin it like `queuedFor.needs` and
+    `decide_work pin` do (`moveFacts` `pinned`; at 00:23Z the agent-cap move took w5857, Queued for beast or biscuit to
+    keep it off lothdesktop, to lothdesktop/slot1), and `moveDecision` now skips a computer in `held` for work of either
+    kind, not only game work.
+  - A machine hold reaches placement and every move only through config `placement.hold` (`holdReason`): lothsahn's
+    "Hold new work on LothDesktop" on w5814 was never set there, so nothing read it.
+  - Tests: `server/w5860LegHold.test.ts`.
 - **Pair runs are placed as one unit** (w1945, lothsahn, 2026-10-23: "Can we make the dispatcher smart enough so it queues
   work properly that requires running together across multiple machines and doesn't waste slots?"). That evening w665's
   worker d558ba14 held m3's only sandbox (so m3 took no work, and 15 requests read "WRONG: m3 has room") while the
@@ -2088,7 +3085,7 @@ LothDesktop and Beast, not just when BEAST is full").
       it (`moveDecision`: it stays, "a pair run under way (w2304)"; once its sandbox went to other work anyway, `requeuePair`
       decision: the whole run is re-queued and its message is not delivered). A paused computer's hand-back (w1532) of a leg
       re-queues the whole run too. Once a leg has reported, the run is over and these rules no longer apply.
-    - Tests: the four w2304 cases in `server/orchestrators.test.ts` (the yield, the cap, the kept sandbox, the move), the
+    - Tests: the four w2304 cases in `server/orchestrators*.test.ts` (the yield, the cap, the kept sandbox, the move), the
       w2304 case in `server/resumeMove.test.ts`, and the w2305 replays of w2298 and w2276 (no release, no re-queue) and the
       old legs' stop.
   - **One pair run per pull request and commit, and its result reaches whoever waits on it** (w2057, lothsahn, 2026-10-24).
@@ -2115,7 +3112,7 @@ LothDesktop and Beast, not just when BEAST is full").
       reads every status line (`statusLinesIn`: still-open and "ready for" lines) with `pairStepLine`; a worker told once that
       stops again with none filed goes to the dispatcher (`Orchestrators.pairStepToDispatcher`, "PAIR RUN NOT FILED").
       `Agents.readyLegQueue` queues a "ready for stills, needs a non-m3 computer" leg on the other game computers
-      (`otherComputerOf`, `queueReadyLeg`). Test: `orchestrators.test.ts` "w4225: w4207 as it happened".
+      (`otherComputerOf`, `queueReadyLeg`). Test: `orchestrators*.test.ts` "w4225: w4207 as it happened".
     - **The dispatcher drops a repeat.** `decide_work queue` with `pair_legs` is refused on a request that repeats a finished
       run of the same PR and commit (and notes a finished run of the PR on another commit). `pair_legs 0` clears the mark of
       a pair run whose legs never started (with `queue` on a Queued one it stays Queued as single work). `done` on a pair run
@@ -2198,15 +3195,15 @@ LothDesktop and Beast, not just when BEAST is full").
     w1970 and then w1981, while lothsahn's w1789 ("Move one timed run to LothLaptop") waited for it. A pair that can start
     now is held whatever the time: start its legs first.
   - Tests: `server/w1945PairRuns.test.ts` (the room rules, the Queued line), the w1983 hold case and the w1945 cases in
-    `server/orchestrators.test.ts` (request_pair blocks the asking worker and its sandbox is released, both legs start
+    `server/orchestrators*.test.ts` (request_pair blocks the asking worker and its sandbox is released, both legs start
     together and never one alone, a Mac is no client, message_pair, the hold, the WRONG flag and the queue; w2041: a retry of
     a spent run, `retry: true` and `avoid`; w2057: joining an open run of the PR, the finished-run answer, the result reaching a
     worker that filed nothing and one gated on its run, `pair_legs 0` and a repeat closed as done, the pair-wait nudge),
     `server/pairRuns.test.ts` (w2057: the PR, commit and wait-line matchers), `server/ledgerSweep.test.ts` (w2041: a DONE leg is told once), and in
-    `server/machineSandboxes.test.ts` the asking worker stopped and its sandbox released FREE by the release pass.
+    `server/machineSandboxes*.test.ts` the asking worker stopped and its sandbox released FREE by the release pass.
 - **The rule** (the dispatcher's prompt): new game-repo work (code, tests, Unity, built players) goes where the
   Capacity block's last line says, even when a sandbox on the other computer is free. Discord posting as Max pins no
-  computer: any worker posts with `post_as_max` and FFBox posts (w901, [ffbox.md](ffbox.md#posting-as-max-w901)). A computer that is avoided or not next keeps only what needs it: `F:\ffsb\_review`, ssh to the M5 from BEAST, a brief that pins it
+  computer: any worker posts with `post_as_max` and FFBox posts (w901, [ffbox.md](ffbox.md#posting-as-max-w901)). A computer that is avoided or not next keeps only what needs it: `F:\ffsb\_review`, a brief that pins it
   (FF Factory's own repo and its deploys are no longer such a pin: that work goes by agent slot, above). A worker going on in its own sandbox stays
   there, and running workers are never moved; one between turns on Live view work moves with `stop_agent` `move_to` (above), and a build declared coming moves or pauses the workers on its computer (above).
 - **Released sandboxes** (w640, Lothsahn on 2026-10-07: "Can we not reserve slots for workers that resume a long time
@@ -2251,15 +3248,30 @@ LothDesktop and Beast, not just when BEAST is full").
       a `ci:` gate at once, resuming the worker, when the PR conflicts and no check has started: "PR #283 conflicts with
       main (CI can't run): merge main in, resolve, push, and wait again" (also in the request's log; checks already
       running keep it waiting); a `pr:` gate its worker set itself clears the same way on a conflict, only when its request
-      owns the PR (w3572, `ownsPr`: the ledger links it, its description has `Request:` or `Part of:` naming the request,
-      or its head branch is the request's); a dispatcher's does not, nor one on another request's PR, which stays Blocked
-      until that PR merges or closes, while the requests owning it are told once per head commit
-      (`BlockerWatch.tellPrConflicts`, `Orchestrators.tellPrConflict`; ffu#397, w3445's, woke w3423 and five other waiters
-      three times an hour to resolve it); (3) it also clears when no CI run exists for the PR's head (`none` from the
+      owns the PR (w3572, `ownsPr`: the ledger links it, its description has a `Request:` line naming the request, or a
+      `Part of:` one when no `Request:` line names anyone, or its head branch is the request's); a dispatcher's does not,
+      nor one on another request's PR, which stays Blocked until that PR merges or closes, while **one** request is told,
+      once per head commit (`BlockerWatch.tellPrConflicts`, `Orchestrators.tellPrConflict`; ffu#397, w3445's, woke w3423
+      and five other waiters three times an hour to resolve it): an open owner with a live worker (its `Request:` line
+      first, then the one updated last), else the parent a `Part of:` line names (`partOfPr`) if it has a worker, else
+      the owner's log; never the parent while the owner has a worker, and nobody when an owner already waits on the PR
+      itself. The log line names who was told and who not, and why. When two or more requests' gates on one PR would
+      clear at once (red CI, a conflict), only one is woken (`BlockerWatch.oneWakePerPr`: the owner, else the newest
+      `blocked_on`) and the others' gates become a `pr:` wait for that PR to merge (`Orchestrators.handPrGate`), with a
+      log line saying who works on it. Learned (w5845, 2026-11-25): ffu#1140 (w5476's, M6.13 blueprints, `Request: w5476`
+      and `Part of: w2895`) and ffu#1097 (w5472's, M6.6 turrets) conflicted, and the notice went to the planner w2895's
+      worker 00d724a6 as "w2895's" while w5476's own worker was on #1140 and w2895's other worker was already merging main
+      into #1097: a `Part of:` line names the parent planner, not the PR's owner, so it never routes a notice while a
+      `Request:` line names someone (tests "w5845: replay of ffu#1140" and "of ffu#1097", `server/orchestratorsGates.test.ts`). Never a merge wait that deadlocks (w6446): a request that reviews the PR (`reviewsPr`: its title or brief says review, re-review or independent check of that PR number, or its title says review and it is related to the owner; not one that "addresses" or "fixes" a review, and never an owner) is woken with the owner instead, and so is a request the owner waits on (`BlockerWatch.waitsOn`: its gates, a merged request followed to the one it merged into, or its idle worker's words), each logged "… is woken with wN, not set to wait for it to merge (why) (w6446)". The merge wait keeps the request it was handed to as its `holder`, and `waitCycles` counts it (or, for one set before, the "(wN works on it, w5845)" in its words) as a wait on that request, so a cycle formed later (the owner blocked on the waiter's report after the hand-off) is a CYCLE the next look breaks by dropping the merge wait first. Learned (w6446, 2026-11-27): w6102, the independent review of ff-factory #1368, and w6090, the re-review of #1366 (with w6105 merged into it), each waited a day for the PR they review to merge while its author waited on the review (tests "w6446: …" in `server/blockers.test.ts` and `server/orchestratorsGates.test.ts`); (3) it also clears when no CI run exists for the PR's head (`none` from the
       checks or Actions read) `CI_NO_RUN_MS` = **10 minutes** after the portal first saw that head: the run for #283 was
       created 18:30:39Z for a push made seconds before (measured), so ten minutes is far past any start-up and short
       against the hour lost. It needs the checks to be readable to tell "no run" from "unread" (the w829 15-minute
-      clock still covers unreadable ones). It is then placed again like any released worker: its own sandbox if it is
+      clock still covers unreadable ones). While githubstatus.com reports an open Actions or Webhooks incident, this
+      clear holds (w7760): the request's log names the incident and its link once, the head's CI reads back off to every
+      10 minutes; a run that appears is waited on as ever, and with still none the worker is woken 10 minutes after the
+      incident ends (6 hours from the push at most); a status page that cannot be read changes nothing. A run at the head
+      that the pull request's checks do not list, such as one started by hand (`workflow_dispatch`), is that head's CI,
+      running or finished (never green for merge on green: the worker merges) ([orchestrators.md](orchestrators.md), the `ci:` wait, item 6). It is then placed again like any released worker: its own sandbox if it is
       still free, else another free one **on the same machine**, switched to its branch, so red CI gets it a sandbox to
       fix in. Never another machine: its conversation lives there (the Claude Code session file), and placement rules
       are not touched;
@@ -2366,6 +3378,12 @@ LothDesktop and Beast, not just when BEAST is full").
     held with the reason in `list_sandboxes` ("its uncommitted work could not be saved: …", tried again after 10
     minutes), when the worktree is not on the worker's branch, the branch is master, main or develop, an agent there
     has a process, or the untracked files pass `SAVE_LIMITS`: more than 500 files, one over 10 MB, or 50 MB in all.
+    The save's git is pinned to the sandbox's own work tree and git folder (w7089, `server/checkoutPin.ts`); a layout the
+    pin does not know, or a link where git writes in its git folder, is said in the save's notes (`w7089 warn: ...`) on a
+    machine in warn, and refused before any git call on one in enforce (w7100: "refused (w7100 checkoutPin enforce): ...",
+    the work left uncommitted where it is). The owner's or an admin's `checkoutPin` setting (set_app_config,
+    `{ default?, machines?: { <id>: "warn"|"enforce" } }`; unset: lothdesktop "enforce", the rest "warn") reaches each
+    daemon with its clean-up config, at connect and on every change, so "warn" puts a machine back with no one at it.
     Untracked files in the sandbox's build folders (`SAVE_SKIPS`: `.nightly-builds/` and `Builds/`, top level, any case)
     are neither saved nor counted: they stay, uncommitted, for the release sweep (w1983: an 80 MB
     `.nightly-builds/…/UnityPlayer.dll` held lothdesktop/slot6 from 03:27Z on 2026-10-24, since the game repo does not
@@ -2513,6 +3531,78 @@ LothDesktop and Beast, not just when BEAST is full").
     takes it first (w3507, w4620: strict priority holds; the wait is capped, so it never holds work back past 15 min). A
     worker released idle or with a far check-in, a hold on its computer (w4238) and an away computer (w2544) move as before.
     An urgent or frantic resume does not wait (w5260, above): it frees a sandbox from idle lower work there, else moves.
+  - **A request moves at most once per wait, and a warm worker waits for its seat** (w5942, lothsahn, 2026-11-25). That
+    morning beast's daemon was stuck mid-update (job 977d56f7 answered 13 min late and failed; it went offline at 06:04:45Z,
+    06:20:37Z, 06:23:31Z and 06:37:50Z). Biscuit sat at its agent cap of 4, and the portal counted beast at 2 of 6 mid-turn
+    while beast's daemon counted 6 live and refused every start ("N agents mid-turn on beast by its daemon's count", which
+    `ROOM_WAIT` reads as room to move for). w5869 went biscuit → beast (81122653, refused) → biscuit (aa98e369 placed again)
+    → lothdesktop (19889673) within 20 min, w5892 went c89b46d1 → c1e9dd0c → c89b46d1, and w5932's fresh workers 60a433cb
+    and d4f2c3ca never ran a turn (measured, the portal journal). The fixes (`server/resumeMove.ts`, `Agents.roomMove`):
+    - A request moved within `HOME_WAIT_MS` (15 min) waits where it went (`MoveGuard.movedLately`, noted in `moveForRoom` once
+      the fresh session started, for room and away moves; a failed start goes back unheld), Queued "… moves at most once per wait (w5942)". Urgent work and away moves (w2544) are not held.
+    - A worker that ran a turn (`SessionInfo.turns > 0`) and waits only for an agent seat on its own computer (`SEAT_WAIT`:
+      "no agent seat is free on", "N agents mid-turn", by the portal's count) waits there up to `HOME_WAIT_MS` from when it
+      first waited at its turn count (`warmWait`, `MoveGuard.waitingSince`: a message queued again does not start it afresh), as the
+      w4738 wait does for a released one. Placing it again in its own sandbox clears `placeReleased`, and so the w4738 wait.
+      One that never ran a turn moves after `MOVE_AFTER_MS` as before. Both checks run after the w2079 hand-over, so an old
+      worker whose requests went elsewhere never holds a message for them. A refusal by its daemon's count is no seat wait:
+      `requeueRefused` queues it again with a fresh time on every refusal (the w5949 review, B1).
+    - A computer whose daemon refused a start at its agent cap (`machines.ts` `capRefused`, `AGENT_CAP_REFUSAL`) is no move
+      target, whatever the portal's count says (`MoveFacts.held`), until a start there goes through (`capStarted`, its first
+      mid-turn report) or `REFUSED_FOR_MS` (30 min, a judgment past beast's measured 10 to 18 min miscount; a reconnect is no
+      news, since beast reconnected between refusals with its count still wrong).
+    - A message for a worker whose requests all went to other workers is forwarded to the worker each request is with now
+      (`Agents.forwardToHeirs`: "[forwarded, w5942] This message was queued for worker …", keeping its sender), not dropped.
+      A gate resume (`resumeOf`) or a check-in (`[wake_me] …`) stays dropped: the new worker sets its own wait.
+    - Warn only (lothsahn's lockout rule): a worker whose work moved off it (`movedAway`) and that its daemon's hello still
+      reports live, or that a resume after a drop would wake, is journalled and reported "[machines] … (w5942, warn only)"
+      (`Machines.warnMovedAway`). On 2026-11-25 beast came back at 06:20:26Z still running d732483b and 847ebd50 while w5869
+      and w5891 ran on biscuit too: two live workers on one request.
+    - **Enforcing it** (w5950, a separate, independently reviewed change per lothsahn's lockout rule): the owner's setting
+      `movedAwayWorkers` (set_app_config, read live, no restart; `server/movedAwayEnforce.ts`) is `"warn"` (unset, the
+      default: the warn lines above, nothing stopped), `"on"` or `"off"` (no check at all). With `"on"`,
+      `Machines.movedAwayCheck` hands such workers to `Agents.enforceMovedAway`: one still live at its daemon's hello is
+      stopped, one a resume would wake (`resumeCutOff`) is not resumed. In both cases its check-in is cancelled, its
+      sandbox's uncommitted work is saved as a WIP commit pushed only to a side branch (`saveWork` with `holdPush`, so the
+      branch its new worker carries is never pushed from there), and each new worker gets "[forwarded, w5942] … [w5950] Your
+      request's old worker … " naming where that work went. Only when `movedAwayVerdict` holds the w5949 review's conditions:
+      (a) its open requests no longer list it (else `awayMoveUndone`, w3425, clears the mark); (b) every request moved off it
+      has another worker (a failed start hands the request back with none: kept; with "on" it is given back instead, w5976 below); (c) that worker is in another sandbox and
+      started (live, mid-turn, or ran a turn), not errored or stopped on purpose, a live one preferred; (d) the save is
+      skipped when another agent works in its sandbox, its process did not end within 10 s or its branch is unknown, and
+      said so in the message; (e) the "too long ago to resume" report names a moved-away worker's new worker to message,
+      not the old one. A worker that fails a condition keeps its work and is reported "[machines] … kept, since enforcing
+      could stop the only copy of the work: … (w5950)". The side branch is local-first: the sandbox's branch is one WIP
+      commit ahead until that sandbox is switched or cleaned. Recovery needs nobody at any machine: an owner's request to
+      the dispatcher, set_app_config `movedAwayWorkers` `"off"` (or `null` for `"warn"`).
+    - **A move that does not start gives the work back** (w5976, under the same `"on"`): `Agents.moveForRoom` sets
+      `movedAway` before `startMoved` succeeds, and a failed start used to hand the request back Queued with no worker
+      (`Orchestrators.handBack`). With `"on"` the other requests are handed back only once the fresh session started, and a
+      failed start (no seat there, an error status, a link refused, before or after `movedForRoom` took it off) gives every
+      request back to the old worker (`Agents.giveBack`, `Orchestrators.moveUndone`): linked again with its link, gate
+      resumes, hand-off and Queued state as they were before the move (`moveBeforeOf`), its `movedAway` mark cleared, and the
+      message the move took queued for it again with its first time (`SessionManager.putBack`). Its sandbox stays released
+      (its work was saved), so it resumes when a sandbox frees on its own computer, and it is not retired. The computer
+      whose start failed is no move target for `REFUSED_FOR_MS` ("a moved session did not start there … (w5976)",
+      `MoveGuard.noteRefusal`), so the next drain moves it elsewhere or keeps it waiting, never the same start again. `"warn"`
+      and `"off"` keep the hand-back. Tests: `server/w5976MoveGiveBack.test.ts`.
+    - **Retired once, whole** (w6047, the w5995 review of #1330 and #1336, and the w6056 review of #1356): a retire marks
+      the worker `movedAway.retired` when it ends, but only when its process ended and its sandbox's work was saved or
+      there was none (no sandbox, or nothing uncommitted). A retire that could not save (the daemon could not save then,
+      another agent in the sandbox, its process did not end in 10 s) leaves it unmarked, so the next check retires it
+      again, whole: stopped, saved, its new worker told. A later hello or resume check of a retired worker that is not
+      running never saves or tells again. One that runs again is retired again, whole, since it may have written more; a
+      hello that finds it running while its retire is under way has it retired again once that ends (`retireAgain`). All
+      of it only while `movedAwayVerdict` still says every request has a started new worker; otherwise it keeps running,
+      reported as kept. Under the w5976 give-back: `MoveGuard.startedOn` clears only a cap refusal, never "a moved session
+      did not start there", and a later cap refusal there does not replace it (both last `REFUSED_FOR_MS`); `moveUndone`
+      leaves a hand-back made while the start ran (a pause, a stop_agent move_to: another `how` or `to`) as it is, and when
+      every request was handed back so, the message the move held goes to the request's next worker when the dispatcher
+      placed it on one already while the start ran (one whose link is at or after the hand-back that stands, a re-send to a worker already on it included, never an older worker still listed;
+      `forwardToHeirs`: that worker read its hand-off at its start, the w6088, w6104 and w6118 reviews; the hand-back compared is the one from when the move began, before its stop and save waits; a request handed back during those waits keeps that hand-back and is never started, so neither a late failure nor a start writes over it, the w6124 review; the message goes with the hand-back of the request it resumes, else the move's own, and a resume of a request the old worker no longer holds is never put back to it, the w6136 review; each message is routed by its own send, so only such a resume goes with the hand-back and any other message goes back to the old worker, the w6149 review; every other exit from a move, a start that goes through, a failed start in warn mode and a move whose own request was handed back meanwhile, routes a message resuming another of its requests to that request the same way, never with the move's own request, and a resume of a request whose next worker already read its hand-off goes nowhere, as `forwardToHeirs` does, the w6159 review, except a person's answer or note sent as a resume (`personsResume`, the w2495 rule), which both always forward to that next worker, the w6172 review; a give-back whose requests were all handed back meanwhile, and the forward of messages that came during the fresh start, route each message by its own send and forward each on its own, with its own sender and images, so an old worker's own `[wake_me]` at the front drops only itself, the w6177 review; a give-back puts each kept message back on its own with its own send, so the drain's stale-resume check drops only a stale resume, never a person's words joined with it, and a request closed while the start ran takes no message into a hand-off nobody reads: with no open request left, the messages go back to the old worker as before, the w6182 review; a message for another of its requests that closed meanwhile goes the move's own request's way, into its hand-off or forwarded to its new worker, but for the old worker's own waits, and a message no open request takes goes back to the old worker, which then keeps its session and is not retired; only the start can fail a move, so a fault in a step after it never gives the request back, the w6190 review; a person's answer or note put back to the old worker loses its resume mark when its request closed or moved off it, and `staleResume` lets a person's answer or note to a closed request go, so the drain never drops one, and after a start that went through a message for a sibling another worker handed back meanwhile goes to the new worker, never back to the moved one, the w6193 review; a message for a sibling another worker took meanwhile, before the start as well as after it, goes into that worker's hand-off or to its next worker, never back to the moving one, and a person's answer to a question the old worker asked goes to the request's worker now, the w6214 review; such a hand-off takes the message although another worker made it, and a person's answer to a request handed back since its worker asked goes with that hand-off, the w6223 review; and when such an answer goes elsewhere, the asking worker still on another request with the same question is resumed with it there, the w6226 review; every request that shares the answer goes to the worker on it now, each worker hearing it once and named only the requests it holds, the w6239 review; a request's newest worker is on it now unless the request was handed back after that worker's link, so a handed-back request with an earlier worker carries the answer in its hand-off, the w6248 review, while a worker that shares the request with the asker still gets it, and a hand-off takes an answer only while nobody was placed on the request since, the w6253 review; one table, `server/answerRouting.test.ts`, holds every routing shape), else into that hand-off's `message` (`Orchestrators.carryInHandBack`), never back to the old worker; and a timed-leg pre-empt shares its move entry with
+      `roomMove`, so a message that comes during any move goes with it (to the new worker on a start, `forwardLate`; back
+      to the old one on a give-back; in the hand-off on a hand-back), and its log says which happened. Tests: the w6047
+      ones in `server/w5950MovedAwayEnforce.test.ts` and `server/w5976MoveGiveBack.test.ts`.
   - **UI-heavy work does not move to a computer with one Unity slot while another fits** (w4738: w4488's stills leg went to
     biscuit, `pool.maxUnity` 1). UI-heavy is game work that needs a Live view (`needsLive`) or whose title, brief or notes
     name stills, screenshots, clips, play mode, a playtest, the HUD, the UI gate's tools (ui_look, ui_layout, ui-critic,
@@ -2520,6 +3610,175 @@ LothDesktop and Beast, not just when BEAST is full").
     build work are known). `moveDecision` then leaves out computers whose `maxEditors` is 1; when only such a computer has
     room it waits ("no other computer can take it now (w2046)", naming "one Unity slot ... (w4738)"), except off an away
     computer, where it may go there when nothing else fits. It governs moves; new work's first placement is unchanged.
+    - **The move rescue** (w6998, lothsahn's lockout rule; `server/moveRescue.ts`, `machine/moveRescue.ts`): after
+      w6985's and w6986's requests moved off BEAST on 2026-11-29, their new workers had to stop for a hand rescue, since
+      the sandbox save above covers only the sandbox's uncommitted files, not its ffu slots, its unpushed commits or its temp
+      folder. Now `Agents.rescueForMove` (from `moveForRoom` and stop_agent `move_to`) asks the old computer's daemon
+      (`move_rescue`, hello `moveRescue`) to read every checkout of that worker: the ffu slots it holds or last held
+      (`ffuSlots.ts` holder/freedFrom), its sandbox or light folder, and each clone in its temp folder, plus the temp
+      folder's own files (no clones, caches, `node_modules`, `target`, Library; at most 2000 files, 200 MB each, 1 GB in
+      all). The owner's setting `moveRescue` (set_app_config, read live; `{ default?, machines?: { <id>: mode } }`, the
+      mode of the computer the work leaves) is:
+      - `"warn"`: the daemon only reads, and the new worker's handover ("saved") and the journal say what was left where
+        ("… has 2 uncommitted file(s), not saved … moveRescue \"warn\""); a computer it cannot ask is journalled only.
+      - `"on"`: each checkout with uncommitted files or commits on no remote branch is committed BESIDE it (a separate
+        `GIT_INDEX_FILE`, `commit-tree` on HEAD: its worktree, index and HEAD unchanged), kept as a local branch
+        `rescue/ffu-slot/<slot>-<session>-<sha>` (a slot, as w5885 names them) or `rescue/move/<request>-<session>-<sha>`,
+        and pushed to origin with the worker's GitHub token; a push that fails publishes a git bundle of what origin
+        lacks. The temp folder's files go as one `.tar.gz` attachment. The handover names each branch and `att_` id. A
+        computer that cannot be asked at the move (offline) gets `SessionInfo.rescuePending`: the handover says the rescue
+        is pending, and `Agents.runPendingRescues` runs it 20 s after that computer's next hello and sends the result to
+        each moved request's newest worker ("[move rescue, w6998] … is back"), tried at 5 hellos at most.
+      - `"off"`: nothing (the recovery switch, needing nobody at any machine).
+      Unset: `"on"` on lothdesktop, `"off"` elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in LothDesktop for
+      now"). `"warn"` came first (PR #1661); `"on"` was allowed (`moveRescueGate.onAllowed`) by its own PR, merged after an
+      independent review and lothsahn's go. Every other computer goes `"on"` with the owner's set_app_config
+      `moveRescue {"default":"on"}`, and `"off"` there or per machine undoes it with nobody at the machine. No sweep or reset changed: the old worker's temp folder is already kept while a request it was on is open
+      (w4671, `resumable.ts workersOf`), and a slot taken again saves its holder's work first (w5885 `rescueWork`), which
+      the rescue reports (`slotRescues`). After w7016's review (on PR #1661): a released sandbox, or one another worker is
+      placed in now, is never read (`Agents.rescueSandbox`; the daemon also skips one a live worker runs in or on another
+      branch, and the handover says so); its read-only git calls run with `GIT_OPTIONAL_LOCKS=0` (no `.git/index` rewrite) and
+      a minute each, and at "warn" it writes nothing, not even its scratch folder; the temp folder walk is async and stops at
+      50,000 entries or 20 s (`WALK_BUDGET`); a move waits a minute at most for a "warn" rescue, and the old worker's check-in
+      is cancelled before it waits; a push never waits on a credential prompt; a second call for the same session gets the
+      first one's answer. Fixed in the enforce PR, before `"on"`: the archive is packed under the portal's attachment cap
+      (files picked to 90% of it, the oldest dropped until it fits, and counted as skipped) and a bundle over it stays a local
+      branch, named in the handover (H2); the snapshot's index is a copy of the real one, so what was staged is kept (M4);
+      no hook of the clone's own runs, since every daemon git call has the fence's `core.hooksPath` (`server/gitHooks`,
+      git-lfs's pre-push only), so a push also uploads the LFS files it needs (M5); a
+      rescue's publish_attachment carries its `move_rescue` call id (`rpc.rescue`), and the portal answers it for that call's
+      own session even when it has stopped or moved (M6); a file the archive cannot hold is counted as skipped, and the exec
+      bit is kept (L1); a bundle leaves out only what `git ls-remote origin` still has (L3); and a pending rescue whose
+      requests all closed is dropped, while one older than 7 days or failed 5 times is given up and its new workers are told (L5). The second fresh review (w7037, on PR #1673)
+      failed a first version that pointed `core.hooksPath` at an empty folder in the scratch space, which sits in the moved
+      worker's own temp folder: a hook planted there ran with the GitHub token (H1). The override is gone. Also fixed: the
+      bundle base is `--not --exclude=<stale>... --remotes=origin` (two git calls, a command line that grows with stale refs
+      only, at most `BUNDLE_MAX_EXCLUDES`), since 1639 shas passed one by one came to about 67,000 characters, past Windows'
+      32,767 (M1); "on" saves only with a daemon whose hello offers `moveRescueSave`, which this stage added, and is read
+      as "warn" otherwise, while a pending rescue waits for that daemon's update (M2); a rescue saves and publishes for at most
+      `RESCUE_BUDGET_MS` (3.5 min), inside the portal's five-minute wait (L3); and a checkout another worker took during the
+      rescue is not saved (`stillOurs`, L4). The third fresh review (w7043, on PR #1673) failed that version too. A worker
+      that pointed `origin` or its pushurl at a bare repository of its own got its pre-receive hook run inside the daemon's
+      push, with the token, since git's local transport strips the fence's config (H1). Now the rescue pushes and lists only
+      `origin`'s push URL when it is https on github.com, by the URL itself (so no `remote.origin.*` setting applies), with
+      git's file, ssh, http, git and ext transports shut (`REMOTE_GUARD`); any other origin gets a bundle. Its scratch
+      folder (index copies, bundles, the archive) is the daemon's own (`<appDir>/.ff-move-rescue/<session>`, removed after
+      each rescue), not the worker's temp folder, where a symlink at the archive's name made the daemon overwrite the file it
+      named; it is refused if it or its parent is a link or a junction, and the archive is opened with `wx` (H2). A file is
+      packed only if it is still the one the walk saw: opened without following a link, its real path still under the temp
+      folder, and the same device and inode, so a folder swapped for a link cannot pull outside files in (M1). The stale-ref
+      excludes are also capped at 8,000 characters (L2), and `stillOurs` is asked again after the snapshot, just before the
+      push (L4). Each fix's test fails with that fix taken out (a script that removes each in turn: 19 of 19). The fourth
+      fresh review (w7051, on PR #1673) failed that version too. A checkout's own `http.proxy` with `http.sslVerify=false`
+      sent the token to a listener of the worker's on the push and the ls-remote (H-A); the git fence
+      (`server/safeGit.ts isNetRedirect`, so saveWork and switch too) now refuses any call that reaches a remote while the
+      repository's own config sets a proxy, TLS-check, CA, TLS-backend or curl-resolve key under `http.*` or
+      `remote.<name>.proxy`, and turns lazy fetch and LFS downloads off for its other calls. A remote named by the URL itself
+      (`remote.https://github.com/....pushurl`) took the push by URL elsewhere (M-A): a checkout whose own config names a
+      remote by a URL is not pushed to. On Windows a junction passed every link check (Node's lstat does not call it a link,
+      and the JS realpath does not resolve it): each path is now also compared by `realpathSync.native` against its
+      parent's (`leadsElsewhere`, M-B), and the link tests run on Windows with junctions (the file is in
+      `.github/windows-tests.txt`). File ids are compared as bigints (an NTFS id is past 2^53), and a file with a second
+      hard link is not packed (L-A). Mutation check: 30 of 30 on Linux. The fifth fresh review (w7068, on PR #1673) failed
+      that version as well. A checkout's own `http.cookieFile` with `http.saveCookies` made the daemon's ls-remote write its
+      cookie jar over a file the worker named (N-1, measured on BEAST): the fence now refuses every scanned call while the
+      repository's own config sets either key (`isCookieJar`). `git maintenance` and `git request-pull` count as calls that
+      reach a remote (N-2). A rescue commit holds untracked files no secret scan has read, and ff-factory's origin is public
+      (L-D): the rescue now pushes only to a repository GitHub's API says is private (`privateOnly`, with the run's token),
+      and for any other, or when GitHub does not answer, the work goes only in the bundle, a portal attachment. That is safer
+      than leaving only the untracked files out, since a token pasted into a tracked file would leak the same way; the
+      bundle has no LFS objects, but the game and ffu repositories are private and still get the push. Mutation check for
+      these: 9 of 9. The sixth fresh review (w7074, on PR #1673) failed it again. git takes a repository's own
+      `core.worktree` (and a `.git` file's gitdir) even when it found `.git` by itself, so a worker that pointed its clone's
+      worktree at another folder had the daemon commit that folder's files and push or publish them (S-1, measured on BEAST).
+      Every rescue git call is now pinned with GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR to the checkout's git folder as its
+      layout has it (`pinCheckout`, w7089's shared `server/checkoutPin.ts`). A checkout is not read when its `.git` is a link, when its `.git` file is not an ffu
+      slot's own worktree of the shared clone naming it back, when an object folder or pack is a link, or when it borrows
+      objects from anywhere but the main clone. The rescue also wrote its branch, and so a reflog, in the checkout's git
+      folder, where a planted junction sent the reflog elsewhere (S-2). It now writes nothing there: the snapshot's objects,
+      the rescue ref and the bundle are in a bare repository in the daemon's scratch folder that borrows the checkout's
+      objects, the push sends the commit by its id, and a bundle that cannot be published is kept in the daemon's
+      `.ff-move-rescue-kept` folder, named in the handover. The private lookup ends with the rescue's time (S-3). Mutation
+      check for these: 9 of 10; the one missed, a `.git` that is a link, is refused on Linux by the next check too. The
+      seventh (w7101) failed it on git-lfs (M-1, measured on BEAST): `git add -A` runs git-lfs's clean filter, which stores
+      each file in the checkout's `.git/lfs` (through a planted junction there) or in a repo-set `lfs.storage` anywhere, and
+      `git status` runs it too on any file whose stat changed, at "warn" as well (measured). Every rescue call now carries
+      `pinnedConfig`: the reads run no LFS filter (a stat-only change then counts as dirty, and a snapshot whose tree equals
+      HEAD's makes no commit), and the snapshot and the push set `lfs.storage` to the scratch repository's own folder. Since
+      git-lfs's pre-push then finds only what the snapshot made there and refuses the push for the rest ("missing",
+      measured), the LFS objects of the commits origin lacks are first copied there from the checkout's and the main clone's
+      LFS folders, each kept only if its content hashes to its name. `core.splitIndex=false` keeps `add` from writing a
+      sharedindex file in the checkout (L-1; reading one still freshens its mtime, as git does for loose objects), a
+      status or rev-list the fence refuses is the checkout's error rather than "nothing to rescue" (L-3), and the tests
+      push by origin's URL as production does, so no remote-tracking ref is written. Not changed: L-2 (a link earlier in a
+      checkout's path; no such path reaches the rescue, and a whole-path realpath check would refuse macOS's `/var`).
+      Mutation check for these: 5 of 5. Also fixed then: the snapshot's copy of the index had a new mtime, which turned off
+      git's racily-clean check, so a file rewritten at the same size in the same tick as the last index write was left out
+      of the WIP commit (measured, intermittently); the copy now gets an mtime a second before the original's. And CI's git
+      2.56.1 (this machine's 2.53 does not) writes a remote-tracking ref in the pushing repository for a push to a URL that
+      is one of its remotes' (measured with both gits): `refs/remotes/origin/rescue/...` in the checkout, naming a commit
+      only the scratch repository holds. So the rescue commit is pushed from the scratch repository, which has no remotes
+      and reads the checkout's objects through its alternates; `-c remote.origin.fetch=` does not stop the write. It gets a
+      copy of the checkout's `refs/remotes/origin/*` and is pushed by its own remote `origin`, set on the command line to the
+      checked URL: git-lfs's pre-push leaves out only what `--remotes=<the remote it was given>` names, and from a repository
+      with no remote refs it took every LFS object in the branch's history and refused the push for one origin already had
+      (measured on Windows CI, "(missing) a.bin"). The eighth (w7134) failed it on three Mediums. M-1: a bundle carries
+      only an LFS file's pointer, and its content was only in the scratch folder (the snapshot's) or the checkout's
+      `.git/lfs` (an unpushed commit's), so with no push it was lost; now the LFS objects of every saved tip go in a second
+      attachment beside the bundle, a `.tar.gz` of `<xx>/<yy>/<oid>` to unpack into `.git/lfs/objects`, which the handover
+      names (kept in `.ff-move-rescue-kept` like a bundle when it cannot be published). M-2: the survey read only HEAD, so a
+      commit on a branch the worker had switched away from, or a stash, was left behind under "nothing unpushed"; now each
+      local branch whose tip is on no branch of origin's, and each stash (`refs/stash` and its reflog), up to 40, gets a ref
+      of its own beside HEAD's (`<rescue ref stem>-branch-<name>-<sha8>`, `…-stash<N>-<sha8>`), pushed with it in one
+      `--atomic` push or put in the same bundle, and the handover names each. M-3: a scratch folder the daemon could not
+      remove (on Windows, one a process past a git call's timeout still runs in) threw away the whole report after branches
+      were pushed; the remove is now retried and logged, never thrown, and each rescue first sweeps the session folders under
+      `.ff-move-rescue` that are an hour old and not a running rescue's (L-5). Also: unpushed now means on no branch of
+      origin's, not of any remote (L-2), and the bundle base's `ls-remote` runs in the scratch repository like the push
+      (L-3). Not changed, and why: L-1, git freshens (sets the mtime of) an existing `sharedindex.*` and the loose objects or
+      packs `add` finds in the checkout's alternate objects, which is metadata only, as git itself does on every read
+      (contents and names unchanged, measured by the reviewer); a loose object planted as a symlink then makes the push fail,
+      not lose work. L-4, the push goes to whichever private GitHub https URL the checkout's own origin names, not compared
+      with the repository it should belong to; the token is the same person's the worker already holds, so it gains nothing
+      new. `.ff-move-rescue-kept` is never swept: what is in it is the only copy. Mutation check for these: 6 of 6.
+      The ninth (w7147) failed it on a High. H-1: an ffu slot is a worktree of the shared bare clone, whose `refs/heads`
+      and `refs/stash` are every slot's (and the clone's own copy of origin's branches), so M-2's other tips pushed other
+      workers' branches as this one's. Whose branches count, decided here: in an ffu slot (a target with `commonDir`) none,
+      only its HEAD and files; in a checkout of its own (a sandbox, a light folder, a temp clone) every local branch and
+      stash, since that repository is the folder's alone, though a reused game sandbox's may be an earlier worker's (saving
+      it too loses nothing). A `rescue/*` branch is never other work: it is a rescue already. M-1: a checkout the rescue
+      could not read (a pin refusal, a refused `status`) was left out of the handover, which then said "found nothing
+      unpushed"; now it is named as not read and may hold work. M-2: with HEAD at an origin tip and only a stash or another
+      branch to save, HEAD's ref made the bundle carry origin's whole history; it is now left out of the bundle
+      (`headOnOrigin`), and the bundle's base is taken against all its tips. L-1: two branch names that come out the same at
+      one tip (`side.x`, `side-x`) share one ref, as the `--atomic` push refused a ref given twice. L-2: the bundle's size is
+      checked before its LFS archive is made, and the archive of a bundle kept on this computer is kept beside it, not
+      published. Mutation check: 6 of 6.
+      The tenth (w7155) passed it, merged as d226efff on lothsahn's go; its Lows were fixed after the merge (w7160). Low 1,
+      whose branches count in a game sandbox, decided again: a game sandbox's own repository is reused worker after worker
+      (switch_branch never deletes a branch, keepInStore copies it), so there a branch or stash counts only when its newest
+      reflog entry is no older than when the moved worker was placed. The anchor is the daemon's placement record
+      (`move-rescue-placements.json` in its app folder: each session's first turn in each sandbox it runs in, so a resume in
+      another sandbox and back keeps the first; dropped after 30 days; a rename over a file a virus scanner holds open is
+      retried, the temp file removed when it still fails, and the first time kept in memory for the next turn's write).
+      The record alone is the anchor. The fresh review w7163 found the first rule, the switch onto the branch alone, lost a
+      worker's own stash from before its second switch_branch (P2); w7165 found a resume in sandbox B replaced sandbox A's
+      record (P2); w7172 found that taking the earlier of the record and a reflog switch reached back to an earlier worker's
+      switch onto the branch HEAD still stood on, weeks old, and claimed that worker's stashes (P2), so no reflog switch is
+      used. Left as is: a session back in a sandbox another worker used meanwhile counts that worker's work there as its own
+      (saves too much); and a session live across the deploy that brings the record is first recorded at its next turn, so a
+      stash or branch it made in that sandbox before then is named as an earlier worker's, still in the sandbox, not saved
+      (once per machine, at that deploy). Reflog entry times, not commit times: an old commit branched today
+      counts, and a branch or stash with no reflog time counts too. The rest are counted (`othersEarlier`) and named in the
+      handover as left for their own workers. With no placement record (an older daemon, or a write that failed), nothing
+      tells them apart and
+      every branch counts, as before. An ffu slot still counts none; a light folder, a temp clone and a clone inside a sandbox
+      count every one (`sandboxTarget`). Low 2: the bundle is published first, and its LFS archive only once the bundle is an
+      attachment; a bundle kept here keeps its archive beside it. Low 3: a failed read of the other branches (`for-each-ref`,
+      `rev-list --branches`) no longer stops HEAD's own work being saved; it is `othersError`, named in the handover and
+      counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in three files
+      (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, with `moveRescueTestKit.ts`), each well under the Windows job's
+      180 s per-file cap (w7156). Mutation check: 11 of 11, and 9 of 9 for the placement anchor.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended
@@ -2605,6 +3864,40 @@ LothDesktop and Beast, not just when BEAST is full").
     computers sized by RAM and by their editor limit (biscuit's is 1). Should "frees no sandbox" lines show urgent work
     waiting with nothing reclaimable, that is the measurement to decide it on.
   - Tests: `server/w3507PriorityReclaim.test.ts`.
+- **A machine exclusion cites a live reason** (w6687, lothsahn: "machine exclusions must cite a live hold and expire with
+  it"). For over a day every built-player job was kept off BEAST by "No game player on BEAST (crash hold)", copied from
+  brief to brief and into request_pair (`avoid: ["beast"]`), after the one real crash hold (2026-11-26 18:39Z) had cleared
+  16 minutes after it was set (w6685). Each minute the blocker watch (`Orchestrators.auditExclusions`,
+  `server/exclusionAudit.ts`) judges a pair run's `avoid` before its legs start, a machine pin, and a Queued request's
+  `needs` (every computer it leaves out, offline ones included). A machine stays out only for: a live crash hold of the
+  request itself or of the request its pair run is for (w6754; another request's hold is not a reason), a hold, pause,
+  drain or offline state (a machine hold; a build's or a person's game's hold is a machine hold, and only a key config
+  holds is `config`), a config `placement.avoid` or `placement.hold` key, a capability (a Mac for a run with a client,
+  w3697; no players; no timed runs for a timed run; Medium integrity for a pre-w5297 player), a computer where a leg of
+  the run a retry replaces failed (`WorkPair.failedOn`, set by the server only, w2041), a pin on the machine the work is
+  about (its title or brief names it, not as one to avoid) or a pin its worker set with timed_place, or a person's words
+  (a `pin_words` pin, the request's or its parent's constraints, a person's note). Needs that only repeat the request's
+  pin are not judged again.
+  - **Stage 1, warn-only** (lothsahn's lockout rule): an exclusion with none of these gets one line on its request,
+    `w6687 warn-only, nothing dropped: enforcing would drop <machine> from <its pair avoid | its pin | its queue needs>:
+    ...`, once per change (a cleared crash hold it was kept for says so), and the same line in the portal journal as
+    `[w6687 exclusions]`. Nothing is dropped or re-queued. A line is not written again after a restart (the request's
+    log already holds it, or its `exclusionsLogged` marks do, however long the log has grown: w6758) or when a computer
+    drops off and comes back (w6754).
+  - **Stage 2, config `placement.exclusions`** (w6754): `warn` (the default, stage 1's lines), `enforce` or `off` (no
+    audit). Under `enforce` the audit drops an avoid with no live reason (`w6754 enforced: dropped <machine> from its
+    pair avoid: ...`) or widens a Queued request's needs with the computer, and the room flag in the same minute starts
+    it; request_pair applies no avoid without a reason and its answer says which and why; decide_work queue refuses
+    needs that leave out a computer no reason names (never a pair run's: its Steam and cross-OS needs are not facts the
+    audit has, w6758). A pin is only ever logged, even under enforce (`w6754 enforce, pins are only logged, ...`); widened
+    needs say `added <machine> to its queue needs`. A pair-run retry filed before w6754 has no `failedOn`: the server's own
+    cite `an earlier leg of <the run it retries> failed there (w2041)` stands for it (w6758). Every fence, the Mac
+    multiplayer-client guard and Ben's m5 hold on game players stay as they are: none of them is an exclusion here.
+    Turning `enforce` on is lothsahn's switch.
+  - request_pair's `avoid_why` is kept beside each avoided machine (`WorkPair.avoidWhy`) and shown in the line; it is
+    never itself a reason. The capacity block carries `Crash holds now (w3740, the live list ...)`, so the dispatcher
+    reads holds from the live list and nowhere else.
+  - Tests: `server/w6687ExclusionAudit.test.ts`, `server/w6754ExclusionEnforce.test.ts`.
 - **The numbers are judgments**: 85% RAM (BEAST at 86% was overloaded, LothDesktop at 47% had room; one more editor
   takes 8-12 GB, about 15% of 64 GB) and the 10-point margin (one agent of ten slots, or about 6 GB of 64). Live agents
   count, not only mid-turn ones, because an idle agent's process holds its memory too (docs/orchestrators.md, "Agent

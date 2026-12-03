@@ -74,39 +74,70 @@ worker then runs on that person's Claude account when FF Factory holds one for t
     wants `trustProxy` true (also an owner's setting now) so the bar shows the member's real address and the cookies
     are `Secure`.
 
-- **Owner device approval** (w5524, from finding 15 of the w5452 security audit; config `ownerDeviceApproval`, default
-  `"advisory"`). The dashboard is public through Funnel, so a phished or reused owner password alone would let anyone in.
-  This first step only records: an owner's right password on a browser no owner approved for that login, from **outside
-  the tailnet**, is a new device, and the login **always goes through**. Nothing in it can refuse or hold an owner's
-  login: an error in the check itself (the device store, the log, the setting) is written to the portal log and the
-  login goes on as with it off, and no notification is sent for an owner's new device. Holding such logins
-  ("enforce") is a later change, after the owners are back (lothsahn, w5524: "make it advisory for now so we can make
-  sure people won't get locked out. We'll turn it on later"); set_app_config refuses `"enforce"` until then.
-  - `"advisory"` (the default): the owners see a request in the bar above every page ("Ben signed in from a new device
-    (advisory, let in)"), the portal log says `owner login for "ben" from <address> would need approval ... let in
-    (ownerDeviceApproval advisory)`, and the login is written to the device log as **would need approval** (or **would
-    be refused**, for a browser an owner denied).
+- **Owner device approval** (w5524 advisory, w7465 enforce; from finding 15 of the w5452 security audit; config
+  `ownerDeviceApproval`, default `"advisory"`). The dashboard is public through Funnel, so a phished or reused owner
+  password alone would let anyone in. An owner's right password on a browser no owner approved for that login, from
+  **outside the tailnet**, is a new device. What happens to it depends on the setting (read live: a change takes effect
+  at the next login, no restart):
+  - `"advisory"` (the default): the login **always goes through**. The owners see a request in the bar above every page
+    ("Ben signed in from a new device (advisory: enforce would have held it)"), the portal log says `owner login for
+    "ben" from <address> would need approval ... let in (ownerDeviceApproval advisory)`, and the device log records it
+    as **would need approval** (or **would be refused**, for a browser an owner denied). An error in the check itself
+    (the device store, the log, the setting) is written to the portal log and the login goes on as with it off.
+  - `"enforce"` (w7465): the login **waits**. The browser gets its device cookie and no session; the sign-in page says an
+    owner must approve it and signs in by itself once one does (it re-posts for up to 30 minutes). The owners are told
+    once (the bar, and the new-device notice), the portal log says `owner login for "ben" from <address> waits for an
+    owner to approve device ...`, and the device log records **held**. A browser an owner denied is refused (403,
+    **refused**). Approving, denying and revoking under enforce is done only from a browser already approved for its
+    login, or over the tailnet, so a browser let in with the password alone (in advisory, before enforce was on) cannot
+    approve itself. An error in the check from outside the tailnet refuses the login (503, "sign in over the tailnet")
+    rather than letting a password alone through; over the tailnet an error still lets the owner in.
   - `"off"`: nothing is recorded. Any other value in config.json reads as advisory.
-  - **The tailnet bypass.** A login that did not come through Funnel (no `Tailscale-Funnel-Request` header, and a
-    tailnet or local address: `server/remoteChat.ts` `tailnetOnly`, the same test `/mcp` uses) approves its browser
-    (`decidedBy` "tailnet login") and is not logged. So a browser an owner signs in on once over the tailnet is known
-    when it later comes through Funnel.
+  - **The tailnet bypass**, in every mode. A login that did not come through Funnel (no `Tailscale-Funnel-Request`
+    header, and a tailnet or local address: `server/remoteChat.ts` `tailnetOnly`, the same test `/mcp` uses) is never
+    held: it approves its browser (`decidedBy` "tailnet login"), even one an owner denied, and is not logged. So a
+    browser an owner signs in on once over the tailnet is known when it later comes through Funnel.
   - The device cookie is the members' one (`ffsb_device`, HttpOnly, SameSite=Strict, Secure behind HTTPS, 400 days):
     a random 256-bit id, of which the portal keeps only the SHA-256. It cannot be forged without the portal's file: an id
     the portal has no record of is a new device, so it needs no signature on top.
   - **Seeing who would be locked out.** Settings (This device) > **Devices**, for owners only: every browser approved,
     waiting or refused for a login, with **Approve**, **Deny**, **Revoke** (forget it and end its sessions; its next login
-    outside the tailnet is a new device again, and still let in), and **Would have needed approval**: each such login of
-    the last 180 days (time, who, browser, address, outcome; the User-Agent on hover). The same is `GET /api/devices`
-    `log`, and `data/device-log.json` on the portal (no cookie or hash in it; the same browser's repeat within 30 minutes
-    is one line). Before enforcement exists, approve the browsers you know (or sign in once on each over the tailnet) so
-    that list shows only the ones that would really be locked out.
-  - **The way back in, once enforcement exists** (kept here for that change): sign in over the tailnet (the portal's
-    `https://<host>.<tailnet>.ts.net` address from a device on the tailnet, not the Funnel address); it approves that
-    browser, which can then approve the others. Without a tailnet device: on the VM, set `"ownerDeviceApproval": "off"`
-    in the portal's config.json (where `sudo fffctl config` reads it) and `sudo fffctl restart`; or have an owner's
-    Claude Code on the tailnet call set_app_config `ownerDeviceApproval` `"off"` over `/mcp` with their key. A forgotten
-    password is the set-password link above, which also approves the browser that redeems it.
+    outside the tailnet is a new device again: let in under advisory, held under enforce), and **Held or would have been
+    held**: each such login of the last 180 days (time, who, browser, address, outcome; the User-Agent on hover). The
+    same is `GET /api/devices` `log`, and `data/device-log.json` on the portal (no cookie or hash in it; the same
+    browser's repeat within 30 minutes is one line).
+  - **Turning enforce on** (an owner's decision; nothing turns it on by itself). First, in **Devices**: approve every
+    browser you use (or sign in once on each over the tailnet), and **Deny** each waiting one you do not recognise.
+    Then call set_app_config `ownerDeviceApproval` `"enforce"` (portal chat, or an owner's Claude Code over `/mcp`).
+    Setting it ends every owner session that was not opened over the tailnet and whose browser is not approved
+    (sessions opened under advisory from an unapproved browser, and those opened while it was off, which carry no
+    browser), and its answer says how many (w7474); a portal that starts with config.json reading enforce does the same.
+    Those owners sign in again: over the tailnet, or from an approved browser. A session opened before w7474 carries no
+    tailnet mark, so it stays only if its browser is approved. Members' sessions are untouched. A member made an owner
+    while enforce is on (`node server/user.ts <name> --role owner --keep-password`, a process of its own) is held to the
+    same rule in the running portal: each of their sessions not opened over the tailnet, on a browser not approved,
+    ends at its next request (w7486), with the journal line `ownerDeviceApproval enforce: ended an owner session at its
+    use` (no name, id or cookie); if the device check itself fails, that request is refused and the session kept, and so it is
+    when data/devices.json existed but neither it nor a saved copy can be read (w7497; a tailnet sign-in or a
+    set-password link writes a new one, after which only the browsers approved since keep their sessions). When a
+    session ends, by this check, the sweeps, a logout, a password change or a revoked browser, the page and
+    live-view sockets opened with it close (4401), so an open page stops getting state at once (w7497). The
+    journal line `ownerDeviceApproval enforce (...): ended N owner session(s)` has the count (no ids or cookies). Check it from a
+    browser outside the tailnet that is not approved: the sign-in page should say it waits for an owner, and another
+    owner's approval should let it in.
+  - **Turning it back** (or the way back in if it locks anyone out). Any one of these, none of which needs the gated
+    sign-in page:
+    1. set_app_config `ownerDeviceApproval` `"advisory"` (or `"off"`) over `/mcp` with an owner's API key: an owner's
+       Claude Code on the tailnet, or the ops worker. API keys do not pass through the device check, and it applies at
+       once. `ownerDeviceApproval` is in `OWNER_ONLY_KEYS` (server/appConfig.ts): the ops worker sets it only with an
+       owner's own words for it (the request names the owner who asked), so ask the ops worker in your own words.
+    2. On the VM: set `"ownerDeviceApproval": "advisory"` in the portal's config.json (where `sudo fffctl config` reads
+       it; deleting the key also gives advisory) and `sudo fffctl restart`.
+    3. Sign in over the tailnet (the portal's `https://<host>.<tailnet>.ts.net` address from a device on the tailnet,
+       not the Funnel address): never held, it approves that browser, which can then approve the others or change the
+       setting in chat.
+    A forgotten password is the set-password link above, which also approves the browser that redeems it. Tested in
+    `server/ownerDevices.test.ts` ("recovery without a browser").
 
 - `/mcp` API keys can be bound to a login: `node server/apikey.ts loth-laptop --user lothsahn`. Everything
   that key's tools start is requested by that person, and its `for_user` cannot name anyone else. A key

@@ -185,7 +185,7 @@ sandbox is touched. The reason goes into the request's log (`started worker ... 
 every leg included, and the reply says the model either way (`... on opus, requested by ...`). A person's own start
 (`from: human`, a portal button or `/mcp`) names a model with no reason. A standing agent's suggested model and a review
 job's `Model:` line stay suggestions under the same test. Tests: `server/workerModel.test.ts`, and the two w2010 tests in
-`server/orchestrators.test.ts`.
+`server/orchestrators*.test.ts`.
 
 Opus workers in turn hand small, well-specified pieces to a Sonnet implementer subagent: that guidance is the game repo's
 (its `CLAUDE.md` "Delegation agents"), not this portal's.
@@ -419,7 +419,7 @@ fewest timed legs queued, then `placement.prefer`. A one-worker computer ranks f
   words; and a note or brief that denies timing ("not a timing run", "needs no bench lock", `TIMED_DENIAL`) wins over the
   older words that named it, newest first. A request whose words read as timed though it times nothing: decide_work with
   `timed: false` and no action (w4634: an action is never picked just to carry the flag; the request's log is stamped). Tests: `server/w3720PairNotTimed.test.ts` (w3705's real text)
-  and the w3720 case in `server/orchestrators.test.ts`.
+  and the w3720 case in `server/orchestrators*.test.ts`.
 - **The ranking is the default, unless a machine is named** (lothsahn: "If a worker requests a specific machine for a
   reason, it does need to follow the workers request or the orchestrator's request for that placement. In absence of any
   preference, it should use this list"). Work whose brief or worker names a computer for a reason (a platform, a pairing, the
@@ -497,7 +497,7 @@ request stays open with its status unchanged; the sender is off it, the other pe
 told with a `[dispatch]` line and the sender's note, and the dispatcher hears of it. If the sender had filed it, the
 receiver becomes its filer, since its workers run for the filer's account. If the receiver is already on it, the sender
 just comes off. `assign_to` stands alone: with `close`, `reopen` or `priority` it is refused, and a person who is not on the
-request cannot hand it on. Tests: `server/orchestrators.test.ts` ("w1511").
+request cannot hand it on. Tests: `server/orchestrators*.test.ts` ("w1511").
 
 **Owners close each other's requests** (w402, Lothsahn: "ben and I can close each other's requests if we explicitly
 ask"; w677: "I don't want that guard between me and ben"). A person with the `owner` role (docs/identity.md; Ben and
@@ -563,7 +563,7 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   moves it, as a note in their turn does). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
   request, in their own words: "…")`), and the request's people get `[from another owner] Lothsahn answered the question
   on it: <note>, on your w1 "…"` with those words. A non-owner's request, and a question that waits on a non-owner,
-  stay theirs. Tests: `w3606:` in `server/orchestrators.test.ts`.
+  stay theirs. Tests: `w3606:` in `server/orchestrators*.test.ts`.
 - **One click on the other owner's question** (w4238, lothsahn: "Alter ff portal so that I can click answers for Ben's
   questions"). An owner's Waiting tab lists the other owners' open questions under "Waiting on <owner>"
   (`shared/waiting.ts` `ownerAnswersFor`; `owners` in the app state, sent to owners only), and the request's row in the
@@ -575,7 +575,7 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   person's chat; `/api/sessions/<id>/message` refuses it), a wait naming a non-owner, a release-branch ask, a standing
   agent's delegation. The note and the `[needs you]` answer carry `for: [the asked owners]`, so the live state
   (`personWaitSettled`) counts the answer as theirs and the card leaves the Waiting tab for both owners at once.
-  Tests: `server/ownerAnswers.test.ts`, `w4238:` in `server/workState.test.ts` and `server/orchestrators.test.ts`,
+  Tests: `server/ownerAnswers.test.ts`, `w4238:` in `server/workState.test.ts` and `server/orchestrators*.test.ts`,
   `e2e/waitingCards.spec.ts`.
 - **A resume held by its computer's hold moves** (w4238, w4125: worker fb20b1ad was answered at 20:02 UTC and released
   from BEAST, then its resume queued for 5 h behind BEAST's crash hold, shown Waiting on input). A queued resume whose
@@ -585,6 +585,11 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   `server/resumeMove.test.ts`.
 - **Limits stay per sender.** The follow-up count is per sender orchestrator and worker (`followUps`, keyed by the
   sender's chat): Lothsahn's three to Ben's worker use none of Ben's, and only Lothsahn writing starts his again.
+- **A worker's shell command reaches a person only after FF Factory asked it for another route** (w5914, lothsahn:
+  "Make this part of the FF harness, not just your rules for yourself"): the first ask of a Bash or PowerShell command is
+  denied with a nudge and no card; a card goes up only when the worker answers "No other route: <reason>", with that reason
+  on it, and a request to build the route is filed (low risk goes ahead; anything else waits for lothsahn). A message to
+  the worker, its turn ending, or the route deploying clears the card. Details: [bash-nudge.md](bash-nudge.md).
 - **An owner answers any worker's permission request, and it is recorded** (w891, Lothsahn: "I should be able to
   approve Ben's shell command requests and vice versa"). w876, Ben's disk clean-up worker, waited over 15 minutes for a Bash
   approval and Lothsahn saw nothing: the server never refused him (`POST /api/sessions/<id>/permission` ran no check on a
@@ -711,6 +716,18 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      else is busy; the Capacity block shows `ROOM n% but HELD (…)`, and a Queued request's reason reads "queued for
      capacity: no computer that could take it has room; m5 has room but is held (Ben testing, 2026-10-12)". A held
      computer is not "room" for the WRONG test: a request waiting while only held computers have room is correctly Queued.
+   - **A person's drain is `hold_machine`** (w5878). When a person asks to hold new work off a computer and let its
+     workers finish (lothsahn on w5814: "Hold new work on LothDesktop and let the running workers finish"), the dispatcher
+     calls `hold_machine` (a user-asked tool: pass the work_id of their request) with the computer, `action: hold`, the person's words quoted and who said them (`hours` to lift
+     it by itself, `except` for requests they let through), never a note only: a hold kept in notes reached no automatic
+     move, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop in 80 minutes. It holds what `placement.hold`
+     holds except the resumes of the workers already there; `hold_machine lift` ends it ([machines.md](machines.md),
+     "A person's drain").
+   - **The person's orchestrator records the hold with `update_work hold`** (w5895), passing the person's words. In
+     their own turn the hold is set at once. Otherwise the result reads HOLD ASKED, NOT SET, and system_status shows the
+     line until the dispatcher's `hold_machine` (with that work_id, which its guard lets through) sets it. Every hold and
+     setting change returns a live read-back; nobody tells the person it is held before the read-back shows it HELD.
+     ([machines.md](machines.md), "A person's hold reaches what sets it").
      `placement.avoid` is softer: an avoided computer takes work when nothing else has room, so it does count as room.
    - **A reserved computer is named too** (w1643, config `placement.minPriority`, [machines.md](machines.md), "Placing
      work"). A computer reserved for high or urgent work is room only for a request whose priority now reaches its level:
@@ -1107,6 +1124,14 @@ without one means it is off or failing, worth a person's look.
     filed, the dispatcher is told to file it, once per request (w4225: w4207 sat Stalled 2 h on "ready for the pair run");
     a "wNNN: ready for <leg>, needs a non-<computer> computer" line from a worker with no check-in queues that leg on the
     other game computers (`Orchestrators.queueReadyLeg`), so the request reads Queued, not Stalled (w4225);
+    a `commit` that the game repo does not have is refused before anything is filed or started (w6206: w6187's run was filed
+    with a mistyped full sha, `20786882d8bd…`, whose first 10 characters matched PR #4382's real head `20786882d8c3…`, and
+    only its leg's own `gh pr view` caught it). `request_pair` and `start_agent` ask GitHub for the commit
+    (`server/gameDataDir.ts` `gameCommitAt`, the read the w6189 data-folder check uses). An unknown sha is refused with a
+    message that names it and, when its first 10 (then 7) characters name a real commit, that commit and the branches it
+    heads. A real full or short sha passes. When GitHub cannot be read, the run is placed and the reply carries a WARNING that
+    says the commit was not checked and why. A published player's own commit is not asked. The test runner turns the check
+    off (`FF_COMMIT_CHECK=off`, `scripts/testEnv.ts`); its tests replace `Agents.gameCommitAt`;
   - a worker that waits on the orchestrator for its own work stays Stalled and the line says so, adding "that is its own
     work" for a pair or two-machine check, a build, a test run or its CI (w1685). Such a worker is told at its turn's end,
     once per request (`Agents.ownWorkNudge`), and every worker's prompt says these are its own work.
@@ -1145,7 +1170,7 @@ without one means it is off or failing, worth a person's look.
       target, the dispatcher gets a `[work update]` to start legs up to it, naming the rows a worker last handed it, else
       to start a short planning leg. Once per 30 minutes at most, and again within 4 hours only when it lost a leg
       (`WorkItem.fanOut`). An "aim for 6–8" is no standing ask. Tests: `w2956FanOut.test.ts`, and "w2956: the w2895
-      stall" in `orchestrators.test.ts`.
+      stall" in `orchestrators*.test.ts`.
     - **Follow-up requests a worker wrote reach its person's orchestrator, and its DONE waits for them** (w2969, Ben:
       "Also fix the harness for whatever caused the dragon work to not start"). Workers cannot file requests. w2194's
       worker c68864ef wrote five build briefs after Ben's approval and reported at 20:27 UTC on 2026-10-29 "I couldn't
@@ -1161,7 +1186,7 @@ without one means it is off or failing, worth a person's look.
       and the request records `WorkItem.handedUp`. Its DONE is kept but refused while any is unfiled
       (`ledgerRules.ts` `handUpProblem`); the cleanup neither asks "is it done?" nor stalls it. Each request filed with
       `related_ids` naming it counts as one (`countFiledFollowUp`); the last one closes it on that DONE; not wanted, its
-      person closes it by hand. Tests: `w2969HandUp.test.ts`, and "w2969: the w2194 dragon case" in `orchestrators.test.ts`.
+      person closes it by hand. Tests: `w2969HandUp.test.ts`, and "w2969: the w2194 dragon case" in `orchestrators*.test.ts`.
     - **Handed-up briefs are filed in one call, as written** (w5222, lothsahn: "It took you a while to answer a single
       question from me"). Measured on lothsahn's orchestrator on 2026-11-23, 07:08 to 07:11 UTC (`agent_transcript
       timing`): filing 21 follow-ups one `request_work` at a time took 125 s, of which 122 s was the model, in 24 steps that
@@ -1172,14 +1197,19 @@ without one means it is off or failing, worth a person's look.
       call all still apply, and the first refusal stops the rest. It widens nothing: whether to file is the orchestrator's
       call under the same rule as before (its person's words or a standing decision, else ask). The `[follow-ups to file]`
       message names it when the hand-up carries briefs (a report-only hand-up still says request_work) and says to answer
-      a message from the person waiting in that turn first.
+      a message from the person waiting in that turn first. With `drop` it drops them instead (w6581, below).
     - **Handed-up follow-ups never leave a merged request waiting for days** (w4352, lothsahn). On 2026-11-15 about 20
       requests, most of them Ben's, sat 5 h to 8 days with their PRs merged, waiting on an orchestrator: the one reminder
       came at 6 h, and a stalled request was never reminded at all (`followUpStep` skips it). Now the ledger cleanup's
       `Orchestrators.handUpStep` (each full pass, open or stalled, with no busy worker on it) sends `[follow-ups to file]`
       again once 2 h after the hand-up (`HAND_UP_RESEND_MS`), saying what happens at 12 h. Until then the request's live
-      state (`handUpLive` in `shared/workState.ts`) is Waiting on input on "<Name>'s orchestrator" with `backlog` set, and
-      the Waiting tab lists it under "Orchestrators' backlog", not as a wait on a person.
+      state (`handUpLive` in `shared/workState.ts`) is Working on "<Name>'s orchestrator" (`orchestrator` and `backlog`
+      set; w6581): the orchestrator has it, so it is on nobody's Waiting on input tab. Until w6581 it read Waiting on
+      input, and lothsahn asked why w6534's row did when "it's yours". A request the dispatcher Blocked on a gate (another
+      request, a pull request, CI, a deploy) stays **Blocked** on that gate while its follow-ups wait to be filed, and the
+      Blocked line adds "meanwhile N follow-up requests ... <Name>'s orchestrator has them to file or drop" (w7751,
+      lothsahn: "Why do a bunch of blocked tasks show under the working category?"; w7744 read "Working on lothsahn's
+      orchestrator" while its worker sat stopped on CI for ff-factory PR #1861). The 12 h card below still wins over a gate.
     - **A hand-up never files itself: after 12 h it is its person's card** (w5577, rogue-worker audit w5451 item 19;
       lothsahn: "File it: after 12 h an unfiled hand-up becomes a card for me, never files itself"). From w4352 until
       w5577, FF Factory filed a hand-up left unfiled 12 h by itself (`autoFileHandUps`), so a hijacked or careless worker
@@ -1192,9 +1222,56 @@ without one means it is off or failing, worth a person's look.
       back as the repeat it is, never twice (a report-only hand-up becomes one request pointing at the report);
       **Drop them**, or a typed reason (`POST /api/work/<id>/handups/drop`, `dropHandUps`), sets `handedUp.dropped`. Either
       way nothing is pending after it and the request closes on its kept DONE (`recheckDone`). Only the person it was
-      handed up to (`handedUp.to`) may click; their orchestrator can still file them (`file_follow_ups`) or close the
-      request meanwhile. Records with `handedUp.autoFiled` from before w5577 still read as settled. Tests: "w5577: unfiled
-      handed-up follow-ups ..." in `orchestrators.test.ts`, and the w5577 and w4352 tests in `w2969HandUp.test.ts`.
+      handed up to (`handedUp.to`) may click; their orchestrator can still file or drop them (`file_follow_ups`) or close
+      the request meanwhile. Records with `handedUp.autoFiled` from before w5577 still read as settled. Tests: "w5577:
+      unfiled handed-up follow-ups ..." in `orchestrators*.test.ts`, and the w5577 and w4352 tests in `w2969HandUp.test.ts`.
+    - **The orchestrator drops a hand-up its person decided, or one that is outdated** (w6581, lothsahn). Until w6581 the
+      orchestrator could only file them: w6534's `--waive-tests` hand-up, which lothsahn had already decided ("Keep it as
+      it is for master/development"), and others on w5599 and w5562 the same day sat unfiled and would have become
+      lothsahn's card at 12 h. `file_follow_ups` with `drop: true` and a `reason` (the person's words, quoted, or the fact
+      that made them outdated; refused without one) files nothing (`Orchestrators.dropFollowUps`). With no `items`, or
+      every item still open, it sets `handedUp.dropped` (by "<Name>'s orchestrator", the reason as its note) like the
+      card's Drop; with some items it adds them to `handedUp.droppedItems` and the rest stay to file, and a later
+      `file_follow_ups` skips a dropped item. The request's log quotes the reason. Once nothing is pending the card, if it
+      had one, is gone (`handUpCardOf`) and the request closes on its kept DONE (`recheckDone`). Only the orchestrator of
+      the person it was handed up to may drop. The `[follow-ups to file]` message says when to drop. Tests: "w6581: ..."
+      in `orchestratorsAsks.test.ts` and `w2969HandUp.test.ts`.
+    - **A wait on a request already closed resumes its worker at once (w7433).** w5616's worker 2e0b7acb handed up a
+      review at 09:20 UTC on 2026-12-01 (filed as w7406), w7406 closed as done at 09:30, and at 09:34 the worker ended
+      its turn "blocked on the follow-up I handed up", saying the review "isn't in the ledger yet". The wait matched only
+      a follow-up still open (`handUpWaitRef`), and a gate on a closed request is never recorded (w2446), so nothing woke
+      it for 2 h. Now a stopped worker's report that waits on a request already closed (named, or the hand-up when every
+      follow-up filed for it is closed and none is left to file: `handUpClosedRef`) resumes that worker within a minute
+      with a `[wait over]` note and the request's outcome (`Orchestrators.resumeClosedWait`), once per worker and request
+      (`WorkItem.closedWaitsTold`), so a report that quotes the same closed id again resumes nobody; not when the line also
+      waits on a deploy or the disk. `blocked_on` and `decide_work` block on a closed request are refused with its outcome
+      (`closedOutcome`), and a wait on a report (`reports`, `on: "report"`) whose `For <id>:` line came in after the
+      waiter's worker last stopped (or after its last gate went) is refused with that report (`reportedAlready`): a gate
+      counts only reports after it is set. `read_work` names the follow-ups a request handed up, each with its id and
+      state ("Handed-up follow-ups: filed w7406 [done] …"), and the worker may read them. Tests: `w7433ClosedWait.test.ts`.
+    - **Declined work is kept, and a filing of it again is held (w7316).** lothsahn decided on 2026-11-30 (about 17:15
+      UTC) not to file w6780's leftover follow-up ("move one big flying station's buildings in parallel"); w6780 was
+      closed, so nothing recorded it, and seven hours later the same idea was filed as w7302, the overlap check naming
+      w6780 only as "related" (lothsahn: "I thought we decided not to do w7302. Doesn't that add a lot of complexity?").
+      Every decline is now a short entry of its own in `data/declines.json` (`server/declines.ts`, `Store.declines`): what
+      was declined (a follow-up's or a request's title, or a summary), the request it came from, the person's words, who
+      and when; kept 180 days, the newest 500. It stands apart from the request, which may be closed or pruned. Entries come
+      from a `file_follow_ups` drop (one per dropped item, the reason as the words), the hand-up card's Drop, an
+      `update_work` close `cancelled` with a note, a declined intake request with a note, and `record_decline` (personal
+      orchestrators, group `ledger`): the orchestrator records a decline it heard in chat or in an `ask_person` answer
+      ("don't do X") with `what` (as a title would say it), `request` (open or closed) and `words` (the person's, quoted);
+      with no arguments it lists the person's declines. `request_work` matches the new title against the filing person's
+      declines (`declineMatches`): at least three of the declined title's content stems (two passes of `stem`, so
+      "buildings" meets "building") in the new title, 60 % of them, and a quarter of the new title's stems unless
+      `related_ids` names the decline's source request. A brief's words never count: a false hold blocks real work.
+      A match is refused, not filed: "HELD, not filed (w7316): Lothsahn declined "…" (from w6780) on 2026-11-30:
+      "<words>". File it only if Lothsahn's own words in this turn ask for it: call request_work again with
+      override_decline quoting them." With `override_decline` it is filed, the words kept on the request
+      (`declineOverride`) and in its log. Another person's matching decline does not hold it; the reply names it. The
+      matches are kept on the request (`declined`) and the dispatcher's `[work request]` notice shows them ("DECIDED
+      AGAINST EARLIER", with the override's words or "Ask its person before starting it"); a worker's `read_work` of a
+      request shows "Decided against earlier" with every matching decline but its own cancel. Tests:
+      `w7316Declines.test.ts`.
 - **If the blocker fails, it is flagged.** What it waited on stalled, or did not clear in its time: the request stalls
   (`stalled.kind` `blocked`) with the reason, for its people to close or reopen. What it waited on was declined or
   cancelled without delivering: a person must decide now, so it becomes a question to its requester (Waiting on input).
@@ -1243,7 +1320,8 @@ without one means it is off or failing, worth a person's look.
      worker's check-in and tells it to end its turn. The dispatcher's `decide_work block` is the other way in. The backstop
      for a lost call is the report's `still open:` line (`BlockerWatch.recordReportedWaits`): a stopped worker's line that
      waits on an open request (w2422, `requestWaitOf`), on FF Factory, which only a portal deploy brings (w2457,
-     `portalWaitIn`), on another worker of the request (w2476, `siblingWaitOf`), or on low disk (w3338, `diskWaitIn`:
+     `portalWaitIn`: the wait must say a deploy or an update, or wait on FF Factory or the portal itself; the repo's
+     name or one of its PRs alone is none, w5827), on another worker of the request (w2476, `siblingWaitOf`), or on low disk (w3338, `diskWaitIn`:
      "paused for low disk", never for a clean-up request, `WorkItem.diskCleanup`) becomes that worker's own gate, marked
      `reported` (the report it was read from). **Disk gates** (w3338, kind `disk`, ref the worker's machine; also
      `blocked_on` with `disk: true`, which the `[disk critical]` notice now asks for) show "Blocked on disk space on
@@ -1286,6 +1364,26 @@ without one means it is off or failing, worth a person's look.
      and Actions runs per commit (`ghChecks` with `head`, `runsState` drops runs whose `head_sha` is another commit), and a
      reading of another commit (GitHub or the cached health read not caught up with the push) holds the gate. The
      10-minute "no CI run" clear counts from the wait while the pull request still reads another head.
+     **During a GitHub incident the "no CI run" clear holds** (w7760): before it would wake the worker, the watch reads
+     GitHub's status page (`server/githubStatus.ts`, Statuspage's `api/v2/incidents/unresolved.json`, chosen over
+     `components.json` because it names the incident and its link; cached a minute, 5 s timeout, async fetch). While an
+     incident on the Actions or Webhooks component is open, the gate stays Blocked, the request's log says once
+     `waiting on GitHub incident "<incident name>" (<link>): no CI run for PR #N's head … yet …`, and the CI reads of that head back off (2, 4, 8, then every
+     10 minutes, `INCIDENT_READ_MAX_MS`). A run that appears ends the hold and the gate waits on that run as ever; with
+     still no run, the log says when the portal saw the incident end and the worker is woken 10 minutes after that. The
+     hold never outlasts the ci gate's own 6-hour limit from the push. With no such incident, and when the status page
+     cannot be read or answers in another shape (fail open; the last good answer serves up to 5 minutes, so one failed read
+     does not wake every held worker at once), the clear comes at 10 minutes as before. The 2026-12-02 "Incident with Webhooks and Actions" (from 16:26Z) woke the workers on ffu#1534,
+     ff-factory#1852, ff-factory#1864 and FinalFactory#4593 every 10 minutes before this.
+     **A run started by hand at the head counts as its CI** (w7760): when the pull request's checks list nothing, every
+     Actions run at the head commit is read, any event (a `workflow_dispatch` run included), from the `head_sha` search,
+     else the newest 100 runs unfiltered, else the commit's check suites (w6158): one unfinished holds the gate as running
+     (w3527), and all finished end it as CI's own finish, red or passed (`queuedRunsOr`), but never as green: the pull
+     request's own workflows (a path-filtered one such as `vm-scripts.yml`) may not have run, so merge on green (w2045)
+     does not merge on it and the worker decides. Before, finished runs left "no
+     checks yet": during that incident ff-factory#1859's run 46934279952 (at 33ac05d) and #1867's run 46934122636 (at
+     9a7a677), both started by hand and both green, were in no pull request's checks and missing from the `head_sha`
+     search, and each woke its worker to push again 10 minutes later.
   5. **Waiting on a deploy frees the sandbox and wakes the worker** (w890, lothsahn: "We should not wait for a worker waiting
      for a deploy ... once the deploy has happened, the worker can get rescheduled by the dispatcher"). `blocked_on` also
      takes `deploys` (`"portal"`, or a machine id for its daemon update): a `deploy` gate, cleared when a different commit
@@ -1693,7 +1791,7 @@ finished without being able to read their briefs) they can **read** the entries 
 
 | call | answers | who may |
 |---|---|---|
-| `read_work {}` | the worker's own requests, the ones they name and the ones they wait or waited on, one entry each | every worker |
+| `read_work {}` | the worker's own requests, the ones they name, the follow-ups they handed up (w7433) and the ones they wait or waited on, one entry each | every worker |
 | `read_work {id}` | one request in full: status and live state, its people, source, workers, PRs (with merge commits), related ids, a hand-off's last report in full (w3105, `WorkItem.handoff`, right after the published files), brief, constraints, notes, latest report, DONE reports, the last 60 log lines | own, named and awaited requests, any status; with the grant, any open or stalled one too. The files its workers published (publish_attachment) lead the entry (w2417) |
 | `read_work {all: true, status?, state?, person?, offset?, limit?}` | the open and stalled requests (status `open`, `stalled` or `open_and_stalled`, the default), narrowed to live states (as `list_work`'s `state`) and a person, one entry each: the start of its brief (1,200 characters), its latest report (400) and its last 5 log lines | only with the grant |
 
@@ -1738,7 +1836,7 @@ Discord bug or request thread, FFBox work that read players' words), whatever th
 people's sessions, unreleased work, team discussion, a secret `redactSecrets` does not recognise), and it can post out:
 as Max in its thread, in a public PR. That is the combination a prompt injection needs to exfiltrate, so the tools stay
 closed to it, and its brief and the refusal say why. A trusted intake source (a nightly run, a release, a master batch:
-`untrusted: false`) is no bar. Tested in `server/orchestrators.test.ts` ("w4528").
+`untrusted: false`) is no bar. Tested in `server/orchestrators*.test.ts` ("w4528").
 
 **Turn timing** (w5222, lothsahn: "Are the tool calls slow or your model calls slow?"). A worker's `agent_transcript`
 takes `since` and `until` (ISO times with a zone, at most 24 h apart) to read a window instead of the last events, each
@@ -2472,7 +2570,7 @@ On a phone under 520 px wide the box takes the whole width, with the mic and Sen
   lay over the message box on a phone, w1831's first critic).
 - A message cleared or answered meanwhile (another tab, the phone) is refused with 409, and nothing is sent.
 
-Tests: `server/orchestrators.test.ts` ("reply from the bubble"), `server/replies.test.ts`, `e2e/orchestrators.spec.ts`
+Tests: `server/orchestrators*.test.ts` ("reply from the bubble"), `server/replies.test.ts`, `e2e/orchestrators.spec.ts`
 (dictated reply, Enter, the 375 and 390 px phone widths).
 
 ### A reply shows the message it answers (w2758)
@@ -2510,7 +2608,7 @@ orchestrator reads.
 - **The tool belt has a character budget** (the "w1158: what a coordinator carries" test): message_person's
   description stays short, and the guidance on answering lives in the `[person message]` footer and the brief.
 
-Tests: `server/orchestrators.test.ts` ("message_person (w2758)", "personMessage and splitAnswered (w2758)", "reply
+Tests: `server/orchestrators*.test.ts` ("message_person (w2758)", "personMessage and splitAnswered (w2758)", "reply
 from the bubble"), `e2e/orchestrators.spec.ts` ("w2758: a reply to your message shows it quoted").
 
 ### Your orchestrator's `[for you]` messages (w3253)
@@ -2539,6 +2637,49 @@ clear?"
 - **ask_person cards are not listed twice**: they stay on the Waiting on input tab (w1868), and the bubble's foot links
   there when the chat has open questions.
 - Each person's list is their own chat's, so Ben's and lothsahn's are separate.
+
+### Quiet chat: routine harness turns hidden (w7859)
+
+lothsahn, 2026-12-03: "You provide status updates on all jobs. I don't really need all of these. I really only care when you
+have a question for me or when you answer a question of mine. Is there some way to silence a lot of this noise without
+breaking the site?", and: "Make that setting a toggle in case I want to debug, but leave it to hide the noise by default."
+
+- **The setting**: `orchestrator.quietChat`, per person (`{ "lothsahn": true }`; set_app_config, from Ben's or Lothsahn's own orchestrator in
+  a turn they started, or the dispatcher through a request; not owner-only), off for anyone not named. Each write is merged into the map in effect, so setting one person's keeps
+  everyone else's; `{ "lothsahn": null }` drops that person (a plain `null` still clears the whole map). A person whose
+  setting changed gets a `[settings] Quiet chat is now on/off` line in their orchestrator at once (none is made for it; a
+  stopped one wakes for that one turn), since the brief line below is built only when an orchestrator starts. It is read live: the page state carries
+  `config.quietChat` for the signed-in person (`server/index.ts` appStateIn), so a page shows the change at its next load.
+- **What it hides**: in that person's own chat only, a turn no person started that has nothing for them
+  (`quietSeqs`, `shared/quietTurns.ts`). Each message in is a turn of its own, closed by the result that answers it (the
+  result's `answers` uuids: a message queued while a turn ran gets a result of its own, w2007; a result without `answers`
+  closes them all, as one). Where the record is not clean it fails open: a turn left with no result (a restart or a stop
+  cut it off) shows with the stretch that follows it, and a result naming no open turn hides nothing. A turn is hidden, whole (the harness line, the tool calls, the reply), unless it
+  holds any of:
+  - a message of a person (theirs, or one that came in mid-turn), or a reaction of theirs;
+  - a harness line that needs them (`parseNotice(...).attention`: `[needs you]`, a `[person message]`, a worker's
+    permission wait, a dispatcher's question, a blocked editor, a standing agent's delegation), a `[heartbeat]`, a
+    `[from another owner]` or `[from another person]` note, the `[app restarted]` line that picks their cut-off turn
+    up again, or a `[dispatch]` that says stalled, may wait forever or hands them a request;
+  - an ask_person call, a permission wait, an error or a failed turn;
+  - a reply that says anything: only an empty reply, marks and punctuation ("-", "—", "…") or a bare "ok", "noted",
+    "ack", "nothing for you here" or "no action needed" counts as nothing (`isTrivialReply`). A `[for you]`
+    message is never trivial.
+  A turn still running is judged on what it holds so far, so it appears the moment it says something.
+- **No quiet mark** (the design question in w7859): the empty or "-" reply is the mark. An explicit mark (a tool or a tag
+  the orchestrator sets) would hide whatever it was set on, so one slip hides a turn that does say something; the rule here
+  fails open, since any word, question or card shows the turn. The person's brief gets one line while the setting is on
+  (`personalBrief`, "quiet chat on (w7859)"): reply "-" to a routine harness turn with nothing they need, and put what
+  they must see in words, a `[for you]` message or ask_person. Nothing else the orchestrator does changes: it runs every
+  harness turn and manages work as before.
+- **Nothing is lost**: only the page leaves the turns out (`Transcript`'s `hideRoutine`). The transcript, the logs,
+  search_transcripts, agent_transcript and the cost records keep every turn.
+- **The toggle**: with quiet chat on, the chat's menu (Conversation options) has "Show routine turns", which brings the
+  hidden turns back in this tab (kept across a reload for up to 6 hours, `useKeptState`), for debugging. A search hit or
+  a quote that points into a hidden turn shows them all again until the box is flipped. A routine reply still streaming
+  ("-") is not drawn. Someone else's chat, read only, always shows every turn.
+- **Not changed**: the turn-end push and in-page notice (`server/notify.ts`) still fire for a hidden turn (a follow-up
+  of w7859 may quiet them too).
 
 ## Evidence and labels
 
@@ -2829,7 +2970,7 @@ backups (`orchestrator-memory.backup/`) and its git folder.
   (`uploads/`, `voice-debug/`, `tools/`) are closed anyway.
 - **No write path.** Orchestrators have no shell (`tools: Read, Glob, Grep, Write, Edit`, `orchestratorOptions`), and
   `memoryGuard` refuses `Write` and `Edit` outside the orchestrator's own memory folder and every other write tool.
-  Tests: `server/secretGuard.test.ts` (w650), `server/orchestrators.test.ts` (w650, end to end).
+  Tests: `server/secretGuard.test.ts` (w650), `server/orchestrators*.test.ts` (w650, end to end).
 
 ### What Lothsahn's and Ben's orchestrators read in config.json (w1078)
 
@@ -3047,7 +3188,7 @@ but the question it labelled ("brighten the lamps after w478?") was kept.
 | `[ledger]` | the dispatcher: after a restart or a fresh conversation, the requests still waiting (what it had not answered died with its process); and when requests are queued and a worker ends a turn, after 30 s of quiet, at least 2 minutes apart and at most 20 an hour (a wake that comes too soon waits) |
 | a failed worker of an open request | the dispatcher, as a `[work update]` |
 | a worker's still-open line handing the dispatcher legs to start ("the dispatcher starts the ten rows above"), with its report; a request running fewer legs than its people's standing "keep N running" (w2956) | the dispatcher, as a `[work update]` |
-| `[follow-ups to file]`: a worker's `hand_up_requests`, or a report saying it could not file the follow-up requests it wrote (w2969) | the orchestrator of the request's requester, once per hand-up, and once more 2 h after it while they are unfiled (w4352) |
+| `[follow-ups to file]`: a worker's `hand_up_requests`, or a report saying it could not file the follow-up requests it wrote (w2969) | the orchestrator of the request's requester, once per hand-up, and once more 2 h after it while they are unfiled (w4352); it files them, or drops them with a reason (`file_follow_ups` drop, w6581) |
 | `[standing agent]`, `[auto-delegation]` | the orchestrator of the agent's owner (the system payer when it has none): a request waiting for a click, or one its auto-approve rules filed (w527) |
 | `[unity blocked]` | the dispatcher, and the people whose workers are in that sandbox |
 | `[app restarted]`, `[machines]`, `[unity]`, `[host]`, the orchestrator inbox | the dispatcher. A person's orchestrator cut off mid-turn by a restart is told to pick its turn up again |
@@ -3138,7 +3279,7 @@ page clears. Never answer it for them. …
   …`. An orchestrator's `ask_person`, and the dispatcher's `decide_work ask`, that repeat a question of a `[needs you]` the
   person already answered (`asksSame`: the same words, or two of the same answers) are refused once with the person's words
   (`Orchestrators.repeatRefusal`); the same call again goes through, for a new question that only looks the same. Tests:
-  `server/orchestrators.test.ts` ("w1812"), `server/workState.test.ts` ("w1812").
+  `server/orchestrators*.test.ts` ("w1812"), `server/workState.test.ts` ("w1812").
 - **A new question an earlier decision settles is held** (w2085; Ben, 2026-10-24: "i already answered this. you keep asking
   me questions i already answered"). The w1812 check holds the SAME question; on w1958 Ben decided the low-ore wording at
   04:59 and a fresh session asked at 16:32 whether game PR #2395, which only added it, could merge as it looked. Pure parts
@@ -3155,7 +3296,7 @@ page clears. Never answer it for them. …
     `decided_override` (what the note leaves open) lets it through, logged. A diff that cannot be read refuses nothing.
   - **The fresh session after a merge** (w2043) is told its people's notes (they come whole with the request as filed) are
     decisions, and gets theirs on its related requests.
-  Tests: `server/priorDecisions.test.ts`, `server/orchestrators.test.ts` and `server/freshAfterMerge.test.ts` ("w2085"),
+  Tests: `server/priorDecisions.test.ts`, `server/orchestrators*.test.ts` and `server/freshAfterMerge.test.ts` ("w2085"),
   with w1958's replay against PR #2395's diff (`server/fixtures/w2085-pr2395.diff`).
 - **A question the person's own notes may settle is refused once** (w2756; Ben, 2026-11-01: "didnt i already talk to you
   about this above?"). On w2651 Ben's 20:51 note said the right rail, behind its toggle, the hover card left of the rail
@@ -3170,7 +3311,7 @@ page clears. Never answer it for them. …
   `ask_person` refuses the same way for a request it names (`request` or a wNNN in the words); `notes_leave_open`
   lets it through, logged. What a note leaves open in other words (w2651's "keep the Deck rail wide", against a brief's
   goal) is not caught: that stays the asker's to read. Tests: `server/priorDecisions.test.ts` and
-  `server/orchestrators.test.ts` ("w2756"), with w2651's 04:57 questions and Ben's 20:51 note
+  `server/orchestrators*.test.ts` ("w2756"), with w2651's 04:57 questions and Ben's 20:51 note
   (`server/priorDecisions.fixtures.ts`).
 - **The digest.** 3 minutes after the portal starts (`NEEDS_YOU_DIGEST_MS`, once the machines' workers have reported in),
   every wait on a person the ledger shows whose key was never sent goes as one `[needs you] digest` per person, and is
@@ -3222,7 +3363,8 @@ What his card showed (w1588, before): the dispatcher's restatement, the worker's
 orchestrator's `ask_person`):
 
 - **One question per decision**, in a plain sentence a person understands without opening anything. Several decisions are
-  several questions; the card asks them one at a time.
+  several questions; each is a card of its own with its own buttons (w6925), its answer recorded with
+  update_work answers_question <n>, and the wait clears when the last is answered.
 - **2 to 4 answers**, each a full sentence in the person's voice ("Put it in, without the newest step"), the one you recommend
   marked `recommended` (shown first, marked). An action is a question too: "Have you rebooted the m3 and logged in?" with
   "Done: the m3 is back" / "Not today".
@@ -3257,7 +3399,7 @@ permission cards stay on the card (they are the answer).
 - **A click answers exactly as typed words do** (`answerMessage`): the label (several questions: each question with its answer,
   numbered) goes to the person's own orchestrator as "Answer on wNNN (title). It asked: … Please put this on wNNN as my answer
   (update_work note).", which records it in their turn, and `answerNeedsYou` resumes the waiting worker. Tests:
-  `server/questionCard.test.ts`, `server/orchestrators.test.ts` ("w1597"), `e2e/intake.spec.ts` (a click and the same words
+  `server/questionCard.test.ts`, `server/orchestrators*.test.ts` ("w1597"), `e2e/intake.spec.ts` (a click and the same words
   typed send the same message).
 
 ### What a waiting card says: six parts (w1868, w1871)
@@ -3340,10 +3482,10 @@ quote still shows above the bubble, and the remote session's recap (`server/remo
 The typed routes pass their text: the page, FFBox operator words, the remote Claude Code key, `askOrchestrator`. This covers the
 answer that leads to no filing. (2) `request_work` and `update_work` in a turn the person started end their result with the
 open questions asked before that message that are still open (`Orchestrators.withOpenCards`), once per turn. The brief says the
-same. Tests: `orchestrators.test.ts` "w1955" (two).
+same. Tests: `orchestrators*.test.ts` "w1955" (two).
 
 `list_work` shows each waiting request's six parts under its line (`Agents.waitSummaryOf`, `summaryText`). Tests:
-`server/waitSummary.test.ts` (today's cases in `server/fixtures/waitingCards.ts`), `server/orchestrators.test.ts` ("w1868"),
+`server/waitSummary.test.ts` (today's cases in `server/fixtures/waitingCards.ts`), `server/orchestrators*.test.ts` ("w1868"),
 `e2e/waitingCards.spec.ts` (the cards with a still and a playing clip, desktop and narrow; five orchestrator questions, each
 answered by a click; "w2856": the question first and the order, desktop and phone), `server/waitOrder.test.ts`.
 
@@ -3597,21 +3739,46 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   - memory writes (`memoryGuard`, [Memory](#memory));
   - recording and cancelling a conditional decision ([below](#conditional-decisions-w830)).
 - **Relayed text in a person's turn needs their own words** (w5507, lothsahn: "File it: high-risk gates check my own
-  words, relayed text marked"). A message that joins a turn its person opened is not theirs by joining it: the rest
-  of an FFBox hand-over ([ffbox.md](ffbox.md#operators-own-words-w831), relayed right after their own words,
-  `server/devRequests.ts`), a `[worker update]`, `[dispatch]`, `[ledger]` or another person's `message_person`.
-  `SessionHandle.send` (`server/sessions.ts`) sets `turnRelayed` when a non-person message joins a person's turn, and
-  appends `RELAYED_MARK` (`shared/conditional.ts`, "relayed into a turn your person started ...") to it in an
-  orchestrator. In such a turn `Orchestrators.turnOwnWords` passes a gate above only with `words` quoted from the
-  person's own message in this turn (`inPersonWords`, from the turn's opening message on), or their click on a card
+  words, relayed text marked"; narrowed by w5896). A third party's text that joins a turn its person opened is not
+  theirs by joining it: the rest of an FFBox hand-over ([ffbox.md](ffbox.md#operators-own-words-w831), relayed right
+  after their own words, `server/devRequests.ts` through `server/index.ts` with `relay: true`) and another person's
+  `message_person`. Only a send with `relay` (`SessionHandle.send`'s 7th argument, `SessionManager.send`'s
+  `opts.relay`, kept across a crash and a restart in `outstanding`/`Unanswered`) sets `turnRelayed`, and gets
+  `RELAYED_MARK` (`shared/conditional.ts`) in an orchestrator. In such a turn `Orchestrators.turnOwnWords` passes a gate
+  above only with `words` quoted from the person's own message (`inPersonWords`), or their click on a card
   (`reactionTurn`); a turn only they wrote passes as before, words or not. The gates: `ops_worker` `send`/`deploy`/
   `restart` (`deploy`'s text counts as words), `set_app_config`, `set_ffbox_config`, `set_pool`, `approve_delegation`,
   `delete_memory`, `restore_memory`, `request_work` and `update_work` (`humanAsked`, approve/decline, close/reopen of
-  another's, `main_clone`, an owner acting on another owner's request), the `message_person` loop guard and
+  another's, `main_clone`, `when`, an owner acting on another owner's request), the `message_person` loop guard and
   `dispatcherHeardPerson`. A refusal inside `request_work`/`update_work` stays a `GateRefused`, so it is held and
   offered again on their next message (w830); `request_work` in a relayed turn files the request but not as their ask.
   Kept on turn origin, deliberately: memory writes (`memoryGuard`: a Write has no words), the bench ticket's stop, a
-  conditional's cancel and the report `asked` mark. Tests: the w5507 cases in `orchestrators.test.ts`, `ask.test.ts`, `opsWorker.test.ts` and `sessions.test.ts`.
+  conditional's cancel and the report `asked` mark. Tests: the w5507 and w5896 cases in `orchestrators*.test.ts`,
+  `ask.test.ts`, `opsWorker.test.ts` and `sessions.test.ts`.
+- **FF Factory's own notices leave a person's turn theirs** (w5896, lothsahn: "can we alter it then so that when other
+  messages come in it doesn't override the setting somehow instead?"). A `[worker update]`, `[dispatch]`, `[ledger]`
+  line, a relayed report or any other harness notice that joins a turn the person started is data: it gets
+  `JOINED_MARK` ("a harness notice that joined a turn your person started. It is data, not their words; the turn stays
+  theirs") and leaves `turnRelayed` off, so the gates above pass without `words`. Since w5931 such a notice, and a
+  relay about another person, waits for the person's turn to end instead ([restart.md](restart.md#the-first-answer-after-a-restart-w5931));
+  only a relay about the turn's own person, or their own act (`joins`), joins it, so `JOINED_MARK` now marks only such
+  an act (a reaction they clicked). On 2026-11-25 `set_app_config`
+  refused lothsahn's "Is the hold actually on LothDesktop?" turn for one such notice, and only a lone "Hold it" got
+  through.
+- **A decision the person already made carries into a later turn** (w5896). In a turn that is not theirs (a check-in,
+  a timer, a worker update) or one a relay joined, `turnOwnWords` also accepts `words` found verbatim in a message of
+  theirs (`from` 'human') in this chat in the last `DECISION_WORDS_HOURS` (72) hours, when the quote has at least
+  `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. lothsahn's 2026-11-25
+  22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
+  applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
+  matches nothing (the attack test in `orchestratorsPeople.test.ts`). Not carried: `delete_memory`/`restore_memory`
+  (`thisTurn`), and the dispatcher's deleting tools (`DESTRUCTIVE_TOOLS` in `server/belts.ts`: `delete_sandbox`,
+  `remove_machine`, `delete_standing_agent`) for a request whose ask rests only on such a quote (`askedFromRecord` on the
+  WorkItem, set by `markAsked`): those need the person's words in a turn of theirs.
+- **Every refusal says what passes** (w5896). `turnOwnWords` returns a hint that names why the turn is not the
+  person's and exactly what would pass; `Orchestrators.ownWordsNeed` hands it to the gates outside `orchestrators.ts`
+  (`personalSettingProblem`, `set_pool`, `approve_delegation`, the memory tools, and `ops_worker` through
+  `personTurnNeed`), and the dispatcher's `userAskedProblem` names the update_work that passes.
 
 ### A per-turn budget (w2007)
 
@@ -3804,7 +3971,7 @@ that answer then just use it instead of me having to type". It is Claude Code's 
 orchestrator asks every question to its person with **`ask_person`**, one at a time, and the person answers with one click.
 
 - **The tool** (`ask_person`, a person's orchestrator only, loaded in every call: `server/toolManifest.ts`): a `question`
-  (one sentence, its context goes in the message above), 2 to 4 `options`, each a `label` (the complete answer in the person's
+  (one sentence; what it is about goes in `about`, w7369), 2 to 4 `options`, each a `label` (the complete answer in the person's
   voice, "Close w983 as handled", at most 90 characters) and a one-line `description`, and at most one marked `recommended`.
   A label over 90 is not refused (w1869): `checkAsk` cuts it at a word with "…", puts its full text in front of that option's
   description and the answer carries a WARNING. `shared/ask.ts` `checkAsk` refuses anything else (two picks, a duplicate
@@ -3812,6 +3979,18 @@ orchestrator asks every question to its person with **`ask_person`**, one at a t
   writes its message, calls the tool and stops. The call stays in the transcript as a `tool_use`, and the page draws that event
   as the question (`web/src/components/AskCard.tsx`): the question, one button per option (the recommended one first, an amber
   "Recommended" chip) and a last, dashed "Chat more about this". It reuses what the chat has: the reply bar and `startReply` of w866 for "Chat more", the reply quote line for the answer, the `.chip` and the colour tokens (the same borders, accent and green as the rest of the page). The Intake tab's Approve and Decline (`DispatcherPanel.tsx`) are one-line `.btn` buttons in a table row, with no component to lift out, so the option buttons (`.ask-opt`) are two-line cards of the same radius and tokens.
+- **A card stands on its own** (w7369). lothsahn, 2026-12-01: "What is this question about?" and "The cards you show me
+  often do not have good context and I don't know what they're about", on a card that named "w7355: PR #1785 review" and
+  nothing else. A card is read on the Waiting tab or a phone long after the message above it, so the context goes in the
+  card: `ask_person` and a worker's `waiting_on_person` take `about`, what the request is and why it asks now in plain words,
+  shown right under the question and above the answers (`AskCard`'s `ask-about`; `QuestionCard`'s subject line on the
+  Waiting tab), and each option's `description` says what happens if it is picked. `shared/cardContext.ts` refuses a call
+  whose `about` is missing, has fewer than 8 plain words once ids, pull request numbers, commits, paths and code are set
+  aside, or only repeats the request's title, and an option whose description has fewer than 3 plain words; the refusal says
+  what to add and nothing is shown. A machine cannot tell whether plain words are jargon to the person (w7355's "read-log
+  allowlist" was), so the evidence-gate checklist for cards (ff-agents) carries the rest. A wait recorded without a good
+  `about` (from before, or the dispatcher's own) shows the request's own first sentence instead (`whatOf`), and its
+  [needs you] asks the orchestrator to say what the request does before it asks.
 - **Stills and clips in the card** (w1419). Ben, 2026-10-16: "I need to see screenshots of what you're talking about", then
   "i dont see any previews". Since w1397 a look to OK or a placement to pick is asked with `ask_person`, and the card printed
   its question and descriptions as plain text: an `![Option A at 1280](</srv/fff/review/…png>)` in an option showed as those
@@ -3904,9 +4083,18 @@ orchestrator asks every question to its person with **`ask_person`**, one at a t
   line shows the question alone (`questionOf`), not the options.
 - **Typing still works** as ever: a message of theirs is read by the orchestrator whether or not buttons were shown.
 - **With the rest.** A reaction (w1039) still answers a yes-or-no proposal; `ask_person` is for choosing, and the brief says
-  to propose one action per sentence when a 👍 should do. A `[needs you]` (w1378) is asked with `ask_person` too: the worker's
-  own options, or the orchestrator's, as the buttons with its recommendation first, and the answer (the clicked label or the
-  typed words) is the `update_work` note as before. One question at a time: with two, ask the one that unblocks the other.
+  to propose one action per sentence when a 👍 should do. A `[needs you]` (w1378) that lists its answers is already a card with
+  them as buttons on the person's Waiting tab, so the orchestrator does not ask it again (w6813: its reworded `ask_person`
+  copies were second cards of the same question, w6778's #152099 and w6792's #152081; `cardCopyRefusal` refuses one once,
+  while the request is not blocked). One with no answers listed, or on a blocked request, is asked with `ask_person`: the
+  worker's options, or the orchestrator's, as the buttons with its recommendation first. The answer (the clicked label or the
+  typed words) is the `update_work` note as before, and it closes every open card that asks what the `[needs you]` asked,
+  whatever request the card names (`closeAsksAnsweredBy`, w6813). A reply to a card that only asks back (ends in a question
+  mark, quotes none of its answers: `onlyAsksBack`) leaves the card open (w6813: lothsahn's "What do you mean? …" closed
+  #152055 and "Can check run on any other machines?" closed #150635, and neither was asked again). Every open card shows,
+  whatever its request's state: a stalled or closed request's card says so (`orchestratorAsks`, w6813: six cards about
+  stalled, done and blocked requests were open in the store and on no tab). One question at a time: with two, ask the one
+  that unblocks the other.
 - **Tests:** `server/ask.test.ts` (the question's shape; a click is the person's message, attributed to them, in their own
   turn, and approves what they clicked; the lock after one choice; "chat more" sends nothing and settles nothing; the brief),
   `e2e/ask.spec.ts` (desktop and iPhone-sized: the card, the click and its lock over a reload, "chat more", the API's refusals).
@@ -3946,6 +4134,20 @@ alone (`personMessageView`, w3297). The orchestrator prompt's "How to work" says
 - The Dispatcher page has two tabs. Requests lists everyone's open requests, questions first, with the stalled and the closed ones behind
   links; a row opens to its brief, workers, pull requests, overlaps and log. Conversation is the dispatcher's log, read only. Where the
   composer would be, a line says nobody writes to the dispatcher and links "Talk to your orchestrator" (your own chat).
+- The ids an orchestrator names in its replies are links (w6216): a worker's session id (`b6c73b2b`, or the whole id),
+  a sandbox (`beast/agent4`), a machine (`BEAST`) and a request (`w6215`). A click opens its page in the right panel with
+  the chat beside it (a phone opens the page alone; Back returns to the chat). The renderer links them, not the
+  orchestrators, so past messages and every instance link with no brief change; only ids the page knows link, and an
+  8-character prefix two sessions share, an id in code, a link or a path stays text. Matcher: `shared/idLinks.ts`
+  (tests `server/idLinks.test.ts`); rendering: `web/src/components/IdLink.tsx`, switched on by `OrchestratorView.tsx`
+  for the orchestrators' chats only (e2e `e2e/idLinks.spec.ts`).
+- A request's link (`w7814`, here or in a notice) opens the Requests tab scrolled to that request, its row open and
+  highlighted for a moment (w7954); clicked again while the tab is on it, it scrolls and highlights again. When your
+  filters would hide it (a live-state chip it is not in, or a stalled or closed request with that list folded), it is
+  shown anyway above the list, marked "shown from link", for this visit only: your saved filters do not change, and
+  once you leave the tab (another page, another tab) and come back through the sidebar or the Requests tab, the list
+  is as your filters say and the request is gone. Back to the link's own address (`#/dispatcher/w7814`) is the link
+  again. Logic: `shared/ledgerLink.ts` (tests `server/ledgerLink.test.ts`); e2e `e2e/requestLink.spec.ts`.
 - Decisions arrive in your chat as one-line notices ("Merged into w15: “Belts drop items…”") that open the request.
 - A message from another person arrives in your chat as an amber notice, open, with their name and text ("Lothsahn:
   Could you run the firewall script on BEAST?"); Open goes to their chat. Until you open your chat, the sidebar's

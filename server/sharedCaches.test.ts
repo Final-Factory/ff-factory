@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { judgePath } from './cleanupFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
 import { rootEnv } from '../machine/daemon.ts';
 import { MEDIUM_CHILDREN } from '../machine/lowIntegrity.ts';
 import { LOCKED_CHILDREN } from '../machine/writeLock.ts';
@@ -161,7 +161,8 @@ test("w5745: one rule gives a sandbox agent and its editor the workers' uv folde
   for (const v of Object.values(want)) assert.ok(v.startsWith(path.join(r, 'cache') + path.sep) && !v.includes('cache-medium'), v);
   // (b) the editor of a sandbox gets the same, with its game data folder kept
   const ed = sandboxEditorEnv({ ...daemon, [GAME_DATA_VARIABLE]: path.resolve('/data') }, 'slot1', r);
-  assert.deepEqual({ ...ed, [GAME_DATA_VARIABLE]: undefined }, { ...want, [GAME_DATA_VARIABLE]: undefined });
+  assert.deepEqual({ ...ed, [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined }, { ...want, [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined });
+  assert.ok(ed.FF_TEST_HISTORY_DIR?.endsWith(path.join('test-history', 'slot1')), 'w5616: and its own test-history spool folder');
   assert.ok(ed[GAME_DATA_VARIABLE]?.includes('slot1'));
   assert.deepEqual(sandboxEditorEnv(daemon, 'slot1', undefined), {}, 'no root: nothing moves');
   // (a) the Seatbelt fence's env sets no uv folder of its own, so it cannot disagree with sandboxUvEnv
@@ -169,4 +170,60 @@ test("w5745: one rule gives a sandbox agent and its editor the workers' uv folde
   assert.deepEqual(Object.keys(fe).filter((k) => k.startsWith('UV_')), []);
   // (c) uv's managed Pythons are not moved: workers read the person's ones (docs/worker-root.md 2.8)
   assert.equal('UV_PYTHON_INSTALL_DIR' in sandboxUvEnv(daemon, r), false);
+});
+
+test('w7004 step 3b: pinnedUv is the Windows copy only when its stamp is ok, and the daemon-folder copy on Mac and Linux only when both programs are files', () => {
+  const ok = () => ({ ok: true, why: 'stamped' });
+  const whys: string[] = [];
+  const why = (w: string) => void whys.push(w);
+  assert.deepEqual(pinnedUv('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: ok }), { uv: 'V:\\ffw\\tools\\uv\\uv.exe', uvx: 'V:\\ffw\\tools\\uv\\uvx.exe' });
+  assert.equal(pinnedUv('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: () => ({ ok: false, why: 'none there' }), why }), undefined, 'a missing or bad stamp');
+  assert.equal(pinnedUv(undefined, 'V:\\ffw\\daemon', 'win32', { ready: ok, why }), undefined, 'no worker root');
+  assert.deepEqual(whys, ['none there', 'no worker root']);
+  const uvFile = path.join('/ffw/daemon', 'uv-0.13.10', 'uv');
+  const uvxFile = path.join('/ffw/daemon', 'uv-0.13.10', 'uvx');
+  for (const plat of ['darwin', 'linux'] as const) {
+    assert.deepEqual(pinnedUv('/ffw', '/ffw/daemon', plat, { isFile: (p) => p === uvFile || p === uvxFile }), { uv: uvFile, uvx: uvxFile }, plat);
+    assert.equal(pinnedUv('/ffw', '/ffw/daemon', plat, { isFile: (p) => p === uvFile, why }), undefined, `${plat}: no uvx`);
+  }
+  assert.match(whys.at(-1)!, /no file at .*uvx/);
+  assert.equal(pinnedUv('/ffw', '/ffw/daemon', 'freebsd', { isFile: () => true }), undefined);
+  // The real file system: a folder named uv is not the program.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-uv-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'uv-0.13.10', 'uv'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'uv-0.13.10', 'uvx'), 'x');
+    assert.equal(pinnedUv('/ffw', dir, 'linux'), undefined);
+    fs.rmSync(path.join(dir, 'uv-0.13.10', 'uv'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'uv-0.13.10', 'uv'), 'x');
+    assert.deepEqual(pinnedUv('/ffw', dir, 'linux'), { uv: path.join(dir, 'uv-0.13.10', 'uv'), uvx: path.join(dir, 'uv-0.13.10', 'uvx') });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7004 step 4: pinnedGh is the Windows copy only when its stamp is ok, and the daemon-folder gh on Mac and Linux only when it is a file', () => {
+  const ok = () => ({ ok: true, why: 'stamped' });
+  const whys: string[] = [];
+  const why = (w: string) => void whys.push(w);
+  assert.equal(pinnedGh('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: ok }), 'V:\\ffw\\tools\\gh\\bin\\gh.exe');
+  assert.equal(pinnedGh('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: () => ({ ok: false, why: 'none there' }), why }), undefined);
+  assert.equal(pinnedGh(undefined, 'V:\\ffw\\daemon', 'win32', { ready: ok, why }), undefined);
+  assert.deepEqual(whys, ['none there', 'no worker root']);
+  const gh = path.join('/ffw/daemon', 'gh-2.106.0', 'bin', 'gh');
+  for (const platform of ['darwin', 'linux'] as const) {
+    assert.equal(pinnedGh('/ffw', '/ffw/daemon', platform, { isFile: (p) => p === gh }), gh, platform);
+    assert.equal(pinnedGh('/ffw', '/ffw/daemon', platform, { isFile: () => false }), undefined, `${platform}: not placed`);
+  }
+  assert.equal(pinnedGh('/ffw', '/ffw/daemon', 'freebsd', { isFile: () => true }), undefined);
+});
+
+test('w7004 step 4: every gh the daemon picks (agents\' PATH, its login watch, the Low self-test, trustedGh) comes from its one pinned-gh decision', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  assert.ok(src.includes('useDaemonGh(found);'), 'trustedGh gets the decision');
+  assert.ok(src.includes("probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o)"), 'the gh login watch');
+  assert.ok(src.includes("const where = pinned ? undefined : await exec('where.exe', ['gh']"), 'the Low self-test');
+  assert.ok(src.includes('uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()]'), "agents' PATH");
+  // w7183: the pinned Rust's bin is on it from the same decision the baseline probes, and named for ffu-slot.
+  assert.ok(src.includes('const rust = this.pinnedRustDecision();') && src.includes('if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;'), 'FF_PINNED_RUST_BIN');
 });

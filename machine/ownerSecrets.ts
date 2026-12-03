@@ -11,10 +11,12 @@
  * with `gh auth token` and gives it to that run as GH_TOKEN, as a vault token is given. So the files stay denied to every
  * fenced run, and the login reaches only the runs that have no token of their own (docs/worker-fence.md, "Owner secrets").
  */
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { trustedGh } from './evidenceGate.ts';
+import { run } from '../server/proc.ts';
+import { NO_READ_UP, type LabelTarget } from './lowIntegrity.ts';
 
 export type OwnerSecretKind = 'gh' | 'ssh' | 'browser' | 'keychain' | 'credentials';
 
@@ -113,22 +115,24 @@ export const KEYCHAIN_MACH_SERVICES = ['com.apple.authd', 'com.apple.SecuritySer
 /**
  * The owner-secret paths a fenced run may not read, for this run. The gh login's folder is left out only for a run that
  * has no GitHub token at all (no vault token and the daemon read no machine token): that run still reads the login
- * itself, as before (w5548 "Keep it only for the runs that have no vault token"). Windows gets none: every path is on the
+ * itself, as before (w5548 "Keep it only for the runs that have no vault token"). With them, ownerReadMore's paths
+ * (w5749's enforce PR). Windows gets none: every path is on the
  * system drive, where the fence writes no label (w5548 "Never touch C: on Windows"; handed up, docs/worker-fence.md).
  */
 export function ownerReadDenied(o: { platform: NodeJS.Platform; home: string; env: NodeJS.ProcessEnv; hasToken: boolean }): string[] {
   if (o.platform === 'win32') return [];
-  return ownerSecretPaths(o)
+  const main = ownerSecretPaths(o)
     .filter((s) => o.hasToken || s.kind !== 'gh')
     .map((s) => realOr(s.path));
+  return [...new Set([...main, ...ownerReadMore(o)])];
 }
 
 /**
- * w5749 (from w5733's review of #1232): owner secrets the fence leaves open on macOS and Linux, in their WARN stage
- * (lothsahn's lockout rule: warn-only first, enforce in a separate PR). They are not in ownerReadDenied yet: the daemon
- * only says, with the read fence's probe, which of them exist on the machine and that `on` would close them once the
- * enforce PR lands. Each can stop a tool a worker runs (uv and curl read ~/.netrc; git's `store` helper reads
- * ~/.git-credentials), which is what the warn stage is for.
+ * w5749 (from w5733's review of #1232): owner secrets beyond ownerSecretPaths, closed with them on macOS and Linux
+ * (ownerReadDenied). They had a warn stage first (#1248, lothsahn's lockout rule: warn-only first, enforce in a separate
+ * PR); now they are in the owner rules, so `warn` lists them in sayOwnerRules' line before any machine runs `on`. Each can
+ * stop a tool a worker runs under `on` (uv and curl read ~/.netrc; git's `store` helper reads ~/.git-credentials), which
+ * the per-machine warn verdicts before `on` are for.
  * - git and curl's stored passwords: `~/.netrc`, `~/.git-credentials` and git's XDG `git/credentials` (git-credential-store(1)).
  * - gh's other config folders: gh reads only one (ghConfigFolder), but a login left in another (`~/.config/gh` when the
  *   daemon has GH_CONFIG_DIR or XDG_CONFIG_HOME set elsewhere) is one `GH_CONFIG_DIR=` away for a worker.
@@ -137,7 +141,7 @@ export function ownerReadDenied(o: { platform: NodeJS.Platform; home: string; en
  * Windows: none. Every such path is in the owner's profile on the system drive, which the fence never labels (handed up to
  * lothsahn as a decision, docs/worker-fence.md "Owner secrets").
  */
-export function ownerSecretPathsWarn(o: { platform: NodeJS.Platform; home: string; env: NodeJS.ProcessEnv }): OwnerSecret[] {
+export function ownerSecretPathsMore(o: { platform: NodeJS.Platform; home: string; env: NodeJS.ProcessEnv }): OwnerSecret[] {
   const { platform, home, env } = o;
   if (platform === 'win32') return [];
   const p = path.posix;
@@ -165,38 +169,18 @@ export function ownerSecretPathsWarn(o: { platform: NodeJS.Platform; home: strin
 }
 
 /**
- * The warn-stage paths of a run, as ownerReadDenied would give them once enforced: gh's other folders stay open to a run
- * with no GitHub token at all, as the gh folder does.
+ * ownerSecretPathsMore's paths for a run, as ownerReadDenied closes them: gh's other folders stay open to a run with no
+ * GitHub token at all, as the gh folder does.
  */
-export function ownerReadWarn(o: { platform: NodeJS.Platform; home: string; env: NodeJS.ProcessEnv; hasToken: boolean }): string[] {
+export function ownerReadMore(o: { platform: NodeJS.Platform; home: string; env: NodeJS.ProcessEnv; hasToken: boolean }): string[] {
   // Windows first: nothing below may even resolve a path on the system drive (w5757's review).
   if (o.platform === 'win32') return [];
   // A folder linked to the gh folder a run uses is that folder: never closed through its other name.
   const active = realOr(ghConfigFolder(o.env, o.platform, o.home));
-  return ownerSecretPathsWarn(o)
+  return ownerSecretPathsMore(o)
     .filter((s) => o.hasToken || s.kind !== 'gh')
     .map((s) => realOr(s.path))
     .filter((p) => p !== active);
-}
-
-/**
- * The daemon's log line for the warn stage (w5749), or undefined when there is nothing to say (Windows, or no such path
- * here). Names only paths that exist, never their contents. `exists` is for tests.
- */
-export function sayOwnerWarnStage(o: { platform: NodeJS.Platform; home: string; env: NodeJS.ProcessEnv; mode: string; exists?: (p: string) => boolean }): string | undefined {
-  if (o.platform === 'win32') return undefined;
-  const exists = o.exists ?? fs.existsSync;
-  const all = ownerReadWarn({ ...o, hasToken: true });
-  if (!all.length) return undefined;
-  const here = all.filter((p) => {
-    try {
-      return exists(p);
-    } catch {
-      return false;
-    }
-  });
-  if (!here.length) return undefined;
-  return `owner secrets (${o.mode}, w5749): warn stage only, not closed yet: ${here.join(', ')} exist here, and the read fence would close them once their enforce PR lands; a worker tool that needs one fails then`;
 }
 
 /** A path resolved through its links when it exists (Seatbelt and Landlock match resolved paths), else as given. */
@@ -222,23 +206,24 @@ export function machineGhEnv(specEnv: Record<string, string | undefined> | undef
   return { GH_TOKEN: token };
 }
 
-export type TokenRun = (cmd: string, args: string[], o: { env: NodeJS.ProcessEnv; timeoutMs: number }) => { status: number | null; stdout: string };
+export type TokenRun = (cmd: string, args: string[], o: { env: NodeJS.ProcessEnv; timeoutMs: number }) => Promise<{ status: number | null; stdout: string }>;
 
-const realTokenRun: TokenRun = (cmd, args, o) => {
-  const r = spawnSync(cmd, args, { env: o.env, timeout: o.timeoutMs, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-  return { status: r.status, stdout: r.stdout ?? '' };
+const realTokenRun: TokenRun = async (cmd, args, o) => {
+  const r = await run(cmd, args, { env: o.env, timeoutMs: o.timeoutMs });
+  return { status: r.code, stdout: r.stdout };
 };
 
 /**
  * The machine's gh login's token, read by the daemon (never a worker) with `gh auth token`, or undefined. The value is
- * never logged: only whether there was one.
+ * never logged: only whether there was one. w5973: a child process the daemon's loop does not wait on (the spawnSync
+ * before held it for up to 30 s).
  */
-export function machineGhToken(run: TokenRun = realTokenRun): string | undefined {
+export async function machineGhToken(runToken: TokenRun = realTokenRun): Promise<string | undefined> {
   const env: NodeJS.ProcessEnv = { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' };
   delete env.GH_TOKEN;
   delete env.GITHUB_TOKEN;
   try {
-    const r = run(trustedGh(), ['auth', 'token', '--hostname', 'github.com'], { env, timeoutMs: 30_000 });
+    const r = await runToken(trustedGh(), ['auth', 'token', '--hostname', 'github.com'], { env, timeoutMs: 30_000 });
     const t = r.status === 0 ? r.stdout.trim() : '';
     return /^[A-Za-z0-9_]{20,255}$/.test(t) ? t : undefined;
   } catch {
@@ -352,10 +337,19 @@ export interface ToolLegVerdict {
   name: string;
   ok: boolean;
   said: string;
+  /** w7440: the tool never ran (the probe guard refused it), so nothing about the leg was learnt. */
+  notRun?: true;
 }
 
+/** w6784's probe guard refusing a start (server/probeGuard.ts): code -1 with this text, and the tool never ran. */
+const PROBE_GUARD_REFUSAL = /not started: .*probe guard/;
+
 /** Judges one tool leg's exit; never quotes a line that could carry a token. Exported for tests. */
-export function judgeToolLeg(leg: Pick<OwnerToolLeg, 'name' | 'expect'>, r: { code: number; stderr?: string; timedOut?: boolean }): ToolLegVerdict {
+export function judgeToolLeg(leg: Pick<OwnerToolLeg, 'name' | 'expect'>, r: { code: number; stderr?: string; error?: string; timedOut?: boolean }): ToolLegVerdict {
+  // w7440: a guard refusal means the tool never ran, so the leg could not be judged: never read it as refused.
+  if (PROBE_GUARD_REFUSAL.test(r.stderr ?? '') || PROBE_GUARD_REFUSAL.test(r.error ?? '')) {
+    return { name: leg.name, ok: false, said: 'not run: the probe guard refused to start it (w6784), so the leg could not be judged', notRun: true };
+  }
   const tail = (r.stderr ?? '')
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -381,6 +375,239 @@ export function sayOwnerRules(mode: string, platform: NodeJS.Platform, owner: re
 }
 
 /**
+ * w5749 (lothsahn, 2026-11-25: "Yes: label those folders on C: and move gh's login out of Credential Manager"): the Windows
+ * machines where the read fence may label the owner's own secret folders on the system drive. LothDesktop only: the go was
+ * for LothDesktop, and "Do only that on C:". Every other Windows machine keeps its system drive untouched (lowIntegrity.ts
+ * labelNoReadUp) and its owner secrets open to Low workers, as before. Measured on LothDesktop (2026-11-25, a Low worker):
+ * `GH_CONFIG_DIR="%APPDATA%\GitHub CLI" gh auth status` said "Logged in to github.com account Lothsahn (keyring)", and
+ * ~/.ssh listed its keys.
+ * w6569's enforce stage adds BEAST (lothsahn, 2026-11-27: "File it: move BEAST's gh login out of Credential Manager, as
+ * w5749 did on LothDesktop"), with its plan the gh folder alone (OWNER_LABEL_GH_ONLY).
+ */
+export const OWNER_LABEL_ON_SYSTEM_DRIVE: ReadonlySet<string> = new Set(['lothdesktop', 'beast']);
+
+/**
+ * w6569 (lothsahn, 2026-11-27: "File it: move BEAST's gh login out of Credential Manager, as w5749 did on LothDesktop";
+ * "Write only inside F:\ffw, except for the gh login move itself"): the Windows machines whose owner-secret plan is said
+ * but held at warn whatever the read fence's mode (ownerLabelMode), the warn stage of lothsahn's lockout rule. BEAST's
+ * fence is already `on` (its daemon log, 2026-11-27 22:42:47Z), so listing it in OWNER_LABEL_ON_SYSTEM_DRIVE alone would
+ * move the login at its next start; the enforce stage moves it from here to there. Measured from a Low sandbox worker on
+ * BEAST (w5932, and again by w6569 on 2026-11-27): GH_CONFIG_DIR at an empty folder with a token-less hosts.yml naming
+ * bryding, no GH_TOKEN: `gh auth status` said "Logged in to github.com account bryding (keyring)" and `gh api user` 200.
+ */
+export const OWNER_LABEL_WARN_ONLY: ReadonlySet<string> = new Set<string>();
+
+/**
+ * w6569: the machines whose plan is the gh login alone: the go there was for "the gh login move itself", so ~/.ssh is left
+ * open (with its reason) and its folder never labelled. The gh folder's label is part of that move: a login moved into
+ * hosts.yml with the folder still open to Low would be as readable as it was in Credential Manager.
+ */
+export const OWNER_LABEL_GH_ONLY: ReadonlySet<string> = new Set(['beast']);
+
+/** One owner path the Windows read fence labels, or leaves open and says why. */
+export interface OwnerLabelPlan {
+  /** Labelled No-Read-Up in on mode (a folder: inherited by everything in it, files made later included). */
+  label: LabelTarget[];
+  /** Left open, each with its reason, said in the warn and on lines. */
+  left: { path: string; why: string }[];
+  /** w6569: a machine in OWNER_LABEL_WARN_ONLY: the plan is said, never applied (ownerLabelMode). */
+  warnOnly?: boolean;
+}
+
+/** The mode the owner labels follow (w6569): the fence's, except `on` is held at `warn` on a warn-only machine (its way back runs). */
+export const ownerLabelMode = <M extends string>(mode: M, plan: Pick<OwnerLabelPlan, 'warnOnly'>): M | 'warn' => (plan.warnOnly && mode === 'on' ? 'warn' : mode);
+
+/**
+ * The Windows owner-secret labels for this machine (w5749). On a machine in OWNER_LABEL_ON_SYSTEM_DRIVE: the gh login's
+ * folder and ~/.ssh, when they exist. Browser profiles stay open: Chrome and Edge grant their network service's
+ * AppContainer (which runs at Low) Modify on each profile's Network folder (measured on LothDesktop, 2026-11-25: icacls
+ * shows an S-1-15-3-1024-... capability with (M) on `User Data\Default\Network`), so a No-Read-Up label on the profile
+ * would refuse the owner's own browser its cookies; handed back to lothsahn as its own decision. Nothing outside the go
+ * (~/.netrc, ~/.git-credentials, the Claude login) is labelled here. Other platforms and machines: nothing; `exists` is
+ * then never called, so nothing on their system drive is even looked at.
+ */
+export function ownerLabelTargets(o: { platform: NodeJS.Platform; home: string; env: NodeJS.ProcessEnv; machineId?: string; exists?: (p: string) => boolean }): OwnerLabelPlan {
+  const id = o.machineId?.toLowerCase();
+  const on = !!id && OWNER_LABEL_ON_SYSTEM_DRIVE.has(id);
+  const warnOnly = !on && !!id && OWNER_LABEL_WARN_ONLY.has(id);
+  if (o.platform !== 'win32' || (!on && !warnOnly)) return { label: [], left: [] };
+  const exists = o.exists ?? fs.existsSync;
+  const out: OwnerLabelPlan = { label: [], left: [], ...(warnOnly ? { warnOnly } : {}) };
+  const ghOnly = OWNER_LABEL_GH_ONLY.has(id!);
+  for (const s of ownerSecretPaths(o)) {
+    if (ghOnly && s.kind !== 'gh') {
+      // w6569: only the gh folder is looked at on a gh-only machine: nothing else on its system drive, not even whether it exists.
+      if (s.kind === 'ssh') out.left.push({ path: s.path, why: "not in this machine's go (the gh login move only, w6569)" });
+      continue;
+    }
+    if (!exists(s.path)) continue;
+    if (s.kind === 'browser') out.left.push({ path: s.path, why: "its browser's own AppContainer (Low) reads the profile's Network folder; a No-Read-Up label would refuse it the owner's cookies" });
+    else out.label.push({ path: s.path, sddl: NO_READ_UP.dir });
+  }
+  return out;
+}
+
+/**
+ * Where gh keeps this machine's login, from `gh auth status` (run by the daemon, outside the fence; the token is never in
+ * what it prints): 'keyring' (Windows Credential Manager, which a Low process reads as the owner does: the folder's label
+ * does not reach it), 'file' (the folder's hosts.yml, which the label closes), or undefined (no login, or not said).
+ */
+const GH_LOGIN_LINE = /(?:Logged|Failed to log|Timeout trying to log) in to github\.com/i;
+/** A status line gh printed after it checked the token with GitHub ("✓ Logged in"), not one it could only read from storage. */
+const GH_CHECKED = /Logged in to github\.com/i;
+const GH_UNCHECKED = /(?:Failed to log|Timeout trying to log) in to github\.com/i;
+
+export function ghLoginStorage(statusOut: string): 'keyring' | 'file' | undefined {
+  // gh prints "X Failed to log in to github.com account <user> (<where>)" when it cannot check the token (an invalid token,
+  // measured with gh 2.102.0 by w5849; a network outage is likely the same), and "X Timeout trying to log in to github.com
+  // account <user> (<where>)" when the check times out (measured with gh 2.46.0 by w5859): the login is still stored there,
+  // so read both too.
+  const line = statusOut.split(/\r?\n/).find((l) => GH_LOGIN_LINE.test(l));
+  if (!line) return undefined;
+  return /\(keyring\)/i.test(line) ? 'keyring' : 'file';
+}
+
+/** The daemon's environment for its own `gh auth status` (ghLoginStorage): no token, so gh reports its stored login. */
+export function machineGhStatusEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' };
+  delete out.GH_TOKEN;
+  delete out.GITHUB_TOKEN;
+  return out;
+}
+
+/** The warn and on line for the Windows owner-secret labels (w5749): what on labels, the gh login's move, and what stays open. */
+export function sayOwnerLabels(mode: string, plan: OwnerLabelPlan, gh: 'keyring' | 'file' | undefined): string {
+  if (!plan.label.length && !plan.left.length) return `read fence (${mode}): owner-secret rules: none on this Windows machine (the fence labels the owner's folders on the system drive only on ${[...OWNER_LABEL_ON_SYSTEM_DRIVE].join(', ')})`;
+  const held = plan.warnOnly && mode === 'on' ? ' (held at warn on this machine: OWNER_LABEL_WARN_ONLY, w6569)' : '';
+  const verb = ownerLabelMode(mode, plan) === 'on' ? 'label' : `would label (warn only: no label set${held})`;
+  const move = gh === 'keyring' ? "; the gh login is in Credential Manager (keyring), which the label does not close: on moves it into the gh folder's hosts.yml" : gh === 'file' ? '; the gh login is in its folder (hosts.yml)' : '; no gh login found';
+  const left = plan.left.length ? `; left open: ${plan.left.map((l) => `${l.path} (${l.why})`).join(', ')}` : '';
+  return `read fence (${mode}): owner-secret rules ${verb} No-Read-Up on ${plan.label.length ? plan.label.map((t) => t.path).join(', ') : 'nothing'}${move}${left}`;
+}
+
+/** gh run by the daemon (outside the fence, no token in its environment), with optional stdin. */
+export type GhRun = (args: string[], o?: { input?: string }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+
+/** The real GhRun: the trusted gh (evidenceGate.ts trustedGh), machineGhStatusEnv, 60 s. */
+export const realGhRun: GhRun = (args, o = {}) =>
+  new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const end = (code: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(trustedGh(), args, { env: machineGhStatusEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (e) {
+      resolve({ code: null, stdout: '', stderr: (e as Error).message });
+      return;
+    }
+    const timer = setTimeout(() => {
+      child.kill();
+      end(null);
+    }, 60_000);
+    child.stdout?.on('data', (d) => (stdout += String(d)));
+    child.stderr?.on('data', (d) => (stderr += String(d)));
+    child.on('error', (e) => {
+      stderr += e.message;
+      end(null);
+    });
+    child.on('close', (c) => end(c));
+    child.stdin?.end(o.input ?? '');
+  });
+
+/** The github.com accounts `gh auth status` says are logged in. */
+export const ghLoginAccounts = (statusOut: string): string[] => [...statusOut.matchAll(/(?:Logged|Failed to log|Timeout trying to log) in to github\.com account (\S+)/gi)].map((m) => m[1]);
+
+/** The Credential Manager targets go-keyring keeps a gh github.com login under (service `gh:github.com`, `<service>:<user>`). */
+export const ghKeyringTargets = (user: string): string[] => ['gh:github.com:', `gh:github.com:${user}`];
+/** w5749: the daemon's note (in its app folder) that it moved the gh login out of Credential Manager, so off or warn moves it back. */
+export const OWNER_GH_MOVED_NOTE = 'read-fence-gh-moved.json';
+
+/** What a move of the gh login did: `line` is said; `deleteFrom` are the Credential Manager targets the caller deletes next. */
+export interface GhMove {
+  ok: boolean;
+  /** Whether this call changed where the login is kept (the caller notes it, so the way back moves only what it moved). */
+  moved: boolean;
+  line: string;
+  deleteFrom?: string[];
+}
+
+const ghStatusOf = async (gh: GhRun) => {
+  const r = await gh(['auth', 'status', '--hostname', 'github.com']);
+  const out = `${r.stdout}\n${r.stderr}`;
+  // `none`: gh said plainly there is no login. A status with no login line and no such words (gh failed, timed out, or
+  // printed something new) is unread, never "no login" (w5849's review of #1281: that misreading lost the way back).
+  // `checked`: gh verified the token with GitHub; a "Failed to log in" or "Timeout" line is a stored login it could not check.
+  return { storage: ghLoginStorage(out), accounts: ghLoginAccounts(out), none: /not logged in/i.test(out), checked: GH_CHECKED.test(out) && !GH_UNCHECKED.test(out) };
+};
+const ghTokenOf = async (gh: GhRun) => {
+  const r = await gh(['auth', 'token', '--hostname', 'github.com']);
+  const t = r.code === 0 ? r.stdout.trim() : '';
+  return /^[A-Za-z0-9_]{20,255}$/.test(t) ? t : undefined;
+};
+
+/**
+ * w5749 (lothsahn: "move gh's login out of Credential Manager"): moves the machine's gh login for github.com from
+ * Credential Manager, which a Low worker reads as the owner does (measured on LothDesktop: `gh auth status` at Low with the
+ * owner's GH_CONFIG_DIR said "(keyring)"), into the gh folder's hosts.yml, which the folder's No-Read-Up label closes.
+ * `gh auth login --with-token --insecure-storage` with the login's own token; then checked: gh must say the login is in
+ * the file with the same token before the caller deletes the Credential Manager entries (deleteFrom). Any step that fails
+ * leaves the login where it was, working. One account only: with several, nothing is moved and it is said.
+ */
+export async function ghLoginToFile(gh: GhRun, beforeMove?: () => void): Promise<GhMove> {
+  const before = await ghStatusOf(gh);
+  if (!before.storage)
+    return before.none
+      ? { ok: true, moved: false, line: 'no gh login for github.com: nothing to move' }
+      : { ok: false, moved: false, line: "gh auth status could not be read (no login line); the login, wherever it is, is not moved and the next start tries again" };
+  if (before.accounts.length !== 1) return { ok: false, moved: false, line: `gh has ${before.accounts.length} github.com accounts (${before.accounts.join(', ')}); the move handles one, so the login stays in Credential Manager` };
+  const user = before.accounts[0];
+  // A Credential Manager entry is deleted only on a login gh checked (w5859's review of #1281): a file login gh could not
+  // check may be a dead token beside a live one in the keyring, so the entries stay and the next start tries again.
+  if (before.storage === 'file')
+    return before.checked
+      ? { ok: true, moved: false, line: `the gh login (${user}) is already in hosts.yml`, deleteFrom: ghKeyringTargets(user) }
+      : { ok: false, moved: false, line: `the gh login (${user}) is in hosts.yml but gh could not check it with GitHub; the Credential Manager entries are kept and the next start tries again` };
+  const token = await ghTokenOf(gh);
+  if (!token) return { ok: false, moved: false, line: 'gh auth token gave no token; the login stays in Credential Manager' };
+  // The caller's note goes down before the move (w5849): a daemon that dies after the login call still knows to move it back.
+  beforeMove?.();
+  const r = await gh(['auth', 'login', '--hostname', 'github.com', '--with-token', '--insecure-storage'], { input: `${token}\n` });
+  const after = await ghStatusOf(gh);
+  const again = await ghTokenOf(gh);
+  if (r.code !== 0 || after.storage !== 'file' || again !== token)
+    return { ok: false, moved: false, line: `gh auth login --insecure-storage did not leave the login in hosts.yml (exit ${r.code}, now ${after.storage ?? 'no login'}${again && again !== token ? ', another token' : ''}); the Credential Manager entry is kept` };
+  return { ok: true, moved: true, line: `moved the gh login (${user}) from Credential Manager into hosts.yml`, deleteFrom: ghKeyringTargets(user) };
+}
+
+/**
+ * The way back (read fence off or warn, or the enforce stage reverted): the gh login from hosts.yml into Credential Manager
+ * again with `gh auth login --with-token` (gh's default, secure storage, which also takes the token out of hosts.yml), and
+ * checked as above. Called only when the daemon's note says it moved the login itself.
+ */
+export async function ghLoginToKeyring(gh: GhRun): Promise<GhMove> {
+  const before = await ghStatusOf(gh);
+  if (before.storage === 'keyring') return { ok: true, moved: false, line: 'the gh login is already in Credential Manager: nothing to move back' };
+  if (!before.storage)
+    return before.none
+      ? { ok: true, moved: false, line: 'the gh login is gone (gh says no github.com login): nothing to move back' }
+      : { ok: false, moved: false, line: 'gh auth status could not be read (no login line); the note is kept and the next start tries the move back again' };
+  const token = await ghTokenOf(gh);
+  if (!token) return { ok: false, moved: false, line: 'gh auth token gave no token; the login stays in hosts.yml' };
+  const r = await gh(['auth', 'login', '--hostname', 'github.com', '--with-token'], { input: `${token}\n` });
+  const after = await ghStatusOf(gh);
+  const again = await ghTokenOf(gh);
+  if (r.code !== 0 || after.storage !== 'keyring' || again !== token) return { ok: false, moved: false, line: `gh auth login did not put the login back in Credential Manager (exit ${r.code}, now ${after.storage ?? 'no login'}); it stays in hosts.yml` };
+  return { ok: true, moved: true, line: `moved the gh login (${after.accounts[0] ?? '?'}) back into Credential Manager` };
+}
+
+/**
  * The owner's UNIX sockets that hand out a secret with no file read (w5748, from w5733's review of #1232): the session
  * bus (the Secret Service, org.freedesktop.secrets, where a desktop Linux gh login is kept "(keyring)", and the browsers'
  * Safe Storage keys), GNOME keyring's own folder, and the ssh and gpg agents, which sign with the owner's keys though
@@ -392,7 +619,9 @@ export function ownerSocketPaths(o: { runtimeDir?: string; env: NodeJS.ProcessEn
   const out: string[] = [];
   if (o.runtimeDir) {
     const r = (...s: string[]) => path.posix.join(o.runtimeDir!, ...s);
-    out.push(r('bus'), r('keyring'), r('gcr'), r('gnupg'), r('openssh_agent'));
+    // w6443: systemd, the user manager's own sockets (`private`, `notify`...), through which `systemd-run --user` starts a
+    // job outside the lock and every read rule (w5463): the worst of them, so the probe counts it.
+    out.push(r('bus'), r('systemd'), r('keyring'), r('gcr'), r('gnupg'), r('openssh_agent'));
   }
   if (o.env.SSH_AUTH_SOCK) out.push(path.posix.resolve(o.env.SSH_AUTH_SOCK));
   return [...new Set(out)];
@@ -433,7 +662,8 @@ function statOr(p: string): fs.Stats | undefined {
  * siblings there at start). Effective from Landlock ABI 9; the probe tells whether they are (probeOwnerSockets).
  */
 export function ownerSocketDenyArgs(runtimeDir: string | undefined): string[] {
-  return ownerSocketPaths({ runtimeDir, env: {} }).flatMap((p) => ['--deny-unix', p]);
+  // systemd's folder is denied to every locked run already (writeLockArgs, w5562); it is only probed here (w6443).
+  return ownerSocketPaths({ runtimeDir, env: {} }).filter((p) => p !== path.posix.join(runtimeDir ?? '', 'systemd')).flatMap((p) => ['--deny-unix', p]);
 }
 
 /**

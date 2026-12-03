@@ -16,12 +16,14 @@ import {
   msysPath,
   nextSteps,
   parseOptions,
+  PORTAL_PRIORITY_PS,
   plist,
   refusals,
   startScript,
   taskScript,
 } from './instance/new.ts';
-import { listProblem, readList, settingsDiff } from './instance/update-all.ts';
+import { listProblem, readList, settingsDiff, startScriptProblem } from './instance/update-all.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 // A folder of this computer's kind, so the portal's own loadConfig takes its paths (it refuses F:/ paths off Windows).
 const DIR = path.join(os.tmpdir(), 'ff-instance-new-test', 'atlas');
@@ -122,7 +124,16 @@ test('startScript: the Lens Scout shape', () => {
     s,
   );
   assert.ok(lines.includes('unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN'), s);
-  assert.ok(lines.includes('cd "F:/ffw/atlas/app" && exec node server/index.ts >> "F:/ffw/atlas/portal.log" 2>&1'), s);
+  // w6221: started in the background, raised, then waited for, so the task still ends with the portal's exit code
+  assert.ok(lines.includes('cd "F:/ffw/atlas/app" || exit 1'), s);
+  assert.ok(lines.includes('node server/index.ts >> "F:/ffw/atlas/portal.log" 2>&1 &'), s);
+  assert.ok(!s.includes('exec node'), s);
+  assert.ok(s.includes(PORTAL_PRIORITY_PS), s);
+  // w6542: the winpid is read again while it names no portal node.exe
+  assert.ok(lines.includes('  winpid=$(cat "/proc/$portal/winpid" 2>/dev/null)'), s);
+  assert.ok(s.includes('raised=$(FF_PORTAL_PID="${winpid:-0}" powershell.exe -NoProfile -NonInteractive -EncodedCommand "$enc" 2>/dev/null)'), s);
+  assert.ok(lines.includes('for try in 1 2 3 4 5; do'), s);
+  assert.equal(lines.at(-2), 'wait $portal');
   assert.equal(msysPath(path.win32.join('C:', 'Program Files', 'nodejs')), '/c/Program Files/nodejs');
 });
 
@@ -133,6 +144,7 @@ test('taskScript: the logon task as register-tasks.ps1 registers it', () => {
   assert.ok(s.includes(`$bash = '${bash}'`), s);
   assert.ok(s.includes(`$dir = '${dir}'`), s);
   assert.ok(s.includes('-RestartCount 999'), s);
+  assert.ok(s.includes('-Priority 4'), 'Normal CPU, I/O and memory priority, not the default 7 (w6221)');
   assert.ok(s.includes('-RestartInterval (New-TimeSpan -Minutes 1)'), s);
   assert.ok(s.includes('-MultipleInstances IgnoreNew'), s);
   assert.ok(s.includes('-ExecutionTimeLimit ([TimeSpan]::Zero)'), s);
@@ -197,8 +209,7 @@ test('parseOptions: required options, machines lower-cased, --dry-run', () => {
 });
 
 test('the list entry goes into a temp list, checked and written atomically; a second one is refused', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w14-new-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = tmpDir('w14-new-', t);
   const file = path.join(root, 'instances.json');
   const before = { version: 1, leader: { url: 'https://lead.test', stableMinutes: 5 }, instances: [{ name: 'lens-scout', dir: 'F:/ffw/lens-factory', portalTask: 'fflensscout-portal' }] };
   fs.writeFileSync(file, JSON.stringify(before));
@@ -242,4 +253,9 @@ test('nextSteps: the owner\'s login, then per machine its record, credential and
   // Another machine: redeem the code there, then the installer of its kind.
   assert.match(s, /https:\/\/beast\.tail\.ts\.net\/machine\/join/);
   assert.match(s, /install\.sh\)" -- --instance atlas --root ~\/atlas\/worker --portal-url https:\/\/beast\.tail\.ts\.net --repo-url https:\/\/github\.com\/someone\/atlas-mapper\.git --claude-config-dir ~\/atlas\/worker\/claude --max-unity 0 --credential-file ~\/atlas-m3\.credential/);
+});
+
+test('w6603: the start script new.ts writes is the one the updater checks for', () => {
+  const s = startScript({ ...opts(), dir: path.win32.join('F:', 'ffw', 'atlas'), nodeDir: path.win32.join('F:', 'ffw', 'tools', 'node') });
+  assert.equal(startScriptProblem(s), undefined);
 });

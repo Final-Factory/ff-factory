@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answerMessage, answersText, cardMedia, cardQuestions, checkAsks, legacySteps, MAX_ASKS, namesForPaths, plainQuestion } from '../shared/questionCard.ts';
+import { answerMessage, answersText, cardMedia, cardParts, cardQuestions, checkAsks, legacySteps, MAX_ASKS, namesForPaths, ownerAnswerMessage, partCardId, partTestId, plainQuestion } from '../shared/questionCard.ts';
+import { asksANoteAnswers } from '../shared/waitSummary.ts';
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 
 // w1597, Ben: "just ask the question clearly, give me the option selections and thats it".
@@ -50,7 +51,7 @@ test('cardQuestions: the questions given, else the worker’s own words cleaned 
   const asks = [{ question: 'Go live now?', options: two }];
   const r = (extra: Partial<WorkNeedsYou> = {}): WorkNeedsYou => ({ key: 'k', kind: 'declared', question: 'Decide from /srv/x/REPORT.md: A, B and C', who: ['Ben'], to: ['ben'], at: '', worker: 'abcd1234', previews: [], prs: [], ...extra });
   assert.deepEqual(cardQuestions({ needsYou: r({ asks }) }).asks, asks);
-  assert.deepEqual(cardQuestions({ needsYou: r(), question: { text: 'Waiting on Ben: his 6 decisions', at: '' } }), { asks: [], text: 'Decide A, B and C', worker: 'abcd1234' });
+  assert.deepEqual(cardQuestions({ needsYou: r(), question: { text: 'Waiting on Ben: his 6 decisions', at: '' } }), { asks: [], index: [], text: 'Decide A, B and C', worker: 'abcd1234' });
   assert.deepEqual(cardQuestions({ question: { text: 'Keep it?', at: '', asks } }).asks, asks, "the dispatcher's own questions");
   assert.equal(cardQuestions({ flag: { kind: 'design', text: 'Per output or per splitter?', at: '', for: [] } }).text, 'Per output or per splitter?');
   assert.equal(cardQuestions({ needsYou: r({ asks, answered: { by: 'Ben', at: '' } }), question: { text: 'Next one?', at: '' } }).text, 'Next one?', 'an answered wait asks nothing');
@@ -100,4 +101,33 @@ test('w1869: checkAsks shortens an answer over 90 characters, keeps the full tex
   }
   const two = checkAsks([{ question: 'One?', options: [{ label: 'A' }, { label: 'B' }] }, { question: 'Two?', options: [{ label: 'A' }, { label }] }]);
   assert.ok('asks' in two && two.warnings[0].startsWith('question 2: label 2 was '), JSON.stringify(two));
+});
+
+test('w6925: cardParts, the part card ids, and an answer from one question\'s card that names its number', () => {
+  const opts = [{ label: 'Yes', description: '' }, { label: 'No', description: '' }];
+  const asks = [{ question: 'Frame look?', options: opts }, { question: 'Strip on top?', options: opts }];
+  const nr = (o: Partial<WorkNeedsYou> = {}): WorkNeedsYou => ({ key: 'k', kind: 'declared', question: 'Pick', who: ['Ben'], to: ['ben'], at: '', worker: 'wk', previews: [], prs: [], asks, ...o });
+  const w = { id: 'w9', title: 'Frames', needsYou: nr(), question: undefined, flag: undefined } as Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>;
+  assert.deepEqual(cardParts(w), [{ index: 0, of: 2 }, { index: 1, of: 2 }]);
+  assert.deepEqual(cardParts({ ...w, needsYou: nr({ answeredAsks: [0] }) }), [{ index: 1, of: 2 }], 'the answered one is no card');
+  assert.deepEqual(cardParts({ ...w, needsYou: nr({ asks: [asks[0]] }) }), [], 'one question: one card, as before');
+  assert.deepEqual(cardParts({ ...w, needsYou: undefined, question: { text: 'Which?', at: '', asks } }), [{ index: 0, of: 2 }, { index: 1, of: 2 }], "the dispatcher's own questions too");
+  assert.equal(partCardId('w9', { index: 1, of: 2 }), 'wait.w9.q2');
+  assert.equal(partCardId('w9'), 'wait.w9');
+  assert.equal(partTestId('w9', { index: 0, of: 2 }, true), 'wait-w9');
+  assert.equal(partTestId('w9', { index: 1, of: 2 }, false), 'wait-w9-q2');
+  const msg = answerMessage(w, 'Yes', { index: 1, of: 2 });
+  assert.match(msg, /^Answer on w9 \(Frames\) to question 2 of 2\. It asked: “Strip on top\?”\n\nYes\n\n/);
+  assert.match(msg, /update_work note, answers_question 2/);
+  assert.match(ownerAnswerMessage(w, 'No', ['Lothsahn'], [], { index: 0, of: 2 }), /question 1 of 2[\s\S]*answers_question 1/);
+});
+
+test('w6925: asksANoteAnswers: the question named, never one already answered; else the answers quoted; else the whole wait', () => {
+  const opts = [{ label: 'Yes' }, { label: 'No' }];
+  const long = [{ label: 'Keep frames see-through' }, { label: 'Solid frames always' }];
+  const r = { asks: [{ question: 'A?', options: opts }, { question: 'B?', options: long }, { question: 'C?', options: opts }] } as Parameters<typeof asksANoteAnswers>[0];
+  assert.deepEqual(asksANoteAnswers(r, 'Yes', 3), { hit: [2], open: [0, 1, 2], left: [0, 1] }, 'a short Yes names its question');
+  assert.deepEqual(asksANoteAnswers({ ...r, answeredAsks: [2] }, 'No', 3), { hit: [], open: [0, 1], left: [0, 1] }, 'already answered: nothing');
+  assert.deepEqual(asksANoteAnswers(r, 'Keep frames see-through please').hit, [1], 'the label quoted (w1868)');
+  assert.deepEqual(asksANoteAnswers(r, 'Yes').hit, [0, 1, 2], 'a short Yes with no number answers the whole wait, as before');
 });

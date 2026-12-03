@@ -15,9 +15,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN } from './claudeHome.ts';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
-import { FENCE_READ_ALLOW } from './daemonReads.ts';
+import { FENCE_READ_ALLOW, fenceRootReadBack } from './daemonReads.ts';
 import { openChildren } from '../machine/lowIntegrity.ts';
-import { projectSlug } from './claudeHome.ts';
+import { projectSlug, SLOT_HOMES_CHILD, slotProjectsLinked } from './claudeHome.ts';
+import { STORE_CHILD } from '../machine/storeLock.ts';
+import { MAC_READ_LOG_DIR } from '../machine/readLogNames.ts';
+import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 
@@ -50,7 +53,25 @@ export interface WorkerFence {
   open?: string[];
   /** w5659: refuse preference writes through cfprefsd too (PREF_RULES); daemon.json `workerPrefFence: true`. */
   prefDeny?: boolean;
+  /**
+   * w5615: the shared lock is on: these paths (resolved; machine/sharedLockPaths.ts) are read-only to workers. Seatbelt
+   * matches paths, so a deny on each covers renaming it away and making a new one in its place.
+   */
+  sharedLocked?: string[];
+  /**
+   * w5615, review w6362: the folders on the way to them (cache, cache/nuget, tools; resolved). Each is denied as itself
+   * only (`literal`): a rename or removal of it is refused, while its other children stay as the root's allow left them.
+   * That a rename of a parent counts as a write to each path under it was never measured, so it is not relied on.
+   */
+  sharedLockParents?: string[];
 }
+
+/**
+ * Paths in a Seatbelt profile are macOS paths, so the profile and fenceEnv join them with POSIX rules on every host
+ * (w5808). On macOS `path` is `path.posix` itself, so nothing changes there; the fence is never built off macOS
+ * (fenceFor), but the unit tests build its profile on Windows too, where `path` would join with backslashes.
+ */
+const mac = path.posix;
 
 /** An SBPL string literal. */
 const lit = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
@@ -126,9 +147,18 @@ export const SIGNAL_RULES = [';; signals: only to this fence\'s own processes (w
  */
 export const PREF_RULES = [";; preferences through cfprefsd are refused too (w5659, with the file deny of ~/Library/Preferences)", '(deny user-preference-write)'];
 
+/**
+ * w7024: a worker never reaches the read log's root helper (machine/macReadLog.c, docs/worker-fence.md "The read log"): its
+ * socket serves the daemon's uid, so without this a fenced worker of that uid could connect and take the one client place,
+ * which stops the log. The helper refuses a sandboxed peer and one below an agent host too; this is the fence's own half.
+ * w7367: every daemon of the account has its own helper instance and socket in that run folder (ffw-readlog[-<name>].sock),
+ * so the rule covers the folder.
+ */
+export const READ_LOG_SOCKET_RULES = [';; the read log helpers\' sockets are the daemons\' alone (w7024, w7367)', `(deny network-outbound (remote unix-socket (subpath ${lit(`${MAC_READ_LOG_DIR}/run`)})))`];
+
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
-  const home = (p: string) => path.join(f.home, p);
-  const extra = (f.extraWritable ?? []).filter((p) => path.isAbsolute(p));
+  const home = (p: string) => mac.join(f.home, p);
+  const extra = (f.extraWritable ?? []).filter((p) => mac.isAbsolute(p));
   return [
     '(version 1)',
     '(allow default)',
@@ -136,7 +166,7 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     '(deny file-write*)',
     ';; only the root folders workers write (w5569): a portal, an instances folder or a new root folder stays read-only',
     '(allow file-write*',
-    ...(f.open ?? openChildren(f.root)).map((c) => `  (subpath ${lit(path.join(f.root, c))})`),
+    ...(f.open ?? openChildren(f.root)).map((c) => `  (subpath ${lit(mac.join(f.root, c))})`),
     ')',
     ';; device nodes every shell writes to',
     '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx")',
@@ -163,12 +193,15 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     ...(own ? ownTranscriptRules(own) : []),
     ';; inside the root, read-only for workers',
     '(deny file-write*',
-    ...READ_ONLY_IN_ROOT.subpaths.map((p) => `  (subpath ${lit(path.join(f.root, p))})`),
-    ...READ_ONLY_IN_ROOT.files.map((p) => `  (literal ${lit(path.join(f.root, p))})`),
-    ...(f.appDir && f.appDir !== path.join(f.root, 'daemon') ? [`  (subpath ${lit(f.appDir)})`] : []),
+    ...READ_ONLY_IN_ROOT.subpaths.map((p) => `  (subpath ${lit(mac.join(f.root, p))})`),
+    ...READ_ONLY_IN_ROOT.files.map((p) => `  (literal ${lit(mac.join(f.root, p))})`),
+    ...(f.appDir && f.appDir !== mac.join(f.root, 'daemon') ? [`  (subpath ${lit(f.appDir)})`] : []),
+    ...(f.sharedLocked ?? []).map((p) => `  (subpath ${lit(p)})`),
+    ...(f.sharedLockParents ?? []).map((p) => `  (literal ${lit(p)})`),
     ')',
     ...(f.readOff ? [";; reads: the read fence is switched off on this machine (daemon_control read-fence-off, w5546)"] : readRules(f)),
     ...SIGNAL_RULES,
+    ...READ_LOG_SOCKET_RULES,
     // One preference rule for both switches: w5659's workerPrefFence, or the owner-secret rules under the read fence (w5560).
     ...(f.prefDeny || (f.ownerSecrets && !f.readOff) ? PREF_RULES : []),
   ].join('\n');
@@ -176,14 +209,14 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
 
 /** The read half (w5546, w5547): deny reads of the closed folders, then give back what workers read there. */
 function readRules(f: WorkerFence): string[] {
-  const daemon = f.appDir ?? path.join(f.root, 'daemon');
+  const daemon = f.appDir ?? mac.join(f.root, 'daemon');
   const spot = (p: string) => (/\.[a-z]+$/i.test(p) ? 'literal' : 'subpath');
   const denied = [
-    ...READ_DENIED_IN_ROOT.subpaths.map((p) => `  (subpath ${lit(path.join(f.root, p))})`),
-    ...READ_DENIED_IN_ROOT.files.map((p) => `  (literal ${lit(path.join(f.root, p))})`),
-    ...(daemon !== path.join(f.root, 'daemon') ? [`  (subpath ${lit(daemon)})`] : []),
-    ...(f.secretsDirs ?? []).filter((p) => path.isAbsolute(p) && p !== path.join(f.root, 'secrets')).map((p) => `  (subpath ${lit(p)})`),
-    ...(f.readDenied ?? []).filter((p) => path.isAbsolute(p)).map((p) => `  (subpath ${lit(p)})`),
+    ...READ_DENIED_IN_ROOT.subpaths.map((p) => `  (subpath ${lit(mac.join(f.root, p))})`),
+    ...READ_DENIED_IN_ROOT.files.map((p) => `  (literal ${lit(mac.join(f.root, p))})`),
+    ...(daemon !== mac.join(f.root, 'daemon') ? [`  (subpath ${lit(daemon)})`] : []),
+    ...(f.secretsDirs ?? []).filter((p) => mac.isAbsolute(p) && p !== mac.join(f.root, 'secrets')).map((p) => `  (subpath ${lit(p)})`),
+    ...(f.readDenied ?? []).filter((p) => mac.isAbsolute(p)).map((p) => `  (subpath ${lit(p)})`),
   ];
   return [
     ';; reads: the daemon\'s folder, the secrets and the root\'s record are closed (w5546), except what workers read there',
@@ -192,8 +225,10 @@ function readRules(f: WorkerFence): string[] {
     ')',
     '(allow file-read-data',
     `  (literal ${lit(daemon)})`,
-    ...FENCE_READ_ALLOW.map((p) => `  (${spot(p)} ${lit(path.join(daemon, p))})`),
-    ...(f.readAllowed ?? []).filter((p) => path.isAbsolute(p)).map((p) => `  (subpath ${lit(p)})`),
+    ...FENCE_READ_ALLOW.map((p) => `  (${spot(p)} ${lit(mac.join(daemon, p))})`),
+    // w5957 (N6): the bench queue in the root's own daemon folder (person.json: unity-slot run's person-play hold).
+    ...fenceRootReadBack(f.root, mac.join).map((p) => `  (subpath ${lit(p)})`),
+    ...(f.readAllowed ?? []).filter((p) => mac.isAbsolute(p)).map((p) => `  (subpath ${lit(p)})`),
     ')',
     ...(f.ownerSecrets ? ownerSecretRules(f.ownerSecrets.mach) : []),
   ];
@@ -221,19 +256,23 @@ const confstr = (name: string) => execFileSync('/usr/bin/getconf', [name], { enc
  * The fence for this daemon's agents, or undefined when it is off: daemon.json `workerFence` is not "seatbelt", the
  * machine is not a Mac, it has no worker root, or sandbox-exec is missing.
  */
-export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS.Platform; home: string; extraWritable?: string[]; workFolders?: (string | undefined)[]; prefDeny?: boolean; exists?: (p: string) => boolean; getconf?: (name: string) => string }): WorkerFence | undefined {
+export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS.Platform; home: string; extraWritable?: string[]; workFolders?: (string | undefined)[]; prefDeny?: boolean; lockStore?: boolean; sharedLock?: boolean; exists?: (p: string) => boolean; getconf?: (name: string) => string }): WorkerFence | undefined {
   if (o.setting !== 'seatbelt' || (o.platform ?? process.platform) !== 'darwin' || !o.root) return undefined;
   if (!(o.exists ?? fs.existsSync)(SANDBOX_EXEC)) return undefined;
   const get = o.getconf ?? confstr;
   return {
     kind: 'seatbelt',
     root: real(o.root),
-    open: openChildren(o.root, o.workFolders, READ_ONLY_IN_ROOT.subpaths),
+    // w5614: with the store lock, the main clone (`repo`) is read-only too (machine/storeLock.ts).
+    open: openChildren(o.root, o.workFolders, o.lockStore ? [...READ_ONLY_IN_ROOT.subpaths, STORE_CHILD] : READ_ONLY_IN_ROOT.subpaths),
     home: real(o.home),
     darwinTemp: real(get('DARWIN_USER_TEMP_DIR')),
     darwinCache: real(get('DARWIN_USER_CACHE_DIR')),
     ...(o.extraWritable?.length ? { extraWritable: o.extraWritable.map(real) } : {}),
     ...(o.prefDeny ? { prefDeny: true } : {}),
+    ...(o.sharedLock
+      ? { sharedLocked: sharedLockRel().map((r) => mac.join(real(o.root!), r)), sharedLockParents: [...sharedLockParents().keys()].map((r) => mac.join(real(o.root!), r)) }
+      : {}),
   };
 }
 
@@ -241,11 +280,13 @@ export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS
  * What a fenced agent's environment adds: Claude Code's own temp (task output, its /tmp/cc-socks messaging socket) moves
  * into the root, and the auto-updater, which writes ~/.local/share/claude, is off. TMPPREFIX: zsh writes each here-document
  * to /tmp/zshXXXXXX, which the fence refuses (w5397, m5: "can't create temp file for here document: operation not
- * permitted"); its files go to <root>/tmp/zshXXXXXX instead, and zsh removes each once read. uv's folders
+ * permitted"); its files go to <root>/tmp/zshXXXXXX instead, and zsh removes each once read. Both are the fallback only
+ * (w5616): an agent's own temp folder sets them for itself (cleanup.ts sessionTempEnv), and the daemon spreads this env
+ * before it, so one slot's here-documents and sockets are not in a folder every slot writes. uv's folders
  * (w5693, w5745) are not set here: machine/sharedCaches.ts sandboxUvEnv gives every sandbox agent, fenced or not, and its
  * editor the workers' ones, by one rule.
  */
-export const fenceEnv = (f: WorkerFence): Record<string, string> => ({ CLAUDE_CODE_TMPDIR: path.join(f.root, 'tmp', 'claude-code'), DISABLE_AUTOUPDATER: '1', TMPPREFIX: path.join(f.root, 'tmp', 'zsh') });
+export const fenceEnv = (f: WorkerFence): Record<string, string> => ({ CLAUDE_CODE_TMPDIR: mac.join(f.root, 'tmp', 'claude-code'), DISABLE_AUTOUPDATER: '1', TMPPREFIX: mac.join(f.root, 'tmp', 'zsh') });
 
 /** The argv that runs `command args` inside the fence. */
 export const fencedArgv = (f: WorkerFence, command: string, args: string[], own?: OwnTranscript) => [SANDBOX_EXEC, '-p', seatbeltProfile(f, own), command, ...args];
@@ -270,7 +311,12 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
   const sid = sessionIdOf(o.args);
   const home = o.env.CLAUDE_CONFIG_DIR;
   if (!sid || !home || !path.isAbsolute(home)) return undefined;
-  const projects = path.join(real(home), 'projects');
+  // A slot home whose `projects` was swapped for a link elsewhere (between its launch's ensureSlotHome and this spawn) gets
+  // no rule, never one for wherever the link leads (review w7005; Linux: machine/writeLock.ts transcriptRules).
+  if (path.basename(path.dirname(home)) === SLOT_HOMES_CHILD && !slotProjectsLinked(home, path.dirname(path.dirname(home)))) return undefined;
+  // w5616: a slot's own Claude home links `projects` to the shared one's (claudeHome.ts ensureSlotHome); the rules name the
+  // folder it leads to, since Seatbelt matches the path a write resolves to.
+  const projects = real(path.join(real(home), 'projects'));
   if (!projects.startsWith(f.root + path.sep)) return undefined;
   for (const cwd of new Set(o.cwd ? [o.cwd, real(o.cwd)] : [])) {
     try {
@@ -289,7 +335,7 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
  */
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
   return (o: SpawnOptions): SpawnedProcess => {
-    fs.mkdirSync(fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
+    fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
     const [cmd, ...args] = fencedArgv(f, o.command, o.args, ownTranscriptOf(f, o));
     const child: ChildProcess = run(cmd, args, { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, signal: o.signal, stdio: ['pipe', 'pipe', 'pipe'] });
     let tail = '';

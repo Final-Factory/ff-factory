@@ -2,29 +2,40 @@
 // clone, each on its own branch in the configured sandbox root, with its own Library (seeded warm) and at most one
 // Unity editor. The portal keeps the labels and agents; this keeps the folders, git and the editors, and reports every
 // change as a snapshot. State survives daemon restarts in <app_dir>/sandboxes.json.
+import { slotCacheEnv, type SharedLockSetting } from './slotCaches.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { branchProblem, pickEditorLog, pruneEditorLogs, slugify, withBaseRepoLock } from '../server/sandboxes.ts';
 import { switchBranch } from '../server/switchBranch.ts';
 import { restoreCommittedBytes } from '../server/committedBytes.ts';
-import { recordForeign, saveWork, someFiles, type SaveResult } from '../server/saveWork.ts';
+import type { CheckoutPinMode } from '../server/checkoutPin.ts';
+import { recordForeign, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
 import { readGitStatus } from '../server/gitStatus.ts';
 import { diskLevel } from '../server/hostHealth.ts';
 import { bridgeUpSince } from '../server/unityHang.ts';
 import { sandboxGameDataEnv } from './gameData.ts';
-import { sandboxUvEnv } from './sharedCaches.ts';
+import { ensureOwnDir } from './ownDir.ts';
+import { TEST_HISTORY_DIR_VARIABLE, testHistoryEnv } from './testHistorySpool.ts';
+import { editorTmpdirEnv, sandboxUvEnv } from './sharedCaches.ts';
+import { editorSystemTempEnv } from './daemonTemp.ts';
 import { copyTree, lowerPriority, removeTree, run, type RunResult } from '../server/proc.ts';
 import { LIBRARY_CACHES, staleUnityLibraries } from '../server/cleanup.ts';
 import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type TrimResult } from '../server/cacheTrim.ts';
 import { checkArray, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
 import { armScriptReimport } from './scriptReimport.ts';
+import { daemonGit } from './storeLock.ts';
+import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
+import type { RawGit } from '../server/isolatedFetch.ts';
 import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
-import { MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
+import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
+import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
 import type { BenchTicket } from './benchQueue.ts';
 import type { IdleCloseResult } from './liveIdle.ts';
 import { isPersonTicket } from './personPlay.ts';
 import type { DiskLevel, GitStatus, MachineSandboxIdleClosed, MachineSandboxUnity, SandboxPoolSettings, SandboxStatus } from '../shared/types.ts';
+import { describeCounted, type CensusAgent } from '../server/agentCensus.ts';
+import { liveRunWarning, type LiveRunAction } from './liveRunGuard.ts';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const GB = 1024 ** 3;
@@ -80,12 +91,16 @@ interface Rec {
 
 /** The editor side of one sandbox: its MacUnity and hang/crash watch (a fake in tests). */
 export interface SandboxEditor {
-  unity: Pick<MacUnity, 'start' | 'stop' | 'status' | 'editors' | 'logFile'> & Partial<Pick<MacUnity, 'burstNote'>>;
+  unity: Pick<MacUnity, 'start' | 'stop' | 'status' | 'editors' | 'logFile'> & Partial<Pick<MacUnity, 'burstNote' | 'release'>>;
   watch?: Pick<MacUnityWatch, 'tick' | 'expectExit' | 'describe'>;
 }
 
 export interface PoolDeps {
   git(args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<RunResult>;
+  /** w7790: the daemon's git with no repository bound, for the store's own fetch (default: daemonRawGit). */
+  rawGit?: RawGit;
+  /** w6412: after a switch, what to say about git packages the cache lacks (and, editorGitPackages on, their mirrors begun). */
+  gitPackagesAfterSwitch?(dir: string): string | undefined;
   copyTree(src: string, dst: string, signal?: AbortSignal, mode?: 'robocopy' | 'clone', exclude?: string[]): Promise<void>;
   /**
    * Bytes a Library copy writes up front: the source's size when it is a full copy (robocopy on Windows), undefined
@@ -121,6 +136,15 @@ export interface PoolOptions {
   activity(id: string): { busy: boolean; lastActivityMs: number };
   /** Something changed: send the portal a snapshot. */
   onChange(): void;
+  /** w5614: the store lock holds (machine/storeLock.ts): new sandboxes are slot repos even with slot_repos off. */
+  storeLocked?: () => boolean;
+  /**
+   * w7744: how often the main clone fetches origin by itself (machine/storeFetch.ts), ms; unset or 0: never (tests). Slot
+   * repos' fetches no longer move the store's refs, so without it the store is fetched only when a sandbox is made.
+   */
+  storeFetchMs?: number;
+  /** w7100: what a save's or a record's pin warning does here (server/checkoutPin.ts), from the portal's checkoutPin setting; unset "warn". */
+  checkoutPin?: () => CheckoutPinMode;
   /** For the orchestrator: an editor restarted or given up on, the disk guard, an idle editor stopped. */
   onEvent(e: { text: string; sandbox?: string; restarted?: boolean; unity?: boolean; checkpoint?: boolean }): void;
   idleStopMinutes?: number;
@@ -146,6 +170,14 @@ export interface PoolOptions {
    * is live there and no editor or build has the project open.
    */
   releaseSweep?(sandboxPath: string): Promise<{ files: number; bytes: number }>;
+  /**
+   * w6378: the runs of a sandbox's worker that still live there though no agent does (a night it started, a unity-slot
+   * run, a batchmode Unity), each in words; empty when none. With it, a trim, a release or a delete of a sandbox with such
+   * a run logs a WARNING and goes ahead as before (liveRunGuard warn, machine/liveRunGuard.ts). Unset or failing: no line.
+   */
+  liveRun?(id: string, sandboxPath: string): Promise<string[]>;
+  /** w6902: a look just before an editor of this sandbox starts (the orphaned licensing client check); a failure is ignored. */
+  beforeLaunch?(id: string): Promise<void>;
   /** A line for the daemon's log. */
   log?(line: string): void;
   /** Why a sandbox editor may not start now (the machine's host guard, w466: the drive is gone, disk space is low), or undefined. */
@@ -225,12 +257,46 @@ export type LfsDedup = { bytes: number } | { skipped: string };
  * smudges every LFS file into a full copy: 9.1 GB of each game worktree on lothdesktop, its proof videos, art and FMOD audio
  * (5,026 files; the dedup took 9 s there, measured 2026-10-19). git-lfs does nothing where the file system cannot clone (NTFS,
  * ext4) and refuses a worktree with any uncommitted or untracked change. Never throws.
+ *
+ * w6432: git-lfs's dedup puts back only each file's mode, not its times, so every cloned file's mtime is new and the
+ * index's stat data no longer matches: the next `git status` re-reads every LFS file through the clean filter (17.2 s for
+ * 200 files of 400 MB on lothdesktop at 100% CPU, measured; slot1's 8.5 GB ran past switchBranch's 120 s timeout, and
+ * w6431's start failed). The content is the same bytes, so the times taken before the dedup are put back after it, and the
+ * index stays clean (0 stale entries after, 57 ms for the next status, measured). Without the list of files, no dedup.
  */
 export async function lfsDedup(git: PoolDeps['git'], dir: string, signal?: AbortSignal): Promise<LfsDedup> {
-  const res = await git(['-C', dir, 'lfs', 'dedup'], { timeoutMs: 10 * 60_000, signal }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
+  const failed = (e: Error) => ({ code: -1, stdout: '', stderr: e.message });
+  const ls = await git(['-C', dir, 'lfs', 'ls-files', '--name-only'], { timeoutMs: 5 * 60_000, signal }).catch(failed);
+  if (ls.code !== 0) return { skipped: `could not list the LFS files: ${tail(ls.stderr || ls.stdout) || `exit ${ls.code}`}` };
+  const times = await lfsTimes(dir, ls.stdout);
+  const res = await git(['-C', dir, 'lfs', 'dedup'], { timeoutMs: 10 * 60_000, signal }).catch(failed);
+  // An aborted dedup (the trim's timeout won, and the sandbox may already be back in use) gets no times back: a checkout's
+  // new bytes of the same size would be stamped with the old mtime and hidden from git status (w6453's review).
+  if (!signal?.aborted) await restoreLfsTimes(dir, times, signal);
   if (res.code !== 0) return { skipped: tail(res.stderr || res.stdout) || `exit ${res.code}` };
   const m = /De-duplicated\s+size:\s*(\d+)\s*bytes/i.exec(res.stdout + res.stderr);
   return { bytes: m ? Number(m[1]) : 0 };
+}
+
+/** Each listed LFS file's size and times before a dedup (w6432); a file that cannot be read is left out. Exported for tests. */
+export async function lfsTimes(dir: string, names: string): Promise<Map<string, fs.Stats>> {
+  const out = new Map<string, fs.Stats>();
+  for (const name of names.split(/\r?\n/).filter(Boolean)) {
+    const st = await fs.promises.stat(path.join(dir, name)).catch(() => undefined);
+    if (st?.isFile()) out.set(name, st);
+  }
+  return out;
+}
+
+/** Put back the times lfsTimes took, on every file whose size is still the same (the dedup's clone is the same bytes); it stops once `signal` aborts. Never throws. */
+export async function restoreLfsTimes(dir: string, times: Map<string, fs.Stats>, signal?: AbortSignal): Promise<void> {
+  for (const [name, was] of times) {
+    if (signal?.aborted) return;
+    const p = path.join(dir, name);
+    const now = await fs.promises.stat(p).catch(() => undefined);
+    if (!now || now.size !== was.size || now.mtimeMs === was.mtimeMs) continue;
+    await fs.promises.utimes(p, was.atime, was.mtime).catch(() => undefined);
+  }
 }
 
 /** The log's words for an lfsDedup result. */
@@ -265,9 +331,10 @@ export function samePath(a: string, b: string, platform: NodeJS.Platform = proce
 }
 
 /** Live agents across a machine's sandboxes against the pool's total (maxAgents), as a refusal, or undefined. Exported for tests. */
-export function totalAgentsRefusal(liveInSandboxes: number, settings: Pick<SandboxPoolSettings, 'maxAgents'> | undefined | null): string | undefined {
+export function totalAgentsRefusal(liveInSandboxes: number, settings: Pick<SandboxPoolSettings, 'maxAgents'> | undefined | null, counted?: readonly CensusAgent[]): string | undefined {
   const max = settings?.maxAgents;
-  return max !== undefined && liveInSandboxes >= max ? `already ${liveInSandboxes} agents running in this machine's sandboxes (max_sandbox_agents ${max}); stop one first` : undefined;
+  // w5972: the agents it counted, by id: beast's refusal of 06:37:34Z on 2026-11-26 named none, while the portal counted 2.
+  return max !== undefined && liveInSandboxes >= max ? `already ${liveInSandboxes} agents running in this machine's sandboxes (max_sandbox_agents ${max}); stop one first${counted ? `; counted: ${describeCounted(counted)}` : ''}` : undefined;
 }
 
 /** Running editors to stop for being idle: up, no agent mid-turn there, nothing done there for `idleMinutes`. Exported for tests. */
@@ -303,16 +370,62 @@ export async function treeBytes(dir: string): Promise<number | undefined> {
 /**
  * A sandbox editor's own environment: its game data folder, and (w5745) the workers' uv folders its agent has
  * (sharedCaches.ts sandboxUvEnv), not the daemon's Medium ones, which a Low or fenced editor cannot write. An editor
- * already runs its sandbox's code, which workers write, so a worker's uv folder adds no new reach. No root: none.
+ * already runs its sandbox's code, which workers write, so a worker's uv folder adds no new reach. w5833: and with `tmpdir`
+ * (daemon.json `editorTmpdir` "on"), its own TMPDIR inside the root on macOS and Linux (sharedCaches.ts editorTmpdirEnv).
+ * w5616: and its own test-history spool folder (FF_TEST_HISTORY_DIR, testHistorySpool.ts), which editorLaunchEnv makes. No root: none.
  */
-export function sandboxEditorEnv(env: NodeJS.ProcessEnv, sandbox: string, root: string | undefined): Record<string, string> {
-  return { ...sandboxGameDataEnv(env, sandbox), ...sandboxUvEnv(env, root) };
+export function sandboxEditorEnv(env: NodeJS.ProcessEnv, sandbox: string, root: string | undefined, tmpdir = false, platform: NodeJS.Platform = process.platform, sharedLock: SharedLockSetting = 'off'): Record<string, string> {
+  // w6000: without its own TMPDIR the editor gets the system temp folder back, not the daemon's (<root>/tmp-daemon).
+  const own = editorTmpdirEnv(root, sandbox, tmpdir, platform);
+  // w5615: with the shared lock, the sandbox's own clones of the tool caches and its own determinism-audit folder.
+  return { ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
 }
 
+/**
+ * w5833 (review F1): the environment an editor launches with, worked out at each start. Its TMPDIR folder is made then
+ * (a folder deleted since the last start comes back); when it cannot be made or written, the editor starts without
+ * TMPDIR (the system temp folder, as with the switch off) and the reason is logged, so a bad folder never stops an editor.
+ */
+export function editorLaunchEnv(env: Record<string, string>, f: { mkdirSync: typeof fs.mkdirSync; accessSync: typeof fs.accessSync }, log: (line: string) => void): Record<string, string> {
+  // w5616: the sandbox's own spool folder, made at each start (a link planted there is replaced: ownDir.ts); the recorder falls back to the shared folder without it.
+  if (env[TEST_HISTORY_DIR_VARIABLE]) {
+    try {
+      ensureOwnDir(env[TEST_HISTORY_DIR_VARIABLE]);
+    } catch (e) {
+      log(`editor ${TEST_HISTORY_DIR_VARIABLE} ${env[TEST_HISTORY_DIR_VARIABLE]} could not be made (${(e as Error).message}): the recorder keeps to the shared test-history folder`);
+      const { [TEST_HISTORY_DIR_VARIABLE]: _, ...rest } = env;
+      env = rest;
+    }
+  }
+  if (!env.TMPDIR) return env;
+  try {
+    f.mkdirSync(env.TMPDIR, { recursive: true });
+    f.accessSync(env.TMPDIR, fs.constants.W_OK);
+    return env;
+  } catch (e) {
+    log(`editor TMPDIR ${env.TMPDIR} is not usable (${(e as Error).message}): it starts with the system temp folder`);
+    const { TMPDIR: _, ...rest } = env;
+    // w6000: the system temp folder named again, not the daemon's own (<root>/tmp-daemon) inherited from its environment.
+    return { ...rest, ...editorSystemTempEnv(process.env) };
+  }
+}
+
+/** w7790: the daemon's git, no repository bound (every call names its folder): the store's fetch runs in a folder of its own. */
+export const daemonRawGit: RawGit = (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...ENV, ...opts.env } }));
+
 /** The real machine: git in the main clone, robocopy/cp for the Library, the daemon's Unity code. */
-export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: string, where: UnityLocation = {}, log: (line: string) => void = () => undefined, fence?: () => EditorFence | undefined, root?: string): PoolDeps {
+export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: string, where: UnityLocation = {}, log: (line: string) => void = () => undefined, fence?: (sandbox?: string) => EditorFence | undefined, root?: string, editorTmpdir = false, sharedLock: () => SharedLockSetting = () => 'off', gitPackagesMode: () => GitPackagesMode = () => 'warn'): PoolDeps {
+  // w6412: one mirror set for every sandbox, fetched with the daemon's own git and credential (outside the worker fence).
+  const gitPackages = new GitPackages({
+    mode: gitPackagesMode,
+    root,
+    platform,
+    log,
+    git: (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, env: ENV })),
+  });
+  const lowFenced = () => platform === 'win32' && isLowFence(fence?.());
   // One process listing serves every sandbox's watch in a look (a CIM query costs seconds on Windows).
-  const base = realDeps(platform);
+  const base = realDeps(platform, log);
   let cached: { at: number; p: Promise<Proc[]> } | undefined;
   const procs = () => {
     if (!cached || Date.now() - cached.at > 5000) cached = { at: Date.now(), p: base.procs() };
@@ -320,7 +433,10 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
   };
   const shared: UnityDeps = { ...base, procs };
   return {
-    git: (args, opts = {}) => run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: ENV }),
+    // w5614: daemonGit marks the daemon's own git calls, which the store lock's warning leaves out (machine/storeLock.ts).
+    git: (args, opts = {}) => daemonGit(run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: ENV })),
+    rawGit: daemonRawGit,
+    gitPackagesAfterSwitch: (dir) => gitPackages.afterSwitch(dir, lowFenced()),
     copyTree: (src, dst, signal, mode, exclude) => copyTree(src, dst, { signal, mode, exclude }),
     libraryCopyBytes: async (src, mode) => (platform === 'win32' && mode !== 'clone' ? treeBytes(src) : undefined),
     removeTree,
@@ -334,7 +450,9 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
     },
     procs,
     editor: (sb, logFile, report) => {
-      const unity = new MacUnity(sb.path, shared, undefined, platform, where, { logFile, fence, env: sandboxEditorEnv(process.env, sb.id, root) });
+      const env = sandboxEditorEnv(process.env, sb.id, root, editorTmpdir, platform, sharedLock());
+      if (editorTmpdir && platform !== 'win32' && !editorTmpdirEnv(root, sb.id, true, platform).TMPDIR) log(`sandbox ${sb.id}: editorTmpdir is on but ${root ?? 'no root'} is too long for it (or unset): the editor keeps the system temp folder`);
+      const unity = new MacUnity(sb.path, shared, undefined, platform, where, { logFile, fence: fence && (() => fence(sb.id)), env: () => editorLaunchEnv(env, fs, (line) => log(`sandbox ${sb.id}: ${line}`)), gitPackages });
       return { unity, watch: new MacUnityWatch(unity, report, { log }) };
     },
     bridgeUp: (project, since) => bridgeUpSince(project, since),
@@ -343,6 +461,11 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
     lowerPriority,
   };
 }
+
+/** How long an aborted slot-repo conversion gets to end its git call before the pool tidies up (w5614). */
+const CONVERT_SETTLE_MS = 10_000;
+/** After a conversion at a placement fails, placements in that sandbox skip it this long; convertIdle still tries (w5614). */
+const CONVERT_BACKOFF_MS = 6 * 60 * 60_000;
 
 export class SandboxPool {
   private readonly o: PoolOptions;
@@ -368,6 +491,8 @@ export class SandboxPool {
   private readonly remade = new Set<string>();
   /** Sandboxes whose Library caches are being trimmed now (w898). */
   private readonly trimming = new Map<string, Promise<TrimResult>>();
+  /** w6378: the last live-run look of each sandbox (tests wait on it); it never holds up what it looks for. */
+  readonly liveRunLooks = new Map<string, Promise<string | undefined>>();
   /** Per sandbox: whether it had a live agent at the last look, so the moment the last one goes is seen. */
   private readonly occupied = new Map<string, boolean>();
   /** w1615: editor starts queued in the bench queue; w1860: the tickets of editors booting or running (held while they run). */
@@ -395,7 +520,19 @@ export class SandboxPool {
   private reseeding = false;
   private lastConvertLookAt = 0;
   private converting = false;
+  /** convertIdle's last reason to pass each worktree sandbox by (w5614): logged when it changes, not every look. */
+  private readonly convertSkip = new Map<string, string>();
+  /**
+   * The longest a conversion at a placement (switch) may wait for the main clone's lock, and then take once it holds it,
+   * before the switch goes on with the worktree (w5614). 90 s each: the portal gives a whole switch 10 min
+   * (server/machines.ts) and switchBranch's own locked fetch 5 min of it (w6086's review, finding 2).
+   */
+  private convertAtPlacementMs = 90_000;
+  /** When a conversion at a placement last failed or timed out, per sandbox: placements skip it for CONVERT_BACKOFF_MS (w6086, finding 1). */
+  private readonly convertFailedAt = new Map<string, number>();
   private ticking = false;
+  /** w7744: the main clone's own fetch of origin (machine/storeFetch.ts); made at the first tick of a pool with settings. */
+  private storeFetcher?: StoreFetcher;
 
   constructor(o: PoolOptions, d: PoolDeps) {
     this.o = o;
@@ -403,6 +540,11 @@ export class SandboxPool {
     this.settings = o.settings ?? undefined;
     this.settled = !o.awaitConfigure;
     this.load();
+  }
+
+  /** w5614: new sandboxes are slot repos: the pool setting, or the store lock holding (a worktree could not commit then). */
+  private slotMode(): 'new' | 'all' | undefined {
+    return this.settings?.slotRepos ?? (this.o.storeLocked?.() ? 'new' : undefined);
   }
 
   /** The pool settings (the portal's welcome, or daemon.json until then); null: this machine has no sandboxes. */
@@ -429,7 +571,7 @@ export class SandboxPool {
     // would forget its sandboxes, and the portal their labels and agents with them (w424).
     let rows: Rec[] | undefined;
     try {
-      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray });
+      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray, inPlace: true });
     } catch (e) {
       this.o.onEvent({ text: `could not read ${this.o.stateFile}: ${(e as Error).message}` });
     }
@@ -454,8 +596,9 @@ export class SandboxPool {
   private save() {
     try {
       fs.mkdirSync(path.dirname(this.o.stateFile), { recursive: true });
-      // Fsynced, then renamed into place, with the last good versions kept beside it (server/durable.ts).
-      writeJsonDurable(this.o.stateFile, [...this.recs.values()], { indent: 2 });
+      // Fsynced, with the last good versions kept beside it (server/durable.ts). In place (w5957): workers' fences give
+      // sandboxes.json back (server/daemonReads.ts FENCE_FILE_WRITERS), and a rename would make a file they cannot read.
+      writeJsonDurable(this.o.stateFile, [...this.recs.values()], { indent: 2, inPlace: true });
     } catch (e) {
       this.o.onEvent({ text: `could not save ${this.o.stateFile}: ${(e as Error).message}` });
     }
@@ -695,7 +838,7 @@ export class SandboxPool {
     if (problem) throw new Error(problem);
     if (req.base.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(req.base)) throw new Error(`base "${req.base}" is not a usable ref`);
     if (this.disk.level !== 'ok') throw new Error(`disk space is ${this.disk.level} on ${s.root} (${((this.disk.freeBytes ?? 0) / GB).toFixed(0)} GB free); new sandboxes wait until space is freed`);
-    const holder = this.settings?.slotRepos ? this.slotBranchHolder(id, req.branch, true) : undefined;
+    const holder = this.slotMode() ? this.slotBranchHolder(id, req.branch, true) : undefined;
     if (holder) throw new Error(`branch ${req.branch} is checked out in sandbox ${holder}: one sandbox holds a branch at a time`);
     if (this.recs.has(id)) throw new Error(`sandbox "${id}" already exists on this machine`); // raced another create
     const r: Rec = { id, branch: req.branch, base: req.base, path: dir, createdAt: new Date(this.d.now()).toISOString(), status: 'creating', statusDetail: 'queued' };
@@ -728,7 +871,12 @@ export class SandboxPool {
       step('waiting for the main clone');
       await withBaseRepoLock(async () => {
         step('fetching origin');
-        await must(['fetch', '--prune', 'origin'], 15 * 60_000);
+        // w7773: the main clone's origin must be a GitHub repository before the daemon fetches it (w6099), and w7790: the
+        // fetch takes the URL that was checked, in the daemon's own git folder, reading none of the store's config.
+        const net = this.storeNet();
+        if (!net) throw new Error(`no git folder in the main clone ${this.o.repoPath}; the sandbox was not made`);
+        const failed = await fetchStoreOrigin(this.d.git, net, `sandbox ${r.id}'s fetch of origin in the main clone`, signal);
+        if (failed) throw new Error(`${failed}; the sandbox was not made`);
         // git-lfs writes lfs.repositoryformatversion into the clone's shared .git/config the first time it runs there (the
         // checkout's smudge and the dedup below, both outside this lock). A worktree add of another sandbox reading that
         // config meanwhile failed on Windows: "unable to access '.git/config': Permission denied" (w3337: CI's w1918 run on
@@ -757,7 +905,7 @@ export class SandboxPool {
           fs.rmSync(into, { recursive: true, force: true });
         }
         if (added) return;
-        if (this.settings?.slotRepos) {
+        if (this.slotMode()) {
           // w5614: its own repo, borrowing the clone's objects (machine/slotRepo.ts); the checkout below is the same.
           step(`making a slot repo on ${r.branch}`);
           const note = await guardStorePrune(this.d.git, signal);
@@ -869,6 +1017,7 @@ export class SandboxPool {
       this.changed(r, { status: 'error', statusDetail: `delete refused: ${r.path} is not a sandbox folder under ${s.root}` });
       throw new Error(`refusing to delete ${r.path}`);
     }
+    this.warnLiveRun(id, r.path, 'delete');
     const prov = this.provisioning.get(id);
     this.changed(r, { status: 'deleting', statusDetail: prov ? 'cancelling creation' : 'stopping' });
     if (prov) {
@@ -927,6 +1076,7 @@ export class SandboxPool {
       note = res.code === 0 ? ` and branch ${r.branch}` : `; deleting branch ${r.branch} failed: ${tail(res.stderr)}`;
     }
     this.recs.delete(id);
+    this.editors.get(id)?.unity.release?.(); // w6991: a boot check still running ends with it
     this.editors.delete(id);
     this.unityState.delete(id);
     this.git.delete(id);
@@ -979,7 +1129,9 @@ export class SandboxPool {
   release(id: string): string {
     const r = this.require(id);
     if (this.busy.has(id) || r.status === 'creating' || r.status === 'deleting') throw new Error(`sandbox ${id} is ${r.status}; wait until it is done`);
+    this.warnLiveRun(id, r.path, 'release');
     this.recs.delete(id);
+    this.editors.get(id)?.unity.release?.(); // w6991: a boot check still running ends with it
     this.editors.delete(id);
     this.unityState.delete(id);
     this.git.delete(id);
@@ -1007,6 +1159,7 @@ export class SandboxPool {
     if (this.editorUp(id)) return none('its editor is up');
     if (projectOpen(r.path)) return none('an editor or build has the project open');
     const policy = { ...TRIM_DEFAULTS, ...(this.o.trim || {}) };
+    this.warnLiveRun(id, r.path, `Library cache trim (${why})`);
     this.changed(r, { status: 'cleanup', statusDetail: `trimming the Library caches (${why})` });
     const ac = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1056,6 +1209,37 @@ export class SandboxPool {
   }
 
   /**
+   * w6378, warn only: say in the log when `action` hits a sandbox where a run of its worker still lives (liveRun). Not
+   * awaited and never thrown: the trim, release or delete goes ahead exactly as before, whatever the look answers or how
+   * long it takes (at most 30 s, then it gives up and says so).
+   */
+  private warnLiveRun(id: string, sandboxPath: string, action: LiveRunAction): void {
+    const look = this.o.liveRun;
+    if (!look) return;
+    const said = (async (): Promise<string | undefined> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const holders = await Promise.race([
+          look(id, sandboxPath),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('no answer in 30 s')), 30_000);
+            timer.unref?.();
+          }),
+        ]);
+        const line = liveRunWarning(id, action, holders);
+        if (line) this.o.log?.(line);
+        return line;
+      } catch (e) {
+        this.o.log?.(`sandbox ${id}: the live-run look before its ${action} failed (${(e as Error).message}); it goes ahead as before (w6378)`);
+        return undefined;
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    this.liveRunLooks.set(id, said);
+  }
+
+  /**
    * The sandbox other than `id` that holds `branch` where git would no longer refuse it (w5614): a slot repo does not
    * share refs with the clone, so git's "already checked out" never comes. Only when one of the two is a slot repo (or
    * `slotNew`, a sandbox about to be made as one); between worktrees git still refuses, in its own words.
@@ -1083,32 +1267,111 @@ export class SandboxPool {
     if (s?.slotRepos !== 'all' || this.converting || now - this.lastConvertLookAt < 2 * 60_000) return;
     this.lastConvertLookAt = now;
     for (const r of this.recs.values()) {
-      if (r.status !== 'ready' || this.busy.has(r.id) || this.trimming.has(r.id) || this.editorUp(r.id) || projectOpen(r.path)) continue;
-      if (!isWorktree(r.path) || (this.o.liveAgents?.(r.id) ?? 0) > 0 || this.o.activity(r.id).busy) continue;
-      this.converting = true;
-      this.busy.add(r.id);
-      this.changed(r, { status: 'cleanup', statusDetail: 'becoming a slot repo (its own git folder; files untouched)' });
-      try {
-        const line = await withBaseRepoLock(async () => {
-          const note = await guardStorePrune(this.d.git);
-          return `${await convertToSlotRepo(this.d.git, r.path)}${note ? `; ${note}` : ''}`;
-        });
-        this.o.log?.(`sandbox ${r.id}: ${line}`);
-        this.git.set(r.id, await this.d.gitStatus(r.path).catch(() => undefined));
-      } catch (e) {
-        // A worktree it never swapped is still a whole worktree; one it did is a whole slot repo (finishConversion).
-        try {
-          finishConversion(r.path);
-        } catch {
-          // reported below
-        }
-        this.o.onEvent({ text: `sandbox ${r.id}: could not become a slot repo: ${(e as Error).message}` });
-      } finally {
-        this.busy.delete(r.id);
-        this.converting = false;
-        this.changed(r, { status: 'ready', statusDetail: undefined });
+      if (!isWorktree(r.path)) {
+        this.convertSkip.delete(r.id);
+        continue;
       }
+      const why = this.convertBlocker(r) ?? ((this.o.liveAgents?.(r.id) ?? 0) > 0 ? 'an agent is live there' : this.o.activity(r.id).busy ? 'an agent is mid-turn there' : undefined);
+      if (why) {
+        // Why a worktree is passed by (w5614: BEAST's slot3 never converted and its log never said why).
+        if (this.convertSkip.get(r.id) !== why) this.o.log?.(`sandbox ${r.id}: not becoming a slot repo yet: ${why}; it converts when it is free, or when a worker is placed there`);
+        this.convertSkip.set(r.id, why);
+        continue;
+      }
+      this.convertSkip.delete(r.id);
+      await this.convert(r);
       return;
+    }
+  }
+
+  /** What stops a conversion of this sandbox now, whoever asks, live agents aside; undefined: nothing. */
+  private convertBlocker(r: Rec): string | undefined {
+    if (r.status !== 'ready') return `it is ${r.status}`;
+    if (this.busy.has(r.id)) return 'the pool is working on it';
+    if (this.trimming.has(r.id)) return 'its Library caches are being trimmed';
+    if (this.editorUp(r.id)) return 'its editor runs';
+    if (projectOpen(r.path)) return 'an editor or build has the project open (Temp/UnityLockfile)';
+    return undefined;
+  }
+
+  /**
+   * Turn one worktree sandbox into a slot repo (w5614). Never throws: a failure leaves a whole worktree and is reported.
+   * With timeoutMs (the conversion at a placement): past it the conversion is aborted (its git calls take the signal, and
+   * one still waiting for the main clone's lock does nothing once it gets it), the sandbox is left a whole worktree or a
+   * whole slot repo (finishConversion), and the caller goes on.
+   */
+  private async convert(r: Rec, timeoutMs?: number): Promise<boolean> {
+    this.converting = true;
+    this.busy.add(r.id);
+    this.changed(r, { status: 'cleanup', statusDetail: 'becoming a slot repo (its own git folder; files untouched)' });
+    const ac = new AbortController();
+    const signal = ac.signal;
+    const gone = () => {
+      if (signal.aborted) throw new Error('aborted: it took too long');
+    };
+    let held: () => void = () => undefined;
+    const lockHeld = new Promise<void>((res) => (held = res));
+    let tookLock = false;
+    const work = withBaseRepoLock(async () => {
+      gone();
+      tookLock = true;
+      held();
+      const note = await guardStorePrune(this.d.git, signal);
+      gone();
+      return `${await convertToSlotRepo(this.d.git, r.path, signal)}${note ? `; ${note}` : ''}`;
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // The time limit counts from when the conversion holds the main clone's lock; a wait for the lock past the same limit
+      // gives up before anything is done (w6086, finding 2: another sandbox's locked fetch could use up the limit).
+      const line = timeoutMs
+        ? await Promise.race([
+            work,
+            new Promise<never>((_, reject) => {
+              const cut = (why: string) => {
+                ac.abort();
+                reject(new Error(why));
+              };
+              timer = setTimeout(() => cut(`the main clone stayed busy for ${Math.round(timeoutMs / 1000)} s; it stays a worktree for now`), timeoutMs);
+              void lockHeld.then(() => {
+                if (signal.aborted) return;
+                clearTimeout(timer);
+                timer = setTimeout(() => cut(`timed out after ${Math.round(timeoutMs / 1000)} s; it stays a worktree for now`), timeoutMs);
+              });
+            }),
+          ])
+        : await work;
+      this.o.log?.(`sandbox ${r.id}: ${line}`);
+      this.convertFailedAt.delete(r.id);
+      if (!timeoutMs) this.git.set(r.id, await this.d.gitStatus(r.path).catch(() => undefined));
+      return true;
+    } catch (e) {
+      work.catch(() => undefined);
+      if (signal.aborted && tookLock) {
+        // Let an aborted git call end (its process is killed on the signal), at most a few seconds: the swap itself has
+        // no await in it, so the work is then either before the swap or past it. A call still waiting for the lock does
+        // nothing when it runs (gone()), so a cut before the lock waits for nothing.
+        await Promise.race([work.catch(() => undefined), new Promise((res) => setTimeout(res, CONVERT_SETTLE_MS))]);
+      }
+      // A worktree it never swapped is still a whole worktree; one it did is a whole slot repo (finishConversion).
+      try {
+        finishConversion(r.path);
+      } catch {
+        // reported below
+      }
+      // The abort can land after the swap (a git call past it was cut): then it did become one (w6086, finding 3).
+      if (isSlotRepo(r.path)) {
+        this.o.log?.(`sandbox ${r.id}: became a slot repo (a step after the swap was cut: ${(e as Error).message.replace(/; it stays a worktree for now$/, '')})`);
+        return true;
+      }
+      if (timeoutMs && tookLock) this.convertFailedAt.set(r.id, Date.now());
+      this.o.onEvent({ text: `sandbox ${r.id}: could not become a slot repo: ${(e as Error).message}${timeoutMs && tookLock ? `; placements skip the conversion for ${CONVERT_BACKOFF_MS / 3_600_000} h, and the idle look still tries` : ''}` });
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.busy.delete(r.id);
+      this.converting = false;
+      this.changed(r, { status: 'ready', statusDetail: undefined });
     }
   }
 
@@ -1372,6 +1635,7 @@ export class SandboxPool {
     this.unityState.set(id, { state: 'starting', detail: 'launching', logPath: logFile, startedAt: this.d.now() });
     this.launchedAt.set(id, this.d.now());
     this.changed();
+    await this.o.beforeLaunch?.(id).catch((e: Error) => this.o.log?.(`sandbox ${id}: the look before the editor start failed, ignored: ${e.message}`));
     try {
       out.push(await ed.unity.start());
       if (ed.unity.burstNote) this.o.onEvent({ text: `sandbox ${id}: ${ed.unity.burstNote}`, sandbox: id });
@@ -1410,6 +1674,13 @@ export class SandboxPool {
     const holder = this.slotBranchHolder(id, branch);
     if (holder) throw new Error(`branch ${branch} is checked out in sandbox ${holder}: one sandbox holds a branch at a time`);
     if (this.editorUp(id)) throw new Error(`the editor of sandbox ${id} is running: stop it first (unity stop), switch, then start it again. A switch under a running editor stops Unity on "The open scene(s) have been modified externally".`);
+    // Slot repos 'all' (w5614): a worktree becomes a slot repo as a worker is placed in it. On a busy machine a sandbox is
+    // free only between a release and the next placement, so convertIdle alone may never see it free (BEAST's slot3,
+    // 2026-11-26). The agent placed waits on this switch; a failure leaves the worktree whole and the switch goes on.
+    // A hang is cut at convertAtPlacementMs and anything thrown is caught: a placement never fails on the conversion.
+    // After a failed one, placements there skip it for CONVERT_BACKOFF_MS, so a worker is not held up at every placement.
+    const failedAt = this.convertFailedAt.get(r.id);
+    if (this.settings?.slotRepos === 'all' && isWorktree(r.path) && !this.converting && !this.convertBlocker(r) && !(failedAt !== undefined && Date.now() - failedAt < CONVERT_BACKOFF_MS)) await this.convert(r, this.convertAtPlacementMs).catch(() => false);
     const slot = isSlotRepo(r.path);
     const took = slot ? await withBaseRepoLock(() => takeStoreBranch(this.d.git, r.path, branch)) : undefined;
     const res = await switchBranch({
@@ -1423,10 +1694,16 @@ export class SandboxPool {
     });
     // What was untracked before this branch's worker came is not its work: a save of this branch leaves it (w2988).
     if (res.from !== res.to) {
-      const foreign = await recordForeign(r.path, res.to).catch(() => []);
+      const foreign = await recordForeign(r.path, res.to, await this.saveLayout(), (l) => this.o.log?.(`sandbox ${id}: ${l}`)).catch((e: Error) => {
+        // w7100: a record refused under enforce (or that failed) is said; the switch itself is done.
+        this.o.log?.(`sandbox ${id}: ${e.message}`);
+        return [] as string[];
+      });
       if (foreign.length) res.notes.push(`${foreign.length} untracked file(s) were already here from before, not yours, and a save of ${res.to} leaves them uncommitted (w2988): ${someFiles(foreign)}`);
     }
     if (took) res.notes.unshift(took);
+    const gp = this.d.gitPackagesAfterSwitch?.(r.path);
+    if (gp) res.notes.push(gp);
     if (slot && res.from && res.from !== res.to) await this.keepInStore(r, res.from);
     this.git.set(id, await this.d.gitStatus(r.path));
     this.changed(r, { branch: res.to });
@@ -1443,13 +1720,24 @@ export class SandboxPool {
   }
 
   /**
+   * w7089: the repository a sandbox's checkout must be a worktree of (the main clone, which no worker writes the location of),
+   * and the object folder a slot repo may borrow from, for the save's pin (server/checkoutPin.ts). Nothing when the main
+   * clone's git folder cannot be read: the save then pins the work tree alone and says why the git folder was not.
+   */
+  private async saveLayout(): Promise<SaveLayout> {
+    const store = await storeGitDir(this.d.git).catch(() => undefined);
+    const pinMode = this.o.checkoutPin?.() ?? 'warn';
+    return store ? { commonDir: store, stores: [path.join(store, 'objects')], pinMode } : { pinMode };
+  }
+
+  /**
    * Commit and push a sandbox's uncommitted work on `branch` before the portal releases it (w656, server/saveWork.ts).
    * The editor may run: git reads the files, it does not rewrite them.
    */
   async saveWork(id: string, branch: string, message: string, env?: NodeJS.ProcessEnv, holdPush?: string): Promise<SaveResult> {
     const r = this.require(id);
     if (r.status !== 'ready') throw new Error(`sandbox ${id} is ${r.status}`);
-    const res = await saveWork({ dir: r.path, branch, message, env, holdPush });
+    const res = await saveWork({ dir: r.path, branch, message, env, holdPush, ...(await this.saveLayout()) });
     if (isSlotRepo(r.path)) await this.keepInStore(r, branch);
     this.git.set(id, await this.d.gitStatus(r.path));
     this.changed(r);
@@ -1463,6 +1751,12 @@ export class SandboxPool {
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
+    // w7744 (w7748's review): first and on its own, so a step below that throws never skips or starves the store's fetch.
+    try {
+      this.fetchStore();
+    } catch (e) {
+      this.o.onEvent({ text: `main clone: the store fetch could not start: ${(e as Error).message}` });
+    }
     try {
       await this.look();
       this.remakeGone();
@@ -1474,6 +1768,36 @@ export class SandboxPool {
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * w7744: start the main clone's fetch of origin when it is due (every storeFetchMs); it runs on behind the tick, under the
+   * main clone's lock, and warns when it fails. Only a machine with a sandbox pool and a main clone on disk.
+   */
+  private fetchStore() {
+    const every = this.o.storeFetchMs ?? 0;
+    if (!(every > 0) || !this.settings || !fs.existsSync(this.o.repoPath)) return;
+    this.storeFetcher ??= new StoreFetcher({
+      git: (args, opts) => this.d.git(args, opts),
+      net: () => this.storeNet(),
+      lock: withBaseRepoLock,
+      now: () => this.d.now(),
+      everyMs: every,
+      log: (line) => this.o.log?.(line),
+      warn: (text) => this.o.onEvent({ text }),
+    });
+    // maybeRun never rejects (its log and warn are guarded); the catch keeps any slip from being an unhandled rejection.
+    void this.storeFetcher.maybeRun()?.catch(() => undefined);
+  }
+
+  /** w7790: the store's fetch: the daemon's raw git, the store's git folder, and a git folder of its own beside the state file. */
+  private storeNet(): StoreNet | undefined {
+    return storeNet(this.d.rawGit ?? daemonRawGit, this.o.repoPath, path.dirname(this.o.stateFile));
+  }
+
+  /** w7744: the store fetch's timer, for tests. */
+  get storeFetch(): StoreFetcher | undefined {
+    return this.storeFetcher;
   }
 
   private async look() {

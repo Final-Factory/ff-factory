@@ -52,3 +52,89 @@ test('w5318: a socket attempt that hangs is abandoned and tried again, so the pa
   expect(second.get('why')).toBe('timeout');
   expect(second.get('tries')).toBe('1');
 });
+
+/**
+ * Installed before the page's own scripts (w7545): the first /ws attempt is slow, a real socket that starts only
+ * `slowMs` after the page asked for it (lothsahn's attempts took 7-9.5 s to reach the portal on 2026-12-01), and every
+ * later attempt hangs. The page connects only if it keeps the slow attempt past SOCKET_CONNECT_TIMEOUT_MS.
+ */
+function slowFirstSocket(slowMs: number) {
+  const Real = window.WebSocket;
+  const w = window as unknown as { __wsUrls: string[]; __wsClosedSlow: boolean };
+  w.__wsUrls = [];
+  w.__wsClosedSlow = false;
+  let first = true;
+  type Fake = {
+    url: string;
+    readyState: number;
+    onopen: ((e: Event) => void) | null;
+    onclose: ((e: CloseEvent) => void) | null;
+    onmessage: ((e: MessageEvent) => void) | null;
+    onerror: ((e: Event) => void) | null;
+    send(d: string): void;
+    close(code?: number, reason?: string): void;
+    addEventListener(): void;
+    removeEventListener(): void;
+  };
+  function Slow(this: unknown, url: string | URL, protocols?: string | string[]) {
+    const u = String(url);
+    if (new URL(u).pathname !== '/ws') return new Real(url, protocols);
+    w.__wsUrls.push(u);
+    const slow = first;
+    first = false;
+    let inner: WebSocket | undefined;
+    const fake: Fake = {
+      url: u,
+      readyState: 0,
+      onopen: null,
+      onclose: null,
+      onmessage: null,
+      onerror: null,
+      send(d) {
+        inner?.send(d);
+      },
+      close(code, reason) {
+        if (slow && fake.readyState === 0) w.__wsClosedSlow = true;
+        fake.readyState = 3;
+        clearTimeout(start);
+        inner?.close(code, reason);
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const start = slow
+      ? setTimeout(() => {
+          inner = new Real(url, protocols);
+          inner.onopen = (e) => {
+            fake.readyState = 1;
+            fake.onopen?.(e);
+          };
+          inner.onmessage = (e) => fake.onmessage?.(e);
+          inner.onclose = (e) => {
+            fake.readyState = 3;
+            fake.onclose?.(e);
+          };
+        }, slowMs)
+      : undefined;
+    return fake;
+  }
+  Object.assign(Slow, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+  (window as unknown as { WebSocket: unknown }).WebSocket = Slow;
+}
+
+test('w7545: an attempt slower than the timeout is kept, not closed, so a slow path costs one attempt, not three', async ({ authed: page }) => {
+  test.setTimeout(60_000);
+  await page.addInitScript(slowFirstSocket, SOCKET_CONNECT_TIMEOUT_MS + 1_500);
+  await page.reload();
+  await expect(page.getByText('Connection lost.')).toBeVisible({ timeout: SOCKET_CONNECT_TIMEOUT_MS });
+  // Every attempt after the first hangs: only the kept slow one can bring the page back.
+  await expect(page.getByText('Connection lost.')).toBeHidden({ timeout: SOCKET_CONNECT_TIMEOUT_MS + 10_000 });
+  const seen = await page.evaluate(() => {
+    const w = window as unknown as { __wsUrls: string[]; __wsClosedSlow: boolean };
+    return { __wsUrls: w.__wsUrls, __wsClosedSlow: w.__wsClosedSlow };
+  });
+  expect(seen.__wsClosedSlow).toBe(false);
+  // A second attempt was tried beside it once it passed the timeout (the w5318 path still runs).
+  expect(seen.__wsUrls.length).toBeGreaterThanOrEqual(2);
+  expect(new URL(seen.__wsUrls[1]).searchParams.get('why')).toBe('timeout');
+});

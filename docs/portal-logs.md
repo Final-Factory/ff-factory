@@ -188,7 +188,14 @@ is back, the same worker session's calls work again with nothing restarted. Read
    their own time and the portal's functions on the stack under them (the minute's totals), then up to three `stall profile:
    block of 1.4 s ending …` lines from the samples taken in each longest block alone (w2044: a once-a-second save sums to
    seconds a minute without ever being the block), and keeps the profile in `<dataDir>/profiles` (the
-   newest six; an ops worker opens one in Chrome DevTools' Performance panel). A window with no stall is dropped.
+   newest six; an ops worker opens one in Chrome DevTools' Performance panel). A window with no stall is dropped. A page's
+   state build of 300 ms or more gets its own line at its window's end, stall or none (w6382): `stall profile: state build
+   of 711 ms ending … Own time: … In the portal's functions: …`, from that build's samples alone (10 ms apart, so a
+   function under 10 ms may be missed); match it to the `page socket open` line whose phases it explains by the time.
+   The windows overlap (w6416): the next one starts before the last one ends, since a start with no profile running makes
+   V8 rebuild its code map by walking the whole heap (1.1-1.7 s on the portal, once a minute, which the loop watch then
+   called a stall the profiler named itself by). A roll of 250 ms or more says where its time went: `stall profile: the
+   window's roll took … ms (next start … ms, end … ms, summaries … ms; N nodes, M samples)`.
 3. `regex: "review:|attachments:"` after that: a worker's publish landing (`publishes N file(s) … from <machine>`) is
    the proof that machine's path works again.
 
@@ -200,16 +207,70 @@ evidence (`ff-agents:evidence-gate`). The lines quote people, players and agents
 Every page's live socket (`/ws`) logs one line when it opens and one when it closes (server/pageSockets.ts), never one per
 message:
 
-- `page socket open: <login> from <address> via funnel|tailnet|local|other, why=<reason> [pageSawCode=<code>] [gap=<s>], state <ms> <KB> (<n> open)`.
+- `page socket open: <login> from <address> via funnel|tailnet|local|other, why=<reason> [pageSawCode=<code>] [gap=<s>], state <ms> <KB> <n> sessions [changed] (<n> open)`.
   `via` is Tailscale Serve's `Tailscale-Funnel-Request` header (funnel), else a Tailscale address (tailnet). `why` is what
   the page says in its URL (web/src/api.ts): `first` (the page loaded), `closed` (its last socket closed; `pageSawCode` is
   the code the browser saw, 1006 for a cut without a close frame), `error` (an attempt that never opened), `stale` (it
   heard nothing, not even the 15 s ping, for 45 s), `visible` (a tab coming back found its socket silent), `online` (the
-  browser's network came back), `timeout` (an attempt still connecting after 10 s was abandoned: the path took it and
-  passed nothing back, as a failing Funnel does; w5318); `why=?` is a page from before w4723. `gap` is how long the page
+  browser's network came back), `timeout` (an attempt still connecting after 10 s: the path took it and
+  passed nothing back, as a failing Funnel does, w5318; since w7545 that attempt is kept beside the new one, up to 30 s
+  in all, and whichever opens first is the page's socket, so a slow attempt's own `page socket open` line can follow the
+  `timeout` one; since w7668 each attempt after one that timed out gets longer to open, 20, 40, then at most 60 s, ±25%,
+  and after two timeouts in a row the page waits 4, 8, 16, then at most 30 s between attempts, ±50%, so pages that
+  timed out together come back apart; a refused attempt, as a portal restart gives, still tries again within about 2 s,
+  w6336; shared/socketPolicy.ts); `why=?` is a page from before w4723. `gap` is how long the page
   was without a live socket; `tries` (w5318) how many attempts failed since its last open socket, so a long `gap` with a
   few `tries` is a page that waited on hung attempts or a sleeping tab, and many `tries` a path that kept refusing.
-  `state` is what building the first full state took; the page's "open" waits on it.
+  `state` is what building the first full state took and its size in JSON; the page's "open" waits on it, and since
+  w5861 it is the only copy the page loads (it no longer fetches `/api/state` first, unless an attempt fails or has not
+  opened after 2.5 s). `<n> sessions` (w5907) is how many sessions it carried: on a first open those the page shows
+  (live, chats, named by a shown request or a sandbox's newest 12, or active in the last 3 days; the older finished ones
+  stay on the server and a view fetches one from `GET /api/sessions?ids=`), and with `changed` a reconnect that
+  got only the sessions changed since the state it held (the page sends its `sessionsRev` as `have`).
+  Since w6382 that holds across a portal restart too: the revs are saved in `session-revs.json` with a content key per
+  session (server/pageState.ts `SessionRevs`), and the start logs `session revs: <n> kept, <n> changed since the last
+  run`. `(build <ms> [<phase> <ms>, ...] json <ms>)` (w6382) names the build's slowest phases of 5 ms or more
+  (server/index.ts `appStateIn`; `kept` is leaving out the parts the page holds unchanged). `(<n> checked)` (w6382) is
+  how many sessions that build looked at again rather than take from `PageSessionsCache`: about 650 of 13,500 on
+  2026-11-27, the ones the page shows, since only a session that drops off the page is remembered as off. Until w6456 a
+  reconnect after a gap over 10 minutes sent no `have` and got every session again (1.9-4.5 MB that day); since then a
+  page sends it after any gap, and the server takes it while the token's run is this one or one of the last 8 saved
+  (`SessionRevs.since`). A page copy that gains or loses its last report with no change to its session (3 days idle, or
+  a shown request naming it) is a new rev too (`SessionRevs.pageCopy`, saved in `session-revs.json`), so the delta
+  still lands where a fresh load does.
+- `, kept <parts>, <n> of <m> requests changed` (w6336, w7720): what a reconnect did not resend. `kept` names the whole
+  parts the page held unchanged; `<n> of <m>` is how many requests (ledger items) went of all. A small ledger is compared
+  request by request. One too long for that (the live one was 4.3 MB on 2026-12-02) is compared in 256 buckets by request
+  id (shared/pageParts.ts `workb`), so `<n>` is every request of each bucket that changed, about 30-40 per changed
+  request; then the list of ids goes too (about 8 characters a request) unless the page holds the same requests in the
+  server's order, newest change first. With nothing changed `<n>` is 0, and the line's `<KB>` is then mostly sessions
+  and the parts not kept: a few tens of KB, where before w7720 every reconnect showed about 4,400 KB. A line with `<KB>`
+  in the thousands and no `requests changed` is a first load, a page loaded before the w7720 deploy (it keeps the old
+  protocol until it reloads), or a page with no copy of its own; one with `<n>` close to `<m>` had nearly every bucket
+  change (a long busy gap, or a deploy that changed the shape of every request).
+- `, queued <ms>` before `(<n> open)` (w7668): how long the open waited for its turn. Each open's first state is built on
+  a turn of the event loop of its own, in arrival order (server/pageOpenQueue.ts), so the machine links' handshakes and
+  the other sockets are served between two pages' builds. Before w7668, opens that arrived together were built back to
+  back in their upgrades' callbacks, 0.2-1 s and 4.5 MB each, while the daemons' 8 s handshakes waited behind them.
+- `page socket closed before its first state: <login>, after <ms>ms queued (<n> queued)` (w7668): the page gave up on
+  that attempt (or left) while it waited for its turn, so no state was built for it.
+- `page socket first state sent: <login> via <path>, <ms>ms after the open` (w5861): only when handing the first state to
+  the network took a second or more, which on a slow path means the page was still taking it in.
+- `page socket ready: <login> via <via>, <ms>ms: open <ms>, first state <ms>, parse <ms>, render <ms>, server build <ms> <KB>; <ms>ms since the page began loading[, script at <ms>ms][, saved copy on screen at <ms>ms]`
+  (w6336, w6763): the page's own timing of its first connect, sent once a socket's first state is on screen. "since the
+  page began loading" is `performance.now()`, so it counts the HTML and script download too. `script at` is when the
+  page's script began running. `saved copy on screen at` (w6763) is when the page had drawn its saved copy of its last
+  state (IndexedDB `ff-page`, shared/pageCache.ts): a usable page before any socket. That copy is saved at most once a
+  minute while the tab is visible and once more as it is hidden or closed, drawn only by the same web build within 24 h,
+  and cleared at sign-out. The first socket of such a load sends the copy's `have` and `parts` (with `u=<login>`, so the
+  server takes them only for that person), and its `page socket open ... why=first` line shows `changed` with a small
+  size. Before w6763 lothsahn's fresh loads took 1.4-10.3 s to ready (median 3.2 s, 4.3-4.6 MB first state, 2026-11-27/28).
+- `page state sizes: <top fields with KB>; <n> sessions, by field: <session fields with KB>` (w5861): where the first
+  state's bytes go, at most once an hour (server/pageState.ts, `stateSizes`). The page's sessions leave out the fields no
+  page code reads and, for a session no shown request names and idle 3 days, its last report (`pageSession`); since
+  w5907 the finished sessions older than 3 days that nothing shown names are left out (`keepsOnPage`).
+- A page's socket is not ended by the ping timeout in its first 60 s (w5861): a first state still downloading holds the
+  ping behind it, and lothsahn's page was dropped eight times in four minutes at 15-27 s open on 2026-11-25.
 - **"Unavailable" while the orchestrator answered** (w5318, lothsahn 2026-11-23: "You were just unavailable for a long
   time"): read the person's `page socket` lines before the agent's timing. Their page had no open socket from 18:53:06 to
   19:07:17Z (a close `by network` 3 s after their message, the next open `why=error gap=622.9s`), while the orchestrator
@@ -225,6 +286,22 @@ A drop is a close `by ping-timeout` or `by network`, or an open with `why=stale`
 To explain a person's drops: `regex: "page socket .*<login>"` around the time, with `grep: "event loop: blocked"` for
 the same minutes.
 
+**Page socket timing (w6762).** After w6336 a reconnect's server build was 0.1-0.5 s, yet pages waited 3-9 s for the
+socket to open and 3-10 s more for the first state, with no event-loop block of a second. Each connect now says where
+those seconds went, measured, not guessed:
+- On the ready line, `; clocks: upgrade in <ms> after the page began, open seen <ms> after it, in+back <ms>, state sent
+  <ms> after it, at the page <ms> after that`. The page sends its clock (Date.now()) when its attempt begins (the URL's
+  `at`), when the socket opens and when the first state arrives (`openEpoch`, `stateEpoch` in its ready message); the
+  server sets its own beside them (the upgrade's arrival, the first state's hand-off to the kernel). Each step crosses the
+  two clocks and is off by their skew; `in+back` cancels it. A big `upgrade in` with a quick `open seen` is the way in
+  (Funnel or tailscaled, before the portal saw the request); a big `at the page` is the way out after the kernel.
+- In parentheses, on the slow sent line (1 s or more) or else on the ready line: `deflate queued <ms>, ran <ms> in <n>
+  chunks <in>KB to <out>KB` (ws's permessage-deflate of the first state: its zlib limiter, then zlib on libuv's thread
+  pool, one pool job and one loop turn per output buffer, 16 KB until w6762 made it 256 KB (`PAGE_DEFLATE`, server/connectTiming.ts) after the first readings showed 77 chunks of a 22 s handoff; `not deflated` under the 16 KB threshold), `kernel <ms>` (from
+  the deflate's end to the write callback: a full socket buffer, tailscaled reading slowly), `pool lag <ms>, loop turn <ms>`
+  (a no-op fs.stat and a setImmediate at the open: the first minus the second is the wait for a free pool thread), and
+  `cpu{vm <n>% of <c> cores, steal <n>%, node <n>%, tailscaled <n>%}` over that connect's own seconds (/proc; a process's
+  % is of one core, so node at 100% is its one thread flat out).
 
 When every socket closes `by network` in the same second, alongside `machine <id> disconnected` for each machine and
 `provider ffbox: ... closed 1006`, the portal did not drop them: tailscaled restarted underneath. Read source `tailscaled`
@@ -234,6 +311,58 @@ about 4 minutes (curl 35 from outside; `invalid-packet-filter ... rejecting all 
 lothsahn's Funnel page could not reconnect for 297 s. Two more Funnel-only drops followed in the next 8 minutes. What sent
 the SIGTERM is not in these logs (no agent transcript, and the host's pathwatch repairs a failing layer, not a healthy one).
 The steady `Drop: TCP{... > ...:59343} no rules matched` line, about one a minute all day, is background noise and not a drop.
+### The Tailscale path of a slow update bundle (w5897)
+
+w5643 (portal-to-BEAST updates at 25-50 KB/s, 2026-11-25 08:12Z to about 10:30Z) could not tell whether the portal's peer
+for BEAST was direct or relayed: on a Windows worker `tailscale status` and `tailscale ping` need an admin, because the
+local API pipe is admin-only (`\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled: Access is denied`, on BEAST
+and LothDesktop alike). The portal VM's own tailscaled answers the portal's account, so the portal looks from its side.
+
+**The rate record.** Every bundle a daemon fetches logs one line when its connection closes (`bundleServedLine`,
+`server/machineLink.ts`, w1641):
+
+    machine beast: the update bundle went out in 7.4 s (2454 KB/s)
+    machine beast: the update bundle was cut from byte 6962988 after 7962988 of 18595141 bytes in 312.0 s (3 KB/s)
+
+These lines are the record of each machine's download rate: `grep: "the update bundle"`. A small incremental bundle goes
+out in under a second, and its KB/s is mostly connection set-up ("went out in 0.4 s (3 KB/s)" is normal), so judge a rate
+only on a bundle that took seconds.
+
+**The path line.** When a bundle is cut, when a bundle of 5 s or more (or 1 MB or more) goes out below 200 KB/s, or when
+one is still going after 60 s below that rate, the portal runs two read-only commands on the VM, `tailscale status --json`
+and `tailscale ping -c 5 <the machine's tailnet IP>`, and writes one line (`server/tailscalePath.ts`; at most one per
+machine in 2 minutes). The peer is the one holding the address the bundle request came from, else the one named like the
+machine. `grep: "tailscale path"`:
+
+    machine beast: tailscale path, as the update bundle went out in 8.0 s (61 KB/s): peer beast [LGjJu] 100.x.y.z, online, active, relayed by DERP ord (CurAddr -, Relay ord), LastHandshake 2026-11-26T10:00:00Z (30 s ago), RxBytes 1234, TxBytes 5678; ping 2 pongs: DERP(ord) 54ms, DERP(ord) 61ms; "direct connection not established"; exit 1
+
+- `direct <ip:port>` when `CurAddr` is set (a UDP path), `peer relay ...` for a Tailscale peer relay, else `relayed by DERP
+  <region>` (`Relay` is the peer's home DERP region, set either way). RxBytes and TxBytes are the peer's running totals, so two lines minutes apart give the bytes between them.
+- The ping stops at the first direct pong (Tailscale's default), so a direct path shows one pong; `via DERP(<region>)`
+  pongs and "direct connection not established" mean the packets were relayed.
+- A command that fails says so in the line (`tailscale status failed (exit N: <its last stderr line>)`). Nothing here
+  changes Tailscale, the network or the update path, and no key is printed: only the 5-character short form below.
+
+**Which key is which machine.** tailscaled's own log (source `tailscaled`) names a peer by the first 5 base64 characters
+of its node key in brackets (`[LGjJu]`), never by name; the path line prints the same short form beside the name. On
+2026-11-25 (as w5643 recorded them) three keys sat behind BEAST's public IP 98.43.75.76:
+
+| Short key | What it was |
+|---|---|
+| `[LGjJu]` | a device behind BEAST's public IP |
+| `[xHbCP]` | a device behind BEAST's public IP |
+| `[3S5J2]` | 100.104.235.48, offline |
+
+w5643 could not tie LGjJu and xHbCP to a device by name; the next path line for BEAST does, since it prints the name, the
+short key and the address together.
+
+**The Windows engine is a second SYSTEM process.** On a Windows machine Tailscale's engine runs as a second SYSTEM process,
+not the Tailscale service's own pid: on BEAST on 2026-11-25 it was pid 7220 (w5643). Its links to the control server and
+to DERP show in `Get-NetTCPConnection -OwningProcess <that pid>`, not under the service's pid, so look up the engine's pid
+before reading its connections. On LothDesktop on 2026-11-26 a worker's own account could not see the Tailscale processes
+at all (`Get-Process` and `Win32_Process` listed none; the service's pid was 5532), so reading them there may need an
+admin, as `tailscale status` does.
+
 ## What it can and cannot reach
 
 - **A fixed list.** `LOG_SOURCES` in `server/portalLogs.ts`. The worker's text picks an entry of it; it never becomes a path

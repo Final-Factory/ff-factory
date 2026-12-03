@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp } from '../machine/unityMcp.ts';
+import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, withPinnedUvx } from '../machine/unityMcp.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
+import { DAEMON_PYTHON_FOLDER } from './daemonPythonPin.ts';
 import { realPoolDeps } from '../machine/sandboxes.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { Store } from './store.ts';
@@ -15,12 +15,13 @@ import { Identity } from './identity.ts';
 import type { Config } from './config.ts';
 import type { MachineSandbox, SessionInfo } from '../shared/types.ts';
 import { useFakeVault } from './testVault.ts';
+import { tmpDir } from './testTmp.ts';
 
 // Every Claude process runs on a vault token (w1078): these tests start orchestrators, workers or standing agents.
 useFakeVault();
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
-process.env.FF_UNITY_SLOTS = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-slots-'));
+process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
 
 /**
  * The Unity MCP bridge for machine agents (docs/machines.md, "Unity MCP"): which server the daemon runs, each place's
@@ -28,9 +29,7 @@ process.env.FF_UNITY_SLOTS = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-slots-'))
  */
 
 const tmpdir = (t: { after: (fn: () => void) => void }, name: string) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ffsb-${name}-`));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
-  return dir;
+  return tmpDir(`ffsb-${name}-`, t);
 };
 
 const UVX = { command: 'C:\\Users\\u\\.local\\bin\\uvx.exe', args: ['--offline', '--from', 'mcpforunityserver==10.0.0', 'mcp-for-unity'] };
@@ -70,6 +69,25 @@ test("machine unity mcp: the server is daemon.json's, else the machine's own Cla
     assert.deepEqual(scopedUnityMcp({ ...UVX, env: { A: '1' } }, 'D:\\ff', 'sb1', true, plat).env, { A: '1', UNITY_MCP_STATUS_DIR: d, FF_UNITY_MCP: '1' }, `w5677: ${plat} keeps its home (uv finds its Pythons and config under $HOME)`);
   }
   assert.equal(mcpHomeStatusDir('D:\\ff', 'sb1'), path.join(d, '.unity-mcp'));
+});
+
+test("w6947: on Windows the scoped server's uv runs the daemon's own Python, never the Microsoft Store alias on PATH", () => {
+  // LothLaptop, 2026-11-29: the only python on PATH was the Store alias, whose base interpreter is under the person's
+  // AppData; from the moved home uv found no managed Python, took the alias, and the server died ("Broken Python
+  // trampoline", exit 2; "Python was not found", exit 49) at every Low agent's start.
+  const alias = 'C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\WindowsApps';
+  const server = { ...UVX, env: { PATH: `${alias};C:\\Windows\\System32` } };
+  const own = path.win32.join('D:\\work\\ffw\\daemon', DAEMON_PYTHON_FOLDER, 'python.exe');
+  const env = scopedUnityMcp(server, 'D:\\work\\ffw\\daemon', 'slot1', true, 'win32', (p) => p === own || p.startsWith(alias)).env!;
+  assert.equal(env.UV_PYTHON, own, "UV_PYTHON is the daemon's own Python, so uv never looks on PATH");
+  assert.ok(!/AppData/i.test(env.UV_PYTHON!), 'nothing under a person\'s AppData');
+  assert.equal(env.PATH, server.env.PATH, 'the PATH is left as it was');
+  // With the home kept (unityMcpScopedHome: false) too: one interpreter whatever the home.
+  assert.equal(scopedUnityMcp(server, 'D:\\work\\ffw\\daemon', 'slot1', false, 'win32', (p) => p === own).env!.UV_PYTHON, own);
+  // Not installed yet (a machine before its update): uv's own choice, as before; never a guessed path.
+  assert.equal(scopedUnityMcp(server, 'D:\\work\\ffw\\daemon', 'slot1', true, 'win32', () => false).env!.UV_PYTHON, undefined);
+  // Mac and Linux keep $HOME, where uv finds its own Pythons (w5677): no pin there.
+  for (const plat of ['darwin', 'linux'] as const) assert.equal(scopedUnityMcp(server, '/ffw/daemon', 'slot1', true, plat, () => true).env!.UV_PYTHON, undefined, plat);
 });
 
 test("machine unity mcp: each place's folder holds only its own editor's status file, and only one written since that editor started", (t) => {
@@ -155,7 +173,7 @@ test('machine unity mcp: the daemon gives an agent that asks for it the bridge o
 });
 
 test('machine unity mcp: the portal asks for it for sandbox agents on a machine; no worker runs in its main clone (w536)', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-mcpportal-'));
+  const dir = tmpDir('ffsb-mcpportal-');
   const cfg = {
     dataDir: dir,
     sandboxRoot: dir,
@@ -208,4 +226,19 @@ test('machine unity mcp: the portal asks for it for sandbox agents on a machine;
   // w2002: no <total_tokens> countdown after every tool result; the process gets the switch
   assert.equal(inSb.env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');
   assert.equal(buildOptions(inSb, {}).env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');
+});
+
+test('w7004 step 3b: withPinnedUvx swaps the command of a uvx server only, keeps its args and env, and asks for the pinned copy only then', () => {
+  const pinned = { uvx: 'V:\\ffw\\tools\\uv\\uvx.exe' };
+  const server = { ...UVX, env: { A: '1' } };
+  assert.deepEqual(withPinnedUvx(server, () => pinned), { command: pinned.uvx, args: UVX.args, env: { A: '1' } });
+  assert.equal(server.command, UVX.command, 'the server given is not changed');
+  for (const command of ['uvx', '/usr/local/bin/uvx', 'C:\\Users\\u\\.local\\bin\\UVX.EXE', 'uvx.exe']) assert.equal(withPinnedUvx({ ...UVX, command }, () => pinned).command, pinned.uvx, command);
+  let asked = 0;
+  for (const command of ['uv', 'uv.exe', 'node', 'C:\\x\\uvx-wrapper.exe', 'C:\\uvx\\python.exe', 'python']) {
+    const s = { command, args: ['a'] };
+    assert.equal(withPinnedUvx(s, () => (asked++, pinned)), s, command);
+  }
+  assert.equal(asked, 0);
+  assert.equal(withPinnedUvx(UVX, () => undefined), UVX, "no pinned uv yet: the computer's uvx stays");
 });

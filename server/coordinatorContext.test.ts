@@ -174,7 +174,11 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // w5197 (lothsahn: "Let FFU look requests run at once; each merges main before pushing, and the later PR fixes conflicts")
   // added one line that an ffu file overlap never holds a row (trimmed from 520 characters to 121; the rule is in
   // docs/orchestrators.md and the start_agent reply): the dispatcher's measured 29,691, so the cap moved to 29,700.
-  const PROMPT_MAX = 29_700;
+  // w7018 (lothsahn: "fix the tools to make them easier to use") added one line that a portal tool is called by its full
+  // name and a built-in never prefixed: 69 of the orchestrators' failed calls in a week (2026-11-22..29) were a bare
+  // list_work or a mcp__sandboxes__Read (trimmed from 300 characters to 162): the dispatcher's measured 29,823, so the cap
+  // moved to 29,850.
+  const PROMPT_MAX = 29_850;
   // w1163: the always-loaded sets now follow measured use (docs/tool-manifest.md); the dispatcher's is 23,436 characters
   // since w1159 gave list_work, list_sandboxes, list_machines and agent_transcript their output options. w1597 gave decide_work
   // its questions (one plain question per decision with its answers, as the person's card asks them; Ben, 2026-10-19: "just ask
@@ -210,7 +214,10 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // decide_work window and pin, the explicit fields placement checks for work that draws a window and work only one
   // computer can run (trimmed from 480 characters of text to 120; the rules are in docs/machines.md): the dispatcher's
   // measured 26,623, so the cap moved to 26,650.
-  const ALWAYS_LOADED_MAX = 26_650;
+  // w7316 (lothsahn: "I thought we decided not to do w7302.  Doesn't that add a lot of complexity?") gave request_work
+  // override_decline, a person's words that file what they declined before (trimmed from 150 characters of text to 55; the
+  // rule is in the hold's own reply and docs/orchestrators.md): the owner's measured 26,770, so the cap moved to 26,775.
+  const ALWAYS_LOADED_MAX = 26_775;
   await withCoordinators((agents, kinds) => {
     for (const [kind, info] of kinds) {
       const prompt = asOnLinuxCi(promptOf(agents, info)).length;

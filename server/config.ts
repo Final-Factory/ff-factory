@@ -1,3 +1,6 @@
+import type { MoveRescueConfig } from './moveRescue.ts';
+import type { CheckoutPinConfig } from './checkoutPin.ts';
+import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
@@ -7,6 +10,7 @@ import path from 'node:path';
 import type { PermissionMode, ProjectView } from '../shared/types.ts';
 import { CLEANUP_SOFT_GB_DEFAULT } from '../shared/types.ts';
 import type { MinPriority } from '../shared/capacity.ts';
+import type { ExclusionMode } from './placement.ts';
 import { checkObject, dataRecoveries, readJsonDurable, writeFileDurable } from './durable.ts';
 import { staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { checkPoolConfig, type PoolConfig } from './tokenPool.ts';
@@ -18,7 +22,7 @@ import { checkPoolConfig, type PoolConfig } from './tokenPool.ts';
  * one named vault token (the dispatcher). The host token, the token file and this host's login are gone (lothsahn,
  * 2026-10-12: "everything runs off the vault").
  */
-export type ClaudeAccount = 'vault' | `vault:${string}`;
+export type ClaudeAccount = 'vault' | `vault:${string}` | `pool:${string}`;
 export const CLAUDE_ACCOUNTS: readonly ClaudeAccount[] = ['vault'];
 /** What claudeAccounts said before w1078, now ignored: the startup takes them out (server/configMigration.ts). */
 export const RETIRED_ACCOUNTS: readonly string[] = ['token', 'login', 'tokenfile'];
@@ -28,10 +32,20 @@ export const RETIRED_ACCOUNTS: readonly string[] = ['token', 'login', 'tokenfile
  * that token, not on the token file or the host token.
  */
 export const VAULT_PINNED_PREFIX = 'vault:';
-/** The roles that may be pinned to one vault token. */
+/** The roles that may be pinned to one vault token, or to one person's pool (w5891). */
 export const VAULT_PINNED_ROLES: readonly string[] = ['dispatcher'];
 /** The vault entry a pinned account names ("vault:vault-lothsahn-1" -> "vault-lothsahn-1"), or undefined for any other account. */
 export const pinnedVaultEntry = (account: string | undefined): string | undefined => (typeof account === 'string' && account.startsWith(VAULT_PINNED_PREFIX) ? account.slice(VAULT_PINNED_PREFIX.length) : undefined);
+/**
+ * "pool:<login>" (w5891, lothsahn: "Have it use Ben's pool not a particular token"): the dispatcher runs on any token of that
+ * one person's own Claude pool with room, and moves within it when its token runs out (w5921); never on another pool, and
+ * that person's pool setting (w1717) does not move it.
+ */
+export const DISPATCHER_POOL_PREFIX = 'pool:';
+/** A login as config names it: letters, digits, ".", "_" and "-", up to 40. */
+export const POOL_PERSON = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+/** The person a pool account names ("pool:ben" -> "ben"), or undefined for any other account. */
+export const dispatcherPoolOf = (account: string | undefined): string | undefined => (typeof account === 'string' && account.startsWith(DISPATCHER_POOL_PREFIX) ? account.slice(DISPATCHER_POOL_PREFIX.length) : undefined);
 /** A vault entry's name as `Vault.add` takes it: lower-case letters, digits, ".", "_" and "-", up to 40 (server/vault.ts NAME). */
 export const VAULT_ENTRY_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 /**
@@ -311,10 +325,10 @@ export interface Config {
   deviceApproval?: 'off' | 'members';
   /**
    * New-device approval for owner logins (w5524, docs/identity.md "Owner device approval"): "advisory" (the default, unset),
-   * an owner's login from outside the tailnet on a browser no owner approved is let in but logged as one that would need
-   * approval; "off", nothing is recorded. It never holds or refuses an owner; any other value reads as "advisory".
+   * an owner's login from outside the tailnet on a browser no owner approved is let in but logged as one enforce would hold;
+   * "enforce", it waits for an owner's approval (w7465); "off", a right password is enough. Tailnet logins are never held.
    */
-  ownerDeviceApproval?: 'off' | 'advisory';
+  ownerDeviceApproval?: 'off' | 'advisory' | 'enforce';
   /**
    * The daemon link (/machine) from the tailnet only (w5575, server/machineLinkGate.ts): "enforce" (unset) refuses it,
    * "warn" logs what would be refused and lets it in, "off" skips the check (the recovery switch, docs/machines.md).
@@ -327,6 +341,66 @@ export interface Config {
    * Read live; the VM's switch file (fffctl agents) wins over it. Only where the VM's unit names the socket.
    */
   agentAccount?: 'off' | 'warn' | 'on';
+  /**
+   * w5950 (server/movedAwayEnforce.ts): a worker whose work moved to another computer (SessionInfo.movedAway) that its
+   * daemon still runs at its hello, or that a resume after its drop would wake. "warn" (unset) journals and reports it
+   * (w5942); "on" stops it (its sandbox's work saved to a side branch) or skips its resume, and tells its new worker, only
+   * when a started new worker holds each of its requests; "off" skips the check (the recovery switch). Read live.
+   */
+  movedAwayWorkers?: 'off' | 'warn' | 'on';
+  /**
+   * w6998 (server/moveRescue.ts): the move rescue of a worker whose request moves off its computer, by that computer:
+   * { default?, machines?: { <id>: mode } } of "off" (the recovery switch), "warn" (its daemon reads the worker's checkouts
+   * and temp folder, and the new worker's handover says what is there) or "on" (it also pushes what is not on origin to
+   * rescue branches and publishes the temp folder's files). Unset: lothdesktop "warn", the rest "off". Read live.
+   */
+  moveRescue?: MoveRescueConfig;
+  /**
+   * w7100 (server/checkoutPin.ts): what a checkout pin's warning does in a daemon's save or ffu slot rescue, by machine:
+   * { default?, machines?: { <id>: mode } } of "warn" (said, and the save or rescue goes on: the recovery switch) or "enforce"
+   * (refused, the work left where it is). Unset: lothdesktop "enforce", the rest "warn". Pushed with the clean-up config.
+   */
+  checkoutPin?: CheckoutPinConfig;
+  /** w7722: the portal's ssh key audit (server/machineSsh.ts PortalSshConfig). */
+  portalSsh?: PortalSshConfig;
+  /**
+   * w6768 (Agents.resumeLost): a request whose worker's own check-in came due with nothing to deliver it (WorkItem.lostCheckIn).
+   * "on" (unset) resumes it elsewhere with the check-in's note: a worker on a computer away past the grace moves as a stopped
+   * worker's work does (w2544), a worker that is gone is replaced by a fresh worker where the work fits; "warn" only shows it
+   * Stalled and tells the dispatcher once (the recovery switch). Read live.
+   */
+  lostCheckIns?: 'warn' | 'on';
+  /**
+   * w6993 (PlaceAgain.lightSweep): whether a light agent folder's worker that already left it (placeReleased: an earlier
+   * folder of the same id was deleted under it, or it moved on; a worker placed in a folder has it cleared) still keeps the
+   * folder from being deleted. "warn" (unset) keeps today's rule (every worker ever recorded under the folder's id stopped
+   * with its work over) and journals once per folder the ones the new rule would delete, with the left workers that hold
+   * them; "on" deletes those (the daemon still refuses a folder with unpushed work, and a left worker that is live, not
+   * stopped, asking, or has a check-in or queued message ahead still holds it); "off" is today's rule without the journal
+   * line (the recovery switch). Read live.
+   */
+  lightSweepLeft?: 'off' | 'warn' | 'on';
+  /**
+   * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
+   * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
+   * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).
+   * It never stops or ends an agent. Read live.
+   */
+  placementAgentCount?: 'off' | 'on';
+  /**
+   * w6050 (server/tmpWriteFence.ts): a worker's shell write into /tmp, /var/tmp, /private/tmp, /var/folders or a Windows
+   * system temp folder outside its own folders. "on" (unset) refuses it in the PreToolUse guard; "warn" only notes it after
+   * it ran (the w6008 stage: the recovery switch). Read when a worker's process starts, so a change reaches each worker at its
+   * next turn.
+   */
+  tmpWriteFence?: 'warn' | 'on';
+  /**
+   * w5920 (server/ffuSlotBuildGuard.ts): a worker that holds no ffu slot runs cargo build, test, check, clippy, run, bench or
+   * nextest on ffu outside `<root>/ffu-sandboxes`, or points an ffu target into its temp folder. "on" (unset) refuses it in
+   * the PreToolUse guard and tells it to wait for a slot; "warn" only notes it after it ran (the w5885 stage: the recovery
+   * switch). Read when a worker's process starts, so a change reaches each worker at its next turn.
+   */
+  ffuSlotFence?: 'warn' | 'on';
   /**
    * The address machines (docs/machines.md) reach this portal at, e.g. the Tailscale Funnel URL
    * "https://<host>.<tailnet>.ts.net". Optional: add_machine can be given it instead.
@@ -370,14 +444,15 @@ export interface Config {
    * (default 5) and when it is busy (default 60); between, it grows with the load.
    */
   timing?: { unavailableIdleMinutes?: number; unavailableBusyMinutes?: number };
-  masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string };
+  masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string; branches?: string[] };
   /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default. */
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string };
   /**
    * The per-test history (w4922, server/testHistory.ts, docs/test-history.md): CI's test artifacts of repo
-   * (Final-Factory/FinalFactory) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
+   * (Final-Factory/FinalFactory) and, since w7904, ffu's `ffu-test-results-*` artifacts of Final-Factory/ffu (ffuRepo '' reads
+   * none; any other value reads Final-Factory/ffu) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
    */
-  testHistory?: { enabled?: boolean; repo?: string; backfillDays?: number };
+  testHistory?: { enabled?: boolean; repo?: string; ffuRepo?: string; backfillDays?: number };
   /**
    * The daily merge-gate tuning (w4928, server/gateTuning.ts, docs/gate-tuning.md), from the per-test history: on unless
    * enabled is false, due from hourUtc (9) each day; its one request a day for the tests the gate missed is auto-approved
@@ -470,7 +545,8 @@ export interface Config {
   };
   /**
    * Which vault token THIS host's agents run on, per role (docs/accounts.md): the orchestrators on their person's pool
-   * ("vault", the only value), the dispatcher on one named token ("vault:<entry name>") or, unset, the system payer's pool.
+   * ("vault", the only value), the dispatcher on one named token ("vault:<entry name>"), on one person's pool ("pool:<login>",
+   * w5891) or, unset, the system payer's pool.
    * Only the orchestrators and the dispatcher run here (w510); workers and standing agents run on machines, on the pool of
    * the person their work is for. Nothing falls back to another credential (w1078).
    */
@@ -651,9 +727,11 @@ export interface Config {
    * clears, machine ids in order; unset: beast (placement.ts DEFAULT_BUILD). Set with placement.build. `minPriority` (w1643):
    * machine id to the lowest priority of work it takes (high: high and urgent only; urgent: urgent only; a computer left out takes
    * all work). Set with placement.minPriority. `spillAtPercent` (w2054): the load past which new work spills down the list
-   * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent.
+   * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent. `exclusions` (w6754): what FF Factory
+   * does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): warn (log it, the default), enforce
+   * (drop it and re-queue) or off. Set with placement.exclusions.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {
@@ -712,6 +790,11 @@ export interface Config {
      * with the rest since they last wrote; a person not named has filingsPerMessage there too. Each 1 to 100.
      */
     timerFilingsPerMessage?: Record<string, number>;
+    /**
+     * w7859: per person (user id, lower case), quiet chat: true hides the routine harness turns from their own orchestrator
+     * chat (shared/quietTurns.ts); the page only, the transcript keeps them. A person not named sees every turn.
+     */
+    quietChat?: Record<string, boolean>;
     /** Follow-ups (message_agent) to one worker between two of the person's messages, default 3. */
     followUpsPerMessage?: number;
     /** message_person messages to one person until the sender or the recipient writes to their own orchestrator, default 10. Not between the owners (w627, server/orchestrators.ts ownersPair). */
@@ -1299,7 +1382,13 @@ export function checkAccountConfig(cfg: Pick<Config, 'claudeAccounts' | 'machine
         if (!VAULT_ENTRY_NAME.test(pinned)) throw new Error(`config claudeAccounts.${role} is "vault:<entry name>", a vault entry's name as \`fffctl vault list\` shows it (lower-case letters, digits, ".", "_", "-"), e.g. "vault:vault-lothsahn-1"`);
         continue;
       }
-      if (v !== 'vault') throw new Error(`config claudeAccounts.${role} is "vault" (a person's own vault pool)${VAULT_PINNED_ROLES.includes(role) ? ' or "vault:<entry name>" (one named vault token)' : ''}: every Claude process runs on a vault token (w1078)`);
+      const pool = dispatcherPoolOf(v as string);
+      if (pool !== undefined) {
+        if (!VAULT_PINNED_ROLES.includes(role)) throw new Error(`config claudeAccounts.${role} cannot be "${v}": only ${VAULT_PINNED_ROLES.join(', ')} can run on one named person's pool`);
+        if (!POOL_PERSON.test(pool)) throw new Error(`config claudeAccounts.${role} is "pool:<login>", a login with a Claude pool in the vault, e.g. "pool:ben"`);
+        continue;
+      }
+      if (v !== 'vault') throw new Error(`config claudeAccounts.${role} is "vault" (a person's own vault pool)${VAULT_PINNED_ROLES.includes(role) ? ', "vault:<entry name>" (one named vault token) or "pool:<login>" (one person\'s pool)' : ''}: every Claude process runs on a vault token (w1078)`);
     }
   }
   const u: unknown = cfg.machines?.githubFromVault;

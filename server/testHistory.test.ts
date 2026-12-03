@@ -1,7 +1,6 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   TestHistory,
@@ -25,13 +24,29 @@ import {
 import { BATCH_ARTIFACT, EDITMODE_ARTIFACT, TestHistoryCi, prDiffFrom, sourceOf, type ArtifactRef, type TestHistoryGh } from './testHistoryCi.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { ROOT_SPOOL_DIR, STALE_MS, TestHistorySpool, SPOOL_DIR, sandboxOfProject } from '../machine/testHistorySpool.ts';
+import { tmpDir } from './testTmp.ts';
 
 // The per-test history (w4922, docs/test-history.md): what goes in, how failures are labelled, the queries.
 
 const T0 = Date.parse('2026-11-20T12:00:00Z');
 const iso = (minutes: number) => new Date(T0 + minutes * 60_000).toISOString();
-const tmp = (what: string) => fs.mkdtempSync(path.join(os.tmpdir(), `test-history-${what}-`));
-const history = (now = T0 + 3 * 86_400_000) => new TestHistory({ dataDir: tmp('db'), now: () => now });
+const tmp = (what: string) => tmpDir(`test-history-${what}-`);
+// w6476: an open database holds its folder on Windows; every one is closed when the file's tests are done, before the folder goes.
+const opened: TestHistory[] = [];
+const history = (now = T0 + 3 * 86_400_000) => {
+  const h = new TestHistory({ dataDir: tmp('db'), now: () => now });
+  opened.push(h);
+  return h;
+};
+after(() => {
+  for (const h of opened) {
+    try {
+      h.close();
+    } catch {
+      // closed by its test
+    }
+  }
+});
 const tc = (name: string, outcome: TestCase['outcome'], ms = 10, extra: Partial<TestCase> = {}): TestCase => ({ name, outcome, ms, ...extra });
 const labelOf = (h: TestHistory, test: string) => h.all('SELECT f.label, f.reason FROM failures f JOIN tests t ON t.id = f.test_id WHERE t.name = ? ORDER BY f.id', test);
 
@@ -295,13 +310,13 @@ test('the ready-made queries: slowest, false positives, detections and never_cau
   h.applyBatchVerdict(2, { culprits: [{ sha: 'c', pr: 5, tests: ['A.Catch.it'] }] });
   h.setCoverage('t5', { 'A.Slow': ['Belt', 'Splitter'] });
   const now = T0 + 86_400_000;
-  assert.equal(readyQuery(h, { query: 'slowest', limit: 1 }, now).rows[0]!.test, 'A.Slow.big');
-  assert.equal(readyQuery(h, { query: 'slowest', limit: 1, performance: true }, now).rows[0]!.test, 'A.Perf.timed');
-  const fp = readyQuery(h, { query: 'false_positives', byRate: true, minRuns: 5 }, now).rows;
+  assert.equal((await readyQuery(h, { query: 'slowest', limit: 1 }, now)).rows[0]!.test, 'A.Slow.big');
+  assert.equal((await readyQuery(h, { query: 'slowest', limit: 1, performance: true }, now)).rows[0]!.test, 'A.Perf.timed');
+  const fp = (await readyQuery(h, { query: 'false_positives', byRate: true, minRuns: 5 }, now)).rows;
   assert.equal(fp[0]!.test, 'A.Fast.small');
   assert.equal(fp[0]!.runs, 6);
-  assert.equal(readyQuery(h, { query: 'detections' }, now).rows[0]!.test, 'A.Catch.it');
-  const never = readyQuery(h, { query: 'never_caught' }, now).rows;
+  assert.equal((await readyQuery(h, { query: 'detections' }, now)).rows[0]!.test, 'A.Catch.it');
+  const never = (await readyQuery(h, { query: 'never_caught' }, now)).rows;
   assert.deepEqual(never.map((r) => r.test), ['A.Slow.big', 'A.Fast.small']);
   assert.equal(never[0]!.covers, 'Belt Splitter');
   assert.match(await queryTestHistory(h, { query: 'summary' }, now), /master-batch \| 6/);
@@ -409,6 +424,28 @@ test("the daemon's spool sends each sandbox's records a few at a time and delete
   assert.deepEqual(sent, names.slice(1));
 });
 
+test("w7904: an ffu cargo run's running record is sent once its owner (cargo) has exited, not before; a game recorder's waits as before", () => {
+  const root = tmp('spool-owner');
+  const dir = path.join(root, SPOOL_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  const cargo = '20261203T080000000-000000a1.running.json';
+  const game = '20261203T080001000-000000a2.running.json';
+  fs.writeFileSync(path.join(dir, cargo), JSON.stringify({ owner: { pid: 4242 }, version: 1, tests: [] }));
+  fs.writeFileSync(path.join(dir, game), JSON.stringify({ version: 1, status: 'running', tests: [] }));
+  // written a minute before the spool's clock: past OWNER_GRACE_MS
+  for (const n of [cargo, game]) fs.utimesSync(path.join(dir, n), new Date(T0 - 60_000), new Date(T0 - 60_000));
+  const live = new Set([4242]);
+  const sent: { type: string; file: string }[] = [];
+  const spool = new TestHistorySpool({ places: () => [{ id: 'slot4', path: root }], send: (m) => (sent.push({ type: m.type, file: m.file }), true), now: () => T0, alive: (pid) => live.has(pid) });
+  spool.tick();
+  assert.deepEqual(sent.map((m) => m.type), ['test_history_started', 'test_history_started'], 'both only announced while running');
+  sent.length = 0;
+  live.delete(4242);
+  spool.tick();
+  assert.deepEqual(sent, [{ type: 'test_history', file: '20261203T080000000-000000a1.json' }], 'cargo exited: sent as finished, same key');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['20261203T080000000-000000a1.json', game]);
+});
+
 test('hand labels are recorded as whose they are: a worker replaces the labeller, a person replaces a worker, never the other way', async () => {
   const h = history();
   h.addRun({ source: 'pr-gate', key: 'k', repo: 'o/r', branch: 'b', sha: 's', finished: iso(0) }, [tc('A.T.one', 'fail'), tc('A.T.two', 'fail')]);
@@ -433,7 +470,7 @@ test('hand labels are recorded as whose they are: a worker replaces the labeller
       ['A.T.two', 'detect', 'person:lothsahn (personal 1234abcd)'],
     ],
   );
-  const det = readyQuery(h, { query: 'detections' }, T0 + 86_400_000).rows;
+  const det = (await readyQuery(h, { query: 'detections' }, T0 + 86_400_000)).rows;
   assert.deepEqual(
     det.map((r) => [r.test, r.by_worker, r.by_person]),
     [
@@ -469,7 +506,7 @@ test("a local run is tagged by the session in its record, else by its sandbox's 
   const h = history(T0 + 86_400_000);
   h.addRun({ ...running.info, source: 'local', key: 'local:beast/slot4/a.json', machine: 'beast', sandbox: 'slot4', ...localRunTags(src, 'beast', 'slot4', running.session) }, running.tests);
   h.addRun({ source: 'local', key: 'local:beast//b.json', machine: 'beast', finished: iso(6), ...localRunTags(src, 'beast', '') }, []);
-  const all = readyQuery(h, { query: 'local_runs' }, T0 + 86_400_000).rows;
+  const all = (await readyQuery(h, { query: 'local_runs' }, T0 + 86_400_000)).rows;
   assert.deepEqual(
     all.map((r) => [r.tagged, r.requests, r.tests]),
     [
@@ -477,9 +514,9 @@ test("a local run is tagged by the session in its record, else by its sandbox's 
       ['session', 'w4922', 1],
     ],
   );
-  assert.equal(readyQuery(h, { query: 'local_runs', untagged: true }, T0 + 86_400_000).rows.length, 1);
+  assert.equal((await readyQuery(h, { query: 'local_runs', untagged: true }, T0 + 86_400_000)).rows.length, 1);
   assert.deepEqual(
-    readyQuery(h, { query: 'local_runs', request: 'w4922' }, T0 + 86_400_000).rows.map((r) => r.verdict),
+    (await readyQuery(h, { query: 'local_runs', request: 'w4922' }, T0 + 86_400_000)).rows.map((r) => r.verdict),
     [running.info.verdict],
   );
 });
@@ -551,4 +588,37 @@ test("the daemon's spool reads the machine's spool too, names a record's sandbox
   spool.ack('', outside, true);
   spool.ack('slot4', live, true);
   assert.deepEqual(fs.readdirSync(dir), [inSandbox]);
+});
+
+test("w5616: the daemon's spool reads each sandbox's own folder in the machine's spool, by the folder's name, and deletes a file there once the portal answers", () => {
+  const root = tmp('slotspool');
+  const top = path.join(root, ROOT_SPOOL_DIR);
+  const mine = path.join(top, 'slot4');
+  fs.mkdirSync(mine, { recursive: true });
+  const a = '20261120T120000000-0000000a.json';
+  const b = '20261120T120001000-0000000b.json';
+  const c = '20261120T120002000-0000000c.json';
+  const planted = '20261120T120003000-0000000d.json';
+  fs.writeFileSync(path.join(mine, a), '{}');
+  fs.writeFileSync(path.join(top, b), JSON.stringify({}));
+  // A folder with a name no sandbox has, and a link to a folder: neither is read.
+  fs.mkdirSync(path.join(top, '.bad'));
+  fs.writeFileSync(path.join(top, '.bad', c), '{}');
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, planted), '{}');
+  fs.symlinkSync(elsewhere, path.join(top, 'slot9'), process.platform === 'win32' ? 'junction' : 'dir');
+  const sent: [string, string][] = [];
+  const start = () => new TestHistorySpool({ places: () => [], root, send: (m) => (sent.push([m.sandbox, m.file]), true) });
+  const spool = start();
+  assert.equal(spool.tick(), 2);
+  assert.deepEqual(sent, [['', b], ['slot4', a]], "the machine's spool first, then each sandbox's folder");
+  spool.ack('slot4', a, true);
+  assert.equal(fs.existsSync(path.join(mine, a)), false, 'deleted from the sandbox folder');
+  // A daemon restarted since the send finds the file by the sandbox's name.
+  fs.writeFileSync(path.join(mine, c), '{}');
+  start().ack('slot4', c, true);
+  assert.equal(fs.existsSync(path.join(mine, c)), false);
+  assert.ok(fs.existsSync(path.join(top, '.bad', c)));
+  assert.ok(fs.existsSync(path.join(elsewhere, planted)), 'a linked folder is never read or deleted from');
 });

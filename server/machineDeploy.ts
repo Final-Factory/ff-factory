@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
 import { gitSpawn } from './safeGit.ts';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from './proc.ts';
 import * as win from './machineDeployWin.ts';
 import { linuxControlScript } from './machineDeployLinux.ts';
+import * as lockRemote from './updateLockRemote.ts';
 import { platformNoun, type MachineGuardSettings, type MachinePlatform, type SandboxPoolSettings } from '../shared/types.ts';
 
 /**
@@ -352,6 +354,38 @@ async function deployMac(opts: DeployOptions): Promise<DeployResult> {
   checkDirs(opts.dirs, 'darwin', opts.host);
   const appDir = opts.dirs?.appDir;
 
+  // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
+  step('taking the update lock');
+  const dir = appDir ? sq(appDir) : '"$HOME/.ff-factory"';
+  const token = randomUUID();
+  const releaseFile = lockRemote.releaseFileFor(token);
+  const renewFile = lockRemote.renewFileFor(token);
+  const code = await lockRemote.packedLockCode(opts.root, step);
+  const lock = !code
+    ? lockRemote.NO_LOCK
+    : await lockRemote.holdLock(
+        {
+          cmd: 'ssh',
+          args: [...SSH, opts.host, 'bash', '-s'],
+          stdin: lockRemote.macHoldScript({ dir, node: p.node, flag: support.flag, what: lockWhat(opts), code, releaseFile, renewFile }),
+          keepOpen: true,
+          release: () => must(opts.host, 'letting go of the update lock', lockRemote.macReleaseScript(dir, releaseFile), 60_000),
+          renew: () => must(opts.host, 'renewing the update lock', lockRemote.macRenewScript(dir, renewFile), 60_000),
+        },
+        step,
+      );
+  lockRemote.stopIfRefused(lock);
+  try {
+    return await macSteps(opts, { ...p, node: p.node }, support, repoPath, appDir, step);
+  } finally {
+    await lock.release();
+  }
+}
+
+/** What a deploy's lock says it is, for the holder line another updater prints while it waits. */
+const lockWhat = (opts: DeployOptions) => `the portal's deploy of ${opts.id} over ssh (server/machineDeploy.ts)`;
+
+async function macSteps(opts: DeployOptions, p: Probe & { node: string }, support: { flag: boolean }, repoPath: string, appDir: string | undefined, step: (what: string) => void): Promise<DeployResult> {
   step('copying code');
   await upload(opts.root, opts.host, appDir);
   const version = (await run('git', ['-C', opts.root, 'rev-parse', '--short', 'HEAD'])).stdout.trim() || 'unknown';
@@ -530,6 +564,35 @@ async function deployWindows(opts: DeployOptions): Promise<DeployResult> {
   checkDirs(opts.dirs, 'win32', opts.host);
   const appDir = opts.dirs?.appDir;
 
+  // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
+  step('taking the update lock');
+  const [cmd, args] = win.scriptCommand(host);
+  const token = randomUUID();
+  const releaseFile = lockRemote.releaseFileFor(token);
+  const renewFile = lockRemote.renewFileFor(token);
+  const code = await lockRemote.packedLockCode(opts.root, step);
+  const lock = !code
+    ? lockRemote.NO_LOCK
+    : await lockRemote.holdLock(
+        {
+          cmd,
+          args,
+          stdin: win.stdinOf(lockRemote.winHoldScript({ appDir, node: p.node, flag: support.flag, what: lockWhat(opts), releaseFile, renewFile }), code),
+          keepOpen: false,
+          release: () => mustPs(host, 'letting go of the update lock', lockRemote.winReleaseScript(appDir, releaseFile), { timeoutMs: 60_000 }),
+          renew: () => mustPs(host, 'renewing the update lock', lockRemote.winRenewScript(appDir, renewFile), { timeoutMs: 60_000 }),
+        },
+        step,
+      );
+  lockRemote.stopIfRefused(lock);
+  try {
+    return await winSteps(opts, host, { ...p, node: p.node }, support, repoPath, appDir, step);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function winSteps(opts: DeployOptions, host: win.Target, p: WinProbe & { node: string }, support: { flag: boolean }, repoPath: string, appDir: string | undefined, step: (what: string) => void): Promise<DeployResult> {
   step('copying code');
   const name = opts.local ? await localBundle(opts.root) : await scpBundle(opts.root, opts.host);
   await mustPs(host, 'copying the code', win.uploadScript(appDir, name), { timeoutMs: 10 * 60_000 });
@@ -589,6 +652,34 @@ export function macControlScript(action: DaemonAction | 'uninstall', label = LAB
   }
 }
 
+/** w6784: what a start said when its task was already running (Task Scheduler runs one instance, so it changed nothing). */
+export const TASK_ALREADY_RUNNING = 'was already running, so this start changed nothing';
+/** w6784: a start whose live supervisor already has a daemon (it changes nothing; a restart asks that supervisor). */
+export const SUPERVISOR_HAS_DAEMON = 'is live, so this start changed nothing (a restart asks it for a fresh daemon); its daemon is';
+
+/** The Windows control script's answer (win.controlScript), in a few words. */
+export function winControlAnswer(out: string): string {
+  const stopped = /stopped=(\d+)/.exec(out)?.[1];
+  const started = /started=(True|False)/.exec(out)?.[1];
+  const running = /^state=Running\s*$/m.test(out);
+  const d = /daemonPid=(\d+) alive=(True|False)/.exec(out);
+  const daemon = d ? `; its supervisor's last daemon is pid ${d[1]}, ${d[2] === 'True' ? 'still running' : 'gone'}` : '';
+  // w6784: the live supervisor's answer, ahead of the task's.
+  const sup = /supervisor=(\d+) daemonPid=(\d+|none)/.exec(out);
+  const fresh = /restartedBy=supervisor daemonPid=(\d+)/.exec(out)?.[1];
+  const stuck = /^stuck=([\d,]+)\s*$/m.exec(out)?.[1];
+  if (sup && fresh) return `its supervisor (pid ${sup[1]}) started a fresh daemon, pid ${fresh}${sup[2] !== 'none' ? `, in place of pid ${sup[2]}` : ''}, without the Task Scheduler`;
+  if (sup && !/supervisorAnswered=False/.test(out) && started === undefined) return `its supervisor (pid ${sup[1]}) ${SUPERVISOR_HAS_DAEMON} pid ${sup[2]}`;
+  return [
+    sup ? `its supervisor (pid ${sup[1]}) did not start a fresh daemon within 60 s, so this went through the ${win.TASK_NAME} task` : '',
+    stuck ? `pid(s) ${stuck.replace(/,/g, ', ')} took Stop-Process and are still there, stuck mid-exit (they run no code); left behind` : '',
+    stopped !== undefined ? `stopped the ${win.TASK_NAME} task (${stopped} process(es) ended; Unity editors left running)` : '',
+    started === 'True' ? (running ? `the ${win.TASK_NAME} task ${TASK_ALREADY_RUNNING}${daemon}` : `started the ${win.TASK_NAME} task`) : started === 'False' ? 'nobody is logged on there, so the daemon starts at the next logon' : '',
+  ]
+    .filter(Boolean)
+    .join('; ');
+}
+
 /**
  * Start, stop or restart the daemon on a machine. A stopped Mac daemon loads again at the next login, a
  * Windows one starts again at the next logon. Returns what happened, in a few words.
@@ -597,14 +688,7 @@ export async function controlDaemon(host: string, platform: MachinePlatform | un
   const pf = local ? 'win32' : (platform ?? (await detectPlatform(host)));
   if (pf === 'win32') {
     const out = await mustPs(local ? win.LOCAL : host, `daemon ${action}`, win.controlScript(action, appDir), { timeoutMs: 2 * 60_000 });
-    const stopped = /stopped=(\d+)/.exec(out)?.[1];
-    const started = /started=(True|False)/.exec(out)?.[1];
-    return [
-      stopped !== undefined ? `stopped the ${win.TASK_NAME} task (${stopped} process(es) ended; Unity editors left running)` : '',
-      started === 'True' ? `started the ${win.TASK_NAME} task` : started === 'False' ? 'nobody is logged on there, so the daemon starts at the next logon' : '',
-    ]
-      .filter(Boolean)
-      .join('; ');
+    return winControlAnswer(out);
   }
   if (pf === 'linux') {
     await must(host, `daemon ${action}`, linuxControlScript(action, LABEL, appDir), 60_000);
@@ -612,6 +696,22 @@ export async function controlDaemon(host: string, platform: MachinePlatform | un
   }
   await must(host, `daemon ${action}`, macControlScript(action, LABEL, appDir), 60_000);
   return action === 'stop' ? 'unloaded the LaunchAgent (it loads again at the next login)' : action === 'start' ? 'loaded the LaunchAgent' : 'restarted the LaunchAgent';
+}
+
+/**
+ * w6806: the machine's own time and the tail of its daemon's log, read over ssh (read only): the offline backstop asks it
+ * whether a daemon it does not see is still starting (server/daemonStartLog.ts). Throws when ssh fails or no time comes back.
+ */
+export async function daemonLogTail(host: string, platform: MachinePlatform | undefined, appDir?: string): Promise<{ now: number; text: string }> {
+  const pf = platform ?? (await detectPlatform(host));
+  const out =
+    pf === 'win32'
+      ? await mustPs(host, 'reading the daemon log', win.daemonLogTailScript(appDir), { timeoutMs: 60_000 })
+      : await must(host, 'reading the daemon log', `echo "now=$(date -u +%Y-%m-%dT%H:%M:%SZ)"\ntail -n 400 ${appDir ? `'${appDir.replace(/\/+$/, '').replace(/'/g, `'\\''`)}'` : '"$HOME/.ff-factory"'}/logs/daemon.log 2>/dev/null || true\n`, 60_000);
+  const at = /^now=(\S+)\s*$/m.exec(out);
+  const now = at ? Date.parse(at[1]) : NaN;
+  if (!Number.isFinite(now)) throw new Error(`reading the daemon log on ${host}: no time came back`);
+  return { now, text: out.slice(at!.index + at![0].length) };
 }
 
 /** Stop and unload the daemon (its files stay in its folder). */

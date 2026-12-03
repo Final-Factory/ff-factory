@@ -141,7 +141,7 @@ const WRAPPERS = new Set(['sudo', 'env', 'nohup', 'exec', 'command', 'time', 'ni
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'pwsh', 'powershell', 'cmd', 'wsl']);
 
 /** A statement's program and its arguments (unquoted), past assignments and wrappers. */
-function program(st: string[]): { verb: string; args: string[] } | undefined {
+export function program(st: string[]): { verb: string; args: string[] } | undefined {
   let i = 0;
   while (i < st.length) {
     const w = unquote(st[i]);
@@ -328,7 +328,7 @@ function namedPaths(cmd: string, ctx: PrivacyContext): string[] {
 }
 
 /** Commands run by a shell's -c payload (`bash -c "..."`, `powershell -Command "..."`), judged as their own command. */
-function payloads(st: string[]): string[] {
+export function payloads(st: string[]): string[] {
   const out: string[] = [];
   const v = verbOf(st[0] ?? '');
   if (!SHELLS.has(v)) return out;

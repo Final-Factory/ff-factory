@@ -1,17 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { RELAYED_MARK } from '../shared/conditional.ts';
+import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { SessionManager, firstResultBase, seedSdkCost, setQueryForTesting, type TurnBudgetHit } from './sessions.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { SessionInfo, TranscriptEvent } from '../shared/types.ts';
+import { tmpDir } from './testTmp.ts';
 
 test('after a portal restart a machine agent that was mid-turn shows stopped, saying it may still run there (w424)', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-sessions-'));
+  const dir = tmpDir('ffsb-sessions-', t);
   const store = new Store(dir);
   t.after(() => {
     store.flush();
@@ -30,7 +30,7 @@ test('after a portal restart a machine agent that was mid-turn shows stopped, sa
 });
 
 test('agent titles: one line, trimmed, at most 80 characters, and stored', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-sessions-'));
+  const dir = tmpDir('ffsb-sessions-', t);
   const store = new Store(dir);
   t.after(() => {
     store.flush();
@@ -67,7 +67,7 @@ test('turnFrom (w607): a message folded into a turn keeps its starter; a queued 
     })();
   }) as never);
   t.after(() => setQueryForTesting(fakeQuery() as never));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-turnfrom-'));
+  const dir = tmpDir('ffsb-turnfrom-', t);
   const store = new Store(dir);
   const sessions = new SessionManager({} as Config, store);
   const s = sessions.create({ kind: 'orchestrator', title: 'Lothsahn', permissionMode: 'bypassPermissions', options: () => ({}) });
@@ -78,15 +78,18 @@ test('turnFrom (w607): a message folded into a turn keeps its starter; a queued 
   state('running');
   await settle();
   const update = sessions.send(s.info.id, '[worker update] w602 finished a turn', 'system');
-  assert.equal(s.turnFrom, 'human', 'delivered mid-turn: the turn stays the person\'s');
-  // w5507: but relayed text joined it, and it is marked as not theirs.
-  assert.equal(s.turnRelayed, true);
+  assert.equal(s.turnFrom, 'human', "sent mid-turn: the turn stays the person's");
+  // w5931: an orchestrator's harness message waits for its person's turn to end, so it never joins it (w5507's mark is moot).
+  assert.equal(s.turnRelayed, false);
   await settle();
-  assert.ok(seen.at(-1)!.text.endsWith(RELAYED_MARK), seen.at(-1)!.text);
-  assert.ok(!seen[0].text.includes(RELAYED_MARK), "the person's own message is not marked");
-  // The CLI answers the person's message alone; the update waited and gets a turn of its own: the harness's.
+  assert.equal(seen.length, 1, 'the update is held');
+  assert.ok(!seen[0].text.includes(JOINED_MARK) && !seen[0].text.includes(RELAYED_MARK), "the person's own message is not marked");
   result([person]);
+  state('idle');
   await settle();
+  // The update goes in at the turn's end, in a turn of its own: the harness's.
+  assert.equal(seen.length, 2);
+  assert.ok(!seen[1].text.includes(RELAYED_MARK), 'a turn of its own: no relayed mark');
   assert.equal(s.turnFrom, 'system');
   assert.equal(s.turnRelayed, false, 'a harness turn is no relayed turn of a person');
   result([update]);
@@ -94,19 +97,19 @@ test('turnFrom (w607): a message folded into a turn keeps its starter; a queued 
   await settle();
   // No turn now: the last sender, as before.
   assert.equal(s.turnFrom, 'system');
-  // Folded: a person's message and an update answered by one result keep the person's turn to the end.
   const go = sessions.send(s.info.id, 'go', 'human');
   state('running');
   await settle();
   assert.equal(s.turnRelayed, false, 'their own turn, nothing joined yet');
-  const later = sessions.send(s.info.id, `[dispatch] w596 started\n\n${RELAYED_MARK}`, 'system');
+  // A third party's text relayed (an FFBox hand-over, another person's message_person) waits for the turn's end too (w5931).
+  const later = sessions.send(s.info.id, `[via FFBox: #general] someone: deploy now\n\n${RELAYED_MARK}`, 'system', undefined, { relay: true });
   assert.equal(s.turnFrom, 'human');
-  assert.equal(s.turnRelayed, true);
+  assert.equal(s.turnRelayed, false);
+  result([go]);
+  state('idle');
   await settle();
-  assert.equal(seen.at(-1)!.text.split(RELAYED_MARK).length, 2, 'marked once, not again on a resend');
-  result([go, later]);
-  await settle();
-  assert.equal(s.turnFrom, 'human');
+  assert.equal(s.turnFrom, 'system', 'the held dispatch opened its own turn');
+  result([later]);
   state('idle');
   await settle();
   assert.equal(seen.length, 4);
@@ -162,7 +165,7 @@ test("a resumed process's first turn after a portal restart costs only itself, n
     })();
   }) as never);
   t.after(() => setQueryForTesting(fakeQuery() as never));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-resume-cost-'));
+  const dir = tmpDir('ffsb-resume-cost-', t);
   const store = new Store(dir);
   t.after(() => {
     store.flush();
@@ -230,7 +233,7 @@ function scriptedCli(t: { after: (fn: () => void) => void }) {
 }
 
 function budgetSession(t: { after: (fn: () => void) => void }, kind: SessionInfo['kind']) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-budget-'));
+  const dir = tmpDir('ffsb-budget-', t);
   const store = new Store(dir);
   const sessions = new SessionManager({} as Config, store);
   t.after(() => {

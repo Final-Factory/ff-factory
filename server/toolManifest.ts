@@ -58,6 +58,7 @@ export const TOOL_MANIFEST = {
   list_work: { group: 'ledger', kinds: [D, P, R], always: [D, P] },
   request_work: { group: 'ledger', kinds: [P], always: [P] },
   file_follow_ups: { group: 'ledger', kinds: [P] },
+  record_decline: { group: 'ledger', kinds: [P] },
   update_work: { group: 'ledger', kinds: [P], always: [P] },
   decide_work: { group: 'ledger', kinds: [D], always: [D] },
   conditional_decisions: { group: 'ledger', kinds: [P] },
@@ -98,10 +99,12 @@ export const TOOL_MANIFEST = {
   system_status: { group: 'machines', kinds: [D, P, R, O], always: [D, P, O] },
   add_machine: { group: 'machines', kinds: [D, R] },
   set_machine_label: { group: 'machines', kinds: [D, R] },
+  hold_machine: { group: 'machines', kinds: [D] },
   machine_daemon: { group: 'machines', kinds: [D, R] },
   convert_machine: { group: 'machines', kinds: [D, R] },
   relocate_machines: { group: 'machines', kinds: [D, R] },
-  machine_cleanup: { group: 'machines', kinds: [D, R] },
+  // w5929: a worker on a disk clean-up request runs it on its own machine only (Agents.workerCleanup).
+  machine_cleanup: { group: 'machines', kinds: [D, R, W] },
   cleanup_log: { group: 'machines', kinds: [D, R] },
   remove_machine: { group: 'machines', kinds: [D, R] },
   host_recovery: { group: 'machines', kinds: [D, R] },
@@ -229,5 +232,18 @@ export function deferredGroups(kind: AgentKind): ToolGroup[] {
 
 /** One line for a brief: how to load a deferred tool, one or a whole group. */
 export function deferredToolsLine(kind: AgentKind, which = 'The portal tools (mcp__sandboxes__*) you use less are'): string {
-  return `${which} deferred: their names are listed, and ToolSearch loads them before you call one: \`select:<name>[,<name>]\` for the ones you need, or \`group_<group>\` with max_results 20 for a whole group when you need several of it (${deferredGroups(kind).join(', ')}).`;
+  return `${which} deferred: their names are listed, and ToolSearch loads them before you call one: \`select:<name>[,<name>]\` for the ones you need, or \`group_<group>\` with max_results 20 for a whole group when you need several of it (${deferredGroups(kind).join(', ')}). ${toolNamesRule(kind)}`;
+}
+
+/**
+ * How to call a tool by name (w7018). Measured 2026-11-22..29 over every transcript: the commonest failed call of the
+ * orchestrators and the dispatcher was a portal tool by its bare name (list_work, request_work, message_agent, decide_work:
+ * "No such tool available"), as the briefs, memory and compaction summaries write them for short; the next, a built-in
+ * with the server's prefix (mcp__sandboxes__Read, mcp__sandboxes__ToolSearch). Workers called Monitor and TaskStop, which
+ * Claude Code defers, without ToolSearch, and lowercase bash.
+ */
+export function toolNamesRule(kind: AgentKind): string {
+  if (kind === 'worker' || kind === 'standing')
+    return 'Call a machine tool by its full name (`mcp__machine__read_work`; a bare name fails), and a built-in never prefixed and case-sensitive (`Bash`). Monitor and TaskStop are deferred too: `select:Monitor` first.';
+  return 'Call a portal tool by its full name (`mcp__sandboxes__list_work`; a bare `list_work` fails), and a built-in never prefixed (`Read`, not `mcp__sandboxes__Read`).';
 }

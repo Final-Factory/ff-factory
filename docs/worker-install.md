@@ -9,6 +9,50 @@ The nightly run plays from its sandbox's pair since w1099; the nightly lab's own
 `--max-sandboxes N` makes the sandboxes' count and these N pairs together. The design and the inventory it rests on: [worker-root.md](worker-root.md). lothsahn's
 decisions of 2026-10-06 override it where they differ (listed at the end).
 
+## One build for every worker and every OS (w6996)
+
+lothsahn, 2026-11-29: "Stop building architecture specific fixes unless you're blocked on capability somehow. Make sure
+every worker change applies to all architectures and except for a slow rollout for safety, should eventually be on for all
+workers. We need to have our workers look as similar as possible." And: "Make sure this is in your rules for how the workers
+and portal is updated. If we run into a problem on one worker and solve it, it should be solved for all workers."
+
+This binds every change to workers, machines, the daemon, the installers (`install.ps1`, `install.sh`, `join.sh`), the
+updater (the update over the daemon's link, `ops_worker machine_update`), CI scripts and runner tooling:
+
+- **Built for Windows, macOS and Linux together**, in one pull request or one planned series. An OS is left out only when it
+  truly lacks the capability, and the PR says which capability and shows the evidence (the OS's docs, a probe's output, the
+  exact error). Where the mechanism differs by OS (Seatbelt, Landlock, a Windows job object or ACL), each OS gets its own
+  mechanism; the behaviour is the same.
+- **A staged rollout for safety is fine** (warn first, one machine first), and its plan ends with the change on for every
+  worker on every OS. No OS is left off, and no machine-specific switch is left on at the end: a per-machine setting used for
+  the rollout is removed, or set the same everywhere, by the plan's last step.
+- **Machines differ only in their config files**: sizing, in `machine.json` ([machine-config.md](machine-config.md)) and the
+  values the installer writes from it. Paths, gates, fences, tools and behaviour are the same code on every worker.
+- **Standard upgrades go through the installer and updater only** (w7777). lothsahn, 2026-12-02: "When you bring
+  LothLaptop up to the other machine protections make sure it's done via the installer.  We need the installer to
+  handle all of this so that we can just install and every machine updates.  No manual or ops worker changes for
+  standard upgrade paths.  The ops worker should only be used to resolve problems". Any switch, protection, tool or
+  layout change meant for every worker machine is built into each OS's installer and updater, with its per-machine
+  values read from the machine's config, so a plain install or update brings the machine to the standard. The ops
+  worker, or a person by hand, only fixes a machine that broke: neither carries a standard upgrade or a feature's
+  rollout step by hand (an `ops_worker send` job that edits daemon.json, adds a rule or places a tool on machines one
+  by one). Running the installer or update is the standard path, whoever runs it (w855). A machine that drifted or lags
+  the others (LothLaptop missing the other machines' protections) is brought up by its update or installer run. Drift the
+  update cannot clear is an installer gap, not a broken machine: fix the installer, not the machine. A hand step is
+  only for a broken machine that needs working now, and then the installer gap it shows is reported and built (the
+  w6996 rule above). Check every rollout plan with: "Does this rollout need an ops-worker or hand step on any machine? If yes,
+  move it into the installer or updater."
+- **A fix found on one machine is built into the shared code, the installer or the updater**, so every worker gets it on its
+  next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
+  file edited in place, a registry key or service setting set by hand) or a setting only that machine has. When a hand fix
+  was needed to get a machine working now, the same PR or a handed-up follow-up builds it in.
+
+A PR for any of these carries a `## Platforms` section: one line per OS (built and tested; built, tested by CI only; or left
+out, with the missing capability and its evidence), the rollout's stages ending "on for every worker", and, for a fix found
+on one machine, the shared change that gives it to every worker. The same question is on the evidence gate's merge
+checklist (ff-agents `evidence-gate`, `checklists/merge.md`). Misses it would have caught: ffu #1207 and #1224 (memory
+gates for CI runners, Linux only) and w5616's per-slot Claude Code home (ff-factory #1653, macOS and Linux only).
+
 ## The layout
 
 ```text
@@ -52,7 +96,7 @@ MCP-for-Unity editor plugin), Unity's caches, logs and licence (`%LOCALAPPDATA%\
 | What | Windows | macOS |
 |---|---|---|
 | The service | scheduled task `FFFactoryDaemon` (at logon, the user's interactive session, not elevated) | LaunchAgent `com.fffactory.daemon` (`~/Library/LaunchAgents`); on Linux the systemd user unit `~/.config/systemd/user/com.fffactory.daemon.service` |
-| Firewall rules | group "Final Factory player slots" (per slot exe path: in and out, TCP and UDP, every profile), group "Final Factory Unity editors" (each Unity editor the Hub has) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
+| Firewall rules | group "Final Factory player slots" (one inbound rule per slot exe path, any protocol, every profile, from Tailscale and the home network (LocalSubnet) since w6948), group "Final Factory Unity editors" (each Unity editor the Hub has: inbound and outbound, TCP and UDP; inbound from Tailscale and the home network since w6948, outbound any address) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
 | The slot config for scripts outside the daemon | `%ProgramData%\FinalFactory\player-slots.json` | `~/.config/finalfactory/player-slots.json` |
 | The Unity slots mailbox (`~/.ff-factory/unity-slots`, its standard place: no pointer is written, so the daemon, its agents and the nightly harness all use the same one, w469) | `%USERPROFILE%\.ff-factory\unity-slots` | `~/.ff-factory/unity-slots` |
 | The Dev Drive (w900, w1070) | the SYSTEM tasks `ffsb-helper-mount` (also at every boot), `-trim` and `-compact`, and their script in `%ProgramData%\ffsb-helpers`; the folder given at install, which keeps the drive's file and what starts before it (`devdrive.vhdx`, `devdrive.json`, `start-daemon.ps1`, `moved.json`) | none |
@@ -82,7 +126,7 @@ check fails**, listing every problem with its fix:
 
 - not elevated (Windows); node 22.6+; git 2.48+ (decision 12: it offers `winget install --id Git.Git -e` and installs only on an explicit "y"; on a Mac it names `brew upgrade git`); git-lfs; Claude Code;
 - the root: an absolute path whose parent exists, empty or new, or this machine's earlier install (a re-run);
-- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511);
+- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511). An update of a root that has its clone only warns below 20 GB (w6936): it keeps the clone, fetches nothing into it and replaces only the daemon's code, and puts the old daemon back by itself if the new one does not come up. It also warns below 2 GB where the daemon's code goes. Warn-only for now; any refusal comes in a separate change;
 - the portal answers and accepts the credential for this machine id (`GET /machine/whoami`);
 - no daemon already installed under the same service name from elsewhere (that is a migration);
 - someone is logged on (Windows: the daemon runs in the interactive session for the Claude login, the GPU and Unity).
@@ -90,13 +134,90 @@ check fails**, listing every problem with its fix:
 Then: the root and `root.json`; the credential into `secrets/`; a bare clone of the game repo (its own refspec, LFS on,
 relative worktree paths, `core.symlinks false` on Windows; `--seed-from <clone>` seeds it from a local clone's origin branches instead of downloading, for a run with no GitHub credential such as an ssh session, LothDesktop 2026-10-07; a join where `machines.githubFromVault`
 is on for the machine brings the code's person's vault GitHub token with the credential, which `join.ps1` hands the
-installer's process only as `FF_INSTALL_GH_TOKEN` for the clone, written nowhere, w2004: desktop-coosego had no GitHub login
-and its clone failed with "could not read Username"; without either, the clone's error says so; a play-only install
+installer's process only as `FF_INSTALL_GH_TOKEN` for the clone and the fetch after it, w2004: desktop-coosego had no GitHub login
+and its clone failed with "could not read Username"; for a private repo (w58: Lens Scout's `bryding/lens-scout`, where
+cassidy-pc's install stopped at that fetch), the token is kept owner-only in `secrets/github-token` and the clone's own config
+names a helper that answers it for github.com, so the daemon's sandbox fetches and git in the sandboxes read it too (a
+session's own token still wins); a public repo such as Final Factory's keeps none and uses the computer's own login, as
+before; without either, the clone's error says so; a play-only install
 (`--play-only`) clones nothing); the daemon's code from the installer's checkout, `npm ci`; `daemon.json`; the task or
 LaunchAgent, started; the firewall rules for `players\slot1-0..slotN-1\player\finalfactory.exe` and the Unity editors, plus the
-slot config (one UAC prompt); and it waits until the portal sees the machine online with its root. Re-running it
+slot config (one UAC prompt; light agent folders, `players\agentN-*`, get no rule, and on Windows the players broker refuses
+them up front instead: docs/worker-root.md 4.4, w6348); and it waits until the portal sees the machine online with its root. Re-running it
 updates the code and keeps everything else (that is also how a root install is **updated**, see "Updating" below: the portal never
 redeploys one over ssh, it says "re-run its installer" when the daemon is outdated).
+
+**The administrator step's steps file** (w7032): the non-elevated installer writes the steps (firewall.ps1's arguments,
+the portal's key line and file, devdrive.ps1's arguments) to `%TEMP%\ff-worker-elevated-<tag>.json`, which any process of
+the account can write, and starts `worker.ts elevated --steps <file> --sha256 <hash> --log <log> --root <root>`
+elevated. The SHA-256 of the exact bytes it wrote rides on the elevated command line, which nothing of the account can
+change once the prompt has started it; the elevated half reads the file once, refuses it when its hash differs (or is
+malformed, or the file is over 64 KB: it reads at most 64 KB and a byte), and parses those same bytes, so a file swapped or edited after the write runs
+nothing (scripts/worker/elevatedCheck.ts). A command line with no `--sha256` at all comes from an installer from
+before w7032 still in memory, and only warns: it ran unchecked before too, and nothing can strip the hash from a newer
+caller's command line. It then checks every step's fields: this code's own firewall.ps1 or
+devdrive.ps1 with only their parameters, the firewall paths under the root, the key file the shared
+`administrators_authorized_keys`, a SID that is one. Since w7035 the installer passes `--check enforce`: a step out of
+range refuses them all before any runs (a `FAILED: refused the administrator steps` line). A command line with no
+`--check` (an installer from before w7035 still in memory) only warns (`WARNING: administrator step check`). Recovery
+with nobody at the PC, in the environment of the installer or update (over the portal's ssh): `FFW_ELEVATED_CHECK=warn`
+makes the field check warn and run the steps, as before w7035, and `FFW_ELEVATED_HASH=warn` makes the hash check warn. One refused field refuses the whole batch, the ssh key step with it. On a fresh install there is no ssh yet, so the way back
+is `FFW_ELEVATED_CHECK=warn` in the environment of an install run by hand or over ssh. The installer refuses a bad
+`--firewall-suffix` when it reads the option, and writes `--dev-drive-skip` as `U,T` whatever form it was given, so neither
+reaches the check as a refusal. A process of the same account can also set `FFW_ELEVATED_CHECK=warn` in the caller's
+environment. That is no new hole: such a process already controls the non-elevated caller and its checkout. The check
+guards the steps file and the fields between the caller and the elevated half, not a compromised caller. macOS and Linux have no administrator step: the installer runs
+as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
+
+**The administrator step's code** (w7036): the elevated half no longer runs code or writes a log the account can change.
+Before, it ran `node.exe` and `worker.ts` from the checkout and appended to `%TEMP%\ff-worker-elevated-<tag>.log`. Now
+the elevated process is Windows PowerShell from System32, with its whole program on its own command line
+(`-EncodedCommand`, built by `scripts/worker/elevatedRoute.ts`). The program is `scripts/worker/elevate-bootstrap.ps1`
+with the launch's values written in. It is carried deflate-compressed in a short stub, so the line stays under the
+30000-character limit with a runner's long paths. It uses .NET only, because a cmdlet would load its module from a
+path the account's environment names.
+- **The folder:** it makes `<Program Files>\ffw-elevated` and then `<Program Files>\ffw-elevated\<tag>` inside it. Only
+  an administrator can create under Program Files. Both folders are owned by Administrators, with Administrators and
+  SYSTEM full control, no inherited rights, and nothing for the account.
+- **The checks:** it refuses a folder that was already there or is a link. It also refuses any rule, generic rights
+  included, that lets another account write.
+- **The copies:** it copies `node.exe` and the code (`elevatedRun.ts`, `elevatedCheck.ts`, `portalSsh.ts` and the
+  scripts the steps run: `ELEVATED_CODE`) into the folder. It refuses a source that is a link, checks each copy against
+  the SHA-256 the caller read and put on the command line, and runs node there.
+- **The environment:** node gets an allowlisted environment. It is built from the machine's variables (HKLM), minus any
+  that load code (`NODE_*`, `OPENSSL_*`, `SSL_*`, `COR_*`, `COMPLUS_*`, `DOTNET_*` and others) or name a folder. The
+  folders come from Windows APIs: SystemRoot, ProgramData, Program Files and the profile. TEMP and TMP point into the
+  protected folder. Only type-stripping and warning flags from the caller's `execArgv` are kept.
+- **The log:** `elevated.log` is the one file the account may read, and the caller reads it back with the old route's
+  log. Everything else is deleted after the run, refused or not, and the folder after a day.
+
+**Enforce by default** (since w7049): if the folder cannot be made or checked, or a copy's hash differs, the launch is
+refused (exit 86, a `FAILED: protected elevated launch` line in the protected log) and no step runs. Before w7049 it
+was warn only: `FFW_ELEVATED_ROUTE=warn` still is, running the route before w7036 with a
+`WARNING: protected elevated launch` line instead.
+
+**Recovery:** an update over the portal's ssh is already elevated: it runs the steps in-process, never takes the
+protected route, and so is never refused by it. That route stays open with nobody at the PC. Only a launch that is not
+elevated (one administrator prompt someone accepts) takes the protected route; for it, set `FFW_ELEVATED_ROUTE=old` in
+the environment of the installer or update (exact lowercase). It runs the same node, script and arguments as before
+w7036, through the same `ELEVATE_PS`.
+`FFW_ELEVATED_ROUTE=warn` is the milder one: it still tries the protected route and falls back only when it fails.
+
+**What it does not close:**
+- The elevated `powershell.exe` itself starts with an environment UAC builds from the account's `HKCU\Environment`, so a
+  `COR_PROFILER` set there loads into it. CLR settings the account can write under `HKCU\Software\Microsoft\.NETFramework`
+  may reach both elevated PowerShells the same way (a guess, not checked).
+- Under `FFW_ELEVATED_ROUTE=warn`, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
+  An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
+  writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
+  changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
+  cannot hide it short of the code that then runs elevated: that code (the checkout's, or a copy whose hash changed)
+  could rewrite the log after the bootstrap's line. Enforce, the default since w7049, closes that: it refuses instead.
+- The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
+  the elevated half running it, not a change made before the installer starts.
+- A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.
+
+macOS and Linux are unchanged: they never elevate.
 
 **Symlinks on Windows** (w596): the root's clone gets `core.symlinks false`. The daemon runs non-elevated, where
 Windows refuses to make a symlink without Developer Mode, and the game repo has one (`AGENTS.md`). Git for Windows'
@@ -111,7 +232,31 @@ crash loop), and Task Scheduler restarts that script if it fails. On a Mac launc
 `KeepAlive`. The installer checks it after starting the daemon (`requireSupervisor`): the task or plist runs this root,
 restarts on failure, and, when someone is logged on, is running. It fails until all of that holds. A task registered for
 another folder that a non-administrator run could not replace counts as missing. Re-running the installer repairs it,
-the uninstall removes it, and `check` lists it.
+the uninstall removes it, and `check` lists it. On Windows "running" is a `powershell.exe` whose command line names this
+root's `run-daemon.ps1`, or one the task's own running instance started (Task Scheduler's EnginePID, w6662): a session
+below the supervisor's integrity level reads its command line as empty. That is every update job on a machine with UAC
+off, where the task runs High and the daemon's node (`daemon
+ode-<version>`, explicitly labelled Medium for the read
+fence) starts the daemon and its jobs at Medium; on such a machine the check counted 0 and rolled every update back. When
+it counts none by command line it says what it saw: this session's level, how many command lines it could not read, a
+failed query's error, the task's instance and the command lines it did see.
+
+**A daemon stuck mid-exit is recovered** (w6784): `run-daemon.ps1` waits for the daemon in 5 s steps. When the daemon said it
+ends (`logs\daemon-ending.json`, written before the freeze watch's SIGKILL and at every exit) but is still there 2 minutes
+later, the supervisor ends it again, and if it is still there leaves it behind and starts a fresh daemon (a file
+`supervisor-warn-only` in the daemon's folder makes it only log that). A `machine_daemon restart` over ssh asks a live
+supervisor first, by `logs\daemon-restart-request.json`, with no Task Scheduler or WMI. `machine_daemon start` says when the
+task was already running, so the start changed nothing. Details: [machines.md](machines.md), "A daemon stuck mid-exit". A root install the portal sees offline 10 minutes while ssh reaches it gets a `machine_daemon restart` from the portal (warn-only for now: [machines.md](machines.md), "The offline backstop").
+
+**A machine that comes back by itself reboots itself when its daemon stays stuck** (w6792): when the recovery above
+brings back no working daemon (one linked to the portal, `logs\daemon-alive.json`) within 15 minutes, the supervisor logs
+`self-reboot: rebooting now, reason: ...` in supervisor.log and runs `shutdown /r /f /t 0` (with `NtShutdownSystem` as
+the fallback); after the reboot the machine's panel shows when and why. Only a machine with automatic logon to the
+daemon's user, a stored password (seen without reading it), a last boot that logged on by itself and the
+`FFFactoryDaemon` logon task is eligible, detected at the supervisor's start and hourly; it waits while the console had
+input in the last 30 minutes or the portal itself cannot be reached, and reboots at most once in 6 hours. A file
+`supervisor-no-reboot` in the daemon's folder turns it off. macOS and Linux only say why they are not eligible. Details: [machines.md](machines.md), "A machine that reboots
+itself".
 
 **The short way for a new machine: a join code** (w1592): an owner asks for one, and one line at the PC does the rest,
 record and credential included ([Adding a machine with a join code](#adding-a-machine-with-a-join-code-w1592)).
@@ -173,6 +318,18 @@ restarts onto the daemon link; drop the SSH need", so the bootstrap no longer se
    It asks for the code (the dashboard's download has it already), shows the machine id and the limits it will use, and
    asks once before it changes anything; after that yes it installs the tools without another question (Windows itself
    asks for administrator rights for the Dev Drive).
+
+   **The portal's own project (w57, w58).** The portal serves `join/windows.ps1` and `join/unix.sh` with its project
+   written in (`withProject`, server/machineJoinHttp.ts): `config.json` `repo.url`, `project.name` and `project.unity`.
+   The installer clones that repo (`install.ps1 -RepoUrl`, `install.sh --repo-url`); before w58 the join passed none, so
+   every PC cloned the installer's default, Final Factory's repo, even one joining Lens Scout's portal. A portal whose
+   `project.unity` is `false` gets a join that says nothing about Unity Hub or Unity editors, asks no editor count, and
+   installs with `-NoUnity` / `--no-unity` (the code's `maxUnity` may be 0; root.json keeps `noUnity` for every update).
+   Left unset, `project` is Final Factory's (`PROJECT_DEFAULTS`, server/config.ts: Unity on), and a `repo.url` that is
+   not an https URL is not written in, so the installer's own default repo is cloned. A script run from a checkout
+   rather than served keeps those defaults too. Nothing in the scripts names a particular project: a new project's
+   portal needs only its own `config.json`. Every join installs the portal's own commit of ff-factory (w5516), so the
+   change reaches a portal's joins when that portal runs it.
    Options: `-Root D:\ffw`, `-MaxSandboxes N`, `-MaxAgentsPerSandbox N`, `-MaxUnity N`, `-DryRun` (checks everything, changes
    nothing, leaves the code unused), `-Yes` (asks nothing but the code). To pass them:
    `& ([scriptblock]::Create((irm https://<the portal>/join/windows.ps1))) -DryRun`.
@@ -196,8 +353,9 @@ What the Windows bootstrap (`scripts/worker/join.ps1`) does, in order:
    machine's credential and answers it once. The script writes it straight into `machine-credential` in a new folder
    under `%TEMP%` whose ACL is this account only, and shows its last four characters.
 5. **Installs**: this installer (`install.ps1` from ff-factory's main) with `-Root -PortalUrl -MaxSandboxes
-   -MaxAgentsPerSandbox -MaxUnity -CredentialFile -NoSsh`: the Dev Drive, the clone, the daemon's task, the firewall rules
-   for the player slots; no portal ssh key or host-key pin (w1596). Then it deletes the credential file, and the folder it
+   -MaxAgentsPerSandbox -MaxUnity -CredentialFile`: the same steps as any install (w6913): the Dev Drive, the clone, the
+   daemon's task, the firewall rules, and the portal's ssh key where an OpenSSH Server already runs. It never turns one
+   on (w1596). Then it deletes the credential file, and the folder it
    made for it, whether the installer succeeded or not. It deletes nothing else.
 6. **Shows what the portal sees**: `GET /machine/whoami` (online, the daemon's commit, the root).
 
@@ -222,7 +380,7 @@ replaces the old one, and the portal updates the same record, never a second one
 | Where the join is answered | Tailnet only: `/machine/join` and `/join/*` refuse a Funnel request (`Tailscale-Funnel-Request`) and any address outside the tailnet (`tailnetOnly`, as the orchestrator chat does); 10 wrong codes from one address in 15 minutes and it answers 429 | The portal is also on the public internet through Funnel, and the new PC is on the tailnet by definition |
 | The tailnet (w1592, retired by w1596: no tailnet change is needed now) | The tag `tag:fff-worker`, granted port 22 from `tag:fff-portal` once in the policy; the bootstrap offered `tailscale login --advertise-tags=tag:fff-worker` (a tag owner's browser sign-in) only when the portal's ssh does not get in, and never with `-Yes`; otherwise it prints the admin console step | Only a tag owner or admin may apply a tag, and the CLI needs a sign-in to do it ([Tailscale: tags](https://tailscale.com/kb/1068/tags): "To assign tags to a device using the CLI, run `tailscale login` command with the `--advertise-tags=tag:<tag-name>` flag"; `tailscale set` has no such flag, [CLI](https://tailscale.com/kb/1080/cli)). A tagged device's key expiry is off by default, which removes the "Disable key expiry" step. But a tagged device leaves its user's identity ("Applying a tag to a device previously authenticated with a user account removes the user account"), so the `autogroup:member` grants stop covering it: the policy block gives `tag:fff-worker` the same reach a member device has. Naming each PC in the grant, as today, still works and needs an admin each time |
 | Default limits | Unity editors: one per 16 GB of RAM above 8 GB and per 4 logical CPUs, 1 to 4. Sandboxes: editors + 1, at most one per 60 GB free on the root's drive, 1 to 8. Agents per sandbox: 2. No RAM figure: the installer's 3, 2, 2. A limit the owner gave with the code wins; one given at the PC wins over both; `add_machine` and `machine_update` change them later | A guess built on measurements: four Unity processes building took about 45 GB on LothDesktop's 64 GB (w469, [unity-lifecycle.md](unity-lifecycle.md#unity-slots-every-editor-counts)), about 12 GB for an editor with its build; a sandbox takes 15 to 125 GB (w511, above); a Claude process about 0.6 GB (portal-on-ffbox-host.md). 64 GB and 24 CPUs give 3 editors and 4 sandboxes, what LothDesktop runs |
-| Rerun | An installed PC updates with no code; a waiting record is reused; an installed id refuses a code ("run the bootstrap on it again"); an ssh-deployed id refuses one too (migrate it) | One record and one credential per machine; a code for an installed machine would only cut its daemon off |
+| Rerun | An installed PC updates with no code (installed: its `daemon\daemon.json` is there, in the root or the Dev Drive's host folder; one whose install stopped before that joins afresh with a code and installs over it, and a host folder holding only the Dev Drive's files takes the new install, reusing its VHDX, w58); a waiting record is reused; an installed id refuses a code ("run the bootstrap on it again"); an ssh-deployed id refuses one too (migrate it) | One record and one credential per machine; a code for an installed machine would only cut its daemon off |
 
 **What it never does**: print or log a credential (the portal logs the code's and the credential's last four only), put the
 code on a command line (it is typed at a prompt, which PowerShell keeps out of its history, or set as `FF_JOIN_CODE` inside
@@ -331,7 +489,16 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    published branch, its own repository (daemon.json `updateOrigin`). A download that stalls (30 s without a byte) or breaks resumes from
    the bytes it has with a Range request, up to 6 tries within 8 minutes, each logged in the daemon's log with its cause
    (`machine/selfUpdate.ts` `DOWNLOAD`; w1641: beast's stalled at 7 of 18.5 MB and Node's fetch sat 300 s before it said
-   "terminated"). The portal waits 12 minutes for that answer (`LINK_ACK_MS`), and logs one that comes later with its reason.
+   "terminated"). A call that runs out keeps its bytes in `<appDir>/update/<sha256 prefix>.bundle.part`, and the next update
+   of the same bundle hashes them again and asks only for the rest (w5898: beast fetched one 29.3 MB bundle four times from
+   0 on 2026-11-25, reaching 16.6, 19.5, 22.0 and 8.9 MB). Each call keeps its 8 minutes. The SHA-256 of the whole file is
+   still checked before anything installs: a resumed bundle that does not match deletes the part and downloads again from 0
+   in the time left; a part that is empty, not a file, or not shorter than the bundle, or a resume the portal answers 416, is
+   dropped the same way; a refusal keeps nothing; and only the newest part of another bundle stays beside it. Recovery needs
+   nobody at the machine.
+   A stall check that comes over 10 s late (the daemon's own event loop was blocked) is not a stall and gives
+   the stream another 30 s (w5938), but 5 late checks in a row with nothing read between are one, and a late check past the
+   8 minutes says it came late, past the limit (w5987). The portal waits 12 minutes for that answer (`LINK_ACK_MS`), and logs one that comes later with its reason.
    An answer the link could not carry (it was down, or it was sent less than a minute before a drop, since a dead link
    looks open for up to 45 s) is kept 30 minutes and sent again after the next hello (`ANSWERS`; w1641: at the 450f7d53c
    rollout the portal VM's Tailscale restarted 4.5 minutes into beast's update). The portal ignores a repeat, takes a
@@ -354,6 +521,21 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
 6. **The report**: `<daemon>/update/result.json`, sent by the daemon that runs afterwards (`self_update_report`, the new one
    or the old one put back); then the job's task or LaunchAgent is removed. The report carries the installer's lines
    (`Before:`, `After:`, any `~ key: before -> after`), never a credential (any `ffm_` token is cut to its machine id).
+7. **A job that never ends is ended by the daemon** (w5938, `machine/selfUpdate.ts` `JOB_LIMIT`, `jobToEnd`, `endOverdue`):
+   while a job is in flight every update and tools run is refused, so on beast, 2026-11-26, job 977d56f7 (15.5 min, the
+   longest of its last 179) refused the agent tools update. At each 10 s tick, and before a new update or an unload is
+   weighed, a job **staged over 10 min** (its process never took it) or **running over 45 min** whose process is gone, whose
+   pid is now another program's (its command line does not name `linkJob.ts`), or which is hung (alive, its
+   `update-job.log` unwritten for 15 min; the hung process is stopped, TERM then KILL) gets a failed result with the reason,
+   in `update-job.log` and the daemon log (`update over the link: FAILED the daemon ended the job: ...`). The tick reports it
+   and removes the job's task like any other; the daemon runs on its current code and takes the next update. A live job
+   process still writing its log is never ended, however old: it is warned of once and the refusal says why. A pid whose
+   command line cannot be read is never stopped, and the command line is read again just before a stop. Both clocks count
+   only time the daemon was awake to look (w5983's review): a look over 3 min after the last (the computer slept, the loop
+   was blocked, the daemon restarted) starts them again, so a job frozen by sleep is not taken for hung when the computer
+   wakes. A staged job, or one whose process is gone, is ended only after the daemon has watched it so for 5 min, so after a
+   reboot the job's own logon task resumes it (or puts the old code back) first. On Windows the stop ends the job's whole
+   process tree (`taskkill /T /F`); a process that does not end is left in flight, said so, and tried again in 5 min.
 
 **Who uses it.** The rollout after a verified deploy, for the daemon step and the agent tools ([ops-worker.md](ops-worker.md#after-a-verified-deploy-w887));
 `ops_worker machine_update`, which the portal then runs itself (no ssh, no worker job) and reports to the caller's
@@ -429,6 +611,10 @@ turns off its key expiry, as for the machines added before.
 
 ### Updating
 
+**What an update carries is the same for every worker** (w6996, [the rule](#one-build-for-every-worker-and-every-os-w6996)):
+a problem solved on one machine is solved in the shared code, the installer or this update, so every worker gets it here; a
+setting only one machine has is sizing in its config file, or it is a rollout stage the plan ends.
+
 **A portal update does not need a worker update** (w605). The portal and the daemon are versioned by their protocol
 (`server/machineProtocol.ts`), not by commit: a daemon from another commit whose protocol the portal drives (7 and up
 today) shows "update available" and keeps taking, starting and resuming agents ([machines.md](machines.md),
@@ -439,21 +625,94 @@ today) shows "update available" and keeps taking, starting and resuming agents (
 [Updates over the daemon's link](#updates-over-the-daemons-link-w1596); everything below is the ssh path, which stays for a
 daemon from before w1596 and one that is not connected. **The ops worker runs the update, and any installer rerun; a person never does** (lothsahn, 2026-10-10, w855: "don't ask ben to run installers.  Update your instructions.  Stop doing that.  When we say update the machines, do the update, including installers if necessary"). The commands below are what [the ops worker](ops-worker.md#updating-and-re-running-a-machines-installer-w855) types over ssh. A request that needs one (a daemon update, a sandbox count, an agent or editor limit, a reinstall) is sent to it by the requester's orchestrator, with `ops_worker machine_update` (`machine`, `max_sandboxes`, `max_agents_per_sandbox`, `max_unity`, and the `work_id` of the person's own open request that asks for it). The dispatcher and the orchestrators never ask a person to run these. **After a verified portal deploy the portal runs this update itself on every worker-root machine** (w887, [ops-worker.md](ops-worker.md#after-a-verified-deploy-w887)): no request, no `machine_update` call, no setting named, and the machines that were offline follow when they come back. The same rollout then publishes the latest agent tools on each of them ([The agent tools](#the-agent-tools-w1476), w1476).
 
+**One update at a time, and a broken app put right by the next one** (w7121). On 2026-11-29 LothDesktop's link update job
+and a hand-run `install.ps1 -Update` 15 s later both built `<daemon>/app.new` and swapped it into `app`: `app` was left
+without its `machine/` code, the supervisor died on "Cannot find module ...\app\machine\daemon.ts", and a person renamed
+`app.old` back. Now every updater on every OS (the installer's update, reinstall and an install over an existing daemon,
+which `install.ps1` and `install.sh` run, and the link update job around its update and put-back) takes the daemon folder's
+update lock, `<daemon>/update.lock` (`scripts/worker/updateLock.ts`): an exclusive create holding the holder's pid, its
+start time and what it is. A second updater waits for the first, saying who holds it once a minute, up to 15 min. A lock
+whose process is gone, or whose pid is now another process (its start time differs), is broken. **Warn unless the machine
+is set to enforce** ([below](#the-update-locks-mode-is-per-machine-w7121)): past the 15 min an update says "would be
+refused under enforce" and goes on without the lock, as every update did before. And an `app` with no good code (no
+`machine/daemon.ts` or `VERSION`) while `app.old` has it is put back by itself (`scripts/worker/codeHeal.ts`): the
+installer's update does it first and again after a swap that failed, the link job's put-back does it whatever commit
+`app.old` is, and a job that finds another update's good code online reports that instead of "needs a person".
+
+<a id="the-update-locks-mode-is-per-machine-w7121"></a>**The update lock's mode is per machine** (w7121). It is daemon.json's
+`updateLock`, `warn` or `enforce`; unset is warn, so no machine changes until it is set. Set it with `ops_worker
+machine_update update_lock warn|enforce` (the installer's `--update-lock`, `-UpdateLock` on Windows). Under enforce, an
+update that finds a live updater holding the lock after the 15 min wait is refused and changes nothing. A stale lock (dead
+pid, or a pid with another start time) is still broken, so a crashed updater never locks a machine out and nobody needs to
+be at it. A lock that no live updater is known to hold (a stale one this user cannot remove, or a lock file that cannot be
+read) is waited for the same 15 min and then gone past with a warning naming the file, in both modes (w7192); so is a
+stale one whose crashed breaker left a `.break` guard this user cannot remove, the warning naming the guard (w7198). A
+lock file that cannot be read only now is judged by the last holder read from it: while that process still runs, enforce
+refuses as for any live holder (w7198). To leave
+enforce while a live updater is stuck holding the lock: a switch back to warn is an update itself and is refused too, so
+end the stuck process (a hand-run installer has no deadline of its own); its lock is then stale, and the next update
+breaks it. The link job's put-back after a failed update stays ungated. The mode is read from daemon.json before the update
+writes its own, so a switch takes effect from the update after the one that sets it. The portal's ssh deploy reads the
+same setting on the machine (`updateLockHold.ts`): under enforce its holder answers `FFLOCK refused` and the deploy stops
+before it copies anything (`stopIfRefused`); a holder that cannot run at all is still gone past with a warning. Switching any
+machine to enforce needs lothsahn's go, LothDesktop first.
+
+**An updater that ends leaves no lock** (w7331). On 2026-11-30 an elevated ssh update of LothDesktop, run by the ops
+worker as a background job of its turn (`ssh <machine> 'powershell ... install.ps1 -Update ...'`), was ended mid-run
+when the ops worker's next job began: its ssh client closed the session at 20:55:12 UTC (LothDesktop's OpenSSH/Operational
+log, "disconnected by user", the same second the portal journal shows the new job), 13 minutes after the update's last
+line (the second `giveRoot` pass prints nothing). Its `finally` never ran, so `update.lock` named its dead pid until the next
+update broke it as stale at 01:15 UTC: no update was held or refused, under enforce. Now, while a process holds the lock,
+its own ends release it too: `exit` (a normal end, `process.exit`, or a crash on an unhandled error such as EPIPE on a
+closed session), and SIGINT (Ctrl-C) or SIGHUP (its console or terminal closed) unless the process's own code handles
+that signal (the reinstall's, review r401, which then decides; otherwise the signal is raised again and the process ends
+as before), on every OS. `nohup` does not keep a node updater alive on macOS or Linux: node resets a SIGHUP its parent
+ignored to the default at startup (measured on CI, node 24, review w7333), so detach it with `setsid` or a service
+instead. A kill that no process sees (TerminateProcess on Windows, SIGKILL) still leaves the file, and the next take
+breaks it as stale, as here. Whether LothDesktop's updater crashed on its next write
+(which the `exit` release now covers) or was ended by Windows with its ssh session (which it cannot) is not known: it
+printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. A person or the ops worker runs a
+hand or ops update over ssh (a worker never does: its ssh is refused, w7344, and it hands the update up) in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
+as a background job of a turn that can end: ending the client ends the update partway.
+
+**The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
+on a Mac or a Windows PC) builds `app.new` and swaps it in too, so it holds `<daemon>/update.lock` from before it copies the
+code until the swap is done. The lock is taken on the machine itself, by `scripts/worker/updateLockHold.ts`, which the
+deploy ships with the lock's code into `<daemon>/update-lock-code` and runs in a session of its own for the deploy's length
+(`server/updateLockRemote.ts`). Warn, as above: it waits up to 15 min for another updater, then goes on and says so in the
+deploy's steps; a holder that cannot run (no node, a session that fails) is also gone past with a warning. It lets go when
+the deploy writes its own release file, `<daemon>/update-lock.<deploy>.release` (one per deploy, so two overlapping deploys
+cannot remove each other's), and with nobody at the machine when the portal dies mid-deploy (the session ends: a Mac's
+holder gets SIGHUP and its stdin closes) or, where a session's end does not reach it (a Windows PC: measured, the holder
+outlives its PowerShell session), when the deploy stops renewing (w7189): the deploy touches its own
+`<daemon>/update-lock.<deploy>.renew` every 2 min while it runs, on the Mac and Windows alike, and the holder lets go once
+that file is 7 min old, so a portal that dies mid-deploy holds a machine's lock at most 7 min after the take. A failed
+renewal is said in the deploy's steps and tried again at the next one. The last stop is 40 min after the take (with the
+15 min wait first, a holder lives up to about 55 min). A lock code that cannot be read is gone past with a warning like a holder that
+cannot run. Linux PCs are never deployed over ssh (`deploy` sends them to `install.sh`), so the installer's own take covers them.
+The link job's put-back (`linkJob.ts putBack`, its rollback when the portal does not see the update through) still swaps `app.old` back
+after a warn, without the lock: it is the recovery for a machine nobody is at, and skipping it there would leave the failed
+daemon in place.
+
 **To update a worker, run its update** (w613). It is one command. It asks nothing, so it runs the same at the machine and
 over ssh (the orchestration worker's path, [ops-worker.md](ops-worker.md)). It is as safe to re-run as the install:
 
 ```bash
 # a Mac, as the account the daemon runs as (locally, or over ssh with no keychain):
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw --machine-config warn
 # from a checkout of ff-factory instead:
-bash scripts/worker/install.sh --update --root /Users/Shared/ffw
+bash scripts/worker/install.sh --update --root /Users/Shared/ffw --machine-config warn
 ```
 
 ```powershell
 # Windows, as the account the daemon's task runs as: a normal PowerShell, or an ssh session (elevated or not):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw -MachineConfig warn
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw -MachineConfig warn
 ```
+
+Every update typed by hand carries `--machine-config warn` / `-MachineConfig warn` (w7030): only an update over the
+daemon's link puts daemon.json back if it fails, so any other update only reports the machine config
+([machine-config.md](machine-config.md), "The recovery"). Enforce is set over the link, with ops_worker machine_update.
 
 **`<commit>` is the portal's own full commit** (w5516, the w5452 security audit's finding 11): the `commit` field of
 `curl -fsS <portal>/api/health` (`server/version.ts` `portalCommit`). The installer is fetched at that commit and told to
@@ -501,11 +760,30 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   portal's ssh deploy does). It refuses when the task runs as another user than the session's. The install's guard
   against elevated runs stays: its purpose is that files an elevated shell makes belong to Administrators and the
   daemon's non-elevated git then refuses the clone. Giving them back to the task's user is what removes that risk.
-  An administrator prompt nobody can answer (a session that is not elevated and has no console) is skipped: the
-  firewall rules and the portal's key that the install made stay. The firewall rules and the portal's ssh are kept
-  as the install made them (`root.json` lists both); `--no-firewall` and `--no-ssh` leave them out.
+  **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
+  installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
+  (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
+  remembers, so a machine that joined without them gets them on its next normal update. `--no-firewall` and `--no-ssh`
+  (`install.ps1 -Update -NoFirewall`/`-NoSsh` too) still leave one out for that run, and a test install (daemon.json `leftovers` false, unless root.json's `testInstall` is false, w7042) keeps only what it made; dropping `leftovers` makes a test root an ordinary one. An update that is
+  elevated, or run at the PC, takes the step with no prompt or with the person's own. One the portal sends over the
+  daemon's link (no console, not elevated) reads the helpers first: when something is positively off (never on an
+  `unread` read alone) and `helperHeal` is on (the default), it asks for **one** administrator prompt on the PC's desktop,
+  waited for 5 minutes. Declined, failed or unanswered, it writes `<root>/helper-heal.json` (when and what was off) and
+  asks again only when something new is missing (lothsahn: "One admin prompt that fixes everything; if declined, don't
+  ask again until something new is missing"); the machine's card keeps saying so. `install_helpers` is gone.
+  The read log's elevated helper (the SYSTEM task `FFFactoryReadLog`, w6599, [worker-fence.md](worker-fence.md)) is one
+  of these steps on every Windows PC but a second instance (a firewall suffix): every install and update re-makes it, and
+  an unattended update counts `readLogTask missing` as drift to heal: read unelevated through the Task Scheduler, the task
+  counts as there only when it runs as SYSTEM from `<ProgramData>\FFFactoryReadLog\bin` (w7091), not by its name alone.
+  On a Mac the same administrator step (sudo) builds the read log's root helper, the LaunchDaemon
+  `com.finalfactory.readlog` (w7024, [worker-fence.md](worker-fence.md#the-read-log-on-macos-w7024)); an update with no
+  terminal says its command, `worker.ts read-log-helper --root <root>`, instead. The person also gives `/usr/bin/eslogger`
+  Full Disk Access once.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
-  order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
+  order, and adds only folders that are new, with one exception: the pinned git-lfs folder (`<root>/daemon/git-lfs-<version>`,
+  w6924) always goes first once it is placed, so it wins over the computer's own (Homebrew's in `/opt/homebrew/bin`). An
+  install whose git-lfs download failed wrote a PATH without it; the next update that places it puts it in front of the
+  old entries, which keep their order behind it (w7325). A Linux unit's PATH follows the same rule. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
   stays.
 - **It checks every prerequisite before it touches anything** (w629). git, git-lfs, node, Claude Code, the portal,
@@ -576,6 +854,110 @@ clean and places the agent again when it resumes (docs/machines.md, "Released sa
 sandbox held, and `list_sandboxes` says why. On LothDesktop at 08:29 UTC on 2026-10-07, the update stopped Ben's 77956901, which had no
 check-in, and slot2 showed FREE.
 
+### Mac and Linux: one installer, the same steps (w6919)
+
+Part of w6913 ("one installer per OS; updating = re-running it"). On a Mac or Linux PC `join.sh` and `install.sh` take the
+same steps, so a re-run of either updates what is there.
+
+**The tools** (`scripts/worker/tools.sh`, sourced by both; `ff_tools <root>`). One pinned set, the same on every machine of an OS:
+
+| Tool | Where it comes from |
+|---|---|
+| node | nodejs.org's build of `AGENT_NODE.version` (`server/agentNodePin.ts`, v24.22.1 today), checked against the SHA-256 pinned in tools.sh for darwin-arm64, darwin-x64, linux-x64 and linux-arm64, unpacked at `<root>/daemon/node-<version>` (the folder Windows uses), stamped `.ff-pinned` with that SHA. Its tarball is kept in `<root>/daemon/node-package` so a repair needs no download. **Its `bin` is first on agents' PATH after `unity-slot`** (w7004: `agentNode.ts` `pinnedPosixNode`, once `bin/node` is a file that answers the pinned version, looked at again each minute until then, 30 minutes after one that did not answer `--version` in 10 s; the drift check's `agentNode` line reads the same file). Only where the daemon's configured folder (`appDirOfConfig`) is `<root>/daemon` (w7193): the worker fences give back reads under the configured folder only, so with any other folder the node is not put on agents' PATH and the daemon logs why. Without it, agents keep the computer's node, as before. |
+| Python (w6923) | python-build-standalone's `install_only` build of `DAEMON_PYTHON.version` (`server/daemonPythonPin.ts`, 3.13.17 today, the version Windows pins; release 20261021), checked against the SHA-256 pinned in tools.sh for each of the four, unpacked at `<root>/daemon/python-<version>` (the folder Windows uses, already in the read fence), stamped the same way, its tarball kept in `<root>/daemon/python-package`. The daemon runs its own scripts with `<that folder>/bin/python3` when it is there (`machine/evidenceGate.ts` `trustedPython`; `FF_PYTHON` still wins), else with the `python3` on its trusted PATH, as before. It must import `ssl` and `sqlite3` and say the pinned version to be used. |
+| git 2.48+ | the computer's own (there is no portable build); offered through Homebrew on a Mac, else named with its install line. |
+| git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
+| uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), given back to reads by the read fence (`daemonReads.ts` `FENCE_READ_ALLOW`, w7004 step 3a) so the agents can run it, stamped the same way, its archive kept in `<root>/daemon/uv-package`. **The daemon runs it, and its folder is first on agents' PATH after the node** (w7004 step 3b: the Unity MCP's uvx, the cache warm-up, the prune and the agents' own `uv`, once both programs are files; see step 8a). |
+| gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), given back to reads the same way, kept in `<root>/daemon/gh-package`. **The daemon runs it, and its folder is on agents' PATH after the uv's** (w7004 step 4: the gh-app shim, `ff-pr`, agents' shells and the daemon's own gh, once `bin/gh` is a file; see step 8a). |
+| rustup and Rust (w7004) | rustup 1.29.3 (`server/rustPin.ts`) and the one toolchain 1.94.0 (minimal profile, clippy and rustfmt), on every machine whether it has a rust slot or not. rustup-init is checked against the SHA-256 pinned in tools.sh for each of the four, put at `<root>/daemon/rust-1.94.0/bin/rustup` (never run in its installer mode, which would write the user's `~/.profile`, `~/.cargo` and `~/.rustup`), and run from there with `RUSTUP_HOME` and `CARGO_HOME` inside the stage and `RUSTUP_TOOLCHAIN` unset: `toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update`, then `default 1.94.0`; the stage's `cargo`, `rustup/downloads` and `rustup/tmp` are removed, and its `rustc` and `cargo` must say 1.94.0 before the swap. Stamped `.ff-pinned` with the rustup's SHA. Since w7183 its toolchain `bin` is first on every agent's PATH (see 8c); the baseline's `rustc` and `cargo` lines probe its toolchain `bin` once it is placed, so the drift check covers them. A failure prints `WARNING: Pinned Rust:` and changes nothing else. `FF_TOOLS_RUSTUP_BASE` overrides the download folder in tests. |
+| The agents' python (w7004 step 6) | A copy of its own of `DAEMON_PYTHON.version` (3.13.17 today), installed by the pinned uv (`uv python install <version> --no-bin`), which checks the build against the SHA-256 uv 0.13.10 carries for it (`HashMismatch` otherwise), in a stage of this run's own with uv's install, cache and temp folders inside it, `UV_NO_CONFIG=1`, `UV_PYTHON_DOWNLOADS=manual` and no other `UV_` or `PYTHON` setting of the computer; then `bin/python3 -I` must import ssl and sqlite3 and say that version, and the copy is marked `.ff-pinned` (after a re-pin the older copy is marked `.ff-retired` and removed by an update `FF_AGENT_PYTHON_GRACE`, 7 days, later, since agents run it from their own PATH, which `ps` does not show; a grace that is not a number counts as 7 days, a mark in the future as now, and the current copy's own mark is cleared, w7119 review) and moved to `<root>/daemon/agent-python-<version>` (`AGENT_PYTHON_FOLDER`, given back to reads by the read fence). Apart from the daemon's own python above, so nothing an agent does to it reaches the daemon. **Its `bin` goes on agents' PATH after the gh's, and the python shim looks there first** (once `bin/python3` is a file). Warn-only: `WARNING: Agents' python:` and nothing changes. |
+| Claude Code | **Agents run the Agent SDK's own claude** (w7004 step 5, every OS): `@anthropic-ai/claude-agent-sdk-<os>-<arch>`, which package-lock.json fixes by version and hash and the install's and every update's `npm ci` place in the daemon's code folder (`PINNED_TOOLS` claude, 2.1.323 today, kept equal to the SDK's `claudeCodeVersion` by a test). The daemon decides once per start and logs `claude: agents run the pinned claude <version> at <path> (w7004)`; the Low copy, the usage probe and the baseline's `claude` are the same one, and every agent gets `DISABLE_AUTOUPDATER=1`. The computer's own (`daemon.json` `claude`, probed at install; offered from `claude.ai/install.sh`, else named as missing) is used only when that binary is missing or `pinnedClaude` is `off`, and for the logins and the plugin install. w7462: that binary's folder also goes on the agents' PATH front, ahead of the profile's npm and `~/.local/bin` folders (which stay), so a plain `claude` in an agent's shell is the pinned one; only when the folder holds claude and its package's README.md, LICENSE.md and package.json, else PATH stays as it was. Logged `claude: a plain \`claude\` in agents' shells is the pinned one, <folder> ...` or `claude: agents' PATH left as it was for claude: <why> (w7462)`. |
+
+uv and gh are placed warn-only: a download that fails, a SHA that is not the pinned one or a program that says another version prints
+a `WARNING: Pinned uv:` or `Pinned gh:` line, leaves any copy that was there and never changes `ff_tools`' return code (a machine
+is never left worse off). Windows places them too, at `<root>\tools\uv` and `<root>\tools\gh` ([the agent tools](#the-agent-tools-w1476), step 8a).
+
+#### The ops worker's emergency route for the pinned tools (w7004)
+
+The installer and every update place and keep the pinned tools; nobody else installs them. When a pinned copy is the
+trouble on one machine, the ops worker takes it out of use over ssh without a reinstall, and the next update puts it back:
+
+| Tool | Take it out of use (then restart the daemon) | Back |
+|---|---|---|
+| uv, uvx | Windows: rename `<root>\tools\uv.json` (the stamp); Mac, Linux: rename `<root>/daemon/uv-<version>`. The daemon logs `uv: the pinned uv is not placed here yet` and runs the computer's uv. | The next update places and stamps it again. |
+| gh | Windows: rename `<root>\tools\gh.json`; Mac, Linux: rename `<root>/daemon/gh-<version>`. Logged `gh: the pinned gh is not placed here yet`; the gh on PATH. | The same. |
+| python (the agents') | Windows: rename `<root>\tools\python.json`; Mac, Linux: rename `<root>/daemon/agent-python-<version>`. Logged `python: the agents' pinned python is not placed here yet`; agents run the python on PATH, as before step 6. | The same. |
+| claude | Set `"pinnedClaude": "off"` in daemon.json. Logged `claude: daemon.json pinnedClaude is off`; agents run daemon.json `claude` (else the SDK's own), and the pinned claude's folder is no longer put on their PATH (w7462). An update keeps the setting. | Remove the key. |
+
+A hand-installed newer version is never the fix: the next update does not see it, and the drift check's tool lines name the
+machine as off its pins until the pin in this repo moves (a PR) and every machine updates.
+
+`join.sh` runs it for a new machine once the root is known; `install.sh` runs it at the start of every install, `--update`
+and `--reinstall` (`--tools` and a fresh install into a folder of other files use the pinned node only when it is already
+right and place none). A right copy is kept; a wrong one is replaced through a stage, the old copy put aside first and put
+back if the new one cannot be put in place. A failed download, a SHA that is not the pinned one or a node that says another
+version changes nothing: the computer's own node is used (with a WARNING) and the next install or update tries again.
+`worker.ts` runs the daemon (the LaunchAgent's ProgramArguments, the unit's ExecStart) on the pinned node when it is there,
+stamped and says the pinned version (`scripts/worker/unixTools.ts` `pinnedNode`), else on the computer's own. An update keeps
+its PATH's order (`mergePath`), so only the daemon's own command line moves to the pinned node on a machine installed earlier.
+
+**Every install and update places them, the one over the daemon's link too (w6923).** That update (`scripts/worker/linkJob.ts`)
+runs `worker.ts update` from the new checkout, not install.sh, so `worker.ts` itself runs the checkout's tools.sh
+(`ff_place_pinned <root>`, `unixTools.ts` `placePinnedTools`) at the start of the LaunchAgent or unit step. It never fails
+the install: a tool it cannot place is said with a WARNING, the computer's own is used, and the next update tries again.
+Linux's Landlock helper (`FF_LANDLOCK`) still runs the computer's own `python3`.
+
+**The step's lines reach the update's log as they come, and a killed placement tidies itself (w6937, reviews r402 and r403).**
+- `placePinnedTools` runs tools.sh async and says each line as tools.sh prints it, so a slow download shows in
+  `update-job.log` instead of up to 20 minutes of silence. bash leads its own process group: at the 20-minute limit the
+  whole group (bash and its curl) is ended, with a WARNING, and the install goes on with the computer's own tools.
+  Because bash leads its own group, Ctrl-C at an interactive install does not reach it, and a killed `worker.ts` leaves it
+  to finish; each download still stops after 600 s.
+- At the start of each placement, tools.sh (`ff_pinned_tidy`) clears what a placement killed partway left beside the tool
+  folder, more than an hour old (a live download stops after 600 s): stage folders (`<dir>-<stamp>.part`), copies set aside
+  (`<dir>.old-<stamp>`), of any version, and a half download (`*.part`) in the package folder. A copy of this version set
+  aside with nothing put in its place comes back first, and is then checked as usual.
+- Once the pinned copy is there and checked (placed or kept), tools.sh (`ff_pinned_prune`) removes copies of other
+  versions beside it (`node-v*`, `python-*`, `git-lfs-*`): only folders it placed (`.ff-pinned`), never the package folder,
+  and never one a running process names in its command line (`ps`) or one on the installer's own PATH (a link update runs
+  with the daemon's PATH, which its agents get; git runs git-lfs by name from it, which `ps` does not show). So the running
+  daemon's own node and PATH folders stay until the first update after its reload. Where `ps` cannot be read, nothing is
+  removed. A process started outside the daemon with an old folder only on its PATH is not seen: its next lookup falls
+  back to the computer's own tool.
+- `worker.ts` then drops a pinned folder that is gone from the LaunchAgent's or unit's PATH (`unixTools.ts`
+  `withoutGonePinned`, after `mergePath`); folders still there keep their place.
+
+git itself stays the computer's own on Mac and Linux: there is no portable build to pin.
+
+**A re-run finds every install.** `join.sh` with no `--root` reads every `~/Library/LaunchAgents/com.fffactory.daemon*.plist`
+and `~/.config/systemd/user/com.fffactory.daemon*.service`, so an instance's `com.fffactory.daemon.<name>` counts too, and
+takes each one's root from the `<root>/daemon/app` (or `daemon/code/app`) it names. One install: it is updated. Several: they
+are listed and a person picks a number; with `--yes` or no terminal the main one (`com.fffactory.daemon`) is updated, or with
+none of them main it stops and asks for `--root`.
+
+**A failed portal-key fetch is retried.** When `GET /machine/ssh` fails during an install without `--no-ssh`, root.json records
+`portalKeyPending` (`at`, `error`), and the next install or update asks for the key again (`planUpdate` sets `ssh` while it is
+there). It is deleted once the key is placed; `--no-ssh` drops it.
+
+**`--reinstall` on Mac and Linux** (`worker.ts reinstall`, `scripts/worker/reinstallPosix.ts`; `join.sh --reinstall`,
+`install.sh --reinstall`). Windows' reinstall moves the root onto a Dev Drive (below); a Mac or Linux PC has none, so its
+reinstall makes the install again in place with the settings `daemon.json` holds (`planUpdate`, as an update reads them), its
+credential, `REINSTALL_KEEPS` (repo, nightly lab, temp and scratch folders), `secrets` and the pinned node:
+
+1. It refuses, changing nothing, while an agent runs here (the portal is asked), a process other than the daemon names the
+   root (Unity in a sandbox, a player, a shell), a sandbox holds unpushed or uncommitted work, it runs under the install's own
+   daemon (an agent's shell; run it over ssh or from a terminal), or an earlier reinstall's `<root>/.reinstall/old-*` is still
+   there. `--anchor` is Windows only.
+2. It holds the portal's redeploys, keeps the LaunchAgent's or unit's text and stops the daemon. If the stop fails, nothing
+   has moved: the daemon is started again and it stops there.
+3. Every other entry of the root goes aside into `<root>/.reinstall/old-<stamp>` (renames on one volume; if one will not move,
+   or the pinned tools will not go into the new daemon folder, the rest go back and it stops; an entry that will not come back
+   is named and stays in `old-<stamp>`), and a fresh install runs.
+   From the stop to the end, a dropped ssh session (SIGHUP, then EPIPE on the output), Ctrl-C or SIGTERM does not end it
+   halfway: it says so and goes on, to finish or to put the old install back (review r401, w6922).
+4. Done: the old install is deleted. Failed: what the new one made goes, the old entries, root.json and the service file come
+   back, the old daemon is started again, and it exits 2, so a machine nobody is at keeps working.
+
 ### The agent tools (w1476)
 
 Lothsahn, 2026-10-18: "Please create a new work item that deploying the latest tools is part of every deploy operation".
@@ -629,8 +1011,9 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
 4. Runs `sh registerAgents.sh --claude` from a fresh `--depth 1` clone made in a new folder beside the checkout and removed
    after (w5573; Git Bash's `sh.exe` on Windows, found from `git --exec-path`), with the
    daemon's Claude Code (`daemon.json` `claude`) first on PATH: the marketplace pulled, every plugin the machine remembers
-   updated. That is ff-agents and ff-speckit everywhere, and ff-discord only where a person ran `--plugin ff-discord`
-   (registerAgents.sh's `~/.claude/final-factory-agents-plugins`); a bare run never adds it. Codex is not touched.
+   updated. The run passes `--plugin ff-discord` (`REGISTER_EXTRA`), so every machine has ff-agents, ff-speckit and
+   ff-discord (w6603; lothsahn, 2026-11-27: "Install the Discord plugin on every machine through the installer");
+   registerAgents.sh also remembers it in `~/.claude/final-factory-agents-plugins`. Codex is not touched.
    Claude Code fetches the marketplace over HTTPS only (`CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1`) with a five-minute git
    timeout (`CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS=300000`), and a run that fails (but did not time out) is run once more
    (w1895, `REGISTER_ENV` in `server/agentTools.ts`). Without that, Claude Code picks SSH wherever `ssh -T git@github.com`
@@ -645,8 +1028,8 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
 6. In an elevated Windows session (an administrator's ssh, BEAST), gives the checkout and Claude Code's
    final-factory-agents marketplace and cache folders to the daemon task's user (`icacls /setowner`), as the update does,
    so the non-elevated git there does not refuse them.
-7. Prints `Agent tools after:` and exits 0 only when every installed plugin is on master's version and ff-agents and
-   ff-speckit are installed; else `FAILED: ...` and exit 1.
+7. Prints `Agent tools after:` and exits 0 only when every installed plugin is on master's version and ff-agents,
+   ff-speckit and ff-discord are installed; else `FAILED: ...` and exit 1.
 8. Windows: puts the agents' node, the pinned `AGENT_NODE` build (`server/agentNode.ts`, v24.22.1, its SHA-256 checked),
    at `<root>\tools\node\node.exe` unless that one is there (`Agent node: ... (current)`), and the daemon puts that folder
    first on its agents' PATH after `unity-slot` (w1742). FF Factory's own tests need node 23.6+; before this, workers on a
@@ -654,12 +1037,90 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    Firewall asked about each one (lothdesktop kept rules for three `V:\ffw\tmp\ffa-*\` node.exe paths, 2026-10-12..20). A
    new version replaces the folder's contents, never its path, so the install's rule for it keeps fitting; a node still
    running from the old folder leaves it for the next rollout (`... is in use`). A failure prints `WARNING: Agent node:`
-   and does not change the exit code.
+   and does not change the exit code. After each swap (and when a busy swap keeps the old one) the node there is checked
+   for the Low agents, since every gh and ff-pr shim runs it (w6865, `agentsCannotRun`): `icacls /T` must show no
+   No-Read-Up or No-Execute-Up label (one is replaced by plain Medium, `(OI)(CI)(NW)`), then `node.exe --version` is
+   started by a cmd.exe running with a worker's token (`LOWRUN`; the image is opened with the caller's token, so a
+   Medium launcher starting node directly would get past the label) and must print the pinned version. The line ends `Low agents run it`,
+   `Low agents could not read it (...), and now run it`, or `WARNING: Low agents (and the gh and ff-pr shims) cannot run
+   it: ...`. Why: on BEAST on 2026-11-28 the daemon (3a9e6c9) started at 22:39:25Z and its tools job at 22:39:41Z; the
+   start-up `relabelInside` walk of the daemon's folder (No-Read-Up added to 2 explicitly labelled paths at 22:40:31Z) met
+   the freshly labelled node still staged in `daemon\agent-node\*.part`, and the rename to `tools\node` kept that label,
+   so Low agents got "Access is denied" (PowerShell) and "node.exe: Is a directory" (Git Bash) until the next rollout.
+   Test: `server/toolsLabelsWin.test.ts` plants that label and checks the repair with a real Low token. The daemon checks
+   the same thing from the agents' side after each start (so after every deploy), once its fence labelling is done: it
+   runs `unity-slot status` from `<root>\tools-medium\shims` in the agent Git bash, at Low as an agent does (w6883,
+   `lowSlotStatus` in `machine/agentIntegrity.ts`), and logs `worker integrity: unity-slot status at Low answers (...)` or
+   `WARNING: worker integrity: unity-slot status at Low fails (exit N: ...)`. Its environment is the daemon's bare one,
+   so on a machine whose agents reach the slots through the daemon's calls the answer can be "no slot arbiter ... missing
+   or stale": that still exits 0 and proves node runs.
+8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv` and gh 2.106.0 at `<root>\tools\gh`
+   (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
+   publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
+   own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version) and swapped in, with a stamp
+   (`tools\uv.json`, `tools\gh.json`: version, archive digest, the SHA-256 of every file in the copy, w7064 review). **Medium, unlike `tools\git`** (w7004
+   step 3a): `uv` and `gh` are in `MEDIUM_TOOLS` (`machine/lowIntegrity.ts`), so only the daemon and `worker.ts tools` write them,
+   and Low agents read and run them. A new copy is unpacked under `tools`, which is Medium, and inherits that: it gets no label
+   of its own. A copy whose stamp matches is kept (`(current)`, nothing downloaded or run) once `icacls <dir> /T /C` shows
+   (`labelProblem`, `readProblem` in `agentNode.ts`, as for the node) that no label lets a Low worker write it and none keeps a
+   Low agent from reading or running it; one with a file added, changed or missing, a file with another hard link, a stamp that names only the programs (every
+   copy placed before step 3a, which was Low: the daemon's Medium pass relabels it before `worker.ts tools` runs, so its labels
+   no longer show a file a worker added), or a Low label still on it, is replaced at the next update, saying why. **The daemon and the agents run the uv** (w7004 step 3b): the
+   Unity MCP server's `uvx` (the entry's command when its name is `uvx` or `uvx.exe`, same arguments and environment), the
+   warm-up of the uv caches (`warmUvCache`; its w5542 root check lets exactly `<root>\tools\uv\uvx.exe` through, never another
+   uvx in the root or a `--from` a worker can write) and the daily `uv cache prune` of both caches all run the pinned copy, and its folder goes on every agent's PATH after the node (`slotEnv`), since the agents' own `uv run` shares those caches and the prune would empty their buckets of another uv version daily; the baseline's `uv` line probes the same copy, so the drift check shows it:
+   on Windows `<root>\tools\uv\uv.exe` and `uvx.exe`, only when the stamp above matches every file there (never because the
+   folder exists), on Mac and Linux `<daemon folder>/uv-0.13.10/uv` and `uvx` when both are files (`pinnedUv` in
+   `machine/sharedCaches.ts`). They move together because `uv cache prune` of uv 0.13.10 deletes every cache bucket of uv 0.11
+   and 0.12, and theirs those of 0.13.10 (the bucket names differ): a prune by one uv version with the server run by another
+   would empty the cache the agents' `uvx --offline` needs. So the daemon decides once per start, at its first use, and logs
+   `uv: the pinned uv 0.13.10 at <path> (w7004)` or `uv: the pinned uv is not placed here yet (<why>); keeping <the computer's
+   uv or none>`; a copy placed later (an update) is used from the next start, and until then everything runs the computer's
+   uv as before (nothing fails). **The daemon and the agents run the gh** (w7004 step 4): its folder goes on every agent's PATH after the uv's (`slotEnv`), so the gh-app shim's `findRealGh`, `ff-pr` and agents' shells find it first, and the daemon's own gh (its login watch, `trustedGh`, the Low self-test, the baseline's `gh` probe) is the same one: `<root>\tools\gh\bin\gh.exe` only when its stamp matches every file, on Mac and Linux `<daemon folder>/gh-2.106.0/bin/gh` when it is a file (`pinnedGh`). Decided once per start and logged (`gh: the pinned gh 2.106.0 at <path> (w7004)` or `gh: the pinned gh is not placed here yet (<why>); keeping the gh on PATH`); until it is placed, the computer's gh as before. The guard and the portal keep the gh on their PATH. A failure to place either
+   prints `WARNING: Agent uv:` / `Agent gh:` and changes nothing, not the exit code either.
+8b. Windows: puts the agents' python 3.13.17 at `<root>\tools\python` (w7004 step 6, `server/agentPython.ts`), after 8a and
+   only once the pinned uv's stamp checks: `uv python install 3.13.17 --no-bin --no-registry` into a stage of this run's own
+   (`python-<version>.part-<time>`, with uv's install, cache and temp folders inside it and no `UV_` or `PYTHON` setting of the
+   computer; uv checks the download against its own SHA-256 for it), the one `cpython-3.13.17-*` folder moved flat, its key
+   files there, `python.exe -I` run once (it must import ssl and sqlite3 and say 3.13.17), its `Lib` compiled once
+   (`python.exe -I -m compileall -q -j 0 Lib`, so agents' imports write no `__pycache__` there), then swapped in as uv and gh
+   are, with a stamp (`tools\python.json`: the version and the SHA-256 of every file, as uv's and gh's; a file with another
+   hard link fails it). A key-files stamp from before the w7107 review is replaced. Medium like uv and gh (`python` is in
+   `MEDIUM_TOOLS`), kept when its stamp and labels check. A `python.old-<time>` an hour old or more with no copy in its place
+   (a run stopped halfway) is put back first. Measured on BEAST: 2.1 s for a fresh placement. The daemon decides once
+   per start and logs `python: agents run the pinned python 3.13.17 in <dir> (w7004)` or `python: the agents' pinned python
+   is not placed here yet (<why>); keeping the python on PATH`; when placed, its folder goes on every agent's PATH after the
+   gh's (`slotEnv`) and the baseline's `agentPython` line reads it. A failure prints `WARNING: Agents' python:`, leaves what was
+   there and changes nothing else.
+8c. Windows: puts the pinned rustup 1.29.3 and Rust 1.94.0 (minimal profile, clippy and rustfmt) at `<root>\tools\rust` (w7004,
+   `server/agentRust.ts`, pins in `server/rustPin.ts`), on every machine whether it has a rust slot or not. The publisher's
+   `rustup-init.exe` is checked against its pinned SHA-256 and put at `bin\rustup.exe` in a stage of this run's own
+   (`rust-<version>.part-<time>`); **it never runs rustup-init's installer mode** (that writes an Uninstall entry in HKCU,
+   outside the root). From the stage's `rustup.exe`, with `RUSTUP_HOME` and `CARGO_HOME` inside the stage and no `RUSTUP_TOOLCHAIN`
+   of the computer's: `toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update`, then `default 1.94.0`.
+   The stage's `cargo`, `rustup\downloads` and `rustup\tmp` are removed, its `rustc.exe --version` and `cargo.exe --version` must
+   say 1.94.0, and it is swapped in with a stamp (`tools\rust.json`) as uv and gh are: Medium (`rust` is in `MEDIUM_TOOLS`),
+   kept when its whole-tree stamp and labels check, replaced otherwise. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
+   and Linux, once its `rustc` and `cargo` are files), the daemon puts its toolchain `bin` first on every agent's PATH, after the
+   pinned python, and names it in `FF_PINNED_RUST_BIN`, so `cargo`, `rustc`, `cargo clippy` and `cargo fmt` are 1.94.0 itself,
+   with no rustup proxy. `RUSTUP_HOME` is not set (nothing writes the Medium copy), except under worker isolation's home
+   part, which names the pinned copy's `rustup` folder so a worker reads nothing in `~/.rustup` (w7393, docs/worker-fence.md),
+   and `CARGO_HOME` stays the agent's own (the slots' `<root>/cache/cargo`). ffu's `rust-toolchain.toml` asks for 1.94.0, so a slot needs no second toolchain. `ffu-slot
+   take` says which Rust a checkout gets; when the checkout's `rust-toolchain.toml` asks for another channel it takes the folder
+   off PATH again for that shell (the computer's rustup then picks that channel, as before) with a `WARNING` (and a note when the folder was not found on PATH, so PATH is as it was). A zsh whose `~/.zshenv` sources
+   rustup's `~/.cargo/env` puts `~/.cargo/bin` ahead of the pinned bin only when the agent's PATH had no `~/.cargo/bin` before
+   (agents' PATH on m5 has it, so the pinned bin stays first there; w7190). Not placed:
+   `FF_PINNED_RUST_WHY` says why, `take` says so, and the computer's Rust stays. `findRustc` (the native slot hook) tries
+   `FF_PINNED_RUST_BIN` first. Warn-only: nothing refuses the computer's Rust; that needs lothsahn's go. The baseline's `rustc` and `cargo` lines probe its
+   `rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\bin` once its stamp checks (the daemon decides at most once a minute, as
+   hashing the copy is about 600 MB), else the ones on PATH, so the drift check covers them. A failure prints
+   `WARNING: Agent Rust:`, leaves what was there and changes nothing else. Mac and Linux: tools.sh `ff_place_rust` (the table
+   above).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules
    earlier prompts left under `<root>\tmp` remain (`firewallCheckScript`, three bulk reads; two took 4 s on lothdesktop's
-   696 rules). A wide node rule counts as missing, so the elevated rerun below narrows it. All there: one `Windows Firewall: ...
+   696 rules). A wide node or ffu-server rule counts as off and is made again tailnet only (w6913), unless the machine is on `helper_heal warn` or `off`: then it is only reported, as `WARNING: tailnet-only rule (w6913, ...)`, which the rollout's elevated rerun does not act on. All there: one `Windows Firewall: ...
    are there.` line. Something missing and the run elevated: runs `firewall.ps1` as the install does and records the node's
    group in root.json. Not elevated: `WARNING: Windows Firewall: ...`, and the exit code stays. A daemon update and a tools
    run over the daemon's link are never elevated, so the node's rule from #517 reached no machine (w1742); the rollout
@@ -675,6 +1136,268 @@ Tested: `server/agentTools.test.ts` (fake git and sh), and by hand on BEAST on 2
 kept a person's marker, a record set back to 1.29.19 was updated to 1.29.20, a stray file in the checkout gave
 `NOT PUBLISHED ... (1 path)` and exit 3, and `install.ps1 -Tools -Root <fake root>` ran the same (exit 0).
 
+
+### The helper baseline (w6913)
+
+lothsahn: "THere should be one installer that does all the things and it just works." What the installer's elevated step
+puts on a Windows worker outside its root (the firewall rules above, the slot config `%ProgramData%\FinalFactory\player-slots.json`,
+whether an OpenSSH Server runs) is now read **from the machine itself**, unelevated, not from root.json (the portal's key
+itself is root.json's record: the administrators' key file is unreadable unelevated, so its flag says `recorded in root.json`):
+a join whose prompt was declined (it still exits 0, and root.json then lists groups that were never made), an update
+nobody could answer, a root move or a hand-made rule all leave root.json and the machine apart. machine/helperBaseline.ts
+reads it, and these say where a machine is off it (the heal, which makes them again, is the installer's: "Every update
+makes the helpers" above):
+
+- the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
+  or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
+  `unread <n> of <m>`, ffu also `any address <n> of <m>`, and the slots and editors `any address <n> of <m>` for a rule
+  that takes more than the tailnet and LocalSubnet (w6948; drift, which the heal's remake narrows); `install.slotFile` `ok`, `missing` or `stale`;
+  `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
+  is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
+  rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
+  already waits for `claude --version`) and otherwise sends the last finished one, or `install.helpers pending`
+  (list_machines: `helpers not read yet`, never silence that reads as ok) until the daemon next says hello (its link opens
+  again or it restarts); it keeps no probe cache meanwhile, so that hello reads again;
+  and list_machines' line `helpers off the baseline (w6913): ...` (with the date of a declined heal prompt); baselineDrift compares them across the
+  Windows machines like every other flag (docs/machines.md, "Machine baseline");
+- every update, tools run, fresh install and join: `WARNING: helper baseline (w6913): ...`, or a line saying
+  it is as the installer gives it. It is a report, never a verdict: a read that fails or throws is said and the update
+  goes on as it would without it (a link update is never put back for it).
+
+The baseline is what the one installer gives every Windows worker (w6913). daemon.json `helperHeal` (`ops_worker
+machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or
+Linux machine accepts and keeps without effect) sets what an update over the daemon's link does when the machine is off it:
+`on` (unset, the default) asks the one administrator prompt; `warn` only reports; `off` says nothing and asks nothing.
+Both are the way back with no person at the machine: with either, every update (elevated, at the PC or over the link)
+keeps to the helpers root.json remembers, as before w6913, and makes nothing new; and while the agent node's or
+ffu-server's rule reads open to any address or cannot be read, no update and no tools run rebuilds the rules at all
+(`Skipped the firewall rules (w6913): helper_heal is warn and ...`), since firewall.ps1 would narrow it. An install and a
+join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. **Mac and Linux run the
+same check** (w6913): the slot config (`~/.config/finalfactory/player-slots.json`) and the portal's key in
+`~/.ssh/authorized_keys` where an sshd answers (Remote Login on a Mac), read from the machine by the daemon's hello and
+after every update. Both are written again by every update with no administrator rights, so drift there needs no prompt:
+the next update puts it back, whatever the setting. Off the baseline shows on the card as on Windows; `helper_heal off`
+silences the line.
+
+After the helper baseline, every update, tools run and fresh install also prints the machine config's line
+(`Machine config (w6949...)`, warn only): where daemon.json is off the machine's `machine.json`, kept at the OS's config
+place outside the root. Nothing writes that file yet: docs/machine-config.md.
+
+Measured before the heal (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
+all had the agent node's rule open to any address; lothsahn closed it to the tailnet on every worker on 2026-11-28
+("Close it to tailscale on all workers now.  Do not wait").
+
+### The baseline runner (w7248)
+
+lothsahn: "Build a small root/SYSTEM baseline runner on every OS, installed once, that fetches ff-factory main itself and
+takes no input from workers." An update over the daemon's link runs unelevated (Windows: an InteractiveToken task; macOS:
+a gui LaunchAgent; Linux: `systemd-run --user`), so whatever it must do as an administrator asks a person: the UAC prompt
+of elevate.ts, or sudo at a terminal. The baseline runner is the way to stop asking: a program of the machine's own,
+SYSTEM's or root's, that makes those steps itself from ff-factory main. w7248 shipped it **warn only**: it fetches main and
+records what it would run and that an update would skip the prompt; it runs nothing elevated. w7327 builds **enforce for
+Windows only** (below); no machine has it on until a PR to `deploy/baseline-runner.conf` says so, on lothsahn's go.
+
+Where it is:
+
+| OS | Runner | Started by | Folder (only administrators or root write) |
+| --- | --- | --- | --- |
+| Windows | `runner-<sha12>.ps1` (scripts/worker/baselineRunner.ps1) | the SYSTEM task `FFFactoryBaseline`: 5 min after boot and every hour | `%ProgramData%\FFFactoryBaseline` (the machine's ProgramData from HKLM), with the read log's protected ACL: SYSTEM and Administrators full, Authenticated Users read |
+| Linux | `runner-<sha12>.sh` (scripts/worker/baselineRunner.sh) | `ffw-baseline.timer` → `ffw-baseline.service` (root, ProtectSystem=strict, writes only its folder) | `/usr/local/libexec/ffw-baseline` |
+| macOS | `runner-<sha12>.sh` | the LaunchDaemon `com.finalfactory.baseline` (RunAtLoad, every hour) | `/Library/Application Support/FFFactoryBaseline` |
+
+What it takes from a worker: nothing. No arguments (the task and units name a fixed file), no file a worker can write:
+
+- its folder is checked on every run: owned by root, SYSTEM or Administrators, not a link or junction, and (Windows) a
+  protected ACL granting nobody else more than read; the runner checks that its own file's SHA-256 starts with the 12
+  hex digits in its name, so a changed runner refuses to run;
+- `runner.conf` beside it holds the machine's name and the mode set at the machine (`mode=off|warn|enforce`; a new one is
+  `warn`, and the installer keeps what an administrator set);
+- the rest comes from GitHub over https only: main's commit (api.github.com, a 40-hex sha), `deploy/baseline-runner.conf`
+  at that commit (raw.githubusercontent.com; no file is off), and that commit's archive (codeload.github.com), taken only
+  when the pax header git archive writes names that same commit (lothsahn: "On main is enough"; no signature), extracted
+  into `<folder>/code/<sha>` as the runner's own files, nothing writable by others. Only the current and previous commit's
+  code are kept.
+
+It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, `result`, `would`; under enforce on Windows
+also `enforce`, `made`, `skipped`, `failed`, `node`) and `runner.log` (the last 400 to 800 lines) in its folder; both are
+readable by every account, so an unelevated update reads them. Because any account may hold `runner.log` open, the
+log is best-effort (w7374): a line that cannot be written in three tries is dropped, and the run goes on to its status
+and to enforce; trimming the log is skipped the same way.
+
+**How an update places it (Windows, w7327).** The runner goes in only through the update's one administrator step,
+alongside the other helpers. Until w7327 a runner that was not the install's (`stale`) or not there was never counted as
+drift. So an update over the daemon's link (unattended, unelevated) raised no prompt for it, and nothing replaced it.
+LothDesktop, 2026-12-01: the 4dcec136 → fba3cbbc update left the runner from before w7327 in place. Now the helper heal
+counts it as drift:
+
+- `baselineRunner missing runner-<sha12>.ps1` or `baselineRunner stale runner-<sha12>.ps1` (naming the runner this
+  install would place);
+- so an unattended update with `helper_heal on`, at a desktop, asks its one prompt for it as it does for the read log task;
+- a declined prompt is asked again only for the next runner: the report at the update's end reads the runner (and the
+  read log's task) as the heal does (`helperReadFlags`), so it does not clear the declined record while the runner is
+  still off (review w7348);
+- an elevated update, or one run at the PC, places it without that prompt.
+
+It is not drift while the runner replaces itself with main's (which an update's own older code would undo): `runner.conf`
+says `mode=enforce` and its last `status` says `effective=enforce` (or has no status yet). Local enforce capped lower by
+`deploy/baseline-runner.conf` does not replace itself, so it is drift (review w7348). It is not drift under `mode=off`
+either: a person stopped it. Main's kill switch (`all off`, `machine <id> off`) is not that: a runner that is not the
+install's still gets its prompt, so it is current when main turns it back on.
+
+What the read believes (review w7353):
+
+- **Only an admin-only folder.** Any user may make `FFFactoryBaseline` in ProgramData and own it, so a worker could write
+  `mode=off` there and silence the prompt. Before it reads `runner.conf` or `status`, the update checks unelevated
+  (`baselineFolderPs`, as the runner's own `Locked` does) that the folder is no link, does not inherit its rights, is owned
+  by Administrators or SYSTEM and lets nobody else write, and that `runner.conf`, `status` and `runner.log` are no links,
+  owned by those two and writable by nobody else. A folder or file whose rights cannot be read counts as not admin-only
+  (the installer's folder is readable unelevated; review w7356). Otherwise the entry is `baselineRunner foreign-folder
+  runner-<sha12>.ps1`, sure, so one prompt is raised; the elevated step refuses that folder where the person sees it, and
+  the declined record stops a repeat. No folder reads `missing`, with nothing read from that path after the check. Only a
+  check that prints no verdict at all (no System32, a timeout) is `baselineRunner unread`, which raises no prompt by itself.
+- **`runner.conf` as the runner reads it:** the first line that starts `mode=`, trimmed and taken in any case; any other
+  value, or no such line, is off.
+- **A status no older than 26 hours.** An unelevated read cannot see the task itself (schtasks from an administrator's
+  unelevated session finds neither FFFactoryBaseline nor FFFactoryReadLog on LothDesktop, 2026-12-01, measured), so the
+  status's age stands for it. The task runs the runner at boot and every hour, and runs a missed hour on waking. This
+  install's runner with a status older than that reads `baselineRunner not-running runner-<sha12>.ps1` (its task is gone,
+  disabled or failing; the step registers it again). An older status never counts as "replaces itself" under enforce.
+  An hour whose fetch from GitHub failed (its status `result=failed: could not read main's commit ...` and the like,
+  `BASELINE_FETCH_FAILED`, written with `effective=off`) says nothing of main's cap, so under local enforce it still counts
+  as replacing itself rather than raising a prompt. Any other failure stays from hour to hour and never replaces the
+  runner, so it is drift (review w7356). A step that has just set the runner up started its task, so the read straight
+  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (one
+  stopped on purpose; before w7374, a worker holding `runner.log` open stopped it too) is then not asked for at every update, and the update's report clears the
+  note once a sure read finds it running (review w7364).
+- **A file that is there is read, or it is an entry.** Users may read `runner.conf` and `status`, so any user may hold one
+  open with no sharing. A read that fails on a file that is there (not "no such file") is `baselineRunner locked
+  runner-<sha12>.ps1`, sure (its name holds no " unread", which would read as unread: review w7373), never "no status" or "no conf" (review w7364; a status held open measured on LothDesktop).
+
+With nobody at the PC, only an update over an administrator's ssh (elevated, so it always
+runs the step, from the update's own code rather than the protected copy) places it; otherwise the first runner able to
+enforce needs one administrator yes per machine.
+
+The mode it acts on is the lower of `runner.conf`'s and the repo's (`deploy/baseline-runner.conf`: `default <mode>` and
+`machine <machine id> <mode>` lines, and an `all <mode>` line that caps every machine whatever its name, w7327). On Linux
+and macOS `enforce` is not on (review w7275 N1, below): a runner given it acts as warn and says so.
+
+**Enforce on Windows (w7327).** Under effective `enforce` the runner, once it has checked and extracted the commit's code,
+runs that commit's own `scripts/worker/baselineEnforce.ts` as SYSTEM, with the node that commit's `server/agentNodePin.ts`
+pins. The runner reads the pin with anchored regexes (one `version`, `zip`, `sha256` and `exeSha256` line each; a test
+holds them equal to `NODE_PIN_RE` and to the real file), downloads the zip from nodejs.org over https (at most 64 MB,
+SHA-256 checked), reads only the entry `node-<version>-win-x64/node.exe` out of it (no path the zip gives, at most 256 MB),
+checks that file's SHA-256 against `exeSha256`, and caches it at `<folder>\node\<version>\node.exe` (re-checked every run;
+the newest other version is kept, older ones deleted). Node runs with an environment the runner makes from System32 alone
+(`SystemRoot`, `windir`, `PATH`, and `TEMP` and `TMP` in `<folder>\tmp`), and only these arguments: `--dir`, `--sha`,
+`--log`.
+
+`baselineEnforce.ts` makes at most two of the installer's existing administrator steps, in this order, each only when the
+machine is off the fetched code, from inputs a worker cannot write (the folder, or the SYSTEM task's registration after
+`readLogTaskVerdict` has passed it):
+
+- `read-log-task add <SID>`: the registered read log task, when it runs as SYSTEM from its admin-only folder and either its
+  helper differs from the one the fetched `machine/winReadLog.cs` builds or its folder is no longer admin-only. The SID is
+  the one in the task's own `--serve ffw-readlog <SID>` argument, checked as a SID. A missing task, or one a user runs, is
+  the update's prompt's, never this step's. Nothing needed runs nothing: the step restarts the read log's server, so it is
+  never run when current.
+- `baseline-runner add <machine>`: the runner itself, when the fetched `baselineRunner.ps1`'s hash differs from the
+  installed one and the file parses as PowerShell (checked by Windows PowerShell's own parser, on the file, before the
+  step). `<machine>` is `runner.conf`'s. It goes last, so the run's words are written before the task is re-registered.
+
+It makes no firewall, key, dev-drive or removal step: those keep their prompt. It prints one line, `FFW-ENFORCE
+nothing-needed` or `FFW-ENFORCE made=<kind:name; ...> skipped=<kind:why; ...> failed=<kind:why; ...>`, which the runner
+copies into `status`. A failure (no node, a pin it does not read, a step that failed, no line) is `enforce=failed: <why>`
+and exit 1; nothing else on the machine changes. Because `baselineEnforce.ts` and the node both come from the commit the
+runner has just checked, the trust is the same as warn's: main on GitHub over https (lothsahn: "On main is enough").
+
+*Status timing.* The runner writes `status` after node returns. A run whose refresh re-registers this very task (the
+runner's own) may be ended before that; the next hour's runner, now the new one, writes it, and `runner.log` has a line
+before node runs. Not verified: whether `schtasks /create /f` ends a running instance of the task it replaces.
+
+**The old runner's code cache** (w7327, LothDesktop 2026-12-01): a runner from before review w7275 N5 kept the archive's
+links in `code\<sha>` (AGENTS.md, a link to CLAUDE.md), and the install step's folder check refuses any link, so no update
+could replace that runner. The install step now removes the links in `code` first (`baselineClearCodePs`), and nothing
+else, only when the folder and `code` pass the runner's own rule (no link, owned by Administrators or SYSTEM, nobody else
+granted more than read and run; unlike the runner's own rule, never the account running the step, which elevated
+is the person's and may be the one workers share: review w7388 P1). It never follows a link: each entry is looked at first, a link is removed as itself, and
+only a folder that is no link and passes the same rule is walked into, so nobody but an administrator can swap it for a
+link mid-walk (review w7387 P2); one that fails stops the walk with `FFW-KEPT`. Every file stays, since the keep check of
+w7354 reads main's runner from `code\<sha>`. Otherwise it leaves everything, and the folder check refuses as before.
+Linux and macOS need none of this: their step (`baselineStep.sh`) refuses links only at the folder's top (`-maxdepth 1`),
+so a deeper root-owned link from an old runner passes it, and git archives carry no hard links for its `-links +1` check.
+(Their runner removes the archive's links only since e473283b; the first one, 3437aeef, kept them, and that is still fine.)
+
+*Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps
+still ask as before, and its line says which ones enforce does not make. Turning enforce on for a machine is a PR of its own
+(a `machine <name> enforce` line plus `mode=enforce` in that machine's `runner.conf`, set by an administrator).
+Main's `deploy/baseline-runner.conf` turns it on for LothDesktop alone (w7327, on lothsahn's go); the other machines
+follow after a clean day there, each in its own PR (m5 and biscuit once w7287 installs their runners).
+
+**The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`, or
+`all off`, which stops every runner whatever name it has. Runners installed before w7327 ignore `all`: for them, `default
+off` with every `machine` line removed. Every runner reads the mode before it fetches any code, within the hour.
+One exception (review w7339): under enforce a runner replaces itself with main's once main's parses. A runner on main
+that parses but fails when it runs reaches every enforcing Windows machine within the hour and cannot read main again to
+mend itself. It fails closed (nothing runs elevated, so off holds in effect), and the way back is the update's prompted
+`baseline-runner add`, as before enforce.
+
+**Review w7275's notes (w7327)**: N2 to N7 settled, N1 open:
+
+- **N1, the POSIX step's code: open.** `baselineStep.sh` and the runner it installs are read from the checkout of the
+  account that runs sudo, as every sudo step of a terminal install is (w7036). The person sees only sudo's password
+  prompt, not the code, and the SHA-256 beside the runner is taken from the same checkout, so it checks transport only. A
+  worker that can write the checkout can change the runner, and the next terminal install or update (which reinstalls a
+  runner that differs from the checkout's, worker.ts `stale`) puts that code in as root, run every hour. Windows has no
+  such gap: its step runs from the protected copy (ELEVATED_CODE). The command the person runs (`node
+  scripts/worker/worker.ts ...`) is in the checkout too, so no check inside it can settle N1: that needs a sudo command
+  that takes the step and the runner from main itself, not from the checkout. Until then **Linux and macOS stay warn**,
+  and enforce there is not turned on: the sh runner given `enforce` acts as warn and says why, and the Linux unit is not
+  widened (w7327).
+- **N2, the machine's name.** The name comes from root.json, which a worker can write. The install now names only a new
+  runner: an elevated step keeps the `machine=` already in `runner.conf` (`runnerConf`, baselineStep.sh), so a worker
+  cannot rename a machine to dodge a `machine <id> off` line. `all off` stops a runner whatever its name.
+- **N5, links in the archive.** The code has one (`AGENTS.md`); none is kept. Windows lists the archive's links and leaves
+  each out by name (tar.exe would follow or fail on them), then removes any reparse point left, never following it;
+  Linux and macOS remove every link after extracting and refuse a tree holding anything but files and folders. A
+  link that leaves the tree is tested (baselineRunner.test.ts). On Windows the `--exclude` of links is best effort (bsdtar
+  escapes some names), so the reparse-point walk is the guard, and node's stderr never reaches PowerShell 5.1 as an error
+  record (the tar calls run with `$ErrorActionPreference = 'Continue'`, the node run is a `Process`).
+- **N6, the archive's check.** The pax `comment=<sha>` names the commit; it is not a hash of the content. A content check
+  against the API's tree sha would come from the same GitHub over the same TLS, so it adds no trust (lothsahn: "On main
+  is enough"); left as is.
+- **N7, hardening.** The Linux unit adds `CapabilityBoundingSet=` (none), `RestrictAddressFamilies=AF_UNIX AF_INET
+  AF_INET6`, `PrivateDevices`, `ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces` and
+  `SystemCallArchitectures=native`; warn needs none of what they take away. macOS's `runner.err` (launchd's stderr file)
+  is checked like the runner's other files and cut to its last 64 KB once it passes 256 KB. The empty
+  `CapabilityBoundingSet=` and the read-only system are right for warn and would make every administrator step fail:
+  Linux enforce must give the unit the capabilities and write paths its steps need (review w7330).
+
+Also: N3 is fixed in #1767; N4's mode check is done, its macOS ACL check is left (only root can set an ACL).
+
+Removing it: the uninstall's elevated step (Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove
+--root <root>` at a terminal.
+
+How it goes in:
+
+- **Windows**: the installer's one administrator step (elevatedRun.ts, step `baseline-runner add <machine>`) on every
+  install and elevated update of the main instance, never on a second instance (`-FirewallSuffix`). It needs no prompt of
+  its own: it rides the prompt the update already has, and a link update with nothing else to do as an administrator does
+  not ask for it. A failure is a warning (`baseline-runner=failed`) and changes nothing else. root.json lists it
+  (`outside`, kind `baseline-runner`).
+- **Linux and macOS**: one sudo step (scripts/worker/baselineStep.sh, the runner on its stdin taken only with its
+  SHA-256) when the install or update runs at a terminal; an update over the daemon's link has no terminal, so it says the
+  command instead and changes nothing: once per machine, at a terminal,
+  `node scripts/worker/worker.ts baseline-runner --root <root>` (sudo asks for the password once). On Linux it goes in
+  with the main service (the read log's unit, w7025, is in the same run); on macOS with the main instance.
+
+Every update then says one line, `Baseline runner (w7248, warn only): ...`: installed or not (or an older runner), its
+last run's time, commit and result, and, when this update had administrator steps to do, that with enforce on the runner
+would make them itself as SYSTEM or root and this update would need no administrator prompt for them.
+Where the Windows runner has enforced, the line is `Baseline runner (w7327, enforce): ...` and says what it made and
+skipped, and that every other administrator step of the update still asks.
+
+What it does not change: macOS privacy (TCC) is not root's to grant. The read log's eslogger (w7024) still needs Full
+Disk Access granted once by a person at the Mac, runner or not.
 
 ### The agent node's firewall rule (w5581)
 
@@ -692,13 +1415,21 @@ rule to the tailnet") it allowed every address, so on BEAST anything on its LAN 
 - **Who makes it.** `firewall.ps1 -AgentNode` (the install, and every elevated tools run). It also removes inbound allow
   rules for that exact path outside the install's groups (an "allow access" prompt's, from any address), which would
   undo the narrowing. Rules for other programs, Zoom's among them, are never touched.
-- **How it reaches a machine.** The agent tools run (step 9 above) reads the rule without admin rights; a wide one is
-  reported as `WARNING: Windows Firewall: a rule lets <node> in from any address, not the tailnet only`, and the machine
-  rollout reruns the tools over the portal's ssh, elevated, which rewrites it. No person at the machine.
-- **Revert** (back to any address), with no person at the machine: revert the PR first (otherwise the next tools
-  rollout narrows it again), then over the portal's ssh, elevated (the ops worker):
-  `Get-NetFirewallRule -Group 'Final Factory agent node' | Set-NetFirewallRule -RemoteAddress Any`.
-  A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
+- **How it reaches a machine.** The agent tools run (step 9 above) reads the rule without admin rights. A rule counts as
+  tailnet only when its RemoteAddress is read and holds only the tailnet (`TAILNET_FORMS`); a rule missing from the bulk
+  read is read again on its own. BEAST's rule allowed Any while the earlier check, which looked for `Any` in the bulk read,
+  said "tailnet only" on every run (w5581). **Always tailnet only (w6913, lothsahn: "Close it to tailscale on all
+  workers now. Do not wait"):** every install, update and repair makes it from the tailnet only; nothing keeps or makes
+  it wider (`-AgentNodeAnyAddress`, `Test-NodeRuleWide` and `agentNodeRuleWide` are gone). The tools run counts a wide
+  rule as off the baseline, like a missing one, and makes it again tailnet only, naming each connection to the node's
+  listening ports from outside loopback and the tailnet that this cuts off (`peer`; "could not see" when the node was
+  not seen running or the read failed). A rule whose addresses could not be read is not counted as wide. The rule is
+  inbound only: the daemon's link to the portal is outbound and never filtered by it.
+- **Revert** (back to any address): a rule widened by hand is made tailnet only again by the next install, update or
+  repair (on a machine with `helper_heal warn` or `off`, no update or repair rebuilds the rules while the node's,
+  ffu-server's, a player slot's or an editor's rule reads open or unread, so a widened rule stays until the setting is
+  on), so a wider rule needs a code change in `firewall.ps1` (its `Add-Allow ... -Tailnet` for the node), merged and
+  rolled out. A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
 
 ### The Dev Drive (w900)
 
@@ -746,6 +1477,14 @@ which needs no administrator: a session that is not elevated gets `Get-DiskImage
 `Number`, so the disk number comes from the `PhysicalDriveN` of its `DevicePath` (or from the disk whose `Location` is the
 VHDX) and `Get-Partition -DiskNumber` gives the letter. Until w1633 it piped the image into `Get-Disk`, which fails there, and
 every automatic update on lothdesktop read its mounted `V:` as "not attached" (2026-10-20; `scripts/devdrive.test.ts`, w1633).
+
+**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`) comes from one administrator step in an
+update (`ensureHelperTask`, worker.ts): a UAC prompt for "Node.js JavaScript Runtime" on the PC's desktop, waited for 5 minutes,
+even in an update the portal asks for over the daemon's link. It asks with the strict launch (w6665) and checks the task after
+it; a declined or failed ask is written into `devdrive-asks.json` beside `devdrive.json`, and later updates over the link skip
+that task and say so in update-job.log (w6906: LothLaptop was asked in eight updates in a row for `ffsb-helper-dedup`). An
+update run at the PC, an elevated one or the installer asks once more; a task found installed
+clears its note.
 
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies
 `ffsb-helper.ps1` and `devdrive-lib.ps1` to `%ProgramData%\ffsb-helpers` (writable by SYSTEM and Administrators only) and
@@ -913,7 +1652,7 @@ instead of the D: space for disk. And then cap the vdisk file at 275GB".
 |---|---|
 | `devdrive.vhdx` | the drive itself: a file cannot hold the volume it is the file of |
 | `devdrive.json` | its letter, read by the boot mount (`ffsb-helper-mount`, SYSTEM, 30 s after boot) before the drive is attached |
-| `daemon\` and `secrets\` | the daemon (its code, `daemon.json`, logs, `run-daemon.ps1`, the agent hosts' and the pool's records) and the machine credential. The daemon is what remounts the drive (its host guard runs `ffsb-helper-mount`), so it must not run from it: a dropped `V:` would take the daemon, its agent hosts and its logs with it, and nothing would remount it until the next logon. The `FFFactoryDaemon` task names `D:\work\ffw\daemon\run-daemon.ps1` directly, so it also starts at a logon that comes before the boot mount. BEAST keeps the same three in `C:\ffw-anchor` for the same reason ([worker-root.md](worker-root.md) 2.2); here `daemon.json` names them, with no junctions (`worker.ts` `layoutOf(root, anchor)`) |
+| `daemon\` and `secrets\` | the daemon (its code, `daemon.json`, logs, `run-daemon.ps1`, the agent hosts' and the pool's records) and the machine credential. The daemon is what remounts the drive (its host guard runs `ffsb-helper-mount`), so it must not run from it: a dropped `V:` would take the daemon, its agent hosts and its logs with it, and nothing would remount it until the next logon. The `FFFactoryDaemon` task names `D:\work\ffw\daemon\run-daemon.ps1` directly, so it also starts at a logon that comes before the boot mount. BEAST was planned to keep the same three in `C:\ffw-anchor` ([worker-root.md](worker-root.md) 2.2), but its install made no anchor: its daemon is in `F:\ffw` (measured, w7178). Here `daemon.json` names them, with no junctions (`worker.ts` `layoutOf(root, anchor)`) |
 | `moved.json` | where the root is: `worker.ts update --root D:\work\ffw` and `install.ps1 -Update -Root D:\work\ffw` follow it |
 
 The helper scripts the boot mount runs stay in `%ProgramData%\ffsb-helpers`. A changed letter is followed: the boot mount
@@ -997,10 +1736,29 @@ tools; both measured on LothDesktop on 2026-10-12): an update keeps it and says 
 
 A larger maximum is the ops worker's `machine_update` with `dev_drive_max_gb` (the only control; lothsahn: "just build scoped
 commands for the functionality needed ... But no way into machines"). The update writes it as `wantGB` in the host folder's
-`devdrive.json` (`scripts/worker/worker.ts` `wantDevDriveGrow`), and the daemon's host guard grows the drive once no agent
-(running, between turns or waiting) and no editor is in a sandbox (`machine/hostGuard.ts` `growIfIdle`). Until then the portal
-hears "Dev Drive: grow pending" once, with who is there. While it grows, new agents and editors wait (`blockReason`), and the
-guard does not look at the drive, which is detached on purpose.
+`devdrive.json` (`scripts/worker/worker.ts` `wantDevDriveGrow`), and the daemon's host guard grows the drive once nothing in a
+sandbox would lose work (`machine/hostGuard.ts` `growIfIdle`). What holds it: an editor up, and an agent mid-turn (starting,
+running), waiting on a permission, between turns with a tool still running (`activeTool`), or between turns with a timed run
+of its own (the daemon's `idleHold` port). An agent between turns with none of those does
+not (w5906, lothsahn: "An agent host pid was blocking the grow.  Please file a fix so that doesn't happen again"; on
+2026-11-26 lothdesktop's grow waited for 74e5a46e, w5814's own worker, and then for 2c75765f, w5475's, until the ops worker
+stopped its host by hand). Once nothing else holds the grow (no editor, no busy runner on the drive, the drive there), the
+guard stops each such host through the daemon's own stop op, the one a pause uses (`stopIdle`: up to 20 s for it to end), and
+grows in the same look, about 30 s after the last turn ended. A stopped worker resumes at its next message as any stopped
+one does; one whose host has not ended holds the grow to the next look. Until it grows the portal hears "Dev Drive: grow
+pending" with who holds it and why, and again when that changes (the daemon log at most every 2 minutes, the portal's report
+every 15), so the line never names agents that left long ago.
+
+A pending check-in does not hold the grow either (w7656, lothsahn: "Nothing should be using the V: on LothLaptop. Why didn't
+it upsize?"; on 2026-12-02 LothLaptop's 98 to 137 GB grow waited about 8 minutes on "agent1: a check-in at
+2026-12-02T08:02:18.992Z", a worker waiting for CI, until the machine was paused from its tray). A check-in (`wake_me`, and a
+`blocked_on` or CI wait's resume, which is one too) is the portal's (`server/wake.ts`), not the agent host's: the guard stops
+that host like any other idle one, and the stop leaves the check-in pending. One that fires while the drive grows is refused
+by the daemon ("the Dev Drive is being grown to N GB"); the portal queues that message again instead of ending the worker in
+error (`server/machines.ts` `DEV_DRIVE_GROW_REFUSAL`, `requeueRefused` on `machine`: the ledger shows it Blocked on its
+machine, and it does not move to another computer), tries it again every minute (`CAP_REFUSED_HOLD_MS`), and the worker
+resumes on it once the drive is back. `server/w7656GrowCheckIn.test.ts` and `server/machineGuard.test.ts` show both halves. While it grows, new agents and editors wait (`blockReason`), and
+the guard does not look at the drive, which is detached on purpose.
 
 The detach ends every process run from the drive, GitHub Actions runners included (w3721: LothDesktop's ffu-lothdesktop-1 and
 -2 live in `V:\ffw\ffu-runners`, and the 2026-11-08 20:33 UTC grow left both offline). So the grow also waits while a runner
@@ -1035,7 +1793,7 @@ data kept, CI's `dev-drive.yml`).
 
 The portal updates an installed machine by having its installer run again there. A daemon from w1596 on takes the update,
 a restart and the unload over its own link ([Updates over the daemon's link](#updates-over-the-daemons-link-w1596)), so a PC
-that joins with a code installs with `-NoSsh`. ssh stays for an older daemon, for `machine_daemon start` and `stop`
+that joins with a code needs no ssh; it still gets the portal's key where an sshd already runs (w6913). ssh stays for an older daemon, for `machine_daemon start` and `stop`
 (`start` is the only way back for a daemon that is not running), and for the ops worker's diagnosis (`server/machines.ts`
 `controlDaemon`, `removeMachine`). An install without `--no-ssh` sets that ssh up itself, and nothing is done by hand on the
 portal's host or in its VM:
@@ -1328,7 +2086,7 @@ untracked work.
 Test installs use their own service name (`-Service FFWorkerTest-…` / `--service com.fffactory.…`), their own Unity slots
 mailbox (`-UnitySlotsDir`), `-NoCleanup` (the test daemon must not clean a computer that holds other work: since w1596 it also
 runs no leftover reaper, which reads every process on the computer and the shared player slots, starts no tray, and on a Mac
-leaves the computer's player-slots pointer alone; daemon.json `leftovers: false`, carried by its updates) and, where the computer's own git is older than 2.48,
+leaves the computer's player-slots pointer alone; daemon.json `leftovers: false`, carried by its updates; root.json's `testInstall` records it, w7042) and, where the computer's own git is older than 2.48,
 `-AbsoluteWorktrees`. Once git makes a worktree with relative paths it marks the clone
 `extensions.relativeWorktrees`, and every older git refuses to open it (measured: git 2.45.1 says "unknown repository
 extension"). So on a real install every git the daemon and its tools use must be 2.48+, which is why the installer

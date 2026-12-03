@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
+import { KEEPER_MARK, MAX_RUN_S } from '../machine/longRuns.ts';
+import { DAEMON_ALIVE, DAEMON_ALIVE_FRESH_S, SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
 
 /**
  * The Windows half of server/machineDeploy.ts (docs/machines.md, "Windows machines"): the PowerShell scripts
@@ -172,14 +175,25 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
 
 /**
  * The processes Stop-FFDaemon ends: those whose command line names a mark, and everything below them, except this
- * PowerShell, the kept agent hosts, and a Unity editor or Hub and what those started. A child is a process whose
+ * PowerShell, the kept agent hosts, a Unity editor or Hub and what those started, and a CI runner and what it started
+ * (w7269: its run.cmd or run-helper.cmd shell, its Runner.Listener or Runner.Worker: a runner the daemon started again would
+ * otherwise end with the daemon, and a job it runs with it). A child is a process whose
  * ParentProcessId is the parent's id AND that started no earlier than the parent: Windows never clears a dead parent's
  * id and reuses ids. On a GitHub runner wininit.exe's parent id names no process (w906, measured), so a process of ours
  * that drew that id would "have" wininit as a child, and the walk would end services.exe's tree with the runner's own
  * processes in it (and on a PC, whatever a reused id reaches).
  */
+/**
+ * A long run's keeper as Stop-FFDaemon spares it (w6367; review w7429 findings 1 and 2): a node (or its Low copy,
+ * `node-<size>-<mtime>[-<n>].exe`) whose command line is exactly `<node> -e "` then the keeper's opening comment (the mark), case-sensitive, as
+ * machine/longRuns.ts startKeeperReal starts it. Not the mark anywhere in a command line: a git grep or an editor that
+ * names it is neither spared by an update nor, with -Agents, killed with its tree.
+ */
+export const KEEPER_RX = String.raw`^("[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"|[^" ]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe) -e "/\*${KEEPER_MARK}\*/`;
+
 export const KILL_SET = `
-function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
+function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null) {
+  $script:FFKeeperUnlisted = @()
   $born = @{}
   foreach ($p in $all) { $born[[int]$p.ProcessId] = $p.CreationDate }
   $queue = New-Object System.Collections.Generic.Queue[int]
@@ -188,6 +202,18 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
     $c = [string]$p.CommandLine
     foreach ($m in $marks) { if ($c.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $queue.Enqueue([int]$p.ProcessId) } }
     if (-not $Agents) { foreach ($h in $hosts) { if ($c.IndexOf($h, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $keep.Add([int]$p.ProcessId) } } }
+    if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) {
+      if ($Agents) { $queue.Enqueue([int]$p.ProcessId) } else {
+        $null = $keep.Add([int]$p.ProcessId)
+        # w7687 (review w7430 minor 1), warn only: a keeper no live long-runs record names (its pid, started at most 10 min
+        # before the record's startedAt and never after it) is still spared, and named in $script:FFKeeperUnlisted.
+        if ($null -ne $KeeperRuns) {
+          $at = if ($p.CreationDate) { ([DateTime]$p.CreationDate).ToUniversalTime() } else { $null }
+          $listed = @($KeeperRuns | Where-Object { [int]$_.pid -eq [int]$p.ProcessId -and $at -and $at -le $_.at.AddSeconds(5) -and $at -ge $_.at.AddMinutes(-10) }).Count
+          if (-not $listed) { $script:FFKeeperUnlisted += [int]$p.ProcessId }
+        }
+      }
+    }
   }
   $kill = New-Object System.Collections.Generic.List[int]
   while ($queue.Count -gt 0) {
@@ -196,10 +222,24 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
     $kill.Add($id)
     foreach ($p in $all) {
       $older = $born[$id] -and (-not $p.CreationDate -or $p.CreationDate -lt $born[$id])
-      if ([int]$p.ParentProcessId -eq $id -and -not $older -and [string]$p.Name -notmatch '^Unity( Hub)?\\.exe$') { $queue.Enqueue([int]$p.ProcessId) }
+      if ([int]$p.ParentProcessId -eq $id -and -not $older -and [string]$p.Name -notmatch '^(Unity( Hub)?|Runner\\.(Listener|Worker))\\.exe$' -and [string]$p.CommandLine -notmatch '\\\\run(-helper)?\\.cmd') { $queue.Enqueue([int]$p.ProcessId) }
     }
   }
   ,$kill
+}
+# w7687: the long runs the daemon's records name (machine/longRuns.ts, <appDir>\\long-runs\\lr-*.json): pid and start (UTC),
+# within the 20 h limit and its hour of slack. An unreadable record names nothing.
+function Get-FFKeeperRuns {
+  $now = (Get-Date).ToUniversalTime()
+  foreach ($d in @($FFDirs)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $d 'long-runs') -Filter 'lr-*.json' -File -ErrorAction SilentlyContinue)) {
+      try {
+        $r = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+        $at = [DateTime]::Parse([string]$r.startedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        if ([int]$r.pid -gt 0 -and $at -le $now.AddMinutes(5) -and $at -ge $now.AddHours(-${MAX_RUN_S / 3600 + 1})) { [pscustomobject]@{ pid = [int]$r.pid; at = $at } }
+      } catch { }
+    }
+  }
 }`;
 
 /**
@@ -208,9 +248,48 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
  * unless -Agents, the agent hosts and what they run (w605: the agents, their shells and players outlive a reinstall or
  * restart, and the next daemon takes them back; machine/agentHost.ts). -Agents (a stop, the uninstall) ends those too,
  * a previous daemon's included. The task is disabled meanwhile so its restart-on-failure does not bring it back.
+ *
+ * w6862: every supervisor is also asked to end itself (Request-FFSupervisorStop), and waited for. On a PC or runner with UAC
+ * off the supervisor runs High, and an update or unload job runs at Medium (w6662): it can neither read the supervisor's
+ * command line nor end it, so the kill left it running, and after its back-off it started the daemon again, beside the next
+ * one or after an unload (Worker update CI run 46196699062, 2026-11-28: three supervisors outlived an unload over the link and
+ * two of them started daemons 40 s later).
  */
 const stopFns = (task: string) => `
 ${KILL_SET}
+function Request-FFSupervisorStop([string]$Why) {
+  $id = [guid]::NewGuid().ToString('N')
+  $at = [DateTime]::UtcNow
+  foreach ($d in $FFDirs) {
+    $l = Join-Path $d 'logs'
+    if (-not (Test-Path -LiteralPath $l)) { continue }
+    $to = Join-Path $l '${SUPERVISOR_STOP}'
+    $tmp = "$to.$PID.tmp"
+    try {
+      [pscustomobject]@{ id = $id; why = $Why; at = $at.ToString('o') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $tmp -Encoding utf8
+      # Swapped in, never deleted first: a supervisor that read no file at its start would take this id as already seen.
+      if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
+    } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+  $at
+}
+# Until each folder's live supervisor has gone: its state names a pid that no longer runs, or nobody rewrote the state for over
+# a step (a supervisor that took the stop writes it no more), or ${SUPERVISOR_STOP_WAIT_S} s passed (a supervisor from before w6862 never takes it).
+function Wait-FFSupervisorStop([DateTime]$Since) {
+  $until = $Since.AddSeconds(${SUPERVISOR_STOP_WAIT_S})
+  foreach ($d in $FFDirs) {
+    $sj = Join-Path (Join-Path $d 'logs') '${SUPERVISOR_STATE}'
+    while ([DateTime]::UtcNow -lt $until) {
+      if (-not [IO.File]::Exists($sj)) { break }
+      $w = $null; $s = $null
+      try { $w = [IO.File]::GetLastWriteTimeUtc($sj); $s = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
+      # 1601 is no file: the supervisor's swap (Put-File) was in the way, not a supervisor gone quiet (w7797).
+      if ($w -and $w.Year -gt 1601 -and ([DateTime]::UtcNow - $w).TotalSeconds -gt 7) { break }
+      if ($s -and $s.pid -and -not (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
 function Stop-FFDaemon([switch]$Agents) {
   $task = Get-ScheduledTask -TaskName '${task}' -ErrorAction SilentlyContinue
   if ($task) { $null = $task | Disable-ScheduledTask -ErrorAction SilentlyContinue; $task | Stop-ScheduledTask -ErrorAction SilentlyContinue }
@@ -218,18 +297,48 @@ function Stop-FFDaemon([switch]$Agents) {
   foreach ($d in $FFDirs) { $marks += (Join-Path $d 'app\\machine\\daemon.ts'); $marks += (Join-Path $d 'run-daemon.ps1'); $hosts += (Join-Path $d 'app\\machine\\agentHost.ts') }
   if ($Agents) { $marks += $hosts }
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
-  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent
-  foreach ($id in $kill) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+  $keeperRuns = @(Get-FFKeeperRuns)
+  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' $keeperRuns # w6367: a long run's keeper outlives the daemon's restart, like an agent host
+  if ($script:FFKeeperUnlisted.Count) { Write-Host "long runs (warn, w7687): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') spared, though no live long-runs record names them; the stronger rule (not on yet) would end them with the daemon" }
+  # w7382: each process in the set is followed as the one the list saw (its id AND its start), never by id alone: an agent ends
+  # with its host (node puts a plain child in a job that ends it when its parent goes), so its id is free before the kill
+  # reaches it, and Windows reuses ids (w906). By id alone a newcomer that drew one would be killed, or waited on and named.
+  $born = @{}
+  foreach ($p in $all) { if ($kill.Contains([int]$p.ProcessId) -and $p.CreationDate) { $born[[int]$p.ProcessId] = $p.CreationDate.ToUniversalTime() } }
+  $runs = { param([int]$Id) $q = Get-Process -Id $Id -ErrorAction SilentlyContinue; if (-not $q) { return $false }; if (-not $born.ContainsKey($Id)) { return $true }; try { $s = $q.StartTime.ToUniversalTime() } catch { return $true }; [math]::Abs(($s - $born[$Id]).TotalMilliseconds) -lt 1 }
+  $refused = New-Object System.Collections.Generic.HashSet[int]
+  foreach ($id in $kill) { if (& $runs $id) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { if (& $runs $id) { $null = $refused.Add($id) } } } }
   for ($i = 0; $i -lt 30; $i++) {
-    if (-not @($kill | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count) { break }
-    if ($i -eq 10) { foreach ($id in $kill) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
+    if (-not @($kill | Where-Object { & $runs $_ }).Count) { break }
+    if ($i -eq 10) { foreach ($id in $kill) { if (& $runs $id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } } }
     Start-Sleep -Milliseconds 500
   }
+  # Asked only after every step that can hang in WMI (w6784) has returned: a hang before it leaves the old daemon up (w6866).
+  $stopAt = Request-FFSupervisorStop 'a stop, update or unload of the daemon (Stop-FFDaemon)'
+  Wait-FFSupervisorStop $stopAt
   if ($task) { $null = $task | Enable-ScheduledTask -ErrorAction SilentlyContinue }
   # A survivor would answer beside the daemon started next (w1918: three daemons on LothLaptop): fail, naming it, instead.
-  $left = @($kill | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-  if ($left.Count) { throw "the old daemon did not stop: pid(s) $($left -join ', ') still run 15 s after Stop-Process; nothing new was started beside them" }
+  # w6784: except one that took its TerminateProcess and is still there 15 s later: it is stuck mid-exit in the kernel and runs
+  # no code of its own again (BEAST, 2026-11-28: pid 16100 for hours), so it cannot answer; it is named and passed.
+  $left = @($kill | Where-Object { & $runs $_ })
+  $script:FFStuck = @($left | Where-Object { -not $refused.Contains($_) })
+  $left = @($left | Where-Object { $refused.Contains($_) })
+  if ($left.Count) { throw "the old daemon did not stop: pid(s) $($left -join ', ') refused Stop-Process and still run 15 s later; nothing new was started beside them" }
   $kill.Count
+}
+
+# w6784: a PowerShell snippet in a child, its answer if it ends within $Ms, else nothing: a child stuck in a WMI call is
+# left behind (TerminateProcess asked, never waited on) instead of holding this script up. Its output goes through a file, as
+# a pipe a stuck child holds would block the read.
+function Invoke-FFBounded([string]$Script, [int]$Ms) {
+  $o = Join-Path $F ('logs\\bounded-' + $PID + '-' + [guid]::NewGuid().ToString('N') + '.txt')
+  try {
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
+    $c = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc) -NoNewWindow -PassThru -RedirectStandardOutput $o
+    if ($c.WaitForExit($Ms)) { return ([string](Get-Content -LiteralPath $o -Raw -ErrorAction SilentlyContinue)).Trim() }
+    try { $c.Kill() } catch { }
+    ''
+  } catch { '' } finally { Remove-Item -LiteralPath $o -Force -ErrorAction SilentlyContinue }
 }
 
 function Start-FFDaemon {
@@ -345,6 +454,54 @@ if ($git -and $slug) {
 }
 
 /**
+ * The read fence's give-back label (machine/lowIntegrity.ts READ_BACK.dir, the default policy written out) on a folder,
+ * for app.new while it is staged (w5980). Under the read fence `on`, the daemon's folder carries No-Read-Up, and app.new,
+ * made inside it, inherits that; the rename to app keeps app.new's own descriptor, so Low workers were refused the new app
+ * (the gh shim: "Cannot find module ...\\machine\\ghApp.ts") until the restarted daemon's label pass gave it back, 4-8
+ * minutes later (measured on BEAST and LothDesktop, 2026-11-26). Set before tar unpacks, so every file inherits it as it
+ * is made. Harmless with the fence off: it is what a Medium folder has anyway. A failure is said, never fatal: the
+ * daemon's own pass still gives it back. Never on the system drive, by its path or the real one a junction leads to
+ * (as machine/lowIntegrity.ts onSystemDrive): the fence labels nothing there.
+ */
+export function readBackScript(folderVar: string): string {
+  return `try {
+  if (-not ('FfStageLabel' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class FfStageLabel {
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s, uint rev, out IntPtr sd, IntPtr size);
+  [DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetSecurityDescriptorSacl(IntPtr sd, out bool present, out IntPtr sacl, out bool defaulted);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string path, int type, uint info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+  [DllImport("kernel32.dll")] public static extern IntPtr LocalFree(IntPtr p);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern uint GetFinalPathNameByHandleW(IntPtr h, System.Text.StringBuilder buf, uint size, uint flags);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+  public static string RealPath(string path) {
+    IntPtr h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    if (h == new IntPtr(-1)) return null;
+    try { var b = new System.Text.StringBuilder(1024); uint n = GetFinalPathNameByHandleW(h, b, 1024, 0); return n > 0 && n < 1024 ? b.ToString() : null; } finally { CloseHandle(h); }
+  }
+  public static uint Set(string path, string sddl) {
+    IntPtr sd; if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, IntPtr.Zero)) return (uint)Marshal.GetLastWin32Error();
+    try { bool p, d; IntPtr sacl; if (!GetSecurityDescriptorSacl(sd, out p, out sacl, out d)) return (uint)Marshal.GetLastWin32Error();
+      return SetNamedSecurityInfoW(path, 1, 0x10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, sacl); } finally { LocalFree(sd); }
+  }
+}
+"@
+  }
+  $sysDrive = if ($env:SystemDrive) { $env:SystemDrive.Substring(0, 2) } else { 'C:' }
+  $realPath = [FfStageLabel]::RealPath(${folderVar})
+  if (-not $realPath) { Write-Output "read-back label on $(${folderVar}) skipped: its real path is unknown" }
+  elseif (([IO.Path]::GetFullPath(${folderVar})).Substring(0, 2) -ieq $sysDrive -or $realPath.TrimStart([char[]]'\\?').Substring(0, 2) -ieq $sysDrive) {
+    Write-Output "read-back label on $(${folderVar}) skipped: on the system drive, which the read fence never labels"
+  } else {
+    $lr = [FfStageLabel]::Set(${folderVar}, 'S:(ML;OICI;NW;;;ME)')
+    if ($lr -ne 0) { Write-Output "read-back label on $(${folderVar}) not set ($lr): the daemon's start gives it back" }
+  }
+} catch { Write-Output "read-back label on $(${folderVar}) not set: $($_.Exception.Message)" }`;
+}
+
+/**
  * Unpack the code bundle (a .tar.gz) into app.new in the daemon's folder with Windows' own tar. The bundle is
  * `file`, copied there by scp (a path, or a name in the user's home, where scp puts it; deleted after), else
  * $FFData (base64). The deploy uses scp: on some PCs stdin through sshd stalls after ~200 KB (END_MARK above).
@@ -360,6 +517,7 @@ if (-not (Test-Path -LiteralPath $tgz)) { throw "the code bundle $tgz did not ar
 $new = Join-Path $F 'app.new'
 if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Recurse -Force }
 New-Item -ItemType Directory -Force $new, (Join-Path $F 'logs') | Out-Null
+${readBackScript('$new')}
 ${from}
 # System32's bsdtar, not a Git or MSYS tar on the PATH (those read C: as a remote host).
 $r = Invoke-Native (Join-Path $env:SystemRoot 'System32\\tar.exe') @('-xzf', $tgz, '-C', $new)
@@ -389,6 +547,190 @@ if ($r.Code -ne 0) { throw "npm ci failed ($($r.Code)): $($r.Out)" }
  * logs\daemon.log and daemon.err.log; before each start the last run's are moved to daemon.log.<UTC stamp> (w2038), which
  * the daemon gzips and prunes (machine/logRetention.ts).
  */
+/** w6784: a daemon that wrote its ending marker and is still running this long after is logged as stuck mid-exit. */
+export const SUPERVISOR_STUCK_AFTER_S = 120;
+/** w6784: the supervisor's own state ({pid, daemonPid, abandoned, at}), rewritten every 5 s step, in logs. */
+export const SUPERVISOR_STATE = 'supervisor.json';
+/** w6784: a restart asked of a live supervisor ({why, at}), in logs; it takes the file away and acts once. */
+export const SUPERVISOR_REQUEST = 'daemon-restart-request.json';
+/** w6784: this file in the daemon's folder turns the stage-2 recovery off: a daemon stuck mid-exit is only logged. */
+export const SUPERVISOR_WARN_ONLY = 'supervisor-warn-only';
+/** w6784: a supervisor whose state file is older than this is not live (it rewrites it every 5 s step). */
+export const SUPERVISOR_FRESH_S = 30;
+/**
+ * w6862: a stop asked of every supervisor ({id, why, at}), in logs: Stop-FFDaemon writes a fresh id, and each supervisor ends,
+ * with its daemon, at its next step once the id is not the one it read at its own start. The file stays (a later supervisor
+ * reads its id at start and goes on).
+ */
+export const SUPERVISOR_STOP = 'supervisor-stop.json';
+/** w6862: how long Stop-FFDaemon waits for the supervisors it asked to end (one 5 s step and the 15 s end of a daemon). */
+export const SUPERVISOR_STOP_WAIT_S = 25;
+/** w6784: how long a start or restart waits for a live supervisor to start a fresh daemon (15 s to end the old one, then the start). */
+export const SUPERVISOR_ANSWER_S = 60;
+/** w6784: how long a start waits for the task's state before it goes on without it. */
+export const TASK_STATE_WAIT_MS = 15_000;
+/**
+ * w6792: a stuck episode (a daemon stuck mid-exit, w6784) that no working daemon has ended this long after it began lets an
+ * eligible machine reboot itself (lothsahn, 2026-11-28: "If the daemon is stuck, can we reboot after 15minutes?").
+ */
+export const SUPERVISOR_REBOOT_AFTER_S = 900;
+/** w6792: no reboot while the console had keyboard or mouse input this recently: someone may be at the machine. */
+export const SUPERVISOR_REBOOT_IDLE_S = 1800;
+/** w6792: at most one automatic reboot per machine in this long. */
+export const SUPERVISOR_REBOOT_EVERY_S = 6 * 3600;
+/** w6792: how often the supervisor reads again whether this machine may reboot itself (never during a stuck episode). */
+export const SUPERVISOR_ELIGIBLE_EVERY_S = 3600;
+/**
+ * w6792: a boot whose user logon came this soon after it started, and within SUPERVISOR_AUTOLOGON_CONNECT_S of the console
+ * connecting, logged on by itself (BEAST, 2026-11-28: 11 s after boot, 2.3 s after the console connected); with
+ * AutoAdminLogon still 1 after it, Winlogon found the stored password, which only an administrator can check directly.
+ */
+export const SUPERVISOR_AUTOLOGON_BOOT_S = 120;
+export const SUPERVISOR_AUTOLOGON_CONNECT_S = 5;
+/** w6792: this file in the daemon's folder turns the automatic reboot off: a stuck episode is only logged. */
+export const SUPERVISOR_NO_REBOOT = 'supervisor-no-reboot';
+/**
+ * w6792, lothsahn's lockout rule: warn only first (#1579, which had no way to reboot at all), then live once the warn lines on
+ * real machines looked right (lothsahn, 2026-11-28: "Build the live stage now; it gets its own independent review before it
+ * merges."). False: the supervisor only logs "would reboot now" and tells the portal.
+ */
+export const SUPERVISOR_REBOOT_LIVE = true;
+/**
+ * w6792: the reboot's fallback, NtShutdownSystem, when shutdown.exe fails, does not answer in SUPERVISOR_SHUTDOWN_WAIT_S, or
+ * the machine is still up (this supervisor still running) SUPERVISOR_REBOOT_FALLBACK_S after it said yes.
+ */
+export const SUPERVISOR_SHUTDOWN_WAIT_S = 60;
+export const SUPERVISOR_REBOOT_FALLBACK_S = 600;
+/**
+ * w6792 (w6809's review): a daemon that cannot reach the portal at all works; a reboot would not bring the portal back. Its
+ * heartbeat names the last try that failed before a link opened (machine/selfReboot.ts portalUnreachable), kept until a
+ * welcome; one this recent holds the reboot. A link that opened and was never welcomed stops holding it this long after.
+ */
+export const SUPERVISOR_PORTAL_HOLD_S = 120;
+
+/**
+ * w6792: the helper the supervisor compiles (Add-Type, off its loop) to read the console's last input, the uptime, which
+ * session has the console and the logon session's times, and its one action, Reboot (NtShutdownSystem, the fallback when
+ * shutdown.exe cannot reboot): only the supervisor's own stuck-episode check calls it, and nothing outside it can.
+ */
+const SELF_REBOOT_NATIVE = `using System;
+using System.Runtime.InteropServices;
+public static class FFSelfReboot {
+  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+  [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+  [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+  [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
+  [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+  public static long IdleMs() { LASTINPUTINFO i = new LASTINPUTINFO(); i.cbSize = (uint)Marshal.SizeOf(i); if (!GetLastInputInfo(ref i)) return -1; return (long)unchecked((uint)Environment.TickCount - i.dwTime); }
+  public static long UptimeMs() { return (long)GetTickCount64(); }
+  public static int ConsoleSession() { return unchecked((int)WTSGetActiveConsoleSessionId()); }
+  // WTSSessionInfo (24): WTSINFOW's ConnectTime and LogonTime (FILETIME, UTC) at bytes 176 and 200; empty when unreadable.
+  public static long[] SessionTimes(int session) {
+    IntPtr b; int n;
+    if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 24, out b, out n)) return new long[0];
+    try { if (n < 216) return new long[0]; return new long[] { Marshal.ReadInt64(b, 176), Marshal.ReadInt64(b, 200) }; } finally { WTSFreeMemory(b); }
+  }
+  // The kernel's reboot: no app or service is asked to close, the file systems are flushed. SeShutdownPrivilege (19), which a
+  // workstation's Users group holds, enabled first. Returns the NTSTATUS when it fails; on success it does not return.
+  [DllImport("ntdll.dll")] static extern int RtlAdjustPrivilege(int privilege, bool enable, bool currentThread, out bool wasEnabled);
+  [DllImport("ntdll.dll")] static extern int NtShutdownSystem(int action);
+  public static string Reboot() {
+    bool was; int p = RtlAdjustPrivilege(19, true, false, out was);
+    if (p != 0) return "SeShutdownPrivilege could not be enabled: NTSTATUS 0x" + p.ToString("X8");
+    return "NtShutdownSystem answered NTSTATUS 0x" + NtShutdownSystem(1).ToString("X8");
+  }
+}`;
+
+/**
+ * w6792: whether this machine comes back by itself after a reboot, detected, never configured by name: automatic logon on
+ * (Winlogon AutoAdminLogon 1) to the daemon's own user (DefaultUserName, or a Microsoft account's address, matched by SID;
+ * AutoLogonSID, when there, this user's), a stored password for it, and the daemon's logon task. The password's value is
+ * never read: it counts when the last boot logged this user on by itself and AutoAdminLogon stayed 1 (Winlogon turns it off
+ * when it finds no password), whether it is a DefaultPassword value (named, never read; it can be stale) or in the LSA
+ * (Sysinternals Autologon, netplwiz), which only an administrator can see. Run in a runspace by the supervisor (params: task name, the FFSelfReboot source,
+ * the last answer about the task, SUPERVISOR_AUTOLOGON_BOOT_S, SUPERVISOR_AUTOLOGON_CONNECT_S); answers {eligible, why, task}.
+ * Its readers come first, so a test can define fakes after them (the line ELIG_READERS_END).
+ */
+export const ELIG_READERS_END = '# (the readers above; what they answer decides below)';
+export function selfRebootEligibilityScript(): string {
+  return `param($taskName, $native, $prevTask, $bootS, $connectS)
+try { if (-not ('FFSelfReboot' -as [type])) { Add-Type -TypeDefinition $native -ErrorAction Stop } } catch { }
+# Each value by its name: the stored password's value is never read, only whether its name is there.
+function Read-Winlogon {
+  $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon')
+  if (-not $k) { return $null }
+  try { @{ names = @($k.GetValueNames()); auto = [string]$k.GetValue('AutoAdminLogon'); user = [string]$k.GetValue('DefaultUserName'); domain = [string]$k.GetValue('DefaultDomainName'); autoSid = [string]$k.GetValue('AutoLogonSID') } } finally { $k.Close() }
+}
+function Read-Who {
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent()
+  @{ name = $me.Name; sid = $me.User.Value; groups = @($me.Groups | ForEach-Object { $_.Value }); user = $env:USERNAME; domain = $env:USERDOMAIN; computer = $env:COMPUTERNAME }
+}
+function Read-Sid($domain, $user) {
+  $a = if ($domain) { New-Object Security.Principal.NTAccount($domain, $user) } else { New-Object Security.Principal.NTAccount($user) }
+  $a.Translate([Security.Principal.SecurityIdentifier]).Value
+}
+# This session's logon: seconds after the boot and after the console connected, or $null.
+function Read-Logon {
+  $t = [FFSelfReboot]::SessionTimes([Diagnostics.Process]::GetCurrentProcess().SessionId)
+  if ($t.Count -ne 2 -or $t[1] -le 0) { return $null }
+  $boot = (Get-Date).ToUniversalTime().AddMilliseconds(-[FFSelfReboot]::UptimeMs())
+  $logon = [DateTime]::FromFileTimeUtc($t[1])
+  @(($logon - $boot).TotalSeconds, ($logon - [DateTime]::FromFileTimeUtc($t[0])).TotalSeconds)
+}
+# The logon task: $true when schtasks finds it, else what schtasks said, or $null when the Task Scheduler does not answer in
+# 15 s (it hung on BEAST, w6784).
+function Read-Task {
+  $psi = New-Object Diagnostics.ProcessStartInfo 'schtasks.exe', ('/query /tn "' + $taskName + '"')
+  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+  $q = [Diagnostics.Process]::Start($psi)
+  $o = $q.StandardOutput.ReadToEndAsync(); $e = $q.StandardError.ReadToEndAsync()
+  if ($q.WaitForExit(15000)) {
+    if ($q.ExitCode -eq 0) { return $true }
+    $said = (([string]$e.Result) + ' ' + ([string]$o.Result)).Trim() -replace '\\s+', ' '
+    if (-not $said) { $said = "exit code $($q.ExitCode)" }
+    return $said
+  }
+  try { $q.Kill() } catch { }
+  $null
+}
+${ELIG_READERS_END}
+function No($why, $task = $prevTask) { [pscustomobject]@{ eligible = $false; why = $why; task = $task } }
+$w = $null
+try { $w = Read-Winlogon } catch { }
+if (-not $w) { return No 'the Winlogon key could not be read' }
+if ($w.auto -ne '1') { return No "automatic logon is off (Winlogon AutoAdminLogon is '$($w.auto)', not 1)" }
+$me = Read-Who
+if ($w.autoSid -and $w.autoSid -ne $me.sid) { return No "automatic logon is for another account (Winlogon AutoLogonSID is not this daemon's user, $($me.name))" }
+# DefaultUserName: a local or domain account's name, or a Microsoft account's address (domain MicrosoftAccount), which this
+# user's token carries as a group (S-1-11-96-...): matched by SID, so a Microsoft account matches the local user it signs in as.
+$match = $false
+if ($w.user) {
+  if ($w.user -ieq $me.user -and (-not $w.domain -or $w.domain -ieq $me.domain -or $w.domain -ieq $me.computer)) { $match = $true }
+  else { try { $sid = Read-Sid $w.domain $w.user; $match = $sid -eq $me.sid -or $me.groups -contains $sid } catch { } }
+}
+if (-not $match) { return No "automatic logon names another account than this daemon's user ($($me.name))" }
+# The last boot's logon is the evidence either way: a DefaultPassword value can hold a stale password, and Winlogon then stops
+# at the sign-in screen (w6809's review).
+$plain = $w.names -contains 'DefaultPassword'
+$l = $null
+try { $l = Read-Logon } catch { }
+if (-not ($l -and $l[0] -le $bootS -and $l[1] -ge 0 -and $l[1] -le $connectS)) {
+  $seen = if ($l) { "this user's logon came $([int]$l[0]) s after the last boot and $([Math]::Round($l[1], 1)) s after the console connected (by itself: within $bootS s and $connectS s)" } else { "this session's logon times could not be read" }
+  if ($plain) { return No "the last boot did not log this user on by itself: a DefaultPassword value is there (not read), but $seen" }
+  return No "no stored password for automatic logon can be seen: no DefaultPassword value, and $seen; one in the LSA only an administrator can check"
+}
+$byItself = "the last boot logged this user on by itself $([int]$l[0]) s after it started, $([Math]::Round($l[1], 1)) s after the console connected, and AutoAdminLogon stayed 1"
+$secret = if ($plain) { "its password stored (a DefaultPassword value, not read; $byItself)" } else { "its password stored ($byItself)" }
+$task = $prevTask
+$said = $null
+try { $t = Read-Task; if ($t -is [string]) { $said = $t; $task = $false } elseif ($null -ne $t) { $task = [bool]$t } } catch { $said = $_.Exception.Message; $task = $false }
+if ($null -eq $task) { return No "the Task Scheduler did not say in 15 s whether the $taskName logon task is there" $null }
+if (-not $task) { return No "schtasks finds no $taskName logon task ($(if ($said) { $said } else { 'the last answer' })), so the daemon would not start after a reboot" $false }
+[pscustomobject]@{ eligible = $true; why = "automatic logon to this daemon's user ($($me.name)), $secret, and the $taskName logon task"; task = $true }
+`;
+}
+
 export function supervisorScript(node: string, flag: boolean, service?: WinService): string {
   const flags = [...(flag ? ['--experimental-strip-types'] : []), '--disable-warning=ExperimentalWarning'].join(' ');
   return `# FF Factory machine daemon supervisor (docs/machines.md), started at logon by the ${taskName(service)} task.
@@ -405,33 +747,391 @@ $daemon = Join-Path $app 'machine\\daemon.ts'
 $argv = ${psq(flags)} + ' "' + $daemon + '" "' + (Join-Path $F 'daemon.json') + '"'
 $log = Join-Path $logs 'supervisor.log'
 $delay = 10
-while ($true) {
-  # Each run's output is kept under the time it closed (w2038); the daemon gzips and prunes them (machine/logRetention.ts).
+$leftWaitS = 10
+# w6784: the daemon writes this ({pid, at, why}; machine/freezeWatch.ts DAEMON_ENDING_MARKER) just before the freeze watch ends
+# it and at every exit. A daemon that wrote it and is still not gone $stuckAfter s later is stuck mid-exit (BEAST, 2026-11-28
+# 07:41Z: hours after its SIGKILL, with this supervisor waiting on it the whole time). The wait is in steps so it can act.
+$marker = Join-Path $logs '${DAEMON_ENDING_MARKER}'
+$stuckAfter = ${SUPERVISOR_STUCK_AFTER_S}
+$waitStepMs = 5000
+# w6784: this supervisor's own state, rewritten every step: a start or restart over ssh reads it to tell a live supervisor
+# (then it asks this one, by the request file, and needs neither the Task Scheduler nor WMI, both hung on BEAST).
+$state = Join-Path $logs '${SUPERVISOR_STATE}'
+$request = Join-Path $logs '${SUPERVISOR_REQUEST}'
+# w6862: a stop asked of every supervisor (Stop-FFDaemon's Request-FFSupervisorStop): this one ends, with its daemon, once the
+# file's id is not the one read here at its start. A job below this supervisor's integrity (an update or unload at Medium, this
+# at High with UAC off, w6662) cannot end it, and it started the daemon again after an unload.
+$stopFile = Join-Path $logs '${SUPERVISOR_STOP}'
+# w6784: this file in the daemon's folder keeps the stage-1 behaviour: a daemon stuck mid-exit is only logged, never left behind.
+$warnOnly = Join-Path $F '${SUPERVISOR_WARN_ONLY}'
+$abandoned = New-Object System.Collections.Generic.List[int]
+# w6792: a stuck episode begins when a daemon is found stuck mid-exit and ends when the daemon running then says it works
+# (its heartbeat, machine/selfReboot.ts, fresh and linked to the portal). One still going $rebootAfterS later reboots a machine
+# that comes back by itself, unless someone used its console in the last $rebootIdleS or it rebooted itself in the last
+# $rebootEveryS, or its daemon works but cannot reach the portal. $rebootLive false: it only says so ("would reboot now").
+# No file, request or link message asks for a reboot: Reboot-Now's one caller is this check (w6792).
+$rebootAfterS = ${SUPERVISOR_REBOOT_AFTER_S}
+$rebootIdleS = ${SUPERVISOR_REBOOT_IDLE_S}
+$rebootEveryS = ${SUPERVISOR_REBOOT_EVERY_S}
+$eligEveryS = ${SUPERVISOR_ELIGIBLE_EVERY_S}
+$eligWaitS = 120
+$rebootLive = $${SUPERVISOR_REBOOT_LIVE}
+$shutdownWaitS = ${SUPERVISOR_SHUTDOWN_WAIT_S}
+$rebootFallbackS = ${SUPERVISOR_REBOOT_FALLBACK_S}
+$portalHoldS = ${SUPERVISOR_PORTAL_HOLD_S}
+$youngS = ${SUPERVISOR_PORTAL_HOLD_S}
+$rebootAsked = $null
+$portalHold = $null
+$eligHung = $null
+$eligHungSaid = $false
+$rebootState = Join-Path $logs '${SELF_REBOOT_STATE}'
+$aliveFile = Join-Path $logs '${DAEMON_ALIVE}'
+$noReboot = Join-Path $F '${SUPERVISOR_NO_REBOOT}'
+$stuckSince = $null
+$stuckWhy = $null
+$rebootSaid = $false
+$skipSaid = $null
+$skipNow = $null
+$elig = $null
+$eligPs = $null
+$eligAsync = $null
+$eligStarted = $null
+$eligNext = [DateTime]::MinValue
+$rebootLast = $null
+$rebootLastLive = $null
+function Say($line) { "$(Get-Date -Format s) $line" | Out-File $log -Append -Encoding utf8 }
+# w6792: a state file another process reads, swapped in by ReplaceFile. Move-Item -Force deletes the old file before it moves the
+# new one in, and a reader in between found none (CI's w6792 test). ReplaceFile narrows that gap but does not close it, and a
+# reader can find the file busy while it runs (measured on BEAST, 3000 swaps against a reader: Move-Item 6184 reads found no
+# file, ReplaceFile 3152 found none and 4608 found it busy), so every reader tries again (askSupervisor, the daemon's next tick).
+function Put-File($tmp, $to) {
+  if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
+}
+function Beat($daemonPid) {
+  $alive = @($abandoned | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+  try { [pscustomobject]@{ pid = $PID; daemonPid = $daemonPid; abandoned = $alive; at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress | Set-Content -LiteralPath "$state.tmp" -Encoding utf8; Put-File "$state.tmp" $state } catch { }
+}
+# A restart asked over ssh (controlScript): its why, once; the file is taken away so each ask acts once.
+function Take-Request {
+  if (-not (Test-Path -LiteralPath $request)) { return $null }
+  # One older than the asker's wait (an ask whose asker died before it could take it back, w6790) is dropped, never acted on.
+  $age = 0
+  try { $age = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $request).LastWriteTimeUtc).TotalSeconds } catch { }
+  if ($age -gt ${SUPERVISOR_ANSWER_S}) { Remove-Item -LiteralPath $request -Force -ErrorAction SilentlyContinue; Say "dropped a restart request $([int]$age) s old: its asker gave up on it (w6784)"; return $null }
+  $why = 'no reason given'
+  try { $why = [string](Get-Content -LiteralPath $request -Raw -ErrorAction Stop | ConvertFrom-Json).why } catch { }
+  Remove-Item -LiteralPath $request -Force -ErrorAction SilentlyContinue
+  $why
+}
+# The stop file as read now: $null when it is there but cannot be read (busy or mid-swap: the next step reads it), an empty id
+# when there is none.
+function Read-Stop {
+  if (-not [IO.File]::Exists($stopFile)) { return [pscustomobject]@{ id = ''; why = '' } }
+  try { $s = Get-Content -LiteralPath $stopFile -Raw -ErrorAction Stop | ConvertFrom-Json; [pscustomobject]@{ id = [string]$s.id; why = [string]$s.why } } catch { $null }
+}
+$stopSeen = $null
+for ($i = 0; $i -lt 20 -and $null -eq $stopSeen; $i++) { $s0 = Read-Stop; if ($s0) { $stopSeen = $s0.id } else { Start-Sleep -Milliseconds 50 } }
+# A stop's why once one with a new id is there, else nothing. Unread at the start, the first id read counts as seen.
+function Take-Stop {
+  $s = Read-Stop
+  if (-not $s) { return $null }
+  if ($null -eq $script:stopSeen) { $script:stopSeen = $s.id; return $null }
+  if ($s.id -and $s.id -ne $script:stopSeen) { if ($s.why) { $s.why } else { 'no reason given' } }
+}
+# Ends this supervisor for a stop, its daemon first (through its held handle, as a restart does), and never starts another.
+function End-ForStop($why, $p) {
+  if ($p) {
+    Say "a stop was asked ($why): ending the daemon, pid $($p.Id), and this supervisor (w6862)"
+    $null = End-Daemon $p
+  } else { Say "a stop was asked ($why): this supervisor ends and starts no daemon (w6862)" }
+  exit 0
+}
+# The daemon's output files: daemon.log, or daemon.held<N>.log while an abandoned daemon still holds the ones before (Windows
+# keeps a stuck process's handles). Each run's output is kept under the time it closed (w2038) as daemon.log.<stamp>, whichever
+# name it ran under; the daemon gzips and prunes those (machine/logRetention.ts).
+function Rotate-Out($base) {
   $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd'T'HHmmssfff'Z'")
-  foreach ($f in 'daemon.log', 'daemon.err.log') {
-    $p = Join-Path $logs $f
-    if ((Test-Path -LiteralPath $p) -and (Get-Item -LiteralPath $p).Length -gt 0) {
-      $to = $p + '.' + $stamp
-      $i = 0
-      while ((Test-Path -LiteralPath $to) -or (Test-Path -LiteralPath ($to + '.gz'))) { $i++; $to = $p + '.' + $stamp + '-' + $i }
-      Move-Item -LiteralPath $p -Destination $to
-    }
+  foreach ($f in @(Get-ChildItem -LiteralPath $logs -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "$base.log" -or $_.Name -match ('^' + [regex]::Escape($base) + '\\.held\\d+\\.log$') })) {
+    try {
+      if ($f.Length -gt 0) {
+        $to = Join-Path $logs "$base.log.$stamp"
+        $i = 0
+        while ((Test-Path -LiteralPath $to) -or (Test-Path -LiteralPath ($to + '.gz'))) { $i++; $to = Join-Path $logs "$base.log.$stamp-$i" }
+        Move-Item -LiteralPath $f.FullName -Destination $to -ErrorAction Stop
+      } elseif ($f.Name -ne "$base.log") { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
+    } catch { }
   }
-  $started = Get-Date
+  $name = "$base.log"
+  for ($n = 1; (Test-Path -LiteralPath (Join-Path $logs $name)) -and (Get-Item -LiteralPath (Join-Path $logs $name)).Length -gt 0; $n++) { $name = "$base.held$n.log" }
+  $name
+}
+# Ends the daemon and checks it went (w6785's review: the supervisor, not the daemon, owns the kill and its check). Answers
+# whether it is gone. It ends it through the handle this supervisor holds from Start-Process (Process.Kill uses it), which has
+# every access right, so a live daemon cannot refuse it (w6790: a refused Stop-Process must never leave a healthy daemon behind
+# a fresh one); TerminateProcess on that handle fails only for a process already ending, which is the stuck case.
+function Stop-Held($p) { $p.Kill() }
+function End-Daemon($p) {
+  try { Stop-Held $p } catch { Say "ending the daemon, pid $($p.Id), answered: $($_.Exception.Message) (it is already ending)" }
+  $p.WaitForExit(15000)
+}
+# w6792: whether this machine may reboot itself, read off this loop in a runspace (selfRebootEligibilityScript: the registry,
+# a SID lookup and schtasks could each block), at start and hourly but never during a stuck episode; its helper type, compiled
+# there, is the process's, so the console checks below use it once it is in.
+$nativeSrc = @'
+${SELF_REBOOT_NATIVE}
+'@
+$eligCheck = @'
+${selfRebootEligibilityScript()}'@
+function To-Utc($v) { if ($v -is [DateTime]) { return $v.ToUniversalTime() }; [DateTime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() }
+function Iso($d) { if ($d) { $d.ToString('o') } }
+function Idle-S { if ('FFSelfReboot' -as [type]) { [FFSelfReboot]::IdleMs() / 1000 } else { -1 } }
+function Console-Why { if (-not ('FFSelfReboot' -as [type])) { return "which session has the console can't be read yet" }; $s = [Diagnostics.Process]::GetCurrentProcess().SessionId; $c = [FFSelfReboot]::ConsoleSession(); if ($c -ne $s) { "the console is session $c, not this daemon's session $s (someone else may be at it, or this session is remote)" } }
+# What it saw and did, for the daemon to tell the portal (machine/selfReboot.ts); last and lastLiveAt outlive a reboot.
+function Write-RebootState {
+  $o = [ordered]@{ mode = $(if ($rebootLive) { 'live' } else { 'warn' }); why = 'not read yet' }
+  if ($elig) { $o.eligible = [bool]$elig.eligible; $o.why = [string]$elig.why; $o.checkedAt = Iso $elig.at }
+  if ($stuckSince) { $o.stuckSince = Iso $stuckSince }
+  if ($rebootLast) { $o.last = $rebootLast }
+  if ($skipNow) { $o.skip = $skipNow }
+  if ($rebootLastLive) { $o.lastLiveAt = Iso $rebootLastLive }
+  try { [pscustomobject]$o | ConvertTo-Json -Compress -Depth 4 | Set-Content -LiteralPath "$rebootState.tmp" -Encoding utf8; Put-File "$rebootState.tmp" $rebootState } catch { }
+}
+try {
+  $r0 = Get-Content -LiteralPath $rebootState -Raw -ErrorAction Stop | ConvertFrom-Json
+  if ($r0.last) { $rebootLast = [pscustomobject]@{ at = Iso (To-Utc $r0.last.at); mode = [string]$r0.last.mode; why = [string]$r0.last.why; stuckSince = $(if ($r0.last.stuckSince) { Iso (To-Utc $r0.last.stuckSince) }) }; if ($r0.last.failed) { $rebootLast | Add-Member -NotePropertyName failed -NotePropertyValue ([string]$r0.last.failed) } }
+  if ($r0.lastLiveAt) { $rebootLastLive = To-Utc $r0.lastLiveAt }
+} catch { }
+function Check-Eligible {
+  # A check that hung is stopped and let go once the stop has gone through; none starts beside it meanwhile (w6809's review).
+  if ($eligHung) {
+    $st = [string]$eligHung.InvocationStateInfo.State
+    if ($st -ne 'Running' -and $st -ne 'Stopping') { try { $eligHung.Dispose() } catch { }; $script:eligHung = $null; Say "self-reboot: the eligibility check that hung has stopped ($st) and is let go (w6792)" }
+  }
+  if ($eligAsync) {
+    if (-not $eligAsync.IsCompleted) {
+      if (((Get-Date) - $eligStarted).TotalSeconds -gt $eligWaitS) { Say "self-reboot: its eligibility check has not answered in $eligWaitS s; stopped, and tried again in $([int]($eligEveryS / 60)) min (w6792)"; try { $null = $eligPs.BeginStop($null, $null) } catch { }; $script:eligHung = $eligPs; $script:eligAsync = $null; $script:eligNext = (Get-Date).AddSeconds($eligEveryS) }
+      return
+    }
+    $r = $null
+    try { $r = @($eligPs.EndInvoke($eligAsync)) | Select-Object -Last 1 } catch { }
+    if (-not $r) { $err = 'it answered nothing'; try { if ($eligPs.Streams.Error.Count) { $err = [string]$eligPs.Streams.Error[0] } } catch { }; $r = [pscustomobject]@{ eligible = $false; why = "its check failed: $err"; task = $null } }
+    try { $eligPs.Dispose() } catch { }
+    $script:eligAsync = $null
+    $was = $elig
+    $script:elig = [pscustomobject]@{ eligible = [bool]$r.eligible; why = [string]$r.why; task = $r.task; at = (Get-Date).ToUniversalTime() }
+    if (-not $was -or $was.eligible -ne $elig.eligible -or $was.why -ne $elig.why) { Say "self-reboot: $(if ($elig.eligible) { 'eligible' } else { 'not eligible' }): $($elig.why); mode $(if ($rebootLive) { 'live' } else { 'warn only' }) (w6792)" }
+    Write-RebootState
+  }
+  if ($stuckSince -or (Get-Date) -lt $eligNext) { return }
+  if ($eligHung) { if (-not $eligHungSaid) { Say "self-reboot: the eligibility check that hung has not stopped yet; no new one starts beside it (w6792)"; $script:eligHungSaid = $true }; return }
+  $script:eligHungSaid = $false
+  $script:eligNext = (Get-Date).AddSeconds($eligEveryS)
   try {
-    $proc = Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $app -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'daemon.log') -RedirectStandardError (Join-Path $logs 'daemon.err.log')
+    $script:eligPs = [powershell]::Create().AddScript($eligCheck).AddArgument('${taskName(service)}').AddArgument($nativeSrc).AddArgument($(if ($elig) { $elig.task })).AddArgument(${SUPERVISOR_AUTOLOGON_BOOT_S}).AddArgument(${SUPERVISOR_AUTOLOGON_CONNECT_S})
+    $script:eligStarted = Get-Date
+    $script:eligAsync = $eligPs.BeginInvoke()
+  } catch { Say "self-reboot: its eligibility check could not start: $($_.Exception.Message) (w6792)" }
+}
+function Begin-Stuck($since, $why) {
+  if ($stuckSince) { return }
+  $script:stuckSince = $since
+  $script:stuckWhy = $why
+  $script:rebootSaid = $false
+  $script:skipSaid = $null
+  $script:skipNow = $null
+  Say "self-reboot: a stuck episode began at $(Iso $since) ($why); with no working daemon by $(Iso $since.AddSeconds($rebootAfterS)) this machine $(if ($rebootLive) { 'reboots' } else { 'would reboot (warn only)' }) if it may (w6792)"
+  Write-RebootState
+}
+function End-Stuck($line) {
+  Say $line
+  $script:stuckSince = $null
+  $script:skipNow = $null
+  Write-RebootState
+}
+# w6792: the reboot; its one caller is Watch-RebootStep. shutdown.exe first (/r /f: apps are closed without asking; /t 0; reason
+# "Other Failure: System Unresponsive"), which needs neither the Task Scheduler nor WMI (both hung on BEAST, w6784): its exit
+# code, or $null when it did not answer in $shutdownWaitS s. NtShutdownSystem (FFSelfReboot::Reboot) when that fails.
+function Run-Shutdown($comment) {
+  $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot 'System32\\shutdown.exe'), ('/r /f /t 0 /d u:0:5 /c "' + $comment + '"')
+  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+  $q = [Diagnostics.Process]::Start($psi)
+  if ($q.WaitForExit($shutdownWaitS * 1000)) { return $q.ExitCode }
+  try { $q.Kill() } catch { }
+  $null
+}
+function Nt-Reboot { if (-not ('FFSelfReboot' -as [type])) { return 'its helper type is not compiled' }; [FFSelfReboot]::Reboot() }
+function Reboot-Now($mins) {
+  $script:rebootAsked = Get-Date
+  $code = $null
+  try { $code = Run-Shutdown "FF Factory: the daemon was stuck $mins min and its supervisor reboots this machine (w6792)" } catch { $code = [string]$_.Exception.Message }
+  if ($code -is [int] -and $code -eq 0) { Say "self-reboot: shutdown.exe started the reboot (w6792)"; return }
+  Nt-Now "shutdown.exe $(if ($null -eq $code) { "did not answer in $shutdownWaitS s" } elseif ($code -is [int]) { "answered exit code $code" } else { "could not run: $code" })"
+}
+# Answers only when the machine did not reboot: that is said, and kept with the last reboot for the portal.
+function Nt-Now($because) {
+  Say "self-reboot: $because; rebooting through NtShutdownSystem (w6792)"
+  $script:rebootAsked = $null
+  $r = $null
+  try { $r = Nt-Reboot } catch { $r = $_.Exception.Message }
+  Say "self-reboot: this machine did not reboot: $r (w6792)"
+  if ($rebootLast) { $rebootLast | Add-Member -NotePropertyName failed -NotePropertyValue "$because, and $r" -Force }
+  Write-RebootState
+}
+# Why not to reboot now ({key, why}: logged once per key), or nothing.
+function Reboot-Skip($daemonPid) {
+  if (Test-Path -LiteralPath $noReboot) { return @{ key = 'off'; why = "$noReboot turns it off" } }
+  if (-not $elig) { return @{ key = 'unread'; why = 'whether this machine comes back by itself has not been read yet' } }
+  if (-not $elig.eligible) { return @{ key = 'not eligible'; why = "this machine would not come back by itself: $($elig.why)" } }
+  # A daemon started this recently ($started, the loop's) gets as long as a link takes before it counts as not working.
+  if ($daemonPid -and ((Get-Date) - $started).TotalSeconds -lt $youngS) { return @{ key = 'young'; why = "the daemon running now, pid $daemonPid, started $([int]((Get-Date) - $started).TotalSeconds) s ago; it gets $youngS s to link to the portal" } }
+  if ($portalHold) { return @{ key = 'portal'; why = "the daemon works but cannot reach the portal ($portalHold); a reboot would not bring the portal back" } }
+  $c = Console-Why
+  if ($c) { return @{ key = 'console'; why = $c } }
+  $idle = Idle-S
+  if ($idle -lt 0) { return @{ key = 'input'; why = "the console's last input can't be read" } }
+  if ($idle -lt $rebootIdleS) { return @{ key = 'idle'; why = "the console had keyboard or mouse input $([int]($idle / 60)) min ago; it waits for $([int]($rebootIdleS / 60)) min with none" } }
+  if ($rebootLastLive -and ((Get-Date).ToUniversalTime() - $rebootLastLive).TotalSeconds -lt $rebootEveryS) { return @{ key = 'rate'; why = "it rebooted itself at $(Iso $rebootLastLive), under $([int]($rebootEveryS / 3600)) h ago" } }
+  $null
+}
+# Every step: the eligibility check's answer; a stuck episode ended by a working daemon, or held back, or answered. Its own
+# failure is said once and never reaches w6784's loop, where a throw reads as "could not start" (w6809's review).
+function Watch-Reboot($daemonPid) {
+  try { Watch-RebootStep $daemonPid } catch { if (-not $watchFailSaid) { Say "self-reboot: its check failed: $($_.Exception.Message) (w6792)"; $script:watchFailSaid = $true } }
+}
+function Watch-RebootStep($daemonPid) {
+  Check-Eligible
+  # Still running $rebootFallbackS s after shutdown.exe said yes: the reboot never went through. Not when the daemon works again
+  # or someone used the console since (they may have called it off: shutdown /a).
+  if ($rebootAsked -and ((Get-Date) - $rebootAsked).TotalSeconds -ge $rebootFallbackS) {
+    $since = ((Get-Date) - $rebootAsked).TotalSeconds
+    $idle = Idle-S
+    $no = if (-not $stuckSince) { 'the daemon works again' } elseif ($idle -lt 0) { "the console's last input can't be read" } elseif ($idle -lt $since) { 'someone used the console since' }
+    if ($no) { $script:rebootAsked = $null; Say "self-reboot: this machine is still up $([int]($since / 60)) min after shutdown.exe started the reboot, but $no; no fallback (w6792)" }
+    else { Nt-Now "this machine is still up $([int]($since / 60)) min after shutdown.exe started the reboot" }
+  }
+  if (-not $stuckSince) { return }
+  $mins = [int](((Get-Date).ToUniversalTime() - $stuckSince).TotalMinutes)
+  $script:portalHold = $null
+  if ($daemonPid) {
+    try {
+      $a = Get-Content -LiteralPath $aliveFile -Raw -ErrorAction Stop | ConvertFrom-Json
+      # Written since the stuck state began: with supervisor-warn-only a stuck daemon keeps its pid, and its last heartbeat,
+      # from before it said it ends, is still under ${DAEMON_ALIVE_FRESH_S} s old (w6809's review).
+      $wrote = (Get-Item -LiteralPath $aliveFile).LastWriteTimeUtc
+      $age = ((Get-Date).ToUniversalTime() - $wrote).TotalSeconds
+      if ([int]$a.pid -eq $daemonPid -and $age -le ${DAEMON_ALIVE_FRESH_S} -and $wrote -gt $stuckSince) {
+        if ($a.linked -eq $true) { End-Stuck "self-reboot: the daemon, pid $daemonPid, works (linked to the portal) $mins min after the stuck state began: the episode is over, no reboot (w6792)"; return }
+        # w6809's review: one that cannot reach the portal at all works, and a reboot would not bring the portal back; one whose
+        # link opened and was never welcomed holds it no longer than $portalHoldS s after its last failed try.
+        $u = $a.portalUnreachable
+        if ($u -and $u.at -and ((Get-Date).ToUniversalTime() - (To-Utc $u.at)).TotalSeconds -le $portalHoldS) { $script:portalHold = [string]$u.why }
+      }
+    } catch { }
+  }
+  if ($rebootSaid -or ((Get-Date).ToUniversalTime() - $stuckSince).TotalSeconds -lt $rebootAfterS) { return }
+  $skip = Reboot-Skip $daemonPid
+  if ($skip) {
+    if ($skip.key -ne $skipSaid) { Say "self-reboot: stuck $mins min, no reboot: $($skip.why) (w6792)"; $script:skipSaid = $skip.key; $script:skipNow = [pscustomobject]@{ at = Iso (Get-Date).ToUniversalTime(); why = $skip.why }; Write-RebootState }
+    return
+  }
+  $script:rebootSaid = $true
+  $script:skipNow = $null
+  $why = "the daemon was stuck $mins min ($stuckWhy) and this supervisor's own recovery brought back no working daemon"
+  $now = (Get-Date).ToUniversalTime()
+  $script:rebootLast = [pscustomobject]@{ at = Iso $now; mode = $(if ($rebootLive) { 'live' } else { 'warn' }); why = $why; stuckSince = Iso $stuckSince }
+  if (-not $rebootLive) { Say "self-reboot: would reboot now (warn only), reason: $why (w6792)"; Write-RebootState; return }
+  # Written before the reboot: the next daemon tells the portal when and why, and the rate guard holds if it fails.
+  $script:rebootLastLive = $now
+  Say "self-reboot: rebooting now, reason: $why (w6792)"
+  Write-RebootState
+  Reboot-Now $mins
+}
+Check-Eligible
+while ($true) {
+  $stopWhy = Take-Stop
+  if ($stopWhy) { End-ForStop $stopWhy $null }
+  $out = Rotate-Out 'daemon'
+  $err = Rotate-Out 'daemon.err'
+  if ($out -ne 'daemon.log') { Say "daemon.log is still held (abandoned daemon pid(s) $($abandoned -join ', ')); this daemon writes $out and $err (w6784)" }
+  $started = Get-Date
+  $asked = $false
+  Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+  try {
+    $proc = Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $app -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs $out) -RedirectStandardError (Join-Path $logs $err)
     $null = $proc.Handle
-    "$(Get-Date -Format s) started the daemon, pid $($proc.Id)" | Out-File $log -Append -Encoding utf8
-    $proc.WaitForExit()
-    # 75 (machine/daemon.ts DAEMON_YIELD_EXIT): a newer daemon of this machine took over, so this supervisor ends too (w1918).
-    if ($proc.ExitCode -eq 75) { "$(Get-Date -Format s) the daemon ended for a newer one of this machine; this supervisor ends" | Out-File $log -Append -Encoding utf8; break }
-    $why = "exited with code $($proc.ExitCode)"
+    Say "started the daemon, pid $($proc.Id)"
+    Beat $proc.Id
+    # w6784: wait in steps. A restart asked over ssh ends this daemon; one that said it ends and is still there after
+    # $stuckAfter s is ended once more and, if still there, left behind and a fresh one started (warn-only file: only logged).
+    $stuckSaid = $false
+    $left = $false
+    while (-not $proc.WaitForExit($waitStepMs)) {
+      $stopWhy = Take-Stop
+      if ($stopWhy) { End-ForStop $stopWhy $proc }
+      Beat $proc.Id
+      Watch-Reboot $proc.Id
+      $ask = Take-Request
+      if ($ask) {
+        Say "a restart was asked ($ask): ending the daemon, pid $($proc.Id) (w6784)"
+        $asked = $true
+        if (End-Daemon $proc) { break }
+        Begin-Stuck ((Get-Date).ToUniversalTime().AddSeconds(-15)) "pid $($proc.Id) did not end when a restart was asked ($ask)"
+        if (Test-Path -LiteralPath $warnOnly) { Say "the daemon, pid $($proc.Id), is still there 15 s after it was ended; $warnOnly says warn only, so this supervisor goes on waiting for it"; continue }
+        $left = $true
+        Say "the daemon, pid $($proc.Id), is still there 15 s after it was ended: it is stuck mid-exit; left behind, a fresh one starts beside it (w6784)"
+        break
+      }
+      if ($stuckSaid -or -not (Test-Path -LiteralPath $marker)) { continue }
+      try {
+        $m = Get-Content -LiteralPath $marker -Raw -ErrorAction Stop | ConvertFrom-Json
+        $for = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $marker).LastWriteTimeUtc).TotalSeconds
+        if ([int]$m.pid -ne $proc.Id -or $for -lt $stuckAfter) { continue }
+      } catch { continue }
+      $stuckSaid = $true
+      $stuckFrom = (Get-Date).ToUniversalTime().AddSeconds(-$for)
+      $stuckAs = "pid $($proc.Id) said it ends ($($m.why)) and did not exit"
+      if (Test-Path -LiteralPath $warnOnly) {
+        Begin-Stuck $stuckFrom $stuckAs
+        Say "the daemon, pid $($proc.Id), said it ends ($($m.why)) $([int]$for) s ago and has still not exited: it is stuck mid-exit; $warnOnly says warn only, so this supervisor goes on waiting for it (w6784)"
+        continue
+      }
+      Say "the daemon, pid $($proc.Id), said it ends ($($m.why)) $([int]$for) s ago and has still not exited: ending it again (w6784)"
+      if (End-Daemon $proc) { break }
+      Begin-Stuck $stuckFrom $stuckAs
+      $left = $true
+      Say "the daemon, pid $($proc.Id), is still there: it is stuck mid-exit; left behind, a fresh one starts beside it (w6784)"
+      break
+    }
+    if ($left) {
+      $abandoned.Add($proc.Id)
+      $why = "was left behind stuck mid-exit"
+    } else {
+      if ($stuckSaid) { Say "the daemon, pid $($proc.Id), has exited after all" }
+      # 75 (machine/daemon.ts DAEMON_YIELD_EXIT): a newer daemon of this machine took over, so this supervisor ends too (w1918).
+      if ($proc.ExitCode -eq 75 -and -not $asked) { Say "the daemon ended for a newer one of this machine; this supervisor ends"; break }
+      $why = "exited with code $($proc.ExitCode)"
+    }
   } catch {
     $why = "could not start: $($_.Exception.Message)"
   }
-  if (((Get-Date) - $started).TotalMinutes -gt 5) { $delay = 10 } else { $delay = [Math]::Min($delay * 2, 300) }
-  "$(Get-Date -Format s) the daemon $why; starting it again in $delay s" | Out-File $log -Append -Encoding utf8
-  Start-Sleep $delay
+  if (((Get-Date) - $started).TotalMinutes -gt 5) { $delay = 10 } elseif (-not $left -and -not $asked) { $delay = [Math]::Min($delay * 2, 300) }
+  # An asked restart starts at once and a left-behind daemon's successor after $leftWaitS, but neither resets the back-off:
+  # $delay = 0 doubled stays 0, and the supervisor restarted a daemon an update's Stop-FFDaemon had just ended, at once, so
+  # the update could not move app aside (w6784's Worker update CI, 2026-11-28).
+  $wait = $delay
+  if ($asked) { $wait = 0 } elseif ($left) { $wait = $leftWaitS }
+  Say "the daemon $why; starting it again in $wait s"
+  # The back-off is in steps too: the state stays fresh, and a restart asked meanwhile starts it at once.
+  $until = (Get-Date).AddSeconds($wait)
+  while ((Get-Date) -lt $until) {
+    $stopWhy = Take-Stop
+    if ($stopWhy) { End-ForStop $stopWhy $null }
+    Beat $null
+    Watch-Reboot $null
+    $ask = Take-Request
+    if ($ask) { Say "a restart was asked ($ask): starting the daemon now (w6784)"; break }
+    Start-Sleep -Milliseconds ([Math]::Max(1, [Math]::Min($waitStepMs, ($until - (Get-Date)).TotalMilliseconds)))
+  }
 }
 `;
 }
@@ -583,8 +1283,8 @@ if (-not $t) { 'job=none' } elseif ($t.State -eq 'Running') { 'job=running' } el
 
 /**
  * Put the code that ran before back (w1596, scripts/worker/linkJob.ts): stop the daemon (its agent hosts run on), app ->
- * app.failed, app.old -> app, start it. Only folders in the daemon's own folder move; an earlier app.failed is removed
- * first. Prints `started=True|False`.
+ * app.failed, app.old -> app, and the supervisor it ran with back (run-daemon.ps1.old, w6603), start it. Only files in
+ * the daemon's own folder move; an earlier app.failed is removed first. Prints `started=True|False`.
  */
 export function rollbackScript(appDir: string, service?: WinService): string {
   return `${head({ appDir, service })}
@@ -599,6 +1299,14 @@ function Move-Retry($from, $to) {
 if (Test-Path -LiteralPath $failed) { Remove-Item -LiteralPath $failed -Recurse -Force }
 if (Test-Path -LiteralPath $app) { Move-Retry $app $failed }
 Move-Retry $old $app
+# The supervisor the old code ran with (w6603, installScript keeps it): its node with it. The one that failed is kept as
+# run-daemon.ps1.failed. An install from before w6603 kept none: the supervisor there stays.
+$sup = Join-Path $F 'run-daemon.ps1'
+if (Test-Path -LiteralPath ($sup + '.old')) {
+  if (Test-Path -LiteralPath $sup) { Move-Item -LiteralPath $sup -Destination ($sup + '.failed') -Force }
+  Move-Item -LiteralPath ($sup + '.old') -Destination $sup -Force
+  'supervisor=restored'
+}
 if (Test-FFLoggedOn) { Start-FFDaemon; 'started=True' } else { 'started=False' }
 `;
 }
@@ -626,6 +1334,10 @@ if (Test-Path -LiteralPath $old) {
   try { Remove-Item -LiteralPath $old -Recurse -Force } catch { Move-Retry $old ($old + '-' + (Get-Date -Format yyyyMMddHHmmss)) }
 }
 if (Test-Path -LiteralPath $app) { Move-Retry $app $old }
+# The supervisor the code in app.old ran with goes beside it as run-daemon.ps1.old (w6603), in the same step: a rollback
+# puts both back, so the old code runs on the node it ran on before. With no supervisor there, none is kept.
+$sup = Join-Path $F 'run-daemon.ps1'
+if (Test-Path -LiteralPath $sup) { Copy-Item -LiteralPath $sup -Destination ($sup + '.old') -Force } elseif (Test-Path -LiteralPath ($sup + '.old')) { Remove-Item -LiteralPath ($sup + '.old') -Force }
 Move-Retry $new $app
 New-Item -ItemType Directory -Force (Join-Path $F 'agents'), (Join-Path $F 'logs') | Out-Null
 function Write-B64($name, $data) { [IO.File]::WriteAllBytes((Join-Path $F $name), [Convert]::FromBase64String($data)) }
@@ -659,16 +1371,96 @@ export function stopScript(agents: boolean, appDir?: string, service?: WinServic
  * hosts running for the new daemon (w605). Prints `stopped=<n>` and/or `started=True|False`.
  */
 export function controlScript(action: 'start' | 'stop' | 'restart', appDir?: string, service?: WinService): string {
+  if (action === 'stop') return `${head({ appDir, service })}\n'stopped=' + (Stop-FFDaemon -Agents)\nif ($script:FFStuck.Count) { 'stuck=' + ($script:FFStuck -join ',') }\n`;
   return `${head({ appDir, service })}
-${action === 'stop' ? "'stopped=' + (Stop-FFDaemon -Agents)" : action === 'restart' ? "'stopped=' + (Stop-FFDaemon)" : ''}
-${action !== 'stop' ? "if (Test-FFLoggedOn) { Start-FFDaemon; 'started=True' } else { 'started=False' }" : ''}
+${askSupervisor(action)}
+if (-not $viaSupervisor) {
+${action === 'restart' ? "  'stopped=' + (Stop-FFDaemon)\n  if ($script:FFStuck.Count) { 'stuck=' + ($script:FFStuck -join ',') }" : startState(taskName(service))}
+  if (Test-FFLoggedOn) { Start-FFDaemon; 'started=True' } else { 'started=False' }
+}
 `;
 }
+
+/**
+ * w6784: a start or restart asks the daemon's live supervisor first, by a file it reads every 5 s step (supervisorScript):
+ * no Task Scheduler and no WMI, both hung on BEAST on 2026-11-28 (Get-ScheduledTask, schtasks and the task's start all
+ * hung), and the supervisor already runs in the user's interactive session, which Unity needs. A supervisor is live when
+ * its state file is under SUPERVISOR_FRESH_S old and its pid runs. A restart asks it always; a start asks it only while it
+ * has no daemon (it skips the rest of its back-off), and else says which daemon it has. Prints `supervisor=<pid>
+ * daemonPid=<pid|none>`, then `restartedBy=supervisor daemonPid=<new pid>` or `supervisorAnswered=False`; sets
+ * $viaSupervisor when it answered, so the task route is skipped.
+ */
+const askSupervisor = (action: 'start' | 'restart') => `$ErrorActionPreference = 'Continue'
+$viaSupervisor = $false
+$sj = Join-Path $F 'logs\\${SUPERVISOR_STATE}'
+$req = Join-Path $F 'logs\\${SUPERVISOR_REQUEST}'
+$live = $null
+# Up to 5 tries 100 ms apart: the supervisor swaps the file in every few seconds, and a read in the swap finds none or finds it
+# busy (w6792); taken as no supervisor, a restart went the Task Scheduler route (w6784's ssh restart test on CI).
+# Its age is the "at" the supervisor wrote in it, never the file's time: Get-Item in the swap answers a LastWriteTimeUtc of
+# 1601 (no file), 426 years old, and that read as a stale supervisor ended the tries at once (w7797: 21 of 23 failed asks in a
+# race measured on LothDesktop, and CI run 46979647356's start went the Task Scheduler route).
+for ($try = 0; $try -lt 5 -and -not $live; $try++) {
+  if ($try) { Start-Sleep -Milliseconds 100 }
+  try {
+    $s0 = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json
+    $at = $s0.at
+    if ($at -isnot [DateTime]) { $at = [DateTime]::Parse([string]$at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+    $age = ((Get-Date).ToUniversalTime() - $at.ToUniversalTime()).TotalSeconds
+    if ($age -lt ${SUPERVISOR_FRESH_S} -and (Get-Process -Id ([int]$s0.pid) -ErrorAction SilentlyContinue)) { $live = $s0 } else { break }
+  } catch { }
+}
+if ($live) {
+  $old = [string]$live.daemonPid
+  'supervisor=' + $live.pid + ' daemonPid=' + $(if ($old) { $old } else { 'none' })
+  if (${action === 'restart' ? '$true' : '-not $old'}) {
+    [pscustomobject]@{ why = 'machine_daemon ${action} over ssh'; at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $req -Encoding utf8
+    $until = (Get-Date).AddSeconds(${SUPERVISOR_ANSWER_S})
+    while ((Get-Date) -lt $until -and -not $viaSupervisor) {
+      Start-Sleep -Milliseconds 500
+      try {
+        $s1 = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($s1.daemonPid -and [string]$s1.daemonPid -ne $old -and -not (Test-Path -LiteralPath $req)) { 'restartedBy=supervisor daemonPid=' + $s1.daemonPid; $viaSupervisor = $true }
+      } catch { }
+    }
+    if (-not $viaSupervisor) { Remove-Item -LiteralPath $req -Force -ErrorAction SilentlyContinue; 'supervisorAnswered=False' }
+  } else { $viaSupervisor = $true }
+}
+$ErrorActionPreference = 'Stop'`;
+
+/**
+ * w6784: before a start, the task's state and the supervisor's last daemon. Start-ScheduledTask on a task that is already
+ * running does nothing (one instance), and BEAST's start at 2026-11-28 08:20Z answered "started" while its supervisor sat on a
+ * daemon stuck mid-exit. Get-ScheduledTask is a CIM cmdlet, and WMI hung there (w6785's review), so it runs in a child
+ * given TASK_STATE_WAIT_MS (Invoke-FFBounded: no answer is an empty state); Get-Process reads no WMI.
+ */
+const startState = (task: string) => `$ErrorActionPreference = 'Continue'
+'state=' + (Invoke-FFBounded "(Get-ScheduledTask -TaskName '${task}' -ErrorAction SilentlyContinue).State" ${TASK_STATE_WAIT_MS}) + ''
+$sup = Join-Path $F 'logs\\supervisor.log'
+if (Test-Path -LiteralPath $sup) {
+  $last = Get-Content -LiteralPath $sup -Tail 200 -ErrorAction SilentlyContinue | Select-String 'started the daemon, pid (\\d+)' | Select-Object -Last 1
+  if ($last) { $dp = [int]$last.Matches[0].Groups[1].Value; 'daemonPid=' + $dp + ' alive=' + [bool](Get-Process -Id $dp -ErrorAction SilentlyContinue) }
+}
+$ErrorActionPreference = 'Stop'`;
 
 /** Stop the daemon and its agents and delete its task; its files stay in its folder. */
 export function uninstallScript(appDir?: string, service?: WinService): string {
   return `${head({ appDir, service })}
 $null = Stop-FFDaemon -Agents
 Unregister-ScheduledTask -TaskName '${taskName(service)}' -Confirm:$false -ErrorAction SilentlyContinue
+`;
+}
+
+/**
+ * w6806: the machine's UTC time (`now=<iso>`), then the last `lines` lines of the daemon's current output file: daemon.log,
+ * or daemon.held<N>.log while a daemon stuck mid-exit still holds the one before (w6784), whichever was written last. Read
+ * only; the offline backstop's "is it still starting" look.
+ */
+export function daemonLogTailScript(appDir?: string, lines = 400): string {
+  return `$ErrorActionPreference = 'Continue'
+$F = ${appDirExpr(appDir)}
+'now=' + [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+$log = Get-ChildItem -LiteralPath (Join-Path $F 'logs') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^daemon(\\.held\\d+)?\\.log$' } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+if ($log) { Get-Content -LiteralPath $log.FullName -Tail ${lines} -ErrorAction SilentlyContinue }
 `;
 }

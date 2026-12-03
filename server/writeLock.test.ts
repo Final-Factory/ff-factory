@@ -22,8 +22,9 @@ test('a locked worker writes only the root folders workers write, and the few me
     '--rw', '/home/u/.ff-factory/unity-slots',
     '--sock', path.join('/run/user/1000', 'cc-socks'),
     '--deny-unix', path.join('/run/user/1000', 'bus'), '--deny-unix', path.join('/run/user/1000', 'systemd'),
+    '--deny-unix', '/run/ffw-readlog',
     '--rw', path.join('/home/u', '.config', 'unity3d'), '--rw', path.join('/home/u', '.local', 'share', 'unity3d'),
-    '--create', '/tmp', '--rw', path.join('/tmp', '.dotnet'),
+    '--create', '/tmp', '--rw-nofollow', path.join('/tmp', '.dotnet'),
   ]);
   assert.ok(!a.includes('--rw-children'), 'no blanket grant of the root');
   for (const c of ['daemon', 'secrets', 'instances', 'demos', 'ben-factory', 'ffu-runners']) assert.ok(!a.includes(path.join(root, c)), c);
@@ -93,7 +94,7 @@ test('w5546: readLockArgs closes the daemon folder, secrets and root.json, and g
   const root = path.resolve('/r');
   const a = readLockArgs({ root, read: [path.join(root, 'daemon/gh-app/sessions/s1')] });
   const of = (flag: string) => a.flatMap((x, i) => (a[i - 1] === flag ? [x] : []));
-  assert.deepEqual(of('--no-read'), [path.join(root, 'daemon'), path.join(root, 'secrets'), path.join(root, 'root.json'), path.join(root, 'steam')], 'steam: w5639');
+  assert.deepEqual(of('--no-read'), [path.join(root, 'daemon'), path.join(root, 'secrets'), path.join(root, 'root.json'), path.join(root, 'steam'), path.join(root, 'tmp-daemon')], 'steam: w5639; tmp-daemon: w6000');
   const back = of('--read');
   for (const x of ['logs', 'src', 'app', 'gh-app/bin', 'unity-mcp', 'sandboxes.json', 'gh-app/sessions/s1']) assert.ok(back.includes(path.join(root, 'daemon', x)), x);
   for (const x of back) assert.ok(!/tokens\.json|daemon\.json|hosts|root(-backup)?\.json|secrets/.test(x), `never given back: ${x}`);
@@ -151,6 +152,35 @@ test("ff-landlock.py's create-only /tmp: new files, locks and sockets, never a w
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.trim().split('\n'), ['write refused', 'append refused', 'truncate refused', 'mkdir refused', 'symlink refused', 'lock ok', 'socket ok', 'dotnet ok']);
     assert.equal(fs.readFileSync(path.join(tmp, 'owners'), 'utf8'), 'mine\n', "the person's file is unchanged");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// w6437: /tmp is everyone's, so a process outside the fence may make /tmp/.dotnet a symlink before the runtime does. The
+// rule is --rw-nofollow: a symlink there carries no write to where it leads (a plain --rw would follow it).
+test('ff-landlock.py: a /tmp/.dotnet that is a symlink grants no write where it leads (w6437)', { skip: !landlock && 'needs Linux with Landlock' }, () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w6437-'));
+  try {
+    const tmp = path.join(base, 'systmp');
+    const outside = path.join(base, 'outside');
+    fs.mkdirSync(path.join(base, 'root'), { recursive: true });
+    fs.mkdirSync(tmp);
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(tmp, '.dotnet'));
+    makeDotnetShm(path.join(tmp, '.dotnet'));
+    assert.ok(!fs.existsSync(path.join(outside, 'shm')), 'makeDotnetShm leaves a link alone');
+    const args = writeLockArgs({ root: path.join(base, 'root'), home: path.join(base, 'home'), tmp });
+    assert.ok(args.includes('--rw-nofollow'), JSON.stringify(args));
+    const script = [
+      'try() { if eval "$2" 2>/dev/null; then echo "$1 ok"; else echo "$1 refused"; fi; }',
+      `try via-link "touch ${tmp}/.dotnet/x"`,
+      `try outside "touch ${outside}/y"`,
+    ].join('\n');
+    const r = spawnSync('python3', [FF_LANDLOCK, ...args, '--', 'bash', '-c', script], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trim().split('\n'), ['via-link refused', 'outside refused']);
+    assert.deepEqual(fs.readdirSync(outside), []);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
@@ -238,4 +268,26 @@ test('w5559: readLockArgs closes a Claude login file given with the secrets', ()
   const login = '/home/x/.claude/.credentials.json';
   const a = readLockArgs({ root: '/home/x/ffw', noRead: [login] });
   assert.ok(a.join(' ').includes(`--no-read ${login}`), a.join(' '));
+});
+
+test('w6358 (review of w5631): makeDotnetShm makes both folders 1777 and never chmods through a link a worker put there', { skip: process.platform !== 'linux' && 'needs Linux: it makes shm through /proc/self/fd' }, () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w6358-'));
+  const own = path.join(base, 'own');
+  fs.mkdirSync(own, { mode: 0o700 });
+  const dotnet = path.join(base, '.dotnet');
+  makeDotnetShm(dotnet);
+  assert.equal(fs.statSync(dotnet).mode & 0o7777, 0o1777);
+  assert.equal(fs.statSync(path.join(dotnet, 'shm')).mode & 0o7777, 0o1777);
+  // shm a link to the person's folder: left alone
+  fs.rmSync(path.join(dotnet, 'shm'), { recursive: true });
+  fs.symlinkSync(own, path.join(dotnet, 'shm'));
+  makeDotnetShm(dotnet);
+  assert.equal(fs.statSync(own).mode & 0o7777, 0o700);
+  // .dotnet itself a link: nothing made or chmodded through it
+  const linked = path.join(base, 'linked');
+  fs.symlinkSync(own, linked);
+  makeDotnetShm(linked);
+  assert.equal(fs.statSync(own).mode & 0o7777, 0o700);
+  assert.ok(!fs.existsSync(path.join(own, 'shm')));
+  fs.rmSync(base, { recursive: true, force: true });
 });

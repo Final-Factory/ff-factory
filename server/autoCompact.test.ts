@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SessionManager, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
-import { AUTO_COMPACT_DEFAULTS, AutoCompactor, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, quietWaitMs } from './autoCompact.ts';
+import { COMPACT_FOCUS_CHARS, SessionManager, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
+import { AUTO_COMPACT_DEFAULTS, AutoCompactor, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
@@ -29,7 +29,11 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, orchestra
   const cfg = { dataDir: dir, limits: { maxSessions: 6 }, orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false, compactIdleSeconds: 0, ...orchestrator } } as unknown as Config;
   const sessions = new SessionManager(cfg, store);
   const auto = new AutoCompactor(sessions, cfg, { settleMs, retryDelaysMs: RETRIES });
+  // w6191: what a test makes beside these (a second compactor, the next portal's manager) stops before the folder goes. In
+  // a hook of the test's own it ran after this one, so a compaction retry it armed restarted a session into the removed folder.
+  const stopFirst: (() => void)[] = [];
   t.after(async () => {
+    for (const stop of stopFirst) stop();
     auto.stop();
     sessions.stopAll();
     await new Promise((r) => setTimeout(r, 50));
@@ -48,7 +52,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, orchestra
   const make = (role: 'personal' | 'dispatcher' = 'personal') =>
     sessions.create({ kind: 'orchestrator', title: role === 'personal' ? 'lothsahn' : 'Dispatcher', permissionMode: 'default', options: () => ({ model: 'opus' }), orchestratorRole: role, ...(role === 'personal' ? { requestedBy: LOTHSAHN } : {}) });
   const say = (id: string, text: string) => sessions.send(id, text, 'human', undefined, { requestedBy: LOTHSAHN });
-  return { dir, store, sessions, auto, compactions, ends, make, say, cfg };
+  return { dir, store, sessions, auto, compactions, ends, make, say, cfg, stopFirst: (stop: () => void) => void stopFirst.push(stop) };
 }
 
 /** w1749: the retries' waits here, ms (the portal's are 10 s to 5 min). */
@@ -147,7 +151,7 @@ test('past the threshold, an orchestrator compacts by itself after its turn: one
   say(o.info.id, 'a long one #ctx 60000');
   await until(() => compacted(store, o.info.id).length === 1 && o.info.status === 'idle' && !!o.info.lastCompaction, 'the automatic compaction');
   assert.equal(compactions.length, 1);
-  assert.equal(compactions[0].focus, PERSONAL_FOCUS, "a person's orchestrator keeps its open requests, questions, decisions and ids");
+  assert.equal(compactions[0].focus, withToolNames(PERSONAL_FOCUS, false), "a person's orchestrator keeps its open requests, questions, decisions and ids");
   assert.deepEqual(compactions[0].auto, { trigger: 'tokens', reason: 'the context passed 50,000 tokens' });
   // One line in the chat, when it is done; nothing when it starts.
   assert.deepEqual(systemLines(store, o.info.id).filter((l) => /ompact/.test(l)), ['Compacted: 60,000 → 18,000 tokens (automatically: the context passed 50,000 tokens), in 2 s.']);
@@ -170,7 +174,7 @@ test('the dispatcher gets the same, with its own focus', async (t) => {
   const d = make('dispatcher');
   say(d.info.id, '[intake] five reports #ctx 70000');
   await until(() => compacted(store, d.info.id).length === 1, 'the compaction');
-  assert.equal(compactions[0].focus, DISPATCHER_FOCUS);
+  assert.equal(compactions[0].focus, withToolNames(DISPATCHER_FOCUS, false));
 });
 
 test('a costly turn compacts it once the context is 100k or more', async (t) => {
@@ -229,7 +233,7 @@ test('compact_conversation: the orchestrator asks for it; it runs after the turn
   assert.match(auto.request(o.info.id, 'keep the w530 numbers'), /compacted once this turn ends \(its context is 25,000 tokens now\)/);
   say(o.info.id, 'wrap up');
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction');
-  assert.deepEqual(compactions[0], { focus: 'keep the w530 numbers', auto: { trigger: 'self', reason: 'the orchestrator asked for it' } });
+  assert.deepEqual(compactions[0], { focus: withToolNames('keep the w530 numbers', false), auto: { trigger: 'self', reason: 'the orchestrator asked for it' } });
   assert.match(compacted(store, o.info.id)[0], /\(automatically: the orchestrator asked for it\)/);
   await until(() => o.info.lastCompaction?.trigger === 'self', 'the record');
   assert.throws(() => auto.request(o.info.id), /compacted 0 turn\(s\) ago \(30,000 → 18,000 tokens\)/);
@@ -308,7 +312,8 @@ test('w1538: above the soft threshold, after the quiet wait with no message, it 
   assert.match(auto.check(o.info.id), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction after the quiet wait');
   assert.equal(compactions.length, 1);
-  assert.deepEqual(compactions[0].auto, { trigger: 'tokens', reason: 'the context passed 50,000 tokens' });
+  assert.equal(compactions[0].auto?.trigger, 'tokens');
+  assert.match(compactions[0].auto!.reason, /^the conversation was idle past .* soft limit of 50,000 tokens \(60,000 tokens now; the hard limit is 100,000\)/);
   assert.ok(compactedAt[0] - turnEnds[0] >= 390, `it waited the quiet spell (${compactedAt[0] - turnEnds[0]} ms)`);
 });
 
@@ -338,7 +343,8 @@ test('w1538: at the hard threshold it compacts at the turn end, however busy the
   say(o.info.id, 'bigger #ctx 120000');
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction at the turn end');
   assert.equal(compactions.length, 1);
-  assert.deepEqual(compactions[0].auto, { trigger: 'tokens', reason: 'the context passed 50,000 tokens' });
+  assert.equal(compactions[0].auto?.trigger, 'tokens');
+  assert.match(compactions[0].auto!.reason, /^the context reached the hard limit of 100,000 tokens \(120,000 tokens now/);
   assert.ok(compactedAt[0] - turnEnds[1] < 2000, `at the turn end (${compactedAt[0] - turnEnds[1]} ms), not after a minute`);
 });
 
@@ -354,16 +360,16 @@ test('w1538: below the soft threshold, quiet changes nothing', async (t) => {
 });
 
 test('w1538: the quiet clock survives a portal restart: a new compactor reads the saved end of the last turn', async (t) => {
-  const { sessions, cfg, compactions, make, say } = quietSetup(t, 60);
+  const { sessions, cfg, compactions, make, say, stopFirst } = quietSetup(t, 60);
   const o = make();
   say(o.info.id, 'big #ctx 60000');
   await until(() => o.info.status === 'idle' && !!o.info.lastResultAt, 'the turn');
   const ended = Date.parse(o.info.lastResultAt!);
   const after = new AutoCompactor(sessions, cfg, { settleMs: 20 });
-  t.after(() => after.stop());
+  stopFirst(() => after.stop());
   assert.match(after.check(o.info.id, ended + 30_000), /^not yet: .*\(30 s more\)/, 'it knows nothing of the turn but its saved end');
   assert.equal(compactions.length, 0);
-  assert.match(after.check(o.info.id, ended + 60_000), /^compacting: the context passed 50,000 tokens/);
+  assert.match(after.check(o.info.id, ended + 60_000), /^compacting: the conversation was idle past .* soft limit of 50,000 tokens/);
 });
 
 test('w1538: a message that arrives while a quiet-wait compaction runs waits behind it and is answered after it', async (t) => {
@@ -442,7 +448,7 @@ test('w1749: closed partway through, the compaction is retried; the messages sen
 });
 
 test('w1749: a portal restart during the compaction: the next portal runs it again, then delivers what waited', async (t) => {
-  const { dir, store, sessions, auto, cfg, make, say } = setup(t);
+  const { dir, store, sessions, auto, cfg, make, say, stopFirst } = setup(t);
   const o = make();
   const compact = sessions.compact.bind(sessions);
   sessions.compact = (...args) => {
@@ -467,7 +473,7 @@ test('w1749: a portal restart during the compaction: the next portal runs it aga
   assert.deepEqual(cutOff, [], 'a compaction is no turn of a person\'s to resume');
   assert.equal(restored.queued().length, 1, 'the timer waits in the saved send queue');
   const next = new AutoCompactor(restored, cfg, { settleMs: 20, retryDelaysMs: RETRIES });
-  t.after(() => {
+  stopFirst(() => {
     next.stop();
     restored.stopAll();
   });
@@ -483,7 +489,7 @@ test('w1749: a portal restart during the compaction: the next portal runs it aga
 });
 
 test('w1749: a portal killed mid-compaction (no clean stop): the next portal says so and compacts it', async (t) => {
-  const { dir, cfg } = setup(t);
+  const { dir, cfg, stopFirst } = setup(t);
   const seed = new Store(dir);
   const base = { title: 'lothsahn', permissionMode: 'default' as const, createdAt: 'x', lastActivityAt: 'x', turns: 5, costUsd: 0, pendingPermissions: [], requestedBy: LOTHSAHN, orchestratorRole: 'personal' as const };
   seed.putSession({ ...base, id: 'o1', kind: 'orchestrator', sdkSessionId: 'fake-killed', contextTokens: 60_000, status: 'running', statusDetail: 'compacting the conversation', compactOwed: { trigger: 'tokens', reason: 'the context passed 50,000 tokens', since: new Date().toISOString(), attempts: 1, lastAttemptAt: new Date().toISOString() } });
@@ -493,7 +499,7 @@ test('w1749: a portal killed mid-compaction (no clean stop): the next portal say
   assert.deepEqual(restored.restore(() => () => ({ model: 'opus' })), []);
   assert.match(again.readTranscript('o1').map((e) => ('text' in e ? e.text : '')).at(-1)!, /restarted while this conversation was being compacted; FF Factory compacts it again now/);
   const next = new AutoCompactor(restored, cfg, { settleMs: 20, retryDelaysMs: RETRIES });
-  t.after(() => {
+  stopFirst(() => {
     next.stop();
     restored.stopAll();
   });
@@ -506,4 +512,50 @@ test('w1749: a portal killed mid-compaction (no clean stop): the next portal say
   assert.ok(index(again, 'o1', (l) => l.startsWith('Compacted: ')) < index(again, 'o1', (l) => l === 'Echo: are you there?'));
   assert.equal(r.info.compactOwed, undefined);
   again.flush();
+});
+
+test('w6191: a stopped compactor arms no retry when the sessions stop after it, so it restarts none of them', async (t) => {
+  const { sessions, auto, make, say } = setup(t);
+  const o = make();
+  const compact = sessions.compact.bind(sessions);
+  sessions.compact = (...args) => {
+    const note = compact(...args);
+    // The order teardowns took: the compactor first, then the sessions, which fails the compaction it started.
+    auto.stop();
+    sessions.stopAll();
+    return note;
+  };
+  say(o.info.id, 'big #ctx 60000');
+  await until(() => o.info.compactOwed?.lastError === 'the session was stopped', 'the attempt cut off');
+  await sleep(RETRIES[0] * 5);
+  assert.equal(o.info.status, 'stopped', 'no retry started it again');
+  assert.equal(o.info.compactOwed?.attempts, 1);
+});
+
+test('w7018: every automatic focus asks the summary for the full tool names, and never makes a focus too long', () => {
+  for (const [f, worker] of [[PERSONAL_FOCUS, false], [DISPATCHER_FOCUS, false]] as const) {
+    assert.doesNotMatch(f, /(?<!mcp__sandboxes__)\blist_work\b/, 'a focus names list_work by its callable name');
+    const out = withToolNames(f, worker);
+    assert.match(out, /mcp__sandboxes__list_work, never a bare list_work/);
+    assert.match(out, /built-in tools \(Read, Grep, Glob, Bash, Edit, Write, ToolSearch\) take no prefix/);
+    assert.ok(out.length <= COMPACT_FOCUS_CHARS, `${out.length} characters`);
+  }
+  assert.match(withToolNames('keep w1', true), /mcp__machine__read_work, never a bare read_work/);
+  assert.equal(withToolNames(withToolNames('keep w1', false), false), withToolNames('keep w1', false), 'added once');
+  const long = 'x'.repeat(COMPACT_FOCUS_CHARS - 10);
+  assert.equal(withToolNames(long, false), long, 'a focus near the limit goes as it is');
+});
+
+test('firedReason: names the hard limit while active, the soft limit when idle, with the token count', () => {
+  const s = { atTokens: 80_000, atTurnUsd: 1, idleSeconds: 120, hardAtTokens: 150_000 };
+  const due = compactionDue(info({ contextTokens: 155_000 }), s)!;
+  assert.match(due.reason, /passed 80,000/);
+  const hard = firedReason(due, 155_000, s);
+  assert.match(hard, /hard limit of 150,000 tokens \(155,000 tokens now/);
+  assert.match(hard, /soft limit of 80,000 was passed too/);
+  const soft = firedReason(due, 95_000, s);
+  assert.match(soft, /idle past 120 s.*soft limit of 80,000 tokens \(95,000 tokens now.*hard limit is 150,000/);
+  assert.doesNotMatch(soft, /reached the hard/);
+  assert.equal(firedReason({ trigger: 'cost', reason: 'x' }, 155_000, s), 'x');
+  assert.equal(firedReason(due, 155_000, { ...s, idleSeconds: 0 }), due.reason, 'no quiet wait: unchanged');
 });

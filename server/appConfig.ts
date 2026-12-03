@@ -1,14 +1,17 @@
+import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
+import { checkoutPinConfigError, type CheckoutPinConfig } from './checkoutPin.ts';
+import { portalSshConfigError } from './machineSsh.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CLEANUP, DEFAULT_WORKER_EFFORT, HOST_GUARD_DEFAULTS, DEFAULT_USAGE_POLL_MINUTES, LOOP_GUARD_RANGE, ROOT, VAULT_ENTRY_NAME, VAULT_PINNED_PREFIX, VOICE_DEFAULTS, pinnedVaultEntry, type ClaudeAccount, type Config, type IntakeConfig } from './config.ts';
+import { DEFAULT_CLEANUP, DEFAULT_WORKER_EFFORT, HOST_GUARD_DEFAULTS, DEFAULT_USAGE_POLL_MINUTES, LOOP_GUARD_RANGE, ROOT, VAULT_ENTRY_NAME, VAULT_PINNED_PREFIX, VOICE_DEFAULTS, DISPATCHER_POOL_PREFIX, POOL_PERSON, dispatcherPoolOf, machineActivityPause, machineCleanupSettings, machinePersonPlay, pinnedVaultEntry, type ClaudeAccount, type Config, type IntakeConfig } from './config.ts';
 import { SECRET_KEYS, maskSecret } from './secrets.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash, secretsDirOf, writeFfboxTokenHash } from './configMigration.ts';
 import { vaultContext } from './vault.ts';
 import { PROVIDER_TOKEN, tokenSha256 } from './providerProtocol.ts';
 import { USER_ID } from './identity.ts';
 import { writeFileDurable } from './durable.ts';
-import { placeId } from './placement.ts';
+import { EXCLUSION_MODES, placeId, type ExclusionMode } from './placement.ts';
 import { MIN_PRIORITIES, type MinPriority } from '../shared/capacity.ts';
 import { DEV_DEFAULTS, type DevRequestsConfig } from './devRequests.ts';
 import { MAX_ATTACHMENTS_RANGE } from '../shared/attachments.ts';
@@ -56,17 +59,50 @@ export const SETTABLE_KEYS = [
   'trustProxy',
   'deviceApproval',
   // New-device approval for owner logins (w5524, docs/identity.md "Owner device approval"), the owner's only: "off",
-  // "advisory" (the default: let in, but logged as one that would need approval); null puts back the default.
+  // "advisory" (the default: let in, but logged as enforce would hold it) or "enforce"; null puts back the default.
   'ownerDeviceApproval',
   // The daemon link from the tailnet only (w5575): "warn", "enforce" or "off" (the recovery switch); null puts back "warn".
   'machineLinkTailnet',
-  // The agents' own OS account on the portal VM (w5598, docs/vault.md "In the VM"): "on" (unset) or "off" (the recovery
-  // switch: agents start as the portal's account, as before); null puts back "on".
+  // The agents' own OS account on the portal VM (w5598, docs/vault.md "In the VM"): "off" (the recovery switch: agents
+  // start as the portal's account, as before), "warn" (unset: as the portal's account, with a background check of the
+  // agents' own) or "on" (as fff-agent); null puts back "warn". fffctl agents on the VM wins over it.
   'agentAccount',
+  // w5950: workers whose work moved to another computer that a daemon still runs or a resume would wake (w5942,
+  // docs/machines.md): "warn" (unset: journal and report only), "on" (stop or skip them, when a started new worker holds
+  // each of their requests) or "off" (no check: the recovery switch); null puts back "warn".
+  'movedAwayWorkers',
+  // w6998: the move rescue of a worker whose request moves off its computer (server/moveRescue.ts): { default, machines }
+  // of "off" (nothing: the recovery switch), "warn" (read and report only) or "on" (push and publish too), by the machine it
+  // moves off; null puts back the default (lothdesktop "warn", the rest "off").
+  'moveRescue',
+  // w7100: what a checkout pin's warning does in a save or an ffu slot rescue (server/checkoutPin.ts): { default, machines } of
+  // "warn" (say it and go on, as w7089: the recovery switch) or "enforce" (refuse, the work left where it is), by machine;
+  // null puts back the default (lothdesktop "enforce", the rest "warn"). Pushed to each daemon with its clean-up config.
+  'checkoutPin',
+  // w7722: the portal's ssh key (server/machineSsh.ts portalSshConfigError): { unused: [machine ids], machines: { id:
+  // "warn" | "enforce" } }. unused: the machines whose ssh the portal never uses. machines (w7957): a machine in "enforce"
+  // gets the strict line (or, unused, the key removed) at its next install or update; every other machine is "warn",
+  // where nothing is refused or removed. null puts back the default (unused ["ffbox"], every machine warn). Sent to each
+  // daemon at connect, and read by GET /machine/ssh.
+  'portalSsh',
+  // w5985: what placement counts on a machine (server/agentCensus.ts): "on" (as capFull counts, and the larger of that and
+  // its daemon's fresh census) or "off" (unset: reported mid-turn sandbox sessions, as before; the recovery switch); null
+  // puts back "off".
+  'placementAgentCount',
+  'tmpWriteFence',
+  'ffuSlotFence',
+  // w6768: a check-in nothing can deliver (server/agents.ts resumeLost): "on" (unset: its work resumes elsewhere with the
+  // check-in's note) or "warn" (Stalled and the dispatcher told only: the recovery switch); null puts back "on".
+  'lostCheckIns',
+  // w6993: whether a light agent folder's worker that already left it still holds the folder from the light sweep
+  // (server/placeAgain.ts lightSweep): "warn" (unset: holds, journalled), "on" (does not) or "off" (holds, silent: the
+  // recovery switch); null puts back "warn".
+  'lightSweepLeft',
   // The privacy guards (w17, docs/privacy.md), the owner's only: true or false; null puts back the default (on for every
   // factory but Final Factory).
   'privacyGuards',
-  // The one vault token the dispatcher runs on (w996), "vault:<entry name>"; unset, the system payer's pool. The owner's only.
+  // The one vault token the dispatcher runs on (w996), "vault:<entry name>", or one person's pool, "pool:<login>" (w5891); unset,
+  // the system payer's pool. The owner's only. A change restarts the dispatcher on it between turns (w5921).
   // Every other Claude process runs on its person's pool: nothing else to set (w1078).
   'claudeAccounts.dispatcher',
   // Whether a machine's runs (and, for the machine id "portal", the portal's own gh reads) use the run person's vault GitHub
@@ -158,6 +194,9 @@ export const SETTABLE_KEYS = [
   'placement.minPriority',
   // The load, %, past which new work spills down the placement list (w2054, docs/machines.md "Placing work"); unset: 50.
   'placement.spillAtPercent',
+  // What the minute audit does with a machine exclusion that cites no live reason (w6754, docs/machines.md "Placing work"):
+  // warn (the default: it logs), enforce (it drops it and re-queues the request) or off.
+  'placement.exclusions',
   // When the orchestrators compact their conversations by themselves (w535, server/autoCompact.ts): the context in
   // tokens, and a turn's cost in USD. 0 turns either trigger off.
   'orchestrator.compactAtTokens',
@@ -190,6 +229,8 @@ export const SETTABLE_KEYS = [
   'orchestrator.messagesPerPerson',
   // w1867: per person, the filings limit in turns their own timers started ({ "lothsahn": 100 }). The owner's only.
   'orchestrator.timerFilingsPerMessage',
+  // w7859: per person, quiet chat ({ "lothsahn": true }): their own chat hides routine harness turns (shared/quietTurns.ts).
+  'orchestrator.quietChat',
   // The coordinators' routine turns (w1158, server/turnModel.ts): their model ("off" keeps every turn on orchestrator.model)
   // and how long after a turn on orchestrator.model they stay on it.
   'orchestrator.routineModel',
@@ -200,8 +241,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-/** Keys only an owner may set (docs/identity.md roles): what the intake files and starts by itself. */
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'lostCheckIns', 'lightSweepLeft']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -219,6 +259,24 @@ function objectOf(value: unknown, key: string, example: string): Record<string, 
   }
   if (typeof o !== 'object' || o === null || Array.isArray(o)) throw new Error(`${key} is an object, e.g. ${example}`);
   return o as Record<string, unknown>;
+}
+
+/**
+ * orchestrator.quietChat (w7859): { <login>: true, false or null }, merged into the map in effect, so setting one person's
+ * keeps everyone else's (null drops that person: off, as a person not named); a login that exists (stored in lower case,
+ * as quietChatOn reads it).
+ */
+export function checkQuietChat(value: unknown, users: readonly string[], now?: Record<string, boolean>): Record<string, boolean> | undefined {
+  const o = objectOf(value, 'orchestrator.quietChat', '{ "lothsahn": true }');
+  const out: Record<string, boolean> = { ...(now ?? {}) };
+  for (const [k, v] of Object.entries(o)) {
+    const login = users.find((u) => u.toLowerCase() === k.trim().toLowerCase());
+    if (!login) throw new Error(`orchestrator.quietChat: no login ${JSON.stringify(k.slice(0, 40))}; the logins are ${users.join(', ') || '(none)'}`);
+    if (v === null) delete out[login.toLowerCase()];
+    else if (typeof v !== 'boolean') throw new Error(`orchestrator.quietChat.${login} is true, false or null (drop it)`);
+    else out[login.toLowerCase()] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /**
@@ -522,8 +580,19 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       // The dispatcher on one named vault token (w996), or "vault": the system payer's pool, stored as no key (w1078).
       const v = typeof value === 'string' ? value.trim() : value;
       if (v === 'vault') return undefined;
+      // w5891: one person's own pool, any token of it with room; stored in the login's own spelling.
+      const pool = dispatcherPoolOf(typeof v === 'string' ? v : undefined);
+      if (pool !== undefined) {
+        if (!POOL_PERSON.test(pool)) throw new Error(`${key} is "${DISPATCHER_POOL_PREFIX}<login>", a login with a Claude pool in the vault, e.g. "pool:ben"`);
+        // Without the logins (fffctl conf set, which runs apart from the portal) the shape is checked, as for "vault:<name>".
+        const known = users ? users.find((u) => u.toLowerCase() === pool.toLowerCase()) : pool;
+        if (!known) throw new Error(`${key}: no login ${JSON.stringify(pool.slice(0, 40))}; the logins are ${(users ?? []).join(', ') || '(none)'}`);
+        const context = vaultContext();
+        if (context && !context.vault.hasClaudeFor(known)) throw new Error(`${key}: ${known} has no enabled Claude token in the vault that its key opens (fffctl vault list; docs/vault.md section 10): the dispatcher would not start`);
+        return `${DISPATCHER_POOL_PREFIX}${known}` as ClaudeAccount;
+      }
       const pinned = pinnedVaultEntry(typeof v === 'string' ? v : undefined);
-      if (pinned === undefined || !VAULT_ENTRY_NAME.test(pinned)) throw new Error(`${key} is "${VAULT_PINNED_PREFIX}<vault entry name>", the name \`fffctl vault list\` shows (lower-case letters, digits, ".", "_", "-"), e.g. "vault:vault-lothsahn-1", or "vault" (the system payer's pool); every Claude process runs on a vault token (w1078)`);
+      if (pinned === undefined || !VAULT_ENTRY_NAME.test(pinned)) throw new Error(`${key} is "${VAULT_PINNED_PREFIX}<vault entry name>", the name \`fffctl vault list\` shows (lower-case letters, digits, ".", "_", "-"), e.g. "vault:vault-lothsahn-1", "${DISPATCHER_POOL_PREFIX}<login>" (any token of that person's pool with room, w5891), or "vault" (the system payer's pool); every Claude process runs on a vault token (w1078)`);
       const context = vaultContext();
       if (context && !context.vault.claudeByName(pinned)) throw new Error(`${key}: the vault has no enabled Claude token named "${pinned}" that its key opens (\`fffctl vault list\` shows the names)`);
       return v as ClaudeAccount;
@@ -596,9 +665,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'ownerDeviceApproval': {
       if (value === undefined || value === null) return undefined;
-      if (value === 'off' || value === 'advisory') return value;
-      if (value === 'enforce') throw new Error(`ownerDeviceApproval "enforce" does not exist yet: owner logins are only recorded for now (advisory), and holding them comes in a later change`);
-      throw new Error(`ownerDeviceApproval is "advisory" (the default: an owner's login from a new browser outside the tailnet is let in and logged as one that would need approval), "off", or null for the default`);
+      if (value === 'off' || value === 'advisory' || value === 'enforce') return value;
+      throw new Error(`ownerDeviceApproval is "advisory" (the default: an owner's login from a new browser outside the tailnet is let in and logged as one enforce would hold), "enforce" (it waits until an owner approves it in the portal from a device already approved; tailnet logins never wait), "off", or null for the default`);
     }
     case 'machineLinkTailnet': {
       if (value === undefined || value === null) return undefined;
@@ -612,6 +680,54 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn' || value === 'off') return value;
       throw new Error('agentAccount is "on" (the portal VM starts its agents as their own OS account, fff-agent), "warn" (as the portal\'s account, checking the agent account\'s socket and alerting when it fails) or "off" (as the portal\'s account, as before w5598: the recovery switch); null puts back "warn"; the VM\'s fffctl agents wins over it');
+    }
+    case 'movedAwayWorkers': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn' || value === 'off') return value;
+      throw new Error('movedAwayWorkers is "warn" (journal and report a worker whose work moved to another computer that its daemon still runs or a resume would wake), "on" (stop it after saving its sandbox\'s work to a side branch, or skip its resume, but only when a started new worker holds each of its requests) or "off" (no check: the recovery switch); null puts back "warn"');
+    }
+    case 'lightSweepLeft': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn' || value === 'off') return value;
+      throw new Error('lightSweepLeft is "on" (a light agent folder held only by workers that left it is deleted; its daemon still refuses one with unpushed work), "warn" (such a folder is kept, and journalled once as one "on" would delete: the way back) or "off" (kept, nothing journalled); null puts back "on" (w6993, w7077)');
+    }
+    case 'moveRescue': {
+      if (value === undefined || value === null) return undefined;
+      const err = moveRescueConfigError(value);
+      if (err) throw new Error(`${err}; null puts back the default (lothdesktop "warn", every other machine "off")`);
+      return value;
+    }
+    case 'checkoutPin': {
+      if (value === undefined || value === null) return undefined;
+      const err = checkoutPinConfigError(value);
+      if (err) throw new Error(`${err}; null puts back the default (lothdesktop "enforce", every other machine "warn")`);
+      return value;
+    }
+    case 'portalSsh': {
+      if (value === undefined || value === null) return undefined;
+      const err = portalSshConfigError(value);
+      if (err) throw new Error(`${err}; null puts back the default (unused: ["ffbox"], every machine warn)`);
+      return value;
+    }
+    case 'placementAgentCount': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error(`placementAgentCount is "on" (placement counts a machine's agents as its agent cap does, turns sent and not yet reported included, and takes the larger of that and its daemon's census while it is under 45 s old) or "off" (the default: reported mid-turn sandbox sessions, as before; the recovery switch); null puts back "off" (w5985)`);
+    }
+    case 'lostCheckIns': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn') return value;
+      throw new Error('lostCheckIns is "on" (a request whose worker\'s check-in came due with nothing to deliver it resumes elsewhere with the check-in\'s note: moved off a computer away past the grace, or a fresh worker for a worker that is gone) or "warn" (Stalled and the dispatcher told only: the recovery switch); null puts back "on" (w6768)');
+    }
+    case 'tmpWriteFence': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn') return value;
+      throw new Error('tmpWriteFence is "on" (refuse a worker shell write into /tmp or a system temp folder outside its own folders) or "warn" (only note it after it ran: the recovery switch); null puts back "on"');
+    }
+    case 'ffuSlotFence': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn') return value;
+      throw new Error('ffuSlotFence is "on" (refuse a cargo build of ffu by a worker that holds no ffu slot, outside the slots: it waits for one) or "warn" (only note it after it ran: the recovery switch); null puts back "on" (w5920)');
     }
     case 'privacyGuards': {
       if (value === undefined || value === null) return undefined;
@@ -741,6 +857,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'orchestrator.timerFilingsPerMessage':
       return checkTimerFilings(value, users ?? []);
+    case 'orchestrator.quietChat':
+      return checkQuietChat(value, users ?? [], cfg?.orchestrator?.quietChat);
     case 'attachments.maxPerMessage': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < MAX_ATTACHMENTS_RANGE.min || n > MAX_ATTACHMENTS_RANGE.max) throw new Error(`attachments.maxPerMessage is a whole number of files from ${MAX_ATTACHMENTS_RANGE.min} to ${MAX_ATTACHMENTS_RANGE.max}`);
@@ -843,6 +961,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       return checkDevRequests(value);
     case 'intake.reviewers':
       return checkReviewers(value, users ?? []);
+    case 'placement.exclusions': {
+      const v = typeof value === 'string' ? value.trim().toLowerCase() : value;
+      if (EXCLUSION_MODES.includes(v as ExclusionMode)) return v === 'warn' ? undefined : v;
+      throw new Error(`${key} is one of ${EXCLUSION_MODES.join(', ')}: what FF Factory does with a machine exclusion that cites no live crash hold, machine hold, config rule, capability or person's words (w6754): warn logs it on the request (the default), enforce drops it and re-queues the request, off does nothing`);
+    }
     case 'placement.spillAtPercent': {
       const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
       if (typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 100) return n;
@@ -931,12 +1054,12 @@ function checkStaleOutput(key: string, value: unknown): Partial<StaleOutputSetti
       return value;
     }
   })() : value;
-  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${key} is an object such as { "mode": "dry-run" } (mode on, dry-run or off; everyHours, untouchedHours, shaBuildDays, runRetentionDays, logRetentionDays, tempHours, nightlyKeep, nightlyRoots)`);
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${key} is an object such as { "mode": "dry-run" } (mode on, dry-run or off; everyHours, untouchedHours, shaBuildDays, runRetentionDays, logRetentionDays, tempHours, nightlyKeep, nightlyRoots, ffuBusyRetry off, warn or on, ffuBusyRetryMinutes, ffuSlotSweep off, warn or on)`);
   const out: Record<string, unknown> = {};
   const normal = staleOutputSettings(v) as unknown as Record<string, unknown>;
   for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
     if (!(k in STALE_OUTPUT_DEFAULTS) && k !== 'nightlyRoots') throw new Error(`${key}: unknown key "${k}"; known: ${[...Object.keys(STALE_OUTPUT_DEFAULTS), 'nightlyRoots'].join(', ')}`);
-    if (JSON.stringify(normal[k]) !== JSON.stringify(x)) throw new Error(`${key}.${k}: ${JSON.stringify(x)} is not allowed (mode is on, dry-run or off; numbers in range: everyHours 1-336, untouchedHours 6-720, shaBuildDays, runRetentionDays and logRetentionDays 1-365, tempHours 1-720, nightlyKeep 1-20; nightlyRoots a list of folders)`);
+    if (JSON.stringify(normal[k]) !== JSON.stringify(x)) throw new Error(`${key}.${k}: ${JSON.stringify(x)} is not allowed (mode is on, dry-run or off; numbers in range: everyHours 1-336, untouchedHours 6-720, shaBuildDays, runRetentionDays and logRetentionDays 1-365, tempHours 1-720, nightlyKeep 1-20, ffuBusyRetryMinutes 1-60; ffuBusyRetry and ffuSlotSweep off, warn or on; nightlyRoots a list of folders)`);
     out[k] = x;
   }
   return out as Partial<StaleOutputSettings>;
@@ -1048,6 +1171,37 @@ function splitHold(v: unknown): { hold?: Record<string, string>; except?: Record
   return { ...(Object.keys(hold).length ? { hold } : {}), ...(Object.keys(except).length ? { except } : {}) };
 }
 
+/**
+ * w5895: what the running server holds for `key` after set_app_config wrote `after`, read from the live config object (not
+ * the value passed in), and whether it matches. A secret's value is never read back. placement.hold is compared in the split
+ * form it is kept in (splitHold).
+ */
+export function readBackSetting(cfg: Config, key: SettableKey, after: unknown): { live: unknown; ok: boolean } {
+  if (SECRET_KEYS.has(key)) return { live: after, ok: true };
+  if (key === 'placement.hold') {
+    const want = splitHold(after);
+    const live = { hold: cfg.placement?.hold, except: cfg.placement?.holdExcept };
+    return { live: after === undefined ? undefined : live, ok: JSON.stringify(want.hold ?? {}) === JSON.stringify(live.hold ?? {}) && JSON.stringify(want.except ?? {}) === JSON.stringify(live.except ?? {}) };
+  }
+  const live = getPath(cfg, key);
+  // Removed (undefined): the server falls back to its default, which the config object may hold.
+  return { live, ok: after === undefined || JSON.stringify(live) === JSON.stringify(after) };
+}
+
+/**
+ * w7002: an enforcing machine's config file's personPlay, activityPause or cleanup, field by field (every machine's
+ * cleanup.staleOutput stays the portal's). Only the fields that differ become this machine's own: the rest still follow a
+ * change made for every machine (w7002 review 4). Out of server/index.ts so it is tested (w7080).
+ */
+export function setMachineAppConfigFields(file: string, cfg: Config, id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>): void {
+  const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
+  for (const [field, v] of Object.entries(value)) {
+    if (key === 'cleanup' && field === 'staleOutput') continue;
+    if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
+    setAppConfig(file, cfg, `machines.${key}.${field}` as SettableKey, v, { machine: id });
+  }
+}
+
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
   const perMachine = key === 'machines.githubFromVault' || key.startsWith('machines.activityPause.') || key.startsWith('machines.personPlay.') || (key.startsWith('machines.cleanup.') && key !== 'machines.cleanup.staleOutput');
@@ -1078,10 +1232,18 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'deviceApproval') cfg.deviceApproval = v as 'off' | 'members' | undefined;
   else if (key === 'ownerDeviceApproval') {
     if (v === undefined) delete cfg.ownerDeviceApproval;
-    else cfg.ownerDeviceApproval = v as 'off' | 'advisory';
+    else cfg.ownerDeviceApproval = v as 'off' | 'advisory' | 'enforce';
   }
   else if (key === 'machineLinkTailnet') cfg.machineLinkTailnet = v as 'off' | 'warn' | 'enforce' | undefined;
   else if (key === 'agentAccount') cfg.agentAccount = v as 'off' | 'warn' | 'on' | undefined;
+  else if (key === 'movedAwayWorkers') cfg.movedAwayWorkers = v as 'off' | 'warn' | 'on' | undefined;
+  else if (key === 'moveRescue') cfg.moveRescue = v as MoveRescueConfig | undefined;
+  else if (key === 'checkoutPin') cfg.checkoutPin = v as CheckoutPinConfig | undefined;
+  else if (key === 'placementAgentCount') cfg.placementAgentCount = v as 'off' | 'on' | undefined;
+  else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
+  else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
+  else if (key === 'lostCheckIns') cfg.lostCheckIns = v as 'warn' | 'on' | undefined;
+  else if (key === 'lightSweepLeft') cfg.lightSweepLeft = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;
@@ -1164,9 +1326,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     else t[field] = v as number;
     cfg.timing = Object.keys(t).length ? t : undefined;
   }
-  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent') {
+  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent' || key === 'placement.exclusions') {
     const p = { ...cfg.placement };
-    const field = key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
+    const field = key === 'placement.exclusions' ? 'exclusions' : key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
     const split = field === 'hold' ? splitHold(v) : undefined;
     if (v === undefined) delete p[field];
     else (p as Record<string, unknown>)[field] = split ? split.hold : v;
@@ -1190,6 +1352,8 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'orchestrator.messagesPerPerson') cfg.orchestrator = { ...cfg.orchestrator, messagesPerPerson: v as number | undefined };
   // Live: the filings limit reads it at every filing (orchestrators.ts timerFilings).
   else if (key === 'orchestrator.timerFilingsPerMessage') cfg.orchestrator = { ...cfg.orchestrator, timerFilingsPerMessage: v as Record<string, number> | undefined };
+  // Live: each page state reads it (server/index.ts appStateIn); a page open already shows the change at its next load.
+  else if (key === 'orchestrator.quietChat') cfg.orchestrator = { ...cfg.orchestrator, quietChat: v as Record<string, boolean> | undefined };
   else if (key === 'orchestrator.routineModel') cfg.orchestrator = { ...cfg.orchestrator, routineModel: v as string | undefined };
   else if (key === 'orchestrator.routineAfterMinutes') cfg.orchestrator = { ...cfg.orchestrator, routineAfterMinutes: v as number | undefined };
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;

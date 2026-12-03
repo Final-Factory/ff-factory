@@ -11,23 +11,59 @@
 # Options (each is asked for when missing): --root DIR --portal-url URL --max-sandboxes N --max-agents-per-sandbox N
 # --max-unity N --slots N --service LABEL --source CHECKOUT --ref BRANCH|COMMIT --credential-file FILE (unattended tests)
 # --ssh-host NAME (the name the portal reaches this machine by; default its tailnet name) --no-ssh (no portal ssh, w568)
+# --no-unity (w57: the portal's project is no Unity game; nothing is asked about Unity editors and --max-unity may be 0)
 # --voice-whisper MODEL|off (Whisper on this machine's GPU for the portal's mic, w615; a Mac has none: leave it off)
 #
 # Update an install that is there (w613, docs/worker-install.md "Updating"), also over ssh with no keychain:
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.sh)" -- --update --root DIR
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.sh)" -- --update --root DIR --machine-config warn
 # It asks nothing: every setting, the credential and the PATH come from the install. --max-sandboxes N,
 # --max-agents-per-sandbox N, --max-unity N change those; --worker-fence on|off sets the worker write fence (w5377);
 # --worker-caps off|warn|enforce sets the worker memory, process and temp caps' mode (w5554);
+# --machine-config warn|enforce (w6949, w7001; docs/machine-config.md) sets daemon.json's machineConfig: enforce takes the
+# machine config file's chosen keys, on an update and on a fresh install, only with --worker-fence on;
+# --machine-config-writers warn|enforce (w7076) sets daemon.json's machineConfigWriters: enforce, under --machine-config
+# enforce, repairs the file's permissions first and holds the file if others can still write it; warn is the way back;
+# --machine-standard warn|heal (w7745) sets machineStandard in daemon.json and the machine config file: warn stops the machine
+# standard's heal on this machine (the way back), heal turns it on again;
+# --runner-place warn|move|off (w7019, w7745) sets daemon.json's runnerPlace: move re-makes an idle ffu runner found outside <root>/ffu-runners there; warn (the default) only says it; off neither; a value below move is remembered against the machine standard's heal;
+# --integrity-lock-game-data on|off (w5557, w7745; Windows only: accepted here and written, in effect on Windows) sets daemon.json's workerIntegrityLockGameData; off (the default) is the way back, remembered against the machine standard's heal;
+# --transcript-labels on|off (w5703, w7745; Windows only: accepted here and written, in effect on Windows) sets daemon.json's workerTranscriptLabels; on labels projects Medium so a Low worker cannot plant a file there; off is the way back, remembered against the machine standard's heal;
 # --transcript-lock on|off (Linux, w5702) lets each locked worker write only its own conversation's transcript;
+# --store-lock off|warn|on (w5614) makes the main clone read-only to fenced workers once every sandbox is a slot repo;
+# --update-lock warn|enforce (w7121) sets the update lock's mode: enforce refuses an update while another live updater holds the daemon's lock; takes effect from the next update;
+# --shared-lock off|warn|on (w5615) clones the tool caches per slot and has the daemon install and launch players; on makes the shared ones read-only to workers;
+# --host-restage warn|on (w6305) has the daemon end an idle agent adopted across a sharedLock switch between turns (on) or only log it (warn);
+# --long-runs off|warn|on (w6367) sets the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host: on starts it, warn (the default) logs and refuses, off refuses;
+# --runner-env-heal off|warn|enforce (w7013) sets daemon.json runnerEnvHeal: enforce restarts an idle runner whose live temp environment differs from what the daemon wrote, once per value; warn (the default) only logs it; off looks at nothing;
+# --worker-isolation off|<parts> (w7343) sets daemon.json workerIsolation: off, configs, home, path, configs+path or home+path (each sandbox worker's own gitconfig, gh, npm and temp; its own HOME; the profile's PATH entries last);
+# --worker-ssh off|refuse (w7344) sets daemon.json workerSsh: refuse has this machine's worker sessions refused ssh, scp, sftp and ssh git remotes, and their git's ssh program refuses (GitHub ssh URLs go over https); off (the default) is the way back;
+# --live-run-guard off|warn (w6378) sets whether the daemon logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives (warn, the default) or looks at nothing (off);
+# --read-log off|warn (w6599, w7024) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder (Windows: ETW; macOS: the root helper the installer's administrator step adds), blocking nothing; off connects to nothing, the way back;
+# --editor-git-packages off|warn|on (w6412) sets how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts): warn (the default) only names the missing packages, on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, off looks at nothing (the way back); takes effect at the editor's next start;
+# --slot-claude-home off|warn|on (w5616) sets daemon.json slotClaudeHome, every OS (docs/worker-fence.md "Per-slot Claude Code home"): warn makes each sandbox slot's own Claude Code home under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent, on starts each sandbox agent in its slot's home once that is ready, off (the default) keeps every agent in the shared home; takes effect at the daemon's next start;
+# --ffu-slot-lease off|on (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only) sets daemon.json ffuSlotLease, every OS: on has ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset, the worker's ffu-slot writes them itself, as before; takes effect at the daemon's next start;
+# --helper-heal off|warn|on (w6913) sets daemon.json helperHeal: the helper baseline report (here the slot config and the portal's key where an sshd runs, which every update writes again, so no prompt; off silences it);
+# --read-log off|warn (w6599, w7025) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder and refuses nothing, off is the way back; on Linux an install or update run at a terminal also adds the read log's root unit (ffw-readlog.service) in one sudo prompt, and one without a terminal never runs sudo;
+# --machine-config warn|enforce (w6949, w7007) sets daemon.json machineConfig: whether every update takes this machine's config file over daemon.json (docs/machine-config.md);
+# --slot-fence off|warn|on (w5616) sets the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"): warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing, on is the enforcing fence (not built yet: the daemon runs it as warn), off (the default) stops the watch;
+# --editor-tmpdir on|off (macOS and Linux, w5833) gives each sandbox's Unity editor its own temp folder under the root;
+# --path-fence on|off|warn (macOS and Linux, w5863) sets the watch of the unity-slot shims folder on every agent's PATH (off stops it);
+# --medium-agent-folders warn|on (w5862, w5869) moves Medium agents' temp root and cargo home to <root>/tmp-medium and <root>/cache-medium/cargo (on) or only logs the exposure (warn);
+# --daemon-tmpdir on|off (w6000) points the daemon's own TMPDIR at <root>/tmp-daemon (on, the default) or keeps the system temp (off, the recovery);
 # --daemon-ref REF (default: the pinned --ref, else the commit the portal runs).
 # --ref <full commit id> (w5516) pins the installer and the daemon code to that exact commit and refuses when it cannot check
 # it out; the portal's rollout fetches this script at its own verified commit and passes it:
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root DIR
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root DIR --machine-config warn
 # --tools instead of --update publishes the latest agent tools (final-factory-agents' plugins) for Claude Code here and
 # changes nothing else (w1476, docs/worker-install.md "The agent tools"); the portal runs it after every verified deploy.
+# --reinstall instead of --update makes the install there again in place (w6919, docs/worker-install.md "Reinstalling"),
+# keeping daemon.json's settings, the credential, the clone, nightly, tmp and scratch; a failed one puts the old install back.
+#
+# Every install, update and reinstall runs the same tools step first (scripts/worker/tools.sh, w6919, docs/worker-install.md
+# "The tools"): the pinned node into <root>/daemon/node-<version>, git, git-lfs and Claude Code checked. join.sh runs it too.
 set -euo pipefail
 
-ROOT="" PORTAL="" MAXSB="" MAXAG="" MAXU="" SLOTS=8 SERVICE="" INSTANCE="" SOURCE="" REF=main CREDFILE="" EXTRA="" REPO=https://github.com/Final-Factory/FinalFactory.git UPDATE=0 TOOLS=0 DREF=""
+ROOT="" PORTAL="" MAXSB="" MAXAG="" MAXU="" SLOTS=8 SERVICE="" INSTANCE="" SOURCE="" REF=main CREDFILE="" EXTRA="" REPO=https://github.com/Final-Factory/FinalFactory.git NOUNITY="" UPDATE=0 TOOLS=0 REINSTALL=0 DREF=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) ROOT=$2; shift 2 ;;
@@ -47,14 +83,43 @@ while [ $# -gt 0 ]; do
     --absolute-worktrees) EXTRA="$EXTRA --absolute-worktrees"; shift ;;
     --no-cleanup) EXTRA="$EXTRA --no-cleanup"; shift ;;
     --no-ssh) EXTRA="$EXTRA --no-ssh"; shift ;;
+    --no-unity) EXTRA="$EXTRA --no-unity"; NOUNITY=1; shift ;;
     --ssh-host) EXTRA="$EXTRA --ssh-host $2"; shift 2 ;;
     --voice-whisper) EXTRA="$EXTRA --voice-whisper $2"; VOICE=$2; shift 2 ;;
     --worker-fence) case "${2:-}" in on|off) WFENCE=$2 ;; *) echo "--worker-fence is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --worker-caps) case "${2:-}" in off|warn|enforce) WCAPS=$2 ;; *) echo "--worker-caps is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --transcript-lock) case "${2:-}" in on|off) TLOCK=$2 ;; *) echo "--transcript-lock is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --store-lock) case "${2:-}" in off|warn|on) SLOCK=$2 ;; *) echo "--store-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --update-lock) case "${2:-}" in warn|enforce) ULOCK=$2 ;; *) echo "--update-lock is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --shared-lock) case "${2:-}" in off|warn|on) SHLOCK=$2 ;; *) echo "--shared-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --host-restage) case "${2:-}" in warn|on) HRESTAGE=$2 ;; *) echo "--host-restage is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --long-runs) case "${2:-}" in off|warn|on) LRUNS=$2 ;; *) echo "--long-runs is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-env-heal) case "${2:-}" in off|warn|enforce) RENVHEAL=$2 ;; *) echo "--runner-env-heal is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --worker-isolation) case "${2:-}" in off|configs|home|path|configs+path|home+path) WISO=$2 ;; *) echo "--worker-isolation is off, configs, home, path, configs+path or home+path, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --worker-ssh) case "${2:-}" in off|refuse) WSSH=$2 ;; *) echo "--worker-ssh is off or refuse, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-standard) case "${2:-}" in warn|heal) MSTANDARD=$2 ;; *) echo "--machine-standard is warn or heal, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-place) case "${2:-}" in warn|move|off) RUNNERPLACE=$2 ;; *) echo "--runner-place is warn, move or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --integrity-lock-game-data) case "${2:-}" in on|off) ILGD=$2 ;; *) echo "--integrity-lock-game-data is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --transcript-labels) case "${2:-}" in on|off) TLABELS=$2 ;; *) echo "--transcript-labels is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-config-writers) case "${2:-}" in warn|enforce) MCWRITERS=$2 ;; *) echo "--machine-config-writers is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
+    --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --slot-claude-home) case "${2:-}" in off|warn|on) SLOTHOME=$2 ;; *) echo "--slot-claude-home is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --ffu-slot-lease) case "${2:-}" in off|on) FFULEASE=$2 ;; *) echo "--ffu-slot-lease is off or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --path-fence) case "${2:-}" in on|off|warn) PFENCE=$2 ;; *) echo "--path-fence is on, warn or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --daemon-tmpdir) case "${2:-}" in on|off) DTMP=$2 ;; *) echo "--daemon-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --medium-agent-folders) case "${2:-}" in warn|on) MFOLDERS=$2 ;; *) echo "--medium-agent-folders is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --credential-file) CREDFILE=$2; shift 2 ;;
     --update) UPDATE=1; shift ;;
     --tools) TOOLS=1; shift ;;
+    --reinstall) REINSTALL=1; shift ;;
     --daemon-ref) DREF=$2; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -72,42 +137,30 @@ LINUX=0; [ "$(uname -s)" = Linux ] && LINUX=1
 export PATH
 [ "$(id -u)" = 0 ] && { echo "Run this as yourself, not with sudo." >&2; exit 2; }
 
-if [ "$UPDATE" = 1 ] || [ "$TOOLS" = 1 ]; then
+if [ "$UPDATE" = 1 ] || [ "$TOOLS" = 1 ] || [ "$REINSTALL" = 1 ]; then
   # An update asks nothing (an ssh session has no terminal): the install that is there says everything else.
-  [ -n "$ROOT" ] || { echo "--update and --tools need --root DIR (the root of the install to update)." >&2; exit 2; }
-  [ -f "$ROOT/root.json" ] || { echo "$ROOT holds no worker install (no root.json): install it first, without --update or --tools." >&2; exit 2; }
+  [ -n "$ROOT" ] || { echo "--update, --reinstall and --tools need --root DIR (the root of the install to update)." >&2; exit 2; }
+  [ -f "$ROOT/root.json" ] || { echo "$ROOT holds no worker install (no root.json): install it first, without --update, --reinstall or --tools." >&2; exit 2; }
 else
 echo "FF Factory worker install. Everything this machine's worker uses goes in one folder (the root)."
 [ -n "$ROOT" ] || ROOT=$(ask "Root folder (any empty or new folder with 200+ GB free, e.g. $([ "$LINUX" = 1 ] && echo "$HOME/ffw" || echo /Users/Shared/ffw))" "")
 [ -n "$PORTAL" ] || PORTAL=$(ask "Portal URL" "https://")
 [ -n "$MAXSB" ] || MAXSB=$(ask "Sandboxes at once" 3)
 [ -n "$MAXAG" ] || MAXAG=$(ask "Agents per sandbox" 2)
-[ -n "$MAXU" ] || MAXU=$(ask "Unity editors at once" 2)
+# --no-unity (w57, from join.sh): the portal's project is no Unity game, so nothing is asked about Unity editors.
+[ -n "$MAXU" ] || [ -n "$NOUNITY" ] || MAXU=$(ask "Unity editors at once" 2)
+[ -n "$MAXU" ] || MAXU=0
 if [ -n "$CREDFILE" ]; then CRED=$(head -n1 "$CREDFILE"); else read -r -s -p "Machine credential from the portal (ffm_..., hidden) " CRED </dev/tty; echo; fi
 [ -n "$ROOT" ] && [ -n "$PORTAL" ] && [ -n "$CRED" ] || { echo "The root, the portal URL and the credential are all needed." >&2; exit 2; }
 fi
 
-# The tools this script itself needs: node 22.6+ that runs TypeScript, and git 2.48+ (the rest is checked by worker.ts).
-NODE="" ; BEST=0
-TSCHECK=$(mktemp -d); printf 'const a: number = 1;\n' >"$TSCHECK/t.ts"
-for n in $(command -v -a node 2>/dev/null) /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.local/node/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do
-  [ -x "$n" ] || continue
-  v=$("$n" -p 'process.versions.node' 2>/dev/null) || continue
-  # Ubuntu's nodejs is built without TypeScript (ERR_NO_TYPESCRIPT): a node that cannot run the daemon does not count.
-  "$n" --experimental-strip-types --disable-warning=ExperimentalWarning "$TSCHECK/t.ts" >/dev/null 2>&1 || continue
-  num=$(echo "$v" | awk -F. '{printf "%d%03d", $1, $2}')
-  if [ "$num" -gt "$BEST" ]; then NODE=$n; BEST=$num; fi
-done
-rm -rf "$TSCHECK"
+# git 2.48+ first: it fetches the installer's own code. The rest (node above all) is the tools step below, once the code is here.
 offer() { echo "$1 is needed. Install it with: $2   then run this installer again." >&2; exit 2; }
+GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
 if [ "$LINUX" = 1 ]; then
-  [ "$BEST" -ge 22006 ] || offer "Node.js 22.6 or newer that runs TypeScript (Ubuntu's nodejs package does not)" "the Linux x64 build from https://nodejs.org unpacked into ~/.local/node"
-  GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
   [ "${GITV:-0}" -ge 2048 ] || offer "git 2.48 or newer (found: $(git --version 2>/dev/null || echo none))" "sudo apt install git (older Ubuntus: sudo add-apt-repository ppa:git-core/ppa first)"
 else
-[ "$BEST" -ge 22006 ] || offer "Node.js 22.6 or newer" "brew install node"
-GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
-[ "${GITV:-0}" -ge 2048 ] || offer "git 2.48 or newer (found: $(git --version 2>/dev/null || echo none))" "brew install git"
+  [ "${GITV:-0}" -ge 2048 ] || offer "git 2.48 or newer (found: $(git --version 2>/dev/null || echo none))" "brew install git"
 fi
 
 # --ref is a branch, or a full commit id (w5516: what the portal's rollout and its join scripts pass, the commit it verified
@@ -147,8 +200,50 @@ if [ "$PINNED" = 1 ]; then
   [ -n "$DREF" ] || DREF=$REF
 fi
 
+# The tools step (w6919, scripts/worker/tools.sh): the pinned node into the root, git, git-lfs and Claude Code checked.
+# --tools only reads (the pinned node when it is right, else the computer's own) and places nothing; a fresh install places
+# the node only in a root that is new, empty or this installer's (a folder of other files is refused by worker.ts as before).
+NODE=""
+if [ -f "$SOURCE/scripts/worker/tools.sh" ]; then
+  # shellcheck source-path=SCRIPTDIR source=tools.sh
+  . "$SOURCE/scripts/worker/tools.sh"
+  NOPLACE=0
+  if [ "$TOOLS" = 1 ]; then NOPLACE=1
+  elif [ -d "$ROOT" ] && [ ! -f "$ROOT/root.json" ]; then
+    for e in "$ROOT"/* "$ROOT"/.[!.]*; do if [ -e "$e" ] && [ "${e##*/}" != daemon ]; then NOPLACE=1; fi; done
+  fi
+  TRC=0
+  FF_TOOLS_NO_PLACE=$NOPLACE ff_tools "$ROOT" || TRC=$?
+  if [ "$TRC" = 1 ]; then echo "The tools step found node or git missing (above): nothing was changed." >&2; exit 2; fi
+  NODE=$FF_NODE
+else
+  # An installer checkout from before w6919 (--source): its own search, the newest node 22.6+ that runs TypeScript.
+  TSCHECK=$(mktemp -d); printf 'const a: number = 1;\n' >"$TSCHECK/t.ts"
+  BEST=0
+  for n in $(command -v -a node 2>/dev/null) /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.local/node/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do
+    [ -x "$n" ] || continue
+    v=$("$n" -p 'process.versions.node' 2>/dev/null) || continue
+    "$n" --experimental-strip-types --disable-warning=ExperimentalWarning "$TSCHECK/t.ts" >/dev/null 2>&1 || continue
+    num=$(echo "$v" | awk -F. '{printf "%d%03d", $1, $2}')
+    if [ "$num" -gt "$BEST" ]; then NODE=$n; BEST=$num; fi
+  done
+  rm -rf "$TSCHECK"
+fi
+[ -n "$NODE" ] || offer "Node.js 22.6 or newer that runs TypeScript (Ubuntu's nodejs package does not)" "$([ "$LINUX" = 1 ] && echo 'the Linux build from https://nodejs.org unpacked into ~/.local/node' || echo 'brew install node')"
+BEST=$("$NODE" -p 'process.versions.node' | awk -F. '{printf "%d%03d", $1, $2}')
+[ "$BEST" -ge 22006 ] || offer "Node.js 22.6 or newer (found $("$NODE" -p 'process.versions.node'))" "$([ "$LINUX" = 1 ] && echo 'the Linux build from https://nodejs.org unpacked into ~/.local/node' || echo 'brew install node')"
+
 FLAGS=(--disable-warning=ExperimentalWarning)
 [ "$BEST" -ge 23006 ] || FLAGS=(--experimental-strip-types "${FLAGS[@]}")
+if [ "$REINSTALL" = 1 ]; then
+  # The install made again in place (w6919): every setting and the credential come from the install, as for an update.
+  RARGS=(reinstall --root "$ROOT")
+  [ -z "$MAXSB" ] || RARGS+=(--max-sandboxes "$MAXSB")
+  [ -z "$MAXAG" ] || RARGS+=(--max-agents-per-sandbox "$MAXAG")
+  [ -z "$MAXU" ] || RARGS+=(--max-unity "$MAXU")
+  "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" "${RARGS[@]}" </dev/null
+  exit $?
+fi
 if [ "$TOOLS" = 1 ]; then
   # The latest agent tools (final-factory-agents' plugins) for Claude Code on this machine (w1476): stops nothing.
   "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" tools --root "$ROOT" </dev/null
@@ -164,6 +259,32 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${WFENCE:-}" ] || UARGS+=(--worker-fence "$WFENCE")
   [ -z "${WCAPS:-}" ] || UARGS+=(--worker-caps "$WCAPS")
   [ -z "${TLOCK:-}" ] || UARGS+=(--transcript-lock "$TLOCK")
+  [ -z "${SLOCK:-}" ] || UARGS+=(--store-lock "$SLOCK")
+  [ -z "${ULOCK:-}" ] || UARGS+=(--update-lock "$ULOCK")
+  [ -z "${SHLOCK:-}" ] || UARGS+=(--shared-lock "$SHLOCK")
+  [ -z "${HRESTAGE:-}" ] || UARGS+=(--host-restage "$HRESTAGE")
+  [ -z "${LRUNS:-}" ] || UARGS+=(--long-runs "$LRUNS")
+  [ -z "${RENVHEAL:-}" ] || UARGS+=(--runner-env-heal "$RENVHEAL")
+  [ -z "${WSSH:-}" ] || UARGS+=(--worker-ssh "$WSSH")
+  [ -z "${LRGUARD:-}" ] || UARGS+=(--live-run-guard "$LRGUARD")
+  [ -z "${WISO:-}" ] || UARGS+=(--worker-isolation "$WISO")
+  [ -z "${EDGITPKG:-}" ] || UARGS+=(--editor-git-packages "$EDGITPKG")
+  [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
+  [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")
+  [ -z "${SLOTHOME:-}" ] || UARGS+=(--slot-claude-home "$SLOTHOME")
+  [ -z "${FFULEASE:-}" ] || UARGS+=(--ffu-slot-lease "$FFULEASE")
+  [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
+  [ -z "${MCWRITERS:-}" ] || UARGS+=(--machine-config-writers "$MCWRITERS")
+  [ -z "${MSTANDARD:-}" ] || UARGS+=(--machine-standard "$MSTANDARD")
+  [ -z "${RUNNERPLACE:-}" ] || UARGS+=(--runner-place "$RUNNERPLACE")
+  [ -z "${ILGD:-}" ] || UARGS+=(--integrity-lock-game-data "$ILGD")
+  [ -z "${TLABELS:-}" ] || UARGS+=(--transcript-labels "$TLABELS")
+  [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
+  [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
+  [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")
+  [ -z "${PFENCE:-}" ] || UARGS+=(--path-fence "$PFENCE")
+  [ -z "${MFOLDERS:-}" ] || UARGS+=(--medium-agent-folders "$MFOLDERS")
+  [ -z "${DTMP:-}" ] || UARGS+=(--daemon-tmpdir "$DTMP")
   # A local checkout given with --source is the daemon code too: no download at all.
   [ -z "$SOURCE" ] || [ -n "$TEMP" ] || UARGS+=(--source "$SOURCE")
   "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" "${UARGS[@]}" </dev/null
@@ -172,5 +293,12 @@ fi
 # --instance (w14, docs/instances.md): a second instance's daemon names its own LaunchAgent unless --service does.
 SVC=()
 if [ -n "$SERVICE" ]; then SVC=(--service "$SERVICE"); elif [ -z "$INSTANCE" ]; then SVC=(--service com.fffactory.daemon); fi
+# w7001 (docs/machine-config.md): a fresh install takes its own fence and machine config switch; enforce writes the
+# machine config file's chosen keys into the new daemon.json, only with the fence on.
+[ -z "${WFENCE:-}" ] || SVC+=(--worker-fence "$WFENCE")
+[ -z "${MCONFIG:-}" ] || SVC+=(--machine-config "$MCONFIG")
+[ -z "${MCWRITERS:-}" ] || SVC+=(--machine-config-writers "$MCWRITERS")
+[ -z "${MSTANDARD:-}" ] || SVC+=(--machine-standard "$MSTANDARD")
+[ -z "${MCFILE:-}" ] || SVC+=(--machine-config-file "$MCFILE")
 printf '%s\n' "$CRED" | "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" install --root "$ROOT" --portal-url "$PORTAL" \
   --max-sandboxes "$MAXSB" --max-agents-per-sandbox "$MAXAG" --max-unity "$MAXU" --slots "$SLOTS" ${SVC[@]+"${SVC[@]}"} --repo-url "$REPO" --credential-stdin $EXTRA

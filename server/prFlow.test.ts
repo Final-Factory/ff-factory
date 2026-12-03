@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { atlasWarning, ciVerdict, ghAuthProblem, installPrShim, parseArgs, prMain, type PrDeps, type Ran } from '../machine/prFlow.ts';
+import { atlasWarning, ciVerdict, ghAuthProblem, ghAvailableFields, installPrShim, parseArgs, prMain, type PrDeps, type Ran } from '../machine/prFlow.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpFont } from './tmpFontFixture.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * ff-pr (w1478, machine/prFlow.ts): a worker's push, PR, landed check (w907) and merge on green, one command each. The
@@ -105,11 +106,11 @@ test('push: a merge conflict stops before the push and names the files', () => {
   assert.match(d.said, /conflicts in:\nserver\/a\.ts/);
 });
 
-test('push: no PR and no title asks for one; with a title it opens it on the base and checks it landed', () => {
+test('push: no PR and no title asks for one; with a title it opens it on the base and checks it landed', (t) => {
   const none = fake({ ...base, 'gh pr view': fail('no pull requests found') });
   assert.equal(prMain(['push', '--base', 'master'], none), 1);
   assert.match(none.said, /has no open PR/);
-  const body = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ffpr-')), 'body.md');
+  const body = path.join(tmpDir('ffpr-', t), 'body.md');
   fs.writeFileSync(body, 'Request: w1478\n');
   const d = fake({ ...base, 'gh pr view': [fail('no pull requests found'), ok(pr())], 'gh pr create': ok('https://github.com/Final-Factory/ff-factory/pull/7\n') });
   assert.equal(prMain(['push', '--base', 'master', '--title', 'w1478: x', '--body-file', body], d), 0);
@@ -222,8 +223,8 @@ test('merge: a PR with no run whose files are all under the base workflows\' pat
   assert.doesNotMatch(pushed.said, /blocked_on/);
 });
 
-test('installPrShim writes ff-pr for sh and cmd, pointing at the script', () => {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ffpr-bin-'));
+test('installPrShim writes ff-pr for sh and cmd, pointing at the script', (t) => {
+  const bin = tmpDir('ffpr-bin-', t);
   installPrShim(bin, '/usr/bin/node', ['--experimental-strip-types'], '/app/machine/prFlow.ts');
   assert.match(fs.readFileSync(path.join(bin, 'ff-pr'), 'utf8'), /exec "\/usr\/bin\/node" "--experimental-strip-types" "\/app\/machine\/prFlow\.ts" "\$@"/);
   assert.match(fs.readFileSync(path.join(bin, 'ff-pr.cmd'), 'utf8'), /"\/app\/machine\/prFlow\.ts" %\*/);
@@ -294,4 +295,145 @@ test('w5430: ff-pr refuses loudly before any push when gh cannot authenticate, a
   const app = fake({ 'gh auth status': { code: 1, out: '', err: 'x' } });
   assert.equal(ghAuthProblem(app, { FF_GH_APP_NAMES: 'a' }), undefined, 'a GitHub App run is left out');
   assert.deepEqual(app.ran, []);
+});
+
+test('w5836: a gh without baseRefOid (2.46.0 on biscuit) still finds the PR; any other gh failure is said in gh\'s words', () => {
+  // gh 2.46.0's own answer to a field it lacks (w5140 saw it on biscuit), which ff-pr used to hide as "no PR".
+  const old = fail('Unknown JSON field: "baseRefOid"\nAvailable fields:\n  additions\n  baseRefName\n  headRefName\n  headRefOid\n  isCrossRepository\n  mergeable\n  number\n  state\n  statusCheckRollup\n  url\n');
+  const green = ok(JSON.stringify([{ databaseId: 1, workflowName: 'ci', status: 'completed', conclusion: 'success' }]));
+  const d = fake({ 'gh pr view 7 --json number,url,headRefOid,mergeable,state,baseRefName,baseRefOid,': old, 'gh pr view 7 --json': ok(pr()), 'gh api repos/Final-Factory/ff-factory/pulls/7 --jq .base.sha': ok(`${OLD}\n`), 'gh run list': green });
+  assert.equal(prMain(['status', '7'], d), 0, d.said);
+  assert.ok(d.ran.includes('gh pr view 7 --json number,url,headRefOid,mergeable,state,baseRefName,headRefName,isCrossRepository'), d.ran.join('\n'));
+  assert.ok(!d.said.includes('no PR'), d.said);
+  // Never the checks rollup, which a fine-grained token is refused (w2015).
+  assert.ok(!d.ran.some((l) => l.includes('statusCheckRollup')), d.ran.join('\n'));
+
+  const auth = fake({ 'gh pr view': fail('HTTP 401: Requires authentication (https://api.github.com/graphql)\nTry authenticating with:  gh auth login') });
+  assert.equal(prMain(['status', '7'], auth), 1);
+  assert.match(auth.said, /^ff-pr: no PR 7: gh pr view failed: HTTP 401: Requires authentication/);
+  assert.equal(auth.ran.filter((l) => l.startsWith('gh pr view')).length, 1);
+
+  // push: a gh failure is not "no PR", so nothing is pushed and gh's words are shown.
+  const push = fake({ ...base, 'gh pr view': fail('HTTP 401: Requires authentication') });
+  assert.equal(prMain(['push', '--title', 't', '--body-file', 'b.md'], push), 1);
+  assert.match(push.said, /gh pr view failed, so nothing is pushed: HTTP 401/);
+  assert.ok(!push.ran.some((l) => l.startsWith('git push') || l.startsWith('gh pr create')), push.ran.join('\n'));
+});
+
+test('w5836: ghAvailableFields reads gh\'s field list only from an Unknown JSON field answer', () => {
+  assert.deepEqual([...(ghAvailableFields('Unknown JSON field: "x"\nAvailable fields:\n  number\n  url\n') ?? [])], ['number', 'url']);
+  assert.equal(ghAvailableFields('no pull requests found for branch "w1"'), undefined);
+});
+
+test("w6038: push and merge refuse in an ffu slot another session holds, naming its holder and branch; the holder's own run goes on", (t) => {
+  const dir = tmpDir('ff-w6038-pr-', t);
+  const slot = path.join(dir, 'ffu-sandboxes', 'slot2');
+  const wt = path.join(slot, 'ffu');
+  fs.mkdirSync(path.join(wt, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.git', 'HEAD'), 'ref: refs/heads/w1478-x\n');
+  fs.writeFileSync(path.join(slot, 'holder'), '# ffu-slot\nholder aaaa1111\nbranch w1478-x\n');
+  for (const cmd of ['push', 'merge']) {
+    const b = Object.assign(fake({ ...base, 'gh pr view': ok(pr()) }), { cwd: wt, env: { FF_SESSION_ID: 'bbbb2222' } });
+    assert.equal(prMain([cmd], b), 1, cmd);
+    assert.match(b.said, new RegExp(`^ffu-slot: refused: ff-pr ${cmd} in ffu slot slot2 .*which session aaaa1111 holds on branch w1478-x; you are session bbbb2222\\.`));
+    assert.deepEqual(b.ran, [], 'nothing ran: no merge of the base, no push');
+  }
+  const status = Object.assign(fake({ ...base, 'gh pr view': ok(pr()) }), { cwd: wt, env: { FF_SESSION_ID: 'bbbb2222' } });
+  prMain(['status'], status);
+  assert.ok(!/refused/.test(status.said), 'status only reads');
+  const a = Object.assign(fake({ ...base, 'gh pr view': ok(pr()) }), { cwd: wt, env: { FF_SESSION_ID: 'aaaa1111' } });
+  assert.equal(prMain(['push'], a), 0, a.said);
+  assert.ok(a.ran.includes('git push -u origin HEAD:refs/heads/w1478-x'));
+});
+
+test('w7771: ff-pr merge counts runs gh run list missed (filtered search unindexed), workflow_dispatch ones included, read through the check runs', () => {
+  const R = 'repos/Final-Factory/ff-factory';
+  // gh api --paginate --jq: one details_url per line, every page
+  const cr = (ids: number[]) => ok(ids.flatMap((id) => [`https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}1`, `https://github.com/Final-Factory/ff-factory/actions/runs/${id}/job/${id}2`, '']).join('\n'));
+  const run = (id: number, name: string, file: string, conclusion: string, head = SHA) => ok(JSON.stringify({ id, name, path: `.github/workflows/${file}`, event: 'workflow_dispatch', status: 'completed', conclusion, head_sha: head }));
+  // the base's workflows: ci.yml and windows.yml run on every pull request, vm-scripts.yml only on vm/**, release.yml never
+  const yamls: Record<string, string> = {
+    'ci.yml': 'on:\n  pull_request:\n  push:\n    branches: [main]\n',
+    'windows.yml': 'on: [pull_request, workflow_dispatch]\n',
+    'vm-scripts.yml': "on:\n  pull_request:\n    branches: [main]\n    paths: ['vm/**']\n",
+    'release.yml': 'on:\n  push:\n    tags: [v*]\n',
+  };
+  const at = (ref: string, names: Record<string, string>) => ({
+    [`gh api ${R}/contents/.github/workflows?ref=${ref}`]: ok(Object.keys(names).join('\n') + '\n'),
+    ...Object.fromEntries(Object.entries(names).map(([n, y]) => [`gh api -H Accept: application/vnd.github.raw ${R}/contents/.github/workflows/${n}?ref=${ref}`, ok(y)])),
+  });
+  const workflows = { ...at('main', yamls), ...at(SHA, yamls) };
+  const world = (conclusion: string, files = 'server/x.ts\n', ids = [11, 12, 13]) => ({
+    ...base,
+    'git branch --show-current': ok('w1478-x\n'),
+    'gh pr view': [ok(pr()), ok(pr({ state: 'MERGED' }))],
+    'gh run list': ok('[]'),
+    [`gh api ${R}/commits/${SHA}/check-runs`]: cr(ids),
+    [`gh api ${R}/actions/runs/11`]: run(11, 'CI', 'ci.yml', conclusion),
+    [`gh api ${R}/actions/runs/12`]: run(12, 'Windows tests', 'windows.yml', 'success'),
+    // a check run pointing at a run of another commit does not count
+    [`gh api ${R}/actions/runs/13`]: run(13, 'Stale', 'vm-scripts.yml', 'failure', OLD),
+    [`gh api ${R}/pulls/7/files`]: ok(files),
+    ...workflows,
+  });
+  const green = fake(world('success'));
+  assert.equal(prMain(['merge'], green), 0, green.said);
+  assert.ok(green.ran.includes(`gh pr merge 7 --merge --match-head-commit ${SHA}`), green.ran.join('\n'));
+  assert.equal(green.ran.filter((l) => l.startsWith(`gh api ${R}/actions/runs/11`)).length, 1, 'each run is read once');
+  const red = fake(world('failure'));
+  assert.equal(prMain(['merge'], red), 1);
+  assert.match(red.said, /red: CI \(failure, run 11\)/);
+  // w7760's caution: a hand start that left out a workflow the pull request would run is not green; ff-pr waits and names it
+  const noWin = fake(world('success', 'server/x.ts\n', [11]));
+  assert.equal(prMain(['merge'], noWin), 3, noWin.said);
+  assert.ok(!noWin.ran.some((l) => l.startsWith('gh pr merge')));
+  assert.match(noWin.said, /windows\.yml \(no run on this head, and the pull request would run it: gh workflow run windows\.yml --ref /);
+  // a path-filtered workflow counts only when the PR's files meet its filter
+  const vm = fake(world('success', 'server/x.ts\nvm/setup.sh\n'));
+  assert.equal(prMain(['merge'], vm), 3, vm.said);
+  assert.match(vm.said, /vm-scripts\.yml \(no run on this head/);
+  assert.doesNotMatch(vm.said, /release\.yml/);
+  // the PR's files unreadable: not green either
+  const blind = fake({ ...world('success'), [`gh api ${R}/pulls/7/files`]: fail('HTTP 502') });
+  assert.equal(prMain(['merge'], blind), 3, blind.said);
+  assert.match(blind.said, /its changed files could not be read/);
+  // check runs unreadable: still "none", as before
+  const none = fake({ 'gh pr view': ok(pr()), 'gh run list': ok('[]'), [`gh api ${R}/commits/${SHA}/check-runs`]: fail('HTTP 403') });
+  assert.equal(prMain(['merge'], none), 3);
+  assert.match(none.said, /no workflow run on this head yet/);
+  // runs gh run list found keep the old reading: no workflow-file check
+  // a workflow the PR adds runs on it: required too (gh workflow run cannot start it, so the message says so); one the PR
+  // deletes is not; a base one the (older) head lacks still is
+  const added = fake({ ...world('success', 'server/x.ts\n.github/workflows/new.yml\n'), ...at(SHA, { ...yamls, 'new.yml': 'on: pull_request\n' }) });
+  assert.equal(prMain(['merge'], added), 3, added.said);
+  assert.match(added.said, /new\.yml \(no run on this head, and the pull request would run it; it is new in this pull request, so gh workflow run cannot start it/);
+  // a head behind its base: an untouched workflow is read from the base (the merge commit's copy), not the head's stale one
+  const stale = fake({ ...world('success', 'docs/x.md\n', [12]), ...at(SHA, { ...yamls, 'ci.yml': "on:\n  pull_request:\n    paths: ['src/**']\n" }) });
+  assert.equal(prMain(['merge'], stale), 3, stale.said);
+  assert.match(stale.said, /ci\.yml \(no run on this head/);
+  assert.ok(!stale.ran.some((l) => l.includes(`workflows/ci.yml?ref=${SHA}`)), 'the head copy of an untouched workflow is not read');
+  // a workflow the PR changes is read from the head: narrowed to src/**, a docs-only PR does not run it
+  const narrowed = fake({ ...world('success', 'docs/x.md\n.github/workflows/ci.yml\n', [12]), ...at(SHA, { ...yamls, 'ci.yml': "on:\n  pull_request:\n    paths: ['src/**']\n" }) });
+  assert.equal(prMain(['merge'], narrowed), 0, narrowed.said);
+  const { 'windows.yml': _w, ...noWindows } = yamls;
+  const deleted = fake({ ...world('success', 'server/x.ts\n.github/workflows/windows.yml\n', [11]), ...at(SHA, noWindows) });
+  assert.equal(prMain(['merge'], deleted), 0, deleted.said);
+  const behind = fake({ ...world('success', 'server/x.ts\n', [11]), ...at(SHA, noWindows) });
+  assert.equal(prMain(['merge'], behind), 3, behind.said);
+  assert.match(behind.said, /windows\.yml \(no run on this head/);
+  // over MAX_FILES: path filters are not read (vm-scripts.yml is required), a workflow with no pull_request trigger never is
+  const many = Array.from({ length: 301 }, (_, i) => `server/f${i}.ts`).join('\n') + '\n';
+  const big = fake(world('success', many));
+  assert.equal(prMain(['merge'], big), 3, big.said);
+  assert.match(big.said, /vm-scripts\.yml \(no run on this head/);
+  assert.doesNotMatch(big.said, /release\.yml/);
+  // the head's workflows unreadable: not green
+  const headBlind = fake({ ...world('success'), [`gh api ${R}/contents/.github/workflows?ref=${SHA}`]: fail('HTTP 502') });
+  assert.equal(prMain(['merge'], headBlind), 3, headBlind.said);
+  assert.match(headBlind.said, /the head's workflows could not be listed/);
+  // check runs past the first page are read (--paginate)
+  assert.ok(green.ran.some((l) => l.startsWith(`gh api ${R}/commits/${SHA}/check-runs?per_page=100 --paginate`)));
+  const listed = fake({ 'gh pr view': [ok(pr()), ok(pr({ state: 'MERGED' }))], 'gh run list': ok(JSON.stringify([{ databaseId: 9, workflowName: 'ci', status: 'completed', conclusion: 'success' }])) });
+  assert.equal(prMain(['merge'], listed), 0, listed.said);
+  assert.ok(!listed.ran.some((l) => l.includes('/pulls/7/files')));
 });

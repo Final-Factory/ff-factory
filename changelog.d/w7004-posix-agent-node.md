@@ -1,0 +1,1 @@
+- Mac and Linux agents now run the installer's pinned node 24.22.1 (`<root>/daemon/node-v24.22.1/bin`, first on their PATH once it answers its version), as Windows agents already did; the drift check's agentNode line reads it, so biscuit's and m5's "off the pins" agentNode lines clear once their install has placed it (w7004).

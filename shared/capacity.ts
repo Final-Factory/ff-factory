@@ -10,7 +10,8 @@
 // the game's needs only an agent slot, not a free game sandbox, an editor or RAM for Unity. needsOf says which a request is.
 import { desktopLacks, needsWindow, pairDrivesMenus, windowLacks, type DesktopSession } from './desktop.ts';
 import { steamAccountText, steamLacks, steamSignedIn, type SteamClient } from './steam.ts';
-import type { PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
+import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
+import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
 
 /**
  * Words that say a request waits for room: "a free sandbox", "all in use", "no free slot", "waiting for an editor",
@@ -241,6 +242,15 @@ export const MIN_PRIORITIES: readonly MinPriority[] = ['normal', 'high', 'urgent
 const LEVEL: Record<string, number> = { low: 0, normal: 0, high: 1, urgent: 2, frantic: 3, release: 3 }; // release: frantic's name before w4710
 
 /** Whether a computer whose lowest priority is `min` takes work of `priority` (a request's priority now; unknown is normal). */
+/**
+ * Whether a hold's exceptions (placement.holdExcept w1863, a drain's except w5878; lower-case request ids) let a worker for
+ * one of `ids` through (w6876): the one test behind holdReason, list_machines' hold view, placement, the room a request
+ * fits, the capacity ping and the Queued WRONG flag. Before w6876 only holdReason and the hold view read the list, so
+ * lothlaptop, drained except for w6665, w5403, w5603 and w6342, started none of them by itself.
+ */
+export const holdLetsThrough = (except: readonly string[] | undefined, ids: string | readonly string[] | undefined): boolean =>
+  !!except?.length && (typeof ids === 'string' ? [ids] : ids ?? []).some((id) => except.includes(id.trim().toLowerCase()));
+
 export const admitsPriority = (min: MinPriority | undefined, priority: string | undefined): boolean => (LEVEL[priority ?? 'normal'] ?? 0) >= (LEVEL[min ?? 'normal'] ?? 0);
 
 /** "high and urgent work only", "urgent work only": what a reserved computer takes. */
@@ -343,6 +353,14 @@ export const PAIR_HOLD_MS = 45 * 60_000;
  */
 export const TIMED_HOLD_MS = 20 * 60_000;
 
+/**
+ * How long a computer's free place stays held for an older or higher leg (w1863's WorkItem.legs) that nobody started there
+ * (w5860), from when that computer's room began. A leg fits one place, so it can start the moment the hold begins; the bound
+ * only covers a dispatcher that does not: the WRONG flag tells it after 10 min (flagQueuedWithRoom), and 30 min leaves it two
+ * capacity pings to act. A judgment, not a measurement.
+ */
+export const LEG_HOLD_MS = 30 * 60_000;
+
 /** What a computer with room is, for whether a request can run there (w1944, RoomNow.fit): its platform, and w1861's no-timed-runs reason. */
 export interface RoomFit {
   platform?: string;
@@ -355,8 +373,18 @@ export interface RoomFit {
   desktop?: DesktopSession;
   /** w3396: why its sandbox drive is too low for a new Rust (cargo) worker, under CARGO_MIN_FREE_GB free; absent when it has room or nobody knows. */
   cargoShort?: string;
+  /** w7548 (ffuSlotsFullOf): every ffu build slot it may have is held, so a new FFU worker there waits for one; absent: one is free, or nobody knows. */
+  ffuSlotsFull?: string;
+  /** w7548 (ffuSlotFreeOf): its daemon reports an ffu build slot to take, or room to make one. */
+  ffuSlotFree?: boolean;
   /** w4601: the ready players its shared player cache holds (machine/playerCache.ts); a pair leg prefers the computer with its commit's. */
   playerCache?: PlayerCacheReport;
+  /** w5965: its worker fence's state (Machine.fence); absent: not reported. A pair run of a pre-w5297 player goes only where it is off. */
+  fence?: 'off' | 'setting_up' | 'on' | 'failed';
+  /** w6003: the integrity level its Windows sandbox agents were measured at (Machine.fence.agentIntegrity); absent: not measured. */
+  agentIntegrity?: AgentIntegrity;
+  /** Why it could not be measured. */
+  agentIntegrityWhy?: string;
 }
 
 /** The player cache's build target for a platform (scripts/nightly/player_cache.py TARGETS), or undefined. */
@@ -424,6 +452,114 @@ export function cargoShortOf(freeBytes: number | undefined): string | undefined 
 }
 
 /**
+ * w7548: why a computer's ffu build slots take no new FFU worker now, or undefined. Full means none is free to take (released,
+ * or a stale hold the next take frees: FfuSlotView.free) and it may make no more (as many as its max). No report: unknown,
+ * which is not full. On the evening of 2026-12-01 about 9 FFU workers on lothdesktop waited 30 to 60 minutes each on its 4
+ * held slots while m5 had slot3 free: placement never read the slots. `placed` (the review's P2-2): the FFU workers started
+ * there since that report that hold no slot in it. The report comes every 2 minutes (machine/daemon.ts FFU_REPORT_MS), so
+ * without them a burst of FFU work all went to the one computer with a free slot; once they use up its slots to take, it
+ * counts as full too.
+ */
+export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0): string | undefined {
+  if (!r) return undefined;
+  const take = ffuSlotsToTake(r);
+  if (take > placed) return undefined;
+  if (!take) return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
+  return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} placed there since its last slot report at ${r.at.slice(11, 16)} UTC, so a new FFU worker there waits for one (w7548)`;
+}
+
+/** w7548: the ffu build slots a computer's report shows a new FFU worker can take now: free ones, and those it may still make. */
+export const ffuSlotsToTake = (r: FfuSlotsReport): number => r.slots.filter((s) => s.free).length + Math.max(0, r.max - r.slots.length);
+
+/**
+ * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many started after its
+ * slot report `r` and hold no slot in it: each will take one of its slots to take that the report still shows (P2-2).
+ */
+export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly { id: string; createdAt: string }[]): number {
+  if (!r) return 0;
+  const at = Date.parse(r.at);
+  const holders = new Set(r.slots.map((s) => s.holder).filter(Boolean));
+  return workers.filter((w) => Date.parse(w.createdAt) > at && !holders.has(w.id)).length;
+}
+
+/**
+ * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
+ * `placed` FFU workers started there since that report have not taken yet; false when unknown.
+ */
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && ffuSlotsToTake(r) > placed;
+
+/** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
+export interface FfuMoveOffer {
+  session: string;
+  from: string;
+  since: string;
+  branch?: string;
+  to: string[];
+}
+
+/**
+ * w7581: the waiters to offer a move: in line on a computer for FFU_MOVE_AFTER_MS or more, still asking (seen within
+ * FFU_WAITER_GONE_MS), holding no slot on any computer, while another online computer with room shows a slot to take
+ * (Computer.ffuSlotFree, which counts the FFU workers placed there since its report). Each computer's report is its daemon's
+ * `ffu-slot list --json` (every 2 min). Every computer that reports slots runs ffu with the toolchain ffu-slot pins (Rust
+ * 1.94.0), so any of them can build it. `to` goes most slots to take first.
+ */
+export function ffuMoveOffers(places: readonly { id: string; online: boolean; room: boolean; ffuSlotFree?: boolean; report?: FfuSlotsReport }[], now: number): FfuMoveOffer[] {
+  const holders = new Set(places.flatMap((p) => p.report?.slots.map((s) => s.holder).filter((h): h is string => !!h) ?? []));
+  const open = places.filter((p) => p.online && p.room && p.ffuSlotFree && p.report).sort((a, b) => ffuSlotsToTake(b.report!) - ffuSlotsToTake(a.report!));
+  const out: FfuMoveOffer[] = [];
+  for (const p of places) {
+    for (const w of p.report?.waiters ?? []) {
+      if (holders.has(w.session) || out.some((o) => o.session === w.session)) continue;
+      if (now - (Date.parse(w.since) || now) < FFU_MOVE_AFTER_MS || now - (Date.parse(w.seen) || 0) >= FFU_WAITER_GONE_MS) continue;
+      const to = open.filter((x) => x.id !== p.id).map((x) => x.id);
+      if (to.length) out.push({ session: w.session, from: p.id, since: w.since, ...(w.branch ? { branch: w.branch } : {}), to });
+    }
+  }
+  return out;
+}
+
+/**
+ * w7548: of `ids`, the computers with room that FFU work `w` fits, those it should go to: a computer whose ffu build slots
+ * are all held (RoomFit.ffuSlotsFull) loses to one whose report shows a slot to take (RoomFit.ffuSlotFree). Soft: when none
+ * of `ids` is known to have one, or none is known to be full, or `w` is not FFU work, every one stays (a computer with no
+ * report is neither). `passed`: the full ones left out, each with why. `given`: that pass already made (roomShares), used instead.
+ */
+export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo'>>, ids: readonly string[], fit: Readonly<Record<string, RoomFit>> | undefined, given?: readonly { id: string; why: string }[]): { ids: string[]; passed: { id: string; why: string }[] } {
+  if (!isCargoRepo(w.repo)) return { ids: [...ids], passed: [] };
+  // The pass the room shares made for it against the room older work leaves (RoomShare.ffuPassed): the Queued line, the WRONG
+  // flag and decide_work queue read that one, so they name the computer its share names.
+  if (given) return { ids: ids.filter((id) => !given.some((g) => g.id === id)), passed: given.filter((g) => ids.includes(g.id)) };
+  const full = ids.filter((id) => fit?.[id]?.ffuSlotsFull);
+  const open = ids.filter((id) => fit?.[id]?.ffuSlotFree);
+  if (!full.length || !open.length) return { ids: [...ids], passed: [] };
+  return { ids: ids.filter((id) => !fit?.[id]?.ffuSlotsFull), passed: full.map((id) => ({ id, why: `${id}: ${fit![id]!.ffuSlotsFull}; ${open.join(', ')} ${open.length === 1 ? 'has' : 'have'} room and an ffu slot to take` })) };
+}
+
+/**
+ * Why a computer cannot take a leg of a pair run of a pre-w5297 player (WorkPair.legacyData), or undefined. That player
+ * writes the owner's own data folder, which is Medium on Windows (w5944, w5966), so on Windows a leg goes only where a
+ * sandbox agent was MEASURED at Medium or above (WorkerFenceReport.agentIntegrity, machine/agentIntegrity.ts, w6003):
+ * not by the fence setting, since w6002 went on lothdesktop/slot5 and its worker measured itself at Low. An unmeasured
+ * level is refused. On a Mac the fence must be off; Linux has no pre-1.0 multiplayer build. `f` undefined: nothing
+ * reported, refused.
+ */
+export function legacyUnfitWhy(pair: Pick<WorkPair, 'legacyData'>, id: string, f: RoomFit | undefined): string | undefined {
+  const old = `this pair run's player predates w5297 (${pair.legacyData})`;
+  if (!f) return `${id} has reported nothing placement reads (platform, worker fence), and ${old}: it goes only where a sandbox agent was measured at Medium integrity (w6003)`;
+  if (f.platform === 'linux') return `${id} is on Linux, and ${old}: pre-1.0 has no Linux multiplayer build (w5965)`;
+  if (f.platform === 'win32') {
+    const lvl = f.agentIntegrity;
+    if (lvl === 'medium' || lvl === 'high' || lvl === 'system') return undefined;
+    const seen = lvl ? `its sandbox agents were measured at ${lvl[0].toUpperCase()}${lvl.slice(1)} integrity${lvl === 'low' ? ' (S-1-16-4096)' : ''}` : `its sandbox agents' integrity level has not been measured${f.agentIntegrityWhy ? ` (${f.agentIntegrityWhy})` : ' (its daemon predates w6003 or has not reported)'}`;
+    return `${id}: ${seen}, and ${old}: it writes the owner's own data folder, which only a Medium agent can write (w5944, w6003)`;
+  }
+  if (!f.platform && !f.fence) return `${id} has not reported its platform or worker fence, and ${old}: it goes only where a sandbox agent was measured at Medium integrity (w6003)`;
+  if (f.fence && f.fence !== 'off') return `${id}'s worker fence is ${f.fence === 'setting_up' ? 'setting up' : f.fence}, and ${old}: it writes the owner's own data folder, which a fenced worker cannot write (w5944, w5965); it goes on a computer whose fence is off`;
+  return undefined;
+}
+
+/**
  * Why computer `id` cannot take `w` although it has room (w1944), or undefined when it can: timed work on a computer that
  * takes no timed runs (m5, w1861/w1872) or on another platform than the one its words name (w1628), and an MP scenario on a
  * Mac (needsMpPeers). w1944 (2026-10-23 22:13 UTC): list_work flagged w1941 and w1942, two urgent MP scenario fixes, "Queued
@@ -434,9 +570,16 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
   // w2041: a retry of a pair run never goes back to a computer an earlier leg failed on.
   if (w.pair?.avoid?.includes(id)) return `${id} is where an earlier leg of this pair run failed (${w.pair.retryOf ?? 'its first run'}): a retry goes on other computers (w2041)`;
   const f = fit?.[id];
+  // w6003: unknown facts fit, except for a pre-w5297 pair run, which goes only where Medium was measured.
+  if (w.pair?.legacyData) {
+    const why = legacyUnfitWhy(w.pair, id, f);
+    if (why) return why;
+  }
   if (!f) return undefined;
   // w4621: every leg of a pair run runs a game player (or an FFU client), which a no-players computer (the m3) never runs.
   if (w.pair && f.noPlayers) return `${id} runs no game players (${f.noPlayers}), and every leg of a pair run runs one`;
+  // w5965: a player from before w5297 (the 0.50 line) writes the owner's own data folder, which a fenced worker cannot
+  // write (Windows: LocalLow, labelled Medium; SHGetKnownFolderPath ignores a child's USERPROFILE, so it cannot be moved).
   // w3396: an FFU worker's cargo target grows to many GB; a drive under the line takes none until the clean-up frees it.
   if (f.cargoShort && isCargoRepo(w.repo)) return `${id}: ${f.cargoShort}`;
   // w2459: a pair run that needs Steam (lobbies, a Steam host or join) goes only where Steam is signed in.
@@ -469,6 +612,29 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
   if (mp) return w.pair ? `${id} is a Mac, and each leg of this pair run starts ${mp}'s host and its client on its own computer: ${MAC_REFUSES_SCENARIO}` : `${id} is a Mac, which refuses the multiplayer client its MP scenario starts (w665)`;
   return undefined;
 }
+
+/**
+ * w5988: what the brief of a pair run whose player predates w5297 says about checking the level. Git Bash's `whoami` is
+ * coreutils (no /groups), and Git Bash rewrites a bare `/groups` into a path (`V:/ffw/tools/git/groups`, measured on
+ * lothdesktop 2026-11-26), so the check names Windows' own whoami.exe and turns that rewrite off.
+ */
+export const LEGACY_INTEGRITY_CHECK =
+  "Its player predates w5297 and writes the owner's own data folder, which a Low-integrity worker cannot write (w5944, w5966): " +
+  "on Windows, first check your level with `MSYS2_ARG_CONV_EXCL='*' \"$SYSTEMROOT/System32/whoami.exe\" /groups | grep \"Mandatory Level\"` " +
+  "(Git Bash's own `whoami` is coreutils and has no /groups, and without MSYS2_ARG_CONV_EXCL Git Bash turns /groups into a path). " +
+  '`Medium Mandatory Level` runs it; at `Low Mandatory Level` (S-1-16-4096) run nothing, and report that this computer was the wrong one (w5988).';
+
+/** w5965: what pairText says of a pair run whose player predates w5297 (WorkPair.legacyData). */
+export const PAIR_LEGACY = 'only on Windows computers whose sandbox agents were measured at Medium integrity (or a Mac whose fence is off), never Linux (its player predates w5297 and writes the owner\'s own data folder)';
+
+/**
+ * w5965: whether a pair run's words say its player predates w5297: a pre-1.0 build, the 0.50 line (0.50.x.y), or the words
+ * themselves. A judgment from w5944's brief ("the 0.50 line at ac80d7b0", "pre-1.0"); request_pair legacy_data "none" says no.
+ */
+export const mentionsLegacyPlayer = (...texts: (string | undefined)[]): boolean => texts.some((t) => !!t && /\bpre-1\.0\b|\b0\.50\.\d|\b0\.50 line\b|predates w5297/i.test(t));
+
+/** w5965: the mark a pair run gets when its words say its player predates w5297 (mentionsLegacyPlayer). */
+export const LEGACY_READ = 'read from its words: pre-1.0 or the 0.50 line; request_pair legacy_data "none" says it does not';
 
 /** The most computers one pair run takes at once (w1945; a judgment: the game's own pair scenarios use 2, the honest co-op 3). */
 export const PAIR_MAX_LEGS = 4;
@@ -650,4 +816,14 @@ export const warmText = (warm: NonNullable<WorkPair['warm']>): string =>
 /** The computer of a sandbox ref ("machine/slotN"). */
 const refMachine = (ref: string): string => ref.split('/')[0];
 
-export const pairText = (p: WorkPair): string => `a pair run of ${p.legs} ${p.legs === 1 ? 'leg' : 'legs'}${p.crossOs ? `, cross-OS (${p.crossOs})` : `, ${PAIR_ANY_OS}`}${p.steam ? `, ${PAIR_STEAM} (${p.steam})` : ''}${p.menus && !p.steam ? `, only on computers whose screen is unlocked (it clicks the game's menus: ${p.menus})` : ''}${p.timed ? ', timed (exclusive tickets: not on a computer that takes no timed runs)' : ''}${p.split ? `, its peers spread (a Mac may host: ${p.split})` : ''}${p.avoid?.length ? `, not on ${p.avoid.join(' or ')}` : ''}`;
+export const pairText = (p: WorkPair): string => `a pair run of ${p.legs} ${p.legs === 1 ? 'leg' : 'legs'}${p.crossOs ? `, cross-OS (${p.crossOs})` : `, ${PAIR_ANY_OS}`}${p.steam ? `, ${PAIR_STEAM} (${p.steam})` : ''}${p.menus && !p.steam ? `, only on computers whose screen is unlocked (it clicks the game's menus: ${p.menus})` : ''}${p.timed ? ', timed (exclusive tickets: not on a computer that takes no timed runs)' : ''}${p.split ? `, its peers spread (a Mac may host: ${p.split})` : ''}${p.legacyData ? `, ${PAIR_LEGACY} (${p.legacyData})` : ''}${p.avoid?.length ? `, not on ${p.avoid.join(' or ')}` : ''}`;
+
+/**
+ * w6931: a requester's note that says outright the work needs a game sandbox ("needs game", "re-mark it needs game",
+ * "it needs a game sandbox", "needs the game sandbox lothlaptop/slot1"). Only this direction is read from words: game is
+ * the stricter need, so a misread note costs a game sandbox, never an editor a worker cannot open. A plain "not" or "no"
+ * just before it ("does not need a game sandbox") reads as nothing.
+ */
+const NOTE_NEEDS_GAME = /\b(?:needs?|requires?)\s+(?:a\s+|the\s+)?game(?:\s+sandbox)?\b/i;
+const NOTE_NOT_GAME = /\b(?:not|no|never|doesn't|does\s+not|don't|do\s+not)\s+(?:\w+\s+)?(?:needs?|requires?)\s+(?:a\s+|the\s+)?game\b/i;
+export const noteAsksGame = (text: string | undefined): boolean => !!text && NOTE_NEEDS_GAME.test(text) && !NOTE_NOT_GAME.test(text);

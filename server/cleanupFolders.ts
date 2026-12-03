@@ -4,7 +4,7 @@ import { gitExecFile } from './safeGit.ts';
 import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, OUTSIDE_ROOT_WHY, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
-import { finishedBulkIn, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, newestTopWrite, newestWrite, runnerJobWhy, RUNNER_KEPT, type ProcLite } from './installLeftovers.ts';
+import { finishedBulkIn, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, newestTopWrite, newestWrite, runnerJobWhy, runnerWorkRoute, RUNNER_KEPT, type ProcLite } from './installLeftovers.ts';
 import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type StaleEntry } from './cacheTrim.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
@@ -42,6 +42,8 @@ export interface CleanupFacts {
   root?: string;
   /** The workers' temp root, <root>/tmp. */
   tempRoot?: string;
+  /** Medium agents' own temp root, <root>/tmp-medium, once daemon.json mediumAgentFolders is on (w5862, w5869). */
+  mediumTempRoot?: string;
   sandboxes: { id: string; path: string }[];
   /** Sessions whose process runs here now. */
   live: string[];
@@ -158,6 +160,8 @@ export interface SlotContext {
   hosts?: string[];
   /** The same processes with their pids (w5235): an FFU runner's Runner.Worker and listener are found by pid and parent. */
   procList?: ProcLite[];
+  /** The platform a runner job folder's row is written for (w5929: on Windows it says how the daemon takes it); tests give their own. */
+  platform?: NodeJS.Platform;
   /** A runner's newest listener _diag log tail (machine/benchRunners.ts readListenerLog); tests give their own. */
   runnerLog?: (runner: string) => string | undefined;
 }
@@ -264,7 +268,7 @@ const agoMin = (ms: number) => `${Math.max(0, Math.round(ms / 60_000))} min`;
  * 1.9 GB each there, kept as "not provably build output". It counts when the checkout's .gitignore ignores /target (so no
  * worker's tracked work lies in it) and a folder right inside it carries cargo's tag.
  */
-function strayCargoOutput(slot: string): boolean {
+export function strayCargoOutput(slot: string): boolean {
   const target = path.join(slot, 'ffu', 'target');
   try {
     const ignore = fs.readFileSync(path.join(slot, 'ffu', '.gitignore'), 'utf8');
@@ -314,6 +318,13 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
     const last = await newestTopWrite(path.join(target, 'debug', 'incremental'));
     if (last > now - settleMs) return row('keep', `${what}: its incremental cache was written ${agoMin(now - last)} ago, within the settle time (a build may be running)`);
     return row('delete', `the debug/incremental cache of ${what}: worker ${holder} is stopped (a request of it is not closed), no running process names the slot, nothing written for ${agoMin(settleMs)}; its warm units stay and the next edit rebuilds this cache (rebuildable, w5240)`);
+  }
+  // w5796: a stray ffu/target goes from a held slot too once nothing in it was written for ffuSlotKeepHours, as the daemon's rule
+  // takes it (installLeftovers.ts, strayInTreeTarget): it is a build that missed the slot's own target, not its warm cache.
+  if (up && stray && ctx?.procs && !ctx.procs.some((c) => mentions(c, target))) {
+    const keepH = INSTALL_LEFTOVER_DEFAULTS.ffuSlotKeepHours;
+    const last = await newestTopWrite(target);
+    if (keepH > 0 && last <= now - keepH * 3_600_000) return row('delete', `${what}, in a slot held by worker ${holder}: no running process names it and nothing in it was written for ${agoMin(now - last)}, over ffuSlotKeepHours (${keepH} h); the slot's own target stays warm (rule ffu-slot-target, w5796)`);
   }
   if (up) return row('keep', `${what}: the slot is held by worker ${holder}, which runs or has a request not closed (ffu-slot list); its warm target saves the next build minutes`);
   if (!ctx?.procs) return row('keep', `${what}: the running processes could not be read to see that nothing builds in or runs from the slot`);
@@ -474,7 +485,7 @@ export async function judgeRunnerWorkPath(p: string, f: CleanupFacts, now: numbe
   const newest = await newestTopWrite(entry);
   if (newest > now - settle * 60_000) return row('keep', `${what}: written ${agoMin(now - newest)} ago, within the ${settle} min settle time (a job may have just ended or begun)`);
   const inside = norm(p) === norm(entry) ? '' : `inside ${what}: `;
-  return row('delete', `${inside}${what}, no job running on the runner (no Runner.Worker, no process from its _work, its listener not handed a job) and nothing in it written for ${settle} min; the next job checks out and builds again (rule ffu-runner-work, w3502)`);
+  return row('delete', `${inside}${what}, no job running on the runner (no Runner.Worker, no process from its _work, its listener not handed a job) and nothing in it written for ${settle} min; the next job checks out and builds again (rule ffu-runner-work, w3502)${(ctx.platform ?? process.platform) === 'win32' ? `. A fenced worker cannot delete it on Windows (the runners' Medium integrity label): ${runnerWorkRoute()}` : ''}`);
 }
 
 /**
@@ -588,6 +599,9 @@ export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: numb
   return row('delete', `${what}: no running process, pin, slot in use or worker with a request not closed uses it, last used ${agoMin(now - used)} ago, and not one of the ${PLAYER_CACHE_KEEP_NEWEST} newest builds; the next run that needs this commit builds it again (3 to 23 min). An idle player slot filled from it keeps its hard-linked files until that slot is emptied too`);
 }
 
+/** The agents' temp roots the facts name: the workers' and, once w5862's switch is on, Medium agents' own (w5869). */
+const tempRootsOf = (f: CleanupFacts): string[] => [f.tempRoot, f.mediumTempRoot].filter((t): t is string => !!t);
+
 /** The verdict for one path, wherever it is. */
 export function judgePath(p: string, f: CleanupFacts, now = Date.now(), slots?: SlotContext): FolderRow {
   const row = (kind: FolderRow['kind'], r: Pick<FolderRow, 'verdict' | 'why'>): FolderRow => ({ path: p, kind, ...r });
@@ -595,12 +609,13 @@ export function judgePath(p: string, f: CleanupFacts, now = Date.now(), slots?: 
   if (bad) return row('other', { verdict: 'keep', why: bad });
   const root = f.root!;
   if (!within(p, root) || norm(p) === norm(root)) return row('other', { verdict: 'keep', why: OUTSIDE_ROOT_WHY });
-  if (f.tempRoot && within(p, f.tempRoot) && norm(p) !== norm(f.tempRoot)) {
-    const first = norm(p).slice(norm(f.tempRoot).length + 1).split('/')[0]!;
+  const temp = tempRootsOf(f).find((t) => within(p, t) && norm(p) !== norm(t));
+  if (temp) {
+    const first = norm(p).slice(norm(temp).length + 1).split('/')[0]!;
     const sid = sessionOfDir(first);
     if (sid) {
       const r = judgeSession(sid, f);
-      const seen = r.verdict === 'delete' ? sessionSeen(sid, path.join(f.tempRoot, first), f, slots) : undefined;
+      const seen = r.verdict === 'delete' ? sessionSeen(sid, path.join(temp, first), f, slots) : undefined;
       return row('session-temp', seen ? { verdict: 'keep', why: seen } : r);
     }
     return row('other', { verdict: 'keep', why: 'not a worker temp folder (ffa-<session>)' });
@@ -742,7 +757,7 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   const bad = factsProblem(f, now);
   if (bad) return [{ path: f.root ?? '(no install folder)', kind: 'other', verdict: 'keep', why: bad }];
   const paths: string[] = [];
-  if (f.tempRoot) for (const e of entries(f.tempRoot)) if (e.isDirectory() && sessionOfDir(e.name)) paths.push(path.join(f.tempRoot, e.name));
+  for (const t of tempRootsOf(f)) for (const e of entries(t)) if (e.isDirectory() && sessionOfDir(e.name)) paths.push(path.join(t, e.name));
   for (const e of entries(path.join(f.root!, 'scratch'))) paths.push(path.join(f.root!, 'scratch', e.name));
   for (const e of entries(path.join(f.root!, 'players'))) if (e.isDirectory() && isSlotDir(e.name)) paths.push(path.join(f.root!, 'players', e.name));
   const ffu = path.join(f.root!, FFU_SLOTS_DIR);

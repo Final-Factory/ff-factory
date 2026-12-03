@@ -21,7 +21,24 @@ import type { Machine } from '../shared/types.ts';
 
 const GB = 1024 ** 3;
 const tmp = (name: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w1070-${name}-`));
-const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// w6869: git for Windows writes each new object to a tmp_obj file and renames it, and that rename opens the file for DELETE
+// once, with no retry (compat/mingw.c mingw_rename in v2.56.1.windows.1; its other refused renames are tried again after 0,
+// 1, 10, 20 and 40 ms). If another process has the new file open without FILE_SHARE_DELETE at that moment, the sharing
+// violation comes back as EACCES: "unable to write file .git/objects/7f/...: Permission denied" (BEAST, w6852's run4).
+// Nothing the test runs holds it (no indexer covers F:\ffw), so that one refusal is tried again here, the way git tries its
+// others. Any other failure, and this one past the last delay, still fails the test.
+const OBJECT_RENAME_REFUSED = /unable to write file \S*objects[\\/]\S+: Permission denied/;
+const git = (cwd: string, ...args: string[]) => {
+  for (const delay of [10, 100, 1000]) {
+    try {
+      return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch (e) {
+      if (!OBJECT_RENAME_REFUSED.test(String((e as { stderr?: string }).stderr))) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+  }
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+};
 
 // ---------------------------------------------------------------- the stored paths
 
@@ -90,8 +107,8 @@ test('the drive’s record: a root on it names the host folder, and is rebuilt f
 // ---------------------------------------------------------------- the daemon stays off the drive it remounts
 
 test('a root on its drive keeps the daemon, its logs and the credential in the host folder; the task names them there, with no junction', () => {
-  // The daemon's host guard is what remounts the drive (machine/hostGuard.ts): run from the drive, it would go with it (BEAST's
-  // C:\\ffw-anchor, docs/worker-root.md 2.2; review of #331 by e7618560).
+  // The daemon's host guard is what remounts the drive (machine/hostGuard.ts): run from the drive, it would go with it (review of
+  // #331 by e7618560; BEAST's planned C:\\ffw-anchor was never made, w7178).
   const l = layoutOf('V:\\ffw', 'D:\\work\\ffw');
   const P = path;
   assert.equal(l.daemon, P.join('D:\\work\\ffw', 'daemon'));
@@ -237,6 +254,36 @@ test('the reinstall’s check of the sandboxes: a commit no remote has, or an un
   const slotRisk = (await sandboxRisks(sandboxes)).find((r) => r.sandbox === 'slot4');
   assert.equal(slotRisk?.unpushed.length, 2, 'the side branch commit and the stash');
   assert.match(slotRisk!.unpushed.join('\n'), /\(stash, in this sandbox only\)/);
+  // w5924: a light agent folder holds no checkout; a clone a worker made in it with a commit no remote has is a risk.
+  const lightClone = path.join(sandboxes, 'agent-work', 'agent1', 'ff-factory');
+  git(base, 'clone', '-q', origin, lightClone);
+  fs.writeFileSync(path.join(lightClone, 'd.txt'), 'd');
+  git(lightClone, 'add', 'd.txt');
+  git(lightClone, '-c', 'user.name=t', '-c', 'user.email=t@e.invalid', 'commit', '-qm', 'light work');
+  const lightRisk = (await sandboxRisks(sandboxes)).find((r) => r.sandbox === 'agent-work/agent1/ff-factory');
+  assert.equal(lightRisk?.unpushed.length, 1, 'the commit in the light folder clone');
+  // w6018's review: a clone at the light folder itself ("git clone <url> .") and one nested deeper are found too.
+  for (const [rel, file] of [['agent-work/agent2', 'e.txt'], ['agent-work/agent3/sub/repo', 'f.txt']] as const) {
+    const at = path.join(sandboxes, ...rel.split('/'));
+    git(base, 'clone', '-q', origin, at);
+    fs.writeFileSync(path.join(at, file), file);
+    git(at, 'add', file);
+    git(at, '-c', 'user.name=t', '-c', 'user.email=t@e.invalid', 'commit', '-qm', 'light work');
+  }
+  const lightRisks = await sandboxRisks(sandboxes);
+  for (const rel of ['agent-work/agent2', 'agent-work/agent3/sub/repo']) {
+    assert.equal(lightRisks.find((r) => r.sandbox === rel)?.unpushed.length, 1, `the commit in ${rel}`);
+  }
+  // w6031: a tree deeper than the scan looks is a risk; a clone named like a build cache is searched.
+  fs.mkdirSync(path.join(sandboxes, 'agent-work', 'agent4', 'a', 'b', 'c', 'd', 'e'), { recursive: true });
+  const cacheNamed = path.join(sandboxes, 'agent-work', 'agent5', 'build');
+  git(base, 'clone', '-q', origin, cacheNamed);
+  fs.writeFileSync(path.join(cacheNamed, 'g.txt'), 'g');
+  git(cacheNamed, 'add', 'g.txt');
+  git(cacheNamed, '-c', 'user.name=t', '-c', 'user.email=t@e.invalid', 'commit', '-qm', 'light work');
+  const deeper = await sandboxRisks(sandboxes);
+  assert.match(deeper.find((r) => r.sandbox === 'agent-work/agent4/a/b/c/d')?.unpushed[0] ?? '', /not searched/, 'the tree past the depth');
+  assert.equal(deeper.find((r) => r.sandbox === 'agent-work/agent5/build')?.unpushed.length, 1, 'the clone named build');
   fs.rmSync(base, { recursive: true, force: true });
 });
 

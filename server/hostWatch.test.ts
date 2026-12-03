@@ -23,6 +23,15 @@ const until = async (what: string, cond: () => boolean, ms = 30_000) => {
   }
 };
 
+/** The time in a host's daemon.progress, 0 while it is missing or mid-write (an async writeFile truncates first: w6606). */
+const savedProgress = (dir: string) => {
+  try {
+    return Number(fs.readFileSync(hostFiles(dir).progress, 'utf8')) || 0;
+  } catch {
+    return 0;
+  }
+};
+
 const info = (id: string): SessionInfo => ({ id, kind: 'worker', title: `w799 ${id}`, status: 'running', permissionMode: 'default', createdAt: new Date().toISOString(), lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [] });
 
 /**
@@ -37,6 +46,7 @@ async function fakeHost(dir: string, o: { staleSec?: number; recordStart?: strin
   fs.writeFileSync(f.host, JSON.stringify({ hostProtocol: HOST_PROTOCOL, sessionId: path.basename(dir), pid: host.pid, startedAt: o.recordStart ?? new Date().toISOString() }));
   await until('the stand-in host started its child', () => fs.existsSync(path.join(dir, 'child.pid')) && Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8')) > 0);
   const child = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'));
+  for (const p of [host.pid!, child]) await own(p);
   beat(dir, o.staleSec ?? 0);
   if (o.state !== false) fs.writeFileSync(f.state, JSON.stringify({ op: 'state', info: info(path.basename(dir)), live: true, lastFrom: 'orchestrator' }));
   fs.writeFileSync(f.place, JSON.stringify({ cwd: dir, sandbox: 'slot1' }));
@@ -51,16 +61,37 @@ function beat(dir: string, ageSec: number) {
   fs.utimesSync(f.beat, at, at);
 }
 
-/** End the stand-in processes, wait until they are gone, then remove the test's folder (it is their cwd: Windows holds it until then). */
+/** When each stand-in process started (fakeHost), so a clean-up ends only that process, never another that got its pid. */
+const started = new Map<number, Promise<number | undefined>>();
+/** Note that this test started the process with this pid (its start time), so cleanUp may end it. */
+const own = (pid: number) => {
+  const at = realHostProcs().startedAt(pid).catch(() => undefined);
+  started.set(pid, at);
+  return at;
+};
+
+/**
+ * End the stand-in processes, wait until they are gone, then remove the test's folder (it is their cwd: Windows holds it until
+ * then). w7071: a pid is ended only while it is still the process fakeHost started (the same start time): most tests have
+ * already seen these ended, and a freed pid can belong to another test's process by now (on Windows, ending one node
+ * process ends its whole tree, so such a kill ended workerCaps.test.ts's stand-in host and its tools).
+ */
 async function cleanUp(root: string, ...pids: number[]) {
+  const procs = realHostProcs();
+  const ours: number[] = [];
   for (const p of pids) {
+    const was = await started.get(p);
+    // Within 2 s: on a Mac or Linux a start time is now less ps's elapsed time, whole seconds (inspectProcs).
+    const now = pidAlive(p) ? await procs.startedAt(p).catch(() => undefined) : undefined;
+    if (was === undefined || now === undefined || Math.abs(now - was) > 2_000) continue;
+    ours.push(p);
     try {
       process.kill(p, 'SIGKILL');
     } catch {
       // gone
     }
   }
-  for (const p of pids) await waitGone(realHostProcs(), p, 10_000);
+  for (const p of ours) await waitGone(procs, p, 10_000);
   assert.equal(await removeHostDir(root), undefined);
 }
 
@@ -315,7 +346,27 @@ test('w3673: busy tools keep a silent agent (a long build), flagged; progress cl
   fs.appendFileSync(hostFiles(dir).out, JSON.stringify({ op: 'delta', text: 'back' }) + '\n');
   await until('the flag cleared', () => lastSession(h)?.info.statusDetail === undefined);
   assert.ok(h.logs.some((l) => /made progress again/.test(l)), h.logs.join('\n'));
-  assert.ok(Number(fs.readFileSync(hostFiles(dir).progress, 'utf8')) > Date.now() - 60_000, 'its progress time kept for the next daemon');
+  // w6606: daemon.progress is written off the loop (w6554), so the flag can clear before the write lands: wait for it
+  await until('its progress time kept for the next daemon', () => savedProgress(dir) > Date.now() - 60_000);
+});
+
+test('w6110: idle tools that run lowered below a CI job keep a silent agent, flagged, rather than end it', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w6110-lowered-'));
+  const dir = path.join(root, 'h6');
+  const { pid, child } = await fakeHost(dir);
+  const h = hostedOn(root, 'h6', {
+    hang: { SILENT_MS: 1, LOOK_MS: 500, BUSY_CPU_MS: 30_000 },
+    toolsCpu: async () => new Map([['9@x', 1_200]]),
+    toolsLowered: (p) => p === pid,
+  });
+  t.after(async () => {
+    h.s.detach();
+    await cleanUp(root, pid, child);
+  });
+  assert.equal(h.s.adopt(), true);
+  await until('kept as lowered', () => /they run lowered below a CI job \(w6110\)/.test(lastSession(h)?.info.statusDetail ?? ''));
+  assert.ok(fs.existsSync(dir) && pidAlive(pid), 'its host runs on');
+  assert.ok(!h.out.some((m) => m.type === 'session' && !m.live), 'never ended');
 });
 
 test('w3673: the hang watch\'s clock goes on across daemons (daemon.progress), and a message held mid-turn does not reset it', { timeout: 60_000 }, async (t) => {
@@ -334,4 +385,262 @@ test('w3673: the hang watch\'s clock goes on across daemons (daemon.progress), a
   // A follow-up arrives mid-turn and is held (the 12:30 follow-up, the disk notices, the 15:00 interrupt in 316ded29).
   h.s.send('a follow-up held mid-turn', 'orchestrator');
   await until('flagged from the saved clock', () => /no progress from its agent for 4\d min mid-turn/.test(lastSession(h)?.info.statusDetail ?? ''), 10_000);
+});
+
+test('w6486: the poll saves its offset off the event loop, and a going daemon\'s save outlasts a slow write that lands after it', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w6486-offset-'));
+  const dir = path.join(root, 'o1');
+  const { pid, child } = await fakeHost(dir);
+  const answered: string[] = [];
+  const handlers = () => ({ read_work: async (args: unknown) => (answered.push(String((args as { n: string }).n)), 'ok') });
+  const f = hostFiles(dir);
+  const call = (n: string) => fs.appendFileSync(f.out, JSON.stringify({ op: 'rpc', id: n, method: 'read_work', args: { n } }) + '\n');
+  const size = () => fs.statSync(f.out).size;
+  // The offset file is made by the first poll's write: until then it is not there.
+  const saved = (p: string) => (fs.existsSync(p) ? Number(fs.readFileSync(p, 'utf8')) : NaN);
+  const first = hostedOn(root, 'o1', { handlers });
+  let second: ReturnType<typeof hostedOn> | undefined;
+  t.after(async () => {
+    first.s.detach();
+    second?.s.detach();
+    await cleanUp(root, pid, child);
+  });
+  assert.equal(first.s.adopt(), true);
+  call('r1');
+  await until('r1 answered and its offset saved by the poll', () => answered.includes('r1') && saved(f.offset) === size());
+  assert.equal(fs.existsSync(f.offsetStop), false, 'no stop file while no write races the going daemon');
+
+  // A slow disk (BEAST: 6-10 s a write): the poll's next write is held until after the daemon has gone.
+  const open = fs.promises.open;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let slow = 0;
+  t.mock.method(fs.promises, 'open', async (...a: Parameters<typeof open>) => {
+    if (String(a[0]) === f.offset) {
+      slow++;
+      await held;
+    }
+    return open(...a);
+  });
+  call('r2');
+  await until('r2 answered while its offset write is held', () => answered.includes('r2') && slow === 1);
+  call('r3');
+  await until('r3 answered, read while the write is still held', () => answered.includes('r3'));
+  const end = size();
+  first.s.detach();
+  assert.equal(saved(f.offset), end, 'the going daemon saves what it read, at once');
+  assert.equal(saved(f.offsetStop), end, 'and in the stop file, since a write still races it');
+  release();
+  await until('the held write landed, older', () => saved(f.offset) < end);
+  t.mock.restoreAll();
+
+  // The next daemon forwards exactly what the last one had not: r4 only.
+  answered.length = 0;
+  second = hostedOn(root, 'o1', { handlers });
+  assert.equal(second.s.adopt(), true);
+  call('r4');
+  await until('r4 answered', () => answered.includes('r4'));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(answered, ['r4'], 'nothing forwarded twice');
+});
+
+test('w6519: an older, shorter offset that lands on the going daemon\'s longer one never leaves a larger number, whenever the daemon exits', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w6519-width-'));
+  const dir = path.join(root, 'o4');
+  const { pid, child } = await fakeHost(dir);
+  const answered: string[] = [];
+  const handlers = () => ({ read_work: async (args: unknown) => (answered.push(String((args as { n: string }).n)), 'ok') });
+  const f = hostFiles(dir);
+  const call = (n: string, pad = '') => fs.appendFileSync(f.out, JSON.stringify({ op: 'rpc', id: n, method: 'read_work', args: { n, pad } }) + '\n');
+  const size = () => fs.statSync(f.out).size;
+  const saved = (p: string) => (fs.existsSync(p) ? Number(fs.readFileSync(p, 'utf8')) : NaN);
+  const first = hostedOn(root, 'o4', { handlers });
+  let second: ReturnType<typeof hostedOn> | undefined;
+  t.after(async () => {
+    t.mock.restoreAll();
+    first.s.detach();
+    second?.s.detach();
+    await cleanUp(root, pid, child);
+  });
+  assert.equal(first.s.adopt(), true);
+  call('r1');
+  await until('r1 answered and its offset saved', () => answered.includes('r1') && saved(f.offset) === size());
+
+  // The poll's next write (3 digits) is held; meanwhile the daemon reads past 1000 (4 digits) and goes. The held write
+  // then lands, and the daemon exits before anything after the write: a truncate that never comes (w6519 on BEAST).
+  const open = fs.promises.open;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let slow = 0;
+  let wrote = 0;
+  t.mock.method(fs.promises, 'open', async (...a: Parameters<typeof open>) => {
+    if (String(a[0]) !== f.offset) return open(...a);
+    slow++;
+    await held;
+    const file = await open(...a);
+    return new Proxy(file, {
+      get(target, key) {
+        if (key === 'truncate') return () => new Promise(() => {});
+        const v = Reflect.get(target, key, target);
+        if (key === 'write') return async (...w: unknown[]) => ((await (v as (...x: unknown[]) => Promise<unknown>).apply(target, w)), wrote++);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+  });
+  call('r2');
+  await until('r2 answered while its offset write is held', () => answered.includes('r2') && slow === 1);
+  call('r3', 'x'.repeat(1000));
+  await until('r3 answered', () => answered.includes('r3'));
+  const end = size();
+  assert.ok(end >= 1000, `read past 1000 (${end})`);
+  first.s.detach();
+  release();
+  await until('the held, older write landed', () => wrote === 1);
+  const next = Math.max(saved(f.offset) || 0, saved(f.offsetStop) || 0);
+  assert.equal(next, end, `the next daemon reads from where the going one stopped (${end}); daemon.offset holds ${JSON.stringify(fs.readFileSync(f.offset, 'utf8'))}`);
+  t.mock.restoreAll();
+
+  // And so it does: r4 only.
+  answered.length = 0;
+  second = hostedOn(root, 'o4', { handlers });
+  assert.equal(second.s.adopt(), true);
+  call('r4');
+  await until('r4 answered', () => answered.includes('r4'));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(answered, ['r4'], 'nothing forwarded twice');
+});
+
+test('w6486: a failed offset write is tried again by the next poll',{ timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w6486-retry-'));
+  const dir = path.join(root, 'o2');
+  const { pid, child } = await fakeHost(dir);
+  const f = hostFiles(dir);
+  const h = hostedOn(root, 'o2');
+  t.after(async () => {
+    h.s.detach();
+    await cleanUp(root, pid, child);
+  });
+  const open = fs.promises.open;
+  let fails = 2;
+  t.mock.method(fs.promises, 'open', async (...a: Parameters<typeof open>) => {
+    if (String(a[0]) === f.offset && fails > 0) {
+      fails--;
+      throw Object.assign(new Error('EBUSY: a scanner holds it'), { code: 'EBUSY' });
+    }
+    return open(...a);
+  });
+  assert.equal(h.s.adopt(), true);
+  fs.appendFileSync(f.out, JSON.stringify({ op: 'beat' }) + '\n');
+  const size = fs.statSync(f.out).size;
+  await until('saved once the disk lets it', () => fails === 0 && fs.existsSync(f.offset) && Number(fs.readFileSync(f.offset, 'utf8')) === size);
+});
+
+test('w6508: a poll write of an earlier start that lands after a new start never puts the old offset over the new one', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w6508-restart-'));
+  const dir = path.join(root, 'o3');
+  const f = hostFiles(dir);
+  const saved = (p: string) => (fs.existsSync(p) ? Number(fs.readFileSync(p, 'utf8')) : NaN);
+  // A host for each start: a node working elsewhere, so the folder stays free for start() to remove (on Windows a
+  // process working in it would hold it).
+  const pids: number[] = [];
+  const h = hostedOn(root, 'o3', {
+    launch: () => {
+      const p = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { cwd: root, stdio: 'ignore', windowsHide: true });
+      pids.push(p.pid!);
+      void own(p.pid!);
+      return p.pid!;
+    },
+  });
+  t.after(async () => {
+    t.mock.restoreAll();
+    h.s.detach();
+    await cleanUp(root, ...pids);
+  });
+  const beat = () => fs.appendFileSync(f.out, JSON.stringify({ op: 'beat' }) + '\n');
+  h.s.send('the first start', 'orchestrator');
+  beat();
+  beat();
+  await until('the first start\'s offset saved', () => saved(f.offset) === fs.statSync(f.out).size && saved(f.offset) > 0);
+
+  // The next poll write is held before its open: still queued when the host starts again (the case on Linux, w6499).
+  const open = fs.promises.open;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let slow = 0;
+  let landed = 0;
+  t.mock.method(fs.promises, 'open', async (...a: Parameters<typeof open>) => {
+    if (String(a[0]) !== f.offset) return open(...a);
+    if (slow++ === 0) {
+      await held;
+      landed++;
+    }
+    return open(...a);
+  });
+  beat();
+  const old = fs.statSync(f.out).size;
+  await until('the first start\'s next write is held', () => slow === 1);
+
+  // A new start: its folder made again, its offset '0'. Then the held write of the first start goes on.
+  (h.s as unknown as { start(c: { op: 'send'; text: string; from: string }): boolean }).start({ op: 'send', text: 'the second start', from: 'orchestrator' });
+  assert.equal(saved(f.offset), 0, 'the new start saves 0');
+  beat();
+  const end = fs.statSync(f.out).size;
+  await until('the last line of the new start read', () => (h.s as unknown as { tail?: { position: number } }).tail?.position === end);
+  assert.ok(end < old, 'the new start has read less than the old one had');
+
+  // The daemon goes while the first start's write is still held, then that write goes on: it must not land.
+  const offsetWrite = () => (h.s as unknown as { offsetWrite?: Promise<void> }).offsetWrite;
+  h.s.detach();
+  release();
+  await until('the held write went on', () => landed === 1 && !offsetWrite());
+  await new Promise((r) => setTimeout(r, 300));
+  const next = Math.max(saved(f.offset) || 0, saved(f.offsetStop) || 0);
+  assert.equal(next, end, `the next daemon reads from what the new start read (${end}), not from the first start's offset (${old})`);
+});
+
+test('w6554: daemon.progress is written off the event loop, and a failed write lets the next progress try again', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w6554-progress-'));
+  const dir = path.join(root, 'p1');
+  const { pid, child } = await fakeHost(dir);
+  const answered: string[] = [];
+  const handlers = () => ({ read_work: async (args: unknown) => (answered.push(String((args as { n: string }).n)), 'ok') });
+  const f = hostFiles(dir);
+  const call = (n: string) => fs.appendFileSync(f.out, JSON.stringify({ op: 'rpc', id: n, method: 'read_work', args: { n } }) + '\n');
+  const h = hostedOn(root, 'p1', { handlers });
+  t.after(async () => {
+    h.s.detach();
+    await cleanUp(root, pid, child);
+  });
+  const sync = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (...a: Parameters<typeof sync>) => {
+    if (String(a[0]) === f.progress) throw new Error('daemon.progress written synchronously');
+    return sync(...a);
+  });
+  const write = fs.promises.writeFile;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let tries = 0;
+  let fail = true;
+  t.mock.method(fs.promises, 'writeFile', async (...a: Parameters<typeof write>) => {
+    if (String(a[0]) === f.progress) {
+      tries++;
+      if (fail) {
+        fail = false;
+        throw new Error('a slow disk gave up');
+      }
+      await held;
+    }
+    return write(...a);
+  });
+  assert.equal(h.s.adopt(), true);
+  call('r1');
+  await until('r1 answered and its progress write failed', () => answered.includes('r1') && tries === 1);
+  assert.equal(fs.existsSync(f.progress), false);
+  call('r2');
+  await until('r2 answered while the retried write is held', () => answered.includes('r2') && tries === 2);
+  call('r3');
+  await until('r3 answered, the loop free while the write is held', () => answered.includes('r3'));
+  assert.equal(tries, 2, 'no second write races the held one, and the minute between saves holds');
+  release();
+  await until('the progress saved', () => savedProgress(dir) > 0);
 });

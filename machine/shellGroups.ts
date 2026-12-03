@@ -42,6 +42,15 @@ export interface ShellGroup {
 }
 
 export const shellGroupsDir = (slots: string) => path.join(slots, 'shell-groups');
+/** A sandbox's folder name: the same rule as procsBroker.ts procsMailbox and the zsh test in zshenvText. */
+const SANDBOX = /^[A-Za-z0-9][\w.-]{0,63}$/;
+const validSandbox = (s: string | undefined): s is string => !!s && SANDBOX.test(s) && !s.includes('..');
+/**
+ * w5616: a sandbox worker's own subfolder `shell-groups/<sandbox>` (FF_SANDBOX_ID), so the per-slot write fence can give each
+ * slot one folder of its own here; the top folder when the name is no valid sandbox id. The daemon makes it (daemon.ts, where
+ * it gives a sandbox agent its shell-group env); a shell writes there only when it exists, else to the top folder.
+ */
+export const shellGroupsSlotDir = (slots: string, sandbox?: string) => (validSandbox(sandbox) ? path.join(shellGroupsDir(slots), sandbox) : shellGroupsDir(slots));
 export const shellZdotdir = (slots: string) => path.join(slots, 'zsh');
 
 const SESSION = /^[A-Za-z0-9_-]{1,64}$/;
@@ -53,7 +62,11 @@ export function zshenvText(groupsDir: string): string {
     '# FF Factory (w5401, machine/shellGroups.ts): written by the machine daemon; a worker shell notes its session here,',
     '# then the person\'s own zsh startup files load as usual.',
     'if [[ -n ${FF_SESSION_ID-} && $FF_SESSION_ID =~ \'^[A-Za-z0-9_-]+$\' ]] && zmodload -F zsh/datetime p:EPOCHREALTIME 2>/dev/null; then',
-    `  typeset -g _ff_groups_file=${q}/$FF_SESSION_ID.tsv`,
+    // w5616: the sandbox's own subfolder when the daemon made it (a [[ -d ]] test only: this runs at every shell start).
+    // `! -L` (review P3-1 of #1815): -d is true for a link to a folder, so a planted link sends the shell to the top folder.
+    `  typeset -g _ff_groups_dir=${q}`,
+    '  if [[ -n ${FF_SANDBOX_ID-} && $FF_SANDBOX_ID =~ \'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$\' && $FF_SANDBOX_ID != *..* && -d $_ff_groups_dir/$FF_SANDBOX_ID && ! -L $_ff_groups_dir/$FF_SANDBOX_ID ]]; then _ff_groups_dir=$_ff_groups_dir/$FF_SANDBOX_ID; fi',
+    '  typeset -g _ff_groups_file=$_ff_groups_dir/$FF_SESSION_ID.tsv; unset _ff_groups_dir',
     '  typeset -ga _ff_f; _ff_f=(s "$$" "$EPOCHREALTIME" "$FF_SESSION_ID" "${FF_SANDBOX_ID-}" "${FF_MACHINE_ID-}" "${FF_WORKER_ROOT-}")',
     '  { print -r -- "${(pj:\\t:)_ff_f}" >> $_ff_groups_file } 2>/dev/null; unset _ff_f',
     '  _ff_group_end() { { print -r -- "e"$\'\\t\'"$$"$\'\\t\'"$EPOCHREALTIME" >> $_ff_groups_file } 2>/dev/null }',
@@ -121,8 +134,22 @@ export function parseShellGroups(text: string): ShellGroup[] {
   return out;
 }
 
-/** The shells in the groups folder: one session's file, or every file (the daemon, which also drops old ones). */
+/**
+ * The shells in the groups folder: one session's file, or every file (the daemon, which also drops old ones). w5616: the top
+ * folder (workers before the per-slot folders, and shells with no sandbox) and each sandbox's subfolder (shellGroupsSlotDir);
+ * a session that moved between sandboxes has shells in several, and all are returned.
+ */
 export function readShellGroups(dir: string, o: { session?: string; now?: number; prune?: boolean } = {}): ShellGroup[] {
+  const dirs = [dir];
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory() && validSandbox(e.name)) dirs.push(path.join(dir, e.name));
+  } catch {
+    // no folder: nothing to read
+  }
+  return dirs.flatMap((d) => readShellGroupsIn(d, o));
+}
+
+function readShellGroupsIn(dir: string, o: { session?: string; now?: number; prune?: boolean }): ShellGroup[] {
   let names: string[];
   try {
     names = o.session ? (SESSION.test(o.session) ? [`${o.session}.tsv`] : []) : fs.readdirSync(dir).filter((n) => n.endsWith('.tsv'));

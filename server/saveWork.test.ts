@@ -1,10 +1,11 @@
+import './testLocalRemotes.ts'; // w6099: these checkouts' origins are bare repositories in a temp folder
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { saveWork, savedBranch } from './saveWork.ts';
+import { SAVE_GIT_IDENTITY, saveWork, savedBranch } from './saveWork.ts';
 import { tmpFont } from './tmpFontFixture.ts';
 
 function repos() {
@@ -215,4 +216,47 @@ test('w5067 save: a side-branch push that fails hands the work back uncommitted,
   assert.equal(r.git(r.work, 'rev-parse', 'HEAD'), head, 'the save commit is undone');
   assert.match(r.git(r.work, 'status', '--porcelain'), /M a\.cs/, 'the work is back, uncommitted');
   assert.equal(r.git(r.origin, 'rev-parse', 'w1-feature'), head);
+});
+
+test('w7017 save: a sandbox whose git names nobody commits as the fixed FF Factory identity; one that names someone keeps it', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  // Like biscuit, which has no user.name or user.email in any gitconfig: the empty values hide the machine's own identity,
+  // if it has one, so the commit fails on every machine without the fix ("empty ident name"; biscuit's own words are
+  // "unable to auto-detect email address").
+  r.git(r.work, 'config', 'user.name', '');
+  r.git(r.work, 'config', 'user.email', '');
+  fs.writeFileSync(path.join(r.work, 'a.cs'), 'changed');
+  const res = await saveWork({ dir: r.work, branch: 'w1-feature', message: MSG });
+  assert.equal(res.files, 1);
+  assert.equal(res.pushed, true);
+  const who = `${SAVE_GIT_IDENTITY.name} <${SAVE_GIT_IDENTITY.email}>`;
+  assert.equal(r.git(r.origin, 'log', '-1', '--format=%an <%ae>|%cn <%ce>', 'w1-feature'), `${who}|${who}`, 'author and committer both');
+
+  // Half an identity (a name, no email) is no identity: the commit takes the fixed one whole.
+  const half = repos();
+  t.after(half.cleanup);
+  half.git(half.work, 'config', 'user.name', 'only a name');
+  half.git(half.work, 'config', 'user.email', '');
+  fs.writeFileSync(path.join(half.work, 'a.cs'), 'changed');
+  await saveWork({ dir: half.work, branch: 'w1-feature', message: MSG });
+  assert.equal(half.git(half.work, 'log', '-1', '--format=%an <%ae>|%cn <%ce>'), `${who}|${who}`);
+
+  const named = repos();
+  t.after(named.cleanup);
+  fs.writeFileSync(path.join(named.work, 'a.cs'), 'changed');
+  await saveWork({ dir: named.work, branch: 'w1-feature', message: MSG });
+  assert.equal(named.git(named.work, 'log', '-1', '--format=%an <%ae>'), 't <t@t>', "the sandbox's own identity stays");
+});
+
+test('w7790 save: the push runs under the daemon\'s protocol list, which a local origin swapped in after the check cannot pass', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  // As in switchBranch.test.ts: the list a daemon uses stands for an origin a worker changed after the guard's check.
+  (globalThis as { ffTestAllowProtocol?: string }).ffTestAllowProtocol = 'https:ssh';
+  t.after(() => delete (globalThis as { ffTestAllowProtocol?: string }).ffTestAllowProtocol);
+  fs.writeFileSync(path.join(r.work, 'a.cs'), 'changed');
+  const res = await saveWork({ dir: r.work, branch: 'w1-feature', message: MSG });
+  assert.equal(res.pushed, false);
+  assert.throws(() => r.git(r.origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/w1-feature'), 'nothing was pushed');
 });

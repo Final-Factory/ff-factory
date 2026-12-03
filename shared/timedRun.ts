@@ -89,6 +89,8 @@ export interface LegSummary {
   hb?: number;
   /** The machine's mean CPU load during the leg (all cores), percent. */
   cpuPct?: number;
+  /** w7026: the frame rate its player was held to (-ffFeelFps) by the machine's playerMaxFps; unset: not capped. */
+  fpsCap?: number;
 }
 
 export const PIECE_MAX_BYTES = 64 * 1024 * 1024;
@@ -285,18 +287,58 @@ export function runTurns(s: TimedSettings, variants: number): number {
 /**
  * The player's arguments for one leg: probe_ab_win.sh's (w565, w1628), so its tables read the logs as they are
  * (scripts/bench/probe_table.py, ab_stop.py): solo, the save, the perf probe after the settle, quit after the dwell.
+ * Vsync and the frame cap are held off through FeelProbe as probe_ab_win.sh does by default (w6744; its CAPPED=1 note:
+ * a capped leg reads the display's refresh, 16.7 ms on a 60 Hz screen, and hides any saving). The game takes the last
+ * -ffFeelVsync/-ffFeelFps it is given (FeelProbe.cs), so a variant's own `-ffFeelVsync 1` still measures capped.
+ * w7026: a machine's `playerMaxFps` ends the arguments with its own `-ffFeelFps <cap>` (a variant's lower fps kept).
  */
-export function legArgs(s: TimedSettings, variant: Pick<TimedVariant, 'name' | 'args'>, round: number, saveName: string, logFile: string): string[] {
+export function legArgs(s: TimedSettings, variant: Pick<TimedVariant, 'name' | 'args'>, round: number, saveName: string, logFile: string, playerMaxFps?: number): string[] {
   const [w, h] = s.res.split('x');
   return [
     '-screen-fullscreen', '0', '-screen-width', w, '-screen-height', h, '-ffNoBackgroundFpsCap',
+    '-ffFeelProbe', '-ffFeelVsync', '0', '-ffFeelFps', '-1',
     '-ffAutomationRole', 'solo', '-ffAutomationSave', saveName, '-ffAutomationWriteReport', 'true', '-ffAutomationLabel', `probe-${variant.name}-${round}`,
     '-ffAutomationPostReadyCommand', `ffauto:wait|${s.settleS};ffauto:perf.sample|${s.sampleS}|20;ffauto:wait|${s.sampleS + 10}`,
     '-ffAutomationPostConnectDelayMs', String(s.dwellS * 1000), '-ffAutomationAutoQuit', 'true',
     '-logFile', logFile,
     ...variant.args,
+    // w7026: after the variant's own, so the machine's cap is the last the game reads.
+    ...(playerMaxFps !== undefined ? ['-ffFeelFps', String(legFpsCap(variant.args, playerMaxFps))] : []),
   ];
 }
+
+/** The frame rate the last `-ffFeelFps <n>` of `args` asks for if it is a positive number (-1 and 0 mean uncapped), else undefined. */
+export function askedFps(args: readonly string[]): number | undefined {
+  const i = args.lastIndexOf('-ffFeelFps');
+  const n = i >= 0 && i + 1 < args.length ? Number(args[i + 1]) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * w7026: the frame rate a leg's player is held to when its machine caps players at `cap`: the cap, or the variant's own
+ * when that is lower (a variant asking for -1, nothing or more does not beat the machine's cap).
+ */
+export function legFpsCap(variantArgs: readonly string[], cap: number): number {
+  const asked = askedFps(variantArgs);
+  return asked !== undefined && asked < cap ? asked : cap;
+}
+
+/**
+ * w7026: the first of a machine's refused launch flags (Machine.playerRefusedArgs) that `args` holds as a token, compared
+ * case-insensitively and whole (`-force-device-index` matches the token, not `-force-device-index=1`), or undefined.
+ */
+export function refusedArgIn(refused: readonly string[] | undefined, args: readonly string[] | undefined): string | undefined {
+  if (!refused?.length || !args?.length) return undefined;
+  const held = new Set(args.map((a) => String(a).toLowerCase()));
+  return refused.find((r) => held.has(r.toLowerCase()));
+}
+
+/** w7026: why a run (or leg) with `flag` in a variant's arguments does not play on \`machine\`; the portal's refusal and the daemon's say it alike. */
+export const refusedArgText = (machine: string, flag: string, variant?: string) =>
+  `w7026: ${machine} never starts a player with ${flag}${variant ? ` (variant ${variant})` : ''}: its playerRefusedArgs lists it (a leg started with it powered the computer off); place the run on another computer, or take ${flag} out of the variant's args`;
+
+/** w7026: the line the run's summary and each leg's launch.txt carry where a machine's playerMaxFps held the players' frame rate. */
+export const fpsCapLine = (fps: number) => `frame rate capped at ${fps} by this machine's playerMaxFps (w7026)`;
 
 /** Each round runs every variant once, the order reversed on even rounds (probe_ab_win.sh: drift falls on both arms). */
 export function legOrder(names: string[], rounds: number): { variant: string; round: number }[] {
@@ -328,5 +370,8 @@ export function summaryTable(legs: LegSummary[]): string {
     const xs = legs.filter((l) => l.variant === v && l.ok && l.frameAvgMs !== undefined).map((l) => l.frameAvgMs as number);
     lines.push(xs.length ? `${v}: n=${xs.length} frameAvgMs ${mean(xs).toFixed(3)} ± ${sd(xs).toFixed(3)} (SD ${((100 * sd(xs)) / mean(xs)).toFixed(2)}% of the mean)` : `${v}: no leg with numbers`);
   }
+  // w7026: a machine's playerMaxFps held the players' frame rate: the table says so, as the legs' frame times depend on it.
+  const caps = [...new Set(legs.map((l) => l.fpsCap).filter((c): c is number => c !== undefined))].sort((a, b) => a - b);
+  if (caps.length) lines.push('', caps.map(fpsCapLine).join('; '));
   return lines.join('\n');
 }

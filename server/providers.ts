@@ -48,7 +48,7 @@ import type { Provider, ProviderCapacity, ProviderClass, ProviderConversation, P
 import { metricsLine } from '../shared/providerMetrics.ts';
 import { updaterHealth } from '../shared/updaterHealth.ts';
 import { devRequestsHealth } from '../shared/devRequestsHealth.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable, SnapshotFile, stringifyPrettyPieces } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { emptyDevState, type DevLink, type DevRequests, type DevState } from './devRequests.ts';
 import { ffboxTokenHash } from './configMigration.ts';
@@ -117,6 +117,8 @@ interface Persisted {
   metrics?: ProviderMetrics;
   /** The self-updater's last pass, as last pushed. */
   updater?: ProviderUpdater;
+  /** FFBox's outside watch on this portal (w5892), as last pushed. */
+  outsideWatch?: ProviderOutsideWatch;
   /** status.dev_requests, from the last status answer (devRequestsFrom). */
   devRequests?: ProviderDevRequests;
   capacity?: ProviderCapacity;
@@ -125,6 +127,25 @@ interface Persisted {
   intake: ProviderIntakeEvent[];
   /** Dev requests (server/devRequests.ts): refs answered, their log, and FF Factory's replies waiting for dev_received. */
   dev?: DevState;
+}
+
+/** FFBox's outside watch on this portal (w5892): outside_watch_status as FFBox sent it, with when it came. */
+export interface ProviderOutsideWatch {
+  at: string;
+  intervalSecs: number;
+  failures: number;
+  state: 'up' | 'down' | 'idle';
+  checks: number;
+  alerts: number;
+  pings: boolean;
+  healthUrl?: string;
+  topicTag?: string;
+  checkedAt?: string;
+  okAt?: string;
+  failingSince?: string;
+  announcedAt?: string;
+  lastAlert?: { at: string; title: string; ok: boolean };
+  receivedAt: string;
 }
 
 interface Link {
@@ -149,6 +170,8 @@ interface Link {
   reportsSent?: Map<string, string>;
   /** report_obsolete messages sent on this link (w853), by report id: the facts sent, so each goes once per link. */
   obsoleteSent?: Map<string, string>;
+  /** The outside_watch topic sent on this link (w5892), JSON of the topic or null: each value goes once per link. */
+  outsideWatchSent?: string;
   /** Set when the portal closes the link: the code and reason it sent, and the line people see for a parse failure. */
   closedBy?: { code: number; reason: string; detail?: string };
 }
@@ -507,7 +530,11 @@ export class ProviderManager {
   private link?: Link;
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.maxMessageBytes });
   private readonly failures = new Map<string, number[]>();
-  private saveTimer?: NodeJS.Timeout;
+  /**
+   * w7787: the state file, written in the background: the old 2 s timer stringified and fsynced it on the loop (a 4.8 s portal
+   * block at 19:56:38Z on 2026-12-02, 2.2 s of it writeJsonDurable's own time, and 1.2 s at 21:13:41Z). flush() stays sync.
+   */
+  private readonly snap: SnapshotFile;
   private readonly timer: NodeJS.Timeout;
   private statusDetail?: string;
   /** Tests move the clock, shorten the hello wait and tighten the rate limit. */
@@ -525,6 +552,9 @@ export class ProviderManager {
     this.cfg = cfg;
     this.file = path.join(cfg.dataDir, 'providers', `${this.id}.json`);
     this.data = this.load();
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    // w7789 review: flushSync writes the same pretty text the background write does (stringifyPrettyPieces, byte for byte).
+    this.snap = new SnapshotFile(this.file, () => JSON.stringify(this.data, null, 2), { delayMs: 2000, intervalMs: 2000, label: `provider ${this.id} state` }, () => stringifyPrettyPieces(this.data));
     this.timer = setInterval(() => this.heartbeat(), PING_MS);
     this.timer.unref();
   }
@@ -549,6 +579,37 @@ export class ProviderManager {
     return !!this.link?.hello;
   }
 
+  /** The outside watch's topic for FFBox (w5892): a string while FFBox is the watcher, null when it is not, undefined until told. */
+  private outsideWatchTopic: string | null | undefined;
+
+  /** Whether the connected connector takes outside_watch (its hello lists it). */
+  get takesOutsideWatch() {
+    return this.online && !!this.data.accepts?.includes('outside_watch');
+  }
+
+  /** FFBox's outside watch, as it last reported it (w5892). */
+  get outsideWatch(): ProviderOutsideWatch | undefined {
+    return this.data.outsideWatch;
+  }
+
+  /**
+   * The outside watchdog's ntfy topic while FFBox watches this portal, or null when another machine does or the watch is
+   * off (w5892). Sent now when it changed and the connector takes it, and on every new link.
+   */
+  setOutsideWatch(topic: string | null) {
+    this.outsideWatchTopic = topic;
+    this.pushOutsideWatch();
+  }
+
+  private pushOutsideWatch() {
+    const link = this.link;
+    if (this.outsideWatchTopic === undefined || !link?.hello || link.ws.readyState !== link.ws.OPEN || !this.data.accepts?.includes('outside_watch')) return;
+    const sent = JSON.stringify(this.outsideWatchTopic);
+    if (link.outsideWatchSent === sent) return;
+    this.send(link, { type: 'outside_watch', topic: this.outsideWatchTopic });
+    link.outsideWatchSent = sent;
+  }
+
   // ---------------------------------------------------------------- state
 
   private load(): Persisted {
@@ -567,21 +628,18 @@ export class ProviderManager {
   }
 
   private save() {
-    if (this.saveTimer) return;
-    this.saveTimer = setTimeout(() => this.flush(), 2000);
-    this.saveTimer.unref();
+    this.snap.changed();
   }
 
   /** Write the state now (on shutdown, and in tests). */
   flush() {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = undefined;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
     } catch (e) {
       console.warn(`provider ${this.id}: could not save its state:`, (e as Error).message);
+      return;
     }
+    this.snap.flushSync();
   }
 
   /** The summary the sidebar, the page header and system_status read. */
@@ -946,6 +1004,7 @@ export class ProviderManager {
     console.log(`provider ${this.id}: connector ${h.connector.version} (commit ${h.connector.commit?.slice(0, 7) ?? 'unknown'}) connected from ${link.ip}, token ${link.tokenFingerprint}…`);
     // FF Factory's own dev replies FFBox has not confirmed go again on every new link.
     this.hook(() => this.dev?.onConnect());
+    this.pushOutsideWatch();
     this.pollStatus(link);
     this.changed();
   }
@@ -1048,6 +1107,29 @@ export class ProviderManager {
         if (h && h.state !== was) console.log(`provider ${this.id}: ${h.line}`);
         return this.changed();
       }
+      case 'outside_watch_status': {
+        const o = msg.outside_watch;
+        const was = this.data.outsideWatch?.state;
+        this.data.outsideWatch = {
+          at: o.at,
+          intervalSecs: o.interval_secs,
+          failures: o.failures,
+          state: o.state,
+          checks: o.checks,
+          alerts: o.alerts,
+          pings: o.pings,
+          ...(o.health_url ? { healthUrl: o.health_url } : {}),
+          ...(o.topic_tag ? { topicTag: o.topic_tag } : {}),
+          ...(o.checked_at ? { checkedAt: o.checked_at } : {}),
+          ...(o.ok_at ? { okAt: o.ok_at } : {}),
+          ...(o.failing_since ? { failingSince: o.failing_since } : {}),
+          ...(o.announced_at ? { announcedAt: o.announced_at } : {}),
+          ...(o.last_alert ? { lastAlert: { at: o.last_alert.at, title: cleanText(o.last_alert.title, 200), ok: o.last_alert.ok } } : {}),
+          receivedAt: at,
+        };
+        if (o.state !== was) console.log(`provider ${this.id}: outside watch ${o.state} (${o.checks} checks, ${o.alerts} alerts)`);
+        return this.changed();
+      }
       case 'query_result': {
         const q = this.pending.get(msg.id);
         // Kept only for a query this portal asked: the key (a conversation's id) is what it asked.
@@ -1078,13 +1160,22 @@ export class ProviderManager {
       case 'dev_received':
         return this.hook(() => this.dev?.onReceived(msg));
       case 'board_check': {
-        const a = this.onBoardCheck?.(msg);
-        if (!a) {
-          this.boardRefusals.push(this.now());
-          return this.send(link, { type: 'error', code: 'not_enabled', message: 'the ledger check is off in FF Factory (intake.ffbox.boardCheck)', ref: msg.ref });
-        }
-        this.boardRefusals = [];
-        return this.send(link, { type: 'board', ref: msg.ref, ...a });
+        const answer = () => {
+          // w6381: a link that closed while the check waited for its warm-up gets nothing; FFBox asks again on its next link.
+          if (this.link !== link || link.closedBy) return;
+          const a = this.onBoardCheck?.(msg);
+          if (!a) {
+            this.boardRefusals.push(this.now());
+            return this.send(link, { type: 'error', code: 'not_enabled', message: 'the ledger check is off in FF Factory (intake.ffbox.boardCheck)', ref: msg.ref });
+          }
+          this.boardRefusals = [];
+          return this.send(link, { type: 'board', ref: msg.ref, ...a });
+        };
+        // w6381: answered once the board check's concepts are made (Orchestrators.boardWarmed), not by making them all now.
+        const ready = this.boardReady?.();
+        if (!ready) return answer();
+        void ready.then(answer, answer).catch((e) => console.warn(`provider ${this.id}: a board_check failed:`, (e as Error).message));
+        return;
       }
     }
   }
@@ -1105,6 +1196,8 @@ export class ProviderManager {
   /** FFBox filed a request; the ledger item it became, or undefined while intake.ffbox is off. */
   onRequest?: (m: ProviderRequestMessage) => { workId?: string; status: string; repeat?: boolean; why?: string } | undefined;
   /** FFBox asks the ledger; undefined while intake.ffbox.boardCheck is off. */
+  /** w6381: settles once a board_check can be answered without making every request's concepts in one go (set by server/index.ts). */
+  boardReady?: () => Promise<unknown>;
   onBoardCheck?: (m: BoardCheckMessage) => Omit<Extract<ToConnector, { type: 'board' }>, 'type' | 'ref'> | undefined;
   /** FFBox accepted or refused a submit. */
   onWorkReply?: (m: WorkReply) => void;

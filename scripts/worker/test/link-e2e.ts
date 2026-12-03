@@ -27,10 +27,12 @@
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { layoutOf } from '../worker.ts';
+import { linuxCodeFolder } from '../linuxCode.ts';
 
 const [scratchArg, portArg = '8795'] = process.argv.slice(2);
 if (!scratchArg) throw new Error('usage: node scripts/worker/test/link-e2e.ts <scratch folder> [port]');
@@ -127,7 +129,25 @@ const portalUrl = `http://127.0.0.1:${port}`;
 const driver = `http://127.0.0.1:${port + 1}`;
 const credential = fs.readFileSync(path.join(scratch, 'portal', 'credential.txt'), 'utf8').trim();
 const linkState = async () => (await (await fetch(`${driver}/link`)).json()) as { canLink: boolean; online: boolean; daemon: string | null };
-const link = async (action: string, flags?: Record<string, number>) => (await (await fetch(`${driver}/link`, { method: 'POST', body: JSON.stringify({ action, flags }) })).json()) as { ok: boolean; error?: string; report?: { ok: boolean; rollback?: string; note?: string; before?: string; after?: string; log: string } };
+// Not fetch: its 300 s wait for the answer's headers is shorter than an update whose daemon never comes back (the job waits
+// for it, then puts B back: 268 s on a green windows-latest run, run 46309899502), so a slower install crashed the test with
+// HeadersTimeoutError and none of its logs (w7004 step 6, run 46310261712). The driver answers when the job does.
+const postLink = (body: string) =>
+  new Promise<string>((resolve, reject) => {
+    const req = http.request(`${driver}/link`, { method: 'POST', timeout: 20 * 60_000 }, (res) => {
+      let out = '';
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => (out += c));
+      res.on('end', () => resolve(out));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('the test portal did not answer a link action in 20 min')));
+    req.on('error', reject);
+    req.end(body);
+  });
+/** The pinned tools' lines of an update's report, with how long each took (w7004 step 6), printed whatever the result. */
+const toolLines = (what: string, log?: string) => console.log(`${what}: ${(log ?? '').split(/\r?\n/).filter((x) => /Agents' python|Agent uv|Agent gh/.test(x)).join(' | ') || '(no pinned-tool lines)'}`);
+const link = async (action: string, flags?: Record<string, number>) => JSON.parse(await postLink(JSON.stringify({ action, flags }))) as { ok: boolean; error?: string; report?: { ok: boolean; rollback?: string; note?: string; before?: string; after?: string; log: string } };
 const waitFor = async (what: string, cond: () => Promise<boolean>, ms = 120_000) => {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -164,6 +184,23 @@ const daemonRegistered = () =>
 const registration = isWin ? 'task' : isLinux ? 'systemd unit' : 'LaunchAgent';
 const daemonLog = () => (fs.existsSync(path.join(l.logs, 'daemon.log')) ? fs.readFileSync(path.join(l.logs, 'daemon.log'), 'utf8') : '');
 const jobLog = () => fs.readFileSync(path.join(l.daemon, 'logs', 'update-job.log'), 'utf8');
+/** w7121: a process that takes the daemon's update lock (scripts/worker/updateLock.ts) as another updater would, and holds it until `go`. */
+function holdUpdateLock(what: string) {
+  const dir = fs.mkdtempSync(path.join(scratch, 'lock-holder-'));
+  const file = path.join(dir, 'hold.mjs');
+  const [ready, go] = [path.join(dir, 'ready'), path.join(dir, 'go')];
+  fs.writeFileSync(file, `import fs from 'node:fs';
+const { takeUpdateLock } = await import(process.argv[2]);
+const [daemon, what, ready, go] = process.argv.slice(3);
+const lock = await takeUpdateLock(daemon, what, { mode: 'enforce', say: (l) => console.log(l), waitMs: 60000 });
+fs.writeFileSync(ready, '');
+const until = Date.now() + 600000;
+while (!fs.existsSync(go) && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+lock.release();
+`);
+  const p = spawn(node[0], [...node.slice(1), file, new URL('../updateLock.ts', import.meta.url).href, l.daemon, what, ready, go], { stdio: 'inherit' });
+  return { ready, go, done: new Promise<number>((resolve) => p.on('close', (c) => resolve(c ?? -1))) };
+}
 
 try {
   if (isLinux) {
@@ -183,9 +220,22 @@ try {
   const cfgFile = path.join(l.daemon, 'daemon.json');
   fs.writeFileSync(cfgFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '')), updateOrigin: { url: P, branch: 'main' } }, null, 2));
 
-  // 2. An update to the portal's commit (B), over the link.
+  // 2. An update to the portal's commit (B), over the link, while another updater (a hand-run installer, LothDesktop's
+  // 2026-11-29 overlap) holds the daemon's update lock (w7121): the job waits for it, changing nothing, and the daemon stays up.
   const before = connects();
-  const up = await link('update');
+  const holder = holdUpdateLock('link-e2e: a hand-run installer (w7121)');
+  check(await waitFor('the stand-in installer to hold the update lock', async () => fs.existsSync(holder.ready), 60_000), 'a stand-in installer holds the update lock (w7121)');
+  const upP = link('update');
+  const waiting = await waitFor("the job to wait for the update lock", async () => /Update lock \(w7121\): link-e2e: a hand-run installer \(w7121\) \(pid \d+[^\n]*waiting for it to end/.test(jobLog()), 180_000);
+  check(waiting, 'the update job waits for the update lock another updater holds, naming it (w7121)', (jobLog().match(/Update lock[^\n]*/g) ?? []).join(' | ') || '(no update lock line in the job log)');
+  const held = await linkState();
+  check(held.online && held.daemon?.startsWith(short(INSTALLED)) === true && version().startsWith(short(INSTALLED)), 'while it waits the daemon stays online on its code, and nothing was swapped (w7121)', `online ${held.online}, daemon ${held.daemon}, code ${version()}`);
+  fs.writeFileSync(holder.go, '');
+  check((await holder.done) === 0, 'the stand-in installer released the update lock');
+  const up = await upP;
+  check(/Update lock \(w7121\): link-e2e: a hand-run installer[^\n]* ended; this update goes on/.test((up.report?.log ?? '') + jobLog()), 'then the update goes on (w7121)');
+  check(!fs.existsSync(path.join(l.daemon, 'update.lock')), 'and its job released the update lock when it ended (w7121)');
+  toolLines('the update to B', up.report?.log);
   check(up.ok && !!up.report?.ok, 'an update to B over the link', up.error ?? up.report?.note ?? '');
   check(version().startsWith(short(B)), "the daemon's code is B", version());
   check(await waitFor('the portal to see B', async () => (await linkState()).daemon?.startsWith(short(B)) === true, 60_000), 'the portal sees the daemon online on B');
@@ -194,11 +244,24 @@ try {
   if (isLinux) check(/started as the transient systemd unit/.test(daemonLog()), 'the job ran as a transient systemd user unit', (daemonLog().match(/job \S+ started as [^\n]*/g) ?? []).pop() ?? '(no "started as" line)');
   check(!jobLog().includes(credential) && !/ffm_wlink_[A-Za-z0-9_-]{20,}/.test(jobLog() + JSON.stringify(up)), "no credential in the job's log or report");
   check(/The portal sees wlink online running/.test(up.report?.log ?? ''), "the report carries the installer's own lines");
+  // w6662: the job runs on the daemon's Medium-labelled node, under a supervisor this UAC-off runner runs High, so the
+  // supervisor check cannot read its command line and counts it from the task's own instance, saying so. An older daemon
+  // (FROM) runs the job on the runner's node, at High, where the command line reads and no such line is printed.
+  // w7695: read from the job's own log, not only its report: the report keeps the last 12,000 characters of the job's
+  // section (linkJob.ts jobLog), and the line, printed mid-install, fell before them in run 46881815084 ('(no line)').
+  if (isWin) {
+    const report = up.report?.log ?? '';
+    const inReport = /The supervisor check saw \(w6662\): [^\n]*/.exec(report)?.[0];
+    const saw = inReport ?? [...jobLog().matchAll(/The supervisor check saw \(w6662\): [^\n]*/g)].pop()?.[0]?.trimEnd();
+    const where = inReport ? 'in the report' : `in the job's log only; the report's ${report.length} characters start after it`;
+    console.log(saw ? `${saw} (${where})` : `the update printed no "supervisor check saw (w6662)" line: ${(jobLog().match(/Supervisor: [^\n]*/g) ?? []).pop() ?? 'nor a "Supervisor:" line'}`);
+    if (!FROM && process.env.GITHUB_ACTIONS) check(!!saw && /runs at Medium/.test(saw) && /with [1-9]\d* powershell\.exe under it/.test(saw), "the job's supervisor check ran at Medium and counted the supervisor from its task (w6662)", saw ?? '(no line)');
+  }
   check(await waitFor("the job's registration to go", async () => !jobRegistered(), 60_000), `the job's ${registration} is removed once reported`);
 
   // 3. An update to a commit whose daemon exits at start (C): the job puts B back by itself.
   const daemonTs = path.join(P, 'machine', 'daemon.ts');
-  fs.writeFileSync(daemonTs, fs.readFileSync(daemonTs, 'utf8').replace("if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {", "if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {\n  console.error('link-e2e: this daemon exits at start');\n  process.exit(3);"));
+  fs.writeFileSync(daemonTs, fs.readFileSync(daemonTs, 'utf8').replace("if (isMainModule(import.meta.filename)) {", "if (isMainModule(import.meta.filename)) {\n  console.error('link-e2e: this daemon exits at start');\n  process.exit(3);"));
   git(P, 'commit', '-qam', 'link-e2e: C, a daemon that exits at start');
   const C = git(P, 'rev-parse', 'HEAD');
   // w5516: C is not on the published main yet, so the daemon refuses it and changes nothing.
@@ -207,10 +270,14 @@ try {
   check(version().startsWith(short(B)), "the daemon's code is still B after the refusal", version());
   git(P, 'branch', '-f', 'main', C);
   const bad = await link('update');
+  toolLines('the update to C', bad.report?.log);
   check(bad.ok && bad.report?.ok === false, 'an update to C, whose daemon never comes back, is reported failed', bad.error ?? '');
   check(bad.report?.rollback === 'ok', 'its job put B back by itself', bad.report?.note ?? '');
   check(version().startsWith(short(B)), "the daemon's code is B again", version());
-  check(fs.existsSync(path.join(l.daemon, 'app.failed', 'machine', 'VERSION')) && fs.readFileSync(path.join(l.daemon, 'app.failed', 'machine', 'VERSION'), 'utf8').trim().startsWith(short(C)), "C's code is kept aside in app.failed");
+  // w6434: on Linux the code folders sit in <daemon>/code behind the app link (scripts/worker/linuxCode.ts).
+  const failedDir = linuxCodeFolder(l.daemon, 'app.failed');
+  check(fs.existsSync(path.join(failedDir, 'machine', 'VERSION')) && fs.readFileSync(path.join(failedDir, 'machine', 'VERSION'), 'utf8').trim().startsWith(short(C)), "C's code is kept aside in app.failed");
+  if (process.platform === 'linux') check(fs.lstatSync(path.join(l.daemon, 'app')).isSymbolicLink() && fs.readlinkSync(path.join(l.daemon, 'app')) === path.join('code', 'app'), 'the daemon runs behind the code link after the updates and the rollback (w6434)');
   check(await waitFor('the portal to see B again', async () => (await linkState()).daemon?.startsWith(short(B)) === true, 60_000), 'the portal sees the daemon online on B again');
 
   // 4. A restart over the link.
@@ -221,6 +288,28 @@ try {
   // take a uninstall over its link") on a slow macOS runner, run 44784287853.
   check(await waitFor('a new connection', async () => connects() > c0 && (await linkState()).canLink), 'the supervisor started the daemon again and it is back online, offering updates over its link');
 
+  // 4b. w7121: app left without code (the 2026-11-29 overlap) and good code in app.old: the installer's update puts app.old
+  // back first, so the daemon runs again whatever the update meets, then updates. app.old here is a copy of the code in app.
+  const appCode = linuxCodeFolder(l.daemon, 'app');
+  const oldCode = linuxCodeFolder(l.daemon, 'app.old');
+  fs.rmSync(oldCode, { recursive: true, force: true });
+  fs.cpSync(appCode, oldCode, { recursive: true, verbatimSymlinks: true });
+  fs.rmSync(path.join(appCode, 'machine'), { recursive: true, force: true });
+  // B's code as a checkout of its own: with no --source the update would install the portal's commit (C here, a daemon
+  // that exits at its start, and only in this scratch repo, so refused as "not on main").
+  const healSrc = path.join(scratch, 'heal-code');
+  git(scratch, 'clone', '-q', '--no-hardlinks', P, healSrc);
+  git(healSrc, 'checkout', '-q', '--detach', B);
+  fs.symlinkSync(path.join(SRC, 'node_modules'), path.join(healSrc, 'node_modules'), isWin ? 'junction' : 'dir');
+  const healed = spawnSync(node[0], [...node.slice(1), path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'update', '--root', root, '--source', healSrc, ...(elevated ? ['--owner', os.userInfo().username] : [])], { encoding: 'utf8', timeout: 20 * 60_000 });
+  process.stdout.write(healed.stdout ?? '');
+  process.stderr.write(healed.stderr ?? '');
+  check(/holds no code \(no machine\/daemon\.ts or VERSION\), and app\.old holds ff-factory \w+: putting it back/.test(healed.stdout ?? ''), "the installer's update finds app without code and puts app.old back first (w7121)");
+  check(/Put back: ff-factory \w+ is in app again/.test(healed.stdout ?? ''), 'its put-back worked (w7121)');
+  check(healed.status === 0 && fs.existsSync(path.join(appCode, 'machine', 'daemon.ts')), 'then the update ends with good code in app (w7121)', `exit ${healed.status}`);
+  check(version().startsWith(short(B)), "and that code is B's (w7121)", version());
+  check(await waitFor('the daemon back online after the heal and the update', async () => (await linkState()).canLink), 'and the daemon is online, offering updates over its link (w7121)');
+
   // 5. An unload over the link.
   const un = await link('uninstall');
   check(un.ok, 'an unload over the link is answered', un.error ?? '');
@@ -228,6 +317,10 @@ try {
   check(await waitFor('its registration gone', async () => !daemonRegistered(), 60_000), `the daemon's ${registration} is gone`);
   check(fs.existsSync(path.join(l.daemon, 'app', 'machine', 'daemon.ts')) && fs.existsSync(l.token), 'its files are kept (the code, the credential)');
   check(await waitFor("the unload job's registration to go", async () => !jobRegistered(), 60_000), `the unload job removed its own ${registration}`);
+} catch (e) {
+  // w7111: a throw (a leg the driver never answered) is a failure too, so its evidence below is printed.
+  check(false, 'the test ran to its end', (e as Error).message);
+  throw e;
 } finally {
   // A failure's evidence, before the uninstall removes the root: the job's log and the daemon's.
   if (failed) {

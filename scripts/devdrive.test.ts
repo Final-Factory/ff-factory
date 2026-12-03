@@ -5,7 +5,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +13,8 @@ import { daemonJson, devDriveFlags, layoutOf, manifestFor, parseArgs, planUpdate
 import { saveWork } from '../server/saveWork.ts';
 import { fenceToRoot } from '../server/cleanup.ts';
 import { roomLevel } from '../server/hostHealth.ts';
+import { linkTarget } from '../server/fsLink.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PWSH = process.env.FF_PWSH || 'pwsh';
@@ -23,7 +24,8 @@ const needPwsh = hasPwsh ? false : 'PowerShell 7 (pwsh) is not installed here';
 // of daemon.json, the pool's record, the junctions and a worktree) runs against a real VHDX in scripts/worker/test/devdrive-e2e.ts, where
 // the Storage cmdlets are the real ones and no stub can stand in for them reliably (the stubbed Set-Partition was bypassed on the runner).
 const needFake = process.platform === 'win32' ? 'covered by devdrive-e2e.ts on a real Windows' : needPwsh;
-const tmp = (name: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w900-${name}-`));
+// w6476: removed when this file's process exits, whatever a test did or did not remove itself.
+const tmp = (name: string) => tmpDir(`w900-${name}-`);
 
 // ---------------------------------------------------------------- the letter
 
@@ -438,7 +440,7 @@ test('the root’s sandboxes and seed folders become junctions to the drive; a r
   // Empty real folders (a new install made them): replaced.
   const first = linkRootFolders(root, target, junction);
   assert.deepEqual(first.map((x) => x.action), ['created', 'created']);
-  assert.equal(fs.readlinkSync(path.join(root, 'sandboxes')), target.sandboxes);
+  assert.equal(linkTarget(path.join(root, 'sandboxes')), target.sandboxes);
   // A second run: nothing is made, nothing changes.
   made.length = 0;
   const again = linkRootFolders(root, target, junction);
@@ -448,7 +450,7 @@ test('the root’s sandboxes and seed folders become junctions to the drive; a r
   const other = tmp('drive2');
   const moved = linkRootFolders(root, { sandboxes: path.join(other, 'sandboxes'), seed: path.join(other, 'seed') }, junction);
   assert.deepEqual(moved.map((x) => x.action), ['retargeted', 'retargeted']);
-  assert.equal(fs.readlinkSync(path.join(root, 'seed')), path.join(other, 'seed'));
+  assert.equal(linkTarget(path.join(root, 'seed')), path.join(other, 'seed'));
   // What is on the drive is never touched by any of it.
   fs.writeFileSync(path.join(other, 'sandboxes', 'keep.txt'), 'x');
   linkRootFolders(root, target, junction);
@@ -537,7 +539,7 @@ function fakeDeps(over: Partial<MoveDeps> = {}, said: string[] = []): MoveDeps {
     },
     cloneTree: async (src, dst) => copy(src, dst),
     removeTree: async (dir) => fs.rmSync(dir, { recursive: true, force: true }),
-    save: (dir, branch, message) => saveWork({ dir, branch, message }),
+    save: (dir, branch, message, layout) => saveWork({ dir, branch, message, ...layout }),
     say: (l) => said.push(l),
     ...over,
   };
@@ -552,6 +554,8 @@ test('moving the sandboxes: unsaved work is committed first, each sandbox is re-
   const rep = await moveSandboxes({ repo: w.repo, stateFile: w.stateFile, oldSandboxes: w.sandboxes, oldSeed: w.oldSeed, newSandboxes: w.newSandboxes, newSeed: w.newSeed }, fakeDeps({ claudeProjects: claude }, said));
   assert.deepEqual(rep.moved.map((m) => m.id), ['slot1', 'slot2']);
   assert.ok(rep.moved[0].saved, 'slot1’s edit and new file were committed');
+  // w7100 (w7099's M2): the save is pinned to the clone the sandbox is a worktree of, so its normal layout warns nothing.
+  assert.deepEqual(said.filter((l) => /w7089 warn/.test(l)), [], said.join(' | '));
   // The work is on the branch, in the root's clone, and checked out in the new worktree.
   const s1 = path.join(w.newSandboxes, 'slot1');
   assert.equal(fs.readFileSync(path.join(s1, 'README.md'), 'utf8'), 'edited\n');

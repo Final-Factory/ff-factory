@@ -7,6 +7,10 @@
 // CI itself does nothing new for this: the artifacts were there already (the master batch's coverage.json costs it 1 to 5 s).
 // Reads use the system payer's GitHub token, as the master batch watch does (the portal's own login has no "Actions: read").
 // Then the labeller runs (labelFailures), with GitHub's compare for what a pull request changed between two heads.
+// w7904: and ffu's (Final-Factory/ffu) `ffu-test-results-<job>-<os>-<index>-<attempt>` artifacts, which its ci.yml uploads
+// after every step that runs tools/run_tests_parallel.py (the PR gate, main's check, check-oracle and Windows test legs):
+// one JSON record per run, the local record's format. ffu's artifacts are listed unfiltered (their names differ per job) and
+// picked by that prefix, with their own download budget.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,21 +18,27 @@ import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
 import type { RunResult } from './proc.ts';
 import { ghRunner } from './githubTokens.ts';
-import { labelFailures, parseNunit, type RunInfo, type Source, type TestCase, type TestHistory } from './testHistory.ts';
+import { FFU_REPO, labelFailures, mainBranchOf, parseLocalRecord, type RunInfo, type Source, type TestHistory } from './testHistory.ts';
 
 type Runner = (cmd: string, args: string[], opts?: { timeoutMs?: number; cwd?: string }) => Promise<RunResult>;
 
 export const EDITMODE_ARTIFACT = 'Test results for editmode';
 export const BATCH_ARTIFACT = 'Master batch results';
+/** ffu's per-run test records (w7904): this prefix, then the job, the runner's OS, the matrix index and the attempt. */
+export const FFU_ARTIFACT_PREFIX = 'ffu-test-results-';
 const EVERY_MS = 5 * 60_000;
 /** Downloads per look: a backfill moves on a few at a time and never takes the portal's time or GitHub's budget. */
 const DOWNLOADS_PER_LOOK = 12;
 const PAGES_PER_LOOK = 10;
+/** ffu's artifacts are listed unfiltered (w7904: about 300 a day of other kinds beside its test records): a day and a half of them per look. */
+const FFU_PAGES_PER_LOOK = 5;
 const REPO = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 
 export interface TestHistorySettings {
   enabled: boolean;
   repo: string;
+  /** w7904: ffu's repository, whose `ffu-test-results-*` artifacts are read too; '' reads none. */
+  ffuRepo: string;
   backfillDays: number;
 }
 
@@ -38,6 +48,8 @@ export function testHistorySettings(cfg: Pick<Config, 'testHistory'>): TestHisto
   return {
     enabled: t.enabled !== false,
     repo: typeof t.repo === 'string' && REPO.test(t.repo) ? t.repo : 'Final-Factory/FinalFactory',
+    // on or off only: ffu's labels, master line and gate-tuning exclusions are keyed to FFU_REPO
+    ffuRepo: t.ffuRepo === '' ? '' : FFU_REPO,
     backfillDays: typeof days === 'number' && Number.isFinite(days) ? Math.min(90, Math.max(0, Math.round(days))) : 21,
   };
 }
@@ -61,11 +73,12 @@ export interface RunMeta {
 }
 
 export interface TestHistoryGh {
+  /** One page of a repository's artifacts, newest first: those named name, or every one when name is ''. */
   artifacts(repo: string, name: string, page: number): Promise<ArtifactRef[]>;
   run(repo: string, runId: number): Promise<RunMeta>;
   /** Download and unpack one artifact of a run into dir. */
   download(repo: string, runId: number, name: string, dir: string): Promise<void>;
-  /** A ref's own diff against master: each changed file's blob sha ("" when deleted), or undefined past GitHub's 300 files. */
+  /** A ref's own diff against its repository's main line (master; ffu's main): each changed file's blob sha ("" when deleted), or undefined past GitHub's 300 files. */
   diff(repo: string, sha: string): Promise<Map<string, string> | undefined>;
 }
 
@@ -80,7 +93,7 @@ export function ghTestHistory(runnerFor: (what: string) => Runner): TestHistoryG
   };
   return {
     artifacts: async (repo, name, page) => {
-      const j = obj(await api(`the ${name} artifacts of ${repo}`, `repos/${repo}/actions/artifacts?per_page=100&page=${page}&name=${encodeURIComponent(name)}`));
+      const j = obj(await api(`the ${name || 'test'} artifacts of ${repo}`, `repos/${repo}/actions/artifacts?per_page=100&page=${page}${name ? `&name=${encodeURIComponent(name)}` : ''}`));
       const list = Array.isArray(j?.artifacts) ? j.artifacts : [];
       return list.map(obj).flatMap((a) => {
         const run = obj(a?.workflow_run);
@@ -98,7 +111,7 @@ export function ghTestHistory(runnerFor: (what: string) => Runner): TestHistoryG
       if (r.code !== 0) throw new Error(`gh run download ${runId}: ${said(r)}`);
     },
     diff: async (repo, sha) => {
-      const j = obj(await api(`what ${sha.slice(0, 9)} changes in ${repo}`, `repos/${repo}/compare/master...${sha}?per_page=300`, 60_000));
+      const j = obj(await api(`what ${sha.slice(0, 9)} changes in ${repo}`, `repos/${repo}/compare/${mainBranchOf(repo)}...${sha}?per_page=300`, 60_000));
       const files = Array.isArray(j?.files) ? j.files.map(obj) : [];
       if (files.length >= 300) return undefined;
       return new Map(files.flatMap((f) => (typeof f?.filename === 'string' ? [[f.filename, f.status === 'removed' ? '' : String(f.sha ?? '')] as [string, string]] : [])));
@@ -136,20 +149,54 @@ export function sourceOf(event: string, branch: string): Source {
   return 'ci-other';
 }
 
+/**
+ * The source of an ffu run (w7904): a pull request's gate; a push to main, or main's dispatch (the culprit job's verify
+ * run), is the main line, kept as master-batch (its failures only, labelled by the culprit job's verdict); a v* tag's push a
+ * release; anything else (a branch's dispatched run) ci-other.
+ */
+export function ffuSourceOf(event: string, branch: string): Source {
+  if (event === 'pull_request' || event === 'pull_request_target') return 'pr-gate';
+  if ((event === 'push' || event === 'workflow_dispatch') && branch === 'main') return 'master-batch';
+  if (event === 'push' && /^v\d/.test(branch)) return 'release';
+  return 'ci-other';
+}
+
+/** The JSON records of a downloaded ffu artifact folder, by file name (the upload keeps the folder flat). */
+function ffuRecords(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
+  } catch {
+    return [];
+  }
+}
+
 const readIf = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : undefined);
 
-/** Ingest one downloaded artifact folder; answers how many test cases it brought. */
-export function ingestArtifact(h: TestHistory, repo: string, a: ArtifactRef, meta: RunMeta, dir: string): number {
+/**
+ * Ingest one downloaded artifact folder; answers how many test cases it brought. Its runs are recorded in the writer thread
+ * (addRunApart, w6415), each whole in one transaction; the small writes after them wait until that thread is idle.
+ */
+export async function ingestArtifact(h: TestHistory, repo: string, a: ArtifactRef, meta: RunMeta, dir: string): Promise<number> {
   const base: Omit<RunInfo, 'source' | 'key' | 'mode'> = {
     repo, ciRun: a.runId, attempt: meta.attempt, sha: a.sha, branch: a.branch, finished: new Date(a.created).toISOString(), url: meta.url,
     ...(meta.prs.length ? { pr: meta.prs[0] } : {}),
   };
+  if (a.name.startsWith(FFU_ARTIFACT_PREFIX)) {
+    let n = 0;
+    for (const file of ffuRecords(dir)) {
+      const rec = parseLocalRecord(fs.readFileSync(path.join(dir, file), 'utf8'));
+      if (!rec?.tests.length) continue;
+      const job = a.name.slice(FFU_ARTIFACT_PREFIX.length).replace(/-\d+-\d+$/, '');
+      const got = await h.addRunApart(
+        { ...base, source: ffuSourceOf(meta.event, a.branch), key: `gh:${a.id}:${file}`, mode: job.slice(0, 20), finished: rec.info.finished, ...(rec.info.started ? { started: rec.info.started } : {}), ...(rec.machineName ? { machine: rec.machineName } : {}) },
+        rec.tests,
+      );
+      if (got.added) n += rec.tests.length;
+    }
+    return n;
+  }
   if (a.name === EDITMODE_ARTIFACT) {
-    const xml = readIf(path.join(dir, 'editmode-results.xml'));
-    if (!xml) return 0;
-    const tests = parseNunit(xml);
-    h.addRun({ ...base, source: sourceOf(meta.event, a.branch), key: `gh:${a.id}`, mode: 'EditMode' }, tests);
-    return tests.length;
+    return (await h.addNunitApart({ ...base, source: sourceOf(meta.event, a.branch), key: `gh:${a.id}`, mode: 'EditMode' }, path.join(dir, 'editmode-results.xml'))).tests;
   }
   // The master batch: its tip's full run, the smoke PlayMode test, its verdict and the coverage map.
   let verdict: Record<string, unknown> | undefined;
@@ -161,17 +208,20 @@ export function ingestArtifact(h: TestHistory, repo: string, a: ArtifactRef, met
   const tip = typeof verdict?.tip === 'string' ? verdict.tip : a.sha;
   let n = 0;
   for (const [file, mode] of [['00-full.xml', 'EditMode'], ['00-full-smoke.xml', 'PlayMode']] as const) {
-    const xml = readIf(path.join(dir, file));
-    if (!xml) continue;
-    const tests: TestCase[] = parseNunit(xml);
-    const { runId } = h.addRun({ ...base, sha: tip, source: 'master-batch', key: `gh:${a.id}:${file}`, mode, ...(typeof verdict?.verdict === 'string' ? { verdict: verdict.verdict } : {}) }, tests);
-    if (verdict) h.applyBatchVerdict(runId, verdict);
-    n += tests.length;
+    if (!fs.existsSync(path.join(dir, file))) continue;
+    const got = await h.addNunitApart({ ...base, sha: tip, source: 'master-batch', key: `gh:${a.id}:${file}`, mode, ...(typeof verdict?.verdict === 'string' ? { verdict: verdict.verdict } : {}) }, path.join(dir, file));
+    const runId = got.runId;
+    if (verdict && runId !== undefined) {
+      await h.idle();
+      h.applyBatchVerdict(runId, verdict);
+    }
+    n += got.tests;
   }
   try {
     const cov = obj(JSON.parse(readIf(path.join(dir, 'coverage.json')) ?? 'null'));
     // The newest coverage wins; an older batch's (a backfill) never replaces it.
     if (cov && typeof cov.sha === 'string' && obj(cov.classes) && a.created >= (h.meta('coverage_created') ?? '')) {
+      await h.idle();
       h.setCoverage(cov.sha, obj(cov.classes)!);
       h.setMeta('coverage_created', a.created);
     }
@@ -228,11 +278,19 @@ export class TestHistoryCi {
     try {
       const cutoff = new Date(now - s.backfillDays * 86_400_000).toISOString();
       let budget = DOWNLOADS_PER_LOOK;
-      for (const name of [BATCH_ARTIFACT, EDITMODE_ARTIFACT]) {
+      // w7904: ffu's artifacts have downloads of their own, so the game's never wait on them.
+      const streams = [
+        { repo: s.repo, name: BATCH_ARTIFACT, prefix: '' },
+        { repo: s.repo, name: EDITMODE_ARTIFACT, prefix: '' },
+        ...(s.ffuRepo ? [{ repo: s.ffuRepo, name: '', prefix: FFU_ARTIFACT_PREFIX }] : []),
+      ];
+      for (const st of streams) {
+        const name = st.name || st.prefix;
+        if (st.prefix) budget = DOWNLOADS_PER_LOOK;
         // Half the downloads each, so a backfill of one never starves the other's new runs.
         let mine = name === BATCH_ARTIFACT ? Math.ceil(budget / 2) : budget;
-        for (let page = 1; page <= PAGES_PER_LOOK && mine > 0; page++) {
-          const list = await this.gh.artifacts(s.repo, name, page);
+        for (let page = 1; page <= (st.prefix ? FFU_PAGES_PER_LOOK : PAGES_PER_LOOK) && mine > 0; page++) {
+          const list = await this.gh.artifacts(st.repo, st.name, page);
           if (!list.length) break;
           let older = false;
           for (const a of list) {
@@ -240,26 +298,29 @@ export class TestHistoryCi {
               older = true;
               break;
             }
+            if (st.prefix && !a.name.startsWith(st.prefix)) continue;
             if (a.expired || h.ciSeen(a.id)) continue;
             if (mine <= 0) break;
             mine--;
             budget--;
-            const got = await this.one(s.repo, a);
+            const got = await this.one(st.repo, a);
             if (got !== undefined) {
               ingested++;
               tests += got;
             }
           }
           if (older) {
+            await h.idle();
             if (!h.meta(`ci_oldest_done:${name}`)) h.setMeta(`ci_oldest_done:${name}`, cutoff);
             break;
           }
         }
       }
-      const oldest = h.all("SELECT min(finished) AS f FROM runs WHERE source <> 'local'")[0]?.f;
+      const oldest = (await h.allApart("SELECT min(finished) AS f FROM runs WHERE source <> 'local'"))[0]?.f;
+      await h.idle();
       if (typeof oldest === 'string') h.setMeta('ci_oldest', oldest);
       labelled = await labelFailures(h, this.prDiff, now);
-      h.prune();
+      await h.pruneApart();
       if (ingested || labelled) this.d.log?.(`test history: ${ingested} CI artifacts (${tests} test results), ${labelled} failures labelled`);
       this.lastError = '';
       return { ingested, tests, labelled };
@@ -280,10 +341,12 @@ export class TestHistoryCi {
     try {
       const meta = await this.gh.run(repo, a.runId);
       await this.gh.download(repo, a.runId, a.name, dir);
-      const n = ingestArtifact(h, repo, a, meta, dir);
+      const n = await ingestArtifact(h, repo, a, meta, dir);
+      await h.idle();
       h.markCiSeen(a.id, n ? 'ok' : 'empty');
       return n;
     } catch (e) {
+      await h.idle();
       const tries = h.ciTries(a.id) + 1;
       h.markCiSeen(a.id, tries >= 3 ? `failed: ${(e as Error).message.slice(0, 200)}` : undefined, tries);
       this.d.log?.(`test history: artifact ${a.id} (run ${a.runId}) not read (try ${tries}): ${(e as Error).message}`);

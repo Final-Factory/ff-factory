@@ -9,7 +9,7 @@
 // The ticket: a play-only machine has no game checkout and no python, so the daemon writes its ticket in the queue's own
 // format (<root>/daemon/bench.queue/tNNNNNNNN, bench.lock/owner; machine/benchQueue.ts reads it), the holder being the daemon
 // itself. Only it takes tickets there; it still waits while a live ticket of anyone else's is in the queue, or a person plays.
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,16 +17,33 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { Readable } from 'node:stream';
+import { playerMaxFpsOf, playerRefusedArgsIn } from '../shared/machineConfig.ts';
 import { priorityRank, type AttachmentRef } from '../shared/types.ts';
-import { legArgs, legOrder, legTimeoutS, perfSummaryOf, summaryTable, timedArgsProblem, timedSettingsOf, variantNameProblem, TIMED_SLOTS, TURN_PLAN_MS, type LegSummary, type Piece, type TimedRunOrder, type TimedRunReport, type TimedVariant } from '../shared/timedRun.ts';
+import { fpsCapLine, legArgs, legFpsCap, legOrder, legTimeoutS, perfSummaryOf, refusedArgIn, refusedArgText, summaryTable, timedArgsProblem, timedSettingsOf, variantNameProblem, TIMED_SLOTS, TURN_PLAN_MS, type LegSummary, type Piece, type TimedRunOrder, type TimedRunReport, type TimedVariant } from '../shared/timedRun.ts';
 import { fetchAttachment } from './attachments.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
+import { bootedAtMs, bootFor, lockDeadSinceBoot, oursFor, rawBootMs } from './pids.ts';
 import { benchQueueDir, queueTickets, type TicketState } from './benchQueue.ts';
 import { sendChunks } from './review.ts';
 import { PLAYER_EXE } from './timedRunPack.ts';
-import { exeReadsGameDataDir, playerHomeEnv, preparePlayerHome, savesDirsFor } from './gameData.ts';
+import { systemTempEnv } from './daemonTemp.ts';
+import { exeReadsGameDataDir, playerHomeEnv, playerTempEnv, preparePlayerHome, preparePlayerTemp, savesDirsFor } from './gameData.ts';
+import { run as runAsync } from '../server/proc.ts';
 import { fencedPlayer, playerFenceFor, playerWritable, type PlayerFence } from './playerFence.ts';
 
+
+/**
+ * Removes a turn's player-slot leases as the daemon's write to those slots (w6314). The mark ends in a finally (review
+ * w6322 finding A): an rm that throws must not leave the slots the daemon's, which would hide workers' writes there.
+ */
+export function releaseLeases(leases: string[], slots: string[], daemonWrites?: (folders: string[]) => () => void, rm: (f: string) => void = (f) => fs.rmSync(f, { force: true })): void {
+  const end = daemonWrites?.(slots);
+  try {
+    for (const f of leases) rm(f);
+  } finally {
+    end?.();
+  }
+}
 
 export interface TimedRunnerDeps {
   root: string;
@@ -36,8 +53,25 @@ export interface TimedRunnerDeps {
   log: (line: string) => void;
   /** Why no leg may start now (a person plays here), or undefined. */
   personBusy: () => string | undefined;
+  /**
+   * Marks folders the run writes in players/ (a slot's layout, a borrowed pair's links and leases) as the daemon's own for
+   * the shared-lock warn watch; the answer ends the mark (w6314, review w6316 finding 2).
+   */
+  daemonWrites?: (folders: string[]) => () => void;
   /** A person's last key or click here (epoch ms), when the tray reports it. */
   lastInputAt?: () => number | undefined;
+  /**
+   * w7026: this machine's playerMaxFps (the pool settings'): a cap on the frame rate of every player a leg starts, read at
+   * each leg's start. Unset, or a value outside the bounds: no cap.
+   */
+  playerMaxFps?: () => number | undefined;
+  /**
+   * w7026: this machine's playerRefusedArgs (the pool settings'): launch flags no leg's player is started with. A leg whose
+   * arguments hold one (case-insensitive, as a whole token) is not started and fails its run, as an older portal may still
+   * send such an order. `machineId` names the computer in that message.
+   */
+  playerRefusedArgs?: () => readonly string[] | undefined;
+  machineId?: string;
   /** The game's saves folder, for every build (default: each build's own, savesDirsFor). */
   savesDir?: string;
   /** Tests: fetch a piece into `dest`. */
@@ -145,6 +179,18 @@ export { TURN_PLAN_MS };
  */
 export const timedRunEnv = (base: NodeJS.ProcessEnv, session: string, run: string): NodeJS.ProcessEnv => ({ ...base, FF_SESSION_ID: session, FF_TIMED_RUN: run });
 
+/**
+ * A timed leg's player environment: the run's, the system temp folder it had before the daemon moved its own (w6000: a Low
+ * player on Windows and the write fence on Linux and macOS close the daemon-only <root>/tmp-daemon), its player home
+ * (w5344) and, on Windows, TEMP and TMP inside FF_PLAYER_HOME (w7894: the Low player cannot write the user's own temp).
+ */
+export const timedPlayerEnv = (base: NodeJS.ProcessEnv, session: string, run: string, home: Record<string, string>, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv => ({
+  ...timedRunEnv(base, session, run),
+  ...systemTempEnv(base),
+  ...home,
+  ...playerTempEnv(base, platform),
+});
+
 export function spawnOwner(): { pid: number; end: () => void } {
   const parent = process.pid;
   const c = spawn(process.execPath, ['-e', `setInterval(()=>{try{process.kill(${parent},0)}catch{process.exit(0)}},2000)`], { stdio: 'ignore', windowsHide: true });
@@ -153,23 +199,29 @@ export function spawnOwner(): { pid: number; end: () => void } {
 
 const HOST = () => os.hostname().toLowerCase();
 
-/** A lease file that holds a slot now (player_slots.py live_leases/_live: a live pid on this host, or a fresh remote one). */
-function liveLease(file: string, alive: (pid: number) => boolean, now: number): boolean {
+/**
+ * A lease file that holds a slot now (player_slots.py live_leases/_live: a live pid on this host, or a fresh remote one).
+ * w7132: a lease of this host written before its last boot is dead (pids.ts lockDeadSinceBoot): its holder ended with the
+ * boot, and the pid answering now (EPERM on lothlaptop after a power cut) is another process's.
+ */
+function liveLease(file: string, alive: (pid: number) => boolean, now: number, boot: number | undefined): boolean {
   try {
     const l = JSON.parse(fs.readFileSync(file, 'utf8')) as { pid?: number; host?: string; time?: number };
     if (now / 1000 - Number(l.time ?? 0) > 12 * 3600) return false;
     if (String(l.host ?? '').toLowerCase() !== HOST()) return true;
-    return Number.isInteger(l.pid) && alive(l.pid!);
+    if (!Number.isInteger(l.pid)) return false;
+    if (lockDeadSinceBoot(Number(l.time) * 1000, l.pid!, boot, oursFor(alive))) return false;
+    return alive(l.pid!);
   } catch {
     return false;
   }
 }
 
 /** Whether no live lease holds slot `dir` (game repo scripts/nightly/player_slots.py's layout: <slot>/leases/*.json). */
-export function slotFree(dir: string, alive: (pid: number) => boolean = pidAlive, now = Date.now()): boolean {
+export function slotFree(dir: string, alive: (pid: number) => boolean = pidAlive, now = Date.now(), boot = bootFor(alive)): boolean {
   const leases = path.join(dir, 'leases');
   if (!fs.existsSync(leases)) return true;
-  return !fs.readdirSync(leases).some((n) => n.endsWith('.json') && liveLease(path.join(leases, n), alive, now));
+  return !fs.readdirSync(leases).some((n) => n.endsWith('.json') && liveLease(path.join(leases, n), alive, now, boot));
 }
 
 /** A sandbox pair a run borrows: its slot folders, and the lease files to remove after the turn. */
@@ -184,11 +236,11 @@ export interface BorrowedPair {
  * `ownerPid` as player_slots.py does (so no launch takes it meanwhile) and mark it with a fingerprint no build has, so
  * the sandbox's next launch refills it. Undefined when every pair is in use.
  */
-export function borrowPair(slotsRoot: string, sandboxIds: string[], n: number, o: { ownerPid: number; run: string; session: string }, alive: (pid: number) => boolean = pidAlive, now = Date.now()): BorrowedPair | undefined {
+export function borrowPair(slotsRoot: string, sandboxIds: string[], n: number, o: { ownerPid: number; run: string; session: string }, alive: (pid: number) => boolean = pidAlive, now = Date.now(), boot = bootFor(alive)): BorrowedPair | undefined {
   for (const sb of sandboxIds) {
     if (!/^slot\d+$/.test(sb)) continue;
     const slots = [0, 1].slice(0, Math.max(1, n)).map((p) => path.join(slotsRoot, `${sb}-${p}`));
-    if (!slots.every((d) => slotFree(d, alive, now))) continue;
+    if (!slots.every((d) => slotFree(d, alive, now, boot))) continue;
     const leases: string[] = [];
     for (const d of slots) {
       fs.mkdirSync(path.join(d, 'leases'), { recursive: true });
@@ -208,18 +260,25 @@ const randomHex = () => createHash('sha256').update(`${process.pid}-${Date.now()
  * it holds that build from an earlier turn. A player folder of another build goes first (renamed aside, then removed: a
  * rename fails while a player runs from it, and then this throws). The slot's marker names the run's build, so
  * player_slots.py, matching sha and fingerprint, never takes it for one of its own.
+ *
+ * w7132: an earlier turn's copy is kept only while it can still be the build: its fill finished (state ready) after this
+ * computer's last boot, and each file is still the build folder's own (the same file, or a copy written after it). A fill
+ * from before a boot may be torn (lothlaptop, 2026-11-29: a power cut 40 s after slot1-0's fill left its files the right
+ * sizes and all zeros, its marker still ready), and a build folder that layOut laid out again since holds new files the old
+ * links are not. `force` refills whatever the marker says (refillSlot, after a failed launch check).
  */
-export function linkInto(src: string, slot: string, files: { path: string }[], key: string, run: string): 'kept' | 'linked' {
+export function linkInto(src: string, slot: string, files: { path: string }[], key: string, run: string, o: { boot?: number; force?: boolean } = {}): 'kept' | 'linked' {
   const dst = path.join(slot, 'player');
   const marker = path.join(slot, 'slot.json');
   const fp = `timed-run:${key}`;
-  let m: { fingerprint?: string } | undefined;
+  let m: { fingerprint?: string; state?: string; filled?: number } | undefined;
   try {
     m = JSON.parse(fs.readFileSync(marker, 'utf8'));
   } catch {
     m = undefined;
   }
-  if (m?.fingerprint === fp && files.every((f) => fs.existsSync(path.join(dst, f.path)))) return 'kept';
+  const boot = o.boot ?? bootedAtMs() ?? rawBootMs(); // only ever a refill too many
+  if (!o.force && m?.fingerprint === fp && m.state === 'ready' && Number(m.filled) * 1000 >= boot && files.every((f) => stillTheBuilds(path.join(src, f.path), path.join(dst, f.path)))) return 'kept';
   if (fs.existsSync(dst)) {
     const trash = path.join(slot, `trash-${Date.now()}-timed`);
     fs.renameSync(dst, trash);
@@ -241,13 +300,77 @@ export function linkInto(src: string, slot: string, files: { path: string }[], k
   return 'linked';
 }
 
+/** Whether slot file `dst` is still build file `src`: its hard link, or a copy of its size written after it last changed. */
+function stillTheBuilds(src: string, dst: string): boolean {
+  try {
+    const s = fs.statSync(src);
+    const d = fs.statSync(dst);
+    if (s.dev === d.dev && s.ino === d.ino) return true;
+    return s.size === d.size && d.mtimeMs >= s.mtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * w7132: a player folder that fails the launch check (buildProblem) is laid out again once, by `refill`, and checked again:
+ * the answer is the problem left after that (undefined: it launches). Without a refill, the first check's answer.
+ */
+export async function launchCheck(v: Pick<TimedVariant, 'files' | 'pieces'>, dir: string, refill?: () => Promise<void>, said?: (problem: string) => void): Promise<{ problem: string; bad?: string } | undefined> {
+  const wrong = await buildProblem(v, dir);
+  if (!wrong || !refill) return wrong;
+  said?.(wrong.problem);
+  await refill();
+  return buildProblem(v, dir);
+}
+
+/**
+ * w7132: lay build `v` out again from the cache: its build folder (layOut: kept when its content is the build's, else written
+ * anew), then, for a borrowed slot, the slot's player folder from it whatever its marker says. Only the build folder and
+ * `<slot>/player` are removed.
+ */
+export async function refillSlot(v: Pick<TimedVariant, 'files' | 'pieces'>, buildDir: string, cache: string, slot?: { dir: string; run: string; writes?: (dirs: string[]) => (() => void) | undefined }): Promise<void> {
+  await layOut(v, buildDir, cache);
+  if (!slot) return;
+  const end = slot.writes?.([slot.dir]);
+  try {
+    linkInto(buildDir, slot.dir, v.files, fs.readFileSync(path.join(buildDir, BUILD_MARK), 'utf8').trim(), slot.run, { force: true });
+  } finally {
+    end?.();
+  }
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** End a leg's player and what it started (taskkill /T on Windows). */
-function killTree(child: ChildProcess | undefined) {
+/** End a leg's player and what it started (taskkill /T on Windows; w5973: a child the daemon's loop does not wait on). */
+async function killTree(child: ChildProcess | undefined): Promise<void> {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  if (child.pid && process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+  if (child.pid && process.platform === 'win32') await runAsync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { timeoutMs: 30_000 });
   else child.kill('SIGKILL');
+}
+
+/**
+ * How a leg's player ended: its exit code, `error: ...`, or 'timeout' once it ran past boundMs and its tree was ended.
+ * w5973: the tree's stop now answers later (taskkill as a child the loop does not wait on), so the player's own exit,
+ * caused by that stop, may come first: a leg past its bound is 'timeout' whatever comes first, as it was when the stop
+ * held the loop. The answer waits for the stop, as before. Exported for tests (stop: what ends the tree).
+ */
+export function legExit(child: ChildProcess, boundMs: number, stop: (c: ChildProcess) => Promise<void> = killTree): Promise<number | string> {
+  return new Promise<number | string>((resolve) => {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void stop(child).catch(() => undefined).then(() => resolve('timeout'));
+    }, boundMs);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      if (!timedOut) resolve(`error: ${e.message}`);
+    });
+    child.on('exit', (c) => {
+      clearTimeout(timer);
+      if (!timedOut) resolve(c ?? -1);
+    });
+  });
 }
 
 /** The machine's mean CPU load over `ms`, all cores, percent. */
@@ -263,8 +386,8 @@ export async function cpuLoad(ms: number): Promise<number> {
 // ------------------------------------------------------------------ the ticket
 
 /** A live ticket of someone else's in the queue (a bench_queue.py holder), or undefined. */
-export function foreignTicket(root: string, alive: (pid: number) => boolean = pidAlive): string | undefined {
-  const t = queueTickets(benchLockDir(root), alive).find((x) => x.pid !== process.pid);
+export function foreignTicket(root: string, alive: (pid: number) => boolean = pidAlive, boot = bootFor(alive)): string | undefined {
+  const t = queueTickets(benchLockDir(root), alive, boot).find((x) => x.pid !== process.pid);
   return t ? `${t.ticket} ${t.mode} "${t.what}"` : undefined;
 }
 
@@ -540,7 +663,7 @@ export class TimedRunner {
     if (this.stop?.id === id) return true;
     this.stop = { id, why };
     this.d.log(`timed run ${id}: cancelled: ${why}; ending its leg and giving its ticket back`);
-    killTree(this.child);
+    void killTree(this.child);
     for (const w of [...this.wakers]) w();
     return true;
   }
@@ -687,7 +810,13 @@ export class TimedRunner {
         builds.set(key, i);
         const dir = worker ? path.join(root, 'timing', 'builds', `b${i}`) : path.join(root, 'players', TIMED_SLOTS[i], 'player');
         buildDirs.push(dir);
-        const how = await layOut(v, dir, cache);
+        const end = worker ? undefined : this.d.daemonWrites?.([path.dirname(dir)]);
+        let how: Awaited<ReturnType<typeof layOut>>;
+        try {
+          how = await layOut(v, dir, cache);
+        } finally {
+          end?.();
+        }
         this.status(o.id, 'fetching', `${v.name}: ${how === 'kept' ? 'already' : 'laid out'} in ${worker ? `timing/builds/b${i}` : TIMED_SLOTS[i]}`);
       }
       buildOf.set(v.name, i);
@@ -736,7 +865,16 @@ export class TimedRunner {
               const v = o.variants.find((x) => x.name === leg.variant)!;
               await this.personWait(o, `before ${leg.variant} round ${leg.round}`, poll);
               const t0 = Date.now();
-              legs.push(await this.leg(o, v, leg.round, path.join(buildDirs[buildOf.get(v.name)!], PLAYER_EXE), saveName, runDir, contention));
+              const bdir = buildDirs[buildOf.get(v.name)!];
+              const refill = async () => {
+                const end = this.d.daemonWrites?.([path.dirname(bdir)]);
+                try {
+                  await refillSlot(v, bdir, cache);
+                } finally {
+                  end?.();
+                }
+              };
+              legs.push(await this.leg(o, v, leg.round, path.join(bdir, PLAYER_EXE), saveName, runDir, contention, refill));
               longest = seen ? Math.max(longest, Date.now() - t0) : Date.now() - t0;
               seen = true;
               next++;
@@ -748,7 +886,7 @@ export class TimedRunner {
           if (next < order.length) this.status(o.id, 'waiting', `turn ${turn} gave its ticket back after ${next} of ${order.length} legs (a turn is at most 30 minutes, w1832); queued again for the rest`);
         }
       } else {
-        await this.workerTurns(o, worker, order, { buildOf, buildDirs, buildFiles, saveName, runDir, contention, legs, poll });
+        await this.workerTurns(o, worker, order, { buildOf, buildDirs, buildFiles, saveName, runDir, contention, legs, poll, cache });
       }
     } finally {
       for (const f of saveFiles) fs.rmSync(f, { force: true });
@@ -830,7 +968,7 @@ export class TimedRunner {
     o: TimedRunOrder,
     w: TimedWorkerDeps,
     order: { variant: string; round: number }[],
-    x: { buildOf: Map<string, number>; buildDirs: string[]; buildFiles: Map<number, TimedVariant['files']>; saveName: string; runDir: string; contention: string[]; legs: LegSummary[]; poll: number },
+    x: { buildOf: Map<string, number>; buildDirs: string[]; buildFiles: Map<number, TimedVariant['files']>; saveName: string; runDir: string; contention: string[]; legs: LegSummary[]; poll: number; cache: string },
   ) {
     const owner = (w.owner ?? spawnOwner)();
     const plan = w.turnPlanMs ?? TURN_PLAN_MS;
@@ -872,6 +1010,7 @@ export class TimedRunner {
           for (let waited = 0; ; waited++) {
             pair = borrowPair(slotsRoot, w.sandboxIds().filter((id) => !busy.has(id)), x.buildDirs.length, { ownerPid: owner.pid, run: o.id, session: o.session });
             if (pair) {
+              const end = this.d.daemonWrites?.(pair.slots);
               try {
                 for (let i = 0; i < x.buildDirs.length; i++) linkInto(x.buildDirs[i], pair.slots[i], x.buildFiles.get(i)!, fs.readFileSync(path.join(x.buildDirs[i], '.timed-build'), 'utf8').trim(), o.id);
                 break;
@@ -881,6 +1020,8 @@ export class TimedRunner {
                 this.status(o.id, 'waiting', `turn ${turn}: ${pair.sandbox}'s player slots are in use (${(e as Error).message.slice(0, 120)}); trying another`);
                 pair = undefined;
                 continue;
+              } finally {
+                end?.();
               }
             }
             if (waited * x.poll > 5 * 60_000) throw new Error(`no sandbox's player-slot pair here came free within 5 minutes of the turn (${w.sandboxIds().join(', ')})`);
@@ -907,7 +1048,10 @@ export class TimedRunner {
               break;
             }
             const t0 = Date.now();
-            x.legs.push(await this.leg(o, v, leg.round, path.join(pair.slots[x.buildOf.get(v.name)!], 'player', PLAYER_EXE), x.saveName, x.runDir, x.contention));
+            const bi = x.buildOf.get(v.name)!;
+            const slotDir = pair.slots[bi];
+            const refill = () => refillSlot(v, x.buildDirs[bi], x.cache, { dir: slotDir, run: o.id, writes: this.d.daemonWrites });
+            x.legs.push(await this.leg(o, v, leg.round, path.join(slotDir, 'player', PLAYER_EXE), x.saveName, x.runDir, x.contention, refill));
             this.checkStop(o.id);
             longest = seen ? Math.max(longest, Date.now() - t0) : Date.now() - t0;
             seen = true;
@@ -919,8 +1063,11 @@ export class TimedRunner {
             }
           }
         } finally {
-          for (const f of pair?.leases ?? []) fs.rmSync(f, { force: true });
-          ticket.release();
+          try {
+            releaseLeases(pair?.leases ?? [], pair?.slots ?? [], this.d.daemonWrites);
+          } finally {
+            ticket.release();
+          }
         }
         if (next < order.length) this.status(o.id, 'waiting', `turn ${turn} gave its ticket back after ${next} of ${order.length} legs (a turn is at most 30 minutes, w1832); queued again for the rest`);
       }
@@ -931,7 +1078,14 @@ export class TimedRunner {
   }
 
   /** One leg: the quiet wait, the player with its fixed arguments and time bound, its CPU every 2 s, its numbers. */
-  private async leg(o: TimedRunOrder, v: TimedVariant, round: number, exe: string, saveName: string, runDir: string, contention: string[]): Promise<LegSummary> {
+  private async leg(o: TimedRunOrder, v: TimedVariant, round: number, exe: string, saveName: string, runDir: string, contention: string[], refill?: () => Promise<void>): Promise<LegSummary> {
+    // w7026: before anything starts (the quiet wait, the player), a flag this computer refuses fails the leg and its run
+    const refused = refusedArgIn(playerRefusedArgsIn(this.d.playerRefusedArgs?.()), v.args);
+    if (refused) {
+      const why = refusedArgText(this.d.machineId ?? 'this computer', refused, v.name);
+      contention.push(`${new Date().toISOString()} ${v.name} round ${round} not started: ${why}`);
+      throw new Error(why);
+    }
     const out = path.join(runDir, v.name, `round${round}`);
     fs.mkdirSync(out, { recursive: true });
     // Quiet: other load on this machine under 25% for 5 s, waiting 2 minutes at most (quiet_gate.sh waits 5 and goes on).
@@ -940,9 +1094,21 @@ export class TimedRunner {
     const mem = () => Math.round(100 * (1 - os.freemem() / os.totalmem()));
     contention.push(`${new Date().toISOString()} ${v.name} round ${round} start: cpu=${load.toFixed(0)}% ram=${mem()}%${load >= 25 ? ' (still busy after 2 minutes: ran anyway)' : ''}`);
     const logFile = path.join(out, 'player.log');
-    const args = legArgs(o.settings, v, round, saveName, logFile);
+    // w7026: the machine's cap on its players' frame rate (a variant asking less keeps it), said in the run's logs and launch.txt
+    const maxFps = playerMaxFpsOf(this.d.playerMaxFps?.());
+    const args = legArgs(o.settings, v, round, saveName, logFile, maxFps);
+    const fpsCap = maxFps !== undefined ? legFpsCap(v.args, maxFps) : undefined;
+    if (fpsCap !== undefined) {
+      this.d.log(`timed run ${o.id}: ${v.name} round ${round}: ${fpsCapLine(fpsCap)}`);
+      contention.push(`${new Date().toISOString()} ${v.name} round ${round}: ${fpsCapLine(fpsCap)}`);
+    }
     // w5574: the player folder is one a worker can write; it starts only while it holds exactly the order's build.
-    const wrong = await buildProblem(v, path.dirname(exe));
+    // w7132: a folder that is not (a torn fill, a power cut's zeroed files) is laid out again from the cache once, then checked again.
+    const wrong = await launchCheck(v, path.dirname(exe), refill, (problem) => {
+      const line = `${v.name} round ${round}: ${path.dirname(exe)} failed the launch check (${problem}): laid out again from the build cache (w7132)`;
+      this.d.log(`timed run ${o.id}: ${line}`);
+      contention.push(`${new Date().toISOString()} ${line}`);
+    });
     if (wrong) throw new Error(`${v.name} round ${round}: not started: ${path.dirname(exe)} is not the build the run laid out (w5574): ${wrong.problem}`);
     const inputBefore = this.d.lastInputAt?.();
     const start = Date.now();
@@ -950,7 +1116,9 @@ export class TimedRunner {
     // w5344: and a home of its own under FF_PLAYER_HOME, so Unity's own PlayerPrefs stay inside the install (Linux, macOS)
     const home = playerHomeEnv(process.env, exeReadsGameDataDir(exe));
     preparePlayerHome(home);
-    const env = { ...timedRunEnv(process.env, o.session, o.id), ...home };
+    // w6000, w7894: the system temp folder (Linux, macOS) or one in its player home (Windows), not the daemon's own
+    preparePlayerTemp(playerTempEnv(process.env));
+    const env = timedPlayerEnv(process.env, o.session, o.id, home);
     this.checkStop(o.id);
     // w5564: on Linux and macOS the player, a file in a folder workers write, runs inside a write fence of its own
     const fence = this.d.playerFence ? this.d.playerFence() : this.d.spawnPlayer ? ({ kind: 'none' } as const) : this.ownFence();
@@ -971,20 +1139,13 @@ export class TimedRunner {
     const child = (this.d.spawnPlayer ?? ((e, a, cwd) => spawn(e, a, { cwd, env, stdio: 'ignore', windowsHide: false })))(launch.cmd, launch.args, path.dirname(exe));
     this.child = child;
     const bound = legTimeoutS(o.settings) * 1000;
-    const code = await new Promise<number | string>((resolve) => {
-      const timer = setTimeout(() => {
-        killTree(child);
-        resolve('timeout');
-      }, bound);
-      child.on('error', (e) => (clearTimeout(timer), resolve(`error: ${e.message}`)));
-      child.on('exit', (c) => (clearTimeout(timer), resolve(c ?? -1)));
-    });
+    const code = await legExit(child, bound);
     this.child = undefined;
     running = false;
     await sampler;
     const seconds = Math.round((Date.now() - start) / 1000);
     fs.writeFileSync(path.join(out, 'cpu.csv'), csv.join('\n') + '\n');
-    fs.writeFileSync(path.join(out, 'launch.txt'), `${exe} ${args.join(' ')}\nfence ${fence.kind}\nexit ${code} after ${seconds} s\n`);
+    fs.writeFileSync(path.join(out, 'launch.txt'), `${exe} ${args.join(' ')}\nfence ${fence.kind}\n${fpsCap !== undefined ? `${fpsCapLine(fpsCap)}\n` : ''}exit ${code} after ${seconds} s\n`);
     contention.push(`${new Date().toISOString()} ${v.name} round ${round} end after ${seconds}s: exit ${code}`);
     const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
     const nums = perfSummaryOf(log);
@@ -992,7 +1153,7 @@ export class TimedRunner {
     const inputAfter = this.d.lastInputAt?.();
     const touched = inputAfter !== undefined && inputAfter !== inputBefore && inputAfter >= start;
     const note = code === 'timeout' ? `ended at its ${Math.round(bound / 1000)} s bound` : typeof code === 'string' ? code : !nums ? `no PerfSummary in player.log (exit ${code})` : touched ? 'a person used this computer during the leg' : undefined;
-    return { variant: v.name, round, ok: !!nums && code !== 'timeout', seconds, ...(nums ?? {}), ...(cpus.length ? { cpuPct: cpus.reduce((a, b) => a + b, 0) / cpus.length } : {}), ...(note ? { note } : {}) };
+    return { variant: v.name, round, ok: !!nums && code !== 'timeout', seconds, ...(fpsCap !== undefined ? { fpsCap } : {}), ...(nums ?? {}), ...(cpus.length ? { cpuPct: cpus.reduce((a, b) => a + b, 0) / cpus.length } : {}), ...(note ? { note } : {}) };
   }
 }
 

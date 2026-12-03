@@ -8,7 +8,7 @@ import { AttachmentStore } from './attachments.ts';
 import { LabFixtures } from './labFixtures.ts';
 import { CATALOG } from './launch.ts';
 import type { ToDaemon } from './machineProtocol.ts';
-import { findFixtures, fixturesDir, listFixtures, offeredDir, onDriveC, sendFixture } from '../machine/labFixtures.ts';
+import { findFixtures, fixturesDir, installFixture, listFixtures, offeredDir, onDriveC, sendFixture } from '../machine/labFixtures.ts';
 
 /**
  * w3939: the nightly lab's fixtures (players' saves in <root>/nightly-history/fixtures of lothdesktop) for a worker on any
@@ -87,6 +87,15 @@ test('w3939: a worker on beast asks for the sha256 and gets the save lothdesktop
   assert.match(r.text, /\$FF_WORKER_ROOT\/nightly-history\/fixtures\/w1440-lifesave-0\.50\.0\.105\.zip/);
   assert.equal(store.bySha(sha(SAVE))?.source, `lab fixture ${NAME} from lothdesktop`);
   assert.deepEqual(fs.readdirSync(dir).map((n) => [n, fs.statSync(path.join(dir, n)).mtimeMs]), before, "the holder's folder is as it was");
+});
+
+test('w5616: the fetch names the install for the caller\'s daemon: the scenario\'s name and the copy line its text holds', async (t) => {
+  const { root } = holderRoot(t, { [NAME]: SAVE });
+  const { lf } = setup(t, { lothdesktop: root });
+  const r = await lf.fetch('beast', sha(SAVE), 'life.zip');
+  assert.equal(r.install?.name, 'life.zip', 'the name lab: gives, not the holder\'s');
+  assert.ok(r.install && r.text.split('\n').includes(r.install.line), 'the line a daemon replaces is in the text, whole');
+  assert.match(r.install?.line ?? '', /^Copy it to \$FF_WORKER_ROOT\/nightly-history\/fixtures\/life\.zip /);
 });
 
 test('w3939: a name other than the fixture\'s is said, the file still delivered under what the scenario asks', async (t) => {
@@ -242,15 +251,123 @@ test('machine/labFixtures: drive C: is never read, and a root with no fixtures f
   assert.equal(onDriveC('V:\\ffw\\nightly-history\\fixtures', 'win32'), false);
   assert.equal(onDriveC('C:\\x', 'linux'), false, 'a drive letter means nothing off Windows');
   if (process.platform === 'win32') {
-    assert.equal(offeredDir('C:\\ff-worker-that-does-not-exist'), undefined);
+    assert.equal(await offeredDir('C:\\ff-worker-that-does-not-exist'), undefined);
   }
   const bare = tmp(t, 'w3939-bare-');
-  assert.equal(offeredDir(bare), undefined);
-  assert.equal(offeredDir(undefined), undefined);
+  assert.equal(await offeredDir(bare), undefined);
+  assert.equal(await offeredDir(undefined), undefined);
   fs.mkdirSync(fixturesDir(bare), { recursive: true });
-  if (!onDriveC(bare)) assert.equal(offeredDir(bare), fixturesDir(bare));
+  if (!onDriveC(bare)) assert.equal(await offeredDir(bare), fixturesDir(bare));
+});
+
+/** offeredDir as it was before w6486: synchronous, on the daemon's event loop. */
+function offeredDirSync(root: string | undefined): string | undefined {
+  if (!root) return undefined;
+  const dir = fixturesDir(root);
+  if (onDriveC(dir) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  return onDriveC(fs.realpathSync.native(dir)) ? undefined : dir;
+}
+
+test('w6486: offeredDir, now off the event loop, offers the same folder and fails the same way as the synchronous one', async (t) => {
+  const same = async (root: string | undefined, what: string): Promise<{ dir?: string; code?: string }> => {
+    let want: { dir?: string; code?: string };
+    try {
+      want = { dir: offeredDirSync(root) };
+    } catch (e) {
+      want = { code: (e as NodeJS.ErrnoException).code ?? (e as Error).name };
+    }
+    const got: { dir?: string; code?: string } = await offeredDir(root).then(
+      (dir) => ({ dir }),
+      (e: NodeJS.ErrnoException) => ({ code: e.code ?? e.name }),
+    );
+    assert.deepEqual(got, want, what);
+    return got;
+  };
+  await same(undefined, 'no worker root');
+  const root = tmp(t, 'w6486-root-');
+  assert.equal((await same(root, 'no fixtures folder')).dir, undefined);
+  fs.mkdirSync(path.join(root, 'nightly-history'), { recursive: true });
+  fs.writeFileSync(fixturesDir(root), 'a file, not a folder');
+  assert.equal((await same(root, 'a file where the folder goes')).dir, undefined);
+  fs.rmSync(fixturesDir(root));
+  fs.mkdirSync(fixturesDir(root));
+  if (!onDriveC(root)) assert.equal((await same(root, 'the folder')).dir, fixturesDir(root));
+  // A link (a junction on Windows) to a folder off C: is followed and offered under the root's own path, as before.
+  const elsewhere = tmp(t, 'w6486-elsewhere-');
+  const linked = tmp(t, 'w6486-linked-');
+  fs.mkdirSync(path.join(linked, 'nightly-history'), { recursive: true });
+  fs.symlinkSync(elsewhere, fixturesDir(linked), 'junction');
+  if (!onDriveC(elsewhere)) assert.equal((await same(linked, 'a link to a folder elsewhere')).dir, fixturesDir(linked));
+  // A link to nowhere: stat follows it to nothing, so nothing is offered.
+  const dangling = tmp(t, 'w6486-dangling-');
+  fs.mkdirSync(path.join(dangling, 'nightly-history'), { recursive: true });
+  fs.mkdirSync(path.join(dangling, 'gone'));
+  fs.symlinkSync(path.join(dangling, 'gone'), fixturesDir(dangling), 'junction');
+  fs.rmdirSync(path.join(dangling, 'gone'));
+  assert.equal((await same(dangling, 'a link to nowhere')).dir, undefined);
+  // An error other than a missing folder throws in both (a NUL in the path: an invalid argument).
+  // w6759: a root off C:, or both refuse the C: path before any stat and neither throws (a GitHub Windows runner's temp
+  // folder is on C:). The NUL makes stat refuse the path itself, so no drive Z: is ever touched.
+  const offC = onDriveC(root) ? 'Z:\\w6486-root' : root;
+  assert.ok((await same(`${offC}\0x`, 'a path stat refuses')).code, 'it fails, as the synchronous one threw');
 });
 
 test('fetch_lab_fixture: the worker tool takes a sha256 and a name, never a path', () => {
   assert.deepEqual(Object.keys(CATALOG.fetch_lab_fixture).sort(), ['name', 'sha256']);
+});
+
+test('w5616: installFixture adds a fetched fixture under its name, never over another file, and leaves no temp behind', async (t) => {
+  const root = tmp(t, 'w5616-root-');
+  const inbox = tmp(t, 'w5616-inbox-');
+  const src = path.join(inbox, NAME);
+  fs.writeFileSync(src, SAVE);
+  const dir = fixturesDir(root);
+  // no folder yet: made, file added
+  assert.deepEqual(await installFixture(root, src, NAME, sha(SAVE)), { state: 'installed', file: path.join(dir, NAME) });
+  assert.deepEqual(fs.readFileSync(path.join(dir, NAME)), SAVE);
+  assert.deepEqual(fs.readdirSync(dir), [NAME], 'no temp file left');
+  assert.deepEqual((await listFixtures(dir)).map((f) => f.sha256), [sha(SAVE)]);
+  // again: the same file is there
+  assert.equal((await installFixture(root, src, NAME, sha(SAVE).toUpperCase())).state, 'present');
+  // another file under that name is left alone
+  fs.writeFileSync(path.join(dir, 'taken.zip'), OTHER);
+  const r = await installFixture(root, src, 'taken.zip', sha(SAVE));
+  assert.equal(r.state, 'skipped');
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'taken.zip')), OTHER, 'never replaced');
+  // a fetched file that is not the sha256 asked for is not added
+  assert.equal((await installFixture(root, src, 'other.zip', sha(OTHER))).state, 'skipped');
+  assert.ok(!fs.existsSync(path.join(dir, 'other.zip')));
+  // names: no path, no dotfile, no parent
+  for (const bad of ['../x.zip', 'a/b.zip', '.hidden', '', 'x'.repeat(129), 'a\\b.zip']) assert.equal((await installFixture(root, src, bad, sha(SAVE))).state, 'skipped', bad);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['taken.zip', NAME], 'only the two files, no temps');
+  // no root, or drive C:
+  assert.equal((await installFixture(undefined, src, NAME, sha(SAVE))).state, 'skipped');
+  assert.equal((await installFixture('c:/ffw', src, NAME, sha(SAVE), 'win32')).state, 'skipped');
+});
+
+test('w5616: installFixture refuses a fixtures folder that is a link, or behind one, and writes nothing through it', { skip: process.platform === 'win32' }, async (t) => {
+  const inbox = tmp(t, 'w5616-inbox-');
+  const src = path.join(inbox, NAME);
+  fs.writeFileSync(src, SAVE);
+  const elsewhere = tmp(t, 'w5616-elsewhere-');
+  // fixtures is a link
+  const root = tmp(t, 'w5616-root-');
+  fs.mkdirSync(path.join(root, 'nightly-history'));
+  fs.symlinkSync(elsewhere, fixturesDir(root));
+  const r = await installFixture(root, src, NAME, sha(SAVE));
+  assert.equal(r.state, 'skipped');
+  assert.match(r.state === 'skipped' ? r.why : '', /link/);
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing written where the link points');
+  // nightly-history is a link
+  const root2 = tmp(t, 'w5616-root2-');
+  fs.symlinkSync(elsewhere, path.join(root2, 'nightly-history'));
+  assert.equal((await installFixture(root2, src, NAME, sha(SAVE))).state, 'skipped');
+  assert.ok(!fs.existsSync(path.join(elsewhere, 'fixtures')), 'nothing made behind the link');
+  // a link planted at the file's own name is not followed or replaced
+  const root3 = tmp(t, 'w5616-root3-');
+  fs.mkdirSync(fixturesDir(root3), { recursive: true });
+  const target = path.join(elsewhere, 'target.zip');
+  fs.symlinkSync(target, path.join(fixturesDir(root3), NAME));
+  assert.equal((await installFixture(root3, src, NAME, sha(SAVE))).state, 'skipped');
+  assert.ok(!fs.existsSync(target), 'the link\'s target was not made');
 });

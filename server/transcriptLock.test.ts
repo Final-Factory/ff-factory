@@ -8,8 +8,11 @@ import path from 'node:path';
 import { FF_LANDLOCK, makeOpenRootChildren, writeLockArgs, writeLockSpawner } from '../machine/writeLock.ts';
 import { holdsTranscripts, hostsWithoutTranscripts } from '../machine/agentHost.ts';
 import { NEW_TRANSCRIPT, TRANSCRIPTS, finishNewTranscripts, linkTranscripts, ownTranscriptArgs } from '../machine/transcriptLock.ts';
-import { projectSlug } from './claudeHome.ts';
+import { ensureSlotHome, projectSlug } from './claudeHome.ts';
 import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
+
+/** The transcript lock is Linux's (machine/transcriptLock.ts, under Landlock): its links need no privilege there, and readlink spells them with /. */
+const LINUX_LINKS = process.platform === 'win32' && 'the transcript lock is Linux only';
 
 // w5702: the Linux half of w5563 (machine/transcriptLock.ts, docs/transcript-seal.md): under the write lock a claude writes
 // only its own conversation's transcript.
@@ -26,7 +29,7 @@ function home(t: { after: (f: () => void) => void }) {
   return { base, root, claude, tr: path.join(root, TRANSCRIPTS) };
 }
 
-test('linkTranscripts moves projects out of the Claude home once, then keeps the link and sets aside what replaced it', (t) => {
+test('linkTranscripts moves projects out of the Claude home once, then keeps the link and sets aside what replaced it', { skip: LINUX_LINKS }, (t) => {
   const { root, claude, tr } = home(t);
   fs.writeFileSync(path.join(claude, 'projects', 'p1', `${OTHER}.jsonl`), 'x\n');
   assert.match(linkTranscripts(root, claude) ?? '', /moved/);
@@ -46,7 +49,7 @@ test('linkTranscripts moves projects out of the Claude home once, then keeps the
   assert.equal(fs.readlinkSync(path.join(claude, 'projects')), `../${TRANSCRIPTS}`);
 });
 
-test("a new conversation gets its own folder and a link its claude's first write follows; the file is moved in after it exits", (t) => {
+test("a new conversation gets its own folder and a link its claude's first write follows; the file is moved in after it exits", { skip: LINUX_LINKS }, (t) => {
   const { root, claude, tr, base } = home(t);
   linkTranscripts(root, claude);
   const cwd = path.join(base, 'work');
@@ -81,7 +84,7 @@ test('writeLockArgs opens the transcripts folder whole while transcriptLock is o
   assert.ok(!writeLockArgs({ root, transcriptLock: true }).includes(tr));
 });
 
-test('the first move goes into the transcripts folder made ahead, keeping its inode (a running lock is bound to it)', (t) => {
+test('the first move goes into the transcripts folder made ahead, keeping its inode (a running lock is bound to it)', { skip: LINUX_LINKS }, (t) => {
   const { root, claude, tr } = home(t);
   fs.mkdirSync(tr);
   const ino = fs.statSync(tr).ino;
@@ -175,7 +178,7 @@ test('live w5702: a locked claude writes its own transcript and folder, and is r
   assert.ok(base);
 });
 
-test("the secret scrubbers walk a linked projects folder, and the read guard holds its real folder as the Claude home's", async (t) => {
+test("the secret scrubbers walk a linked projects folder, and the read guard holds its real folder as the Claude home's", { skip: LINUX_LINKS }, async (t) => {
   const { root, claude, tr } = home(t);
   fs.writeFileSync(path.join(claude, 'projects', 'p1', `${OTHER}.jsonl`), 'x\n');
   linkTranscripts(root, claude);
@@ -210,4 +213,54 @@ test('live w5718: a claude locked before the switch keeps writing its own transc
   assert.equal(held.out(), 'ok');
   assert.equal(old.out(), 'refused', 'the case the daemon holds the move back for (hostsWithoutTranscripts)');
   assert.equal(fs.readFileSync(file, 'utf8'), '1\n2\n');
+});
+
+/** The `--rw` rules the spawner gives a claude of conversation `sid` in Claude home `home`, by a launcher that only prints its argv; the log lines too. */
+async function rulesFor(root: string, home: string, cwd: string, sid: string) {
+  const script = path.join(path.dirname(root), 'argv.mjs');
+  fs.writeFileSync(script, 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+  const log: string[] = [];
+  const spawnIt = writeLockSpawner(['--rw', '/x'], { python: process.execPath, script, transcripts: path.join(root, TRANSCRIPTS), log: (l) => log.push(l) });
+  const opts = { command: 'claude', args: ['--session-id', sid], cwd, env: { PATH: process.env.PATH, CLAUDE_CONFIG_DIR: home }, signal: new AbortController().signal } as unknown as SpawnOptions;
+  const child = spawnIt(opts) as unknown as ChildProcess;
+  let out = '';
+  child.stdout!.on('data', (c: Buffer) => (out += c.toString()));
+  child.stdin!.end();
+  await once(child, 'exit');
+  await new Promise((r) => setImmediate(r));
+  const argv = JSON.parse(out) as string[];
+  return { rules: argv.slice(2, argv.indexOf('--')), log };
+}
+
+test("w5616: a claude in a slot's own Claude home gets the transcript rules the shared home's gets, once its projects leads to the shared one's", { skip: LINUX_LINKS }, async (t) => {
+  const { root, claude } = home(t);
+  const cwd = path.join(root, 'sandboxes', 'slot1');
+  fs.mkdirSync(cwd, { recursive: true });
+  const slot = ensureSlotHome(claude, 'slot1', undefined)!.dir;
+  const shared = await rulesFor(root, claude, cwd, SID);
+  assert.ok(shared.rules.length > 0 && shared.rules.includes('--rw'), `the shared home has rules: ${shared.rules}`);
+  const viaSlot = await rulesFor(root, slot, cwd, SID);
+  assert.deepEqual(viaSlot.rules, shared.rules);
+  assert.deepEqual(viaSlot.log, [], 'nothing to log: the link is in place');
+  assert.ok(viaSlot.rules.some((r) => r.startsWith(path.join(root, TRANSCRIPTS))), 'the rules name the transcripts folder, where the link leads');
+  assert.ok(fs.lstatSync(path.join(claude, 'projects')).isSymbolicLink(), 'the shared projects is the link to transcripts');
+});
+
+test("w5616: a claude in a slot home whose projects is a real folder gets no transcript rule, and the log says so; a home deeper or elsewhere gets none either", { skip: LINUX_LINKS }, async (t) => {
+  const { root, claude } = home(t);
+  const cwd = path.join(root, 'sandboxes', 'slot1');
+  fs.mkdirSync(cwd, { recursive: true });
+  const slot = ensureSlotHome(claude, 'slot1', undefined)!.dir;
+  await rulesFor(root, claude, cwd, SID); // the shared home's own link first
+  fs.unlinkSync(path.join(slot, 'projects'));
+  fs.mkdirSync(path.join(slot, 'projects', 'p1'), { recursive: true });
+  const bad = await rulesFor(root, slot, cwd, SID);
+  assert.deepEqual(bad.rules, []);
+  assert.equal(bad.log.length, 1);
+  assert.match(bad.log[0], new RegExp(`transcript lock: .*ff-slots.slot1's projects does not lead to .*projects; ${SID} starts with no transcript rule`));
+  assert.ok(fs.lstatSync(path.join(slot, 'projects')).isDirectory(), 'left for ensureSlotHome to set aside');
+  // not a slot home: a folder inside one, or another folder of the root
+  fs.mkdirSync(path.join(claude, 'ff-slots', 'slot1', 'deeper'));
+  assert.deepEqual((await rulesFor(root, path.join(claude, 'ff-slots', 'slot1', 'deeper'), cwd, SID)).rules, []);
+  assert.deepEqual((await rulesFor(root, path.join(root, 'claude-medium'), cwd, SID)).rules, []);
 });

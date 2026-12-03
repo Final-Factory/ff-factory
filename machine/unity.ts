@@ -1,13 +1,17 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { DEFAULT_HANG, bridgeInfo, bridgePing, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
+import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
-import { ensureBurstPrefOn, realBurstPrefDeps } from './burstPref.ts';
+import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
+import { editorStatusDir } from './editorHome.ts';
 import { scoped } from './linuxScope.ts';
+import { DOTNET_DIR, FF_LANDLOCK, makeDotnetShm } from './writeLock.ts';
+import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
 import { editorTempEnv } from './sharedCaches.ts';
+import type { GitPackages } from './gitPackages.ts';
 import { SANDBOX_EXEC, seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
 import { accessibilityStep, axPrompt, axTrusted, closeMacWindow, listMacDialogs, macPermissionProblem, nodeBinary, pressMacButton, sessionAway, sessionState, tccAccessibility, type SessionState } from './macDialogs.ts';
 
@@ -38,7 +42,8 @@ export interface UnityDeps {
   /** Every process: pid, parent, full command line. */
   procs(): Promise<Proc[]>;
   /** Why the signal could not be sent, when the platform says; nothing when sent or already gone (w1983). */
-  kill(pid: number, signal: 'SIGTERM' | 'SIGKILL'): string | void;
+  /** w5973: may answer later (Windows' taskkill runs as a child the daemon's loop does not wait on); callers await it. */
+  kill(pid: number, signal: 'SIGTERM' | 'SIGKILL'): string | void | Promise<string | void>;
   /** Start the editor detached; its pid (the Windows launch goes through PowerShell, so it may be a promise). */
   launch(bin: string, args: string[], cwd: string, env?: Record<string, string>): number | Promise<number>;
   /**
@@ -46,7 +51,18 @@ export interface UnityDeps {
    * (Windows; machine/lowIntegrity.ts), or under `sandbox-exec -p <fence.profile>` (macOS, w5630). Absent: fenced launches
    * are not possible here and the editor starts unfenced.
    */
-  launchFenced?(fence: EditorFence, bin: string, args: string[], cwd: string, env?: Record<string, string>): Promise<number>;
+  launchFenced?(fence: EditorFence, bin: string, args: string[], cwd: string, env?: Record<string, string>, opts?: FencedLaunchOpts): Promise<number>;
+  /**
+   * w5901: whether the project's own MCP bridge wrote its status at or after `since` (server/unityHang.ts bridgeUpSince,
+   * every status folder). Absent: a fenced Windows start is not checked for coming up (no full-env fallback).
+   */
+  bridgeUpSince?(project: string, since: number): boolean;
+  /** w5901: a file's mtime in ms (the editor's log, whether its boot still makes progress); undefined when it is not there. */
+  mtime?(file: string): number | undefined;
+  /** w6991: the last `bytes` of a file as text (the editor's log, how it ended); undefined when it is not there. */
+  tail?(file: string, bytes: number): string | undefined;
+  /** w5901: a line for the daemon log. */
+  log?(line: string): void;
   exists(p: string): boolean;
   remove(p: string): void;
   sleep(ms: number): Promise<void>;
@@ -70,9 +86,53 @@ export interface UnityDeps {
 
 /** w5630: Unity's licensing client inside the macOS editor app at `bin` (…/Unity.app/Contents/MacOS/Unity). */
 export const macLicensingClientBin = (bin: string) =>
-  path.join(path.dirname(path.dirname(bin)), 'Helpers', 'UnityLicensingClient.app', 'Contents', 'MacOS', 'Unity.Licensing.Client');
+  path.posix.join(path.posix.dirname(path.posix.dirname(bin)), 'Helpers', 'UnityLicensingClient.app', 'Contents', 'MacOS', 'Unity.Licensing.Client');
 
 const norm = (p: string) => p.replace(/[\\/]+$/, '');
+
+/**
+ * w5901: how a fenced Windows editor gets its environment. Default: the minimal one (machine/editorEnv.ts fencedEditorEnv).
+ * `fullEnv`: the daemon's whole process.env, the fallback for a sandbox whose editor did not come up with the minimal one.
+ * `onEnv`: told what the minimal environment leaves out (names only), for the fallback's WARNING.
+ */
+export interface FencedLaunchOpts {
+  fullEnv?: boolean;
+  onEnv?: (r: FencedEditorEnv) => void;
+}
+
+/**
+ * w5901: a fenced editor started with the minimal environment "comes up" when its own MCP bridge writes its status. It did
+ * not when it exits first, or when no bridge status comes within the start timeout: STALL_MS with its log silent (an editor
+ * stuck on a dialog or a licence), or CAP_MS whatever its log does (a first import of a fresh Library logs all along and may
+ * take most of an hour). Looked at every POLL_MS.
+ */
+export const BOOT = { POLL_MS: 5_000, STALL_MS: 10 * 60_000, CAP_MS: 90 * 60_000 };
+
+/** w5901/w6991: how a boot check ended: the bridge came up, the fallback ran, a stop or start ended it, or a clean quit. */
+export type BootCheck = 'up' | 'fell-back' | 'ended' | 'closed';
+
+/**
+ * w6991: whether an editor's log ends with Unity's own clean shutdown: a quit from its window or menu (a person's close),
+ * or the editor quitting by itself. Unity writes "Cleanup mono" once its shutdown has begun (in the last 64 KB of every
+ * gracefully stopped sandbox-editor log on BEAST, 2026-11-29; "Checking for leaked weakptr" after it is missing where the
+ * stop's grace ran out); a kill from outside or a crash ends before it.
+ * A crash's "Crash!!!" or a refused license still counts as a failed start.
+ */
+export function closedCleanly(logEnd: string): boolean {
+  return /Cleanup mono/.test(logEnd) && !/Crash!!!|No valid Unity Editor license/.test(logEnd);
+}
+
+/**
+ * w5901: the environment a fenced Windows launch runs with (the Low launcher and the editor it starts) and its log line:
+ * the minimal one, or with `opts.fullEnv` the daemon's whole `base` and the launch's variables on top. `opts.onEnv` is
+ * told what the minimal one leaves out either way.
+ */
+export function fencedLaunchEnv(base: NodeJS.ProcessEnv, project: string, opts: FencedLaunchOpts, ...extra: (Record<string, string> | undefined)[]): { env: Record<string, string | undefined>; line: string } {
+  const minimal = fencedEditorEnv(base, ...extra);
+  opts.onEnv?.(minimal);
+  if (!opts.fullEnv) return { env: minimal.env, line: fencedEditorEnvLine(project, minimal) };
+  return { env: Object.assign({}, base, ...extra), line: fencedEditorFullEnvLine(project, minimal) };
+}
 
 /**
  * w5540: how a sandbox editor starts inside the Windows worker fence (Low integrity), from the daemon's lowSetup:
@@ -85,7 +145,9 @@ const norm = (p: string) => p.replace(/[\\/]+$/, '');
  *   Low Unity (w5427).
  * - `env`: APPDATA and LOCALAPPDATA in the root (Unity's Roaming preferences on C: are refused at Low and it stops on a
  *   modal "Moving file failed"), and UNITY_MCP_STATUS_DIR in the root: a Low editor cannot write `~/.unity-mcp`, so its
- *   bridge status goes there and the daemon reads both (server/unityHang.ts mcpStatusDirs).
+ *   bridge status goes there and the daemon reads both (server/unityHang.ts mcpStatusDirs). w5616: per sandbox, under
+ *   `<root>\home\editors\<sandbox>` (editorHome.ts, lowEditorFenceIn); `<root>\home` is a Low-labelled root child
+ *   (lowIntegrity.ts WORKER_CHILDREN, labelled (OI)(CI)), so a folder the daemon makes inside it is Low too.
  */
 export interface LowEditorFence {
   kind?: 'low';
@@ -93,6 +155,8 @@ export interface LowEditorFence {
   unityDir: string;
   licensingIpc: string;
   env: Record<string, string>;
+  /** w6412: the workers' Git (`<root>\tools\git`, server/agentGit.ts), whose msys runs at Low; absent until worker.ts tools puts it there. */
+  gitDir?: string;
 }
 
 /**
@@ -105,7 +169,8 @@ export interface LowEditorFence {
  *   macOS 26.4 that report reaches no log: no "Sandbox:" line for an allow with report, nor for a deny, and `(trace ...)`
  *   writes no file (measured on m5, w5659), so warn mode proves the launch path only, not which writes it would refuse.
  *   daemon.json `editorFence: true` enforces it.
- * - `env`: HOME and CFFIXED_USER_HOME at `<root>/home`: Unity saves its window layouts in
+ * - `env`: HOME and CFFIXED_USER_HOME at `<root>/home` (w5616: `<root>/home/editors/<sandbox>`, editorHome.ts, one per
+ *   sandbox; the shared one only for an id that has none): Unity saves its window layouts in
  *   ~/Library/Preferences/Unity/Editor-5.x, and a fenced editor refused there stops on a modal "Moving file failed" with
  *   its bridge never up (measured on m5, w5630); Foundation's home follows CFFIXED_USER_HOME, Mono's HOME. Its EditorPrefs
  *   still go through cfprefsd to the real ~/Library/Preferences plist, so the daemon's App Nap and Burst prefs still apply.
@@ -121,7 +186,35 @@ export interface SeatbeltEditorFence {
   env: Record<string, string>;
 }
 
-export type EditorFence = LowEditorFence | SeatbeltEditorFence;
+/**
+ * w5631 (w5540 stage 3): how a sandbox editor starts inside the Linux worker lock, from the daemon (machine/daemon.ts
+ * linuxEditorFence): `python3 ff-landlock.py <args> -- <Unity> ...` inside the editor's own systemd scope. ff-landlock execs
+ * the editor, so the pid is Unity's own and every child (the compiler server, Burst, the shader compiler, UPM) inherits the
+ * rules.
+ * - `args`: the workers' write rules (machine/writeLock.ts writeLockArgs) with `<root>/home` as the home, so the editor's
+ *   Unity prefs folders are granted there, not in the person's home.
+ * - `warn`: true while the rules refuse nothing: Landlock has no report-only mode, so warn adds `--rw /` and drops
+ *   `--deny-unix`. It proves the launch path, the moved home and the bridge only; what enforce would refuse was measured
+ *   with strace on biscuit (w5631: an EditMode and a PlayMode batch run under the enforced rules, both green, refused only
+ *   `access("/etc/localtime", W_OK)` and the readlink of the Hub's licensing client's /proc/<pid>/exe). Signals stay
+ *   scoped to the editor's own Landlock domain in both modes (ABI 6+, ff-landlock.py). daemon.json `editorFence: true`
+ *   enforces.
+ * - `env`: HOME at `<root>/home`: Unity's EditorPrefs (`~/.local/share/unity3d/prefs`, the bridge's tool switches among
+ *   them), its global prefs and window layouts (`~/.config/unity3d`) and the bridge's port file (`~/.unity-mcp`) follow
+ *   HOME. The prefs files are seeded once from the real home before the start (seedLinuxEditorHome).
+ *   UNITY_MCP_STATUS_DIR is `<home>/.unity-mcp`, read by the daemon as on macOS (addMcpStatusDir).
+ *   w5616: `<home>` is the sandbox's own `<root>/home/editors/<sandbox>` (editorHome.ts), not the shared `<root>/home`.
+ */
+export interface LandlockEditorFence {
+  kind: 'landlock';
+  args: string[];
+  warn: boolean;
+  env: Record<string, string>;
+  /** w5616: with a per-sandbox home, the shared `<root>/home`, whose prefs seed a home with none before the real home's do. */
+  seedFrom?: string;
+}
+
+export type EditorFence = LowEditorFence | SeatbeltEditorFence | LandlockEditorFence;
 
 /**
  * w5630: this install's licensing client runs: a `ps -axo command=` line whose program is exactly `lc` (w5712's review: a
@@ -133,6 +226,129 @@ export const licensingClientRunning = (psCommands: string, lc: string) =>
   psCommands.split('\n').some((l) => { const t = l.trim(); return t === lc || t.startsWith(lc + ' '); });
 
 export const isSeatbeltFence = (f: EditorFence | undefined): f is SeatbeltEditorFence => f?.kind === 'seatbelt';
+export const isLandlockFence = (f: EditorFence | undefined): f is LandlockEditorFence => f?.kind === 'landlock';
+export const isLowFence = (f: EditorFence | undefined): f is LowEditorFence => !!f && (f.kind === undefined || f.kind === 'low');
+
+/**
+ * w5631: the Linux editor fence from the workers' write rules for the editor's home (writeLockArgs), or undefined when the
+ * workers' lock is off. Warn-only unless `mode` is enforce (LandlockEditorFence). w5616: `home` is the sandbox's own
+ * (editorHome.ts ensureEditorHome, which the `write` rules were made for); unset, the shared `<root>/home`.
+ */
+export function linuxEditorFenceFor(write: string[] | undefined, root: string, mode: 'warn' | 'enforce', home?: string): LandlockEditorFence | undefined {
+  if (!write) return undefined;
+  const args = mode === 'enforce' ? write : [...write.filter((a, i) => a !== '--deny-unix' && write[i - 1] !== '--deny-unix'), '--rw', '/'];
+  const shared = path.posix.join(root, 'home');
+  return { kind: 'landlock', args, warn: mode === 'warn', env: { HOME: home ?? shared, UNITY_MCP_STATUS_DIR: path.posix.join(home ?? shared, '.unity-mcp') }, ...(home ? { seedFrom: shared } : {}) };
+}
+
+/** w5631: the folders, under a home, of Unity's EditorPrefs and of its global prefs (each holds a `prefs` file). */
+const LINUX_PREFS_DIRS = [['.local', 'share', 'unity3d'], ['.config', 'unity3d']];
+
+/**
+ * w5631: makes the moved home's Unity folders before a fenced Linux editor starts and seeds each `prefs` file it lacks from
+ * the real home. Unity makes a prefs folder without its parents, so with no `.local/share` it logged "Editor preferences
+ * folder ... does not exist and could not be created. Preferences won't be saved" (measured on biscuit, w5631); with fresh
+ * prefs the bridge's tool switches and the Burst pref would be the defaults, not the person's. A file already there is the
+ * editors' own and is kept.
+ *
+ * The daemon runs this unfenced, as the person, in a folder workers write: it never follows a link (w6354's review of
+ * w5631: a planted `.config` link made it write outside the root, and a dangling `prefs` link was filled with the person's
+ * prefs). Each folder from the home down is lstat'ed and made one level at a time; a link or a non-folder anywhere stops
+ * that chain (answered in `refused`), and the copy is exclusive (COPYFILE_EXCL refuses an existing name, a link included).
+ * `safe` lists the prefs files whose whole chain is plain folders, the only ones the daemon may write later (the Burst pref).
+ */
+export interface SeedResult { seeded: string[]; refused: string[]; safe: string[] }
+type SeedFs = Pick<typeof fs, 'mkdirSync' | 'lstatSync' | 'existsSync' | 'copyFileSync'>;
+
+/** w5631: makes `rel` under `home` one folder at a time, never through a link; answers why not, or undefined when done. */
+function plainDirs(home: string, rel: string[], f: SeedFs): string | undefined {
+  let at = home;
+  for (const part of ['', ...rel]) {
+    at = part ? path.posix.join(at, part) : at;
+    let st: fs.Stats | undefined;
+    try { st = f.lstatSync(at); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+    if (!st) f.mkdirSync(at, { recursive: !part }); // the home's own parents are the root's, which workers do not write
+    else if (st.isSymbolicLink()) return `${at} is a link`;
+    else if (!st.isDirectory()) return `${at} is not a folder`;
+  }
+  return undefined;
+}
+
+/**
+ * w5616: the contents of `p` when it is a plain file of a sane size, read without following a link (a worker writes the
+ * shared home, so it could plant a link there to a file only the person reads); undefined otherwise.
+ */
+function plainFileContents(p: string): Buffer | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const st = fs.fstatSync(fd);
+    return st.isFile() && st.size <= 16 * 1024 * 1024 ? fs.readFileSync(fd) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/**
+ * `preferHome` (w5616): a home whose prefs seed this one before the real home's do, the shared `<root>/home` the editors
+ * used before each had its own; its file is copied only when it is a plain file (plainFileContents), never through a link.
+ */
+export function seedLinuxEditorHome(home: string, realHome: string, f: SeedFs = fs, preferHome?: string): SeedResult {
+  const r: SeedResult = { seeded: [], refused: [], safe: [] };
+  for (const rel of LINUX_PREFS_DIRS) {
+    const why = plainDirs(home, rel, f);
+    if (why) {
+      r.refused.push(why);
+      continue;
+    }
+    const to = path.posix.join(home, ...rel, 'prefs');
+    const from = path.posix.join(realHome, ...rel, 'prefs');
+    let st: fs.Stats | undefined;
+    try { st = f.lstatSync(to); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+    if (st?.isSymbolicLink() || (st && !st.isFile())) {
+      r.refused.push(`${to} is ${st.isSymbolicLink() ? 'a link' : 'not a file'}`);
+      continue;
+    }
+    const kept = !st && preferHome ? plainFileContents(path.posix.join(preferHome, ...rel, 'prefs')) : undefined;
+    if (kept) {
+      fs.writeFileSync(to, kept, { flag: 'wx' });
+      r.seeded.push(to);
+    } else if (!st && f.existsSync(from)) {
+      f.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+      r.seeded.push(to);
+    }
+    r.safe.push(to);
+  }
+  const mcp = plainDirs(home, ['.unity-mcp'], f);
+  if (mcp) r.refused.push(mcp);
+  return r;
+}
+
+/** w5631: the child that seeds the moved home (machine/editorHomeSeed.ts). */
+export const EDITOR_HOME_SEED = path.join(import.meta.dirname, 'editorHomeSeed.ts');
+
+/**
+ * w5631: seeds the moved home and checks its Burst pref in a child under ff-landlock.py that may write only that home
+ * (w6356's review: in the daemon, as the person, a folder swapped for a link between the lstat and the write sent the
+ * write outside; Landlock resolves every write in the kernel). The daemon makes only the home itself, whose parent is
+ * the root, which workers do not write. Throws with the child's error when it fails.
+ */
+export async function seedEditorHomeFenced(home: string, realHome: string, runner: typeof run = run, preferHome?: string): Promise<SeedResult & { burst?: string }> {
+  fs.mkdirSync(home, { recursive: true });
+  // w6358: a worker can chmod the shared home (it writes it) to fail every fenced start; the owner's rights come back first.
+  fs.chmodSync(home, (fs.statSync(home).mode & 0o7777) | 0o700);
+  const node = process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a));
+  const r = await runner('python3', [FF_LANDLOCK, '--rw', home, '--', process.execPath, ...node, EDITOR_HOME_SEED, home, realHome, ...(preferHome ? [preferHome] : [])], { timeoutMs: 60_000 });
+  const line = r.stdout.trim().split('\n').pop() ?? '';
+  if (r.code !== 0 || !line.startsWith('{')) throw new Error(`seeding the editor's home failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  return JSON.parse(line) as SeedResult & { burst?: string };
+}
+
+/** w5631: a Unity licensing client (the Hub's or an editor's) is among `ps -o command=` lines (this user's). */
+export const linuxLicensingClientRunning = (psCommands: string) =>
+  psCommands.split('\n').some((l) => path.posix.basename(l.trim().split(/\s+/)[0] ?? '') === 'Unity.Licensing.Client');
 
 /**
  * w5630: the macOS editor fence from the workers' (server/workerFence.ts fenceFor), or undefined when theirs is off: their
@@ -145,18 +361,28 @@ export const isSeatbeltFence = (f: EditorFence | undefined): f is SeatbeltEditor
  * restart or self-update writes its status only there, and without it the new daemon took its bridge for gone (it
  * wrote the agents' port as 0) or pinged a stale port from ~/.unity-mcp (w5712's review of PR #1217).
  */
-export const macEditorStatusDir = (root: string) => path.join(root, 'home', '.unity-mcp');
+export const macEditorStatusDir = (root: string) => path.posix.join(root, 'home', '.unity-mcp');
 
-export function macEditorFenceFor(worker: WorkerFence | undefined, mode: 'warn' | 'enforce'): SeatbeltEditorFence | undefined {
+/** w5616: `ownHome` is the sandbox's own editor home (editorHome.ts ensureEditorHome), named in its profile; unset, the shared `<root>/home`. */
+export function macEditorFenceFor(worker: WorkerFence | undefined, mode: 'warn' | 'enforce', ownHome?: string): SeatbeltEditorFence | undefined {
   if (!worker) return undefined;
-  const home = path.join(worker.root, 'home');
+  const home = ownHome ?? path.posix.join(worker.root, 'home');
   const enforced = seatbeltProfile({ ...worker, extraWritable: [...(worker.extraWritable ?? []), home] });
   return {
     kind: 'seatbelt',
     profile: mode === 'warn' ? warnOnlyProfile(enforced) : enforced,
     warn: mode === 'warn',
-    env: { HOME: home, CFFIXED_USER_HOME: home, UNITY_MCP_STATUS_DIR: macEditorStatusDir(worker.root) },
+    env: { HOME: home, CFFIXED_USER_HOME: home, UNITY_MCP_STATUS_DIR: path.posix.join(home, '.unity-mcp') },
   };
+}
+
+/**
+ * w5616: a Windows Low fence with the editor's APPDATA, LOCALAPPDATA, USERPROFILE and UNITY_MCP_STATUS_DIR in `home`
+ * (lowEnv's spelling: `<home>\AppData\Roaming` and `\Local`). `home` is the sandbox's own editor home, a folder of the
+ * Low-labelled `<root>\home`.
+ */
+export function lowEditorFenceIn(fence: LowEditorFence, home: string): LowEditorFence {
+  return { ...fence, env: { ...fence.env, APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'), USERPROFILE: home, UNITY_MCP_STATUS_DIR: editorStatusDir(home) } };
 }
 
 /** A Seatbelt profile that refuses nothing and reports what `profile` would refuse: each `(deny <op>` becomes `(allow <op> (with report)` (w5630, warn-only). */
@@ -401,7 +627,8 @@ export class MacUnity {
   /** The editor's own log (-logFile), for a sandbox editor (machine/sandboxes.ts); unset: Unity's default Editor.log. */
   readonly logFile?: string;
   /** w5557: variables the editor starts with on top of the daemon's (a sandbox editor's own FF_GAME_DATA_DIR). */
-  readonly env: Record<string, string>;
+  /** The editor's own environment, read at each start (w5833: a sandbox editor's TMPDIR folder is made then). */
+  private readonly envOf: () => Record<string, string>;
   private readonly d: UnityDeps;
   private readonly bin: () => string;
   /** w5270: what the last start() found of the Burst EditorPref when it was off (undefined: it was on). */
@@ -409,14 +636,36 @@ export class MacUnity {
   /** w5540: the worker fence editors start in, while the daemon has one (Windows Low integrity); undefined: unfenced. */
   private readonly fence?: () => EditorFence | undefined;
   /** w5540: whether the last start() was fenced, and why not when it was not. */
-  fenced?: { on: boolean; why?: string; warn?: boolean };
+  fenced?: { on: boolean; why?: string; warn?: boolean; fullEnv?: boolean };
+  /** w6412: git packages the manifest names that Library/PackageCache lacks (machine/gitPackages.ts); unset: not looked at. */
+  readonly gitPackages?: GitPackages;
+  /** w6412: what the last start() said about them, if anything. */
+  gitPackagesNote?: string;
 
-  constructor(repo: string, deps?: UnityDeps, bin?: () => string, platform: UnityPlatform = 'darwin', where: UnityLocation = {}, opts: { logFile?: string; fence?: () => EditorFence | undefined; env?: Record<string, string> } = {}) {
+  /** w5901: bumped by every start and stop, so a boot check of an editor stopped or started again since then ends. */
+  private launchGen = 0;
+  /** w5901: the running boot check of the last minimal-environment start, if any (tests await it). */
+  bootChecking?: Promise<BootCheck>;
+
+  /**
+   * w6991: the sandbox pool drops this editor object (a release, a delete) and leaves the editor itself as it is: a boot
+   * check still running ends, so it never restarts an editor in a sandbox the pool no longer has.
+   */
+  release(): void {
+    this.released = true;
+    this.launchGen++;
+  }
+  /** w6991: set by release(); a fallback whose stop (up to ~17 s) a release lands in starts nothing after it. */
+  private released = false;
+
+  constructor(repo: string, deps?: UnityDeps, bin?: () => string, platform: UnityPlatform = 'darwin', where: UnityLocation = {}, opts: { logFile?: string; fence?: () => EditorFence | undefined; env?: Record<string, string> | (() => Record<string, string>); gitPackages?: GitPackages } = {}) {
     this.repo = norm(repo);
     this.platform = platform;
     this.logFile = opts.logFile;
     this.fence = opts.fence;
-    this.env = opts.env ?? {};
+    this.gitPackages = opts.gitPackages;
+    const env = opts.env ?? {};
+    this.envOf = typeof env === 'function' ? env : () => env;
     this.d = deps ?? realDeps(platform);
     this.bin = bin ?? (() => editorBinary(this.repo, fs.existsSync, (p) => fs.readFileSync(p, 'utf8'), os.homedir(), platform, process.env, where));
   }
@@ -447,7 +696,26 @@ export class MacUnity {
     const parts = [eds.length ? `running: pid ${eds.map((e) => e.pid).join(', ')}` : 'not running', `project ${this.repo}`];
     if (reporters.length) parts.push(`crash reporter open (pid ${reporters.map((r) => r.pid).join(', ')}): the editor crashed`);
     if (!eds.length && this.d.exists(lock)) parts.push('a stale Temp/UnityLockfile is left (start removes it)');
+    const gp = this.gitPackagesNow();
+    if (gp) parts.push(gp);
     return parts.join('; ');
+  }
+
+  /** w6412: whether this editor starts at Low integrity (a Windows Low fence the daemon has now). */
+  private lowFenced(): boolean {
+    return this.platform === 'win32' && isLowFence(this.fence?.());
+  }
+
+  /**
+   * w6412: the git packages the manifest names that Library/PackageCache lacks, the cause and the route, read from disk now
+   * (`unity status`, the Package Manager dialog notice). Undefined when none is missing or the setting is off.
+   */
+  gitPackagesNow(): string | undefined {
+    try {
+      return this.gitPackages?.note(this.repo, this.lowFenced());
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -456,12 +724,13 @@ export class MacUnity {
    * for this project go too, and the lock file an editor killed this way leaves behind is removed.
    */
   async stop(opts: { force?: boolean; graceMs?: number } = {}): Promise<string> {
+    this.launchGen++;
     let procs = await this.d.procs();
     const eds = this.editors(procs);
     const notes: string[] = [];
     if (!eds.length) notes.push('no editor was running');
     if (eds.length && !opts.force) {
-      for (const e of eds) this.d.kill(e.pid, 'SIGTERM');
+      for (const e of eds) await this.d.kill(e.pid, 'SIGTERM');
       const until = this.d.now() + (opts.graceMs ?? 30_000);
       while (this.d.now() < until) {
         await this.d.sleep(1000);
@@ -475,7 +744,7 @@ export class MacUnity {
       const trees = left.map((e) => editorTree(procs, e.pid, this.repo, this.platform));
       const pids = [...new Set(trees.flatMap((t) => t.kill))];
       const spared = trees.flatMap((t) => t.spared);
-      for (const pid of pids) this.d.kill(pid, 'SIGKILL');
+      for (const pid of pids) await this.d.kill(pid, 'SIGKILL');
       notes.push(`${opts.force ? 'force-killed' : 'did not quit in time; force-killed'} pid ${left.map((e) => e.pid).join(', ')} and ${pids.length - left.length} process(es) it started`);
       if (spared.length) notes.push(`left running what it started that is not part of it: ${spared.join(', ')}`);
       for (let i = 0; i < 15; i++) {
@@ -485,7 +754,7 @@ export class MacUnity {
       }
     }
     const reporters = this.reporters(procs);
-    for (const r of reporters) this.d.kill(r.pid, 'SIGKILL');
+    for (const r of reporters) await this.d.kill(r.pid, 'SIGKILL');
     if (reporters.length) notes.push(`closed ${reporters.length} crash reporter(s)`);
     procs = await this.d.procs();
     if (this.editors(procs).length) throw new Error(`the editor is still running after SIGKILL (${notes.join('; ')})`);
@@ -502,6 +771,7 @@ export class MacUnity {
     const procs = await this.d.procs();
     const eds = this.editors(procs);
     if (eds.length) return `Already running (pid ${eds.map((e) => e.pid).join(', ')}).`;
+    const gen = ++this.launchGen;
     const lock = this.lock;
     if (this.d.exists(lock)) this.d.remove(lock); // no editor has the project open, so the lock is stale
     const aside = await this.setSceneBackupsAside();
@@ -510,10 +780,12 @@ export class MacUnity {
     this.burstNote = await this.d.burstPrefOn?.().catch((e: Error) => `could not check Unity's Burst EditorPref: ${e.message}`);
     let bin = this.bin();
     await this.noAppNap(bin);
+    const env = this.envOf();
     const args = ['-projectPath', this.repo, ...(this.logFile ? ['-logFile', this.logFile] : [])];
     const wanted = this.fence?.();
     const seatbelt = this.platform === 'darwin' && isSeatbeltFence(wanted) ? wanted : undefined;
-    const fence = this.platform === 'win32' && wanted && !isSeatbeltFence(wanted) ? wanted : undefined;
+    const landlock = this.platform === 'linux' && isLandlockFence(wanted) ? wanted : undefined;
+    const fence = this.platform === 'win32' && isLowFence(wanted) ? wanted : undefined;
     const fencedBin = fence ? fencedEditorBin(bin, fence.unityDir, (p) => this.d.exists(p)) : undefined;
     let pid: number;
     if (seatbelt) {
@@ -521,22 +793,65 @@ export class MacUnity {
       if (this.d.launchFenced) {
         const lc = await this.d.licensingClient?.(bin).catch((e: Error) => `could not start Unity's licensing client: ${e.message}`);
         if (lc) this.burstNote = this.burstNote ? `${this.burstNote}. ${lc}` : lc;
-        pid = await this.d.launchFenced(seatbelt, bin, args, this.repo, this.env);
+        pid = await this.d.launchFenced(seatbelt, bin, args, this.repo, env);
         this.fenced = { on: true, ...(seatbelt.warn ? { warn: true } : {}) };
       } else {
         this.fenced = { on: false, why: 'no fenced launcher here' };
-        pid = await this.d.launch(bin, args, this.repo, this.env);
+        pid = await this.d.launch(bin, args, this.repo, env);
       }
+    } else if (landlock) {
+      // w5631: the Linux editor under the workers' Landlock write rules. Its home is moved, so with no licensing client
+      // running it would start its own under that home, where no entitlement is: it starts unfenced then, and says why.
+      const lc = this.d.launchFenced ? await this.d.licensingClient?.(bin).catch((e: Error) => `could not look for Unity's licensing client: ${e.message}`) : 'no fenced launcher here';
+      // A fenced launch that throws (the home's folders, the Burst check, the launcher) falls back to an unfenced start in
+      // warn mode, which refuses nothing anyway (w6354's review); enforced, the start fails with the reason instead, so
+      // a worker cannot plant a file in the editor's home to get an unfenced editor.
+      let failed: string | undefined;
+      let lpid: number | undefined;
+      if (this.d.launchFenced && !lc) {
+        try {
+          lpid = await this.d.launchFenced(landlock, bin, args, this.repo, env);
+          this.fenced = { on: true, ...(landlock.warn ? { warn: true } : {}) };
+        } catch (e) {
+          if (!landlock.warn) throw e;
+          failed = `the fenced launch failed: ${(e as Error).message}`;
+        }
+      }
+      if (lpid === undefined) {
+        this.fenced = { on: false, why: failed ?? lc ?? 'no fenced launcher here' };
+        lpid = await this.d.launch(bin, args, this.repo, env);
+      }
+      pid = lpid;
     } else if (fence && fencedBin && this.d.launchFenced) {
       bin = fencedBin;
-      pid = await this.d.launchFenced(fence, bin, [...args, '-licensingIpc', fence.licensingIpc], this.repo, this.env);
-      this.fenced = { on: true };
+      // w6412: a git package the cache lacks would stop a Low editor on the Package Manager dialog; with editorGitPackages
+      // on, the daemon mirrors it first and the editor fetches from the mirror with the workers' Git.
+      const gp = await this.prepareGitPackages(fence.gitDir, { ...process.env, ...fence.env, ...env }, true);
+      // w5901: the minimal environment (machine/editorEnv.ts), unless this sandbox's editor already failed to come up with
+      // it since the daemon started; then the daemon's whole one, as before w5901.
+      let fullEnv = fullEnvFallback.has(this.repo);
+      let minimal: FencedEditorEnv | undefined;
+      const launchedAt = this.d.now();
+      const launch = () => this.d.launchFenced!(fence, bin, [...args, '-licensingIpc', fence.licensingIpc], this.repo, { ...env, ...gp }, { fullEnv, onEnv: (r) => void (minimal = r) });
+      try {
+        pid = await launch();
+      } catch (e) {
+        if (fullEnv) throw e;
+        // The launcher itself failed with the minimal environment: the same fallback as an editor that exits early.
+        fullEnvFallback.add(this.repo);
+        (this.d.log ?? console.log)(fencedEditorFallbackWarning(this.repo, `its launch failed: ${(e as Error).message.slice(0, 200)}`, minimal));
+        fullEnv = true;
+        pid = await launch();
+      }
+      this.fenced = { on: true, ...(fullEnv ? { fullEnv: true } : {}) };
+      if (!fullEnv && this.d.bridgeUpSince) this.bootChecking = this.bootCheck(gen, launchedAt, minimal);
     } else {
       // A fence the editor cannot use (no junction for its version, a unity_path not shaped <version>\Editor\Unity.exe):
       // it starts unfenced, as agents do when their fence cannot be set up, and says so.
       this.fenced = fence ? { on: false, why: !fencedBin ? `no junction under ${fence.unityDir} for ${bin}` : 'no fenced launcher here' } : undefined;
-      pid = await this.d.launch(bin, args, this.repo, this.env);
+      pid = await this.d.launch(bin, args, this.repo, env);
     }
+    if (!(fence && fencedBin && this.d.launchFenced)) await this.prepareGitPackages(undefined, env, false);
     for (let i = 0; i < 10; i++) {
       await this.d.sleep(1000);
       if (this.editors(await this.d.procs()).length) break;
@@ -545,9 +860,15 @@ export class MacUnity {
       ? this.fenced?.warn
         ? " under the workers' Seatbelt profile, warn-only (it refuses nothing)"
         : " inside the workers' Seatbelt profile (the worker fence)"
-      : ' at Low integrity (the worker fence)';
+      : landlock
+        ? this.fenced?.warn
+          ? " under the workers' Landlock write rules, warn-only (it refuses no write; the signal scope, no_new_privs and the /proc block still apply)"
+          : " inside the workers' Landlock write rules (the worker fence)"
+        : this.fenced?.fullEnv
+          ? " at Low integrity (the worker fence), with the daemon's whole environment (w5901: this sandbox's editor did not come up with the minimal one; kept until the daemon restarts)"
+          : ' at Low integrity (the worker fence), with the minimal environment (w5864)';
     const fenceNote = this.fenced ? (this.fenced.on ? onNote : ` unfenced (${this.fenced.why})`) : '';
-    return `${aside ? `${aside}. ` : ''}${this.burstNote ? `${this.burstNote}. ` : ''}Started ${bin}${fenceNote} (pid ${pid}). The Unity MCP bridge comes up once the project has loaded (a minute or more); wait for it before Unity MCP calls.`;
+    return `${aside ? `${aside}. ` : ''}${this.burstNote ? `${this.burstNote}. ` : ''}${this.gitPackagesNote ? `${this.gitPackagesNote}. ` : ''}Started ${bin}${fenceNote} (pid ${pid}). The Unity MCP bridge comes up once the project has loaded (a minute or more); wait for it before Unity MCP calls.`;
   }
 
   /**
@@ -585,6 +906,74 @@ export class MacUnity {
     }
   }
 
+  /**
+   * w6412: what start() does about missing git packages: the note (kept in gitPackagesNote) and, for a Low editor with
+   * editorGitPackages on, the variables it starts with on top of `env`. Never throws: a failure is a note.
+   */
+  private async prepareGitPackages(gitDir: string | undefined, prior: Record<string, string | undefined>, lowFenced: boolean): Promise<Record<string, string>> {
+    this.gitPackagesNote = undefined;
+    if (!this.gitPackages) return {};
+    try {
+      const r = await this.gitPackages.prepare(this.repo, gitDir, prior, lowFenced);
+      this.gitPackagesNote = r.note;
+      return r.env;
+    } catch (e) {
+      this.gitPackagesNote = `could not look at the git packages: ${(e as Error).message}`;
+      return {};
+    }
+  }
+
+  /**
+   * w5901: watches a fenced editor started with the minimal environment until it comes up (its own bridge writes its status).
+   * When it does not (it exits first, or no status within the start timeout, BOOT), this sandbox keeps the daemon's whole
+   * environment until the daemon restarts, a WARNING names what the minimal one left out (names only, never a value), and
+   * the editor starts again once with the whole one, which is not checked again. A stop or another start meanwhile (a
+   * person's, a tool's, the watch's restart) ends the check: that is not a failed start. w6991: neither is an editor a person
+   * closed with its own quit while it loaded (its log ends with Unity's clean shutdown, closedCleanly): it is logged and
+   * not started again. A kill from outside (Task Manager) leaves no such sign and still counts, as the WARNING says.
+   * Never throws.
+   */
+  private async bootCheck(gen: number, launchedAt: number, minimal: FencedEditorEnv | undefined): Promise<BootCheck> {
+    const log = (line: string) => (this.d.log ? this.d.log(line) : console.log(new Date().toISOString(), line));
+    const min = (ms: number) => `${Math.round(ms / 60_000)} min`;
+    try {
+      let seen = false;
+      for (;;) {
+        await this.d.sleep(BOOT.POLL_MS);
+        if (gen !== this.launchGen) return 'ended';
+        if (this.d.bridgeUpSince!(this.repo, launchedAt)) return 'up';
+        const alive = this.editors(await this.d.procs()).length > 0;
+        if (gen !== this.launchGen) return 'ended';
+        if (alive) seen = true;
+        const now = this.d.now();
+        const logAt = this.logFile ? this.d.mtime?.(this.logFile) : undefined;
+        const quiet = now - Math.max(launchedAt, logAt ?? launchedAt);
+        let why: string | undefined;
+        if (!alive && seen) {
+          const end = this.logFile ? this.d.tail?.(this.logFile, 64 * 1024) : undefined;
+          if (end !== undefined && closedCleanly(end)) {
+            log(`editor env (w6991): ${this.repo} quit cleanly before its MCP bridge came up (its log ends with Unity's own shutdown: closed by a person or by itself, not a failed start); not started again, and it keeps the minimal environment`);
+            return 'closed';
+          }
+          why = 'it exited before its MCP bridge came up, without a clean shutdown in its log (a crash, or a kill from outside such as Task Manager, which cannot be told apart)';
+        }
+        else if (!alive && now - launchedAt >= 60_000) why = 'its process never showed';
+        else if (now - launchedAt >= BOOT.CAP_MS) why = `no MCP bridge status within ${min(BOOT.CAP_MS)} of its start`;
+        else if (quiet >= BOOT.STALL_MS) why = `no MCP bridge status, and its log silent for ${min(quiet)}`;
+        if (!why) continue;
+        fullEnvFallback.add(this.repo);
+        log(fencedEditorFallbackWarning(this.repo, why, minimal));
+        if (alive) await this.stop({ force: true });
+        if (this.released) return 'ended'; // w6991: released during the stop (stop() bumps launchGen itself)
+        log(`editor env (w5901): ${this.repo}: ${await this.start()}`);
+        return 'fell-back';
+      }
+    } catch (e) {
+      log(`editor env (w5901): WARNING: the boot check of ${this.repo} failed: ${(e as Error).message}`);
+      return 'ended';
+    }
+  }
+
   async restart(opts: { force?: boolean } = {}): Promise<string> {
     const stopped = await this.stop(opts);
     return `${stopped} ${await this.start()}`;
@@ -615,15 +1004,42 @@ export function winLaunchScript(bin: string, args: string[], cwd: string): strin
 }
 
 /** The real machine: ps, signals and a detached launch on a Mac (and Linux, without App Nap); CIM, taskkill and Start-Process on Windows. */
-export function realDeps(platform: UnityPlatform = 'darwin'): UnityDeps {
+export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string) => void = () => undefined): UnityDeps {
   const base: UnityDeps = { ...realDepsMac(), burstPrefOn: () => ensureBurstPrefOn(realBurstPrefDeps(platform)) };
   if (platform === 'linux') {
-    const { noAppNap: _n, launchFenced: _f, ...linux } = base;
+    const { noAppNap: _n, launchFenced: _f, licensingClient: _l, ...linux } = base;
     // Each editor in a systemd scope of its own, out of the daemon's cgroup (machine/linuxScope.ts, w2474).
-    return { ...linux, launch: (bin, args, cwd, env) => {
+    const launch = (bin: string, args: string[], cwd: string, env?: Record<string, string>) => {
       const cmd = scoped('unity', path.basename(cwd), bin, args, { platform: 'linux' });
       return base.launch(cmd.bin, cmd.args, cwd, env);
-    } };
+    };
+    return {
+      ...linux,
+      launch,
+      // w5631: the editor under `python3 ff-landlock.py <rules> --`, which execs it in the scope (the pid is Unity's own).
+      // Its moved home is made and seeded here, outside the fence, and the Burst pref is checked there too: that home's
+      // prefs are the ones the editor reads (machine/burstPref.ts).
+      launchFenced: async (fence, bin, args, cwd, env) => {
+        if (!isLandlockFence(fence)) throw new Error('only a Landlock fence applies on Linux');
+        const home = fence.env.HOME;
+        if (home) {
+          const seed = await seedEditorHomeFenced(home, os.homedir(), undefined, fence.seedFrom);
+          if (seed.seeded.length) log(`editor fence: seeded ${seed.seeded.join(', ')} from the person's home before the first fenced start (w5631)`);
+          if (seed.refused.length) log(`editor fence: WARNING: left the editor's home as it is where it holds a link or a non-folder: ${seed.refused.join('; ')} (w5631)`);
+          if (seed.burst) log(seed.burst);
+        }
+        // The .NET runtime's IPC folder the rules grant; the agents' spawner makes it too (writeLock.ts).
+        const dotnet = fence.args.find((a, i) => (fence.args[i - 1] === '--rw' || fence.args[i - 1] === '--rw-nofollow') && path.posix.basename(a) === DOTNET_DIR);
+        if (dotnet) makeDotnetShm(dotnet);
+        return launch('python3', [FF_LANDLOCK, ...fence.args, '--', bin, ...args], cwd, { ...fence.env, ...env });
+      },
+      // w5631: a client of this user already up (the Hub's or an editor's) serves a fenced editor; none, and the fenced
+      // editor would start one under its moved home, unlicensed (as on macOS, w5630), so it starts unfenced.
+      licensingClient: async () => {
+        const r = await run('ps', ['-o', 'command=', '-u', String(process.getuid?.() ?? '')], { timeoutMs: 15_000 });
+        return linuxLicensingClientRunning(r.stdout) ? undefined : "no Unity licensing client runs for this user (a fenced editor's moved home holds no licence)";
+      },
+    };
   }
   if (platform !== 'win32') return base;
   const ps = (script: string, timeoutMs: number) => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs });
@@ -635,11 +1051,12 @@ export function realDeps(platform: UnityPlatform = 'darwin'): UnityDeps {
       return parseWinProcs(r.stdout);
     },
     // taskkill without /F asks the program to close (the editor may save and quit); /F ends it at once.
-    kill: (pid, signal) => {
+    kill: async (pid, signal) => {
       // w1983: taskkill's own words when it fails (not "not found": already gone), for the leftover watch to say.
-      const r = spawnSync('taskkill.exe', ['/PID', String(pid), ...(signal === 'SIGKILL' ? ['/F'] : [])], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
-      if (r.status === 0) return;
-      const why = `${r.stderr ?? ''} ${r.stdout ?? ''}`.replace(/\s+/g, ' ').trim() || (r.error ? String(r.error.message) : `taskkill exit ${r.status}`);
+      // w5973: run() (execFile), not spawnSync: each call held the daemon's loop for up to 15 s in the reapers.
+      const r = await run('taskkill.exe', ['/PID', String(pid), ...(signal === 'SIGKILL' ? ['/F'] : [])], { timeoutMs: 15_000 });
+      if (r.code === 0) return;
+      const why = `${r.stderr ?? ''} ${r.stdout ?? ''}`.replace(/\s+/g, ' ').trim() || `taskkill exit ${r.code}`;
       return /not found/i.test(why) ? undefined : `taskkill: ${why}`;
     },
     launch: async (bin, args, cwd, env) => {
@@ -651,16 +1068,44 @@ export function realDeps(platform: UnityPlatform = 'darwin'): UnityDeps {
       if (r.code !== 0 || !Number.isFinite(pid) || pid <= 0) throw new Error(`could not start ${bin}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
       return pid;
     },
-    launchFenced: async (fence, bin, args, cwd, env) => {
-      if (isSeatbeltFence(fence)) throw new Error('a Seatbelt fence is macOS only');
+    launchFenced: async (fence, bin, args, cwd, env, opts = {}) => {
+      if (!isLowFence(fence)) throw new Error('only a Low fence applies on Windows');
       const temp = editorTempEnv(process.env, 'win32');
       if (temp.TEMP) fs.mkdirSync(temp.TEMP, { recursive: true });
       for (const k of ['APPDATA', 'LOCALAPPDATA', 'UNITY_MCP_STATUS_DIR']) if (fence.env[k]) fs.mkdirSync(fence.env[k], { recursive: true });
-      const r = await run(fence.launcher, ['-e', FENCED_LAUNCH_SCRIPT, bin, cwd, JSON.stringify(args)], { timeoutMs: 60_000, env: { ...process.env, ...temp, ...fence.env, ...env } });
+      // w5901 (enforce; w5864 logged it warn-only): the launcher and the editor get the minimal environment, unless this
+      // sandbox fell back to the daemon's whole one (MacUnity.bootCheck). The log names what is left out, never a value.
+      const l = fencedLaunchEnv(process.env, cwd, opts, temp, fence.env, env);
+      log(l.line);
+      const r = await run(fence.launcher, ['-e', FENCED_LAUNCH_SCRIPT, bin, cwd, JSON.stringify(args)], { timeoutMs: 60_000, env: l.env });
       const pid = Number(r.stdout.trim().split(/\s+/).pop());
       if (r.code !== 0 || !Number.isFinite(pid) || pid <= 0) throw new Error(`could not start ${bin} at Low integrity: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
       return pid;
     },
+    bridgeUpSince: (project, since) => bridgeUpSince(project, since),
+    mtime: (file) => {
+      try {
+        return fs.statSync(file).mtimeMs;
+      } catch {
+        return undefined;
+      }
+    },
+    tail: (file, bytes) => {
+      try {
+        const fd = fs.openSync(file, 'r');
+        try {
+          const size = fs.fstatSync(fd).size;
+          const buf = Buffer.alloc(Math.min(bytes, size));
+          fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+          return buf.toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        return undefined;
+      }
+    },
+    log,
     noAppNap: undefined,
   };
 }
@@ -698,7 +1143,7 @@ function realDepsMac(): UnityDeps {
     // w5630: the editor under `sandbox-exec -p <profile>`, which execs it (the pid is Unity's own). Its home is made here,
     // outside the fence, before it starts.
     launchFenced: async (fence, bin, args, cwd, env) => {
-      if (!isSeatbeltFence(fence)) throw new Error('a Low fence is Windows only');
+      if (!isSeatbeltFence(fence)) throw new Error('only a Seatbelt fence applies on macOS');
       for (const k of ['HOME', 'UNITY_MCP_STATUS_DIR']) if (fence.env[k]) fs.mkdirSync(fence.env[k], { recursive: true });
       const child = spawn(SANDBOX_EXEC, ['-p', fence.profile, bin, ...args], { cwd, detached: true, stdio: 'ignore', env: { ...process.env, ...fence.env, ...env } });
       child.unref();
@@ -1111,7 +1556,10 @@ export class MacUnityWatch {
       }
       // Unknown dialogs are reported only if still there on the next look (many close by themselves).
       const block = d.known || prev;
-      const why = d.known?.advice ?? ('why' in v ? v.why : undefined);
+      const advice = d.known?.advice ?? ('why' in v ? v.why : undefined);
+      // w6412: a Package Manager error with a git package the cache lacks names the package, the cause and the route.
+      const gp = d.known?.id === 'package-manager' ? this.u.gitPackagesNow() : undefined;
+      const why = gp ? (advice ? `${gp}. ${advice}` : gp) : advice;
       open.push({ d, state: block ? 'blocked' : 'new', since: prev?.since ?? now, why });
       if (block && !this.reported.has(k)) {
         this.reported.add(k);

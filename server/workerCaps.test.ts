@@ -4,7 +4,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CAP_LIMITS, CAP_WATCH, anonBytes, capLedgerLine, capNote, capsFor, capsModeOf, eventCount, ownCgroup, parsePs, sameProcess, sparedByEnv, sparedPids, startWorkerCaps, tempWatch, toolPids, toolsToEnd, treeOf, type CapHit, type PsRow } from '../machine/workerCaps.ts';
+import { CAP_LIMITS, CAP_WATCH, anonBytes, capLedgerLine, capNote, capsFor, capsModeOf, eventCount, keepCapsLines, ownCgroup, parsePs, sameProcess, sparedByEnv, sparedPids, startWorkerCaps, tempWatch, toolPids, toolsToEnd, treeOf, type CapHit, type PsRow } from '../machine/workerCaps.ts';
 import { capNotesHook, pushCapNote } from './workerCapNotes.ts';
 import { EventEmitter } from 'node:events';
 import { HostedSession, hostCommand, workerTempDir, type HostDeps, type HostStart } from '../machine/agentHost.ts';
@@ -235,13 +235,32 @@ test("a worker's temp folder is its ffa- folder from its env", () => {
 
 // A stand-in host: on "claude <code>" it starts a child (its claude) running <code>, which starts the tools. Only after the
 // caps start, as in the real host (the job holds what is created after it).
+//
+// w7071: the tree is ended through the handles that started it, never by a pid read back later. When the host's stdin
+// closes it closes each claude's, and a claude whose stdin closes ends what it started (child_process.spawn is wrapped to
+// keep their handles; a handle's kill does nothing once node has seen that child exit) and exits. A pid kill of a process
+// that had already exited ends whatever has its number by then: Windows hands a freed pid out again within seconds, and
+// ending one node process there ends its whole tree (libuv puts each child in a kill-on-close job; measured on BEAST).
+const CLAUDE_PRELUDE = `const cp = require('child_process'); const spawn0 = cp.spawn; const kids = []; cp.spawn = (...a) => { const p = spawn0(...a); kids.push(p); return p; }; process.stdin.on('end', () => { for (const p of kids) p.kill('SIGKILL'); process.exit(0); }); process.stdin.resume(); `;
 const HOST = `
 const { spawn } = require('child_process');
+const claudes = [];
 require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
   if (!l.startsWith('claude ')) return;
-  const c = spawn(process.execPath, ['-e', l.slice(7)], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const c = spawn(process.execPath, ['-e', ${JSON.stringify(CLAUDE_PRELUDE)} + l.slice(7)], { stdio: ['pipe', 'pipe', 'ignore'] });
+  claudes.push(c);
   c.stdout.on('data', (d) => process.stdout.write(d));
   console.log('claude ' + c.pid);
+}).on('close', () => {
+  for (const c of claudes) c.stdin.end();
+  const left = () => claudes.filter((c) => c.exitCode === null && c.signalCode === null);
+  const t0 = Date.now();
+  const look = setInterval(() => {
+    if (left().length && Date.now() - t0 < 10000) return;
+    clearInterval(look);
+    for (const c of left()) c.kill('SIGKILL');
+    process.exit(0);
+  }, 50);
 });
 setInterval(() => undefined, 1000);
 `;
@@ -263,16 +282,11 @@ async function withHost(fn: (h: { proc: ChildProcess; lines: string[]; claude: (
   try {
     await fn({ proc, lines, claude: (code) => proc.stdin!.write(`claude ${code}\n`), until });
   } finally {
-    // the host's own tree, whatever is left of it
-    for (const l of lines) {
-      const pid = Number(/^(?:claude|tool) (\d+)$/.exec(l)?.[1]);
-      if (pid) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // gone
-        }
-      }
+    // the host's own tree, through its handles (w7071: never a pid read back from its lines; see HOST)
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const gone = new Promise((r) => proc.once('exit', r));
+      proc.stdin!.end();
+      await Promise.race([gone, new Promise((r) => setTimeout(r, 15_000))]);
     }
     proc.kill('SIGKILL');
   }
@@ -367,20 +381,16 @@ test('w5766: an enforce temp stop ends the tools but spares the Unity MCP server
         const hit = await capHit(hits, 120_000);
         assert.equal(hit.kind, 'temp');
         assert.ok(await until(() => !alive(pidOf('tool')), 10_000), `the plain tool was ended: ${JSON.stringify({ hit, logs })}`);
-        assert.equal(alive(pidOf('mcp')), true, `UnityMCP was spared: ${JSON.stringify(logs)}`);
-        assert.equal(alive(pidOf('person')), true, "the person's program was spared");
+        // w7071: whether the whole tree went (ended from outside: on Windows exit code 1 and no signal) or only the mcp
+        const tree = () => JSON.stringify({ logs, host: { exitCode: h.proc.exitCode, signal: h.proc.signalCode }, claude: alive(claude), person: alive(pidOf('person')) });
+        assert.equal(alive(pidOf('mcp')), true, `UnityMCP was spared: ${tree()}`);
+        assert.equal(alive(pidOf('person')), true, `the person's program was spared: ${tree()}`);
         assert.equal(alive(claude), true);
         assert.equal(alive(h.proc.pid!), true);
-        assert.ok(logs.some((l) => /spared 2 process\(es\) of UnityMCP or ff-leftovers launch/.test(l)), JSON.stringify(logs));
+        assert.ok(logs.some((l) => /spared 2 process\(es\) of UnityMCP, ff-leftovers launch or an unread environment/.test(l)), JSON.stringify(logs));
       } finally {
+        // the mcp and the person's program end with their claude, by its handles (withHost; w7071)
         await stop();
-        for (const n of ['mcp', 'person']) {
-          try {
-            process.kill(pidOf(n), 'SIGKILL');
-          } catch {
-            // gone
-          }
-        }
       }
     });
   } finally {
@@ -405,6 +415,34 @@ test('w5766: environments that cannot be read end nothing', { timeout: 60_000 },
     await stop();
   } finally {
     victim.kill('SIGKILL');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w5768: a tool whose own environment could not be read is spared, the others are ended', { timeout: 60_000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-w5768-'));
+  const unreadable = sleeper();
+  const plain = sleeper();
+  try {
+    fs.writeFileSync(path.join(tmp, 'big'), Buffer.alloc(2_000_000));
+    const hits: CapHit[] = [];
+    const logs: string[] = [];
+    const rows: PsRow[] = [{ pid: 7, ppid: 1, rss: 0, start: 'a' }, { pid: 8, ppid: 7, rss: 0, start: 'a' }, { pid: unreadable.pid!, ppid: 8, rss: 0, start: 'a' }, { pid: plain.pid!, ppid: 8, rss: 0, start: 'a' }];
+    // readEnvs names `unreadable` as a process it could not read (EACCES on Linux, no environment from ps -E on a Mac)
+    const readEnvs = async (_p: NodeJS.Platform, _pids: number[], unread: Set<number>) => {
+      unread.add(unreadable.pid!);
+      return new Map();
+    };
+    const stop = await startWorkerCaps({ caps: { memoryBytes: 64 * GiB, processes: 2048, tasks: 5000, tempBytes: 1_000_000 }, mode: 'enforce', platform: 'linux', hostPid: 7, ps: () => rows, readEnvs, tempDir: tmp, appDir: os.tmpdir(), onCap: (x) => hits.push(x), log: (s) => logs.push(s), watch: { POLL_MS: 60_000, TEMP_EVERY_MS: 100 } });
+    const hit = await capHit(hits, 20_000);
+    assert.equal(hit.ended, 1, JSON.stringify({ hit, logs }));
+    assert.ok(await until(() => !alive(plain.pid!), 10_000), 'the plain tool was ended');
+    assert.equal(alive(unreadable.pid!), true, 'the unreadable one was not');
+    assert.ok(logs.some((l) => new RegExp(`spared 1 process\\(es\\) whose environment could not be read: ${unreadable.pid}`).test(l)), JSON.stringify(logs));
+    await stop();
+  } finally {
+    unreadable.kill('SIGKILL');
+    plain.kill('SIGKILL');
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -793,4 +831,44 @@ test('enforce: a process list without the host ends nothing, and says why', { ti
     cg.done();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("w5973: a watch of another process's host never takes this process's own scope (an agent's claude was ended by this suite)", { skip: process.platform !== 'linux', timeout: 30_000 }, async () => {
+  const logs: string[] = [];
+  const stop = await startWorkerCaps({ caps: capsFor(), mode: 'warn', platform: 'linux', hostPid: 2_000_000_000, appDir: os.tmpdir(), onCap: () => undefined, log: (s) => logs.push(s), ps: () => [], watch: { POLL_MS: 50 } });
+  try {
+    assert.equal(logs.some((l) => l.includes('in scope')), false, logs.join('\n'));
+  } finally {
+    await stop();
+  }
+});
+
+test('w5768: a host folder keeps its caps mode, peaks and hits in the daemon log before it goes', () => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'caps-keep-')), 'sess-1234');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(
+    path.join(dir, 'host.log'),
+    [
+      '2026-12-02T16:45:44.767Z worker caps: mode warn (warn-only: nothing is limited or ended, peaks are logged when this host stops)',
+      '2026-12-02T16:45:45.000Z worker caps: in scope ffw-host-1.scope (no limits: warn-only)',
+      '2026-12-02T16:50:00.000Z worker caps: would have hit the memory cap (52 GB for the agent and every tool it runs, 53 GB seen) (warn-only: nothing was stopped)',
+      '2026-12-02T16:51:00.000Z worker caps: process cap (2048 at once, 2050 seen) hit; ended 3 tool processes',
+      '2026-12-02T16:51:00.100Z worker caps: spared 1 process(es) whose environment could not be read: 42',
+      '2026-12-02T16:52:00.000Z claude: turn ended',
+      '2026-12-02T16:59:00.000Z worker caps: peaks (mode warn): 120 tasks at once (cap 16384), 30.1 GB memory (cap 52 GB), 4.2 GB temp (cap 60 GB)',
+      '',
+    ].join('\r\n'),
+  );
+  const logs: string[] = [];
+  assert.equal(keepCapsLines(dir, (l) => logs.push(l)), 4);
+  assert.deepEqual(logs, [
+    'agent host sess-1234: 2026-12-02T16:45:44.767Z worker caps: mode warn (warn-only: nothing is limited or ended, peaks are logged when this host stops)',
+    'agent host sess-1234: 2026-12-02T16:50:00.000Z worker caps: would have hit the memory cap (52 GB for the agent and every tool it runs, 53 GB seen) (warn-only: nothing was stopped)',
+    'agent host sess-1234: 2026-12-02T16:51:00.000Z worker caps: process cap (2048 at once, 2050 seen) hit; ended 3 tool processes',
+    'agent host sess-1234: 2026-12-02T16:59:00.000Z worker caps: peaks (mode warn): 120 tasks at once (cap 16384), 30.1 GB memory (cap 52 GB), 4.2 GB temp (cap 60 GB)',
+  ]);
+  // No host.log (a host that never started): nothing kept, nothing thrown.
+  fs.rmSync(path.join(dir, 'host.log'));
+  assert.equal(keepCapsLines(dir, (l) => logs.push(l)), 0);
+  fs.rmSync(path.dirname(dir), { recursive: true, force: true });
 });

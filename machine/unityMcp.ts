@@ -5,10 +5,11 @@ import { claudeJsonFiles } from '../server/claudeHome.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { readStatusFiles, syncStatusDir } from '../server/unityMcp.ts';
+import { readStatusFiles, syncStatusDir, syncStatusDirAsync, type StatusFile } from '../server/unityMcp.ts';
 import { mcpStatusDirs } from '../server/unityHang.ts';
 import { normProject } from '../server/unityHang.ts';
 import type { StdioServer } from '../server/launch.ts';
+import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
 
 export type { StdioServer };
 
@@ -57,14 +58,43 @@ export function mcpPlaces(
   alive: (pid?: number) => number | undefined,
   instancePid: (project: string) => number | undefined,
   editors: { pid: number; project?: string }[] | undefined,
-): { place: string; project: string; pid?: number; fromInstance?: boolean }[] {
+): McpPlace[] {
   return sandboxes.map((sb) => {
+    const clones = cloneEditors(sb.path, editors);
     const own = alive(sb.unity.pid);
-    if (own) return { place: sb.id, project: sb.path, pid: own };
+    if (own) return { place: sb.id, project: sb.path, pid: own, clones };
     const pid = instancePid(sb.path);
     const editor = pid ? editors?.find((e) => e.pid === pid && e.project !== undefined && normProject(e.project) === normProject(sb.path)) : undefined;
-    return editor ? { place: sb.id, project: sb.path, pid: editor.pid, fromInstance: true } : { place: sb.id, project: sb.path, pid: undefined };
+    return editor ? { place: sb.id, project: sb.path, pid: editor.pid, fromInstance: true, clones } : { place: sb.id, project: sb.path, pid: undefined, clones };
   });
+}
+
+/** A place McpScopes keeps: its own editor, and (w5799) the Unity editors running on ParrelSync clones of its project. */
+export interface McpPlace {
+  place: string;
+  project: string;
+  pid?: number;
+  fromInstance?: boolean;
+  clones?: { project: string; pid: number }[];
+}
+
+/** w5799: the -projectPath of a ParrelSync clone of `project`: the sibling folder `<project>_clone_<n>`, and nothing else. */
+const CLONE = /^(.*)_clone_\d+$/;
+
+/**
+ * w5799: the Unity editors (`editors`, the machine's top-level Unity processes) whose -projectPath is a ParrelSync clone of
+ * `project` (`<project>_clone_<n>`, where ParrelSync puts it and the game repo's determinism-audit opens a peer run's second
+ * editor). Found by the process list alone, so each is a live Unity process of exactly that clone. None while the list
+ * is unread.
+ */
+export function cloneEditors(project: string, editors: { pid: number; project?: string }[] | undefined): { project: string; pid: number }[] {
+  const want = normProject(project);
+  const out: { project: string; pid: number }[] = [];
+  for (const e of editors ?? []) {
+    if (!e.project || CLONE.exec(normProject(e.project))?.[1] !== want) continue;
+    out.push({ project: e.project, pid: e.pid });
+  }
+  return out.sort((a, b) => a.project.localeCompare(b.project) || a.pid - b.pid);
 }
 
 const asServer = (x: unknown): StdioServer | undefined => {
@@ -129,10 +159,45 @@ function unityMcpFrom(claudeJson: string, repoPath: string): { server?: StdioSer
  * editors run fenced with another home. FF_UNITY_MCP=1 marks the server and what it starts (its uvx and python) so a kill of
  * the worker's tools spares it (w5766, machine/workerCaps.ts sparedByEnv): UNITY_MCP_STATUS_DIR cannot, since every
  * worker's shell carries it too (w5650, machine/daemon.ts).
+ *
+ * w6947: on Windows UV_PYTHON is the daemon's own pinned Python (`<daemon folder>\python-<version>\python.exe`, w6899,
+ * given back to the read fence by daemonReads.ts FENCE_READ_ALLOW), whenever it is there. Without it uv took the first
+ * python on PATH: on BEAST the person's own Python 3.10 in their profile (measured 2026-11-29), on LothLaptop, which has
+ * none, the Microsoft Store alias, whose base interpreter is under the person's AppData and is not found from the moved
+ * home, so the server died at every Low agent's start ("Broken Python trampoline", exit 2; "Python was not found", exit
+ * 49). One interpreter on every Windows machine, none under a person's AppData. A machine without it yet keeps uv's own
+ * choice until its next update installs it. Mac and Linux keep $HOME, where uv finds its own Pythons (above).
  */
-export function scopedUnityMcp(server: StdioServer, appDir: string, place: string, home = true, platform: NodeJS.Platform = process.platform): StdioServer {
+export function scopedUnityMcp(server: StdioServer, appDir: string, place: string, home = true, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): StdioServer {
   const dir = mcpStatusDir(appDir, place);
-  return { command: server.command, args: server.args, env: { ...server.env, UNITY_MCP_STATUS_DIR: dir, FF_UNITY_MCP: '1', ...(home && platform === 'win32' ? { USERPROFILE: dir, HOME: dir } : {}) } };
+  return { command: server.command, args: server.args, env: { ...server.env, UNITY_MCP_STATUS_DIR: dir, FF_UNITY_MCP: '1', ...(home && platform === 'win32' ? { USERPROFILE: dir, HOME: dir } : {}), ...uvPythonPin(appDir, platform, exists) } };
+}
+
+/**
+ * w7004 step 3b: the server with the pinned uvx (sharedCaches.ts pinnedUv) as its command, when its command is a `uvx` or
+ * `uvx.exe` (whatever folder it is in, as uvWarmRuns reads it): same args, same env. Any other server is returned as it is.
+ * `pick` is asked only for a uvx server, and is the daemon's one decision for the process (machine/daemon.ts
+ * pinnedUvDecision): the Unity MCP's uvx, the warm-up of its cache and the prune must be one uv, since 0.13.10's
+ * `uv cache prune` deletes the buckets of uv 0.11 and 0.12, and theirs those of 0.13.10. With no pinned uvx yet the computer's
+ * stays, as before.
+ */
+export function withPinnedUvx<S extends StdioServer>(server: S, pick: () => { uvx: string } | undefined): S {
+  const name = path.win32.basename(server.command).toLowerCase();
+  if (name !== 'uvx' && name !== 'uvx.exe') return server;
+  const pinned = pick();
+  return pinned ? { ...server, command: pinned.uvx } : server;
+}
+
+/**
+ * The scoped server's UV_PYTHON (scopedUnityMcp above), empty off Windows or before the daemon's Python is installed. The
+ * uv cache warm-up (sharedCaches.ts warmUvCache) runs with it too: the server runs `uvx --offline`, so a cache filled for
+ * another interpreter has none of its packages. #1641 pinned only the server, the warm-up's offline check passed for the
+ * PATH Python 3.10, and every agent on BEAST had no Unity MCP bridge (uv: "mcp>=1.24.0,<=1.29.1 needs to be downloaded
+ * from a registry", measured 2026-11-29, w6947).
+ */
+export function uvPythonPin(appDir: string, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): Record<string, string> {
+  const py = platform === 'win32' ? daemonOwnPythonPath(appDir, platform, path.win32.join) : undefined;
+  return py && exists(py) ? { UV_PYTHON: py } : {};
 }
 
 /**
@@ -148,7 +213,7 @@ export function scopedUnityMcp(server: StdioServer, appDir: string, place: strin
  * first look through (w5779).
  */
 export class McpScopes {
-  private readonly seen = new Map<string, { pid?: number; since?: number; lookedAt?: number; strict?: boolean }>();
+  private readonly seen = new Map<string, { pid?: number; since?: number; lookedAt?: number; strict?: boolean; clones?: Map<string, { pid: number; since: number }> }>();
   private readonly home?: string;
 
   /** `home`: one status folder (tests); unset: every folder editors write in (server/unityHang.ts mcpStatusDirs, w5540). */
@@ -156,31 +221,78 @@ export class McpScopes {
     this.home = home;
   }
 
+  /** The folders it reads status files from (w6639: the daemon reads them off the loop, readStatusFilesAsync, and passes them to sync). */
+  statusDirs(): string | string[] {
+    return this.home ?? mcpStatusDirs();
+  }
+
   /** One look: `places` maps a place key to its project folder and its editor's pid (undefined: not running). */
-  sync(appDir: string, places: { place: string; project: string; pid?: number; fromInstance?: boolean }[], now: number, log: (line: string) => void = () => undefined) {
-    const files = readStatusFiles(this.home ?? mcpStatusDirs());
+  sync(appDir: string, places: McpPlace[], now: number, log: (line: string) => void = () => undefined, read?: StatusFile[]) {
+    const files = read ?? readStatusFiles(this.statusDirs());
+    const { dirs, gone } = this.look(appDir, places, now);
+    for (const d of dirs) {
+      try {
+        syncStatusDir(d.dir, d.project, d.editor, files, d.clones);
+      } catch (e) {
+        log(`unity mcp ${d.place}: status folder ${d.dir}: ${(e as Error).message}`);
+      }
+    }
+    for (const dir of gone) fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  /**
+   * sync off the loop (w6639): the same look, its folders written with fs.promises (syncStatusDirAsync), from status files
+   * read off the loop too (readStatusFilesAsync). The daemon's 5 s refreshMcpScopes runs this.
+   */
+  async syncAsync(appDir: string, places: McpPlace[], now: number, log: (line: string) => void, files: StatusFile[], current: () => boolean = () => true): Promise<void> {
+    if (!current()) return;
+    const { dirs, gone } = this.look(appDir, places, now);
+    // w6675: a folder is written only while its place is still one this keeps (a later look that saw its sandbox deleted
+    // removed it, and must not see it made again) and while this pass is the current one (`current`: the daemon's refresh).
+    await Promise.all(
+      dirs.map((d) =>
+        syncStatusDirAsync(d.dir, d.project, d.editor, files, d.clones, () => current() && this.seen.has(d.place)).catch((e) =>
+          log(`unity mcp ${d.place}: status folder ${d.dir}: ${(e as Error).message}`),
+        ),
+      ),
+    );
+    // A place a later look found deleted while this pass waited on the disk: that look removed its folder, and this pass may
+    // have made it again (its mkdir already under way), so it goes once more (w6675).
+    for (const place of new Set(dirs.map((d) => d.place))) if (!this.seen.has(place)) gone.push(mcpStatusDir(appDir, place));
+    await Promise.all(gone.map((dir) => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined)));
+  }
+
+  /** The look's bookkeeping (what `seen` keeps), and the folders to bring up to date and to remove. */
+  private look(appDir: string, places: McpPlace[], now: number) {
+    const dirs: { place: string; dir: string; project: string; editor?: { since?: number; strict?: boolean }; clones: { project: string; since: number }[] }[] = [];
     for (const p of places) {
       const st = this.seen.get(p.place) ?? {};
       if (p.pid && p.pid !== st.pid) st.since = st.lookedAt ?? (p.fromInstance ? now : 0);
       st.pid = p.pid;
       st.strict = p.fromInstance;
       st.lookedAt = now;
+      // w5799: a clone's editor counts from the look that first sees its pid on that clone: only a file written after it.
+      const clones = new Map<string, { pid: number; since: number }>();
+      for (const c of p.clones ?? []) {
+        const key = `${normProject(c.project)}#${c.pid}`;
+        clones.set(key, st.clones?.get(key) ?? { pid: c.pid, since: now });
+      }
+      st.clones = clones;
       this.seen.set(p.place, st);
+      const cloneSince = (p.clones ?? []).map((c) => ({ project: c.project, since: clones.get(`${normProject(c.project)}#${c.pid}`)!.since }));
       // Each folder on its own: a failed first one must not leave the home copy with a stale `reloading: true` (w5677).
       for (const dir of [mcpStatusDir(appDir, p.place), mcpHomeStatusDir(appDir, p.place)]) {
-        try {
-          syncStatusDir(dir, p.project, p.pid ? { since: st.since, strict: st.strict } : undefined, files);
-        } catch (e) {
-          log(`unity mcp ${p.place}: status folder ${dir}: ${(e as Error).message}`);
-        }
+        dirs.push({ place: p.place, dir, project: p.project, editor: p.pid ? { since: st.since, strict: st.strict } : undefined, clones: cloneSince });
       }
     }
     // A deleted sandbox: its folder goes too.
+    const gone: string[] = [];
     for (const k of [...this.seen.keys()]) {
       if (places.some((p) => p.place === k)) continue;
       this.seen.delete(k);
-      fs.rmSync(mcpStatusDir(appDir, k), { recursive: true, force: true });
+      gone.push(mcpStatusDir(appDir, k));
     }
+    return { dirs, gone };
   }
 }
 

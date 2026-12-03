@@ -18,8 +18,12 @@ on:
     paths:
       - '**/*.ps1'
       - 'machine/**'
+      - 'scripts/worker/worker.ts'
+      - 'shared/machineConfig.ts'
       - 'package-lock.json'
       - 'package.json'
+      - 'scripts/instance-priority.test.ts'
+      - 'scripts/instance/new.ts'
       - 'scripts/join.test.ts'
       - 'scripts/test-inflight-reporter.ts'
       - 'scripts/test-watchdog.test.ts'
@@ -27,6 +31,13 @@ on:
       - 'scripts/updatePath.test.ts'
       - 'server/agentTools.test.ts'
       - 'scripts/worker/join.cmd'
+      - 'scripts/worker/elevate.test.ts'
+      - 'scripts/worker/elevate.ts'
+      - 'scripts/worker/elevate-bootstrap.ps1'
+      - 'scripts/worker/elevatedRoute.ts'
+      - 'scripts/worker/elevatedRun.ts'
+      - 'scripts/worker/elevatedCheck.ts'
+      - 'scripts/worker/portalSsh.ts'
       - 'server/cleanup.test.ts'
       - 'server/cleanup.ts'
       - 'server/agentTools.ts'
@@ -35,13 +46,46 @@ on:
       - 'server/elevation.ts'
       - 'server/firefox.test.ts'
       - 'server/hostWatch.test.ts'
+      - 'server/ffuSlotLease.test.ts'
+      - 'server/junctionDelete.test.ts'
+      - 'server/junctionRmWarn.test.ts'
+      - 'server/junctionRmWarn.ts'
       - 'server/leftovers.test.ts'
       - 'server/machineDeploy.ts'
       - 'server/machineDeployWin.test.ts'
       - 'server/machineDeployWin.ts'
+      - 'server/workerSsh.test.ts'
+      - 'server/workerSsh.ts'
+      - 'server/updateLockRemote.test.ts'
+      - 'server/updateLockRemote.ts'
+      - 'scripts/worker/updateLockHold.ts'
+      - 'scripts/worker/updateLock.ts'
+      - 'server/machineTokens.test.ts'
+      - 'server/machineTokens.ts'
+      - 'server/testMachine.test.ts'
+      - 'server/testMachine.ts'
+      - 'server/supervisorWin.test.ts'
+      - 'server/supervisorWinHold.test.ts'
+      - 'server/supervisorWinReboot.test.ts'
+      - 'server/supervisorWinRig.ts'
       - 'server/machineDialogs.test.ts'
       - 'server/machineJoinHttp.ts'
-      - 'server/machineSandboxes.test.ts'
+      - 'server/machineSandboxesEditors.test.ts'
+      - 'server/machineSandboxesWaitLoop.test.ts'
+      - 'server/machineSandboxesHandover.test.ts'
+      - 'server/machineSandboxesWorktree.test.ts'
+      - 'server/machineSandboxesDiskGuard.test.ts'
+      - 'server/machineSandboxesLife.test.ts'
+      - 'server/machineSandboxesRemake.test.ts'
+      - 'server/machineSandboxesSwitchBranch.test.ts'
+      - 'server/machineSandboxesUnitySlots.test.ts'
+      - 'server/machineSandboxesTestKit.ts'
+      - 'server/machineSandboxesTrim.test.ts'
+      - 'server/machineSandboxesHandBack.test.ts'
+      - 'server/machineSandboxesFarCheckIn.test.ts'
+      - 'server/machineSandboxesSlotRepos.test.ts'
+      - 'server/machineSandboxesSlotConvert.test.ts'
+      - 'server/machineSandboxesSlotPlacement.test.ts'
       - 'server/machineUnityMcp.test.ts'
       - 'server/opsWorker.test.ts'
       - 'server/opsWorker.ts'
@@ -50,12 +94,31 @@ on:
       - 'server/ownLeftovers.test.ts'
       - 'server/ownLeftovers.ts'
       - 'server/proc.ts'
+      - 'server/readLog.test.ts'
+      - 'scripts/worker/readLogTask.test.ts'
+      - 'scripts/worker/readLogTask.ts'
+      - 'scripts/worker/baselineRunner.test.ts'
+      - 'scripts/worker/baselineRunner.ts'
+      - 'scripts/worker/baselineRunner.ps1'
+      - 'server/remoteGuard.test.ts'
+      - 'server/remoteGuard.ts'
       - 'server/republish.test.ts'
       - 'server/safeGit.ts'
+      - 'server/saveWork.ts'
+      - 'server/switchBranch.ts'
+      - 'scripts/testEnv.test.ts'
+      - 'scripts/testEnv.ts'
       - 'server/sandboxes.test.ts'
       - 'server/sandboxes.ts'
       - 'server/toolsLabelsWin.test.ts'
+      - 'server/sharedLock.test.ts'
+      - 'server/removeTree.test.ts'
+      - 'server/fakeRdTest.ts'
+      - 'server/lowRunTest.ts'
+      - 'server/fsLink.ts'
+      - 'server/agentNode.test.ts'
       - 'server/agentNode.ts'
+      - 'server/storeLock.test.ts'
       - 'server/gitHooks/**'
       - 'server/testPowershell.ts'
       - 'server/transcriptLabels.test.ts'
@@ -64,6 +127,12 @@ on:
       - 'server/updateSteps.test.ts'
       - 'server/watchdog.ts'
       - 'server/workerCaps.test.ts'
+      - 'server/workerFence.test.ts'
+      - 'server/workerFence.ts'
+      - 'machine/readFence.ts'
+      - 'server/w5564PlayerFence.test.ts'
+      - 'server/w5630MacEditorFence.test.ts'
+      - 'server/w7019RunnerMove.test.ts'
       - '.github/windows-tests.txt'
       - '.github/workflows/windows.yml'
   # The safety net: the whole suite on Windows once a day, for what no list names. In the 30 days to 2026-10-10 the
@@ -89,9 +158,19 @@ permissions:
 
 jobs:
   windows:
-    name: Windows tests${{ (github.event_name == 'schedule' || inputs.all) && ' (the whole suite)' || '' }}
+    # The whole suite in four shards, each on its own runner (w5810). On one runner it took 14.5-14.8 min of its 15 min
+    # watchdog on its last green days (2026-11-19, 2026-11-20) and outlived it on 27 of the 30 days to 2026-11-25, on a
+    # suite that grew from 339 to 499 files in a month; Linux split the same suite in two for the same reason (w5679).
+    # The listed files in four shards too (w7156): on one runner they took 3.0 min on 2026-11-25 with 20 files and 7.4-8.4
+    # min on 2026-11-29 with 57 (about 20 min of tests, three files at a time on a 4-core runner), and a pull request that
+    # added a 3.5 min file outran the 9 min watchdog with no test failing (run 46326410639).
+    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/4)
     runs-on: windows-latest
     timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -103,15 +182,68 @@ jobs:
           git config --global user.name "FF Factory CI"
           git config --global user.email "ci@users.noreply.github.com"
       - run: npm ci --no-audit --no-fund
+      # A few tests load the web's code (server/swClick.test.ts, server/vault.test.ts, scripts/release.test.ts), as on Linux.
+      - if: github.event_name == 'schedule' || inputs.all
+        run: npm ci --prefix web --no-audit --no-fund
       - name: The tests that need Windows (.github/windows-tests.txt), or every test once a day
-        # The whole suite took about 6 min of tests on one runner before w910; the listed files, about 2.
+        # A quarter of the listed files took 1.1-3.6 min on its first run (w7156, run 46329899559: 65, 82, 145 and 213 s), so
+        # its watchdog is 6 min; a quarter of the whole suite about 4 of its 15 (w5810). node --test-shard deals the files
+        # out in turn, in path order. scripts/testEnv.ts first, as
+        # `npm test` loads it on a worker's machine (w6273): with it no test's git asks the runner's credential manager.
         timeout-minutes: 17
         shell: bash
         env:
           ALL: ${{ github.event_name == 'schedule' || inputs.all }}
+          FF_TEST_FILE_TIMES: ${{ runner.temp }}/file-times.json
         run: |
-          if [ "$ALL" = true ]; then files=(server/*.test.ts scripts/*.test.ts machine/*.test.ts); else
+          shard=(--test-shard=${{ matrix.shard }}/4)
+          if [ "$ALL" = true ]; then
+            files=(server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
+          else
             mapfile -t files < <(grep -vE '^\s*(#|$)' .github/windows-tests.txt | cut -d'|' -f1 | tr -d ' ')
           fi
-          echo "${#files[@]} test files"
-          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 9) -- node --test --test-timeout=300000 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout "${files[@]}"
+          echo "${#files[@]} test files ${shard[*]}"
+          # w6835: the tests' temp folder is a fresh one, so the next step can count what the suite leaves behind in it. It
+          # sits inside the runner's own TEMP, whose permissions it inherits: under $RUNNER_TEMP (D:\a\_temp) the w5717
+          # test's Low probe was refused the rename it must show (server/toolsLabelsWin.test.ts:103, run 46193757772).
+          d="$(cygpath -u "$TEMP")/ff-tests-tmp"
+          mkdir -p "$d"
+          echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
+          t="$(cygpath -w "$d")"
+          export TEMP="$t" TMP="$t" TMPDIR="$t"
+          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 6) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+      - name: Nothing left in the tests' temp folder
+        # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
+        # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.
+        if: always()
+        shell: bash
+        run: |
+          left="$(ls -A "$FF_TESTS_TMP" 2>/dev/null)"
+          n=$(printf '%s' "$left" | grep -c . || true)
+          echo "$n entries left in the tests' temp folder"
+          [ "$n" = 0 ] || { echo "$left" | head -50; echo "::error::$n entries left in the tests' temp folder (w6835)"; exit 1; }
+      - name: The repo is as checked out
+        # w6864: a test's PowerShell wrote Microsoft/Windows/PowerShell/ModuleAnalysisCache into the repo, and it was committed
+        # (ab9e9042). Every file a test writes belongs in its temp folder (server/testTmp.ts), never in the checkout.
+        if: always()
+        shell: bash
+        run: |
+          left="$(git status --porcelain --untracked-files=all)"
+          # .gitignore lists /Microsoft/ so no one commits it again; that would hide it here, so it is looked for by name.
+          [ ! -e Microsoft ] || left="$left !! Microsoft/ (PowerShell's module cache)"
+          [ -z "$left" ] || { echo "$left" | head -50; echo "::error::the tests changed or left files in the repo (w6864)"; exit 1; }
+      - name: Test files' time (the slowest, a file whose process outlives its tests, and a listed file too long for its shard)
+        # w7156: on the listed run too. A listed file runs its tests one after another, so one long file sets its shard's
+        # time: past 180 s (the longest on 2026-11-29 took 110-148 s, server/machineDeployWin.test.ts), split it.
+        if: always()
+        shell: bash
+        env:
+          ALL: ${{ github.event_name == 'schedule' || inputs.all }}
+        run: |
+          rc=0
+          wall=()
+          [ "$ALL" = true ] || wall=(--max-wall 180)
+          node scripts/test-file-times.ts --check "$RUNNER_TEMP/file-times.json" "${wall[@]}" > file-times.txt || rc=$?
+          cat file-times.txt
+          { echo '### Test files, shard ${{ matrix.shard }}/4'; echo '```'; cat file-times.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc

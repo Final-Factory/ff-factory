@@ -150,6 +150,34 @@ export function playerHomeEnv(env: NodeJS.ProcessEnv, reads: boolean | undefined
 }
 
 /**
+ * w7894: on Windows a player the daemon starts runs at Low integrity and cannot write the daemon user's own
+ * C:\Users\<user>\AppData\Local\Temp, so Unity's "temporary cursor file" write failed twice a launch and the development
+ * build opened its red Development Console in every still (and it was a write outside ffw, which lothsahn ruled out).
+ * TEMP and TMP name `<FF_PLAYER_HOME>/temp` instead: the player home is a Low-labelled worker child (lowIntegrity.ts
+ * WORKER_CHILDREN `gamedata-home`, (OI)(CI) so the folder made in it is Low too) and playerWritable opens it. Nothing on
+ * Linux or macOS (their fences keep the temp they had), nor without an absolute FF_PLAYER_HOME.
+ */
+export const PLAYER_TEMP_FOLDER = 'temp';
+
+export function playerTempEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const home = env[PLAYER_HOME_VARIABLE]?.trim();
+  if (platform !== 'win32' || !home || !path.win32.isAbsolute(home)) return {};
+  const dir = path.win32.join(home, PLAYER_TEMP_FOLDER);
+  return { TEMP: dir, TMP: dir };
+}
+
+/** Makes the folder playerTempEnv names (a player that cannot have it still starts, as it did before w7894). */
+export function preparePlayerTemp(moved: Record<string, string>, mkdir: (p: string) => void = (p) => void fs.mkdirSync(p, { recursive: true })): void {
+  // A path of another OS (a Windows env in a test on Linux or macOS) is never made here as a relative folder.
+  if (!moved.TEMP || !path.isAbsolute(moved.TEMP)) return;
+  try {
+    mkdir(moved.TEMP);
+  } catch {
+    // the root's label or a full disk: Unity logs its warning as before
+  }
+}
+
+/**
  * Makes the folders playerHomeEnv names; on a Mac links the real `Library/Application Support/Steam` in, so a Steam lookup
  * through NSHomeDirectory still finds the client (unchecked on a Mac player, w5344: game players are held on the Macs).
  */

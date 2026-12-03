@@ -1,0 +1,1 @@
+- `ffu_runner_adopt` runs the installer with `FFU_RUNNER_NO_REPLACE_TASK=1` (ffu#1548, pinned at 525cda6c): the runner task is created without `/f`, so a task of that name a person makes during the install is kept and the install stops and is undone, without deleting it (w7772).

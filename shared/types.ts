@@ -5,9 +5,13 @@ import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
 import type { GhLogin } from './ghLogin.ts';
 import type { SteamClient } from './steam.ts';
+import type { SelfRebootInfo } from './selfReboot.ts';
 import type { DesktopSession } from './desktop.ts';
+import type { MachineBaseline } from './machineBaseline.ts';
+import type { MachineConfigReport } from './machineConfig.ts';
 import type { Answered } from './replies.ts';
 import type { Ask } from './ask.ts';
+import type { LostCheckIn } from './lostCheckIn.ts';
 
 /** 'blocked': the editor is alive but stuck on a modal dialog, or silent for too long while starting (see unity.blocked). */
 /** A working tree's real state, read from git (docs: server/gitStatus.ts). */
@@ -147,6 +151,11 @@ export interface PendingPermission {
   input: unknown;
   /** Why it is being asked (blocked path, etc.), when the SDK says. */
   reason?: string;
+  /**
+   * w5914: a shell command the worker asked again after FF Factory's nudge toward another route (server/bashNudge.ts):
+   * its "no other route" reason when it gave one, and the route key its route request is filed and de-duplicated by.
+   */
+  noRoute?: { reason?: string; key: string };
   createdAt: string;
 }
 
@@ -354,7 +363,21 @@ export interface SessionInfo {
    * in that machine's queue are marked away there (Agents.benchPriorities) for BENCH_MOVED_AWAY_MS, so they hold nobody
    * back while its old processes wind down.
    */
-  movedAway?: { machine: string; to: string; at: string };
+  movedAway?: {
+    machine: string;
+    to: string;
+    at: string;
+    /**
+     * w6047: when w5950's enforcing retired it (Agents.retireMovedAway: saved, its new workers told). A later hello or resume
+     * check only stops a process of it still live; it is never saved or its new workers told a second time.
+     */
+    retired?: string;
+  };
+  /**
+   * w6998 (server/moveRescue.ts): a move rescue of this worker that waits for its computer, offline when its requests moved
+   * at the "on" stage: run when that computer's daemon says hello again, and its result sent to the requests' new workers.
+   */
+  rescuePending?: { machine: string; requests: string[]; at: string; to: string; branch?: string; sandbox?: string; tries?: number };
   /**
    * Machine sessions (w613): its process ended because its daemon went away (a worker update, a restart, a crash) and
    * not on purpose, at this time. Its sandbox stays its (holdsSandbox, shared/agentState.ts) until it is messaged, stopped
@@ -411,7 +434,7 @@ export interface SessionInfo {
   savedWork?: { sha: string; files: number; pushed: boolean; branch: string; at: string; sideRef?: string };
   /** Placed again in another sandbox than the one it stopped in (w640): its next message says where, then this goes. */
   /** `shared` (w1135): work that is not the game's, resumed on an agent seat beside another agent; its game tree is that agent's. */
-  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true };
+  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true };
   /**
    * Its Live view ended because its sandbox was released while it waited (w1582, server/placeAgain.ts liveLostNote): its
    * next message asks it to stage the view again with these settings, then this goes.
@@ -606,6 +629,8 @@ export interface HostStats {
   memUsedBytes?: number;
   /** macOS memory pressure (kern.memorystatus_vm_pressure_level). */
   memPressure?: 'normal' | 'warn' | 'critical';
+  /** Windows' commit charge (w6411, server/system.ts WIN_COMMIT_SCRIPT): committed and limit bytes, read at `at` (epoch ms). */
+  commit?: { committedBytes: number; limitBytes: number; at: number };
   diskTotalBytes?: number;
   diskFreeBytes?: number;
   /**
@@ -698,6 +723,56 @@ export interface MachineStats extends HostStats {
   personPlay?: PersonPlayReport;
   /** The ready players its shared player cache holds (w4601, machine/playerCache.ts); absent: an older daemon, or no cache. */
   playerCache?: PlayerCacheReport;
+  /** Its ffu build slots (w5912, machine/ffuSlots.ts slotsReport); absent: an older daemon, or no slot made there yet. */
+  ffuSlots?: FfuSlotsReport;
+}
+
+/**
+ * One ffu build slot (docs/ffu-sandboxes.md) as its daemon judged it (w5912): `free` and `why` are `ffu-slot list`'s own
+ * judgement (machine/ffuSlots.ts slotFree), `stale` a held slot another worker may take now (w5885: its holder finished,
+ * no longer runs with its work pushed, stopped or waits past FFU_SLOT_WAIT_GRACE_MS, or idle past FFU_SLOT_IDLE_MS).
+ */
+export interface FfuSlotView {
+  id: string;
+  /** The session that holds it; absent: released. */
+  holder?: string;
+  /** live: its process runs here; stopped: a request still waits for it; gone: neither; unknown: no fresh facts. */
+  holderIs?: 'live' | 'stopped' | 'gone' | 'unknown';
+  /** The branch it was last given; absent: detached at origin/main. */
+  branch?: string;
+  /** Its checkout's commit (12 hex), when it could be read. */
+  commit?: string;
+  /** When it was taken (ISO). */
+  takenAt?: string;
+  /** When it was last used (ISO, slotLastUsed: its take, its checkout's git files, its target's builds). */
+  usedAt?: string;
+  free: boolean;
+  stale: boolean;
+  /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
+  why?: string;
+  /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */
+  targetBytes?: number;
+  sizedAt?: string;
+}
+
+export interface FfuSlotsReport {
+  /** When the daemon judged them (ISO). */
+  at: string;
+  /** The slots a machine may make (FF_FFU_SLOTS_MAX). */
+  max: number;
+  slots: FfuSlotView[];
+  /**
+   * w6803: work a sweep saved on a rescue branch that is not on origin yet (machine/ffuSlots.ts pushRescue): kept in the
+   * shared clone, and tried again by a later sweep when `due` (RESCUE_RETRY_MS after the last try). `error` is why the last
+   * push failed.
+   */
+  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; error?: string }[];
+  /**
+   * w7581: the workers in line for a slot there (machine/ffuSlots.ts FfuSlotState.waiters, those still in line), oldest first:
+   * `since` is when each first asked, `seen` when it last did. The portal offers one that has waited long a move to a computer
+   * with a free slot (shared/capacity.ts ffuMoveOffers).
+   */
+  waiters?: { session: string; since: string; seen: string; branch?: string }[];
 }
 
 /**
@@ -734,8 +809,9 @@ export interface PersonPlayReport {
  */
 /**
  * A worker's place in its machine's bench queue by priority (w1628). lothsahn, 2026-10-20: "Yes, the queue should first
- * sort by priority, using the logic the worker is working on within each priority group": the highest priority of its
- * open requests, and those requests.
+ * sort by priority, using the logic the worker is working on within each priority group": the highest priority of the
+ * open requests its current turn serves (w6850, servedBy: a request it holds but no longer serves lends no priority), else
+ * of all its open requests; and those requests.
  */
 export interface BenchPriority {
   priority: WorkPriority;
@@ -1109,6 +1185,31 @@ export interface MachinePause {
   at?: string;
 }
 
+/** A person's drain of a machine (w5878, Machine.drain): who asked, in their own words, and who set it. */
+export interface MachineDrain {
+  /** The person's own words, quoted: "Hold new work on LothDesktop and let the running workers finish". */
+  words: string;
+  /** The person who said them. */
+  who: string;
+  /** Who set it: "dispatcher", or a person's orchestrator. */
+  by: string;
+  /** When it was set (ISO). */
+  at: string;
+  /** When it lifts by itself (ISO); absent: until hold_machine lift. */
+  until?: string;
+  /** Requests whose new workers may still go there (lowercase ids), as placement.holdExcept. */
+  except?: string[];
+  /**
+   * w5895: whose resumes the drain lets through. 'running' (the default since w5895: "let the running workers finish, and
+   * none resume"): only the workers mid-turn when it was set (`running`) and the excepted requests' workers; 'all': every
+   * worker already there (w5878's drain). WARN-ONLY for now: a resume 'running' would hold is logged and shown, not held.
+   * Absent on a drain set before w5895: 'all'.
+   */
+  resumes?: 'running' | 'all';
+  /** w5895: the worker sessions mid-turn there when the drain was set. */
+  running?: string[];
+}
+
 /** A machine's worker write fence as its daemon reports it (w5555, machine/fenceGate.ts). */
 export interface WorkerFenceReport {
   /** off: this OS's fence key is absent (switched off on purpose); setting_up: workers wait; on; failed: workers are held. */
@@ -1119,7 +1220,21 @@ export interface WorkerFenceReport {
   why?: string;
   /** When it reached this state (ISO). */
   since?: string;
+  /**
+   * Windows (w6003): the integrity level a sandbox agent's own commands were measured at (machine/agentIntegrity.ts:
+   * whoami.exe /groups by the agent's route), read from the level and not the fence setting. Absent: not measured.
+   */
+  agentIntegrity?: AgentIntegrity;
+  /** Why it could not be measured, when it was tried and gave no level. */
+  agentIntegrityWhy?: string;
+  /** When it was measured (ISO). */
+  agentIntegrityAt?: string;
 }
+
+/** A Windows integrity level (its Mandatory Label), lower-cased: Low is S-1-16-4096, Medium S-1-16-8192. */
+export type AgentIntegrity = 'untrusted' | 'low' | 'medium' | 'high' | 'system';
+
+import type { RunnerHoldReport } from './runnerHold.ts';
 
 export interface Machine {
   /** Short name, e.g. "m5"; also the MCP/label id. Lower-case (MACHINE_ID). */
@@ -1151,11 +1266,22 @@ export interface Machine {
   /** The daemon was stopped on purpose (machine_daemon stop): not redeployed while offline until started again. */
   daemonStopped?: boolean;
   /**
+   * When the offline backstop (w6784, server/machines.ts `backstop`) last acted on it, or warn-only said it would (ISO). Kept on
+   * the record so its 30-minute limit holds across portal restarts (w6806).
+   */
+  backstopAt?: string;
+  /**
    * Its owner paused FF Factory work on it (w1532, docs/machines.md "Pausing a machine"): from its tray app, its schedule or
    * a person's input there, as its daemon last reported. While `paused`, it counts as held (placement.hold) and its workers
    * hand their requests back. Absent: a daemon before w1532 (never paused).
    */
   pause?: MachinePause;
+  /**
+   * A drain a person asked for in their own words and the dispatcher or their orchestrator set with hold_machine (w5878):
+   * no new work, no move and no pair leg goes there, while the workers already there run on and finish. Kept by the portal
+   * (not config, not the daemon); lifted with hold_machine lift, or by itself at `until`. server/machineDrain.ts.
+   */
+  drain?: MachineDrain;
   /**
    * daemon.json settings its redeploys over ssh write, kept from when it was the portal's own host (convert_machine,
    * w466): the MCP-for-Unity server and the idle-editor stop it had from the portal's config.
@@ -1168,6 +1294,11 @@ export interface Machine {
    * with the probe's error. A failed fence holds its sandbox workers, and placement counts the machine busy.
    */
   fence?: WorkerFenceReport;
+  /**
+   * w5916: what a person's hold (placement.hold, a drain) does to its CI runners, as its daemon last said: which are
+   * stopped, which still run a job. Absent with no hold. Shown beside the hold (runnerHoldText).
+   */
+  runnerHold?: RunnerHoldReport;
   /**
    * Its daemon was sent to another portal URL (relocate_machines, w466): this portal does not redeploy it while it is
    * away (that would pull it back). Cleared when it says hello here again.
@@ -1229,11 +1360,27 @@ export interface Machine {
   /** Its sandbox editors run at below-normal priority, so a game the user plays there wins every contest for the CPU. */
   unityBelowNormal?: boolean;
   /**
+   * w7026: a cap on the frame rate of every game player its daemon starts for a timed run's legs (30 to 1000; unset: none).
+   * LothLaptop hard-powered off 2 to 4 minutes into uncapped legs. The daemon appends `-ffFeelFps <cap>` after a variant's own arguments.
+   */
+  playerMaxFps?: number;
+  /**
+   * w7026: game launch flags this computer must never start a player with (up to 16, each "-" and at most 64 characters;
+   * unset: none). LothLaptop powered off hard three times, each on a timed leg started with `-force-device-index 1` (its
+   * Radeon iGPU). The portal refuses a timed run whose variant holds one and places no run there; the daemon refuses the leg.
+   */
+  playerRefusedArgs?: string[];
+  /**
    * New sandboxes are their own git repos that borrow the main clone's objects (objects/info/alternates), not worktrees of
    * it (w5614, docs/machines.md "Slot repos"): a commit there writes nothing into the clone. 'new': new sandboxes only;
    * 'all': also each free, idle worktree sandbox, one at a time. Unset or 'off': worktrees.
    */
   slotRepos?: 'new' | 'all' | 'off';
+  /**
+   * w6411 (machine/commitCharge.ts): its daemon's commit-charge check before an editor start or a unity-slot grant on
+   * Windows. Unset or 'warn': it logs what it would refuse and refuses nothing; 'off': no check, no log line.
+   */
+  commitCheck?: 'warn' | 'off';
   /**
    * Why it takes no timed runs (w1861, add_machine no_timed_runs; server/machines.ts noTimedRunsOf): its bench queue refuses
    * a timing ticket and placement sends timed work elsewhere. Unset: the default (NO_TIMED_RUNS: m5); "" clears it.
@@ -1251,15 +1398,28 @@ export interface Machine {
    * under its own exclusive bench ticket. Unset or "": an ordinary computer.
    */
   playOnly?: string;
+  /**
+   * w7002 (enforce): the portal values its machine config file and the portal last agreed on, by key, so the next report
+   * tells which side changed (shared/machineConfig.ts portalConfigSync). Kept by the portal, never a choice.
+   */
+  machineConfigBase?: Record<string, unknown>;
+  /**
+   * w7080: the portal's writes to the file its daemon is not done with yet (server/machines.ts mcSent), kept on the record
+   * so a restarted portal still knows them: an older write of its own the file shows is not taken as the file's change.
+   */
+  machineConfigSent?: { seq: number; at: number; values: Record<string, unknown[]> };
   /** Portal URL the daemon connects to. */
   portalUrl: string;
   sessionIds: string[];
   /** Reported by the daemon. */
-  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform };
+  /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
+  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport };
   /** Its own gh login as its daemon last read it (w1463, shared/ghLogin.ts): the account and scope names, never the token. */
   gh?: GhLogin;
   /** Its Steam client as its daemon last read it (w2459, shared/steam.ts): installed, running, the signed-in account id and name. */
   steam?: SteamClient;
+  /** Whether it reboots itself when its daemon stays stuck, and when it last did or (warn only) would have (w6792, shared/selfReboot.ts). */
+  selfReboot?: SelfRebootInfo;
   /** Its desktop session as its daemon last read it (w2459, shared/desktop.ts): a locked screen takes no menu clicks. */
   desktop?: DesktopSession;
   git?: GitStatus;
@@ -1276,6 +1436,12 @@ export interface Machine {
 export interface MachineSandbox {
   /** The folder name, also the Unity project and MCP instance name ("<id>@<hash>"). Addressed as "<machine>/<id>". */
   id: string;
+  /**
+   * "light" (w5924, machine/lightFolders.ts): a light agent folder, `<sandbox_root>/agent-work/<id>` (ids agent1, agent2,
+   * ...), for work that needs only an agent slot: a plain folder, no branch, no Library, no editor. It counts against the
+   * machine's agent cap only, never among its game sandboxes (shared/sandboxKind.ts). Unset: a game sandbox.
+   */
+  kind?: 'light';
   branch: string;
   base: string;
   path: string;
@@ -1355,10 +1521,16 @@ export interface SandboxPoolSettings {
   librarySeedGB?: number;
   /** Protocol 6: start sandbox editors at below-normal priority. */
   belowNormal?: boolean;
+  /** w7026: cap on a timed leg's player frame rate (Machine.playerMaxFps); an older daemon ignores it. */
+  playerMaxFps?: number;
+  /** w7026: launch flags no timed leg's player on this computer starts with (Machine.playerRefusedArgs); an older daemon ignores it. */
+  playerRefusedArgs?: string[];
   /** w5614: sandboxes are slot repos (Machine.slotRepos). An older daemon ignores it and makes worktrees. */
   slotRepos?: 'new' | 'all';
   /** Protocol 6: folders clean-up never deletes (a live game), besides the clone, the sandboxes and the daemon's folder. */
   protectedPaths?: string[];
+  /** w6411: the commit-charge check (Machine.commitCheck): "off" turns it off; unset: warn-only. An older daemon ignores it. */
+  commitCheck?: 'warn' | 'off';
 }
 
 // ---- providers (docs/ffbox-integration.md): FFBox, reached through the connector it runs ----
@@ -1873,9 +2045,10 @@ export interface TokenWarning {
    * exhausted: every token of the person is used up; held: every token is at a limit (new work waits); reserve: runs are
    * inside the dispatcher's buffer; ci-read: the portal's GitHub token cannot read CI on pull requests (w889); github-token:
    * a GitHub token lacks a required repository or permission, or nears its expiry (w904); github-rate-limit: GitHub is rate
-   * limiting a token's account, which says nothing about the token's permissions (w1186).
+   * limiting a token's account, which says nothing about the token's permissions (w1186); gh-login: GitHub refuses a
+   * machine's own gh login with 401 (w5932).
    */
-  kind: 'exhausted' | 'held' | 'reserve' | 'ci-read' | 'github-token' | 'github-rate-limit';
+  kind: 'exhausted' | 'held' | 'reserve' | 'ci-read' | 'github-token' | 'github-rate-limit' | 'gh-login';
   /** The user id whose pool it is: only that person's pages show it (server/index.ts hostForUser). Absent: for everyone. */
   person?: string;
   /** The owners see it too, besides `person` (w904: a GitHub token that lacks a requirement). */
@@ -2079,6 +2252,17 @@ export interface CleanupSummary {
   staleLibraries?: { path: string; days: number }[];
   /** The portal host's media retention (w2268): what it removed and kept, and what was there. */
   media?: MediaSummary;
+  /**
+   * How long each step of the pass took, in ms (w5795: LothDesktop's low passes finished 67-78 min after a daemon start, and a
+   * restart in between lost every one, since nothing goes until the whole plan is made).
+   */
+  phasesMs?: Record<string, number>;
+  /** The whole pass, in ms. */
+  passMs?: number;
+  /** When freeBytes was read (ISO): the end of the pass, re-read just before the notice (w6551). */
+  freeReadAt?: string;
+  /** The pass's interval in minutes, set when the pass ran longer than it (w6551). */
+  overranMinutes?: number;
 }
 
 export interface DrainStatus {
@@ -2362,6 +2546,15 @@ export interface WorkPair {
    */
   retryOf?: string;
   avoid?: string[];
+  /** w6687: what the asker cited for each computer on `avoid` (request_pair avoid_why), by id; kept for the audit's log, never trusted. */
+  avoidWhy?: Record<string, string>;
+  /**
+   * w6754 (the w6697 review, 1): the computers where a leg of the run this one retries failed, as the server saw it
+   * (pairFailedOn: offline, its worker errored, or no DONE while another leg said DONE). Set only by the server, so the audit
+   * counts it as a reason to keep them on `avoid`; an asker's avoid_why never does. Every retry filed since w6758 carries it
+   * (empty when no leg failed), so a retry without it was filed before (w6758, the w6756 review, 3).
+   */
+  failedOn?: string[];
   /**
    * w4925: a person's words (decide_work block's override_gate) asking this unstarted pair run to wait on a computer or an
    * hour while others have room; without them such a block is refused, and the ledger flags one that stands beside room.
@@ -2386,6 +2579,18 @@ export interface WorkPair {
    * hold it fetches it into its own player cache with fetch_attachment instead of building (shared/capacity.ts fetchPlayerNote).
    */
   player?: PairPlayer;
+  /**
+   * w5965: why its player predates w5297 (request_pair legacy_data, or read from its words: pre-1.0, the 0.50 line): such a
+   * player never reads FF_GAME_DATA_DIR and writes the per-OS data folder in the owner's profile (LocalLow on Windows), which
+   * a fenced worker cannot write (w5944: lothdesktop's Low-integrity worker, 'no host-ready within 420s'). Its legs then go
+   * only on computers whose worker fence is off (shared/capacity.ts unfitWhy), and never on Linux (pre-1.0 has no Linux
+   * multiplayer build). w6189: request_pair and start_agent read the player's GameDataPaths.cs at the pair's commit
+   * (server/gameDataDir.ts); a commit that reads FF_GAME_DATA_DIR (game PR #4357's backport) gets no legacyData, and a
+   * commit that does not, or could not be checked, keeps it with that reason appended.
+   */
+  legacyData?: string;
+  /** w6189: why a pair run that its words or legacy_data called pre-w5297 is not one (its commit reads FF_GAME_DATA_DIR). */
+  dataDirChecked?: string;
   /** The requests its finished result was sent to (w2057, Orchestrators.pairFinished): each told once. */
   told?: string[];
   /**
@@ -2444,6 +2649,11 @@ export interface WorkItem {
   requesters: Requester[];
   /** Filed in a turn the person started (their own message), which the destructive tools require. */
   humanAsked: boolean;
+  /**
+   * w5896: humanAsked rests only on an earlier message of the person's quoted verbatim, not on a turn of theirs: the
+   * dispatcher's destructive tools (DESTRUCTIVE_TOOLS, server/belts.ts) still need their words in a turn of their own.
+   */
+  askedFromRecord?: boolean;
   status: WorkStatus;
   createdAt: string;
   updatedAt: string;
@@ -2489,6 +2699,13 @@ export interface WorkItem {
   attachments?: AttachmentRef[];
   /** What it may repeat, found when it was filed; strongest first. */
   overlaps: WorkOverlap[];
+  /**
+   * w7316: what people decided against that its title matched when it was filed (server/declines.ts declineLine), each a
+   * line with the person's words and the date; shown to the dispatcher with it and to its workers in read_work. A filing
+   * that matched its own person's decline was filed only with override_decline (their words, in `declineOverride`).
+   */
+  declined?: string[];
+  declineOverride?: string;
   /** The latest outcome: a worker's last word, or the note it was closed with. */
   outcome?: string;
   /**
@@ -2498,6 +2715,13 @@ export interface WorkItem {
   findings?: WorkFinding[];
   /** w3706: its final outcome, written by every close (Store.putWork): the close note and the last worker report. */
   finalOutcome?: { at: string; status: WorkStatus; text: string };
+  /**
+   * w5914: a route request FF Factory filed itself (server/routeRequests.ts, docs/bash-nudge.md) because a worker answered
+   * the shell nudge with "no other route". `key` dedups the need; `waiters` are the workers whose card waits on it;
+   * `doneSha` is the portal's commit when it was first seen done, and `landed` when a later portal commit runs (the route
+   * deployed), with `line` the route the waiting workers are told to use; `told` the sessions already told once.
+   */
+  route?: WorkRoute;
   /** Questions the dispatcher asked about it (at most 3). */
   asks: number;
   /**
@@ -2545,6 +2769,12 @@ export interface WorkItem {
    */
   orchestratorStep?: { worker: string; line: string; at: string; to: string[] };
   /**
+   * w5895: a hold or lift of a machine its person asked for on this request (update_work hold): set at once in their own
+   * turn, else recorded here unset and handed to the dispatcher, whose hold_machine for this work_id it lets through. `set`
+   * once it took effect. system_status and list_machines name an unset one and who still has to set it.
+   */
+  holdAsk?: { machine: string; action: 'hold' | 'lift'; words: string; who: string; at: string; except?: string[]; hours?: number; resumes?: 'running' | 'all'; set?: { at: string; by: string } };
+  /**
    * w2956: a worker's still-open line handing the dispatcher legs to start ("the dispatcher starts the ten rows above"),
    * sent to the dispatcher once as a `[work update]` (Orchestrators.dispatcherLegs); a re-report of the same line sends nothing.
    */
@@ -2584,6 +2814,11 @@ export interface WorkItem {
   reports?: { id: string; title: string; kind: ReportKind; openQuestions?: string[] }[];
   /** What happened, oldest first: "10:02 filed by Lothsahn", "10:03 merged into w11: same fix". */
   log: string[];
+  /**
+   * w6758 (the w6756 review, 5): the machine exclusions the audit logged as citing no live reason ("source|machine"), so a
+   * restart does not log them again however long the log has grown since. Pruned of marks no longer carried.
+   */
+  exclusionsLogged?: string[];
   /**
    * Recorded, not filed: a worker that started outside the ledger (the dispatcher's direct start, the dashboard, /mcp,
    * a delegation) and is listed so the ledger shows all work. It does not count against its person's filing limits.
@@ -2652,6 +2887,12 @@ export interface WorkItem {
    * itself, since no blocked_on was recorded with it (server/blockerWatch.ts recordReportedWaits); kept so it does so once.
    */
   waitRecorded?: string;
+  /**
+   * w7433: the waits on a request already closed that a stopped worker's report named ("<session>><request id>"), each of
+   * which resumed that worker once with the request's outcome (Orchestrators.resumeClosedWait), so a report that quotes the
+   * same closed id again resumes nobody (the w2446 loop).
+   */
+  closedWaitsTold?: string[];
   /**
    * w2457: when its last gate went (unblocked, re-queued, asked about): a worker report written before then names a wait
    * already over, so recordReportedWaits makes no gate of it (w2457's own "blocked on a portal deploy" line was recorded
@@ -2722,6 +2963,11 @@ export interface WorkItem {
   awayMove?: { at: string; line: string };
   /** w2544: it names `machine` (its pin), so it waited for that computer instead of moving: its orchestrator was told once. */
   awayKept?: { machine: string; at: string };
+  /**
+   * w6768: a worker's own check-in came due and nothing could deliver it (its worker gone, or its computer away past the
+   * grace): Stalled with that reason until a worker on it takes a turn again (shared/lostCheckIn.ts).
+   */
+  lostCheckIn?: LostCheckIn;
   /**
    * w2358: the dispatcher's brief (start_agent's prompt) that made this timed work, or named its OS, when start_agent refused
    * it for that: needsTimed reads it as a note of that time, so decide_work queue and the room shares read the request as
@@ -2845,8 +3091,13 @@ export interface WorkHandedUp {
    * request_work limit included) or Drop them. Nothing files them by itself.
    */
   card?: string;
-  /** w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps): nothing is pending after it. */
+  /**
+   * w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps), or w6581 their orchestrator did
+   * (file_follow_ups drop, with a reason quoting the person or naming what made them outdated): nothing is pending after it.
+   */
   dropped?: { at: string; by: string; note?: string };
+  /** w6581: single items (by their number) their person's orchestrator dropped with file_follow_ups drop, the rest still to file. */
+  droppedItems?: { n: number; at: string; by: string; why: string }[];
 }
 
 /** One pull request linked to a request: where it is, and what it did. */
@@ -2877,7 +3128,7 @@ export interface WorkNeedsYou {
   /** Pull requests it names ("Final-Factory/FinalFactory#1799"). */
   prs: string[];
   /**
-   * The questions as the card asks them, one at a time, each with its 2-4 answers, the recommended one first (w1597: the
+   * The questions as the cards ask them, a card each (w6925), each with its 2-4 answers, the recommended one first (w1597: the
    * worker's waiting_on_person questions, or the dispatcher's decide_work ask). Absent on a free-text question: the card shows
    * it cleaned with a free answer box (shared/questionCard.ts).
    */
@@ -2987,7 +3238,7 @@ export interface WorkBlocker {
   ref?: string;
   /** request (and a lock some request holds): clears when that request closes as done (`done`, default) or reports. */
   on?: 'done' | 'report';
-  /** lock: the request holding it, whose close or report frees it. */
+  /** lock: the request holding it, whose close or report frees it. pr set by the blocker watch (w5845, w6446): the request it was handed to, which works on the PR. */
   holder?: string;
   /** time: when it clears. lock: when to look again at the latest. */
   until?: string;
@@ -3155,8 +3406,30 @@ export interface WorkFfboxDev {
  * itself (nightly-run, w864; docs/intake.md, "The nightly run"), or a red master batch the game repo's CI found after
  * merges (master-batch, w1180; docs/intake.md, "Master batch reds").
  */
-export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch';
-export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch'];
+export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route';
+export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route'];
+
+/** w5914: one worker whose shell approval card waits on a route request (WorkItem.route). */
+export interface RouteWaiter {
+  session: string;
+  requestId: string;
+  command: string;
+  reason?: string;
+  /** The worker's open requests when it asked. */
+  works: string[];
+  at: string;
+}
+
+/** w5914: the route request's own record (WorkItem.route). */
+export interface WorkRoute {
+  key: string;
+  triage: 'go' | 'approval';
+  waiters: RouteWaiter[];
+  doneSha?: string;
+  landed?: string;
+  line?: string;
+  told?: string[];
+}
 
 export interface WorkSource {
   kind: WorkSourceKind;
@@ -3214,8 +3487,9 @@ export interface WorkSource {
    * `sha` of PR `pr`), `no-results` (nothing ran at the tip: a compile error or a crash) or `unbisected` (failing tests no
    * merge in the window explains). Not `pr` or `branch` above: those would make the merge watch close it when the culprit's PR merged.
    * `gate-miss` (w4928, server/gateTuning.ts): the daily merge-gate tuning's tests to pull into the gate; run `gate-tuning`, tip the day.
+   * `branch` (w6457): the branch whose batch went red when it is not master (pre-1.0); absent is master.
    */
-  masterBatch?: { run: string; tip: string; kind: 'culprit' | 'no-results' | 'unbisected' | 'hung' | 'gate-miss'; sha?: string; pr?: number };
+  masterBatch?: { run: string; tip: string; kind: 'culprit' | 'no-results' | 'unbisected' | 'hung' | 'gate-miss'; sha?: string; pr?: number; branch?: string };
 }
 
 /** An intake request's plain-words summary (w3602, shared/intakeDigest.ts): whose words, and each part found in them. */
@@ -3498,6 +3772,29 @@ export interface AppState {
   /** The running server's version; absent from a server older than 0.1.0. */
   app?: AppVersion;
   sessions: SessionInfo[];
+  /**
+   * w5907: the sessions as of this state, `<boot>.<rev>` (server/pageState.ts SessionRevs). A page that reconnects sends
+   * it back (`have` on /ws) and gets only the sessions changed since. Absent from older servers.
+   */
+  sessionsRev?: string;
+  /**
+   * Set when `sessions` holds only those changed since the page's `have` rev: `ids` are all the sessions the page keeps
+   * (it drops the others and asks for any it lacks). Absent: `sessions` is the whole list.
+   */
+  sessionsDelta?: { since: number; ids: string[] };
+  /**
+   * w6336 (shared/pageParts.ts): the whole parts a reconnecting page said it holds unchanged, left out of this state; the
+   * page keeps its own. Absent: every part is here.
+   */
+  partsKept?: ('reports' | 'machines' | 'delegations' | 'accounts' | 'standingAgents')[];
+  /**
+   * w6336: set when `work` holds only the requests changed since the page's copy; `ids` are all of them, in order.
+   * w7720: `order` in place of `ids` when they are the page's own in shared/pageParts.ts pageOrder, whose order hash
+   * this is (only to a page that sent `workb`).
+   */
+  workDelta?: { ids?: string[]; order?: string };
+  /** How many finished sessions older than the page's window the server left out (a view asks for one by id). */
+  olderSessions?: number;
   standingAgents: StandingAgent[];
   delegations: DelegationRequest[];
   machines: Machine[];
@@ -3529,7 +3826,7 @@ export interface AppState {
   /** The computers with an agent slot for work that needs no editor (w1098); the same RoomNow as `room` (server/placement.ts). */
   agentRoom?: string[];
   /** Computers with room that a placement hold keeps work off, with who and why (w1089); a Queued request says so. */
-  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[] }[];
+  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[]; except?: string[] }[];
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */
@@ -3544,7 +3841,7 @@ export interface AppState {
   intake?: IntakeSummary;
   /** The ledger cleanup (docs/orchestrators.md, "Ledger cleanup"): its switches and its last run. */
   ledger?: LedgerCleanupState;
-  config: { defaultModel: string; models: string[]; defaultBase: string; attachments: AttachmentSettings; live?: { enabled: boolean }; project?: ProjectView };
+  config: { defaultModel: string; models: string[]; defaultBase: string; attachments: AttachmentSettings; live?: { enabled: boolean }; project?: ProjectView; quietChat?: boolean };
   settings: AppSettings;
   /** The people the Settings pool menu offers (w1717); absent from a server older than the field. */
   poolPeople?: PoolPerson[];

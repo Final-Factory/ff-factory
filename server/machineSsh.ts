@@ -117,3 +117,92 @@ export async function tailnetAddress(run: (cmd: string, args: string[], o: { tim
   const ip = r?.code === 0 ? r.stdout.trim().split(/\s+/)[0] : undefined;
   return ip && /^100\.(\d{1,3}\.){2}\d{1,3}$/.test(ip) ? ip : undefined;
 }
+
+/** The portal's own tailnet addresses, IPv4 and IPv6 (`tailscale ip`): every address its ssh may come from. */
+export async function tailnetAddresses(run: (cmd: string, args: string[], o: { timeoutMs: number }) => Promise<{ code: number | null; stdout: string }>): Promise<string[]> {
+  const r = await run('tailscale', ['ip'], { timeoutMs: 5000 }).catch(() => undefined);
+  if (r?.code !== 0) return [];
+  return r.stdout
+    .split(/\s+/)
+    .filter((a) => /^100\.(\d{1,3}\.){2}\d{1,3}$/.test(a) || /^fd7a:115c:a1e0:[0-9a-f:]+$/i.test(a));
+}
+
+/**
+ * w7722: the portal's ssh setting (app config `portalSsh`): which machines' ssh it never uses, so their audit says the key
+ * would be removed there. Unset: FFBox only, the portal VM's own host, which the VM's firewall keeps it from reaching
+ * (docs/portal-on-ffbox-host.md, "the VM cannot reach its host"). w7957: `machines` sets a machine's mode, "warn" (the
+ * default: the installer writes the line as before w7957 and the audit only reports) or "enforce" (the installer and
+ * updater write the strict line, every tailnet address the portal has, remove duplicates, the dead user-file line on a
+ * Windows administrator, and the key itself where the machine is unused). lothsahn's lockout rule: one machine at a
+ * time, LothDesktop first, each with his go; `{"machines":{"<id>":"warn"}}` is the way back.
+ */
+export type PortalSshMode = 'warn' | 'enforce';
+export interface PortalSshConfig {
+  unused?: string[];
+  machines?: Record<string, PortalSshMode>;
+}
+export const DEFAULT_PORTAL_SSH_UNUSED = ['ffbox'];
+
+/** Whether `v` is a valid portalSsh setting; a string is the reason it is not. */
+export function portalSshConfigError(v: unknown): string | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'portalSsh must be an object: { "unused": ["<machine id>", ...], "machines": { "<machine id>": "warn" | "enforce" } }';
+  const keys = Object.keys(v);
+  const bad = keys.find((k) => k !== 'unused' && k !== 'machines');
+  if (bad) return `portalSsh has no setting "${bad}" (only "unused" and "machines")`;
+  const u = (v as PortalSshConfig).unused;
+  if (u !== undefined && (!Array.isArray(u) || u.some((x) => typeof x !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(x)))) return 'portalSsh.unused must be a list of machine ids';
+  const m = (v as PortalSshConfig).machines as unknown;
+  if (m !== undefined) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return 'portalSsh.machines must be an object: { "<machine id>": "warn" | "enforce" }';
+    for (const [id, mode] of Object.entries(m)) {
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) return `portalSsh.machines: "${id.slice(0, 64)}" is not a machine id`;
+      if (mode !== 'warn' && mode !== 'enforce') return `portalSsh.machines.${id}: "${String(mode).slice(0, 20)}" is not warn or enforce`;
+    }
+  }
+  return undefined;
+}
+
+/** Whether the portal never uses machine `id`'s ssh: listed unused, or it joined without ssh (w4674 noSsh). */
+export function portalSshUnused(c: PortalSshConfig | undefined, id: string, noSsh?: boolean): boolean {
+  const list = (c?.unused ?? DEFAULT_PORTAL_SSH_UNUSED).map((x) => x.toLowerCase());
+  return !!noSsh || list.includes(id.toLowerCase());
+}
+
+/** w7957: machine `id`'s mode; warn unless the setting names it enforce (ids match in any case). */
+export function portalSshMode(c: PortalSshConfig | undefined, id: string): PortalSshMode {
+  const hit = Object.entries(c?.machines ?? {}).find(([k]) => k.toLowerCase() === id.toLowerCase());
+  return hit?.[1] === 'enforce' ? 'enforce' : 'warn';
+}
+
+/**
+ * w7957: the portal's tailnet addresses now, or the last good ones when `tailscale ip` cannot say (a failed read must
+ * never drop from=: the brief's "keep the last good address"). Kept in `<dataDir>/portal-ssh-addrs.json`; empty only
+ * when the portal has never read them.
+ */
+export async function portalAddresses(read: () => Promise<string[]>, file: string): Promise<string[]> {
+  const now = await read().catch(() => [] as string[]);
+  let last: string[] = [];
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8')) as { addrs?: unknown };
+    if (Array.isArray(j.addrs)) last = j.addrs.filter((a): a is string => typeof a === 'string');
+  } catch {
+    // none yet
+  }
+  if (!now.length) return last;
+  if (now.join(',') !== last.join(',')) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(`${file}.tmp`, `${JSON.stringify({ addrs: now, at: new Date().toISOString() })}\n`);
+      fs.renameSync(`${file}.tmp`, file);
+    } catch {
+      // the answer still holds now's addresses
+    }
+  }
+  return now;
+}
+
+/** The ToDaemon portal_ssh message for a machine: the key's base64 (public), the addresses, warn mode, unused. */
+export function portalSshMessage(publicKey: string | undefined, addrs: string[], unused: boolean, mode: PortalSshMode = 'warn'): { type: 'portal_ssh'; blob?: string; addrs: string[]; mode: PortalSshMode; unused?: boolean } {
+  const blob = publicKey?.trim().split(/\s+/)[1];
+  return { type: 'portal_ssh', ...(blob ? { blob } : {}), addrs, mode, ...(unused ? { unused: true } : {}) };
+}

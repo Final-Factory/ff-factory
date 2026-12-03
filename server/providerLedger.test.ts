@@ -1,11 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
 import { SessionManager, setQueryForTesting } from './sessions.ts';
 import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
@@ -44,7 +43,7 @@ async function until(what: string, cond: () => boolean, ms = 5000) {
 }
 
 async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-ledger-'));
+  const dir = tmpDir('ffsb-ledger-');
   const token = mintProviderToken();
   const cfg = {
     dataDir: dir,
@@ -95,10 +94,12 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     server.close();
     intake.close();
     o.close();
+    // w5915: Agents' timers too, before the folder goes (a release pass wrote into a removed transcript on BEAST, ENOENT).
+    agents.close();
     sessions.stopAll();
     await new Promise((r) => setTimeout(r, 60));
     store.flush();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    removeTmp(dir);
   });
   const dispatcher = () => sessions.get(agents.dispatcherId);
   const call = async (info: SessionInfo, name: string, args: Record<string, unknown>) => {
@@ -129,7 +130,7 @@ test('ledger check both ways: handshake, exact thread keys, what to watch, and t
   const c = connect();
   const welcome = (await c.hello({ protocol: 2, accepts: ['board', 'filed'] })) as unknown as { protocol: number; accepts: string[] };
   assert.equal(welcome.protocol, 2);
-  assert.deepEqual(welcome.accepts, ['board_check', 'board_summary', 'request', 'accepted', 'refused', 'result', 'metrics', 'dev_request', 'dev_chunk', 'dev_message', 'dev_received', 'updater', 'report_chunk', 'report_end']);
+  assert.deepEqual(welcome.accepts, ['board_check', 'board_summary', 'request', 'accepted', 'refused', 'result', 'metrics', 'dev_request', 'dev_chunk', 'dev_message', 'dev_received', 'updater', 'report_chunk', 'report_end', 'outside_watch_status']);
 
   // A check by the exact key: in flight, but nobody is on a branch yet, so nothing to watch.
   c.send({ type: 'board_check', ref: 'conv-9', keys: [`discord:${THREAD_A}`], conversation: '9' });

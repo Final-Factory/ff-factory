@@ -165,6 +165,17 @@ export const agentStateText = (s: AgentFacts, time?: (iso: string, now: number) 
   return a.waitsOn ? `${a.label}: ${a.waitsOn}` : a.resumes ? `${a.label} (resumes at ${a.resumes}${released})` : a.held ? `${a.label} (${a.held}; its sandbox is kept for it until ${a.heldUntil})` : a.released ? `${a.label} (its sandbox is released: ${a.released})` : a.label;
 };
 
+/**
+ * The ledger's "comes back by itself" (w475, w643): alive between turns with its own work going (a background task, a
+ * ticket it holds, a check-in ahead; not a queued message), or stopped until its check-in. Its view when so, else
+ * undefined. The ledger's Working ("f31fffee between turns: Wait for an ffu slot in the background", shared/workState.ts)
+ * and the blocker watch's dead-wait flag (server/blockerWatch.ts flagDeadWaits, w7861) both read it.
+ */
+export function comesBackByItself(s: AgentFacts, now?: number): AgentStateView | undefined {
+  const a = agentState(s, undefined, now);
+  return (a.state === 'between_turns' && a.kind !== 'queued') || a.resumes?.startsWith('check-in') ? a : undefined;
+}
+
 /** Whether the agent is alive between turns with something real pending (w475's Waiting). */
 export const isBetweenTurns = (s: AgentFacts, now?: number) => agentState(s, undefined, now).state === 'between_turns';
 
@@ -172,7 +183,24 @@ export const isBetweenTurns = (s: AgentFacts, now?: number) => agentState(s, und
  * Whether the agent will come back to its sandbox, so the sandbox is not free: between turns, or stopped with a check-in
  * ahead or a message queued for it (it resumes there).
  */
-export const holdsItsPlace = (s: AgentFacts, now?: number) => {
+export const holdsItsPlace = (s: AgentFacts, now: number = Date.now()): boolean => {
+  // w6428: agentState's own branches, without building its view (its time strings): placement asks this of every session
+  // placed in a sandbox, 13,000 on the live portal, several times per page build. agentStatePlaces is the reference.
+  if (s.hostFailure || s.status === 'waiting_permission') return false;
+  const live = s.status === 'running' || s.status === 'starting' || s.status === 'idle';
+  if (s.queueWait && live) return s.status === 'idle';
+  if (s.status === 'running' || s.status === 'starting' || s.status === 'error') return false;
+  const wakeAhead = !!s.wakeAt && Date.parse(s.wakeAt) > now - OVERDUE_MS;
+  if (s.status === 'stopped') {
+    if (wakeAhead || s.queuedSend) return true;
+    const heldAt = s.heldSince ? Date.parse(s.heldSince) : NaN;
+    return !!heldAt && now - heldAt < HOLD_PLACE_MS;
+  }
+  return Math.max(s.backgroundJobs?.length ?? 0, s.backgroundTasks ?? 0) > 0 || (!!s.benchHold && live) || !!s.queuedSend || wakeAhead;
+};
+
+/** holdsItsPlace as agentState's view says it (w6428: the reference its fast path is tested against). */
+export const agentStatePlaces = (s: AgentFacts, now?: number) => {
   const a = agentState(s, undefined, now);
   return a.state === 'between_turns' || !!a.resumes || !!a.held;
 };

@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { gitSpawnSync } from '../server/safeGit.ts';
+import { gitOffThread } from '../server/safeGit.ts';
+import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
 
 type PlatformPath = typeof path.posix;
 
@@ -98,11 +99,13 @@ export const STALE_EVIDENCE = /this pr_evidence\.py is ff-agents (\S+), but (\S+
  * every gated merge on a machine (w4873, 1.34.382 against 1.34.383). Answers what went wrong, or undefined when it worked.
  * 2.9 to 3.3 s on LothDesktop (measured, 2026-11-20).
  */
-export function updateLocalPlugin(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
-  const opts = { encoding: 'utf8', windowsHide: true, timeout: 5 * 60_000, env } as const;
+export function updateLocalPlugin(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, claude?: string, spawn = spawnSync): string | undefined {
+  // w7004 step 7: the pinned claude (the Agent SDK's binary, baseline.ts pinnedClaude) when it is there, with its own updater
+  // off, as the daemon's agents run it; the PATH's claude only when it is not.
+  const opts = { encoding: 'utf8', windowsHide: true, timeout: 5 * 60_000, env: { ...env, DISABLE_AUTOUPDATER: '1' } } as const;
   for (const args of [['plugin', 'marketplace', 'update', 'final-factory-agents'], ['plugin', 'update', 'ff-agents@final-factory-agents']]) {
-    // claude is an npm shim (claude.cmd) on Windows, which spawnSync runs only through a shell; the words are fixed.
-    const r = platform === 'win32' ? spawnSync(`claude ${args.join(' ')}`, { ...opts, shell: true }) : spawnSync('claude', args, opts);
+    // The PATH's claude is an npm shim (claude.cmd) on Windows, which spawnSync runs only through a shell; the words are fixed.
+    const r = claude ? spawn(claude, args, opts) : platform === 'win32' ? spawn(`claude ${args.join(' ')}`, { ...opts, shell: true }) : spawn('claude', args, opts);
     if (r.status !== 0) return `claude ${args.join(' ')}: ${(r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).replace(/\s+/g, ' ').trim().slice(0, 300)}`;
   }
   return undefined;
@@ -137,7 +140,7 @@ const REFRESHED = 'ff-refreshed';
 
 export interface TrustedRefreshDeps {
   /** git, run synchronously: the guard answers a tool call synchronously (server/guard.ts). */
-  git?: (args: string[]) => { code: number; stderr: string };
+  git?: (args: string[]) => { code: number; stderr: string } | Promise<{ code: number; stderr: string }>;
   now?: () => number;
   /** The host's environment for git: never the worker's PATH or git settings. */
   env?: NodeJS.ProcessEnv;
@@ -149,12 +152,13 @@ export interface TrustedRefreshDeps {
  * clone goes to a folder of its own and is renamed into place, so two agent hosts never see half a clone. Answers what
  * failed, or undefined; a failed fetch leaves the copy it had.
  */
-export function refreshTrustedCheckout(co: string, d: TrustedRefreshDeps = {}, opts: { maxAgeMs?: number; force?: boolean } = {}): string | undefined {
+export async function refreshTrustedCheckout(co: string, d: TrustedRefreshDeps = {}, opts: { maxAgeMs?: number; force?: boolean } = {}): Promise<string | undefined> {
   const now = d.now ?? Date.now;
   const env: NodeJS.ProcessEnv = { ...(d.env ?? process.env), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
-  const git = d.git ?? ((args: string[]) => {
-    const r = gitSpawnSync([...ANON_GIT, ...args], { encoding: 'utf8', timeout: 2 * 60_000, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    return { code: r.status ?? 1, stderr: String(r.stderr || r.error?.message || '') };
+  // w6237: the guard refreshes this inside the portal: its clone and fetch run on the probe thread, never on the loop.
+  const git = d.git ?? (async (args: string[]) => {
+    const r = await gitOffThread([...ANON_GIT, ...args], { env, timeoutMs: 2 * 60_000 });
+    return { code: r.code < 0 ? 1 : r.code, stderr: r.stderr };
   });
   const said = (r: { code: number; stderr: string }) => r.stderr.replace(/\s+/g, ' ').trim().slice(0, 200) || `exit ${r.code}`;
   const marker = path.join(co, '.git', REFRESHED);
@@ -162,7 +166,7 @@ export function refreshTrustedCheckout(co: string, d: TrustedRefreshDeps = {}, o
     if (!fs.existsSync(path.join(co, '.git'))) {
       fs.mkdirSync(path.dirname(co), { recursive: true });
       const tmp = `${co}.clone-${process.pid}-${now()}`;
-      const r = git(['clone', '--quiet', '--depth', '1', '--branch', AGENTS_BRANCH, AGENTS_REPO, tmp]);
+      const r = await git(['clone', '--quiet', '--depth', '1', '--branch', AGENTS_BRANCH, AGENTS_REPO, tmp]);
       if (r.code !== 0) {
         fs.rmSync(tmp, { recursive: true, force: true });
         return `git clone ${AGENTS_REPO}: ${said(r)}`;
@@ -180,9 +184,9 @@ export function refreshTrustedCheckout(co: string, d: TrustedRefreshDeps = {}, o
     let age = Infinity;
     try { age = now() - fs.statSync(marker).mtimeMs; } catch { /* never refreshed */ }
     if (!opts.force && age < (opts.maxAgeMs ?? TRUSTED_MAX_AGE_MS)) return undefined;
-    const f = git(['-C', co, 'fetch', '--quiet', '--depth', '1', 'origin', AGENTS_BRANCH]);
+    const f = await git(['-C', co, 'fetch', '--quiet', '--depth', '1', 'origin', AGENTS_BRANCH]);
     if (f.code !== 0) return `git fetch in ${co}: ${said(f)}`;
-    const r = git(['-C', co, 'reset', '--quiet', '--hard', 'FETCH_HEAD']);
+    const r = await git(['-C', co, 'reset', '--quiet', '--hard', 'FETCH_HEAD']);
     if (r.code !== 0) return `git reset in ${co}: ${said(r)}`;
     fs.writeFileSync(marker, '');
     return undefined;
@@ -200,26 +204,61 @@ function within(p: string, dir: string, P: PlatformPath): boolean {
 
 /**
  * w5542: a PATH with no folder a worker can write: every entry inside the worker root is dropped except the daemon's
- * folder (`<root>/unity-slots/bin` comes first in a worker's PATH and is writable, so a planted `python3` or `gh` there
- * would run at the host's level), and so is every relative or empty entry (the working directory).
+ * folder (the shims folder comes first in a worker's PATH: `<root>/tools-medium/shims` on macOS and Linux with the path
+ * fence on (w5899), `<root>/tools-medium/shims` on Windows too (Medium; `<root>/tools/shims` from w5838 to w6101); with the path fence warn or off, or for an agent
+ * started before the move, `<root>/unity-slots/bin`, which workers can write, so a planted `python3` or `gh` there would
+ * run at the host's level), and so is every relative or empty entry (the working directory).
  */
 export function trustedPathValue(value: string | undefined, root: string | undefined, appDir: string, P: PlatformPath = path): string {
   const delim = P === path.win32 ? ';' : ':';
   return (value ?? '').split(delim).filter((e) => e && P.isAbsolute(e) && (!root || !within(e, root, P) || within(e, appDir, P))).join(delim);
 }
 
+/** A file's existence as resolveTrusted checks it: a plain file Node can stat (a Store alias cannot: EACCES, measured). */
+const isFileOnDisk = (p: string): boolean => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/** Whether `p` is there at all, a link included (a Microsoft Store app execution alias reads as a symlink to lstat). */
+const isThere = (p: string): boolean => {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * w6899: a folder of Microsoft Store app execution aliases (`%LOCALAPPDATA%\Microsoft\WindowsApps`, any account's). Its
+ * python.exe is not a Python but a reparse point that opens the Store: Node's statSync gives EACCES on it, a Low process
+ * cannot start it, and at Medium it prints "Python was not found" unless the Store's Python is installed. LothLaptop's
+ * daemon had nothing else, and refused every `unity-slot run`.
+ */
+export const isStoreAliasDir = (dir: string): boolean => /(^|[\\/])Microsoft[\\/]WindowsApps[\\/]*$/i.test(dir);
+
 /**
  * The program a bare name runs from a trusted PATH, as an absolute path (w5542). On Windows libuv looks in the working
  * directory before PATH (src/win/process.c search_path), and the guard's working directory is the worker's sandbox, so
- * the gate never spawns a bare name there. Undefined when there is none.
+ * the gate never spawns a bare name there. Undefined when there is none. On Windows a folder of Store app execution
+ * aliases never answers (w6899): each alias found there is put in `skipped`, so the caller can say why there was none.
  */
-export function resolveTrusted(name: string, pathValue: string, P: PlatformPath = path, exists: (p: string) => boolean = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }, pathext = '.COM;.EXE;.BAT;.CMD'): string | undefined {
+export function resolveTrusted(name: string, pathValue: string, P: PlatformPath = path, exists: (p: string) => boolean = isFileOnDisk, pathext = '.COM;.EXE;.BAT;.CMD', skipped?: string[], there: (p: string) => boolean = isThere): string | undefined {
   if (P.isAbsolute(name)) return exists(name) ? name : undefined;
   const win = P === path.win32;
   const exts = win && !/\.\w+$/.test(name) ? pathext.split(';').filter(Boolean) : [''];
   for (const dir of pathValue.split(win ? ';' : ':').filter(Boolean)) {
+    const alias = win && isStoreAliasDir(dir);
     for (const ext of exts) {
       const p = P.join(dir, name + ext.toLowerCase());
+      if (alias) {
+        if (skipped && (exists(p) || there(p)) && !skipped.includes(p)) skipped.push(p);
+        continue;
+      }
       if (exists(p)) return p;
     }
   }
@@ -230,10 +269,12 @@ export function resolveTrusted(name: string, pathValue: string, P: PlatformPath 
  * w5542/w5572: a python and an environment for a script the host runs at its own level: no PYTHON* setting but UTF8 and
  * IOENCODING (a PYTHONPATH or pycache prefix could name a worker's folder), a PATH with no worker-writable folder, and the
  * python resolved on it to an absolute path (FF_PYTHON refused inside the worker root). Run it with `-s`.
+ * w6899: on Windows, with no FF_PYTHON, the daemon's own pinned Python (`<daemon folder>\python-<version>`, put there by
+ * the installer and every update, server/daemonPython.ts) comes first; a machine without it yet goes on to the PATH.
  */
 export function trustedPython(o: {
   workerEnv: NodeJS.ProcessEnv; host?: NodeJS.ProcessEnv; root: string | undefined; appDir: string;
-  platform?: NodeJS.Platform; P?: PlatformPath; exists?: (p: string) => boolean;
+  platform?: NodeJS.Platform; P?: PlatformPath; exists?: (p: string) => boolean; there?: (p: string) => boolean;
 }): { python: string; env: NodeJS.ProcessEnv } | { error: string } {
   const platform = o.platform ?? process.platform;
   const P = o.P ?? (platform === 'win32' ? path.win32 : path.posix);
@@ -244,8 +285,19 @@ export function trustedPython(o: {
   env[pathKey] = trustedPathValue(env[pathKey] ?? host.PATH, o.root, o.appDir, P);
   const want = evidencePython(host, platform);
   if (P.isAbsolute(want) && o.root && within(want, o.root, P) && !within(want, o.appDir, P)) return { error: `FF_PYTHON ${want} is in a folder workers can write` };
-  const python = resolveTrusted(want, env[pathKey]!, P, o.exists, env.PATHEXT ?? host.PATHEXT);
-  if (!python) return { error: `no ${want} on a trusted PATH` };
+  const exists = o.exists ?? isFileOnDisk;
+  if (!host.FF_PYTHON) {
+    // w6899 (Windows), w6923 (Mac and Linux: tools.sh places python-build-standalone's build there).
+    const own = daemonOwnPythonPath(o.appDir, platform, P.join);
+    if (exists(own)) return { python: own, env };
+  }
+  const skipped: string[] = [];
+  const python = resolveTrusted(want, env[pathKey]!, P, exists, env.PATHEXT ?? host.PATHEXT, skipped, o.there);
+  if (!python) {
+    const alias = skipped.length ? ` (skipped ${skipped.join(', ')}: a Microsoft Store app execution alias, not a Python)` : '';
+    const own = !host.FF_PYTHON ? `; the daemon's own ${daemonOwnPythonPath(o.appDir, platform, P.join)} is not there yet, which the next machine update puts there` : '';
+    return { error: `no ${want} on a trusted PATH${alias}${own}` };
+  }
   return { python, env };
 }
 
@@ -396,7 +448,10 @@ export async function fetchHudData(repo: string, pr: number | string, run: GitRu
     const r = await run('gh', ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${repo}/contents/${HUD_DATA_DIR}/${f}?ref=${encodeURIComponent(base)}`], opts);
     if (r.code !== 0 || !r.stdout.trim()) {
       // Only the pins are needed (pr_evidence.py pins()); a missing clusters file leaves the script to say so if it reads it.
-      if (f === 'hud-pins.json') return { error: `${HUD_DATA_DIR}/${f} cannot be read from ${repo} at ${base}: ${said(r)}` };
+      if (f === 'hud-pins.json') {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); // w6476: no folder left when the pins cannot be read
+        return { error: `${HUD_DATA_DIR}/${f} cannot be read from ${repo} at ${base}: ${said(r)}` };
+      }
       continue;
     }
     fs.writeFileSync(path.join(dir, f), r.stdout);
@@ -404,9 +459,19 @@ export async function fetchHudData(repo: string, pr: number | string, run: GitRu
   return { dir };
 }
 
-/** w5542: gh on the agent host's PATH with every folder workers can write left out (<root>/unity-slots/bin comes first there). */
+/** w5542: gh on the agent host's PATH with every folder workers can write left out (the shims folder comes first there: `<root>/tools-medium/shims` on Windows, w6101 (`<root>/tools/shims` from w5838), and on macOS and Linux, w5899, or `<root>/unity-slots/bin` with the path fence warn or off). */
 export function trustedGh(root: string | undefined = process.env.FF_WORKER_ROOT, appDir: string = trustedAppDir()): string {
-  return resolveTrusted('gh', trustedPathValue(process.env.PATH ?? process.env.Path, root, appDir)) ?? 'gh';
+  return daemonGh ?? resolveTrusted('gh', trustedPathValue(process.env.PATH ?? process.env.Path, root, appDir)) ?? 'gh';
+}
+
+let daemonGh: string | undefined;
+/**
+ * w7004 step 4: the pinned gh the daemon decided on at its start (machine/daemon.ts pinnedGhDecision), trustedGh's answer
+ * in the daemon's own process from then on. Set in code only, never from the environment (a worker sets its own), so the
+ * guard and the portal, which never call this, keep PATH's.
+ */
+export function useDaemonGh(gh: string | undefined): void {
+  daemonGh = gh;
 }
 
 /** w5542: git the same way, for the guard's reads of a worker's repository. */
@@ -418,3 +483,77 @@ export function trustedGit(): string {
 // `remote -v` and `log` run no hooks, no pager (stdout is a pipe) and no external diff (--no-ext-diff); a repo's fsmonitor and a
 // signature check (gpg.program) are the programs left, both off here.
 export const TRUSTED_GIT = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false'];
+
+/** Whether `p` is a file this user may run (POSIX). */
+function runnable(p: string): boolean {
+  try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * w5836: a `python` in the agents' bin folder (first on a worker's PATH) on a macOS or Linux machine that has python3 and no
+ * python (biscuit: Ubuntu ships only python3), so the documented `python "$FF_SKILLS/evidence-gate/pr_evidence.py"` and
+ * every other `python …` command run there. It runs that python3 by its full path. Removed again once the machine has a
+ * python of its own; Windows has none (its python is `python`). Answers what it did. Nothing trusts it: the merge gate
+ * resolves its own python3 outside this worker-writable folder (trustedPython). w7004 step 6e: whether a shim is wanted is
+ * decided from the computer's PATH alone, never from the agents' pinned python (pinnedDir): the shim it writes runs the
+ * pinned python3 (else its python) when there is one, the computer's python3 otherwise. So a write after the pinned python
+ * is placed (the retry of a failed start-time write) points the shim at it and never removes it: agents started before
+ * have the shim but not the pinned folder on their PATH.
+ */
+export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable, pinnedDir?: string): 'written' | 'removed' | 'none' {
+  if (platform === 'win32') return 'none';
+  const shim = path.join(bin, 'python');
+  const dirs = pathVar.split(':').filter((d) => d && path.resolve(d) !== path.resolve(bin));
+  const find = (name: string) => dirs.map((d) => path.posix.join(d, name)).find((p) => canRun(p));
+  const mine = fs.existsSync(shim) && fs.readFileSync(shim, 'utf8').includes('# FF Factory: python (w5836)');
+  const python3 = find('python3');
+  if (find('python') || !python3) {
+    if (!mine) return 'none';
+    fs.rmSync(shim, { force: true });
+    return 'removed';
+  }
+  if (fs.existsSync(shim) && !mine) return 'none';
+  const pinned = pinnedDir ? ['python3', 'python'].map((n) => path.posix.join(pinnedDir, n)).find((p) => canRun(p)) : undefined;
+  writePythonShim(bin, pinned ?? python3);
+  return 'written';
+}
+
+function writePythonShim(bin: string, exe: string): void {
+  const shim = path.join(bin, 'python');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(`${shim}.tmp`, `#!/bin/sh\n# FF Factory: python (w5836): this machine has only python3. Written by the machine daemon; it runs the agents' pinned python once placed (w7004).\nexec "${exe.replace(/(["$`\\])/g, '\\$1')}" "$@"\n`);
+  fs.chmodSync(`${shim}.tmp`, 0o755);
+  fs.renameSync(`${shim}.tmp`, shim);
+}
+
+/**
+ * w7004 step 6d: when the agents' pinned python turns up after the daemon wrote its shims, point our python shim in bin
+ * at it (its python3, else its python). Never removed here, even when the pinned folder has a python of its own: agents
+ * started before the late hit have the shim but not the pinned folder on their PATH, and on a python3-only machine
+ * removing it would leave them no python. A shim that is not ours, or none, is left as it is.
+ */
+export function repointPythonShim(bin: string, dir: string, platform: NodeJS.Platform = process.platform, canRun = runnable): 'written' | 'none' {
+  if (platform === 'win32') return 'none';
+  const shim = path.join(bin, 'python');
+  if (!fs.existsSync(shim) || !fs.readFileSync(shim, 'utf8').includes('# FF Factory: python (w5836)')) return 'none';
+  const exe = ['python3', 'python'].map((n) => path.posix.join(dir, n)).find((p) => canRun(p));
+  if (!exe) return 'none';
+  writePythonShim(bin, exe);
+  return 'written';
+}
+
+/** w7004 step 6d: repointPythonShim in each folder; one that throws is logged and the folders after it are still done. */
+export function repointPythonShims(bins: Iterable<string>, dir: string, log: (line: string) => void, repoint: (bin: string, dir: string) => unknown = repointPythonShim): void {
+  for (const bin of bins) {
+    try {
+      repoint(bin, dir);
+    } catch (e) {
+      log(`python: the python shim in ${bin} is not pointed at the pinned python (${(e as Error).message}); the next start writes it`);
+    }
+  }
+}

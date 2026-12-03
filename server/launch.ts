@@ -1,4 +1,6 @@
-import { agentClaudeEnv, withoutLoginPaths } from './claudeHome.ts';
+import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, ensureSshRefuse, sshRefusePathEnv, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
+import { ISOLATION_VAR, type WorkerHome, ensureWorkerHome, isolationEnv, isolationParts } from './workerIsolation.ts';
+import { LEGACY_VAR, MEDIUM_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
@@ -45,6 +47,7 @@ export const TEST_HISTORY_ARGS = {
   limit: z.number().int().min(1).max(200).optional().describe('At most this many rows; default 20 (sql: 200).'),
   sources: z.array(z.enum(TEST_HISTORY_SOURCES)).max(5).optional().describe('Only runs of these sources; default all.'),
   test: z.string().max(300).optional().describe("A part of the test's full name (query test needs it)."),
+  repo: z.string().max(140).optional().describe('w7904: only this repository\'s tests: "ffu" (Final-Factory/ffu, the Rust engine) or "FinalFactory" (the game), or owner/name; default both.'),
   byRate: z.boolean().optional().describe('false_positives: rank by fp / runs instead of count.'),
   minRuns: z.number().int().min(1).max(100000).optional().describe('false_positives with byRate: at least this many runs; default 5.'),
   performance: z.boolean().optional().describe('Include Performance-tagged tests (left out by default).'),
@@ -84,7 +87,7 @@ export const questionsShape = (bare = false) => {
     const t = z.string().min(min).max(max);
     return what ? t.describe(what) : t;
   };
-  const words = d('ONE plain question, readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).');
+  const words = d(`ONE plain question of at most ${CARD_QUESTION_CHARS} characters (its stills aside), readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).`);
   const label = d('A full-sentence answer in their voice, sent as their words; never just "Yes". Over 90 characters it is shortened and the full text goes in its description.');
   const desc = d('One line: what it means.');
   const rec = d('true on the ONE you recommend.');
@@ -161,6 +164,10 @@ export interface LaunchSpec {
     publicIdentity?: { repos: string[]; name?: string; email?: string };
     /** The machine's worker install folder (w896): the guard refuses a delete outside it. An older daemon ignores it. */
     workerRoot?: string;
+    /** w6050: "on" refuses a shell write into a system temp folder (server/tmpWriteFence.ts); "warn" or absent (an older portal) only notes it. */
+    tmpWriteFence?: 'warn' | 'on';
+    /** w5920: "on" refuses a slotless worker's cargo build of ffu outside ffu-sandboxes (server/ffuSlotBuildGuard.ts); "warn" or absent (an older portal) only notes it. */
+    ffuSlotFence?: 'warn' | 'on';
     /**
      * w936: the machine's main clone, when a request this worker serves was granted work there (mainCloneAccess): the guard
      * then judges commands naming it one by one (server/mainCloneGuard.ts). An older daemon ignores it and refuses them all.
@@ -224,7 +231,7 @@ export const CATALOG = {
     head: z.string().max(64).optional().describe('With a ci: pull request (w907): the commit you just pushed (git rev-parse HEAD). FF Factory refuses the wait when the pull request\'s head is another commit (your push did not land) or the pull request conflicts with its base (CI cannot run).'),
     disk: z.boolean().optional().describe('true when you stop because the disk of your machine is low: resumed once it is back above its warning line (w3338).'),
     deploys: z.array(z.string().max(40)).max(2).optional().describe('Deploys that must happen first (w890): "portal" for a portal deploy, or a machine id for that machine\'s daemon update. It clears when a different commit runs there; you are resumed then, in any free sandbox, for the check that comes after it.'),
-    what: z.string().min(1).max(200).describe('What you wait for, in a line ("w727 PR #1291 and w752 fix merged into master").'),
+    what: z.string().min(1).max(200).describe('What you wait for, in a line of at most 200 characters ("w727 PR #1291 and w752 fix merged into master").'),
     request: z.string().max(16).optional().describe('The request ("w750") that waits, when you serve several; default: the one you are on.'),
     merge_on_green: z.string().max(12000).optional().describe('Only when FF Factory told you your request is in the merge-on-green pilot (w2045), with one ci: pull request and head: the report you would write after the merge, whole (its DONE line, Learned: and the rest). On green CI FF Factory merges at head and files it, and you are not resumed (a draft pull request, or one whose Evidence check fails, is refused at once with the fix, w4498); on red you are resumed as usual. If GitHub refuses the merge as not mergeable (a conflict with main), FF Factory keeps it and resumes you to merge main in and push: then call blocked_on with the new head and no merge_on_green, and it is re-armed with the kept report (w3906).'),
   },
@@ -237,13 +244,19 @@ export const CATALOG = {
     timed: z.boolean().optional().describe('A leg takes timing measurements (exclusive bench tickets): no leg goes on a computer that takes no timed runs (m5).'),
     steam: z.string().max(300).optional().describe('Why the legs need Steam (a lobby, a Steam host or join): legs then go only on computers signed in to Steam, each on a different account. Default: read from what and brief. "none": they need none.'),
     menus: z.string().max(300).optional().describe('What its legs click in the game\'s menus (a menu, a dialog; a Steam pair always does): legs then go only on computers whose screen is unlocked. Default: read from what and brief. "none": they click none.'),
+    legacy_data: z.string().max(300).optional().describe('w5965: why the player its legs run predates w5297 (a pre-1.0 or 0.50 build, which never reads FF_GAME_DATA_DIR and writes the owner\'s own data folder): legs then go only on Windows computers whose sandbox agents were measured at Medium integrity (or a Mac whose fence is off; w6003), and when too few fit nothing is filed; never Linux. Default: read from what and brief (pre-1.0, 0.50.x). w6189: either way, FF Factory reads GameDataPaths.cs at commit (or the published player\'s commit); one that reads FF_GAME_DATA_DIR (game PR #4357\'s backport on pre-1.0) is no such player and its legs go anywhere, Low-integrity Windows included; give commit, since without one, or for a commit it cannot check, it stays refused. w6235: legacy_data that names another player (another sha, or a 0.50.x.y build such as a Steam one) keeps the mark, since only commit is read; so do what or brief that name one (w6451), or a build named without a number (the Steam pre-1.0 build, an installed or published copy; w6458). "none": it does not.'),
     split: z.string().max(300).optional().describe('w4468: why its peers are spread over its computers, leg 1 the host and the others its clients (a pair lab such as lab.pair-m5-beast.json, the pair relay): its host leg starts no client, so a Mac may host it. Default: read from its words. "none" clears it on an open run.'),
     request: z.string().max(16).optional().describe('The request ("w665") it is for, when you serve several; default: the one you are on.'),
     retry: z.boolean().optional().describe('w2041: your open pair run is running but cannot deliver (a leg is stuck): cancel it and file a fresh one. A run one of whose legs already reported, or whose computer is offline, is retried without it.'),
     avoid: z.array(z.string().max(40)).max(6).optional().describe('w2041: computers (ids such as lothlaptop) no leg may go on, where you saw a leg fail for a machine reason (Tailscale stuck, offline, a broken player).'),
+    avoid_why: z.string().max(200).optional().describe('w6687: why each computer in avoid is kept out, citing what FF Factory can check: a live crash hold (its request), a machine hold or pause, a config placement rule, a capability (a Mac client, no players), a person\'s own words, or a leg you saw fail there. A hold a brief only mentions is no reason: check it live first.'),
     pr: z.string().max(200).optional().describe('w2057: the pull request the legs check ("#2340", "Final-Factory/FinalFactory#2340" or its link). Default: the one what or brief names, else the one open pull request of your request. An open pair run of it is joined, not run twice.'),
     player: z.string().max(20).optional().describe("w4613: the attachment id publish_attachment answered for your built player of the head commit (publish_attachment player: <commit>). A leg on a computer of the same OS that lacks it fetches it into its own player cache instead of building (a Windows build took 229 s; its pack is about 750 MB); a leg on another OS builds as before. Without commit, the player's commit is the run's."),
-    commit: z.string().max(40).optional().describe('w2057: the head commit the legs run (git rev-parse HEAD). A pair run of the same pull request that finished on it answers with its result, and nothing is filed. w4601: a leg goes first on a computer whose player cache already holds a player of it, and is told its path, so pass it whenever you know it. w4925: a run whose commit CI fails to compile (error CS) ends with those errors before any leg builds or runs a player.'),
+    commit: z.string().max(40).optional().describe('w2057: the head commit the legs run (git rev-parse HEAD). A pair run of the same pull request that finished on it answers with its result, and nothing is filed. w4601: a leg goes first on a computer whose player cache already holds a player of it, and is told its path, so pass it whenever you know it. w4925: a run whose commit CI fails to compile (error CS) ends with those errors before any leg builds or runs a player. w6206: a sha the game repo does not have is refused, naming the real commit it looks like.'),
+  },
+  /** w5929: a clean-up worker asks its own machine's daemon for one clean-up pass now (Agents.workerCleanup). */
+  machine_cleanup: {
+    dry_run: z.boolean().optional().describe('List what the pass would remove and what it would keep, removing nothing.'),
   },
   /** w2969 (docs/orchestrators.md, "Follow-up requests"): briefs a worker wrote for new requests, which only an orchestrator can file. */
   hand_up_requests: {
@@ -279,8 +292,8 @@ export const CATALOG = {
   waiting_on_person: {
     who: z.string().min(1).max(120).describe('Whose action it waits on: a name ("Ben"), several separated by commas, or "a reviewer".'),
     what: z.string().min(1).max(400).describe('What they must do, in a line ("reboot the m3 and log in: FileVault asks for a password").'),
-    questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, shown one at a time), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
-    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead"); not the title, no ids or paths.'),
+    questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, a card each, w6925), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
+    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
     after: z.string().min(1).max(WAIT_LINE_CHARS).describe('What happens once they answer ("I merge the fix and it ships in the next dev build"; "I build the picked look and bring you its clip").'),
     request: z.string().max(16).optional().describe('The request ("w665") it is about, when you serve several; default: all of them.'),
     decided_override: z.string().max(300).optional().describe('Only after a refusal that their note already decided it (w2085), or that their own notes on the request may settle a question (w2756): what those notes leave open, for each question. Logged on the request.'),
@@ -432,7 +445,7 @@ export const CATALOG = {
       .object({ windows: z.string().max(400).optional(), mac: z.string().max(400).optional(), linux: z.string().max(400).optional() })
       .optional()
       .describe("upload: each platform's run folder (build-release.sh's: release.json, build.log, release/player), in your sandbox or temp folder."),
-    live: z.string().max(40).optional().describe('upload: the Steam branch to set live, only the one the release names (development for a master main release); leave out for none.'),
+    live: z.string().max(40).optional().describe('upload: the Steam branch to set live, only the one the release names (development for a master main release, pre-release for a 0.50.x pre-1.0 main release); leave out for none.'),
     preview: z.boolean().optional().describe('upload: steamcmd --preview, a dry run that uploads nothing and sets nothing live.'),
     guard_code: z.string().max(8).optional().describe("check: the code from Steam Guard's email, when a check stopped for one."),
     job: z.string().max(40).optional().describe('status: a job id (default: the job running on this computer).'),
@@ -482,8 +495,11 @@ export const CATALOG = {
   },
   /** w4497 (docs/orchestrators.md "Workers read the ledger"): any session's transcript, read-only; every worker's since w4528. */
   agent_transcript: {
-    session_id: z.string().max(80).describe('The session id (from search_transcripts).'),
+    session_id: z.string().max(80).optional().describe('The session id (from search_transcripts). Required; `session` is taken for it.'),
+    // w7018: 27 calls in a week (2026-11-22..29) failed on "session" or "limit" for these, as search_transcripts names them.
+    session: z.string().max(80).optional().describe('Same as session_id.'),
     last: rangedNumber(5, 400, 'How many events (default 40).').optional(),
+    limit: rangedNumber(5, 400, 'Same as last.').optional(),
     full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).'),
     ...TRANSCRIPT_WINDOW_SCHEMA,
   },
@@ -537,7 +553,7 @@ export const CATALOG = {
     since: z.string().max(40).optional().describe('journal, cleanup and bench_hours: an ISO time with a zone, e.g. 2026-10-10T18:50:00Z. The journal defaults to the last hour.'),
     until: z.string().max(40).optional().describe('journal, cleanup and bench_hours: an ISO time with a zone. Default: now.'),
     grep: z.string().max(200).optional().describe('Only lines containing this text, any case.'),
-    regex: z.string().max(100).optional().describe('Only lines matching this pattern, any case (no quantified group, backreference or lookaround).'),
+    regex: z.string().max(100).optional().describe('Only lines matching this pattern of at most 100 characters, any case (no quantified group, backreference or lookaround).'),
     limit: rangedNumber(1, 2000, 'Lines per page, default 200; a page also stops at 48,000 characters.').optional(),
     offset: rangedNumber(0, undefined, 'Matching lines to skip (the next page: the answer says which offset).').optional(),
   },
@@ -556,6 +572,30 @@ function privacyContext(g: LaunchSpec['guard'], env: Record<string, string | und
   const home = os.homedir();
   const allow = [g.ownPath, env.TMPDIR, env.TEMP, env.TMP, g.workerRoot, env.FF_SKILLS, env.CLAUDE_CONFIG_DIR, ...g.protectedPaths, g.mainClone?.path, g.daemonReads?.dir];
   return { win: process.platform === 'win32', home, allow: allow.filter((x): x is string => !!x), installs: factoryInstalls({ home, ...(g.workerRoot ? { workerRoot: g.workerRoot } : {}) }) };
+}
+
+/**
+ * w7343: the isolation variables of a sandbox agent (server/workerIsolation.ts) under the daemon's workerIsolation
+ * (ISOLATION_VAR): its own home and configs are made here, outside every fence; one that cannot be made leaves the parts
+ * that need it off for this launch, with a line on the host's log.
+ */
+export function workerIsolationFor(sandbox: string, processEnv: NodeJS.ProcessEnv, env: Record<string, string | undefined>, root: string, identity?: { name: string; email: string }, personHome = os.homedir()): Record<string, string> {
+  const parts = isolationParts(processEnv[ISOLATION_VAR]);
+  if (!parts.size) return {};
+  let home: WorkerHome | undefined;
+  if (parts.has('configs') || parts.has('home')) {
+    try {
+      home = ensureWorkerHome(root, sandbox, identity, { personHome, warn: (line) => console.warn(line) });
+    } catch (e) {
+      console.warn(`worker isolation: no home of its own for ${sandbox} (${(e as Error).message}): its gitconfig, gh, npm and HOME stay as before for this launch (w7343)`);
+    }
+  }
+  return isolationEnv({ parts, env, root, ...(home ? { home } : {}), identity: !!(identity?.name && identity.email), personHome, warn: (line) => console.warn(line) });
+}
+
+/** The temp folder variables of an environment (TMP, TEMP, TMPDIR, FF_SYSTEM_TMPDIR), those that are set. */
+function tempVarsOf(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(['TMP', 'TEMP', 'TMPDIR', 'FF_SYSTEM_TMPDIR'].flatMap((k) => (env[k] ? [[k, env[k]!]] : [])));
 }
 
 function publicGitEnvFor(spec: LaunchSpec, baseEnv: NodeJS.ProcessEnv): Record<string, string> {
@@ -639,23 +679,55 @@ export function standingGitEnv(prior: Record<string, string | undefined>, platfo
  * credentials for spec.login); `editorRunning`, for a machine sandbox, says whether its editor is up (raw branch switches are
  * refused then).
  */
-export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogTool, ToolHandler>>, processEnv: NodeJS.ProcessEnv = process.env, editorRunning?: () => boolean): Options {
+export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogTool, ToolHandler>>, processEnv: NodeJS.ProcessEnv = process.env, editorRunning?: () => boolean, junctionRmLog?: (line: string) => void): Options {
   // w5305: the worker root's own Claude Code folder once its plugins are in, else the legacy ~/.claude (server/claudeHome.ts).
   // w5543: a launch that is not a sandbox's runs at Medium, outside every worker fence: the Medium agents' folder instead.
-  const baseEnv = agentClaudeEnv(spec.login ? usageEnv(processEnv) : processEnv, spec.env, undefined, !spec.sandbox);
+  // w5616: a sandbox agent, with daemon.json slotClaudeHome on, starts in its slot's own home once that is ready; the home is
+  // made (or its projects link put back) here, outside every fence, and a failure leaves it on the shared home as before.
+  if (spec.sandbox && slotHomeMode(processEnv[SLOT_HOME_VAR]) !== 'off' && processEnv[WORKER_VAR]) {
+    try {
+      ensureSlotHome(processEnv[WORKER_VAR], spec.sandbox, processEnv[LEGACY_VAR], Date.now(), processEnv[MEDIUM_VAR]);
+    } catch {
+      // not ready, so agentClaudeEnv keeps the shared home
+    }
+  }
+  const baseEnv = agentClaudeEnv(spec.login ? usageEnv(processEnv) : processEnv, spec.env, undefined, !spec.sandbox, spec.sandbox);
   const g = spec.guard;
+  // w7344: daemon.json workerSsh, put in the run's spec env by its daemon (machine/daemon.ts runSpec, server/workerSsh.ts).
+  const sshRefused = workerSshMode(spec.env?.[WORKER_SSH_VAR]) === 'refuse';
   // Git fails fast instead of waiting on a credential prompt nobody will answer.
   // w5559: no path to the machine's own Claude login (FF_CLAUDE_LEGACY_DIR) reaches the agent (claudeHome.ts withoutLoginPaths).
   const agentEnv = withoutLoginPaths((() => {
     // w2012: a sandbox worker learns where the ff-agents scripts are (FF_SKILLS), read on this machine at launch, so it never
     // searches the disk for ui_look.py or pr_evidence.py (server/pluginPaths.ts).
-    const plugins = localPluginEnv(baseEnv, g.workerRoot);
+    // w5870: a launch that is not a sandbox's never falls back to the old checkout workers write.
+    const plugins = localPluginEnv(baseEnv, g.workerRoot, !spec.sandbox);
     const env: Record<string, string | undefined> = { MCP_TIMEOUT: '120000', ...baseEnv, ...plugins, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...publicGitEnvFor(spec, baseEnv), ...spec.env };
+    // w7343: a sandbox worker's own home and configs, not the person's profile (daemon.json workerIsolation).
+    if (spec.sandbox && g.workerRoot) Object.assign(env, workerIsolationFor(spec.sandbox, processEnv, env, g.workerRoot, spec.publicGit));
     // A vault GitHub token (GH_TOKEN): gh reads it itself; git gets a helper that reads it (githubCredentialEnv).
     // w5430: a Low worker's gh login (GH_CONFIG_DIR from lowEnv); a GitHub App run keeps its own helper.
     const cred = spec.env?.GH_TOKEN ? { ...env, ...githubCredentialEnv(env) } : spec.env?.GH_CONFIG_DIR && !env.FF_GH_APP_HELPER ? { ...env, ...ghLoginCredentialEnv(env) } : env;
     // w5514: a standing agent's git ignores what a repository's own config says about programs to run (standingGitEnv).
-    return g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    const git = g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    // w7344: under daemon.json workerSsh refuse, git never goes over ssh (server/workerSsh.ts workerSshGitEnv).
+    if (!sshRefused) return git;
+    const out: Record<string, string | undefined> = { ...git, ...workerSshGitEnv(git) };
+    for (const k of WORKER_SSH_DROPPED) delete out[k];
+    // The PATH barrier (server/workerSsh.ts ensureSshRefuse): a refusing ssh, scp and sftp first on PATH and, after the
+    // Bash tool's login profile, again from CLAUDE_ENV_FILE. Made by this host, outside every fence, in a folder workers
+    // cannot write. A folder that cannot be made starts no worker (fails closed, w7375's review): the way back is
+    // ops_worker machine_update worker_ssh off.
+    if (g.workerRoot) {
+      let made: { dir: string; envFile: string };
+      try {
+        made = ensureSshRefuse(g.workerRoot, out.CLAUDE_ENV_FILE);
+      } catch (e) {
+        throw new Error(`worker ssh (w7344, daemon.json workerSsh refuse): the refusing ssh folder could not be made, so no worker starts: ${(e as Error).message}. The way back: ops_worker machine_update worker_ssh off`);
+      }
+      Object.assign(out, sshRefusePathEnv(out, made.dir, made.envFile));
+    }
+    return out;
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
@@ -669,10 +741,15 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       denyToolPrefixes: g.denyToolPrefixes,
       publicIdentity: g.publicIdentity,
       workerRoot: g.workerRoot,
+      tmpWriteEnforce: g.tmpWriteFence === 'on',
+      ffuSlotEnforce: g.ffuSlotFence === 'on',
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),
+      ...(sshRefused ? { workerSsh: true } : {}),
       editorRunning,
+      // w6266: the junction rm warning's line goes to a log that outlasts the host (the 'junctionRm' signal), not host.log.
+      ...(junctionRmLog ? { log: junctionRmLog } : {}),
       // w4136: a rerun of a job whose runner's machine dropped from the portal at the job's end passes (server/rerunGuard.ts).
       ...(handlers.portal_logs ? { machineDrops: portalDropReader(handlers.portal_logs) } : {}),
       // The shell's own variables, so `cd $TMPDIR/ffbox && git push origin HEAD:master` is read where it goes (w1132).
@@ -699,7 +776,12 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   // carry the worker's session, so they queue at its request's priority (w1628).
   const editorGate = editorRunning && g.workerRoot ? editorBenchGateFor({ sandboxId: g.id, sandboxPath: g.ownPath, root: g.workerRoot, ...(agentEnv.FF_SESSION_ID ? { env: { ...process.env, FF_SESSION_ID: agentEnv.FF_SESSION_ID } } : {}) }) : undefined;
   const mcpServers: NonNullable<Options['mcpServers']> = {};
-  for (const [name, srv] of Object.entries(spec.stdioMcp ?? {})) mcpServers[name] = { type: 'stdio', command: srv.command, args: srv.args, ...(srv.env ? { env: srv.env } : {}) };
+  // w7343: with worker isolation on, every stdio MCP server gets the agent's own temp folders too (its own env wins).
+  const mcpTemp = spec.sandbox && isolationParts(processEnv[ISOLATION_VAR]).size ? tempVarsOf(agentEnv) : {};
+  for (const [name, srv] of Object.entries(spec.stdioMcp ?? {})) {
+    const env = srv.env || Object.keys(mcpTemp).length ? { ...mcpTemp, ...srv.env } : undefined;
+    mcpServers[name] = { type: 'stdio', command: srv.command, args: srv.args, ...(env ? { env } : {}) };
+  }
   if (spec.mcp) {
     mcpServers[spec.mcp.server] = createSdkMcpServer({
       name: spec.mcp.server,

@@ -118,3 +118,19 @@ test('w5575: over a real socket, the upgrade from outside is answered 403 and a 
     server.close();
   }
 });
+
+test('w7234: a connection with no address (closed before its check ran) is not served and never taken for a lockout', () => {
+  // Node clears socket.remoteAddress once a socket is destroyed: a daemon that gave up on a stalled portal leaves one behind.
+  const closed = { socket: { remoteAddress: undefined }, headers: {} } as never;
+  const v = verdict(closed);
+  assert.equal(v.refuse, true, 'nothing is served to a closed connection under enforce');
+  assert.equal(v.gone, true, 'the callers skip Machines.linkRefused and its lockout alert');
+  assert.equal(v.lines.length, 1);
+  assert.doesNotMatch(v.lines[0], /refused link/);
+  assert.match(v.lines[0], /closed before the portal read it/);
+  // Under warn it is let in as before (nothing to refuse), and "off" checks nothing.
+  assert.equal(verdict(closed, 'warn').refuse, false);
+  assert.deepEqual(verdict(closed, 'off'), { address: '', refuse: false, lines: [] });
+  // An address outside the tailnet is still a refusal, not "gone".
+  assert.equal(verdict(req('198.51.100.4')).gone, undefined);
+});

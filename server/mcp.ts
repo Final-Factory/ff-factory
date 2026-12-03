@@ -2,7 +2,7 @@ import type http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { Agents } from './agents.ts';
-import { beltFor } from './belts.ts';
+import { beltFor, inputSchemaOf } from './belts.ts';
 import { mcpMeta } from './toolManifest.ts';
 import type { Auth } from './auth.ts';
 import type { AttachmentStore } from './attachments.ts';
@@ -36,7 +36,7 @@ export async function handleMcp(agents: Agents, keyName: string, who: Requester,
   for (const t of [...belt, ...agents.remoteToolSpecs(`Claude Code (${keyName})`, who, { who, keyName, bound, refuse: tailnetOnly(req), origin: originOf(req) })]) {
     // Its group as a ToolSearch hint for the client's Claude Code (w1163, server/toolManifest.ts).
     const meta = mcpMeta('remote', t.name);
-    server.registerTool(t.name, { description: t.description, inputSchema: t.schema, ...(meta ? { _meta: meta } : {}) }, t.handler as never);
+    server.registerTool(t.name, { description: t.description, inputSchema: inputSchemaOf(t), ...(meta ? { _meta: meta } : {}) }, t.handler as never);
   }
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !waitsOnOrchestrator(body) });
   res.on('close', () => {

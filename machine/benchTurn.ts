@@ -43,6 +43,8 @@ import { holdEnds } from './benchLock.ts';
 import { isPersonTicket } from './personPlay.ts';
 import type { Proc } from './unity.ts';
 import { run, type RunResult } from '../server/proc.ts';
+import { priorityRank, WORK_PRIORITIES, type BenchPriority, type WorkPriority } from '../shared/types.ts';
+import { heldSideKept } from './unitySlots.ts';
 
 export type Holder = QueueTicket & {
   until: number;
@@ -98,10 +100,64 @@ export interface TurnPlayer {
   slot?: string;
 }
 
+/**
+ * Whether a build is left beside the exclusive turn of `holder` (w1860, w4620, w6850): it is, when the nightly's worker or a
+ * worker whose bench priority outranks the holder's is placed in the build's sandbox (`placed`) or started it
+ * (`buildSession`, the session its unity-slot run recorded), or when the priority its run's grant recorded at its start
+ * (`startPriority`, w6870) does: a build started for an urgent request keeps that rank after its worker is sent a lower one.
+ * A session with no mark counts low. Equal or lower priority keeps w1860's behaviour: the build stops for the turn.
+ * `ranked` is false for a person's turn (w1894) and a turn with no worker session (a person's own timed run): those are ranked
+ * by nobody and get the quiet machine: only the nightly's build is left there. w6870's two additions (the start priority and
+ * the held pair leg's raise) never counted there (w6884), and since w6897 w6850's own term, a worker outranking the holder,
+ * does not either (its warn-only stage logged 'would lower' / 'would stop' for those builds first). `keepFrantic` (a timed run
+ * with no worker session, a person's own) still spares a frantic build, one whose worker is marked frantic or that started at
+ * frantic priority: urgent releases run at it (w4620). lothsahn, w6897: "Keep frantic builds running during my own timed run;
+ * stop the rest." A person's turn only lowers builds, so it passes false and lowers frantic ones too.
+ */
+export function benchBuildExempt(
+  marks: Record<string, BenchPriority | undefined>,
+  placed: string[],
+  holder?: string,
+  buildSession?: string,
+  startPriority?: WorkPriority,
+  ranked = true,
+  keepFrantic = false,
+): boolean {
+  const who = [...placed, ...(buildSession ? [buildSession] : [])];
+  const frantic = priorityRank('frantic');
+  return (
+    who.some((s) => marks[s]?.exempt === 'nightly') ||
+    (!ranked && keepFrantic && (startPriority === 'frantic' || who.some((s) => benchRankOf(marks, s) >= frantic))) ||
+    (ranked && (benchOutranks(marks, who, holder) || (!!startPriority && priorityRank(startPriority) > benchRankOf(marks, holder))))
+  );
+}
+
+/** A session's bench priority as a rank, higher first (`level ?? priority`; no mark counts low). */
+const benchRankOf = (marks: Record<string, BenchPriority | undefined>, s: string | undefined) => priorityRank((s && (marks[s]?.level ?? marks[s]?.priority)) || 'low');
+
+/**
+ * w6850: whether any of `sessions` has a bench priority above the holder's (no mark counts low). w6870: a pair leg that holds
+ * its side (`pair.half === 'held'`, w5341) counts one level up as a victim, as the Unity slot gate's preemption counts it
+ * (machine/unitySlots.ts heldSideKept): against every holder but an older pair's waiting leg.
+ */
+export function benchOutranks(marks: Record<string, BenchPriority | undefined>, sessions: (string | undefined)[], holder?: string, raiseHeld = true): boolean {
+  const mine = benchRankOf(marks, holder);
+  const top = WORK_PRIORITIES.length - 1;
+  const rank = (s: string) => Math.min(top, benchRankOf(marks, s) + (raiseHeld && heldSideKept(marks[s]?.pair, holder ? marks[holder]?.pair : undefined) ? 1 : 0));
+  return sessions.some((s) => !!s && rank(s) > mine);
+}
+
 /** A batch Unity of one of the daemon's sandboxes (w1860): a player build, a test run, a batch compile. */
 export interface TurnBuild {
   pid: number;
   sandbox: string;
+  /**
+   * w6850: the worker session whose `unity-slot run` started it (the run file the reaper reads, w1874), when one did: a
+   * detached job, or a worker that has since moved to another sandbox, is still ranked by its own request.
+   */
+  session?: string;
+  /** w6870: the priority that run's grant recorded at its start (GrantFile.priority, machine/unitySlots.ts). */
+  startPriority?: WorkPriority;
 }
 
 export interface TurnClosed {
@@ -145,9 +201,16 @@ export interface BenchTurnDeps {
   /**
    * w1860: whether a sandbox's builds are left beside the exclusive turn of `holderSession`: the nightly's worker's, and
    * since w4620 those of a worker whose request outranks the holder's (lothsahn: "The factory should be using strict
-   * priority queues"): a lower-priority timed turn never stops a higher-priority build.
+   * priority queues"): a lower-priority timed turn never stops a higher-priority build. w6850: `buildSession` is the session
+   * that started the build (TurnBuild.session), ranked as well as the workers placed in the sandbox now.
    */
-  exemptSandbox?(id: string, holderSession?: string): boolean;
+  exemptSandbox?(id: string, holderSession?: string, buildSession?: string, startPriority?: WorkPriority, ranked?: boolean, keepFrantic?: boolean): boolean;
+  /**
+   * w6850: whether an editor (its sandbox) or a player (its sandbox and session) belongs to work of a higher priority than
+   * the holder's: it is left running. The bench queue already keeps their life tickets from such a turn (a lower-priority
+   * waiter sets no limit on them); this keeps one the turn would otherwise close.
+   */
+  outranksHolder?(sandbox: string | undefined, holderSession: string | undefined, session?: string): boolean;
   /** w1860: end a batch Unity and what it started (it has no window to ask), answering what happened. */
   stopBuild?(pid: number, sandbox: string, why: string): Promise<string>;
   /** w1860: the note for every worker in a sandbox, given at its next message. */
@@ -327,7 +390,10 @@ export class BenchTurn {
     // An editor already marked for this turn is closed or still quitting (its bridge's port file can outlive the quit):
     // it is not closed again, which would take a dead bridge for a skip and drop its mark.
     const marked = new Set(closed.filter((c) => c.ticket === h.ticket || !!h.person).map((c) => c.id));
-    const editors = this.d.editors().filter((e) => !holdsSandbox(h, e.id) && e.running && !marked.has(e.id) && !this.closing.has(e.id) && (this.retryAt.get(e.id) ?? 0) <= now);
+    // w6850: a worker's turn leaves the editors and players of higher-priority work. A person's turn (w1894) and a turn with no
+    // worker session (a person's own timed run) are a person's, ranked by nobody: they still get the quiet machine.
+    const outranks = (sandbox: string | undefined, session?: string) => !!h.session && !h.person && !!this.d.outranksHolder?.(sandbox, h.session, session);
+    const editors = this.d.editors().filter((e) => !holdsSandbox(h, e.id) && e.running && !marked.has(e.id) && !this.closing.has(e.id) && (this.retryAt.get(e.id) ?? 0) <= now && !outranks(e.id));
     // A holder with no worker session (a person's own timed run, from the main clone) cannot be told apart from the players
     // its script started with --detach (their parent is gone): no player is asked to quit then.
     const players =
@@ -335,6 +401,7 @@ export class BenchTurn {
         ? this.d.players().filter((p) => {
             if (!p.slot && !p.session) return false; // a person's own game
             if (holdsSandbox(h, p.sandbox) || (h.session && p.session === h.session)) return false;
+            if (outranks(p.sandbox, p.session)) return false; // w6850: higher-priority work's player
             const last = this.asked.get(p.pid);
             return last === undefined || now - last >= PLAYER_ASK_AGAIN_MS;
           })
@@ -351,7 +418,10 @@ export class BenchTurn {
     if (lookBuilds) {
       this.buildsAt = now;
       for (const b of this.d.builds!(procs)) {
-        if (holdsSandbox(h, b.sandbox) || holderOwns(b.pid) || this.stopping.has(b.pid) || this.d.exemptSandbox?.(b.sandbox, h.session)) continue;
+        if (holdsSandbox(h, b.sandbox) || holderOwns(b.pid) || this.stopping.has(b.pid)) continue;
+        // w6897: a person's turn (w1894) and one with no worker session are ranked by nobody: only the nightly's build is left,
+        // and in the session-less run a frantic one too (lothsahn: "Keep frantic builds running during my own timed run").
+        if (this.d.exemptSandbox?.(b.sandbox, h.session, b.session, b.startPriority, !!h.session && !h.person, !h.session && !h.person)) continue;
         if (h.person) {
           // w1894: idle priority, again at each look for what it started since; never ended (it holds its shared ticket)
           const text = this.d.lowerBuild!(b.pid, procs);

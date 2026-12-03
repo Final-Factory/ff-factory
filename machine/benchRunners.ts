@@ -42,8 +42,30 @@ const flat = (p: string) => p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/
 
 export interface RunnerCensus {
   listeners: { pid: number; root: string; busy: boolean }[];
-  workers: { pid: number; root: string }[];
+  /**
+   * Every job a runner holds. w7719: `parked` when its job-started hook waits in the game repo's `bench_queue.py ci-park`
+   * (w3336): the job runs nothing until no granted exclusive ticket is left, yet its listener holds it (busy, never paused).
+   */
+  workers: { pid: number; root: string; parked?: boolean }[];
   leftovers: { pid: number; root: string; cmd: string }[];
+}
+
+/** w7719: a job's ci-park hook (the game repo's scripts/bench/ci_runner_hook.sh runs `bench_queue.py ci-park`; its _CI_PARK_RE). */
+export const CI_PARK_RE = /bench_queue\.py["']?\s+ci-park(?:\s|$)/;
+
+/**
+ * w7719: the jobs that run now: a parked one (CI_PARK_RE) runs nothing. On LothDesktop on 2026-12-02 the daemon said
+ * "2 CI jobs running" during w7664's exclusive turn (t00001293, 14:35:53-14:38:09Z) while both jobs (143403565994 on
+ * ffu-lothdesktop-2, 143409272357 on ffu-lothdesktop-1) sat in their "Set up runner" step, the hook, from 14:18:06 and
+ * 14:31:41 until 14:59:4x: the worker blamed CI for its frame-time swing.
+ */
+export function runningJobs(c: Pick<RunnerCensus, 'workers'>): RunnerCensus['workers'] {
+  return c.workers.filter((w) => !w.parked);
+}
+
+/** The census with only the running jobs as workers (runningJobs): for what lowers or counts work beside a running job. */
+export function runningCensus(c: RunnerCensus): RunnerCensus {
+  return { ...c, workers: runningJobs(c) };
 }
 
 /**
@@ -61,6 +83,9 @@ export function runnerCensus(procs: Proc[], own?: number): RunnerCensus {
     if (m[2].toLowerCase() === 'listener') listeners.push({ pid: p.pid, root, busy: false });
     else if (!(own && descendsFrom(own, p.pid, procs))) workers.push({ pid: p.pid, root });
   }
+  // w7719: a worker with a ci-park hook below it is parked
+  const parking = procs.filter((p) => CI_PARK_RE.test(p.cmd));
+  for (const w of workers) if (parking.some((p) => descendsFrom(p.pid, w.pid, procs))) w.parked = true;
   for (const l of listeners) l.busy = workers.some((w) => descendsFrom(w.pid, l.pid, procs));
   const roots = [...new Set([...listeners, ...workers].map((r) => r.root))].sort((a, b) => b.length - a.length);
   const leftovers: RunnerCensus['leftovers'] = [];
@@ -158,16 +183,61 @@ export interface RunnersState {
   ended: { pid: number; root: string; args: string; at: string }[];
 }
 
+/**
+ * w6837: the game repo's ci-park job-started hook (scripts/bench/install_ci_runner_hook.sh) runs a SNAPSHOT of
+ * bench_queue.py copied into <runner>/bench-hook/ when it was installed, and nothing refreshes it. A copy from before
+ * w5545 (game repo f64dd40a91, 2026-11-25) looks for tickets in <root>/tmp/bench.lock, while the daemon keeps them in
+ * <root>/daemon/bench.queue: it finds none and parks no job. Measured on BEAST 2026-11-28 (w6841): both runners' copies
+ * were from 11-08 and read F:\ffw\tmp\bench.lock, which does not exist. A copy that knows the moved queue names it.
+ */
+export const HOOK_COPY = path.join('bench-hook', 'bench_queue.py');
+export function readHookCopy(root: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(root, HOOK_COPY), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+/**
+ * w7315: the copy only when the runner's .env names a job-started hook. A copy with no .env line parks nothing (an install
+ * cut short, or a .env rewritten since), so the bench pause warns about it as it does about no hook.
+ */
+export function readActiveHook(root: string): string | undefined {
+  const text = readHookCopy(root);
+  if (text === undefined) return undefined;
+  try {
+    return /^ACTIONS_RUNNER_HOOK_JOB_STARTED=\S/m.test(fs.readFileSync(path.join(root, '.env'), 'utf8')) ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+export function staleHook(text: string | undefined): boolean {
+  if (text === undefined) return false; // no hook installed: nothing to warn about here
+  return !/["']daemon["']\s*,\s*["']bench\.queue["']/.test(text) && !/["']benchLock["']/.test(text);
+}
+
 export interface BenchRunnersDeps {
   /** The timed run holding this machine's lock (its ticket and owner pid), or undefined. */
   holder(): { ticket: string; ownerPid?: number } | undefined;
   procs(): Promise<Proc[]>;
+  /**
+   * w6837: an uncached process listing for the check right after a pause. procs() is the daemon's listing cached up to
+   * 5 s (machine/sandboxes.ts), so the recheck it feeds can miss a job taken in that instant. w6846: a listener it shows
+   * busy is continued like one the cached recheck finds busy.
+   */
+  freshProcs?(): Promise<Proc[]>;
+  /** w6837: the runner's ci-park hook copy of bench_queue.py (<root>/bench-hook/bench_queue.py), undefined when absent. */
+  hook?(root: string): string | undefined;
   /** Send a signal (on Windows SIGSTOP and SIGCONT suspend and resume); answers why it could not be sent, nothing when sent. */
   signal(pid: number, sig: 'SIGSTOP' | 'SIGCONT' | 'SIGTERM'): string | void | Promise<string | void>;
   /** The tail of a runner's listener log (readListenerLog), undefined when it cannot be read. */
   diag(root: string): string | undefined;
   /** Whether a runner root is an operations runner (isOpsRunner, w3424): never paused. */
   opsRunner?(root: string): boolean;
+  /** w6853: whether this instance owns the runner (machine/runnerOwner.ts; true for every runner under daemon.json runnerOwnership "warn"): another instance's is neither paused nor its leftovers ended. */
+  owns?(root: string): boolean;
+  /** Listener pids the load gate or a person's hold suspended (machine/loadRunners.ts, w5916): left to it, never continued here. */
+  othersPaused?(): Set<number>;
   read(): RunnersState | undefined;
   write(s: RunnersState): void;
   log(text: string): void;
@@ -193,6 +263,10 @@ export class BenchRunners {
   private freeLooks = 0;
   /** Listeners already said to be held this turn, and why (one line per reason, not one every 5 s). */
   private heldSaid = new Map<number, string>();
+  /** w6837: runner roots whose stale hook copy was warned about this ticket. */
+  private hookSaid = new Set<string>();
+  /** w7719: the running and parked jobs last said for this ticket. */
+  private jobsSaid = '';
 
   constructor(d: BenchRunnersDeps) {
     this.d = d;
@@ -239,6 +313,7 @@ export class BenchRunners {
       }
       this.st = { paused: [], ended: [] };
       this.heldSaid.clear();
+      this.jobsSaid = '';
       this.save();
       return;
     }
@@ -247,10 +322,43 @@ export class BenchRunners {
     if (this.st.ticket !== h.ticket) {
       this.d.log(`bench runners: ${h.ticket} granted: pausing this machine's idle CI runners and ending CI leftovers until it ends (w3112)`);
       this.st = { ticket: h.ticket, paused: this.st.paused, ended: [] };
+      this.hookSaid.clear();
+      this.jobsSaid = '';
       changed = true;
     }
     let procs = await this.d.procs();
     let c = runnerCensus(procs, h.ownerPid);
+    // w7719: what CI holds here during the turn, one line each time it changes, a running job and a parked one apart (a
+    // count of both read "2 CI jobs running" while both waited in the hook)
+    const run = runningJobs(c);
+    const park = c.workers.filter((w) => w.parked);
+    const jobs = `${run.map((w) => w.pid).join(',')}|${park.map((w) => w.pid).join(',')}`;
+    if (jobs !== this.jobsSaid) {
+      this.jobsSaid = jobs;
+      const names = (ws: RunnerCensus['workers']) => ws.map((w) => `${w.root.split('/').pop()} worker ${w.pid}`).join(', ');
+      this.d.log(
+        `bench runners: ${h.ticket}: CI jobs here: ${run.length} running${run.length ? ` (${names(run)})` : ''}, ${park.length} parked by the ci-park hook${park.length ? ` (${names(park)}): a parked job runs nothing until no granted exclusive ticket is left` : ''} (w7719)`,
+      );
+    }
+    if (this.d.hook) {
+      for (const l of c.listeners) {
+        if (this.hookSaid.has(l.root) || this.d.opsRunner?.(l.root)) continue;
+        this.hookSaid.add(l.root);
+        let text: string | undefined;
+        try {
+          text = this.d.hook(l.root);
+        } catch {
+          continue;
+        }
+        if (text === undefined) {
+          // w6840 (LothDesktop, 2026-11-29): a runner busy when the ticket opened is never paused; with no hook it took
+          // the next queued job 1 s after its own ended, inside the hold. Only the hook parks a job that starts then.
+          this.d.log(`bench runners: warn: runner ${l.root} has no ci-park hook (${HOOK_COPY} and ACTIONS_RUNNER_HOOK_JOB_STARTED in its .env): a job it takes during ${h.ticket} (one starting as a busy runner's job ends) is not parked: the daemon's ci hook install gives it one under daemon.json ciHookInstall enforce (w7315), else install it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
+        } else if (staleHook(text)) {
+          this.d.log(`bench runners: warn: runner ${l.root}'s ci-park hook copy (${HOOK_COPY}) predates the moved bench queue (w5545) and parks no job during ${h.ticket}: reinstall it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
+        }
+      }
+    }
     const live = new Set(c.listeners.map((l) => l.pid));
     const kept = this.st.paused.filter((p) => live.has(p.pid));
     if (kept.length !== this.st.paused.length) changed = true;
@@ -259,7 +367,7 @@ export class BenchRunners {
     const now = new Date(this.d.now()).toISOString();
     const stopped: (RunnerCensus['listeners'][number] & { log: ListenerLog })[] = [];
     for (const l of c.listeners) {
-      if (pausedPids.has(l.pid) || l.busy) continue;
+      if (pausedPids.has(l.pid) || l.busy || this.d.othersPaused?.().has(l.pid) || !(this.d.owns?.(l.root) ?? true)) continue;
       if (this.d.opsRunner?.(l.root)) {
         const why = `an operations runner (${OPS_RUNNER_MARK}, w3424): its jobs time nothing, so it takes them during the turn`;
         if (this.heldSaid.get(l.pid) !== why) this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) not paused: ${why}`);
@@ -286,6 +394,7 @@ export class BenchRunners {
       // A listener that took a job in the instant it was paused would hold that job's lock unrenewed: continue it.
       procs = await this.d.procs();
       c = runnerCensus(procs, h.ownerPid);
+      const left: typeof stopped = [];
       for (const l of stopped) {
         // a stopped listener writes no more: a job line its log gained since the look was written before the pause. w3698:
         // only a line written since the look counts; a job line older than STALE_JOB_MS that holdsJob let through is the
@@ -300,11 +409,36 @@ export class BenchRunners {
         this.st.paused.push({ pid: l.pid, root: l.root, at: now });
         this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) paused for ${h.ticket}: it takes no CI job until the turn ends`);
         changed = true;
+        left.push(l);
+      }
+      // w6837: procs() is cached up to 5 s, so the check above can miss a job taken as the pause landed. An uncached
+      // listing is read only now, after every continue above (w6845: awaiting it first kept a listener that took a job
+      // suspended for the listing, up to 60 s on a slow WMI). w6846: a listener it shows busy is treated as busy above:
+      // continued (a suspended listener holds its job's lock unrenewed), and paused once that job ends. Continuing is the
+      // safe direction: the worst a wrong "busy" costs is one more job inside the hold; a wrong pause strands a job.
+      if (left.length && this.d.freshProcs) {
+        try {
+          const fresh = runnerCensus(await this.d.freshProcs(), h.ownerPid);
+          for (const l of left) {
+            if (!fresh.listeners.find((x) => x.pid === l.pid)?.busy) continue;
+            const err = await this.d.signal(l.pid, 'SIGCONT');
+            if (err) {
+              // kept on the paused list: the release continues it, as it would any paused listener
+              this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) took a job as it was paused (a fresh listing shows it) but could not be continued: ${err}`);
+              continue;
+            }
+            this.st.paused = this.st.paused.filter((p) => p.pid !== l.pid);
+            changed = true;
+            this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) took a job as it was paused (a fresh listing shows it): continued; paused once the job ends`);
+          }
+        } catch (e) {
+          this.d.log(`bench runners: warn: the fresh listing for the check after a pause failed (w6837): ${(e as Error).message ?? e}`);
+        }
       }
     }
     const busy = new Set(c.workers.map((w) => w.root));
     for (const x of this.d.platform === 'win32' ? [] : c.leftovers) {
-      if (busy.has(x.root) || this.st.ended.some((e) => e.pid === x.pid)) continue;
+      if (busy.has(x.root) || this.st.ended.some((e) => e.pid === x.pid) || !(this.d.owns?.(x.root) ?? true)) continue;
       const err = await this.d.signal(x.pid, 'SIGTERM');
       this.d.log(`bench runners: CI leftover pid ${x.pid} of ${x.root} (${x.cmd.slice(0, 120)}): ${err ? `could not be ended: ${err}` : 'sent SIGTERM'}`);
       if (!err) {

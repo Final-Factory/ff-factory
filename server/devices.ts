@@ -1,7 +1,8 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { checkArray, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from './durable.ts';
 
 /**
  * Device approval (docs/identity.md, "Device approval"; owners: "Owner device approval", w5524): with config `deviceApproval` "members", a member's right password
@@ -14,13 +15,26 @@ export type DeviceApproval = 'off' | 'members';
 export const DEVICE_APPROVALS: readonly DeviceApproval[] = ['off', 'members'];
 /**
  * New-device approval for owner logins (w5524, docs/identity.md "Owner device approval"), config `ownerDeviceApproval`:
- * "off", nothing recorded; "advisory" (the default), an owner's login from a browser no owner approved for them outside
- * the tailnet is let in, but a request is shown to the owners and the login is written to the device log as one that would
- * need approval. Over the tailnet an owner's login approves its browser. Nothing here holds or refuses an owner's login:
- * enforcement is a later change (lothsahn, w5524: advisory only while the owners travel).
+ * "off", nothing asked; "advisory" (the default), an owner's login from a browser no owner approved for them outside the
+ * tailnet is let in, but a request is made for the owners and the login is written to the device log as one enforce would
+ * have held; "enforce", that login waits for another owner's approval as a member's does. Over the tailnet an owner's login
+ * is never held and approves its browser, so there is always a way in.
  */
-export type OwnerDeviceApproval = 'off' | 'advisory';
-export const OWNER_DEVICE_APPROVALS: readonly OwnerDeviceApproval[] = ['off', 'advisory'];
+export type OwnerDeviceApproval = 'off' | 'advisory' | 'enforce';
+export const OWNER_DEVICE_APPROVALS: readonly OwnerDeviceApproval[] = ['off', 'advisory', 'enforce'];
+/** The route an owner approves, denies or revokes a device by (index.ts; w7474: the test matches its path against it). */
+export const DEVICE_DECISION_PATH = '/api/devices/(d[A-Za-z0-9_-]{8})/(approve|deny|revoke)';
+/**
+ * set_app_config's answer when ownerDeviceApproval is set to "enforce" (server/agents.ts, w7474): it ends the owner
+ * sessions enforce would not have let in (endSessions: index.ts's agents.ownerDeviceEnforced, Auth's sweep) and says how
+ * many. Undefined for any other value: the usual answer.
+ */
+export function ownerDeviceApprovalAnswer(before: unknown, after: unknown, endSessions: () => number): string | undefined {
+  if (after !== 'enforce') return undefined;
+  const ended = endSessions();
+  return `ownerDeviceApproval: ${JSON.stringify(before ?? null)} → "enforce". Written to config.json and applied to the running server (read back: it is in effect). Ended ${ended} owner session(s) that were not opened over the tailnet on a browser no owner approved (w7474); those owners sign in again, over the tailnet or from an approved browser. To undo: set it to "advisory" (docs/identity.md, "Owner device approval").`;
+}
+
 export const OWNER_DEVICE_APPROVAL_DEFAULT: OwnerDeviceApproval = 'advisory';
 export const DEVICE_COOKIE = 'ffsb_device';
 /** Browsers cap a cookie's life at 400 days. */
@@ -48,7 +62,7 @@ export interface DeviceRecord {
   /** The owner who decided, "set-password link", or "tailnet login" (an owner's login over the tailnet approves its browser). */
   decidedBy?: string;
   lastSeenAt?: string;
-  /** A pending request whose login was let in anyway (ownerDeviceApproval "advisory"): it would need approval. */
+  /** A pending request whose login was let in anyway (ownerDeviceApproval "advisory"): enforce would have held it. */
   advisory?: boolean;
 }
 
@@ -68,9 +82,30 @@ export class Devices {
     this.file = path.join(dataDir, 'devices.json');
   }
 
+  /**
+   * w7497: the store is lost when it existed (the file or a saved copy was there before the read, or this process read it
+   * before) but no good copy could be read: readJsonDurable then answers undefined, as for a store never made, and moves
+   * the damaged files aside, so the next read looks like a fresh start. The mark stays until a read finds the file again
+   * (a write after a tailnet login or a set-password link makes a new one). Only findForSession acts on it.
+   */
+  private lost = false;
+  private hadData = false;
+
+  private read(): DeviceRecord[] {
+    const existed = [this.file, ...[1, 2, 3, 4, 5].map((k) => generationPath(this.file, k))].some((f) => fs.existsSync(f));
+    const raw = readJsonDurable<DeviceRecord[]>(this.file, { check: checkArray });
+    if (raw === undefined) {
+      if (existed || this.hadData) this.lost = true;
+      return [];
+    }
+    this.lost = false;
+    this.hadData = true;
+    return raw;
+  }
+
   /** Every record still kept: unanswered requests for a week, refusals for 30 days, approvals until revoked. */
   all(now = Date.now()): DeviceRecord[] {
-    const raw = readJsonDurable<DeviceRecord[]>(this.file, { check: checkArray }) ?? [];
+    const raw = this.read();
     return raw.filter((d) => d.status === 'approved' || now - Date.parse(d.decidedAt ?? d.createdAt) < (d.status === 'pending' ? PENDING_TTL_MS : DENIED_TTL_MS));
   }
 
@@ -80,6 +115,16 @@ export class Devices {
 
   find(username: string, sha256: string | undefined): DeviceRecord | undefined {
     return sha256 ? this.all().find((d) => d.username === username && d.sha256 === sha256) : undefined;
+  }
+
+  /**
+   * find for the owner session check under enforce (Auth.user, w7486/w7497): throws when the store is lost (above), so the
+   * caller refuses that request and keeps the session instead of reading a damaged store as "no browser approved".
+   */
+  findForSession(username: string, sha256: string | undefined): DeviceRecord | undefined {
+    const hit = this.find(username, sha256);
+    if (this.lost) throw new Error('devices.json could not be read and no good saved copy was left');
+    return hit;
   }
 
   byId(id: string): DeviceRecord | undefined {
@@ -139,11 +184,11 @@ export class Devices {
 }
 
 /**
- * The owner logins advisory device approval let in that would need approval (w5524): one line per such login, kept 180
- * days and at most 2000 lines in data/device-log.json, so the owners can see over time who enforcement would lock out
- * before it exists (the dashboard's Settings > Devices list, GET /api/devices `log`). Never a cookie or its hash.
+ * What owner device approval held, refused, or (in advisory mode) would have (w5524): one line per such login, kept 180
+ * days and at most 2000 lines in data/device-log.json, so the owners can see over time who enforce would lock out before
+ * they turn it on (the dashboard's This device > Devices list, GET /api/devices `log`). Never a cookie or its hash.
  */
-export type DeviceLogOutcome = 'would-need-approval' | 'would-be-refused';
+export type DeviceLogOutcome = 'would-need-approval' | 'would-be-refused' | 'held' | 'refused';
 
 export interface DeviceLogEntry {
   at: string;

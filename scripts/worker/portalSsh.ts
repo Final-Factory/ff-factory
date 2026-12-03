@@ -43,6 +43,31 @@ export function withAuthorizedKey(text: string, line: string): { text: string; c
   return { text: joined([...ls.filter((l, i) => !(i === ls.length - 1 && l === '')), line]), changed: true, existed: false };
 }
 
+/** The from= value of an authorized_keys line's options, or undefined (none, or no options). */
+export function fromOf(line: string): string | undefined {
+  return /^(?:[^\s"]|"[^"]*")*?(?:^|,)from="([^"]*)"/i.exec(line.trimStart())?.[1];
+}
+
+/**
+ * w7957, the enforce mode (docs/portal-ssh-key.md): authorized_keys text with exactly one line for the portal's key,
+ * the strict `line`. The first line for the key is replaced in place and every later one removed (duplicates); a `line`
+ * without from= never replaces one that has it (a portal that could not read its own tailnet address must not loosen a
+ * machine: the last good line stays, w7722's brief "keep the last good address").
+ */
+export function withStrictKey(text: string, line: string): { text: string; changed: boolean; existed: boolean; duplicates: number; keptFrom?: true } {
+  const blob = keyBlob(line);
+  if (!blob) throw new Error('not an authorized_keys line with an ssh key');
+  const ls = lines(text);
+  const at = ls.findIndex((l) => !l.trimStart().startsWith('#') && keyBlob(l) === blob);
+  if (at < 0) return { ...withAuthorizedKey(text, line), duplicates: 0 };
+  const keep = !fromOf(line) && !!fromOf(ls[at]);
+  const out = ls.filter((l, i) => i <= at || l.trimStart().startsWith('#') || keyBlob(l) !== blob);
+  const duplicates = ls.length - out.length;
+  if (!keep) out[at] = line;
+  const t = joined(out);
+  return { text: t, changed: t !== joined(ls), existed: true, duplicates, ...(keep ? { keptFrom: true as const } : {}) };
+}
+
 /** authorized_keys text without the lines for key `blob` (comments and every other key stay). */
 export function withoutAuthorizedKey(text: string, blob: string): { text: string; removed: number } {
   const ls = lines(text);
@@ -69,13 +94,8 @@ export const inAdministrators = (whoamiGroupsCsv: string) => /"S-1-5-32-544"/.te
  * this logon is a member sshd sees at its next logon but not on this token, and a nested domain group is no direct
  * member. Measured on BEAST (2026-10-06): both halves say admin=True for rydin.
  */
-export const ADMIN_PROBE_PS = `$ErrorActionPreference = 'SilentlyContinue'
-$me = [Security.Principal.WindowsIdentity]::GetCurrent()
-$member = [bool](@(Get-LocalGroupMember -SID 'S-1-5-32-544') | Where-Object { $_.SID.Value -eq $me.User.Value })
-$token = [bool](& (Join-Path $env:SystemRoot 'System32\\whoami.exe') /groups /fo csv | Select-String -SimpleMatch '"S-1-5-32-544"')
-"admin=$($member -or $token)"`;
-
-export const adminFromProbe = (out: string) => /^admin=True\s*$/m.test(out);
+// The probe lives in machine/ so the daemon, which ships machine/ but not scripts/worker/, can run it too (w7722).
+export { ADMIN_PROBE_PS, adminFromProbe } from '../../machine/adminProbe.ts';
 
 /** The host keys in ssh-keyscan's output, `<type> <base64>`, ed25519 first. */
 export function parseKeyscan(out: string): string[] {
@@ -114,6 +134,10 @@ export interface PortalKey {
   publicKey: string;
   authorizedKey: string;
   from: string | null;
+  /** w7957: this machine's mode (the portal's app config portalSsh.machines); an older portal sends none: warn. */
+  mode: 'warn' | 'enforce';
+  /** w7957: the portal never uses this machine's ssh (portalSsh.unused, or it joined without ssh). */
+  unused?: true;
 }
 
 /** GET /machine/ssh: the portal's key line, with this machine's own credential. */
@@ -124,7 +148,7 @@ export async function fetchPortalKey(portalUrl: string, token: string, fetcher: 
     const b = (await r.json().catch(() => ({}))) as Partial<PortalKey> & { error?: string };
     if (!r.ok) return { ok: false, error: b.error ?? `the portal answered ${r.status}` };
     if (typeof b.authorizedKey !== 'string' || !keyBlob(b.authorizedKey)) return { ok: false, error: 'the portal sent no usable key line' };
-    return { ok: true, key: { publicKey: String(b.publicKey ?? ''), authorizedKey: b.authorizedKey, from: b.from ?? null } };
+    return { ok: true, key: { publicKey: String(b.publicKey ?? ''), authorizedKey: b.authorizedKey, from: b.from ?? null, mode: b.mode === 'enforce' ? 'enforce' : 'warn', ...(b.unused === true ? { unused: true as const } : {}) } };
   } catch (e) {
     return { ok: false, error: `the portal did not answer (${(e as Error).message})` };
   }
@@ -163,6 +187,28 @@ export function authorizeIn(file: string, line: string): { changed: boolean; exi
     fs.chmodSync(file, 0o600);
   }
   return { changed: r.changed, existed: r.existed };
+}
+
+/**
+ * w7957, enforce: `line` into `file` as authorizeIn does, but the one strict line for the key (withStrictKey: duplicates
+ * removed, a line without from= never replacing one with it).
+ */
+export function strictIn(file: string, line: string): { changed: boolean; existed: boolean; duplicates: number; keptFrom?: true } {
+  fs.mkdirSync(path.dirname(file), { recursive: true, ...(process.platform === 'win32' ? {} : { mode: 0o700 }) });
+  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const r = withStrictKey(before, line);
+  if (r.changed) fs.writeFileSync(file, r.text, { mode: 0o600 });
+  if (process.platform !== 'win32') {
+    fs.chmodSync(path.dirname(file), 0o700);
+    fs.chmodSync(file, 0o600);
+  }
+  return r;
+}
+
+/** What strictIn did, in the installer's words. */
+export function strictSaid(file: string, r: { changed: boolean; existed: boolean; duplicates: number; keptFrom?: true }): string {
+  const what = r.changed ? (r.existed ? 'made strict in' : 'added to') : 'already strict in';
+  return `${what} ${file}${r.duplicates ? ` (${r.duplicates} duplicate line(s) removed)` : ''}${r.keptFrom ? "; the portal sent no address, so the line's own from= was kept" : ''} (w7957, enforce)`;
 }
 
 /** Remove key `blob`'s lines from `file` (missing file: nothing to do). */

@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, setAppConfig, toggleNightly } from './appConfig.ts';
+import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, readBackSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { githubFromVault } from './githubTokens.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { tokenSha256 } from './providerProtocol.ts';
 import { autoCompactSettings } from './autoCompact.ts';
 import { attachmentSettings } from './attachments.ts';
-import { machineActivityPause, privacyGuardsOn, type Config } from './config.ts';
+import { machineActivityPause, machineCleanupSettings, machinePersonPlay, privacyGuardsOn, type Config } from './config.ts';
 import { FILINGS_PER_MESSAGE, timerFilings } from './orchestrators.ts';
 import { checkMachineLink, machineLinkMode, resetMachineLinkWarnings } from './machineLinkGate.ts';
+import { quietChatOn } from '../shared/quietTurns.ts';
 
 const setup = (t: { after: (fn: () => void) => void }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'appcfg-'));
@@ -179,6 +180,31 @@ test('app config: the orchestrators’ loop guards (w571), live, 1 to 100', (t) 
     for (const bad of ['0', '101', '2.5', 'many']) assert.throws(() => setAppConfig(file, full, key, bad), /is a whole number from 1 to 100/, `${key} ${bad}`);
   setAppConfig(file, full, 'orchestrator.messagesPerPerson', null);
   assert.equal(full.orchestrator.messagesPerPerson, undefined, 'null: back to the default (10)');
+});
+
+test('app config: orchestrator.quietChat (w7859), per person, live, true or false, anyone may set it; the page reads it per person', (t) => {
+  const { file, cfg } = setup(t);
+  const full = { ...cfg, orchestrator: { model: 'opus', effort: 'medium', notifyOnWorkerEvents: true } } as unknown as Config;
+  const users = ['ben', 'lothsahn'];
+  assert.ok(SETTABLE_KEYS.includes('orchestrator.quietChat'));
+  assert.ok(!OWNER_ONLY_KEYS.has('orchestrator.quietChat'));
+  assert.equal(quietChatOn(full.orchestrator.quietChat, 'lothsahn'), false, 'not set: off');
+  setAppConfig(file, full, 'orchestrator.quietChat', '{ "Lothsahn": true }', { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true }, 'applies at once, the login in lower case');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).orchestrator, { quietChat: { lothsahn: true } });
+  assert.deepEqual([quietChatOn(full.orchestrator.quietChat, 'lothsahn'), quietChatOn(full.orchestrator.quietChat, 'Lothsahn'), quietChatOn(full.orchestrator.quietChat, 'ben')], [true, true, false]);
+  assert.equal(readBackSetting(full, 'orchestrator.quietChat', { lothsahn: true }).ok, true);
+  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', { nobody: true }, { users }), /no login "nobody"/);
+  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', { lothsahn: 'yes' }, { users }), /orchestrator\.quietChat\.lothsahn is true, false or null/);
+  // One person at a time (w7859 review): setting Ben's keeps Lothsahn's, and null drops only the person it names.
+  setAppConfig(file, full, 'orchestrator.quietChat', { ben: true }, { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true, ben: true }, 'merged, not replaced');
+  setAppConfig(file, full, 'orchestrator.quietChat', { Ben: null }, { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true }, 'null drops that person only');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).orchestrator, { quietChat: { lothsahn: true } });
+  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', true, { users }), /is an object/);
+  setAppConfig(file, full, 'orchestrator.quietChat', null, { users });
+  assert.equal(full.orchestrator.quietChat, undefined, 'null: removed, every chat shows every turn');
 });
 
 test("app config: orchestrator.timerFilingsPerMessage (w1867), per person, live, 1 to 100, the owner's only; a person not named has the filings limit", (t) => {
@@ -518,6 +544,32 @@ test('set_app_config: machines.activityPause is off for every machine unless set
   assert.throws(() => setAppConfig(file, cfg, 'machines.activityPause.idleMinutes', 0, { machine: 'm5' }), /from 1 to 1440/);
 });
 
+// w7080 (w7002 review gap 6): an enforcing machine's config file sets only the fields that differ, so the rest still follow
+// a change made for every machine.
+test("setMachineAppConfigFields (w7002): a machine config file's values become that machine's own only where they differ", (t) => {
+  const { file, cfg } = setup(t);
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')).machines ?? {};
+  // The same as the portal's: nothing is written.
+  setMachineAppConfigFields(file, cfg, 'm5', 'activityPause', { ...machineActivityPause(cfg, 'm5') });
+  assert.deepEqual(saved(), {});
+  // One field differs: only it becomes m5's.
+  setMachineAppConfigFields(file, cfg, 'm5', 'activityPause', { enabled: true, idleMinutes: machineActivityPause(cfg, 'm5').idleMinutes });
+  assert.deepEqual(saved().activityPause, { enabled: { m5: true } });
+  // A later change for every machine still reaches m5's idle minutes.
+  setAppConfig(file, cfg, 'machines.activityPause.idleMinutes', 30);
+  assert.deepEqual(machineActivityPause(cfg, 'm5'), { enabled: true, idleMinutes: 30 });
+  // personPlay, the same way.
+  setMachineAppConfigFields(file, cfg, 'm5', 'personPlay', { ...machinePersonPlay(cfg, 'm5'), graceMinutes: 7 });
+  assert.deepEqual(Object.keys(saved().personPlay ?? {}), ['graceMinutes']);
+  assert.equal(machinePersonPlay(cfg, 'm5').graceMinutes, 7);
+  // cleanup: staleOutput stays the portal's, whatever the file says.
+  const c = machineCleanupSettings(cfg, 'm5');
+  setMachineAppConfigFields(file, cfg, 'm5', 'cleanup', { ...c, softFreeGB: c.softFreeGB + 5, staleOutput: { ...c.staleOutput, changed: true } });
+  assert.deepEqual(Object.keys(saved().cleanup ?? {}), ['softFreeGB']);
+  assert.equal(machineCleanupSettings(cfg, 'm5').softFreeGB, c.softFreeGB + 5);
+  assert.equal(machineCleanupSettings(cfg, 'beast').softFreeGB, c.softFreeGB, 'other machines keep theirs');
+});
+
 test('autoDeploy.enabled (w1634): settable by anyone, checked, written, applied live, null back to the default (on)', (t) => {
   const { file, cfg } = setup(t);
   assert.deepEqual(setAppConfig(file, cfg, 'autoDeploy.enabled', 'false'), { before: undefined, after: false });
@@ -612,4 +664,40 @@ test('w5575: the recovery switch: set_app_config machineLinkTailnet "off" lets a
   setAppConfig(file, cfg, 'machineLinkTailnet', null);
   assert.equal(gate(), true, 'null puts back the default, enforce');
   assert.ok(OWNER_ONLY_KEYS.has('machineLinkTailnet'));
+});
+
+test('app config (w6768): lostCheckIns is "on" or "warn", owner-only, live; null puts back the default', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('lostCheckIns'));
+  assert.ok(OWNER_ONLY_KEYS.has('lostCheckIns'));
+  assert.throws(() => normalizeSetting('lostCheckIns', 'off'), /"warn"/);
+  setAppConfig(file, cfg, 'lostCheckIns', 'warn');
+  assert.equal(cfg.lostCheckIns, 'warn');
+  setAppConfig(file, cfg, 'lostCheckIns', null);
+  assert.equal(cfg.lostCheckIns, undefined);
+});
+
+test('app config (w6993): lightSweepLeft is "off", "warn" or "on", owner-only, live; null puts back the default ("on", w7077)', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('lightSweepLeft'));
+  assert.ok(OWNER_ONLY_KEYS.has('lightSweepLeft'));
+  assert.throws(() => normalizeSetting('lightSweepLeft', 'yes'), /"warn"/);
+  setAppConfig(file, cfg, 'lightSweepLeft', 'on');
+  assert.equal(cfg.lightSweepLeft, 'on');
+  setAppConfig(file, cfg, 'lightSweepLeft', 'off');
+  assert.equal(cfg.lightSweepLeft, 'off');
+  setAppConfig(file, cfg, 'lightSweepLeft', null);
+  assert.equal(cfg.lightSweepLeft, undefined);
+});
+
+test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('checkoutPin'));
+  assert.ok(!OWNER_ONLY_KEYS.has('checkoutPin'));
+  assert.throws(() => normalizeSetting('checkoutPin', { default: 'on' }));
+  assert.throws(() => normalizeSetting('checkoutPin', { machines: { lothdesktop: 'off' } }));
+  setAppConfig(file, cfg, 'checkoutPin', { machines: { lothdesktop: 'warn' } });
+  assert.deepEqual(cfg.checkoutPin, { machines: { lothdesktop: 'warn' } });
+  setAppConfig(file, cfg, 'checkoutPin', null);
+  assert.equal(cfg.checkoutPin, undefined);
 });

@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { execFileSync, type spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { deniesDeleteChild, explicitMedium, isLink, labelTreeSync, liveSessionIds, lockTranscripts, lowTranscriptSpawner, ownFiles, probeTranscriptLock, setLabelSync, unlockTranscripts, type IcaclsSync } from './transcriptLabels.ts';
-import { projectSlug } from './claudeHome.ts';
+import { deniesDeleteChild, explicitMedium, isLink, labelTree, labelTreeSync, liveSessionIds, lockTranscripts, lowTranscriptSpawner, ownFiles, probeTranscriptLock, setLabelSync, unlockTranscripts, type IcaclsSync } from './transcriptLabels.ts';
+import { ensureSlotHome, projectSlug } from './claudeHome.ts';
+import { hasTrickName } from './fsLink.ts';
 import type { Exec } from '../machine/lowIntegrity.ts';
+import { removePrivileges } from './winPrivileges.fixtures.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * w5703: the Windows half of "transcripts are read-only to workers". Everywhere: which files a claude argv owns, the label
@@ -17,7 +19,7 @@ import type { Exec } from '../machine/lowIntegrity.ts';
  * through, and the spawner runs a stand-in CLI that refuses a pre-made file the way Claude Code does.
  */
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w5703-'));
+const tmp = () => tmpDir('w5703-');
 const tick = () => new Promise((r) => setImmediate(r));
 const SID = 'aaaaaaaa-1111-2222-3333-444444444444';
 
@@ -189,6 +191,131 @@ test('lockTranscripts keeps recent conversations Low, labels projects Medium las
   assert.deepEqual(denied.calls.length, 1);
 });
 
+// Review w6380: Windows opens `x.` and `x ` as `x`, perhaps a junction beside them, so such a name never reaches icacls.
+test('lockTranscripts and unlockTranscripts skip names ending in a dot or a space with a WARNING, and label the rest as before', async () => {
+  const long = (p: string) => (process.platform === 'win32' ? `\\\\?\\${p}` : p);
+  const layout = (tricks: boolean) => {
+    const projects = path.join(tmp(), 'projects');
+    const slug = path.join(projects, 'F--work');
+    fs.mkdirSync(path.join(slug, 'old'), { recursive: true });
+    fs.writeFileSync(path.join(slug, 'old.jsonl'), '');
+    const week = (Date.now() - 7 * 24 * 3600_000) / 1000;
+    fs.utimesSync(path.join(slug, 'old.jsonl'), week, week);
+    fs.utimesSync(path.join(slug, 'old'), week, week);
+    if (tricks) {
+      for (const p of [path.join(projects, 'F--work.'), path.join(projects, 'F--work '), path.join(slug, 'old.'), path.join(slug, 'old '), path.join(slug, 'old', 'NUL'), path.join(slug, 'old', 'sub.')]) fs.mkdirSync(long(p));
+      fs.writeFileSync(long(path.join(slug, 'old.jsonl.')), '');
+      fs.utimesSync(path.join(slug, 'old'), week, week);
+    }
+    return projects;
+  };
+  const run = async (projects: string) => {
+    let label = '';
+    const exec: Exec = async () => ({ code: 0, stdout: label, stderr: '' });
+    const r = recorder();
+    const said: string[] = [];
+    assert.equal(await lockTranscripts(projects, exec, (l) => said.push(l), { icacls: r.icacls, account: 'HOST\\me' }), true);
+    const locked = r.calls.length;
+    label = `${projects} Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)`;
+    await unlockTranscripts(projects, exec, (l) => said.push(l), r.icacls, 'HOST\\me');
+    const rel = (c: string[]) => [path.relative(projects, c[0]), ...c.slice(1)];
+    return { said: said.map((l) => l.split(projects).join('<projects>')), lock: r.calls.slice(0, locked).map(rel), unlock: r.calls.slice(locked).map(rel) };
+  };
+  const before = await run(layout(false));
+  const after = await run(layout(true));
+  assert.deepEqual(after.lock, before.lock, 'the lock: the same icacls calls as without them, none naming one');
+  // The way back: none named either, and never `<dir>\*` (it would open them too): the folder holding one is labelled entry
+  // by entry, so each call of before is made, its `<dir>\*` as the files in it.
+  assert.ok(!after.unlock.some((c) => hasTrickName(c[0]) || c[0].endsWith('*')), JSON.stringify(after.unlock));
+  const expand = (c: string[]) => (c[0] === '*' ? [] : c[0].endsWith('*') ? [[path.join(path.dirname(c[0]), 'old.jsonl'), ...c.slice(1)]] : [c]);
+  assert.deepEqual(after.unlock.map((c) => c.join('|')).sort(), before.unlock.flatMap(expand).map((c) => c.join('|')).sort());
+  // One WARNING for the lock and one for the way back, each naming every one, those inside a conversation folder too
+  // (review w6452 L3).
+  const warn = after.said.filter((l) => /WARNING: skipped .*w6380/.test(l));
+  assert.equal(warn.length, 2, after.said.join('\n'));
+  for (const w of warn) for (const n of ['F--work.', 'F--work ', 'old.', 'old ', 'old.jsonl.', 'NUL', 'sub.']) assert.ok(w.includes(`${n}"`), `${n}: ${w}`);
+  assert.deepEqual(after.said.filter((l) => !/w6380/.test(l)), before.said);
+});
+
+// Review w6452 L3: a trick name inside a folder the spawner or a returning pin walks is said, not skipped silently.
+test('the spawner and a pin taken back to Medium say each trick name in a conversation folder they walk', async () => {
+  const long = (p: string) => (process.platform === 'win32' ? `\\\\?\\${p}` : p);
+  // The spawner: a resumed conversation's folder holding `t.` and NUL.
+  const home = tmp();
+  const cwd = path.join(home, 'work');
+  const own = ownFiles({ args: ['--session-id', SID], cwd, env: { CLAUDE_CONFIG_DIR: home } })!;
+  for (const n of ['t.', 'NUL']) fs.mkdirSync(long(path.join(own.dir, n)), { recursive: true });
+  const r = recorder();
+  const logs: string[] = [];
+  const f = fakeChild();
+  lowTranscriptSpawner({ run: f.run, icacls: r.icacls, log: (l) => void logs.push(l) })({ command: 'claude', args: ['--session-id', SID], cwd, env: { CLAUDE_CONFIG_DIR: home }, signal: new AbortController().signal });
+  assert.ok(!r.calls.some((c) => hasTrickName(c[0])), JSON.stringify(r.calls));
+  for (const n of ['t.', 'NUL']) assert.ok(logs.some((l) => /WARNING: skipped/.test(l) && l.includes(`${n}"`)), `${n}: ${logs.join('\n')}`);
+  f.child.emit('exit', 0, null);
+  // A pinned conversation folder no longer running, taken back to Medium.
+  const root = tmp();
+  const projects = path.join(root, 'projects');
+  const conv = path.join(projects, 'F--work', SID);
+  fs.mkdirSync(conv, { recursive: true });
+  fs.writeFileSync(path.join(conv, 'f'), '');
+  const pins = path.join(root, 'transcript-pins.json');
+  let label = '';
+  const exec: Exec = async () => ({ code: 0, stdout: label, stderr: '' });
+  assert.equal(await lockTranscripts(projects, exec, () => {}, { icacls: recorder().icacls, account: 'HOST\\me', live: new Set([SID]), pins }), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(pins, 'utf8')), [conv]);
+  fs.mkdirSync(long(path.join(conv, 'p.')));
+  label = `${projects} Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)`;
+  const later = recorder(() => ({ code: 0, out: '(DENY)(DC)' }));
+  const said: string[] = [];
+  await lockTranscripts(projects, exec, (l) => said.push(l), { icacls: later.icacls, account: 'HOST\\me', live: new Set(), pins, now: Date.now() + 2 * 3600_000 });
+  assert.ok(!later.calls.some((c) => hasTrickName(c[0])), JSON.stringify(later.calls));
+  assert.ok(later.calls.some((c) => c[0] === conv && c[1] === '/setintegritylevel'), JSON.stringify(later.calls));
+  assert.ok(said.some((l) => /WARNING: skipped/.test(l) && l.includes('p."')), said.join('\n'));
+});
+
+test('lockTranscripts and unlockTranscripts leave the event loop free between icacls calls, and run icacls through exec by default', async () => {
+  // On BEAST the first lock ran ~400 synchronous icacls calls on the daemon's loop and held its heartbeats 5.5 minutes
+  // (w5703, 2026-11-25). Each call here holds the thread 5 ms, as a synchronous icacls does: a 1 ms timer must still tick.
+  const projects = path.join(tmp(), 'projects');
+  const slug = path.join(projects, 'F--work');
+  fs.mkdirSync(path.join(slug, 'old'), { recursive: true });
+  for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(slug, `old-${i}.jsonl`), '');
+  const week = (Date.now() - 7 * 24 * 3600_000) / 1000;
+  for (const n of fs.readdirSync(slug)) fs.utimesSync(path.join(slug, n), week, week);
+  let label = '';
+  const exec: Exec = async () => ({ code: 0, stdout: label, stderr: '' });
+  const slow = recorder(() => {
+    const until = Date.now() + 5;
+    while (Date.now() < until) {
+      /* a synchronous icacls */
+    }
+    return { code: 0, out: 'ok' };
+  });
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 1);
+  try {
+    assert.equal(await lockTranscripts(projects, exec, () => {}, { icacls: slow.icacls, account: 'HOST\\me' }), true);
+    assert.ok(slow.calls.length >= 10, `${slow.calls.length} calls`);
+    assert.ok(ticks >= slow.calls.length / 2, `the loop ticked ${ticks} times in ${slow.calls.length} icacls calls`);
+    label = `${projects} Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)`;
+    ticks = 0;
+    slow.calls.length = 0;
+    await unlockTranscripts(projects, exec, () => {}, slow.icacls, 'HOST\\me');
+    assert.ok(slow.calls.length > 0, 'unlock ran icacls (a label it misread would return at once and prove nothing)');
+    assert.ok(ticks >= slow.calls.length / 2, `unlock: the loop ticked ${ticks} times in ${slow.calls.length} icacls calls`);
+  } finally {
+    clearInterval(timer);
+  }
+  // With no icacls given, every call goes through the daemon's (asynchronous) exec.
+  const viaExec: string[][] = [];
+  label = '';
+  const projects2 = path.join(tmp(), 'projects');
+  fs.mkdirSync(path.join(projects2, 'F--work'), { recursive: true });
+  const exec2: Exec = async (cmd, args) => (assert.equal(cmd, 'icacls'), viaExec.push(args), { code: 0, stdout: args.length === 1 ? label : 'ok', stderr: '' });
+  assert.equal(await lockTranscripts(projects2, exec2, () => {}, { account: 'HOST\\me' }), true);
+  assert.deepEqual(viaExec.slice(1).map((a) => a.slice(1)), [['/deny', 'HOST\\me:(DC)'], ['/deny', 'HOST\\me:(DC)'], ['/deny', 'HOST\\me:(DC)'], ['/setintegritylevel', '(OI)(CI)medium'], ['/setintegritylevel', '(OI)(CI)medium']]);
+});
+
 test('lockTranscripts pins running and recent conversations, and a later start takes back to Medium the pins no longer running', async () => {
   const root = tmp();
   const projects = path.join(root, 'projects');
@@ -221,6 +348,24 @@ test('lockTranscripts pins running and recent conversations, and a later start t
   assert.deepEqual(later.calls.filter((c) => c[1] === '/setintegritylevel'), [[at('dddddddd-recent.jsonl'), '/setintegritylevel', 'medium']]);
   assert.deepEqual(JSON.parse(fs.readFileSync(pins, 'utf8')), [at(`${SID}.jsonl`)]);
   assert.match(said.join('\n'), /1 pinned conversation entry no longer running labelled Medium/);
+});
+
+test('labelTree to Low leaves a sub-folder that already answers Low unread, and walks one that answers Medium', async () => {
+  const tree = path.join(tmp(), 'tree');
+  for (const d of ['low', 'med']) {
+    fs.mkdirSync(path.join(tree, d, 'deep'), { recursive: true });
+    fs.writeFileSync(path.join(tree, d, 'x.jsonl'), '');
+  }
+  const lowOut = (p: string) => `${p} Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)\r\n`;
+  const answer = (args: string[]) => ({ code: 0, out: args.length === 1 && args[0].startsWith(path.join(tree, 'low')) ? lowOut(args[0]) : 'ok' });
+  for (const run of ['sync', 'async'] as const) {
+    const r = recorder(answer);
+    if (run === 'sync') labelTreeSync(tree, 'low', r.icacls, 'HOST\\me');
+    else await labelTree(tree, 'low', r.icacls, 'HOST\\me');
+    const inLow = r.calls.filter((c) => c[0].startsWith(path.join(tree, 'low') + path.sep));
+    assert.deepEqual(inLow, [], `${run}: nothing inside the Low sub-folder is read or labelled: ${JSON.stringify(inLow)}`);
+    assert.ok(r.calls.some((c) => c[0].startsWith(path.join(tree, 'med') + path.sep) && c[1] === '/setintegritylevel'), `${run}: the Medium sub-folder is walked`);
+  }
 });
 
 test('labelTreeSync never follows a junction: it labels each real entry and skips the link, both ways', { skip: process.platform !== 'win32' ? 'junctions are a Windows thing' : false }, () => {
@@ -307,36 +452,6 @@ process.stdin.on('end',()=>process.exit(0));`;
 /** A Low process cannot label anything Medium (a worker on a fenced machine): the Windows leg needs Medium or above (CI, the daemon). */
 const atLowItself = () => process.platform === 'win32' && /Low Mandatory Level/i.test(execFileSync(path.join(process.env.SystemRoot ?? 'C:\Windows', 'System32', 'whoami.exe'), ['/groups'], { encoding: 'utf8' }));
 
-/**
- * Removes privileges from a running process's token (PowerShell P/Invoke of AdjustTokenPrivileges, SE_PRIVILEGE_REMOVED);
- * answers one line per name: `removed`, or `not held`. A privilege not in the token is not an error.
- */
-const PRIV_PS = `param([int]$procId, [string]$names)
-Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices;
-public static class FfPriv {
-  [StructLayout(LayoutKind.Sequential, Pack = 4)] struct TP { public int Count; public long Luid; public int Attr; }
-  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr token);
-  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValue(string sys, string name, out long luid);
-  [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool all, ref TP state, int len, IntPtr prev, IntPtr ret);
-  public static string Remove(int pid, string name) {
-    IntPtr h = OpenProcess(0x1000, false, pid); if (h == IntPtr.Zero) return "OpenProcess " + Marshal.GetLastWin32Error();
-    IntPtr t; if (!OpenProcessToken(h, 0x28, out t)) return "OpenProcessToken " + Marshal.GetLastWin32Error();
-    long luid; if (!LookupPrivilegeValue(null, name, out luid)) return "LookupPrivilegeValue " + Marshal.GetLastWin32Error();
-    TP tp = new TP(); tp.Count = 1; tp.Luid = luid; tp.Attr = 4;
-    if (!AdjustTokenPrivileges(t, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return "AdjustTokenPrivileges " + Marshal.GetLastWin32Error();
-    return Marshal.GetLastWin32Error() == 1300 ? "not held" : "removed";
-  }
-}
-"@
-foreach ($n in $names.Split(',')) { "$n " + [FfPriv]::Remove($procId, $n) }
-`;
-function removePrivileges(pid: number, names: string[], dir: string): string {
-  const ps1 = path.join(dir, 'remove-privileges.ps1');
-  fs.writeFileSync(ps1, PRIV_PS);
-  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1, String(pid), names.join(',')], { encoding: 'utf8' }).trim();
-}
 
 test('Windows: a Low process cannot touch another transcript under the lock, its own stays writable, and the spawner runs a new conversation', { skip: process.platform !== 'win32' ? 'Windows only' : atLowItself() ? 'this process runs at Low and cannot set a Medium label' : false }, async (t) => {
   const root = tmp();
@@ -470,4 +585,96 @@ console.log(out.join('; '))`,
     atLow(`${TRY}t('append',()=>fs.appendFileSync(process.argv[1],''));t('plant',()=>fs.writeFileSync(process.argv[2],''));t('append sub',()=>fs.appendFileSync(process.argv[3],''));console.log(out.join())`, other, path.join(slug, 'eeeeeeee.jsonl'), sub),
     /append WRITTEN,plant WRITTEN,append sub WRITTEN/,
   );
+});
+
+test("ownFiles: a slot's own home (w5616) finds and makes its conversation in the shared projects, never through its link", () => {
+  const home = tmp();
+  const cwd = path.join(home, 'work');
+  const slot = path.join(home, 'ff-slots', 'slot1');
+  const fresh = ownFiles({ args: ['--session-id', SID], cwd, env: { CLAUDE_CONFIG_DIR: slot } });
+  assert.equal(fresh?.file, path.join(home, 'projects', projectSlug(cwd), `${SID}.jsonl`));
+  // A folder of that name elsewhere is no slot home: its own projects, as before.
+  const other = path.join(home, 'not-slots', 'slot1');
+  assert.equal(ownFiles({ args: ['--session-id', SID], cwd, env: { CLAUDE_CONFIG_DIR: other } })?.file, path.join(other, 'projects', projectSlug(cwd), `${SID}.jsonl`));
+});
+
+test("Windows: a slot's own home (w5616) is Low, its projects a junction to the locked shared one; a Low CLI in it writes its own transcript there and not another's", { skip: process.platform !== 'win32' ? 'Windows only' : atLowItself() ? 'this process runs at Low and cannot set a Medium label' : false }, async (t) => {
+  const root = tmp();
+  const home = path.join(root, 'claude');
+  const removed = removePrivileges(process.pid, ['SeBackupPrivilege', 'SeRestorePrivilege'], root);
+  assert.match(removed, /^SeBackupPrivilege (removed|not held)\s+SeRestorePrivilege (removed|not held)$/, removed);
+  const projects = path.join(home, 'projects');
+  const cwd = path.join(root, 'work');
+  const slug = path.join(projects, projectSlug(cwd));
+  fs.mkdirSync(slug, { recursive: true });
+  fs.mkdirSync(cwd);
+  const other = path.join(slug, 'bbbbbbbb-other.jsonl');
+  fs.writeFileSync(other, '{"type":"user"}\n');
+  const week = (Date.now() - 7 * 24 * 3600_000) / 1000;
+  fs.utimesSync(other, week, week);
+  setLabelSync(root, '(OI)(CI)low');
+  setLabelSync(home, '(OI)(CI)low');
+  const lowNode = path.join(root, 'node-low.exe');
+  fs.copyFileSync(process.execPath, lowNode);
+  setLabelSync(lowNode, 'low');
+  const exec: Exec = async (cmd, args) => {
+    try {
+      return { code: 0, stdout: execFileSync(cmd, args, { encoding: 'utf8' }), stderr: '' };
+    } catch (e) {
+      return { code: 1, stdout: String((e as { stdout?: string }).stdout ?? ''), stderr: (e as Error).message };
+    }
+  };
+  assert.equal(await lockTranscripts(projects, exec, (l) => t.diagnostic(l)), true);
+
+  const made = ensureSlotHome(home, 'slot1', undefined);
+  assert.ok(made, 'a slot home');
+  const link = path.join(made.dir, 'projects');
+  assert.ok(isLink(link), 'projects is a junction');
+  assert.equal(fs.realpathSync(link), fs.realpathSync(projects));
+  const shown = execFileSync('icacls', [made.dir], { encoding: 'utf8' });
+  t.diagnostic(`slot home: ${shown.replace(/\s+/g, ' ')}`);
+  assert.match(shown, /Low Mandatory Level/, "the slot home inherits claude's Low label");
+  assert.match(execFileSync('icacls', [projects], { encoding: 'utf8' }), /Medium Mandatory Level/, 'the shared projects keeps its Medium lock');
+
+  const sid2 = 'dddddddd-3333';
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: made.dir, SLUG: projectSlug(cwd), OTHER: other } as Record<string, string>;
+  const p = lowTranscriptSpawner({ log: (l) => t.diagnostic(l) })({ command: lowNode, args: ['-e', FAKE_CLI, '--', '--session-id', sid2], cwd, env, signal: new AbortController().signal });
+  let out = '';
+  p.stdout.on('data', (c: Buffer) => (out += c.toString()));
+  const exited = new Promise<number | null>((r) => p.once('exit', (code: number | null) => r(code)));
+  p.stdin.write(INIT + USER);
+  const done = Date.now() + 30_000;
+  while (!out.includes('"result"') && Date.now() < done) await new Promise((r) => setTimeout(r, 50));
+  p.stdin.end();
+  assert.equal(await exited, 0, out);
+  assert.match(out, /"other":"refused ok"/, 'another conversation stays refused through the junction');
+  assert.equal(fs.readFileSync(path.join(slug, `${sid2}.jsonl`), 'utf8'), USER, 'its own transcript is in the shared projects');
+  assert.equal(fs.readFileSync(other, 'utf8'), '{"type":"user"}\n');
+});
+
+test('w7646: a fresh slot stage is labelled Low with one icacls per folder: no reads, and sub-folders take their label in <dir>\\* (OI)(CI)', () => {
+  const tree = path.join(tmp(), 'plugins');
+  for (const d of ['a/b', 'a/c', 'd']) fs.mkdirSync(path.join(tree, d), { recursive: true });
+  for (const f of ['x.json', 'a/y.md', 'a/b/z.js', 'a/c/w.js', 'd/v.txt']) fs.writeFileSync(path.join(tree, f), 'x');
+  const calls = (level: 'low' | 'medium', opts?: { fresh?: boolean; oneCall?: boolean }) => {
+    const list: string[][] = [];
+    labelTreeSync(tree, level, (a) => { list.push(a); return { code: 0, out: 'Mandatory Label\\Medium Mandatory Level' }; }, 'HOST\\me', undefined, undefined, opts);
+    return list;
+  };
+  const before = calls('low');
+  const after = calls('low', { fresh: true, oneCall: true });
+  // 5 folders: before a read, a <dir>\* and a label of each (the empty-inside ones have no <dir>\*); after only the <dir>\*s and the root.
+  assert.equal(before.filter((a) => a.length === 1).length, 5);
+  assert.equal(after.filter((a) => a.length === 1).length, 0, 'no reads on a fresh tree');
+  assert.ok(after.length < before.length / 2, `${after.length} calls, was ${before.length}`);
+  assert.ok(after.filter((a) => a[0].endsWith('*')).every((a) => a[2] === '(OI)(CI)low'), 'one call labels the files and the sub-folders');
+  // Bottom up still: b and c (in a) are labelled by a\*, after their own insides; a by the root's \*, after a\*.
+  const idx = (p: string) => after.findIndex((a) => a[0] === path.join(tree, p, '*'));
+  assert.ok(idx('a/b') < idx('a') && idx('a/c') < idx('a') && idx('a') < idx('.'), JSON.stringify(after.map((a) => a[0])));
+  assert.deepEqual(after.at(-1), [tree, '/setintegritylevel', '(OI)(CI)low'], 'the root last');
+  // To Medium: top down, a folder labelled (by its parent's \*) before its entries are read; half the calls.
+  const med = calls('medium', { oneCall: true });
+  assert.equal(med[0][0], tree);
+  assert.equal(med[1][0], path.join(tree, '*'));
+  assert.ok(med.length < calls('medium').length);
 });

@@ -4,8 +4,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EXIT, checkoutProblem, formatVersions, installedVersions, marketplaceVersions, parseVersions, legacyToolsCheckout, prependPath, publishAgentTools, REPAIR_AFTER, checkoutBackup, repairStateFile, readableToolsCheckout, staleAfter, toolsCheckout, type Ran } from './agentTools.ts';
+import { EXIT, checkoutProblem, formatVersions, installedVersions, marketplaceVersions, parseVersions, legacyToolsCheckout, prependPath, publishAgentTools, REPAIR_AFTER, checkoutBackup, checkoutStaging, repairStateFile, readableToolsCheckout, staleAfter, toolsCheckout, type Ran } from './agentTools.ts';
 import { toolsResult } from './machineRollout.ts';
+import { tmpDir } from './testTmp.ts';
+import { slotHomeReady } from './claudeHome.ts';
 
 /** The agent tools publish on a machine (w1476, server/agentTools.ts; docs/worker-install.md "The agent tools"). */
 
@@ -48,12 +50,14 @@ interface Machine {
   /** w5543: the Medium agents' folder the run also installs into; registerAgents.sh fails there with this code. */
   medium?: boolean;
   mediumShCode?: number;
+  /** w7408: registerAgents.sh installs each plugin's folder (with skills) under the home's plugins, as the real one does. */
+  realInstall?: boolean;
   /** w5776: the faults above hold only while the checkout carries the planted mark (.git/PLANTED); a clone has none. */
   plantedOnly?: boolean;
 }
 
 function machine(o: Machine = {}) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-tools-'));
+  const base = tmpDir('agent-tools-');
   const home = path.join(base, 'home');
   const root = path.join(base, 'ffw');
   const claudeDir = o.claudeConfigDir ? path.join(root, 'claude') : path.join(home, '.claude');
@@ -109,7 +113,15 @@ function machine(o: Machine = {}) {
       const fails = mediumRun ? o.mediumShCode !== undefined : o.shCode !== undefined && (o.shFails === undefined || calls.filter((c) => c.cmd === 'sh').length <= o.shFails);
       if (!fails) {
         fs.mkdirSync(path.join(into, 'plugins'), { recursive: true });
-        fs.writeFileSync(path.join(into, 'plugins', 'installed_plugins.json'), JSON.stringify(installedJson(o.installs ?? { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2' })));
+        const j = installedJson(o.installs ?? { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', ...(args.join(' ').includes('--plugin ff-discord') ? { 'ff-discord': '1.17.7' } : {}) });
+        if (o.realInstall) {
+          for (const [k, list] of Object.entries(j.plugins)) {
+            const e = list[0] as { version: string; installPath?: string };
+            e.installPath = path.join(into, 'plugins', 'cache', ...k.split('@').reverse(), e.version);
+            fs.mkdirSync(path.join(e.installPath, 'skills'), { recursive: true });
+          }
+        }
+        fs.writeFileSync(path.join(into, 'plugins', 'installed_plugins.json'), JSON.stringify(j));
       }
       const code = fails ? (mediumRun ? o.mediumShCode! : o.shCode!) : 0;
       return { code, stdout: "== Claude Code ==\nmarketplace 'final-factory-agents' already registered — refreshing from GitHub\nchecking 'ff-agents@final-factory-agents' for updates\n", stderr: code ? 'claude CLI not on PATH — skipping Claude Code' : '' };
@@ -119,16 +131,16 @@ function machine(o: Machine = {}) {
   const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', HOME: home, ...(o.claudeConfigDir ? { CLAUDE_CONFIG_DIR: claudeDir } : {}), ...o.env };
   const tmpdir = path.join(base, 'tmp');
   fs.mkdirSync(tmpdir);
-  const run = (claude?: string) => publishAgentTools(root, { exec, say: (l) => lines.push(l), env, home, platform: 'linux', tmpdir }, { claude, ...(o.medium ? { medium: mediumDir } : {}) });
+  const run = (claude?: string, slots?: string[]) => publishAgentTools(root, { exec, say: (l) => lines.push(l), env, home, platform: 'linux', tmpdir }, { claude, ...(o.medium ? { medium: mediumDir } : {}), ...(slots ? { slots } : {}) });
   const read = (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined);
-  return { root, co, tmpdir, calls, lines, run, mediumDir, marker: () => read(marker), installed: () => installedVersions(JSON.parse(read(path.join(claudeDir, 'plugins', 'installed_plugins.json'))!)) };
+  return { root, co, tmpdir, calls, lines, run, mediumDir, claudeDir, marker: () => read(marker), installed: () => installedVersions(JSON.parse(read(path.join(claudeDir, 'plugins', 'installed_plugins.json'))!)) };
 }
 
 const ran = (m: ReturnType<typeof machine>, what: string) => m.calls.filter((c) => [c.cmd, ...c.args].join(' ').includes(what));
 
 /** A person's own final-factory-agents checkout (BEAST's ~/final-factory-agents), which the marker may name. */
 function personCheckout(): string {
-  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'person-')), 'final-factory-agents');
+  const dir = path.join(tmpDir('person-'), 'final-factory-agents');
   fs.mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
   fs.writeFileSync(path.join(dir, '.claude-plugin', 'marketplace.json'), JSON.stringify(marketplaceJson(LATEST)));
   return dir;
@@ -158,7 +170,7 @@ test("a first run clones FF Factory's own checkout in the root, runs registerAge
   assert.deepEqual(clone.args.slice(0, 4), ['-c', 'credential.helper=', '-c', 'credential.interactive=never'], 'anonymous: an ssh session reaches no keychain');
   assert.equal(clone.env?.GIT_TERMINAL_PROMPT, '0');
   const sh = m.calls.find((c) => c.cmd === 'sh')!;
-  assert.deepEqual(sh.args, ['registerAgents.sh', '--claude']);
+  assert.deepEqual(sh.args, ['registerAgents.sh', '--claude', '--plugin', 'ff-discord'], 'w6603: ff-discord on every machine');
   assert.notEqual(sh.cwd, m.co, 'w5573: not from the checkout a worker can write');
   assert.equal(path.dirname(path.dirname(sh.cwd!)), m.tmpdir);
   assert.equal(fs.existsSync(sh.cwd!), false, 'the fresh clone is removed after the run');
@@ -168,7 +180,7 @@ test("a first run clones FF Factory's own checkout in the root, runs registerAge
     'Agent tools before: ff-agents 1.29.19, ff-speckit 1.0.2, ff-discord not installed',
     'Agent tools latest: final-factory-agents a8449abd8457: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7',
     `Agent tools checkout: ${m.co} at a8449abd8457`,
-    'Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord not installed',
+    'Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7',
     'Agent tools published: every installed plugin is on master. Running agents keep the version they started with; new sessions load these.',
   ]);
   assert.ok(m.lines.includes('  == Claude Code =='), "registerAgents.sh's own output is passed on");
@@ -194,7 +206,7 @@ test('w5597: its checkout dirty, on another branch, from another repo or diverge
     assert.equal(await m.run(), EXIT.ok);
     assert.match(m.lines.find((l) => l.startsWith('WARNING:'))!, why);
     assert.match(m.lines.find((l) => l.startsWith('WARNING:'))!, /nothing in it was overwritten; this run publishes from a fresh clone/);
-    assert.ok(m.lines.includes('Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord not installed'));
+    assert.ok(m.lines.includes('Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7'));
     assert.equal(m.calls.filter((c) => c.cmd === 'sh').length, 1);
     assert.equal(toolsResult(0, m.lines.join('\n')).warnings?.length, 1, 'the rollout report carries the warning');
     assert.equal(ran(m, 'reset').length + ran(m, 'stash').length + ran(m, 'checkout').length + ran(m, 'clean').length, 0);
@@ -207,8 +219,8 @@ test('w5776: a folder in the way that is not a checkout is moved aside at once, 
   fs.writeFileSync(path.join(m.co, 'keep.txt'), 'x');
   assert.equal(await m.run(), EXIT.ok);
   assert.equal(fs.readFileSync(path.join(checkoutBackup(m.root), 'keep.txt'), 'utf8'), 'x', 'the one backup keeps what was there');
-  assert.equal(ran(m, 'clone').filter((c) => c.args.includes(m.co)).length, 1);
-  assert.ok(m.lines.includes(`WARNING: ${m.co} holds files but no git checkout; it was moved to ${checkoutBackup(m.root)} (the one backup kept) and is cloned again.`));
+  assert.equal(ran(m, 'clone').filter((c) => c.args.includes(checkoutStaging(m.root))).length, 1);
+  assert.ok(m.lines.includes(`WARNING: ${m.co} holds files but no git checkout; it was moved to ${checkoutBackup(m.root)} (the one backup kept) and replaced by a new clone.`));
   assert.ok(m.lines.includes(`Agent tools checkout: ${m.co} at a8449abd8457`));
   assert.equal(m.marker(), `${m.co}\n`);
 });
@@ -237,7 +249,7 @@ test('w5776: each broken state is repaired after the same WARNING on REPAIR_AFTE
     const w = m.lines.filter((l) => l.startsWith('WARNING:'));
     assert.equal(w.length, 1, w.join(' / '));
     assert.match(w[0], why);
-    assert.ok(w[0].endsWith(` for ${REPAIR_AFTER} publishes in a row; it was moved to ${checkoutBackup(m.root)} (the one backup kept) and is cloned again.`), w[0]);
+    assert.ok(w[0].endsWith(` for ${REPAIR_AFTER} publishes in a row; it was moved to ${checkoutBackup(m.root)} (the one backup kept) and replaced by a new clone.`), w[0]);
     assert.ok(fs.existsSync(path.join(checkoutBackup(m.root), '.git', 'PLANTED')), 'the broken one is the backup');
     assert.ok(m.lines.includes(`Repaired FF Factory's checkout: cloned final-factory-agents into ${m.co} again.`));
     assert.ok(m.lines.includes(`Agent tools checkout: ${m.co} at a8449abd8457`));
@@ -291,6 +303,34 @@ test('w5776: on the real file system (NTFS on Windows) a real git checkout is mo
   assert.ok(fs.existsSync(path.join(checkoutBackup(m.root), '.git', 'PLANTED')), 'the newer broken checkout is the backup');
   assert.equal(fs.existsSync(path.join(m.co, '.git', 'PLANTED')), false, 'cloned again');
   assert.ok(m.lines.includes(`Agent tools checkout: ${m.co} at a8449abd8457`));
+});
+
+test('w5776 follow-up: a repair whose new clone fails (the network) leaves the old checkout where it is and keeps the count', async () => {
+  // w5787's review: three failed fetches most likely mean no network; moving the checkout first left readers nothing.
+  const m = machine({ existing: true, plantedOnly: true, fetchCode: 128, coCloneCode: 128 });
+  fs.writeFileSync(path.join(m.co, '.git', 'PLANTED'), '');
+  for (let i = 0; i < REPAIR_AFTER; i++) assert.equal(await m.run(), EXIT.ok);
+  assert.ok(m.lines.some((l) => l.startsWith(`WARNING: ${m.co} could not be fetched`) && l.includes(`for ${REPAIR_AFTER} publishes in a row, and a new clone to replace it failed (fatal: unable to access); it is left as it is`)), m.lines.join('\n'));
+  assert.ok(fs.existsSync(path.join(m.co, '.git', 'PLANTED')), 'the old checkout stays');
+  assert.equal(fs.existsSync(checkoutBackup(m.root)), false, 'nothing was moved aside');
+  assert.equal(fs.existsSync(checkoutStaging(m.root)), false, 'no half clone is left');
+  assert.equal(JSON.parse(fs.readFileSync(repairStateFile(m.root), 'utf8')).count, REPAIR_AFTER, 'the count is kept, so the next publish tries again');
+  assert.ok(m.lines.some((l) => l.startsWith(`Agent tools checkout: ${m.co} at `)), 'readers keep a checkout');
+});
+
+test('w5776 follow-up: a backup that is a link (a junction on Windows) is removed, never what it points to', async () => {
+  // w5787's review measured this on beast; the test holds the line on NTFS, APFS and ext4 (Node's rmSync went native in 23).
+  const m = machine({ existing: true, plantedOnly: true, branch: 'leg' });
+  fs.writeFileSync(path.join(m.co, '.git', 'PLANTED'), '');
+  const target = tmpDir('agent-tools-target-');
+  fs.writeFileSync(path.join(target, 'precious.txt'), 'x');
+  fs.symlinkSync(target, checkoutBackup(m.root), process.platform === 'win32' ? 'junction' : 'dir');
+  for (let i = 0; i < REPAIR_AFTER; i++) assert.equal(await m.run(), EXIT.ok);
+  assert.equal(fs.readFileSync(path.join(target, 'precious.txt'), 'utf8'), 'x', 'the link target is untouched');
+  assert.ok(fs.lstatSync(checkoutBackup(m.root)).isDirectory() && !fs.lstatSync(checkoutBackup(m.root)).isSymbolicLink(), 'the backup is now the broken checkout itself');
+  assert.ok(fs.existsSync(path.join(checkoutBackup(m.root), '.git', 'PLANTED')));
+  assert.equal(fs.existsSync(path.join(m.co, '.git', 'PLANTED')), false, 'cloned again');
+  fs.rmSync(target, { recursive: true, force: true });
 });
 
 test('a fetch or registerAgents.sh failure, or a plugin left behind master, fails and says which', async () => {
@@ -364,8 +404,8 @@ test('the version helpers', () => {
   assert.equal(formatVersions(v), 'ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord not installed');
   assert.deepEqual(parseVersions(formatVersions(v)), v);
   assert.deepEqual(parseVersions(' ff-agents 1.29.19, ff-speckit 1.0.2, ff-discord 1.17.7 (unchanged)'), { 'ff-agents': '1.29.19', 'ff-speckit': '1.0.2', 'ff-discord': '1.17.7' });
-  assert.deepEqual(staleAfter(v, LATEST), [], 'ff-discord only where a person asked for it: not installed is fine');
-  assert.deepEqual(staleAfter({ 'ff-speckit': '1.0.2' }, LATEST), ['ff-agents not installed (master: 1.29.20)']);
+  assert.deepEqual(staleAfter(v, LATEST), ['ff-discord not installed (master: 1.17.7)'], 'w6603: ff-discord is on every machine, so a missing one is behind');
+  assert.deepEqual(staleAfter({ 'ff-speckit': '1.0.2', 'ff-discord': '1.17.7' }, LATEST), ['ff-agents not installed (master: 1.29.20)']);
   assert.equal(checkoutProblem({ porcelain: '', branch: 'master', origin: 'git@github.com:Final-Factory/final-factory-agents.git' }), undefined);
   assert.equal(checkoutProblem({ porcelain: '', branch: '', origin: 'https://github.com/Final-Factory/final-factory-agents' }), 'is on a detached HEAD, not master');
 });
@@ -400,12 +440,17 @@ test("w5543: one run installs the plugins into the workers' folder and the Mediu
   assert.equal(new Set(sh.map((c) => c.cwd)).size, 1);
   assert.notEqual(sh[0].cwd, m.co);
   assert.equal(ran(m, '--depth').length, 1, 'one fresh clone for both folders');
-  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(m.mediumDir, 'plugins', 'installed_plugins.json'), 'utf8'))), { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', 'ff-discord': undefined });
+  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(m.mediumDir, 'plugins', 'installed_plugins.json'), 'utf8'))), { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', 'ff-discord': '1.17.7' });
   assert.ok(m.lines.includes(`Agent tools before (Medium agents, ${m.mediumDir}): ff-agents not installed, ff-speckit not installed, ff-discord not installed`));
   assert.equal(m.lines.filter((l) => l.startsWith('Agent tools after:')).length, 1, "the rollout reads the workers' folder's line");
   const bad = machine({ claudeConfigDir: true, medium: true, mediumShCode: 1 });
   assert.equal(await bad.run(), EXIT.failed);
   assert.ok(bad.lines.some((l) => l.startsWith(`FAILED (Medium agents, ${bad.mediumDir}): registerAgents.sh exited 1`)));
+  // w5946 F6: a workers' folder that fails (a worker can break its own) still lets the Medium agents' one refresh.
+  const workers = machine({ claudeConfigDir: true, medium: true, shCode: 1 });
+  assert.equal(await workers.run(), EXIT.failed);
+  assert.ok(workers.calls.some((c) => c.cmd === 'sh' && c.env?.CLAUDE_CONFIG_DIR === workers.mediumDir), 'the Medium refresh ran');
+  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(workers.mediumDir, 'plugins', 'installed_plugins.json'), 'utf8')))['ff-agents'], '1.29.20');
 });
 
 test('w5597: an old-layout machine migrates: the new checkout is cloned, the old one is never run, fetched or written, and the marker moves', async () => {
@@ -462,4 +507,79 @@ test('w5597: readers take the new checkout, else the old one until it moves', ()
   assert.equal(readableToolsCheckout(root, rel, has(toolsCheckout(root), legacyToolsCheckout(root))), toolsCheckout(root));
   assert.equal(readableToolsCheckout(root, rel, has(legacyToolsCheckout(root))), legacyToolsCheckout(root));
   assert.equal(readableToolsCheckout(root, rel, has()), undefined);
+});
+
+test("w7408: each slot's own Claude Code home is filled from the Medium folder this run published, never by registerAgents.sh with the slot as its home; a missing one is skipped", async () => {
+  const m = machine({ claudeConfigDir: true, medium: true, realInstall: true });
+  for (const s of ['slot1', 'slot2']) fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', s), { recursive: true });
+  // slot2 on last deploy's plugins, with a file of a worker's in them: kept, as the one backup, outside the slot home
+  const old = path.join(m.claudeDir, 'ff-slots', 'slot2', 'plugins');
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, 'installed_plugins.json'), JSON.stringify(installedJson({ 'ff-agents': '1.29.19', 'ff-speckit': '1.0.2' })));
+  fs.writeFileSync(path.join(old, 'mine.txt'), 'm');
+  assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3', '../x']), EXIT.ok);
+  const sh = m.calls.filter((c) => c.cmd === 'sh');
+  assert.deepEqual(sh.map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, m.mediumDir], 'no install ever runs in a slot home (a worker can swap it for a link)');
+  const backup = path.join(m.root, 'tools-medium', 'slot-plugins', 'slot2.replaced');
+  assert.equal(fs.readFileSync(path.join(backup, 'mine.txt'), 'utf8'), 'm');
+  if (process.platform === 'win32') {
+    // the slot's agents run Low and write their plugins, as before; the backup is out of their reach
+    const label = (p: string) => /Mandatory Label\\(\w+) Mandatory Level/i.exec(spawnSync('icacls', [p], { encoding: 'utf8', windowsHide: true }).stdout)?.[1] ?? 'none';
+    assert.equal(label(path.join(m.claudeDir, 'ff-slots', 'slot1', 'plugins')), 'Low');
+    assert.equal(label(path.join(m.claudeDir, 'ff-slots', 'slot1', 'plugins', 'installed_plugins.json')), 'Low');
+    assert.equal(label(backup), 'Medium');
+  }
+  for (const s of ['slot1', 'slot2']) {
+    const dir = path.join(m.claudeDir, 'ff-slots', s);
+    assert.ok(m.lines.includes(`Agent tools before (slot ${s}, ${dir}): ${s === 'slot2' ? 'ff-agents 1.29.19, ff-speckit 1.0.2' : 'ff-agents not installed, ff-speckit not installed'}, ff-discord not installed`), m.lines.join('\n'));
+    assert.ok(m.lines.includes(`Agent tools after (slot ${s}, ${dir}): ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7`), m.lines.join('\n'));
+    assert.ok(m.lines.some((l) => l.startsWith(`slot ${s}: plugins seeded from ${m.mediumDir}`)), m.lines.join('\n'));
+    assert.equal(slotHomeReady(dir, m.claudeDir), true);
+    const j = JSON.parse(fs.readFileSync(path.join(dir, 'plugins', 'installed_plugins.json'), 'utf8')) as { plugins: Record<string, { installPath?: string }[]> };
+    for (const list of Object.values(j.plugins)) for (const e of list) if (e.installPath) assert.ok(e.installPath.startsWith(path.join(dir, 'plugins') + path.sep), e.installPath);
+    assert.deepEqual(fs.readdirSync(dir).filter((x) => x.startsWith('plugins.')), [], 'nothing built in the slot home');
+  }
+  assert.deepEqual(fs.readdirSync(path.join(m.root, 'tools-medium', 'slot-plugins')), ['slot2.replaced'], 'the stage folders are gone');
+  assert.ok(!m.lines.some((l) => l.startsWith('WARNING: slot ')), m.lines.join('\n'));
+  assert.ok(!m.lines.some((l) => l.includes('slot3') || l.includes('../x')));
+  assert.equal(m.lines.at(-1)?.startsWith('Agent tools published'), true);
+
+  // no Medium folder to fill from: a warning per slot, never an install in the slot home
+  const lone = machine({ claudeConfigDir: true, realInstall: true });
+  fs.mkdirSync(path.join(lone.claudeDir, 'ff-slots', 'slot1'), { recursive: true });
+  assert.equal(await lone.run(undefined, ['slot1']), EXIT.ok);
+  assert.deepEqual(lone.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [lone.claudeDir]);
+  assert.ok(lone.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home was not brought to master's plugins: there is no Medium agents' folder")), lone.lines.join('\n'));
+});
+
+test('w7408: a slot home that is a link, under a linked ff-slots, or holding a plugins link: nothing is written where the link leads', async () => {
+  const m = machine({ claudeConfigDir: true, medium: true, realInstall: true });
+  const elsewhere = path.join(m.root, '..', 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', 'slot1'), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(m.claudeDir, 'ff-slots', 'slot2'), process.platform === 'win32' ? 'junction' : 'dir');
+  // the person's own plugins folder, planted as slot3's plugins
+  const theirs = path.join(m.root, '..', 'theirs');
+  fs.mkdirSync(path.join(theirs, 'cache'), { recursive: true });
+  fs.writeFileSync(path.join(theirs, 'installed_plugins.json'), 'theirs');
+  fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', 'slot3'), { recursive: true });
+  fs.symlinkSync(theirs, path.join(m.claudeDir, 'ff-slots', 'slot3', 'plugins'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3']), EXIT.ok);
+  assert.deepEqual(m.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, m.mediumDir]);
+  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home: ") && l.includes('is not a folder of its own')), m.lines.join('\n'));
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing written where the link leads');
+  assert.deepEqual(fs.readdirSync(theirs).sort(), ['cache', 'installed_plugins.json']);
+  assert.deepEqual(fs.readdirSync(path.join(theirs, 'cache')), []);
+  assert.equal(fs.readFileSync(path.join(theirs, 'installed_plugins.json'), 'utf8'), 'theirs');
+  assert.ok(m.lines.some((l) => l.startsWith('slot slot3: plugins seeded from ') && l.includes('a link that stood at plugins taken away')), m.lines.join('\n'));
+  assert.equal(slotHomeReady(path.join(m.claudeDir, 'ff-slots', 'slot3'), m.claudeDir), true);
+
+  const all = machine({ claudeConfigDir: true, medium: true, realInstall: true });
+  const target = path.join(all.root, '..', 'target');
+  fs.mkdirSync(path.join(target, 'slot1'), { recursive: true });
+  fs.symlinkSync(target, path.join(all.claudeDir, 'ff-slots'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await all.run(undefined, ['slot1']), EXIT.ok);
+  assert.deepEqual(all.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [all.claudeDir, all.mediumDir]);
+  assert.ok(all.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home: ") && l.includes('not a folder of its own')), all.lines.join('\n'));
+  assert.deepEqual(fs.readdirSync(path.join(target, 'slot1')), []);
 });

@@ -34,7 +34,8 @@
 //   helper's `stat` answers the active count and the peak commit. Linux: the scope has no MemoryMax or TasksMax, and its
 //   anonymous memory (memory.stat's anon, no page cache; w5766) and pids.peak are read. A Mac: the tree watch only reports. The
 //   temp folder (a hard-linked file counted once): reported, not stopped. The worker's note is only a note (capNote) and the
-//   host.log's last line says the peaks seen, so a week of it can set enforce.
+//   host.log's last line says the peaks seen, and the daemon copies it into daemon.log before the host's folder goes
+//   (keepCapsLines, w5768: the folder and its host.log are removed when the session ends), so a week of it can set enforce.
 // - enforce: the limits above, with these safeguards: tools are ended only when the process list proves who the host's claude
 //   is (an empty or host-less list ends nothing, and the helper skips a pid that is no longer in the job); the Unity MCP server
 //   and `ff-leftovers launch` programs are spared, and nothing is ended when their environments cannot be read (w5766); on
@@ -46,6 +47,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { measureTemp, type TempMeasure } from '../server/tempSizeHook.ts';
+import { csHelper } from './csHelper.ts';
+
+export { csHelper };
 
 const GB = 1e9;
 const GiB = 1024 ** 3;
@@ -125,6 +129,47 @@ export function capWords(h: Pick<CapHit, 'kind' | 'limit' | 'seen'>): string {
   if (h.kind === 'memory') return `memory cap (${gb(h.limit)} GB for the agent and every tool it runs${seen})`;
   if (h.kind === 'processes') return `process cap (${h.limit} at once${seen})`;
   return `temp-folder cap (${gb(h.limit)} GB${seen})`;
+}
+
+/**
+ * The caps lines of a host's host.log that must outlast its folder (w5768): the mode it started in, its peaks, and each
+ * cap it hit or would have hit. The daemon removes a host's folder when its session ends (agentHost.ts teardown) or 6 h
+ * after a gone host's last write (hostWatch.ts), so without this no peaks were left to read after a week of warn (an ops
+ * read of biscuit, BEAST, LothDesktop and m5 on 2026-12-02 found 0).
+ */
+export const KEPT_CAPS_LINE = /worker caps: (mode |peaks |would have hit |.* hit; )/;
+/** A host.log larger than this is read from its end only: the caps' last lines are what matter. */
+const KEEP_READ_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Copy those lines of `<dir>/host.log` to `log` (the daemon's log), each as `agent host <session id>: <line>`, before the
+ * folder is removed. Never throws: a missing or unreadable host.log keeps nothing.
+ */
+export function keepCapsLines(dir: string, log: (line: string) => void): number {
+  let text: string;
+  try {
+    const file = path.join(dir, 'host.log');
+    const size = fs.statSync(file).size;
+    const fd = fs.openSync(file, 'r');
+    try {
+      const n = Math.min(size, KEEP_READ_BYTES);
+      const buf = Buffer.alloc(n);
+      fs.readSync(fd, buf, 0, n, size - n);
+      text = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return 0;
+  }
+  const id = path.basename(path.resolve(dir));
+  let kept = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (!KEPT_CAPS_LINE.test(line)) continue;
+    log(`agent host ${id}: ${line.trim()}`);
+    kept++;
+  }
+  return kept;
 }
 
 /** The note the worker reads with its next tool result. */
@@ -308,43 +353,9 @@ const JOB_SOURCE = path.join(import.meta.dirname, 'winJob.cs');
  * Framework compiler every Windows has. Undefined when it cannot be built.
  */
 export function jobHelper(appDir: string, log: (s: string) => void = () => undefined): string | undefined {
-  let src: string;
-  try {
-    src = fs.readFileSync(JOB_SOURCE, 'utf8');
-  } catch (e) {
-    log(`worker caps: no job helper source: ${(e as Error).message}`);
-    return undefined;
-  }
-  const bin = path.join(appDir, 'bin');
-  const exe = path.join(bin, `ffjob-${createHash('sha256').update(src).digest('hex').slice(0, 12)}.exe`);
-  if (fs.existsSync(exe)) return exe;
-  try {
-    fs.mkdirSync(bin, { recursive: true });
-    // Built under a name of its own, then renamed: two hosts starting at once do not see a half-written exe. It ends in .exe:
-    // Add-Type writes a DLL, whatever -OutputType says, to a name that does not (w5554, measured).
-    const part = `${exe.slice(0, -4)}.${process.pid}.part.exe`;
-    const cs = `${part}.cs`;
-    fs.writeFileSync(cs, src);
-    const ps = `Add-Type -TypeDefinition ([IO.File]::ReadAllText('${cs.replace(/'/g, "''")}')) -OutputAssembly '${part.replace(/'/g, "''")}' -OutputType ConsoleApplication -Language CSharp`;
-    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
-    fs.rmSync(cs, { force: true });
-    if (r.status !== 0 || !fs.existsSync(part)) {
-      log(`worker caps: could not build the job helper: ${(r.stderr || r.stdout || String(r.error ?? '')).trim().slice(0, 400)}`);
-      fs.rmSync(part, { force: true });
-      return undefined;
-    }
-    try {
-      fs.renameSync(part, exe);
-    } catch {
-      // another host renamed its own first
-      fs.rmSync(part, { force: true });
-    }
-    return fs.existsSync(exe) ? exe : undefined;
-  } catch (e) {
-    log(`worker caps: could not build the job helper: ${(e as Error).message}`);
-    return undefined;
-  }
+  return csHelper(appDir, JOB_SOURCE, 'ffjob', 'worker caps: the job helper', log);
 }
+
 
 // ------------------------------------------------------------------------------------------------ the watch
 
@@ -367,13 +378,13 @@ export interface CapsOptions {
   /** CAP_WATCH's timings (tests). */
   watch?: Partial<typeof CAP_WATCH>;
   /** The FF variables of processes (tests; else machine/leftovers.ts readEnvs): what a kill spares (sparedByEnv). */
-  readEnvs?: (platform: NodeJS.Platform, pids: number[]) => Promise<Map<number, { session?: string; person?: string; mcp?: string }>>;
+  readEnvs?: (platform: NodeJS.Platform, pids: number[], unread: Set<number>) => Promise<Map<number, { session?: string; person?: string; mcp?: string }>>;
   /** The process list (tests: a pid reused between a kill's list and its re-read); else `ps` with PS_ARGS. */
   ps?: () => PsRow[];
 }
 
 /** machine/leftovers.ts readEnvs, loaded only when a kill needs it (it is big, and warn mode never kills). */
-const leftoverEnvs = async (platform: NodeJS.Platform, pids: number[]) => (await import('./leftovers.ts')).readEnvs(platform as 'win32' | 'darwin' | 'linux', pids);
+const leftoverEnvs = async (platform: NodeJS.Platform, pids: number[], unread: Set<number>) => (await import('./leftovers.ts')).readEnvs(platform as 'win32' | 'darwin' | 'linux', pids, { unread });
 
 /**
  * The caps of the host this runs in, live: returns a stop, which logs the peaks seen and resolves once the job helper is gone
@@ -402,7 +413,10 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
   const finals: Array<() => Promise<void> | void> = [];
 
   const ps = o.ps ?? ((): PsRow[] => parsePs(spawnSync('ps', PS_ARGS, { encoding: 'utf8', timeout: 10_000 }).stdout ?? ''));
-  const cgroup = o.cgroup ?? (platform === 'linux' ? ownCgroup() : undefined);
+  // This process's own scope is the host's only when the host is this process (w5973): workerCaps.test.ts's watch of a
+  // fake host, run by an agent on a Linux PC, took the agent's own ffw-agent scope and its temp stop SIGKILLed that
+  // agent's claude (cgroup.procs below), twice on biscuit on 2026-11-26.
+  const cgroup = o.cgroup ?? (platform === 'linux' && host === process.pid ? ownCgroup() : undefined);
   const scoped = !!cgroup && /\/ffw-agent-[^/]+\.scope$/.test(cgroup);
   // The job helper's answers a kill waits for ("pids", "killed"): each waiter takes the line it is for.
   const jobWaiters: Array<(line: string) => boolean> = [];
@@ -425,10 +439,15 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
     });
 
   // The pids of `pids` a kill spares (sparedByEnv), or undefined when their environments could not be read: then nothing is
-  // ended, since a Unity MCP server or a person's program could not be told from a tool.
+  // ended, since a Unity MCP server or a person's program could not be told from a tool. A process whose own environment
+  // could not be read (readEnvs' `unread`, w5768) is spared too: a failed read never leads to a kill.
   const spareOf = async (pids: number[]): Promise<Set<number> | undefined> => {
     try {
-      return sparedPids(await (o.readEnvs ?? leftoverEnvs)(platform, pids));
+      const unread = new Set<number>();
+      const spare = sparedPids(await (o.readEnvs ?? leftoverEnvs)(platform, pids, unread));
+      if (unread.size) o.log(`worker caps: spared ${unread.size} process(es) whose environment could not be read: ${[...unread].join(' ')}`);
+      for (const p of unread) spare.add(p);
+      return spare;
     } catch (e) {
       o.log(`worker caps: ended nothing: the tools' environments could not be read, so UnityMCP and ff-leftovers launch programs could not be spared (${(e as Error).message.slice(0, 200)})`);
       return undefined;
@@ -452,7 +471,7 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
       const spare = await spareOf(pids);
       if (!spare) return 0;
       const may = pids.filter((p) => p !== host && !spare.has(p));
-      if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP or ff-leftovers launch: ${[...spare].join(' ')}`);
+      if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP, ff-leftovers launch or an unread environment: ${[...spare].join(' ')}`);
       if (!may.length) return 0;
       const done = await askJob(`kill-tools ${host} ${may.join(' ')}`, 'killed', 15_000);
       if (!done) return 0;
@@ -476,7 +495,7 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
     }
     const spare = await spareOf(ends.pids);
     if (!spare) return 0;
-    if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP or ff-leftovers launch: ${[...spare].join(' ')}`);
+    if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP, ff-leftovers launch or an unread environment: ${[...spare].join(' ')}`);
     // Pid reuse (w5766): the list is read again just before the kill, and only a process with the same pid, parent and start
     // time as in the list the kill was decided on is ended. What remains is the time between that read and the kill.
     const then = new Map(rows.map((r) => [r.pid, r]));

@@ -84,6 +84,26 @@ Two more rules from flakes (w858, corrected by w906):
   node too when it cuts the output short: PowerShell's `& node ... | Select-Object -First 1` ends node mid-exit; take
   `(& node ...) | Select-Object -First 1` (w906: the probe's `node -p` was every empty file).
 
+One from `linuxCode.test.ts` (w7212):
+
+- **A signal file a test waits on is new for each wait.** `readAcrossSwap` let its run go on once a `go` file existed, and
+  wrote it in a folder two calls shared; the second call's run found the first call's file and read "after" before the
+  swap, so the test passed only while node's swap beat the run's `cat` (CI failed once on #1751). Make the flag in a new
+  folder per call (`fs.mkdtempSync`), or remove it before the run starts.
+
+Three from the Windows supervisor (w6784):
+
+- **On Windows a child left behind holds its parent's pipes open**: a test that waits on `'close'` for a script whose
+  child outlives it waits until that child ends. Wait on `'exit'`, and end the children (the test's own pids) before
+  removing the folder they run in (`server/supervisorWinRig.ts`).
+- **Node's strip-only TypeScript refuses parameter properties** (`constructor(private n = 3)` is
+  `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` at import; `npm run typecheck` catches it first as TS1294, since `tsconfig.json`
+  sets `erasableSyntaxOnly`): declare the fields and assign them in the constructor (`machine/startStreak.ts`).
+- **A back-off variable is not a "start now" flag.** The supervisor script run-daemon.ps1
+  (`server/machineDeployWin.ts`) set `$delay = 0` to restart at once and so zeroed the back-off for every later exit
+  (the Worker update end-to-end check caught it); keep what this exit waits (`$wait`) apart from the back-off it grows
+  (`$delay`).
+
 Two from a script a person runs (w1592):
 
 - **A script run as `irm <url> | iex` never calls `exit`**: under `iex` it runs in the person's own PowerShell, and `exit`
@@ -139,6 +159,17 @@ Two from the Windows whole-suite run (w1758):
   stand-in polled forever with its pipe holding the test file open (`benchQueue.test.ts`). And Node spawns no `.cmd`
   without a shell: run a node script as `[process.execPath, script]`.
 
+One from a temp folder that filled up (w6476):
+
+- **A test's temp folder comes from `tmpDir(prefix, t?)` (`server/testTmp.ts`), never a bare `mkdtempSync`.** One Windows
+  run of the suite left 547 entries in `os.tmpdir()`, and a worker's temp folder held 12,899 after a dozen runs. Factories made
+  a folder per call and never removed it. Removals ran inside the test body and were skipped when an assert threw. A teardown
+  removed the folder, and then a late async write made it again: a provider manager's save, or a session's transcript seal.
+  With a test context the folder goes in `t.after`. Without one it goes when the file's process exits, after every hook. A
+  removal that fails there fails the file and names the folder, so close what holds it (a sqlite database, a child process).
+  A child that writes its own temp files (npm's compile cache, PowerShell's `Add-Type`) gets `TEMP`/`TMP`/`TMPDIR` inside
+  the test's folder, or is turned off in `scripts/testEnv.ts`.
+
 Two from replacing a page's cards (w1597):
 
 - **Grep every e2e spec for each test id and text a replaced component gave.** The Intake tab's rows (`work-<id>`) became
@@ -162,6 +193,20 @@ Two from hangs (w906):
   `scripts/test-inflight-reporter.ts` and `--test-timeout=300000`: a test that runs 5 min fails by name, and a run past
   its deadline prints the tests still running and the processes under it, then fails its step. Read that before
   re-running a job; a test file listed with no test under it is a process that does not exit (an open handle).
+- **A failed unit-test job names its failing tests** (w7063). The in-flight reporter prints an `::error` annotation for
+  each failing test (file, line, first error line) and the shard's step summary lists them; in the log they sit under
+  the coverage table, thousands of lines from the end. On 2026-11-29 a dozen failed Linux jobs were read as crashed
+  runners with no failing test; each had one (a flaky test, main red for an hour, a pull request's own lint failure).
+  The `Cannot retrieve id from coverage profile response` lines are node's coverage noise from `server/stallProfile.ts`'s
+  `console.profile` and appear in green runs too.
+- **One long test file sets its shard's time** (w7031). A file runs its tests one after another, and node sorts the files
+  by path before it shards and starts them, so a long file late in that order ends last: `server/supervisorWin.test.ts`
+  grew to 244 s of real-PowerShell waits in a day, started about 400 s into Linux shard 1, and the shard outran the
+  watchdog (run 46284224327); Windows' job ran past its 9 min the same way (01:03-01:51Z on 2026-11-29). Split such a
+  file into files that run beside each other, a shared rig in a plain `.ts` beside them (`server/supervisorWinRig.ts`).
+  The Linux job fails on a file over 150 s (`scripts/test-file-times.ts --max-wall`). The watchdog's list counts a file
+  whose process has ended apart from the ones still running: node reports a file's results only after the files before
+  it, so a long file shows every file after it as "running" (that run listed 1214 tests; one file was running).
 - **A Windows job that ran to its timeout with no log at all lost its runner**, not to a slow test: the watchdog fails
   our own hangs earlier with the log kept. GitHub's hosted Windows runners sometimes stop communicating mid-job
   (actions/runner#4632, about 5% of long Windows jobs there), and a stale-id walk could end the runner's processes

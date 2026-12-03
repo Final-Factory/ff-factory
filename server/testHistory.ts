@@ -4,6 +4,11 @@
 // its sandbox's editor come from the game repo's Assets/Editor/TestHistoryRecorder.cs, whose files the machine daemon sends
 // (machine/testHistorySpool.ts). Nobody records anything by hand.
 //
+// Since w7904 FFU's Rust tests too (Final-Factory/ffu; lothsahn: "record FFU's tests in the ledger too: every PR, main and
+// local run, with times and flaky labels"): ffu's tools/run_tests_parallel.py and FF Factory's cargo runner in every ffu slot
+// (machine/ffuTestRunner.ts) write the same local record, CI uploads it as `ffu-test-results-*` artifacts, and every test
+// row carries its repository (tests.repo). An FFU test's name is `<package>/<target>::<module path>::<test>`.
+//
 // Every failure gets a label once what happened next shows it (labelFailures):
 // - fp (false positive): it passed again with nothing changed (a re-run, the master batch's confirm), or after only the
 //   test or files outside the game changed;
@@ -32,6 +37,26 @@ const MAX_MESSAGE = 600;
 export function labelRank(by: string | null | undefined): number {
   if (!by || by === 'auto') return 0;
   return by.startsWith('worker:') ? 1 : 2;
+}
+
+/** The game repo, every test's repository before w7904 and the default of a run that names none. */
+export const GAME_REPO = 'Final-Factory/FinalFactory';
+/** FFU, the Rust engine (w7904). */
+export const FFU_REPO = 'Final-Factory/ffu';
+const REPO_NAME = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+
+/** A repository as a person names it: "ffu", "FinalFactory" or "owner/name"; undefined when it is none. */
+export function repoNamed(r: string | undefined): string | undefined {
+  const t = r?.trim();
+  if (!t) return undefined;
+  const full = t.includes('/') ? t : `Final-Factory/${t}`;
+  if (!REPO_NAME.test(full)) return undefined;
+  return full.toLowerCase() === FFU_REPO.toLowerCase() ? FFU_REPO : full.toLowerCase() === GAME_REPO.toLowerCase() ? GAME_REPO : full;
+}
+
+/** A repository's main line: ffu's is main, the game repo's master. */
+export function mainBranchOf(repo: string | null | undefined): string {
+  return repo === FFU_REPO ? 'main' : 'master';
 }
 
 export type Source = 'pr-gate' | 'master-batch' | 'release' | 'ci-other' | 'local';
@@ -77,9 +102,14 @@ export interface RunInfo {
   url?: string;
 }
 
-/** The test's class: its full name without the method and its arguments ("Ns.Class.Method(1)" → "Ns.Class"). */
+/**
+ * The test's class: its full name without the method and its arguments ("Ns.Class.Method(1)" → "Ns.Class"); an FFU test's
+ * module path ("ffu-sim/ffu_sim::belt::tests::moves" → "ffu-sim/ffu_sim::belt::tests").
+ */
 export function classOf(name: string): string {
+  // only the name before its arguments: a game test's case can hold `::` ("Ns.Class.Method(\"a::b\")")
   const bare = name.includes('(') ? name.slice(0, name.indexOf('(')) : name;
+  if (bare.includes('::')) return bare.slice(0, bare.lastIndexOf('::'));
   const i = bare.lastIndexOf('.');
   return i > 0 ? bare.slice(0, i) : bare;
 }
@@ -88,9 +118,17 @@ export function classOf(name: string): string {
 
 export type PathKind = 'test' | 'game' | 'other';
 
-/** A changed path's kind: the tests' own folders, the rest of the game (Assets, Packages, ProjectSettings), or neither. */
+/**
+ * A changed path's kind: the tests' own folders, the rest of the game (Assets, Packages, ProjectSettings), or neither. FFU's
+ * (w7904): a crate's tests/ folder, a tests.rs or *_test(s).rs file, fuzz/ and the expected outputs (golden/ hashes and
+ * traces, a crate's golden/ images, lavapipe-captures/ images) are tests; the rest of crates/, the data the engine loads (art/, looks/: the part of
+ * ffu's tools/ci-runners/gate_select.py DATA_DIRS the engine loads), Cargo.toml, Cargo.lock and the toolchain are the game; tools/, .github/ and
+ * docs/ are neither.
+ */
 export function pathKind(p: string): PathKind {
   const f = p.replace(/\\/g, '/');
+  if (/^crates\/[^/]+\/(tests|benches)\//.test(f) || /(^|\/)(tests|[\w-]+_tests?)\.rs$/.test(f) || /(^|\/)tests\/[^/]*\.rs$/.test(f) || /^(fuzz|golden|lavapipe-captures)\//.test(f) || /^crates\/[^/]+\/golden\//.test(f)) return 'test';
+  if (/^(crates|art|looks)\//.test(f) || /^(Cargo\.(toml|lock)|rust-toolchain(\.toml)?|\.cargo\/config\.toml)$/.test(f)) return 'game';
   if (/^Assets\/(Tests|TestsSlow|Scripts\/PlayModeTests)\//.test(f) || /^Assets\/.*\/(Tests|Editor\/Tests)\//.test(f)) return 'test';
   if (/^(Assets|Packages|ProjectSettings)\//.test(f)) return 'game';
   return 'other';
@@ -119,6 +157,7 @@ export function labelFromChange(paths: readonly string[] | undefined, again: str
  * game repo's way to add a request's cases to a class; w5254 wrote its cases there and the failures stayed fp).
  */
 export function ownSourceIn(test: string, paths: Iterable<string>): string[] {
+  if (test.split('(')[0]!.includes('::')) return ownRustSourceIn(test, paths);
   const cls = classOf(test);
   const name = (cls.slice(cls.lastIndexOf('.') + 1).split('+')[0] ?? '').toLowerCase();
   if (!name) return [];
@@ -126,6 +165,28 @@ export function ownSourceIn(test: string, paths: Iterable<string>): string[] {
     if (!/\.cs$/i.test(p)) return false;
     const file = p.slice(p.lastIndexOf('/') + 1, -3).toLowerCase();
     return file === name || file.startsWith(`${name}.`);
+  });
+}
+
+/**
+ * An FFU test's own source files among paths (w7904): `pkg/target::a::b::tests::name` is in a file named after its innermost
+ * module that is not a tests module (`b.rs`, `b/mod.rs`, `b/tests.rs`), or, with no module, the target's own file
+ * (`tests/<target>.rs` of an integration test).
+ */
+export function ownRustSourceIn(test: string, paths: Iterable<string>): string[] {
+  const parts = test.split('::');
+  const target = (parts[0] ?? '').slice((parts[0] ?? '').indexOf('/') + 1);
+  const mods = parts.slice(1, -1).filter((m) => !/^tests?$/.test(m));
+  const name = (mods.at(-1) ?? target).toLowerCase();
+  if (!name) return [];
+  const inTests = parts.slice(1, -1).some((m) => /^tests?$/.test(m));
+  return [...paths].filter((p) => {
+    const f = p.replace(/\\/g, '/').toLowerCase();
+    if (!f.endsWith('.rs')) return false;
+    const file = f.slice(f.lastIndexOf('/') + 1, -3);
+    const dir = f.slice(0, f.lastIndexOf('/'));
+    const up = dir.slice(dir.lastIndexOf('/') + 1);
+    return file === name || ((file === 'mod' || (inTests && /^tests?$/.test(file))) && up === name);
   });
 }
 
@@ -242,8 +303,11 @@ export function parseLocalRecord(text: string): LocalRecord | undefined {
   const running = j.status === 'running';
   const planned = typeof j.planned === 'number' && Number.isFinite(j.planned) ? Math.max(0, Math.round(j.planned)) : 0;
   const session = (str(j.session, 40) || undefined) ?? sessionOfTemp(str(j.tmp, 400));
+  // w7904: ffu's records name their repository; the game's recorder names none.
+  const repo = repoNamed(str(j.repo, 140));
   return {
     info: {
+      ...(repo ? { repo } : {}),
       finished: new Date(finished).toISOString(),
       started: str(j.started, 40),
       sha: str(j.head, 40),
@@ -268,7 +332,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS tests(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, class TEXT NOT NULL, categories TEXT,
-  performance INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL);
+  performance INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, repo TEXT);
 CREATE INDEX IF NOT EXISTS tests_class ON tests(class);
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL UNIQUE, repo TEXT, ci_run INTEGER, attempt INTEGER,
@@ -298,10 +362,30 @@ CREATE TABLE IF NOT EXISTS ci_seen(artifact_id INTEGER PRIMARY KEY, status TEXT,
 CREATE TABLE IF NOT EXISTS relabel_log(
   batch TEXT NOT NULL, failure_id INTEGER NOT NULL, test TEXT NOT NULL, old_label TEXT, old_reason TEXT, old_by TEXT, old_at TEXT,
   new_label TEXT NOT NULL, new_reason TEXT NOT NULL, at TEXT NOT NULL, reverted_at TEXT, PRIMARY KEY(batch, failure_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS main_verdicts(
+  repo TEXT NOT NULL, sha TEXT NOT NULL, verdict TEXT NOT NULL, culprit TEXT, pr INTEGER, why TEXT, at TEXT NOT NULL, PRIMARY KEY(repo, sha)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gate_tuning(day TEXT PRIMARY KEY, at TEXT NOT NULL, summary TEXT NOT NULL, json TEXT NOT NULL) WITHOUT ROWID;
 `;
 
-type Row = Record<string, string | number | null>;
+export type Row = Record<string, string | number | null>;
+
+const PENDING_SQL = `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes
+  FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id WHERE f.label IS NULL ORDER BY r.finished LIMIT ?`;
+
+/** The longest the labeller works on the loop before it lets the loop run (w6415: 0.6 to 0.8 s blocks on 2026-11-27). */
+const SLICE_MS = 40;
+
+/** A pause for the labeller: the loop runs once the slice is used up, and no label is written while the writer thread writes. */
+function breather(h: TestHistory): () => Promise<void> {
+  let since = performance.now();
+  return async () => {
+    if (performance.now() - since > SLICE_MS) {
+      await new Promise<void>((r) => setImmediate(r));
+      since = performance.now();
+    }
+    await h.idle();
+  };
+}
 
 export interface PendingFailure {
   id: number;
@@ -329,25 +413,129 @@ export interface NextPass {
   changes: string | null;
 }
 
+/** What the writer thread is asked (server/testHistoryWriter.ts): one run to record, or a prune, at the caller's time. */
+export type WriterJob =
+  | { op: 'addRun'; run: RunInfo; tests: readonly TestCase[] }
+  | { op: 'addNunit'; run: RunInfo; xmlFile: string }
+  | { op: 'prune'; keepDays: number };
+export type WriterAsk = { id: number; now: number } & WriterJob;
+export type WriterAnswer = { id: number; result?: unknown; error?: string };
+
+/** A read of rows by SQL and arguments: the portal's own reads run apart (allApart), a test's may run inline. */
+export type ReadRows = (sql: string, ...args: (string | number | null)[]) => Promise<Row[]>;
+
 export class TestHistory {
   readonly file: string;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
+  private writer?: Worker;
+  private nextAsk = 1;
+  private readonly asked = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private quiet: (() => void)[] = [];
 
-  constructor(o: { dataDir: string; now?: () => number; file?: string }) {
+  /** busyMs: how long a statement waits for another connection's write lock (the writer thread waits longer than the loop). */
+  constructor(o: { dataDir: string; now?: () => number; file?: string; busyMs?: number }) {
     this.file = o.file ?? path.join(o.dataDir, TEST_HISTORY_FILE);
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     this.now = o.now ?? Date.now;
     this.db = new DatabaseSync(this.file);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+    this.db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = ${Math.round(o.busyMs ?? 5000)};`);
     this.db.exec(SCHEMA);
     // A database made before runs.tagged (#1050's first deploy).
     if (!(this.db.prepare('PRAGMA table_info(runs)').all() as Row[]).some((c) => c.name === 'tagged')) this.db.exec('ALTER TABLE runs ADD COLUMN tagged TEXT');
+    // w7904: a database made before tests.repo: every test in it is the game repo's.
+    if (!(this.db.prepare('PRAGMA table_info(tests)').all() as Row[]).some((c) => c.name === 'repo')) this.db.exec('ALTER TABLE tests ADD COLUMN repo TEXT');
+    this.db.prepare('UPDATE tests SET repo = ? WHERE repo IS NULL').run(GAME_REPO);
+    this.db.exec('CREATE INDEX IF NOT EXISTS tests_repo ON tests(repo)');
     if (!this.meta('recorded_since')) this.setMeta('recorded_since', new Date(this.now()).toISOString());
   }
 
   close() {
+    const w = this.writer;
+    this.writer = undefined;
+    if (w) void w.terminate();
+    this.failAsked(new Error('test history closed'));
     this.db.close();
+  }
+
+  // ------------------------------------------------------------ the writer thread (w6415)
+  // A run's inserts (a full suite is about 22,000 cases) took 1 to 13 s on the portal's loop on 2026-11-27. They run in one
+  // worker thread on its own connection instead, in one transaction as before (addRun, the same code), one ask at a time in
+  // the order asked. The loop's own small writes wait for it (idle) so they never wait on its lock synchronously.
+
+  private writerThread(): Worker {
+    if (this.writer) return this.writer;
+    const w = new Worker(new URL('./testHistoryWriter.ts', import.meta.url), { workerData: { file: this.file } });
+    w.on('message', (m: WriterAnswer) => {
+      const p = this.asked.get(m.id);
+      if (!p) return;
+      this.asked.delete(m.id);
+      if (m.error !== undefined) p.reject(new Error(m.error));
+      else p.resolve(m.result);
+      this.settle();
+    });
+    const gone = (e: Error) => {
+      if (this.writer !== w) return;
+      this.writer = undefined;
+      this.failAsked(e);
+    };
+    w.on('error', (e: unknown) => gone(e instanceof Error ? e : new Error(String(e))));
+    w.on('exit', (code) => gone(new Error(`test history writer stopped (exit ${code})`)));
+    w.unref();
+    this.writer = w;
+    return w;
+  }
+
+  private failAsked(e: Error) {
+    const all = [...this.asked.values()];
+    this.asked.clear();
+    for (const p of all) p.reject(e);
+    this.settle();
+  }
+
+  private settle() {
+    if (this.asked.size) {
+      this.writer?.ref();
+      return;
+    }
+    this.writer?.unref();
+    const q = this.quiet;
+    this.quiet = [];
+    for (const f of q) f();
+  }
+
+  private ask<T>(a: WriterJob): Promise<T> {
+    const id = this.nextAsk++;
+    const w = this.writerThread();
+    return new Promise<T>((resolve, reject) => {
+      this.asked.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this.settle();
+      w.postMessage({ ...a, id, now: this.now() } as WriterAsk);
+    });
+  }
+
+  /** Resolves once the writer thread has nothing left to do: then a write on the loop cannot wait for its lock. */
+  idle(): Promise<void> {
+    if (!this.asked.size) return Promise.resolve();
+    return new Promise((r) => this.quiet.push(r));
+  }
+
+  /** addRun in the writer thread: the same run, the same rows, one transaction; answers once it is committed. */
+  addRunApart(run: RunInfo, tests: readonly TestCase[]): Promise<{ runId: number; added: boolean }> {
+    return this.ask({ op: 'addRun', run, tests });
+  }
+
+  /**
+   * An NUnit results file (CI's artifacts) read, parsed and recorded in the writer thread (its parse held the loop up to
+   * 0.9 s on 2026-11-27): answers the run as addRun does and how many cases it held; a missing file records nothing (tests 0).
+   */
+  addNunitApart(run: RunInfo, xmlFile: string): Promise<{ runId?: number; added: boolean; tests: number }> {
+    return this.ask({ op: 'addNunit', run, xmlFile });
+  }
+
+  /** prune in the writer thread (a day of old results is hundreds of thousands of rows). */
+  pruneApart(keepDays = KEEP_RESULTS_DAYS): Promise<number> {
+    return this.ask({ op: 'prune', keepDays });
   }
 
   meta(k: string): string | undefined {
@@ -382,7 +570,8 @@ export class TestHistory {
   }
 
   private tx<T>(fn: () => T): T {
-    this.db.exec('BEGIN');
+    // IMMEDIATE: the write lock is taken at the start (two connections write: the loop's and the writer thread's).
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       const r = fn();
       this.db.exec('COMMIT');
@@ -402,6 +591,9 @@ export class TestHistory {
     const had = this.db.prepare('SELECT id FROM runs WHERE key = ?').get(run.key) as Row | undefined;
     if (had) return { runId: Number(had.id), added: false };
     return this.tx(() => {
+      // Again inside the lock: another connection may have recorded it since.
+      const again = this.db.prepare('SELECT id FROM runs WHERE key = ?').get(run.key) as Row | undefined;
+      if (again) return { runId: Number(again.id), added: false };
       const passed = tests.filter((t) => t.outcome === 'pass').length;
       const failed = tests.filter((t) => t.outcome === 'fail').length;
       const skipped = tests.length - passed - failed;
@@ -421,7 +613,7 @@ export class TestHistory {
       const runId = Number(res.lastInsertRowid);
       const day = run.finished.slice(0, 10);
       const upsertTest = this.db.prepare(
-        `INSERT INTO tests(name, class, categories, performance, first_seen, last_seen) VALUES(?,?,?,?,?,?)
+        `INSERT INTO tests(name, class, categories, performance, first_seen, last_seen, repo) VALUES(?,?,?,?,?,?,?)
          ON CONFLICT(name) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen), first_seen = min(first_seen, excluded.first_seen),
            categories = coalesce(excluded.categories, categories), performance = max(performance, excluded.performance) RETURNING id`,
       );
@@ -435,7 +627,7 @@ export class TestHistory {
       for (const t of tests) {
         const cats = t.categories?.length ? t.categories.join(',') : null;
         const perf = t.categories?.includes('Performance') ? 1 : 0;
-        const id = Number((upsertTest.get(t.name, classOf(t.name), cats, perf, run.finished, run.finished) as Row).id);
+        const id = Number((upsertTest.get(t.name, classOf(t.name), cats, perf, run.finished, run.finished, run.repo ?? GAME_REPO) as Row).id);
         // A master batch runs the whole suite (about 22,000 cases) some 30 times a day: its passes live in the day rollup only.
         if (run.source !== 'master-batch' || t.outcome === 'fail') addResult.run(runId, id, t.outcome, t.ms);
         if (t.outcome === 'pass' || t.outcome === 'fail') addDay.run(day, run.source, id, t.outcome === 'pass' ? 1 : 0, t.outcome === 'fail' ? 1 : 0, t.ms, t.ms);
@@ -497,16 +689,32 @@ export class TestHistory {
     }
   }
 
+  /**
+   * w7904: ffu's culprit job's verdict on a red run of its main line (tools/ci-runners/postmerge_culprit.py, read by
+   * server/ffuPostMerge.ts), kept by the run's commit until the run's own results arrive; labelFailures reads it.
+   */
+  noteMainVerdict(repo: string, v: { tip: string; verdict: string; culprit?: string | null; pr?: number | null; why?: string }) {
+    if (!/^[0-9a-f]{40}$/.test(v.tip)) return;
+    this.db
+      .prepare('INSERT OR REPLACE INTO main_verdicts(repo, sha, verdict, culprit, pr, why, at) VALUES(?,?,?,?,?,?,?)')
+      .run(repo, v.tip, v.verdict.slice(0, 40), v.culprit ?? null, v.pr ?? null, (v.why ?? '').slice(0, 300), new Date(this.now()).toISOString());
+  }
+
+  /** The kept culprit verdict at a main-line commit, or undefined. */
+  mainVerdict(repo: string | null, sha: string | null): { verdict: string; culprit: string | null; pr: number | null; why: string } | undefined {
+    if (!repo || !sha) return undefined;
+    const r = this.db.prepare('SELECT verdict, culprit, pr, why FROM main_verdicts WHERE repo = ? AND sha = ?').get(repo, sha) as Row | undefined;
+    return r ? { verdict: String(r.verdict), culprit: (r.culprit as string | null) ?? null, pr: r.pr === null ? null : Number(r.pr), why: String(r.why ?? '') } : undefined;
+  }
+
   /** The failures no label has reached yet, oldest first. */
   pending(limit = 500): PendingFailure[] {
-    return (
-      this.db
-        .prepare(
-          `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes
-           FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id WHERE f.label IS NULL ORDER BY r.finished LIMIT ?`,
-        )
-        .all(limit) as unknown as PendingFailure[]
-    );
+    return this.db.prepare(PENDING_SQL).all(limit) as unknown as PendingFailure[];
+  }
+
+  /** pending, read apart (allApart): the labeller's read, off the loop. */
+  async pendingApart(limit = 500): Promise<PendingFailure[]> {
+    return (await this.allApart(PENDING_SQL, limit)) as unknown as PendingFailure[];
   }
 
   /**
@@ -607,6 +815,14 @@ export class TestHistory {
     return this.db.prepare(sql).all(...args) as Row[];
   }
 
+  /**
+   * A read-only SELECT run apart, in a worker thread on its own read-only connection (allApart below), so a long one never
+   * holds the portal's loop: the gate tuning's (server/gateTuning.ts, w6370) held it 22.9 s on 2026-11-27.
+   */
+  allApart(sql: string, ...args: (string | number | null)[]): Promise<Row[]> {
+    return allApart(this.file, sql, args);
+  }
+
   /** The daily merge-gate tuning's own row (server/gateTuning.ts, w4928): one per day, the newest replacing that day's. */
   saveGateTuning(day: string, at: string, summary: string, json: string) {
     this.db.prepare('INSERT INTO gate_tuning(day, at, summary, json) VALUES(?,?,?,?) ON CONFLICT(day) DO UPDATE SET at = excluded.at, summary = excluded.summary, json = excluded.json').run(day, at, summary, json);
@@ -664,24 +880,38 @@ const ageDays = (iso: string, now: number) => (now - Date.parse(iso)) / DAY;
  * Give every pending failure the label what happened next shows, where it shows one (labelFromChange). A failure on a line
  * that never ran the test again, or never passed it, waits DECIDE_WITHIN_DAYS and is then unknown. Answers how many it labelled.
  */
+/** A label written once the writer thread is idle, so it never waits for that thread's lock on the loop. */
+async function labelWhenIdle(h: TestHistory, ...a: Parameters<TestHistory['label']>): Promise<boolean> {
+  await h.idle();
+  return h.label(...a);
+}
+
 export async function labelFailures(h: TestHistory, prDiff: PrDiff, now = Date.now(), limit = 500): Promise<number> {
   let n = 0;
-  for (const f of h.pending(limit)) {
+  const breathe = breather(h);
+  for (const f of await h.pendingApart(limit)) {
+    await breathe();
     const old = ageDays(f.finished, now) > DECIDE_WITHIN_DAYS;
+    if (f.source === 'master-batch' && f.repo === FFU_REPO) {
+      const got = ffuMainLabel(h.mainVerdict(f.repo, f.sha));
+      if (got) n += +(await labelWhenIdle(h, f.id, got.label, got.reason, 'auto'));
+      else if (ageDays(f.finished, now) > 1) n += +(await labelWhenIdle(h, f.id, 'unknown', "ffu main: no culprit job verdict at this commit within a day (a run the culprit job skipped or did not finish, or the hold was on)", 'auto'));
+      continue;
+    }
     if (f.source === 'master-batch') {
       // Its own verdict labels it (applyBatchVerdict); a failure no list named (a run cut short) is unknown after a day.
-      if (ageDays(f.finished, now) > 1) n += +h.label(f.id, 'unknown', 'master batch: named in none of its verdict lists', 'auto');
+      if (ageDays(f.finished, now) > 1) n += +(await labelWhenIdle(h, f.id, 'unknown', 'master batch: named in none of its verdict lists', 'auto'));
       continue;
     }
     const next = h.nextOnLine(f);
     if (!next.pass) {
-      if (old) n += +h.label(f.id, 'unknown', next.later ? `never passed again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days` : `never ran again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days`, 'auto');
+      if (old) n += +(await labelWhenIdle(h, f.id, 'unknown', next.later ? `never passed again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days` : `never ran again on its ${f.source === 'local' ? 'sandbox' : 'branch'} within ${DECIDE_WITHIN_DAYS} days`, 'auto'));
       continue;
     }
     const p = next.pass;
     const notGame = notTheGame(f, p);
     if (notGame) {
-      n += +h.label(f.id, notGame.label, notGame.reason, 'auto');
+      n += +(await labelWhenIdle(h, f.id, notGame.label, notGame.reason, 'auto'));
       continue;
     }
     const again = f.source === 'local' ? 'in the next local run that passed' : `in CI at ${String(p.sha).slice(0, 9)}`;
@@ -694,15 +924,36 @@ export async function labelFailures(h: TestHistory, prDiff: PrDiff, now = Date.n
     } else if (f.sha && f.sha === p.sha) verdict = labelFromChange([], 'on a re-run at the same commit');
     else if (f.repo && f.sha && p.sha) verdict = labelFromChange(await prDiff(f.repo, f.sha, p.sha), again);
     else verdict = { label: 'unknown', reason: 'passed again, but the commits are not recorded' };
-    n += +h.label(f.id, verdict.label, verdict.reason, 'auto');
+    n += +(await labelWhenIdle(h, f.id, verdict.label, verdict.reason, 'auto'));
   }
   return n + (await labelStreaks(h, prDiff));
 }
 
+/**
+ * The label ffu's culprit job's verdict gives a failure of the red main run it judged (w7904; w4923, w7728): "not reproduced"
+ * (the failed checks passed when run again at the same commit) is fp; a culprit named (named, reverted, already reverted,
+ * would revert) is detect, naming its pull request; any other (no culprit, not reverted, one this does not know) is unknown.
+ * The job judges the run, not each test: a flake beside the culprit's failure in the same red run is labelled detect too.
+ */
+export function ffuMainLabel(v: { verdict: string; culprit: string | null; pr: number | null; why: string } | undefined): { label: Label; reason: string } | undefined {
+  if (!v) return undefined;
+  const why = v.why ? `: ${v.why.slice(0, 200)}` : '';
+  if (v.verdict === 'not reproduced') return { label: 'fp', reason: 'ffu main: the culprit job ran the failed checks again at the same commit and they passed' };
+  if (v.culprit && ['named', 'reverted', 'already reverted', 'would revert'].includes(v.verdict)) {
+    return { label: 'detect', reason: `ffu main: the culprit job bisected the red to ${v.pr ? `ffu PR #${v.pr} ` : ''}(${v.culprit.slice(0, 9)}), ${v.verdict}` };
+  }
+  return { label: 'unknown', reason: `ffu main: the culprit job said "${v.verdict}"${why}` };
+}
+
 /** Master-line batches a test fails in a row before its failures stop counting as flakes (w5465). */
 const STREAK = 3;
-/** The master line: the batches and release runs on master, each running the whole suite. */
-const MASTER_LINE = "r.branch = 'master' AND r.source IN ('master-batch', 'release')";
+/** The master line: the batches and release runs on master (ffu's main since w7904), each running the whole suite. */
+const MASTER_LINE = "r.branch IN ('master', 'main') AND r.source IN ('master-batch', 'release')";
+/**
+ * One batch: ffu's CI run (its check, check-oracle and test legs side by side), or the game repo's run at one time, as before
+ * w7904 (a re-run attempt of the master batch is a batch of its own).
+ */
+const BATCH = `r.sha || '|' || CASE WHEN r.repo = '${FFU_REPO}' THEN coalesce(r.ci_run, r.finished) ELSE r.finished END`;
 
 /**
  * A test that fails in STREAK or more master-line batches in a row is no flake, whatever each batch's confirm said (w5465:
@@ -712,25 +963,29 @@ const MASTER_LINE = "r.branch = 'master' AND r.source IN ('master-batch', 'relea
  * is one run's sha and finish time: the master batch keeps an EditMode and a smoke run side by side, and only failures.
  */
 export async function labelStreaks(h: TestHistory, prDiff: PrDiff): Promise<number> {
-  const tests = h.all(
-    `SELECT f.test_id AS id FROM failures f JOIN runs r ON r.id = f.run_id WHERE ${MASTER_LINE} AND f.label = 'fp' AND f.labelled_by = 'auto'
-     GROUP BY f.test_id`,
+  // Read apart, in two reads (w6415): the master line's failures of every test with an auto fp there, and its batches.
+  const all = await h.allApart(
+    `SELECT f.id, f.test_id, f.label, f.labelled_by, r.sha, r.repo, ${BATCH} AS batch FROM failures f JOIN runs r ON r.id = f.run_id WHERE ${MASTER_LINE}
+       AND f.test_id IN (SELECT f.test_id FROM failures f JOIN runs r ON r.id = f.run_id WHERE ${MASTER_LINE} AND f.label = 'fp' AND f.labelled_by = 'auto')
+     ORDER BY f.test_id, f.id`,
   );
-  if (!tests.length) return 0;
-  const batches = h.all(`SELECT sha, finished, max(repo) AS repo FROM runs r WHERE ${MASTER_LINE} GROUP BY sha, finished ORDER BY finished, sha`);
+  if (!all.length) return 0;
+  const byTest = new Map<number, Row[]>();
+  for (const f of all) byTest.set(Number(f.test_id), [...(byTest.get(Number(f.test_id)) ?? []), f]);
+  // Each repository's own line (w7904): the game's batches never end an ffu test's streak.
+  const batches = await h.allApart(`SELECT ${BATCH} AS batch, r.sha, r.repo, min(r.finished) AS finished FROM runs r WHERE ${MASTER_LINE} GROUP BY batch, r.repo ORDER BY finished, r.sha`);
   const diffs = new Map<string, Promise<string[] | undefined>>();
+  const breathe = breather(h);
   let n = 0;
-  for (const { id } of tests) {
-    const fails = h.all(
-      `SELECT f.id, f.label, f.labelled_by, r.sha, r.finished FROM failures f JOIN runs r ON r.id = f.run_id WHERE f.test_id = ? AND ${MASTER_LINE}`,
-      Number(id),
-    );
+  for (const fails of byTest.values()) {
+    await breathe();
     const at = new Map<string, Row[]>();
-    for (const f of fails) at.set(`${f.sha}|${f.finished}`, [...(at.get(`${f.sha}|${f.finished}`) ?? []), f]);
+    for (const f of fails) at.set(String(f.batch), [...(at.get(String(f.batch)) ?? []), f]);
+    const repo = fails[0]?.repo ?? null;
     let run: Row[] = [];
     let last: Row | undefined;
     const settle = async (next: Row | undefined) => {
-      const batchesInRun = new Set(run.map((f) => `${f.sha}|${f.finished}`)).size;
+      const batchesInRun = new Set(run.map((f) => String(f.batch))).size;
       const flakes = run.filter((f) => f.label === 'fp' && f.labelled_by === 'auto');
       if (batchesInRun >= STREAK && flakes.length) {
         let label: Label = 'unknown';
@@ -745,12 +1000,14 @@ export async function labelStreaks(h: TestHistory, prDiff: PrDiff): Promise<numb
             game ? 'after a change to game code: a real failure a merge fixed' : paths ? 'after only tests or other files changed' : 'and the change between them could not be read'
           }; not a flake (w5465)`;
         }
+        await h.idle();
         for (const f of flakes) n += +h.label(Number(f.id), label, reason, 'auto');
       }
       run = [];
     };
     for (const b of batches) {
-      const hit = at.get(`${b.sha}|${b.finished}`);
+      if ((b.repo ?? null) !== repo) continue;
+      const hit = at.get(String(b.batch));
       if (hit) {
         run.push(...hit);
         last = b;
@@ -775,6 +1032,8 @@ export interface QueryArgs {
   limit?: number;
   /** A substring of the test's full name. */
   test?: string;
+  /** w7904: only this repository's tests ("ffu", "FinalFactory" or owner/name; default every repository). */
+  repo?: string;
   /** Rank false_positives by rate (with at least minRuns runs) instead of count. */
   byRate?: boolean;
   minRuns?: number;
@@ -807,27 +1066,35 @@ export function table(rows: Row[], empty = '(no rows)'): string {
 }
 
 /** A ready-made query's rows (not sql: that is runSql). */
-export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { title: string; rows: Row[] } {
+export async function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now(), read: ReadRows = (sql, ...args) => h.allApart(sql, ...args)): Promise<{ title: string; rows: Row[] }> {
   const days = Math.min(3650, Math.max(1, Math.round(a.days ?? 30)));
   const limit = Math.min(200, Math.max(1, Math.round(a.limit ?? 20)));
   const since = new Date(now - days * DAY).toISOString().slice(0, 10);
   const sources = (a.sources?.length ? a.sources : SOURCES).filter((s) => SOURCES.includes(s));
   const inSources = `(${sources.map((s) => `'${s}'`).join(',')})`;
   const perf = a.performance ? '' : 'AND t.performance = 0';
-  const like = a.test ? `AND t.name LIKE '%' || ? || '%' ESCAPE '\\'` : '';
-  const likeArg = a.test ? [esc(a.test)] : [];
-  const scope = `last ${days} days, sources ${sources.join(', ')}${a.performance ? ', Performance tests included' : ''}`;
+  const repo = repoNamed(a.repo);
+  if (a.repo && !repo) throw new Error(`repo ${JSON.stringify(a.repo)} is no repository: "ffu", "FinalFactory" or owner/name`);
+  // w7904: the repository narrows the tests (tests.repo), so a filter joins it beside like; its argument follows like's.
+  const like = `${a.test ? `AND t.name LIKE '%' || ? || '%' ESCAPE '\\'` : ''} ${repo ? 'AND t.repo = ?' : ''}`;
+  const likeArg = [...(a.test ? [esc(a.test)] : []), ...(repo ? [repo] : [])];
+  const scope = `last ${days} days, sources ${sources.join(', ')}${repo ? `, ${repo} only` : ''}${a.performance ? ', Performance tests included' : ''}`;
   const fpCounts = `SELECT f.test_id, sum(f.label = 'fp') AS fp, sum(f.label = 'detect') AS detect, sum(f.label = 'unknown') AS unknown, sum(f.label IS NULL) AS pending, count(*) AS failures,
       sum(f.labelled_by LIKE 'worker:%') AS by_worker, sum(f.labelled_by LIKE 'person:%') AS by_person
     FROM failures f JOIN runs r ON r.id = f.run_id WHERE r.finished >= ? AND r.source IN ${inSources} GROUP BY f.test_id`;
   const runCounts = `SELECT test_id, sum(runs) AS runs, sum(total_ms) AS total_ms, max(max_ms) AS max_ms FROM test_days WHERE day >= ? AND source IN ${inSources} GROUP BY test_id`;
   switch (a.query) {
     case 'summary': {
-      const rows = h.all(
-        `SELECT source, count(*) AS runs, sum(tests) AS results, sum(failed) AS failures, min(finished) AS first_run, max(finished) AS last_run FROM runs GROUP BY source ORDER BY source`,
+      const rows = await read(
+        `SELECT coalesce(repo, ?) AS repo, source, count(*) AS runs, sum(tests) AS results, sum(failed) AS failures, min(finished) AS first_run, max(finished) AS last_run
+         FROM runs ${repo ? 'WHERE coalesce(repo, ?) = ?' : ''} GROUP BY 1, source ORDER BY 1, source`,
+        GAME_REPO, ...(repo ? [GAME_REPO, repo] : []),
       );
-      const labels = h.all(`SELECT coalesce(label, 'pending') AS label, count(*) AS failures FROM failures GROUP BY label ORDER BY failures DESC`);
-      const tests = h.all(`SELECT count(*) AS tests, sum(performance) AS performance_tests FROM tests`)[0]!;
+      const labels = await read(
+        `SELECT coalesce(f.label, 'pending') AS label, count(*) AS failures FROM failures f JOIN tests t ON t.id = f.test_id ${repo ? 'WHERE t.repo = ?' : ''} GROUP BY 1 ORDER BY failures DESC`,
+        ...(repo ? [repo] : []),
+      );
+      const tests = (await read(`SELECT count(*) AS tests, sum(performance) AS performance_tests FROM tests ${repo ? 'WHERE repo = ?' : ''}`, ...(repo ? [repo] : [])))[0]!;
       return {
         title: `Recorded since ${h.meta('recorded_since') ?? '?'}; ${tests.tests} tests (${tests.performance_tests ?? 0} Performance-tagged); coverage from ${h.meta('coverage_sha')?.slice(0, 9) ?? 'none yet'}; CI backfilled to ${h.meta('ci_oldest') ?? 'not yet'}.\nLabels: ${labels.map((l) => `${l.label} ${l.failures}`).join(', ') || 'none yet'}`,
         rows,
@@ -836,7 +1103,7 @@ export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { ti
     case 'slowest':
       return {
         title: `Slowest tests by average time (${scope})`,
-        rows: h.all(
+        rows: await read(
           `SELECT t.name AS test, c.runs, round(1.0 * c.total_ms / c.runs) AS avg_ms, c.max_ms, round(c.total_ms / 1000.0) AS total_s
            FROM (${runCounts}) c JOIN tests t ON t.id = c.test_id WHERE c.runs > 0 ${perf} ${like} ORDER BY avg_ms DESC LIMIT ?`,
           since, ...likeArg, limit,
@@ -846,7 +1113,7 @@ export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { ti
       const minRuns = Math.max(1, Math.round(a.minRuns ?? 5));
       return {
         title: `Most false positives ${a.byRate ? `by rate (at least ${minRuns} runs)` : 'by count'} (${scope}); fp_rate = fp / runs`,
-        rows: h.all(
+        rows: await read(
           `SELECT t.name AS test, f.fp, coalesce(c.runs, 0) AS runs, round(100.0 * f.fp / max(coalesce(c.runs, 0), 1), 2) AS fp_rate_pct, f.detect, f.unknown, f.pending, f.by_worker, f.by_person
            FROM (${fpCounts}) f JOIN tests t ON t.id = f.test_id LEFT JOIN (${runCounts}) c ON c.test_id = f.test_id
            WHERE f.fp > 0 ${perf} ${like} ${a.byRate ? 'AND coalesce(c.runs, 0) >= ?' : ''} ORDER BY ${a.byRate ? 'fp_rate_pct DESC, f.fp DESC' : 'f.fp DESC, fp_rate_pct DESC'} LIMIT ?`,
@@ -857,7 +1124,7 @@ export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { ti
     case 'detections':
       return {
         title: `Most correct failure detections (${scope})`,
-        rows: h.all(
+        rows: await read(
           `SELECT t.name AS test, f.detect, f.fp, f.unknown, coalesce(c.runs, 0) AS runs, f.by_worker, f.by_person,
              (SELECT x.reason FROM failures x JOIN runs r ON r.id = x.run_id WHERE x.test_id = t.id AND x.label = 'detect' ORDER BY r.finished DESC LIMIT 1) AS last_detection
            FROM (${fpCounts}) f JOIN tests t ON t.id = f.test_id LEFT JOIN (${runCounts}) c ON c.test_id = f.test_id
@@ -868,7 +1135,7 @@ export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { ti
     case 'never_caught':
       return {
         title: `Tests that caught no real bug (no detect label) in the ${scope}, by total run time; a suggestion to review, never a removal. Recorded since ${h.meta('recorded_since') ?? '?'}.`,
-        rows: h.all(
+        rows: await read(
           `SELECT t.name AS test, c.runs, round(c.total_ms / 1000.0) AS total_s, round(1.0 * c.total_ms / c.runs) AS avg_ms, coalesce(f.fp, 0) AS fp, t.first_seen,
              (SELECT count(*) FROM coverage v WHERE v.class = t.class) AS covers_types,
              (SELECT group_concat(type, ' ') FROM (SELECT type FROM coverage v WHERE v.class = t.class ORDER BY type LIMIT 8)) AS covers
@@ -881,7 +1148,7 @@ export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { ti
       const lab = a.label === 'pending' ? 'AND f.label IS NULL' : a.label ? 'AND f.label = ?' : '';
       return {
         title: `Failures, newest first (${scope})`,
-        rows: h.all(
+        rows: await read(
           `SELECT r.finished, r.source, coalesce('#' || r.pr, r.branch) AS line, substr(r.sha, 1, 9) AS sha, r.machine, r.sandbox, r.requests, t.name AS test,
              coalesce(f.label, 'pending') AS label, f.reason, f.labelled_by, f.id AS failure_id
            FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id
@@ -894,7 +1161,7 @@ export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { ti
       if (!a.test) throw new Error('query "test" needs test: a part of the test\'s full name');
       return {
         title: `Runs of tests matching "${a.test}" (${scope}), per day and source`,
-        rows: h.all(
+        rows: await read(
           `SELECT t.name AS test, d.day, d.source, d.runs, d.passes, d.fails, round(1.0 * d.total_ms / d.runs) AS avg_ms, d.max_ms
            FROM test_days d JOIN tests t ON t.id = d.test_id WHERE d.day >= ? AND d.source IN ${inSources} ${like} ORDER BY d.day DESC, t.name LIMIT ?`,
           since, ...likeArg, limit,
@@ -904,19 +1171,19 @@ export function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now()): { ti
     case 'local_runs': {
       const req = a.request ? `AND ',' || r.requests || ',' LIKE '%,' || ? || ',%' ESCAPE '\\'` : '';
       return {
-        title: `Local runs, newest first (last ${days} days${a.untagged ? ', untagged only' : ''}${a.request ? `, request ${a.request}` : ''}); tagged: session (the worker that ran it), sandbox (the one worker in that sandbox), shared (several there), none (untagged)`,
-        rows: h.all(
+        title: `Local runs, newest first (last ${days} days${repo ? `, ${repo} only` : ''}${a.untagged ? ', untagged only' : ''}${a.request ? `, request ${a.request}` : ''}); tagged: session (the worker that ran it), sandbox (the one worker in that sandbox), shared (several there), none (untagged)`,
+        rows: await read(
           `SELECT r.finished, r.machine, r.sandbox, r.tagged, r.requests, r.sessions, r.branch, substr(r.sha, 1, 9) AS sha, r.mode, r.tests, r.passed, r.failed,
              round(r.total_ms / 1000.0) AS total_s, r.verdict
-           FROM runs r WHERE r.source = 'local' AND r.finished >= ? ${a.untagged ? "AND r.tagged = 'none'" : ''} ${req} ORDER BY r.finished DESC LIMIT ?`,
-          since, ...(a.request ? [esc(a.request)] : []), limit,
+           FROM runs r WHERE r.source = 'local' AND r.finished >= ? ${a.untagged ? "AND r.tagged = 'none'" : ''} ${req} ${repo ? 'AND coalesce(r.repo, ?) = ?' : ''} ORDER BY r.finished DESC LIMIT ?`,
+          since, ...(a.request ? [esc(a.request)] : []), ...(repo ? [GAME_REPO, repo] : []), limit,
         ),
       };
     }
     case 'gate_tuning': {
       // The daily merge-gate tuning (w4928, server/gateTuning.ts, docs/gate-tuning.md): the newest day's summary, its
       // move-out proposals as rows.
-      const r = h.all('SELECT summary, json FROM gate_tuning ORDER BY day DESC LIMIT 1')[0];
+      const r = (await read('SELECT summary, json FROM gate_tuning ORDER BY day DESC LIMIT 1'))[0];
       if (!r) return { title: 'Merge-gate tuning (w4928): no run yet; it runs once a day (docs/gate-tuning.md).', rows: [] };
       const t = JSON.parse(String(r.json)) as GateTuning;
       return {
@@ -990,16 +1257,60 @@ export function runSql(file: string, sql: string, max = SQL_MAX_ROWS, timeoutMs 
   });
 }
 
+const ALL_WORKER = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { DatabaseSync } = require('node:sqlite');
+let db;
+try {
+  db = new DatabaseSync(workerData.file, { readOnly: true });
+  db.exec('PRAGMA busy_timeout = 5000');
+  parentPort.postMessage({ rows: db.prepare(workerData.sql).all(...workerData.args) });
+} catch (e) {
+  parentPort.postMessage({ error: String(e && e.message || e) });
+} finally {
+  try { db && db.close(); } catch {}
+}`;
+
+/** Each allApart query's limit: a runaway one is stopped, never left running in its thread. */
+export const APART_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * One read-only statement on the database `file`, with its arguments, every row: in a worker thread on its own read-only
+ * connection, like runSql (the portal's own queries, not a caller's SQL: no row cap and no statement check).
+ */
+export function allApart(file: string, sql: string, args: readonly (string | number | null)[] = [], timeoutMs = APART_TIMEOUT_MS): Promise<Row[]> {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(ALL_WORKER, { eval: true, workerData: { file, sql, args } });
+    const timer = setTimeout(() => {
+      void w.terminate();
+      reject(new Error(`query stopped after ${timeoutMs / 1000} s`));
+    }, timeoutMs);
+    w.once('message', (m: { rows?: Row[]; error?: string }) => {
+      clearTimeout(timer);
+      void w.terminate();
+      if (m.error) reject(new Error(`sql: ${m.error}`));
+      else resolve(m.rows ?? []);
+    });
+    w.once('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+}
+
 /** The answer of the test_history tool: a ready-made query or ad-hoc SQL, as text. */
 export async function queryTestHistory(h: TestHistory, a: QueryArgs, now = Date.now(), by?: string): Promise<string> {
-  if (a.query === 'set_label') return setLabelByHand(h, a, by);
-  if (a.query === 'relabel') return relabelByHand(h, a, now, by);
+  // A hand write waits for the writer thread's runs, so it never waits on their lock on the portal's loop.
+  if (a.query === 'set_label' || a.query === 'relabel') {
+    await h.idle();
+    return a.query === 'set_label' ? setLabelByHand(h, a, by) : relabelByHand(h, a, now, by);
+  }
   if (a.query === 'sql') {
     if (!a.sql) throw new Error('query "sql" needs sql: one SELECT (tables: docs/test-history.md)');
     const r = await runSql(h.file, a.sql, a.limit ?? SQL_MAX_ROWS);
     return `${table(r.rows)}${r.more ? `\n(first ${r.rows.length} rows; add a LIMIT or narrow it)` : ''}`;
   }
-  const r = readyQuery(h, a, now);
+  const r = await readyQuery(h, a, now);
   return `${r.title}\n${table(r.rows)}`;
 }
 

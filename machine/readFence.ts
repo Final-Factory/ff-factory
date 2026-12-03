@@ -1,7 +1,8 @@
 // The worker read fence's daemon-side helpers (w5546; docs/worker-fence.md "Reads"). No npm package: linkJob-safe.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DAEMON_ONLY_CHILDREN } from '../server/claudeHome.ts';
+import { DAEMON_ONLY_CHILDREN, DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
+import { fenceRootReadBack } from '../server/daemonReads.ts';
 
 /**
  * The read fence's mode on this machine (w5546 lockout review, lothsahn's rule: "warn-only first, enforce only after measured
@@ -29,15 +30,29 @@ export function readFenceMode(appDir: string): ReadFenceMode {
 }
 
 /**
- * Why `on` is refused on this OS, or undefined (lockout re-review B4 of #1193). Linux: Landlock gives the daemon's `app`
- * folder back by inode when a run starts, and a self-update swaps `app` by rename (scripts/worker/linkJob.ts), so every run
- * going at an update would lose git's credential helper, the gh shim, ff-pr and unity-slot until it ends, and no switch can
- * lift Landlock from a running process. `warn` still probes there.
+ * Why `on` is held at warn here, or undefined. w6434: Linux enforces only once `<appDir>/app` is the code link
+ * (scripts/worker/linuxCode.ts): with the old layout an update renamed a new `app` into the daemon's folder, which
+ * Landlock (grants by inode) left unreadable to every run already going (lockout re-review B4 of #1193). The first
+ * update that runs this code moves the folder over by itself. Before w6434 Linux refused `on` outright.
  */
-export function readFenceOnRefusal(platform: string = process.platform): string | undefined {
-  return platform === 'linux'
-    ? 'read-fence-on is refused on Linux for now: a self-update swaps the daemon code folder by rename, and Landlock would leave every run already going without git push, gh, ff-pr and unity-slot until it ends (lockout re-review B4 of #1193, docs/worker-fence.md). Use read-fence-warn.'
-    : undefined;
+export function readFenceOnHeld(appDir: string, platform: string = process.platform): string | undefined {
+  if (platform !== 'linux') return undefined;
+  try {
+    // The link scripts/worker/linuxCode.ts makes, not any link: one set by hand elsewhere would bring B4 back (w6443).
+    if (fs.lstatSync(path.join(appDir, 'app')).isSymbolicLink() && fs.readlinkSync(path.join(appDir, 'app')) === path.join('code', 'app')) return undefined;
+  } catch {
+    // no app at all: held, as below
+  }
+  return `${path.join(appDir, 'app')} is not the code link yet (an update renames the code into the daemon's folder, and Landlock would leave runs already going without git push, gh, ff-pr and unity-slot: B4 of #1193); the next daemon update moves it to code/app (w6434)`;
+}
+
+/**
+ * Whether a run started now gets the read rules (machine/daemon.ts readFenceEnforced): `on`, a probe that passed, and not
+ * held (readFenceOnHeld). The mode file is read at each start, so `read-fence-off` takes effect for the next run with
+ * nobody at the machine (the unattended way back).
+ */
+export function readRulesForNewRun(appDir: string, probePassed: boolean, platform: string = process.platform): boolean {
+  return readFenceMode(appDir) === 'on' && probePassed && !readFenceOnHeld(appDir, platform);
 }
 
 export function writeReadFenceMode(appDir: string, mode: ReadFenceMode): void {
@@ -124,7 +139,7 @@ function filesIn(dir: string): string[] {
  * refuse a closed folder's own open; a closed folder with no files is then not probed.
  * `owner`: the owner-secret paths closed with them (w5747).
  */
-export function readFenceProbeTargets(o: { root: string; appDir: string; secrets: readonly string[]; tokenFile?: string; allowBack: readonly string[]; exists?: (p: string) => boolean; linux?: boolean; owner?: readonly string[] }): { closed: string[]; open: string[] } {
+export function readFenceProbeTargets(o: { root: string; appDir: string; secrets: readonly string[]; tokenFile?: string; allowBack: readonly string[]; rootBack?: readonly string[]; exists?: (p: string) => boolean; linux?: boolean; owner?: readonly string[] }): { closed: string[]; open: string[] } {
   const exists = o.exists ?? ((p: string) => fs.existsSync(p));
   const linux = o.linux ?? process.platform === 'linux';
   const closed = [
@@ -137,9 +152,14 @@ export function readFenceProbeTargets(o: { root: string; appDir: string; secrets
     // w5747: the owner's secrets (ownerSecrets.ts ownerReadDenied), so a probe that passes has run the rules on mode adds.
     ...(o.owner ?? []),
   ];
-  const open = [...o.allowBack.map((a) => path.join(o.appDir, a)), path.join(o.appDir, 'app', 'machine', 'ghApp.ts')];
+  // w5957 (N6): rootBack, what is given back in the root's own daemon folder (daemonReads.ts fenceRootReadBack), absolute.
+  const open = [...o.allowBack.map((a) => path.join(o.appDir, a)), ...(o.rootBack ?? []), path.join(o.appDir, 'app', 'machine', 'ghApp.ts')];
   const uniq = (l: string[]) => [...new Set(l)].filter(exists);
-  const asProbed = linux ? closed.flatMap((p) => (exists(p) && isDir(p) ? filesIn(p) : [p])) : closed;
+  // On Linux the daemon's own temp folder is left out (w6024 review, point 3): its files come and go, and one gone by the
+  // probe's open (ENOENT) would count as not judged and turn the read rules off until the next check. Elsewhere the folder
+  // itself is probed.
+  const daemonTmp = path.join(path.resolve(o.root), DAEMON_TMP_CHILD); // resolved, as daemonOnlyDirs names it
+  const asProbed = linux ? closed.flatMap((p) => (p === daemonTmp ? [] : exists(p) && isDir(p) ? filesIn(p) : [p])) : closed;
   return { closed: uniq(asProbed), open: uniq(open) };
 }
 
@@ -169,6 +189,21 @@ export function sayOwnerSocketProbe(mode: ReadFenceMode, socks: readonly string[
   if (!socks.length) return { line: `read fence (${mode}, linux) owner sockets: none found to probe (Landlock ABI ${abi})`, open };
   const why = open.length ? `; reachable from a fenced run: ${open.join(', ')}${Number(abi) < 9 ? ` (Landlock ABI ${abi}: refusing a socket's connect needs ABI 9, Linux 7.1), so the Secret Service and the agents stay open to workers here` : ''}` : '';
   return { line: `read fence (${mode}, linux) owner sockets: ${socks.length - open.length}/${socks.length} refused (Landlock ABI ${abi})${why}`, open };
+}
+
+/**
+ * w5773: how long the owner-socket probe may run. SOCKET_PROBE_SCRIPT gives each connect 5 s, all in parallel, so 15 s is
+ * ample; the file probe's 60 s and this one's old 60 s in a row outlasted the portal's 60 s wait for a switch.
+ */
+export const OWNER_SOCKET_PROBE_TIMEOUT_MS = 15_000;
+
+/**
+ * w5773: the owner sockets to count as reachable after the probe ran: what it said only when it exited 0 in time; a probe
+ * that hung or failed counts them reachable, so Linux `on` never enforces on a probe that did not answer.
+ */
+export function ownerSocketsAfterProbe(r: { code: number; timedOut?: boolean }, open: string[]): string[] {
+  if (r.timedOut) return [`(the probe hung and was ended after ${OWNER_SOCKET_PROBE_TIMEOUT_MS / 1000} s)`];
+  return r.code === 0 ? open : [`(the probe exited ${r.code})`];
 }
 
 export interface ReadProbeVerdict {
@@ -216,12 +251,13 @@ export function sayReadProbe(mode: ReadFenceMode, os: string, v: ReadProbeVerdic
  * set, so Landlock grants them (it skips a path that is not there) and on Windows they take their own read-back label
  * rather than inheriting the daemon folder's No-Read-Up when made later.
  */
-export const READ_BACK_DIRS = ['logs', 'rpc', 'unity-mcp', 'unity-slots', 'gh-app/bin', 'gh-app/sessions'];
+export const READ_BACK_DIRS = ['logs', 'rpc', 'unity-mcp', 'unity-slots', 'update', 'gh-app/bin', 'gh-app/sessions'];
 
-export function ensureReadBackDirs(appDir: string): void {
-  for (const d of READ_BACK_DIRS) {
+/** w5957: `root` also makes the given-back folders in the root's own daemon folder (daemonReads.ts FENCE_ROOT_READ_ALLOW). */
+export function ensureReadBackDirs(appDir: string, root?: string): void {
+  for (const d of root ? [...READ_BACK_DIRS, ...fenceRootReadBack(root)] : READ_BACK_DIRS) {
     try {
-      fs.mkdirSync(path.join(appDir, d), { recursive: true, ...(d === 'gh-app/sessions' ? { mode: 0o700 } : {}) });
+      fs.mkdirSync(path.resolve(appDir, d), { recursive: true, ...(d === 'gh-app/sessions' ? { mode: 0o700 } : {}) });
     } catch {
       // A folder that cannot be made is not given back; nothing else depends on it here.
     }
@@ -248,6 +284,8 @@ export function writeInPlace(file: string, data: string): void {
     fs.writeSync(fd, b, 0, b.length, 0);
     fs.ftruncateSync(fd, b.length);
   } finally {
-    fs.closeSync(fd);
+    // w6639: closed off the loop: this close held BEAST's daemon 15.8 s (2026-11-28 00:56Z, writeCleanupFacts). The bytes are
+    // written and the length cut by now; a close error loses nothing a reader could see.
+    fs.close(fd, () => undefined);
   }
 }

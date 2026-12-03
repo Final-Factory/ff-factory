@@ -17,6 +17,25 @@ import path from 'node:path';
 export const SPOOL_DIR = path.join('Library', 'FFTestHistory');
 /** The machine-wide spool under the worker root: a run in any project (a temp worktree too) lands here. */
 export const ROOT_SPOOL_DIR = 'test-history';
+/** A sandbox's folder name: the same rule as procsBroker.ts procsMailbox and shellGroups.ts shellGroupsSlotDir. */
+const SANDBOX = /^[A-Za-z0-9][\w.-]{0,63}$/;
+const validSandbox = (s: string | undefined): s is string => !!s && SANDBOX.test(s) && !s.includes('..');
+/** What the game's editor recorder reads for its own spool folder (Assets/Editor/TestHistoryRecorder.cs ResolveSpoolDir). */
+export const TEST_HISTORY_DIR_VARIABLE = 'FF_TEST_HISTORY_DIR';
+
+/**
+ * w5616: a sandbox's own spool folder `<root>/test-history/<sandbox>`, so the per-slot write fence can give each slot one
+ * folder of its own in the machine's spool; undefined for a name that is no valid sandbox id. The daemon makes it
+ * (ownDir.ts) and gives it to the sandbox's agent and editor as FF_TEST_HISTORY_DIR.
+ */
+export const testHistorySlotDir = (root: string, sandbox: string | undefined): string | undefined => (validSandbox(sandbox) ? path.join(root, ROOT_SPOOL_DIR, sandbox) : undefined);
+
+/** FF_TEST_HISTORY_DIR for a sandbox's processes; {} without a worker root or for a name that is no valid sandbox id. */
+export function testHistoryEnv(root: string | undefined, sandbox: string | undefined): Record<string, string> {
+  const dir = root ? testHistorySlotDir(root, sandbox) : undefined;
+  return dir ? { [TEST_HISTORY_DIR_VARIABLE]: dir } : {};
+}
+
 /** Files sent per look: a backlog drains over a few looks and never fills the link at once. */
 const PER_LOOK = 4;
 const RESEND_MS = 30 * 60_000;
@@ -25,6 +44,43 @@ export const STALE_MS = 2 * 60 * 60_000;
 /** The portal takes 16 MB a message; a file past this is a broken one (the whole suite is about 3 MB). */
 export const MAX_RECORD_BYTES = 12 * 1024 * 1024;
 const NAME = /^[0-9TZ]{18,20}-[0-9a-f]{8}(\.running)?\.json$/;
+
+/**
+ * How long a running record whose owner (cargo) is gone is left unwritten before it is sent (w7904): a margin for the
+ * slow filesystem; a runner that ends after its cargo writes a record of its own (machine/ffuTestRunner.ts, pidAlive).
+ */
+export const OWNER_GRACE_MS = 10_000;
+
+/** Whether a process runs (signal 0 tests it; EPERM: it runs, as another user's). */
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * w7904: the cargo run that owns a running record (ffu slots' runner, machine/ffuTestRunner.ts: `owner.pid`, cargo's pid)
+ * has exited, so the record is whole; false for a record no process owns (the game's recorder) or whose owner runs.
+ */
+export function ownerGone(full: string, alive: (pid: number) => boolean = pidAlive): boolean {
+  // Only the file's start: the runner writes owner first, and a game recorder's running file can be megabytes.
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(full, 'r');
+    const buf = Buffer.alloc(128);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const m = /^\{"owner":\{"pid":(\d{1,10})\}/.exec(buf.subarray(0, n).toString('utf8'));
+    const pid = m ? Number(m[1]) : 0;
+    return pid > 0 && !alive(pid);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
 
 export interface SpoolPlace {
   id: string;
@@ -63,7 +119,10 @@ export class TestHistorySpool {
   private readonly log: (line: string) => void;
   private readonly now: () => number;
 
-  constructor(o: { places: () => SpoolPlace[]; root?: string; send: SpoolSend; log?: (line: string) => void; now?: () => number }) {
+  private readonly alive: (pid: number) => boolean;
+
+  constructor(o: { places: () => SpoolPlace[]; root?: string; send: SpoolSend; log?: (line: string) => void; now?: () => number; alive?: (pid: number) => boolean }) {
+    this.alive = o.alive ?? pidAlive;
     this.places = o.places;
     this.root = o.root;
     this.send = o.send;
@@ -75,9 +134,24 @@ export class TestHistorySpool {
     return `${sandbox}/${file}`;
   }
 
-  /** The folders to look in: the machine's spool first, then each sandbox's Library spool. */
+  /**
+   * The folders to look in: the machine's spool first, then each sandbox's own folder in it (w5616: `test-history/<sandbox>`,
+   * the sandbox is the folder's name; a link there is skipped), then each sandbox's Library spool.
+   */
   private dirs(places: readonly SpoolPlace[]): { dir: string; sandbox?: string }[] {
-    return [...(this.root ? [{ dir: path.join(this.root, ROOT_SPOOL_DIR) }] : []), ...places.map((p) => ({ dir: path.join(p.path, SPOOL_DIR), sandbox: p.id }))];
+    const top = this.root ? path.join(this.root, ROOT_SPOOL_DIR) : undefined;
+    const own: { dir: string; sandbox: string }[] = [];
+    // w5616 (review P3-2 on #1813): a record in test-history/<sandbox> is tagged with the folder's sandbox, not the one
+    // sandboxOf finds from its project path, on purpose: the folder is the slot's own (the fence's write set), so its
+    // name is the surer tag; a temp-worktree run or a moved agent's run is tagged with the sandbox whose folder it used.
+    if (top) {
+      try {
+        for (const e of fs.readdirSync(top, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) if (e.isDirectory() && validSandbox(e.name)) own.push({ dir: path.join(top, e.name), sandbox: e.name });
+      } catch {
+        // no spool yet
+      }
+    }
+    return [...(top ? [{ dir: top }] : []), ...own, ...places.map((p) => ({ dir: path.join(p.path, SPOOL_DIR), sandbox: p.id }))];
   }
 
   /** Send the oldest unsent files, a few in all. Answers how many it sent. */
@@ -93,11 +167,21 @@ export class TestHistorySpool {
       } catch {
         continue;
       }
-      for (const file of names) {
+      for (let file of names) {
         if (budget <= 0) break;
-        const full = path.join(d.dir, file);
+        let full = path.join(d.dir, file);
         try {
-          const st = fs.statSync(full);
+          let st = fs.statSync(full);
+          // w7904: an ffu cargo run's record is whole once cargo exited: it becomes the finished file (same key), sent now.
+          // OWNER_GRACE_MS past the last write; the runner itself writes apart once cargo is gone
+          if (file.endsWith('.running.json') && now - st.mtimeMs > OWNER_GRACE_MS && ownerGone(full, this.alive)) {
+            const done = full.replace(/\.running\.json$/, '.json');
+            fs.renameSync(full, done);
+            this.announced.delete(full);
+            full = done;
+            file = path.basename(done);
+            st = fs.statSync(full);
+          }
           if (file.endsWith('.running.json') && now - st.mtimeMs < STALE_MS) {
             if (!this.announced.has(full) && this.send({ type: 'test_history_started', sandbox: d.sandbox ?? this.sandboxOf(full, places), file })) this.announced.add(full);
             continue;
@@ -151,13 +235,16 @@ export class TestHistorySpool {
     const s = this.sent.get(k);
     this.sent.delete(k);
     if (!ok) this.log(`test history: the portal refused ${sandbox}/${file}: ${error ?? '?'}`);
-    // An answer to a file this daemon did not send since it started: it can only be in the sandbox's Library spool or the
-    // machine's spool.
+    // An answer to a file this daemon did not send since it started: it can only be in the sandbox's Library spool, its own
+    // folder in the machine's spool (w5616) or the machine's spool.
+    const place = this.places().find((x) => x.id === sandbox);
     const full =
       s?.full ??
-      [this.places().find((x) => x.id === sandbox), undefined]
-        .map((p) => (p ? path.join(p.path, SPOOL_DIR, file) : this.root ? path.join(this.root, ROOT_SPOOL_DIR, file) : undefined))
-        .find((f) => f && fs.existsSync(f));
+      [
+        place ? path.join(place.path, SPOOL_DIR, file) : undefined,
+        this.root && validSandbox(sandbox) ? path.join(this.root, ROOT_SPOOL_DIR, sandbox, file) : undefined,
+        this.root ? path.join(this.root, ROOT_SPOOL_DIR, file) : undefined,
+      ].find((f) => f && fs.existsSync(f));
     if (!full) return;
     try {
       fs.rmSync(full, { force: true });

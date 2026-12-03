@@ -34,8 +34,53 @@ my own inference.
   - The root's own clone, `V:\ffw\repo`. It is protected from workers. Its `.git/lfs` store holds at least one more copy
     of the 8.5 GB of LFS files.
   - BEAST. This worker had no route there.
-- **Scripts:** in the w1576 worker's temp folder (`Phys.cs`, `dups.py`). They are not kept, and can be rewritten from
-  the bullets above.
+- **Scripts:** in the w1576 worker's temp folder (`Phys.cs`, `dups.py`). They were not kept. w6291 rewrote the
+  cluster-map measurement and kept it: `scripts/disk-usage/diskuse.ps1` (with `DiskUse.cs`). It is read-only. It prints
+  logical, physical (the union of the clusters) and exclusive GB per folder, plus their union. Usage:
+  `powershell -File scripts\disk-usage\diskuse.ps1 -Children V:\ffw` (it always skips `steam` and `secrets`, and names the folders it cannot list), or
+  `-Folders a,b`. On LothDesktop on 2026-11-27 it walked all of `V:\ffw` (4.0 M files) in 391 to 642 s, measured.
+  `du` of `V:\ffw\tmp` alone ran past 500 s, and it counts every clone again: 502.7 GB logical against 314.1 GB
+  physical. `players` was 9.56 GB physical but only 2.55 GB exclusive, because its slots hard-link the builds in
+  `player-cache`.
+
+## Space no folder holds (w6552)
+
+On ReFS, "used" (df, `DriveInfo`) is more than the files. diskuse.ps1 now ends with the split:
+`Used 288.6 GB = folders measured 249.2 GB + ReFS metadata 17.6 GB + not in them 21.8 GB`, then the folders it did not
+measure (LothDesktop, 2026-11-27 22:46Z, measured). Before w6552 the gap people quoted (31.0, 44.7 and 39.2 GB in w6530)
+had the metadata in it.
+
+- **ReFS metadata: 14.8 to 20.5 GB on 2026-11-27, the largest part and the part that swings.** `fsutil volume diskfree V:`
+  prints it without elevation ("Total metadata bytes"). The ReFS log keeps its history: event 142 in
+  `Microsoft-Windows-ReFS/Operational` (readable by a worker) gives available, reserved, metadata and used clusters about
+  once an hour ("Used clusters" includes metadata and reserved; "GB" there is GiB). Over 1,126 events since 2026-11-18,
+  metadata ranged 2.8 to 20.5 GB. On 11-27 it rose from 14.8 GB (14:26Z) to 20.5 GB (21:32Z) and fell back to 17.4 GB
+  (22:32Z), measured. Block clones and dedup keep their reference counts in metadata, so a day of cloning sandboxes grows
+  it (a guess at the cause; the numbers are measured).
+- **Reserved clusters: 1.5 to 2.8 GB on a normal hour, 7.4 GB at most.** ReFS holds them for writes in flight and frees
+  not yet done. This is the "deferred free": it is small and clears within the hour.
+- **Not measured from a worker, about 13 to 22 GB** (the rest, minus reserved): `steam` and `secrets` (excluded by rule),
+  `V:\ffw\daemon` and `V:\ffw\tmp-daemon` (the daemon's own temp folder, w6000; a worker cannot list either),
+  `System Volume Information` (shadow copies), files deleted while a process still holds them open, three folders inside
+  `tmp` that the walk could not open, and what changed during the walk (8 to 9 minutes; free moved 0.8 GB during one).
+  The recycle bin `V:\$RECYCLE.BIN` held 0.14 GB. Sizing these needs an elevated look (below).
+- **trim and compact do not touch it.** `ffsb-helper-trim` and `-compact` hand free space inside V: back to the VHDX's
+  host drive (self-recovery.md); they never lower V:'s own "used".
+
+The elevated look, read-only, on LothDesktop as an administrator:
+
+1. `vssadmin list shadowstorage /for=V:` and `vssadmin list shadows /for=V:`: shadow copies of V: live in its
+   System Volume Information; a worker gets "Initialization failure" from `Win32_ShadowStorage`.
+2. The size of everything a worker cannot open, physical clusters, from an elevated shell:
+   `powershell -File scripts\disk-usage\diskuse.ps1 -Folders "V:\System Volume Information,V:\ffw\daemon,V:\ffw\tmp-daemon,V:\ffw\steam,V:\ffw\secrets"`.
+   Sizes only; nothing is opened for reading. If System Volume Information still answers "Access is denied", run it as
+   SYSTEM (an administrator alone may not list it).
+3. Files deleted but still open: `handle64.exe -accepteula -nobanner V:\` (Sysinternals), then the paths that no longer
+   exist (`Test-Path` false) with their processes. On NTFS they show under `\$Extend\$Deleted`; on ReFS that is not
+   checked yet.
+4. Dedup state: `Get-ReFSDedupStatus -Volume V:` and `Get-ReFSDedupSchedule -Volume V:`. The daily job failed on
+   2026-11-26 08:00Z after 2 s with 0x80070015 ("device not ready"), three hours after V: was dismounted and mounted again
+   at its grow from 343.5 to 386.5 GB, and the log shows no job since (ReFsDedupSvc events, measured 2026-11-27 22:40Z).
 
 ## Where a sandbox's disk goes
 
@@ -173,8 +218,83 @@ job starts at 08:00Z, which is 03:00 local, even though the task's trigger and `
 from 2026-11-12 to 11-19). Total savings fell from 238 GB to 203 GB between 11-17 and 11-19 while every run
 succeeded. That is the decay described below, not a fault.
 
+**A remount of V: can stop the dedup service watching it (w6573).** Both remounts since dedup was turned on (the
+helper's `mount`, `compact` or `grow`, or anything else that detaches the VHDX) left `ReFsDedupSvc` (a demand-start service)
+not deduplicating V: until the service restarted (measured):
+after a remount on 2026-11-08 20:33Z no event 6 came until the 11-09 08:00Z job itself started the service (job
+started 08:00:02, service 08:00:26, event 6 08:00:39), that job never logged an end, and nothing ran until the 11-11
+reboot; a remount on 11-26 05:00Z was followed by no event 6, the 11-26 08:00Z job failed with 0x80070015
+(ERROR_NOT_READY) and no job ran after it, with the volume's scheduled task stuck in Running. An administrator's
+`Restart-Service refsdedupsvc` (and stopping the stuck task) brought event 6 back at 2026-11-27 23:00Z. Event 6, "started monitoring" a volume, has only ever been logged at a service start (measured, 10-19 to 11-27). The
+helper's `mount`, `compact` and `grow` now wait up to a minute for an event 6 newer than V:'s last dismount (ReFS event 303 naming
+V:'s volume id; shutdown and boot log none, so a mount at boot does not warn) and, when none comes, say so in their result (warn only; they restart nothing; read from the event log, not the dedup cmdlets). To check by hand without admin:
+`Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-ReFsDedupSvc/Operational'; Id=6} -MaxEvents 3`, and compare
+its time with V:'s last dismount (events 300 and 303 in `Microsoft-Windows-ReFS/Operational` naming V:'s volume
+id, f1ab3378 on LothDesktop). A remount logs no event 7 ("stopped monitoring") there; only the service's own stop
+did (2026-11-27 22:59Z, measured).
+
+**The repair runs by itself (w6597).** `ffsb-helper-deduprepair` runs `refs-dedup-repair.ps1` every night at 01:30, before
+the 02:00 (local) dedup job, and the helper's `mount`, `compact` and `grow` start it at once when their watch finds no
+event 6. It reads the two event logs and the volume task's state, and calls the drive broken when V:'s last dismount is
+newer than its last event 6, when the last job failed with 0x80070015 since the last event 6, or when the volume's task
+has been Running for more than 3 hours since the last job started. To repair, it stops `refsdedupsvc`, tries `schtasks /end` on the volume's
+task if that is still Running, starts the service, and waits up to 2 minutes for a new event 6. Its result is
+`C:\ProgramData\ffsb-helpers\results\dedup-repair\dedup-repair.json` (one line per run in `dedup-repair.log` beside it),
+and each result records the account, groups and privileges that run had (`whoami`).
+It runs with only the rights the repair needs: as LOCAL SERVICE with the task's own SID (`ProcessTokenSidType
+Unrestricted`) and no privilege but `SeChangeNotifyPrivilege`. The installer grants that SID one ACE on `refsdedupsvc`
+(`LCRPWP`: query status, start, stop) and write on its own results folder, and nothing else. It saves the service's
+security descriptor as it was first found in `refsdedupsvc.sddl.orig`. That copy is never restored from: a Windows update can
+change the descriptor later, so restoring the copy by hand would undo that update's change; to take the grant away, use `-Uninstall`.
+Installed and updated like the other helper tasks
+(`devdrive.ps1 ensure`, `install-privileged-helpers.ps1 -Actions deduprepair`). The app's user may start it but not change it.
+`-DedupRepairMode check` installs it to find and log only. `-Uninstall` removes the task and the ACE, and reads the descriptor
+back to confirm the ACE is gone. Neither is a lasting off switch: the next `devdrive.ps1 ensure` or elevated worker update
+registers the task again in repair mode.
+A read the repair cannot make fails loudly (`ok=false`): an event log it may not read, or a volume task whose state
+the Task Scheduler refuses it (`unreadable`), is never taken as "nothing to repair" or "repaired". Nor is a volume task that is there but has no next run time
+(Disabled, or no trigger): it is reported (`ok=false`) without a restart, which would not change the task (w6799). It reads the task and
+the service through their APIs (the Task Scheduler's `Schedule.Service`, the service controller), not the text of
+`schtasks` or `sc query`, whose words are translated on a non-English Windows; "missing" is the Task Scheduler's own
+not-found code, 0x80070002 or 0x80070003 (w6796).
+Once it has stopped the service it always starts it again (a second try if the first start is refused), whatever fails
+after the stop. Stopping the service deletes the volume task, and that task is the nightly job's trigger, so "repaired"
+needs it back with a next run time (a Disabled task has none): the run waits up to 120 s for the service to register it
+again and fails (`ok=false`) if it does not. The script never makes the task itself. A missing volume task is also a reason
+to repair on its own, but only once: when a repair's restart did not bring it back (dedup turned off on V:, say), the next
+runs report it (`ok=false`, "not restarting the service again", so the watch warns each day) without restarting the service,
+until V: is next dismounted and mounted (w6796). (Measured on LothDesktop,
+2026-11-28: after the ops worker's stop and start the task was back, registered anew (never run, next run 02:00); on
+windows-latest, which watches no volume, it stays missing.) (The
+first forced test on LothDesktop, 2026-11-28, left the service stopped: `schtasks /query` of the deleted task wrote to
+stderr, which Windows PowerShell 5.1 treats as a terminating error under `Stop`. Native commands now run through a helper
+that keeps their stderr as text.)
+
+**The forced test.** Starting the volume task by hand does not trigger a repair: it logs a fresh job start, and a task is
+stuck only after 3 hours Running. The test mode does: `install-privileged-helpers.ps1 -Actions deduprepair -DedupRepairMode
+force` registers the task to repair whatever the state. Then, elevated:
+0. Check no dedup job is running on V: (the volume task is not Running and the newest ReFsDedupSvc event is not a
+   start, 3).
+1. `schtasks /run /tn "\Microsoft\Windows\ReFsDedupSvc\{<volume GUID>}"` and check it shows Running. A real dedup job
+   starts and the repair's service stop cuts it short; the next nightly job runs as usual.
+   This makes the test cover a Running task.
+2. `schtasks /run /tn ffsb-helper-deduprepair`, wait until it is not Running, and read `dedup-repair.json`. Want `did` to
+   list the stop, the task gone or ended, the start and `service RUNNING`; `state` "repaired" with a new event 6 and
+   "volume task back"; and then check it yourself: `schtasks /query /tn "\Microsoft\Windows\ReFsDedupSvc\{<volume GUID>}"
+   /fo list` answers, not Running, with a Next Run Time (the nightly trigger). (Those field names are English Windows';
+   the script itself reads the Task Scheduler's API.)
+3. `install-privileged-helpers.ps1 -Actions deduprepair` again, which puts it back in repair mode. Never leave it in force
+   mode: it would restart the service every night.
+If it goes wrong: elevated, `sc.exe start refsdedupsvc`, then wait for event 6 for V: and check the volume task answers
+with a Next Run Time as in step 2. If the task is still missing, stop there and ask: making it again is a dedup setting.
+The Dev Drive e2e runs force mode as the task (LOCAL SERVICE) on windows-latest, and runs the script elevated with
+`-FailAfterStop` to prove the service is started again after a fault.
+
 The full log is `C:\ProgramData\ffsb-helpers\results\refs-dedup-trial.log`. To undo:
 `Clear-ReFSDedupSchedule -Volume V:` then `Disable-ReFSDedup -Volume V:`. Data already shared stays shared (sourced).
+Then remove the repair task too: `install-privileged-helpers.ps1 -Uninstall -Actions deduprepair`. Otherwise its 01:30 run
+finds no volume task, restarts refsdedupsvc once, and then reports "not restarting" every night. The next
+`devdrive.ps1 ensure` or elevated worker update registers it again; the back-off above keeps that to a warning.
 
 **The daily job is incremental, so a weekly full pass runs too (w4502).** `Start-ReFSDedupJob` without `-FullRun` processes
 "only new or changed files" (Microsoft's docs). On 2026-11-16 the nightly job reported success (29 min, result 0) while 54 GB

@@ -173,6 +173,32 @@ test('w5545: the bench proxy keys a ticket to the token\'s session, lets only th
   assert.ok(!fs.existsSync(path.join(q, 't00000008', 'pids')));
 });
 
+test('w6744: Git Bash\'s bench_lock (an MSYS ownerPid no Windows process has, a running ownerWinpid) gets a ticket; neither alive is refused', async (t) => {
+  const root = tmp(t, 'benchproxy-winpid');
+  const sb = path.join(root, 'sandboxes', 'slot4');
+  fs.mkdirSync(path.join(sb, 'scripts', 'bench'), { recursive: true });
+  fs.writeFileSync(path.join(sb, 'scripts', 'bench', 'bench_queue.py'), 'RULES_VERSION = 9\n');
+  const spawned: string[][] = [];
+  const proxy = new BenchProxy({
+    dir: path.join(root, 'daemon', 'bench-holds'),
+    lock: () => benchLockDir(root),
+    root,
+    sandboxPath: (id) => (id === 'slot4' ? sb : undefined),
+    alive: (pid) => pid === 23456,
+    sessionOf: async (pid) => (pid === 23456 ? 'w6744-worker' : undefined),
+    spawnHelper: (_py, args) => (spawned.push(args), { pid: 779, onExit: () => undefined }),
+  });
+  const h = proxy.handlers();
+  const me = { session: 'w6744-worker', sandbox: 'slot4' };
+  const a = (await h['bench/take'](me, { mode: 'exclusive', what: 'timing', ownerPid: 1883, ownerWinpid: 23456, ownerKind: 'script', reason: 'timing' })) as { ownerKind: string };
+  assert.equal(a.ownerKind, 'script');
+  assert.equal(spawned[0][spawned[0].indexOf('--owner-pid') + 1], '1883');
+  assert.equal(spawned[0][spawned[0].indexOf('--owner-winpid') + 1], '23456');
+  await assert.rejects(async () => h['bench/take'](me, { mode: 'exclusive', what: 'timing', ownerPid: 1883, ownerWinpid: 23457 }), /ownerPid 1883 \(ownerWinpid 23457\) is not running/);
+  await assert.rejects(async () => h['bench/take'](me, { mode: 'exclusive', what: 'timing', ownerPid: 1883 }), /ownerPid 1883 is not running/);
+  assert.equal(spawned.length, 1);
+});
+
 test('w5545 with w5572: the bench proxy runs the daemon\'s trusted copy of bench_queue.py with -s, never the caller\'s sandbox copy', async (t) => {
   const root = tmp(t, 'benchproxy-trusted');
   const sb = path.join(root, 'sandboxes', 'slot3');
@@ -196,4 +222,63 @@ test('w5545 with w5572: the bench proxy runs the daemon\'s trusted copy of bench
   assert.equal(spawned[0].args[1], trustedBenchScript(appDir));
   assert.equal(spawned[0].cwd, path.dirname(trustedBenchScript(appDir)));
   assert.ok(!spawned[0].args.some((a) => a.startsWith(sb)), spawned[0].args.join(' '));
+});
+
+test('w5616: bench/timing appends a line in the daemon\'s queue folder for the token\'s session and sandbox, never the body\'s, with the daemon\'s clock', async (t) => {
+  const root = tmp(t, 'benchtiming');
+  const at = Date.UTC(2026, 10, 30, 12, 0, 5, 300);
+  const proxy = new BenchProxy({ dir: path.join(root, 'daemon', 'bench-holds'), lock: () => benchLockDir(root), root, sandboxPath: () => undefined, alive: () => true, sessionOf: async () => undefined, now: () => at });
+  const h = proxy.handlers();
+  const me = { session: 'w5616-worker', sandbox: 'slot2' };
+  const file = path.join(benchQueueDir(benchLockDir(root)), 'timing.jsonl');
+  assert.deepEqual(h['bench/timing'](me, { via: 'mcp execute_code', outcome: 'refused', markers: ['Stopwatch'], why: 'w'.repeat(300), session: 'someone-else', sandbox: 'slot9', at: 'x', ts: 1, by: 'b'.repeat(60) }), {});
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].session, 'w5616-worker', 'the token names the session');
+  assert.equal(lines[0].sandbox, 'slot2');
+  assert.equal(lines[0].at, '2026-11-30T12:00:05Z', 'the daemon\'s clock');
+  assert.equal(lines[0].ts, 1796040005.3);
+  assert.equal(lines[0].via, 'mcp execute_code');
+  assert.equal(lines[0].outcome, 'refused');
+  assert.deepEqual(lines[0].markers, ['Stopwatch']);
+  assert.equal(lines[0].why.length, 200);
+  assert.equal(lines[0].by.length, 40);
+  assert.equal(h['bench/timing'](me, { via: 'x', outcome: 'ticket' }) instanceof Promise, false);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n')[1]).by, 'worker', 'by defaults to worker');
+  assert.ok(!fs.existsSync(path.join(root, 'tmp', 'bench.queue')), 'nothing in the folder workers write');
+});
+
+test('w5616: bench/timing refuses an outcome it does not know with 400, caps the markers at 6 and 80 characters, and refuses with 404 without a bench queue', async (t) => {
+  const root = tmp(t, 'benchtiming-refuse');
+  const mk = (lock: (() => string | undefined)) => new BenchProxy({ dir: path.join(root, 'daemon', 'bench-holds'), lock, root, sandboxPath: () => undefined, alive: () => true, sessionOf: async () => undefined }).handlers();
+  const h = mk(() => benchLockDir(root));
+  const me = { session: 's1' };
+  for (const outcome of ['granted', '', undefined, 3])
+    assert.throws(() => h['bench/timing'](me, { via: 'x', outcome }), (e) => e instanceof RpcRefused && e.status === 400, String(outcome));
+  assert.ok(!fs.existsSync(path.join(benchQueueDir(benchLockDir(root)), 'timing.jsonl')), 'a refused line writes nothing');
+  h['bench/timing'](me, { via: 'x', outcome: 'not-timing', markers: Array.from({ length: 9 }, (_, i) => `m${i}${'x'.repeat(100)}`) });
+  const l = JSON.parse(fs.readFileSync(path.join(benchQueueDir(benchLockDir(root)), 'timing.jsonl'), 'utf8'));
+  assert.equal(l.markers.length, 6);
+  assert.ok(l.markers.every((m: string) => m.length === 80));
+  assert.equal(l.sandbox, '', 'a caller with no sandbox');
+  assert.throws(() => mk(() => undefined)['bench/timing'](me, { via: 'x', outcome: 'refused' }), (e) => e instanceof RpcRefused && e.status === 404 && /no bench queue/.test(e.message));
+});
+
+test('w5616: bench/timing moves a log over 2 MiB to timing.1.jsonl (the older one goes) before it appends', async (t) => {
+  const root = tmp(t, 'benchtiming-rotate');
+  const h = new BenchProxy({ dir: path.join(root, 'daemon', 'bench-holds'), lock: () => benchLockDir(root), root, sandboxPath: () => undefined, alive: () => true, sessionOf: async () => undefined }).handlers();
+  const dir = benchQueueDir(benchLockDir(root));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'timing.1.jsonl'), 'older\n');
+  const MiB2 = 2 * 1024 * 1024;
+  fs.writeFileSync(path.join(dir, 'timing.jsonl'), 'x'.repeat(MiB2));
+  h['bench/timing']({ session: 's1' }, { via: 'a', outcome: 'refused' });
+  assert.equal(fs.readFileSync(path.join(dir, 'timing.1.jsonl'), 'utf8'), 'older\n', 'at exactly 2 MiB it is kept: the rotation is for over');
+  assert.equal(fs.statSync(path.join(dir, 'timing.jsonl')).size > MiB2, true);
+  fs.appendFileSync(path.join(dir, 'timing.jsonl'), 'y');
+  h['bench/timing']({ session: 's1' }, { via: 'b', outcome: 'ticket' });
+  assert.equal(fs.statSync(path.join(dir, 'timing.1.jsonl')).size > MiB2, true, 'the full log is the rotated one');
+  const fresh = fs.readFileSync(path.join(dir, 'timing.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(fresh.length, 1);
+  assert.equal(JSON.parse(fresh[0]).via, 'b');
 });

@@ -12,6 +12,10 @@ agents having to remember or do work to ensure the runs appear" and "the actual 
 deterministically with every work order"). Orchestrators and workers query it with the `test_history` tool, and may add a
 label by hand, recorded as theirs. The game repo's side is `Documentation/Test-History.md` there.
 
+Since w7904 it also keeps the Rust tests of Final Factory Universe (Final-Factory/ffu) beside the game's (lothsahn: "record
+FFU's tests in the ledger too: every PR, main and local run, with times and flaky labels"). Every test row carries its
+repository (`tests.repo`), and `repo: "ffu"` narrows any query to FFU's tests. See [FFU's tests](#ffus-tests-w7904) below.
+
 ## Where the runs come from
 
 | Source (`runs.source`) | What | How it arrives |
@@ -20,7 +24,7 @@ label by hand, recorded as theirs. The game repo's side is `Documentation/Test-H
 | `release` | the same job on a push to master (a version bump): the whole EditMode suite | the same artifact, on a `push` run |
 | `ci-other` | that job on any other event (a dispatch) | the same |
 | `master-batch` | `master-batch.yml`: the whole suite at the batch tip, and the PlayMode smoke test | the "Master batch results" artifact: `00-full.xml`, `00-full-smoke.xml`, `verdict.json`, `coverage.json` |
-| `local` | any run of the Unity test runner on a worker machine (MCP `run_tests`, the Test Runner window, a batch `-runTests`, `MergeGateTestRunner`), in a sandbox or any other project | the game repo's `Assets/Editor/TestHistoryRecorder.cs` writes `$FF_WORKER_ROOT/test-history/*.json` (else the project's `Library/FFTestHistory/`); the daemon (`machine/testHistorySpool.ts`) sends each file as `test_history`, the portal tags it with its request (below), answers `test_history_ack`, and the daemon deletes the file |
+| `local` | any run of the Unity test runner on a worker machine (MCP `run_tests`, the Test Runner window, a batch `-runTests`, `MergeGateTestRunner`), in a sandbox or any other project | the game repo's `Assets/Editor/TestHistoryRecorder.cs` writes `$FF_TEST_HISTORY_DIR/*.json` (w5616: for a sandbox's agent and editor, `$FF_WORKER_ROOT/test-history/<sandbox>/`, which the daemon makes), else `$FF_WORKER_ROOT/test-history/*.json`, else the project's `Library/FFTestHistory/`; the daemon (`machine/testHistorySpool.ts`) sends each file as `test_history`, the portal tags it with its request (below), answers `test_history_ack`, and the daemon deletes the file |
 
 - **The CI collector** reads every 5 minutes, with the system payer's GitHub token, as the master batch watch does.
   - Each look downloads at most 12 artifacts, newest first.
@@ -68,8 +72,106 @@ label by hand, recorded as theirs. The game repo's side is `Documentation/Test-H
 | A person's own editor outside FF Factory (no `FF_WORKER_ROOT`, not in a sandbox) | no | its file stays in that project's `Library/FFTestHistory/`, which no daemon reads |
 | The game repo's `scripts/tests` (Python unittest), locally or in CI | no | not a Unity run; a recorder is separate work |
 | FF Factory's own `npm test` | no | separate work |
-| ffu's `cargo test` | no | another repo, its own runners; separate work |
+| ffu's PR gate, and main's `check`, `check-oracle` and Windows `test` legs | yes (w7904) | their `ffu-test-results-*` artifacts ([FFU's tests](#ffus-tests-w7904)) |
+| `cargo test` or `tools/run_tests_parallel.py` in an ffu slot, by a worker | yes (w7904) | the slot's cargo runner or `run_tests_parallel.py` writes to `$FF_TEST_HISTORY_DIR`; tagged `session` |
+| ffu's other CI jobs (crosscheck, lavapipe, benches, nightly fuzz) | no | they run no libtest suite through `run_tests_parallel.py`; to record one, give it an upload step |
+| `cargo test` in an ffu checkout outside a slot, or in a person's shell | no | there is no runner, or no `FF_TEST_HISTORY_DIR` |
 | The nightly e2e | no | its intake keeps only a night's failing and flaky scenarios (`server/nightlyRules.ts` `NightlyReport`), with no passes or times |
+
+**Where the daemon reads (w5616).** The per-slot write fence lets a sandbox write only its own folders, so the daemon gives
+each sandbox agent and each sandbox's Unity editor `FF_TEST_HISTORY_DIR=<root>/test-history/<sandbox>` (`testHistorySlotDir`,
+`machine/testHistorySpool.ts`) and makes that folder (`ensureOwnDir`, `machine/ownDir.ts`: a symlink or file a worker planted
+at that name is replaced by a real folder). The spool reads the top folder `<root>/test-history/` (a person's or temp
+worktree's run, and a recorder from before this change), then every subfolder with a valid sandbox name (the folder's name
+is the sandbox; a link is not followed), then each sandbox's `Library/FFTestHistory/`; the delete after the portal's answer
+looks in all of them. The recorder side (it prefers `FF_TEST_HISTORY_DIR`) is a separate game repo change; until it lands,
+the recorder keeps writing the top folder, which the daemon still reads.
+
+## FFU's tests (w7904)
+
+**Names.** An FFU test is named `<package>/<target>::<module path>::<test>`, for example
+`ffu-sim/ffu_sim::belt::tests::moves`. Its class is everything before the last `::`. Sometimes a binary fails without
+naming a failing test: a crash, an abort, or the OOM killer. Then it is recorded as one failing
+`<package>/<target>::(binary)` entry, with its exit.
+
+**Times.** libtest times each test only with `-Z unstable-options --report-time`. That option is unstable, so
+`RUSTC_BOOTSTRAP=1` is set in the test binary's own environment only; the compiler and the build never see it. The flags
+are left off in two cases:
+- a `harness = false` target (ffu-crash's `monitor`, ffu-crash-receiver's `route`);
+- a caller that set libtest's output itself (`--format`, `--list`, `-q`, `-Z`).
+
+**CI.** The writer is ffu's `tools/test_results.py` (ffu PR #1587).
+- `tools/run_tests_parallel.py` writes one record per run to `$RUNNER_TEMP/ffu-test-results`.
+- ci.yml uploads it as `ffu-test-results-<job>-<os>-<index>-<attempt>` after each step that runs it: the PR `gate`, and
+  main's `check`, `check-oracle` and Windows `test`. The upload keeps it 30 days, runs `if: always()`, and is
+  `continue-on-error`.
+- No test runs twice, and no job is added.
+- The collector lists ffu's artifacts unfiltered, because their names differ by job, and picks the ones with this prefix.
+  ffu has its own budget of 12 downloads and 5 pages per look, so the game's artifacts never wait on ffu's.
+- `runs.mode` is the job and OS (`gate-Linux`).
+- The source comes from `ffuSourceOf`:
+  - a pull request's run is `pr-gate`;
+  - a push to main, or a dispatch on main (the culprit job's verify run), is `master-batch`;
+  - a push of a `v*` tag is `release`;
+  - anything else is `ci-other`.
+
+**Locally.** In an ffu slot, every binary cargo runs starts through FF Factory's runner, `machine/ffuTestRunner.ts`.
+- `writeSlotCargoConfig` copies the runner to `<slot>/.cargo/ffu-test-runner.ts` and names it, with the node that runs the
+  daemon and its flags, as the `[target.'cfg(all())'] runner` in the slot's `.cargo/config.toml`. It does this on every take
+  and on every slot report the daemon makes (`ffu-slot list --json`, every few minutes), so after an update a held slot
+  gets the new node path within minutes.
+- The runner records a binary only when it is a libtest binary in `deps/` and `FF_TEST_HISTORY_DIR` is set (a worker's
+  shell), and the caller set no output of its own (`--format`, `--list`, `-q`, `-Z`, `--bench`) and asked for no
+  `--exact` test (cargo-nextest runs each test that way, in parallel: not recorded).
+- A recorded binary gets the timing flags, so each result line gains its time (`ok <0.130s>`). Its stdout comes through
+  a pipe, so libtest prints no colour; all of it is passed on as it comes, and the binary's exit code or signal is kept.
+  `RUSTC_BOOTSTRAP=1` is in the binary's environment, so the processes a test starts inherit it.
+- One record per `cargo test`: the first binary writes `<stamp>-<8 hex>.running.json` owned by cargo's pid (the runner's
+  parent, read as the runner starts) with the checkout's fingerprint, and each later binary adds its tests to it while cargo
+  runs. The daemon's spool sends it once that pid has exited and the file was not written for 10 s (it reads only the
+  file's first bytes for the owner), or after two hours without a write. A binary that ends after its cargo was killed
+  writes a finished record of its own.
+- Anything else runs untouched: `cargo run`, doctests, a person's shell, a binary that is not libtest.
+- `FF_FFU_TEST_RUNNER=off` turns the record off.
+- `run_tests_parallel.py` runs the binaries itself, not through cargo's runner, so it writes its own record there.
+- If a record fails to write, the binary's output and exit stay the same.
+- The daemon's spool sends both kinds of record like any local run, tagged `session` by `FF_SESSION_ID`.
+
+**How far back, and the gaps.**
+- ffu's artifacts are listed newest first, 5 pages (500 artifacts) per look, and every look starts again from the newest
+  (nothing reads the backfill mark it sets). ffu's CI made about 100 artifacts of every kind in 9 hours (measured 2026-12-03),
+  so a look reaches back about two days: plenty while the portal looks every few minutes, but a portal down for longer
+  than that misses the results in between.
+- The culprit job's verdict is read by `server/ffuPostMerge.ts`'s watch, for red main runs it sees from the time the portal
+  runs w7904's code. A red run it had already handled before then has no verdict in `main_verdicts`; its failures become
+  `unknown` a day later.
+
+**Labels.** A gate or local failure is labelled the same way as the game repo's (below), using ffu's paths.
+- Test files: anything under a crate's `tests/` or `benches/`, a `tests.rs`, a `*_test.rs` or `*_tests.rs`, `fuzz/`, and
+  the expected outputs: `golden/` (hashes, traces), a crate's `golden/` (images) and `lavapipe-captures/` (images).
+- Game code: the rest of `crates/`, the data the engine loads (`art/`, `looks/`: the part of ffu's `gate_select.py` `DATA_DIRS` the engine loads),
+  `Cargo.toml`, `Cargo.lock` and the toolchain files.
+- A pull request's diff is taken against `main`.
+
+A failure on main is labelled by the culprit job's verdict on that red run (w7728). `server/ffuPostMerge.ts` reads the job's
+`POSTMERGE_VERDICT` line and keeps it in `main_verdicts`.
+
+| Verdict | Label |
+|---|---|
+| `not reproduced` (the failed checks passed again at the same commit) | `fp` |
+| a culprit was bisected (`named`, `reverted`, `already reverted`, `would revert`) | `detect`, naming its pull request |
+| any other verdict | `unknown` |
+| no verdict at that commit a day later | `unknown` |
+
+The job judges the whole run, not each test. So a flaky test that fails in the same red run as a culprit's failure is
+labelled `detect` too.
+
+The master-line streak rule (w5465) holds per repository. The merge-gate tuning ([gate-tuning.md](gate-tuning.md)) reads
+only the game repo's tests.
+
+**Backfill.** ffu kept no per-test results before #1587, so there is no older FFU history to read. CI history starts with
+the first CI run after ffu PR #1587 merged, `run_tests_parallel.py`'s local records with an ffu checkout that has #1587, and
+`cargo test`'s local records with the first run after the portal and the machine's daemon updated to w7904.
 
 ## Labels
 
@@ -124,10 +226,29 @@ label never replaces one a person or worker set.
   fingerprints. Each run records every path that differs from the merge base with origin/master, with its blob hash.
 - **The master batch** labels its own failures from `verdict.json`.
 
+## Off the portal's loop
+
+Recording a full suite (about 22,000 cases) once held the portal's event loop 1 to 13 s (w6415, stall profiles of
+2026-11-27). Now:
+
+- Every run is recorded in one writer thread (`server/testHistoryWriter.ts`, `TestHistory.addRunApart`), on its own
+  connection. It runs `addRun`'s own code, one run at a time in the order the runs came, each in one transaction: a reader
+  sees none of a run or all of it, and a run that fails part way leaves no row. The prune runs there too (`pruneApart`).
+- A local run is acknowledged to its daemon only once it is committed, so the daemon sends the file again if it is not.
+- The loop's own small writes (labels, `ci_seen`, meta, coverage, a run's start tags, `set_label`) wait until the
+  writer thread is idle (`TestHistory.idle`), so they never wait for its lock on the loop.
+- The ready-made queries, the labeller's pending list and the master-line streak reads run in a worker thread on a
+  read-only connection (`allApart`). The labeller lets the loop run every 40 ms of its own work.
+
+Measured on a 64 MB copy built for it (LothDesktop, 2026-11-27): a 22,000-case run took 16.7 s with a cold cache on the
+loop the old way. In the writer thread the loop was held at most 29 ms.
+
 ## The tables
 
-- `tests(id, name, class, categories, performance, first_seen, last_seen)`: `performance` = tagged
-  `[Category("Performance")]`. The ready-made queries leave these tests out unless `performance: true`.
+- `tests(id, name, class, categories, performance, first_seen, last_seen, repo)`: `performance` = tagged
+  `[Category("Performance")]`. The ready-made queries leave these tests out unless `performance: true`. `repo` is
+  `Final-Factory/FinalFactory` or `Final-Factory/ffu` (w7904). A database made before w7904 fills it with the game repo's.
+- `main_verdicts(repo, sha, verdict, culprit, pr, why, at)`: ffu's culprit job's verdict for each red main commit (w7904).
 - `runs(id, source, key, repo, ci_run, attempt, sha, base, pr, branch, machine, sandbox, requests, sessions, tagged,
   started, finished, mode, tests, passed, failed, skipped, total_ms, verdict, changes, url, recorded)`: `requests` and
   `sessions` are comma lists; `tagged` is how a local run's request was found (above); `verdict` starts "incomplete" for
@@ -150,7 +271,8 @@ only; `set_label` is its one write.
 
 | Call | Answers |
 |---|---|
-| `{query: "summary"}` | runs per source, labels, since when |
+| `{query: "summary"}` | runs per repository and source, labels, since when |
+| `{query: "slowest", repo: "ffu"}` | any query narrowed to one repository: `ffu`, `FinalFactory` or `owner/name` (w7904); without it, both |
 | `{query: "slowest", limit: 10}` | slowest by average time |
 | `{query: "false_positives", byRate: true, minRuns: 5, limit: 10}` | most false positives by rate (leave out byRate for count) |
 | `{query: "detections", limit: 10}` | most correct detections |

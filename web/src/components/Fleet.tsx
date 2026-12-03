@@ -241,33 +241,20 @@ function AgentLine({ s, wait, me, now, active, variant, onOpen }: { s: SessionIn
 }
 
 /**
- * A place's chats (w1430): those that matter now (shared/fleet.ts chatMatters), then "+N older" for the rest (finished, or on a
- * closed request), which opens them in place. The open chat is always listed.
+ * A place's chats (w1430): those that matter now (shared/fleet.ts chatMatters), and the open chat. w6993 (lothsahn: "The regular
+ * sandbox slots don't need to show +older"): no finished chats here; the portal sends only the agents at work in each place
+ * (server/index.ts machineView), and a place's own page lists its whole history.
  */
 function Agents({ agents, me, now, sel, variant, open }: { agents: PlaceAgents; me?: UserInfo; now: number; sel: FleetSelection; variant: Variant; open: (s: SessionInfo) => void }) {
-  const [unfolded, setUnfolded] = useState(false);
-  if (!agents.shown.length && !agents.older.length) return null;
   const picked = agents.older.find((s) => s.id === sel.sessionId);
-  const list = unfolded ? [...agents.shown, ...agents.older] : picked ? [...agents.shown, picked] : agents.shown;
-  const folded = agents.older.length - (picked ? 1 : 0);
+  const list = picked ? [...agents.shown, picked] : agents.shown;
+  if (!list.length) return null;
   const waitOf = (s: SessionInfo) => agents.waits.find((x) => x.session.id === s.id);
   return (
     <div className="fl-agents">
       {list.map((s) => (
         <AgentLine key={s.id} s={s} wait={waitOf(s)} me={me} now={now} active={sel.sessionId === s.id} variant={variant} onOpen={() => open(s)} />
       ))}
-      {(unfolded ? agents.older.length > 0 : folded > 0) && (
-        <button
-          type="button"
-          className="fl-stopped fl-older"
-          onClick={() => setUnfolded(!unfolded)}
-          aria-expanded={unfolded}
-          title={unfolded ? 'Fold the older chats again' : 'Finished chats, and chats on closed requests: nothing is deleted'}
-          data-testid="fl-older"
-        >
-          {unfolded ? `Hide ${agents.older.length} older` : `+${folded} older`}
-        </button>
-      )}
     </div>
   );
 }
@@ -327,7 +314,7 @@ function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, o
   );
 }
 
-function SandboxItem({ sb, me, call, now, sel, variant, go }: { sb: FleetSandbox; me?: UserInfo; call?: SlotCall; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void }) {
+function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: FleetSandbox; me?: UserInfo; call?: SlotCall; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; light?: boolean }) {
   const placeGlance = machineSandboxGlance(sb.machineSandbox!, sb.agents.live);
   // A worker here waits on you (w1430): the slot says "Asked you", quietly, with no badge (w1521: "Needs you" and its badge are a
   // permission's, which placeGlance already says), unless something more urgent (a permission, a blocked editor, a failure)
@@ -346,7 +333,7 @@ function SandboxItem({ sb, me, call, now, sel, variant, go }: { sb: FleetSandbox
       title={title}
       unused={free}
       free={free}
-      unity={sb.status === 'ready' ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined}
+      unity={sb.status === 'ready' && !light ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined}
       sub={
         <>
           {!free && (
@@ -360,11 +347,12 @@ function SandboxItem({ sb, me, call, now, sel, variant, go }: { sb: FleetSandbox
                   </span>
                 </>
               )}
-              {' · '}
+              {sb.branch && ' · '}
             </>
           )}
-          <span className="mono fl-branch">{sb.branch}</span>
-          {variant === 'board' && sb.status === 'ready' && !unityAbout && <span className={`tone-${unityTone(sb.unity)}`}> · {unityLabel[sb.unity]}</span>}
+          {/* w6993: a light agent folder has no branch and no editor: no empty field between two dots, no "Unity off". */}
+          {sb.branch && <span className="mono fl-branch">{sb.branch}</span>}
+          {variant === 'board' && sb.status === 'ready' && !unityAbout && !light && <span className={`tone-${unityTone(sb.unity)}`}>{sb.branch || !free ? ' · ' : ''}{unityLabel[sb.unity]}</span>}
         </>
       }
       active={sel.sandbox === sb.key && !sel.sessionId}
@@ -413,6 +401,17 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox }: { c: FleetCo
             <button key={sb.key} className="fl-chip mono" onClick={() => go(sandboxRoute(sb))} title={`${sb.key} · ${sb.branch} · ${unityLabel[sb.unity]}`}>
               {sb.id}
             </button>
+          ))}
+        </div>
+      )}
+      {/* w5924: light agent folders, apart from the game sandboxes: one per agent-only worker, no editor. */}
+      {(c.lights?.length ?? 0) > 0 && (
+        <div className="fl-lights" data-testid="fl-lights">
+          <div className="fl-free-line dim small" title="Agent-only work (another repo, FFU, a review) runs in a light folder of its own: no game checkout, no editor, counted against the agent cap only (w5924)">
+            Light agent folders
+          </div>
+          {c.lights.map((sb) => (
+            <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} light />
           ))}
         </div>
       )}

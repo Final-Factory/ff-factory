@@ -357,6 +357,52 @@ render_unit() {
 # git_root ARGS...: git as root, in root's clone and release trees only, with no hooks and no fsmonitor command.
 git_root() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
 
+# repo_corrupt: why root's bare clone ($REPO) cannot be fetched into, or nothing: an empty loose object or pack file, or
+# a store git's fsck finds broken. w7240: the portal's unclean restarts (SIGTERM mid-fetch) left empty loose objects, and
+# every fetch after failed ("object file ... is empty", "failed to read delta-pack base object", "unpack-objects
+# failed"), so no update could land, the one that would fix it included. Only a fetch that failed asks it (fsck is slow).
+repo_corrupt() {
+  local f
+  f=$(cd "$REPO/objects" && find . -type f -empty \( -path './[0-9a-f][0-9a-f]/*' -o -name '*.pack' -o -name '*.idx' \) -print -quit 2>/dev/null) || f=""
+  [ -z "$f" ] || { echo "the object file objects/${f#./} is empty"; return 0; }
+  git_root -C "$REPO" fsck --connectivity-only --no-progress >/dev/null 2>&1 || echo "git fsck --connectivity-only finds it broken"
+}
+
+# reclone_repo WHY: a new clone of $FFF_REPO_URL in place of root's corrupt one (w7240). It is cloned and fetched beside
+# the old one ($REPO.new), takes every release's worktree record from it (root's, in root's clone: HEAD, index and the
+# rest, so each release stays a clean worktree of $REPO for release_problem), and only then is swapped in; a clone or
+# fetch that fails leaves the old clone as it was. A release whose commit is no longer on origin stops being fit
+# (release_problem says so) and is built again or pruned as usual.
+reclone_repo() {
+  local why=$1 new=$REPO.new old w
+  warn "root's clone $REPO is corrupt ($why); cloning $FFF_REPO_URL again beside it"
+  rm -rf "$new"
+  git_root clone --bare --quiet "$FFF_REPO_URL" "$new" >&2 || { rm -rf "$new"; die "git clone of $FFF_REPO_URL failed; the corrupt clone $REPO is left as it was"; }
+  git_root -C "$new" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  git_root -C "$new" fetch --prune --quiet origin >&2 || { rm -rf "$new"; die "git fetch of $FFF_REPO_URL into a new clone failed; the corrupt clone $REPO is left as it was"; }
+  for w in "$REPO"/worktrees/*; do
+    [ -d "$w" ] && [ ! -L "$w" ] || continue
+    mkdir -p "$new/worktrees"
+    cp -a "$w" "$new/worktrees/" || { rm -rf "$new"; die "could not carry the worktree record $w into the new clone; the corrupt clone $REPO is left as it was"; }
+  done
+  old=$(mktemp -d "$APP/.repo-corrupt.XXXXXX")
+  mv -T "$REPO" "$old/repo.git"
+  mv -T "$new" "$REPO"
+  rm -rf "$old"
+  log "replaced the corrupt clone with a new one of $FFF_REPO_URL"
+  tell_dispatcher "[app update] root's clone of ff-factory in the portal VM was corrupt ($why), so fff-update cloned it again and the update goes on (w7240)." || true
+}
+
+# fetch_repo: fetch origin into root's clone; a fetch that fails on a corrupt clone clones it again (reclone_repo), one
+# that fails otherwise (the network, GitHub) dies as before.
+fetch_repo() {
+  local why
+  git_root -C "$REPO" fetch --prune --quiet origin >&2 && return 0
+  why=$(repo_corrupt)
+  [ -n "$why" ] || die "git fetch of $FFF_REPO_URL failed"
+  reclone_repo "$why"
+}
+
 # root_owned PATH...: each exists, is root's and is writable by nobody else (a symbolic link: root's).
 # FFF_TRUSTED_UID: the tests' stand-in for root's uid 0.
 root_owned() {

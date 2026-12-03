@@ -1,0 +1,227 @@
+/**
+ * w5616 (stage 3 of w5544, approved by lothsahn): the per-slot write fence on macOS and Linux. Today a sandbox worker
+ * may write every folder of the worker root that workers write (lowIntegrity.ts openChildren), so one sandbox can write
+ * another's checkout, temp and caches. With the per-slot fence a worker writes only its own slot's folders
+ * (slotWriteSet), the transcript rules of the transcript lock, the devices and the named exceptions outside the root.
+ *
+ * daemon.json `slotFence` (`ops_worker machine_update slot_fence`): "off" (unset, and the recovery) does nothing; "warn"
+ * watches the root folders the per-slot fence would close to every worker (slotFenceWatched) and logs each change there,
+ * refusing nothing (lothsahn's lockout rule: warn-only first); "on" is the enforcing fence, a later change: until it lands
+ * this build runs "on" as "warn" and says so. Windows gets no per-slot fence (lothsahn: "Stop after stage 3 on
+ * Windows"): the setting does nothing there.
+ *
+ * What the warn watch can and cannot tell: Linux gives an unprivileged reader no writer for a file event (inotify names
+ * no process; fanotify's pid needs CAP_SYS_ADMIN), so a line means "this changed", whoever wrote it: a worker, an editor
+ * (Linux editors start unfenced: docs/worker-root.md, `editorFence`) or the daemon outside the folders whose writes it
+ * marks as its own (slotCaches.ts DaemonWrites). It does not watch the slots' own folders, so a write into a peer slot
+ * is not seen; the enforcing fence refuses that (measured: w5600 on m5, w5601 on biscuit).
+ */
+import path from 'node:path';
+import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
+import { buildGateClaimsDir } from './buildGate.ts';
+import { sessionTempDir } from '../server/cleanup.ts';
+import { editorHomeDir, EDITOR_HOMES_CHILD } from './editorHome.ts';
+import { isLightId, LIGHT_DIR } from './lightFolders.ts';
+import { sandboxGameDataDir } from './gameData.ts';
+import { openChildren } from './lowIntegrity.ts';
+import { procsMailbox } from './procsBroker.ts';
+import { sharedLockParents } from './sharedLockPaths.ts';
+import { shellGroupsDir, shellGroupsSlotDir } from './shellGroups.ts';
+import { sharedLockedFolders, slotCacheDir, SLOTS_CHILD, watchShared, type SharedWatchOptions } from './slotCaches.ts';
+import { STORE_CHILD } from './storeLock.ts';
+import { WORKER_HOMES_CHILD, workerHomeDir } from '../server/workerIsolation.ts';
+import { ROOT_SPOOL_DIR, testHistorySlotDir } from './testHistorySpool.ts';
+import { LOCKED_CHILDREN } from './writeLock.ts';
+
+export type SlotFenceSetting = 'off' | 'warn' | 'on';
+
+/** daemon.json `slotFence` as a setting: anything but "warn" or "on" is "off". */
+export function slotFenceSetting(v: unknown): SlotFenceSetting {
+  return v === 'warn' || v === 'on' ? v : 'off';
+}
+
+/** What this build runs for the asked setting: "on" is not built yet and runs as "warn"; Windows runs nothing (macOS and Linux only). */
+export function slotFenceMode(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): 'off' | 'warn' {
+  if (asked === 'off' || platform === 'win32') return 'off';
+  return 'warn';
+}
+
+/** The daemon's start line for the setting; undefined when off. */
+export function slotFenceLine(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (asked === 'off') return undefined;
+  if (platform === 'win32') return `slot fence: ${asked} asked, but the per-slot fence is macOS and Linux only (Windows has none); nothing is watched`;
+  const held = asked === 'on' ? 'on asked, but the enforcing fence is not built yet (a later change of w5616), so it runs as warn: ' : 'warn only (w5616): ';
+  return `slot fence: ${held}nothing is refused; each change in the root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts) is logged once an hour per folder (at a watched folder's top, once an hour per name, at most ${TOP_NAMES_PER_HOUR} names an hour). The watch cannot tell who wrote it (a worker, an unfenced editor or the daemon). Undo: slot_fence off and a daemon restart`;
+}
+
+export interface SlotWriteSetInput {
+  root: string;
+  sandbox: string;
+  /** The sandboxes folder (daemon.json `sandboxRoot`); `<root>/sandboxes` when unset. */
+  sandboxRoot?: string;
+  /** The agents' temp root (daemon.json `tempDir`); `<root>/tmp` when unset. */
+  tempDir?: string;
+  /** The game data base (FF_GAME_DATA_DIR of the daemon); `<root>/gamedata` when unset. */
+  gameDataBase?: string;
+  /** The sessions running in the slot: each has its own temp folder (`ffa-<id>`). */
+  sessions?: string[];
+  /** The Unity slots mailbox (FF_UNITY_SLOTS, `<root>/unity-slots`); with it the set holds the slot's folders in it. */
+  slotsDir?: string;
+  /**
+   * A session in the slot works a nightly-run request (the portal marks it exempt "nightly", machine/benchState.ts; the same
+   * mark machine/longRuns.ts checks): the slot also writes `<root>/nightly-history`, the night's history and lab lock.
+   */
+  nightly?: boolean;
+}
+
+/** A sandbox id as the portal makes them (server/machines.ts SANDBOX_ID): lower case, digits and `-`, at most 40. */
+export const SLOT_WRITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** The nights' history folder in the worker root (scripts/nightly/nightly_root.sh in the game repo, w1099). */
+export const NIGHTLY_HISTORY_CHILD = 'nightly-history';
+
+/**
+ * One slot's own write set (w5616): its sandbox, its editor's temp (`tmp/editor-<slot>`, sharedCaches.ts
+ * editorTmpdirEnv), its cache clones (`cache/slots/<slot>`, w5615), its game data (`gamedata/sandboxes/<slot>`,
+ * gameData.ts) and each of its sessions' temp folders. Its own transcripts are the transcript lock's rules
+ * (transcriptLock.ts), which the per-slot fence keeps as they are.
+ *
+ * w5616 route 6: with `slotsDir`, also the slot's own subfolders of the two folders every slot wrote in the Unity slots
+ * mailbox, `procs/<slot>` (procsBroker.ts procsMailbox) and `shell-groups/<slot>` (shellGroups.ts shellGroupsSlotDir). The
+ * detached runs' job files are not here: they sit in the session's own temp (unitySlots.ts jobsDir).
+ *
+ * w5616: and, always, the slot's own spool folder `test-history/<slot>` (testHistorySpool.ts testHistorySlotDir): the game's
+ * editor recorder writes there (FF_TEST_HISTORY_DIR), and the daemon reads and deletes the files; and the slot's own editor
+ * home `home/editors/<slot>` (editorHome.ts editorHomeDir), where its fenced editor keeps its prefs, logs and bridge status.
+ *
+ * w5616: and, always, the slot's own agent home `home/workers/<slot>` (w7343, server/workerIsolation.ts workerHomeDir): with
+ * worker isolation on, its agents' HOME and per-worker configs. The daemon's warn watch saw it made on biscuit
+ * (2026-12-01: `home/workers/slot1`, `home/workers/agent3`).
+ *
+ * w5616: a light agent folder's worker (`agentN`, machine/lightFolders.ts, w5924) works in `<sandboxRoot>/agent-work/agentN`,
+ * not `<sandboxRoot>/agentN`: that is its folder in the set. The name `agent-work` itself is no slot, so it never gets the
+ * folder holding every light folder.
+ *
+ * w5616 (review w7708 of #1844): a name that is no sandbox id (SLOT_WRITE_ID, the id rule of server/machines.ts SANDBOX_ID:
+ * `''`, `..`, `a/b`, upper case) and `agent-work` itself get an empty set, not a folder of the root or the shared light
+ * folder. Upper case is refused, not folded: on a Mac's case-insensitive disk `Agent-Work` or `SLOT1` would name another's.
+ *
+ * w5616: `<root>/nightly-history` (the nights' history, the lab lock and the lab fixtures, scripts/nightly/nightly_root.sh in
+ * the game repo) only with `nightly`: the night runs in the slot of a worker whose session works a nightly-run request, and
+ * another slot's run takes a folder of its own (FF_NIGHTLY_HISTORY) rather than the night's lab lock (w1461). The fixtures a
+ * worker fetches the daemon places there itself (labFixtures.ts installFixture), so no other slot needs the folder.
+ *
+ * w5616: and, always, the slot's own claims folder of the ffu build gate, `ffu-sandboxes/build-gate/claims/<slot>`
+ * (buildGate.ts): its ffu builds' gate (ffu #1572) keeps its claims there and opens the gate's lock files read-only, so
+ * nothing else of `build-gate` is in the set. buildGate.ts ensureBuildGateFiles makes the folder and the lock files.
+ */
+export function slotWriteSet(i: SlotWriteSetInput): string[] {
+  if (!SLOT_WRITE_ID.test(i.sandbox) || i.sandbox === LIGHT_DIR) return [];
+  const root = path.resolve(i.root);
+  const tmp = path.resolve(i.tempDir ?? path.join(root, 'tmp'));
+  const slots = i.slotsDir ? path.resolve(i.slotsDir) : undefined;
+  // Both helpers give the shared top folder for a name that is no valid sandbox id: never part of one slot's set.
+  const mailboxes = slots ? [procsMailbox(slots, i.sandbox), shellGroupsSlotDir(slots, i.sandbox)].filter((d) => d !== path.join(slots, 'procs') && d !== shellGroupsDir(slots)) : [];
+  const history = testHistorySlotDir(root, i.sandbox);
+  const home = workerHomeDir(root, i.sandbox);
+  const editorHome = editorHomeDir(root, i.sandbox);
+  const gateClaims = buildGateClaimsDir(root, i.sandbox);
+  const sandboxes = path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes'));
+  const own = isLightId(i.sandbox) ? path.join(sandboxes, LIGHT_DIR, i.sandbox) : path.join(sandboxes, i.sandbox);
+  return [
+    own,
+    path.join(root, 'tmp', `editor-${i.sandbox}`),
+    slotCacheDir(root, i.sandbox),
+    sandboxGameDataDir(path.resolve(i.gameDataBase ?? path.join(root, 'gamedata')), i.sandbox),
+    ...(i.sessions ?? []).map((s) => sessionTempDir(tmp, s)),
+    ...(history ? [history] : []),
+    ...(home ? [home] : []),
+    ...(editorHome ? [editorHome] : []),
+    ...(gateClaims ? [gateClaims] : []),
+    ...mailboxes,
+    ...(i.nightly ? [path.join(root, NIGHTLY_HISTORY_CHILD)] : []),
+  ];
+}
+
+export interface SlotFenceWatchInput {
+  root: string;
+  /** The agents' temp root and the sandboxes folder (the daemon's workFolders for openChildren). */
+  tempDir?: string;
+  sandboxRoot?: string;
+  /** The daemon's folder, when it sits in the root. */
+  appDir?: string;
+  /** The store lock holds: `repo` is read-only to workers already. */
+  lockStore?: boolean;
+  /** The shared lock is warn or on: its folders are watched (or locked) by stage 2 already. */
+  sharedLock?: boolean;
+  /** w5616: daemon.json `ffuSlotLease` is on: each ffu slot (`ffu-sandboxes/slot<N>`) is its holder's own, and the daemon writes the rest. */
+  ffuSlotLease?: boolean;
+}
+
+/**
+ * The root folders the per-slot fence closes that workers may write today, to watch in "warn": every open root child
+ * (openChildren) but the sandboxes folder, the ones locked already (the daemon's, secrets, the store with the store
+ * lock, the shared lock's with it on or warn).
+ */
+export function slotFenceWatched(i: SlotFenceWatchInput): string[] {
+  const root = path.resolve(i.root);
+  const shut = new Set<string>(LOCKED_CHILDREN);
+  if (i.appDir && path.dirname(path.resolve(i.appDir)) === root) shut.add(path.basename(i.appDir));
+  if (i.lockStore) shut.add(STORE_CHILD);
+  const sandboxes = path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes'));
+  const locked = i.sharedLock ? new Set(sharedLockedFolders(root).map((f) => path.resolve(f))) : new Set<string>();
+  return openChildren(root, [i.tempDir, i.sandboxRoot], shut)
+    .map((c) => path.join(root, c))
+    .filter((d) => d !== sandboxes && !sandboxes.startsWith(d + path.sep) && !locked.has(d));
+}
+
+/**
+ * A first-level entry of a watched folder that belongs to one slot or session, or to the shared lock: neither logged nor
+ * watched. `tmp`: session temps `ffa-*` and editor temps `editor-*`; `cache`: `slots` (the clones) and, with the shared
+ * lock, its locked children; `gamedata`: `sandboxes`; `claude`: `projects` (the transcripts, the transcript lock's) and
+ * `ff-slots` (each slot's own Claude home, w5616: claudeHome.ts SLOT_HOMES_CHILD); `test-history`: each
+ * slot's own spool folder (a valid sandbox name, w5616: testHistorySpool.ts testHistorySlotDir), not a spool file written
+ * at the top (`*.json`), which stays logged; `home`: `workers` and `editors`, which hold only each slot's own agent home
+ * (w7343, workerIsolation.ts workerHomeDir) and editor home (w5616, editorHome.ts), not the shared home entries beside
+ * them (`.config`, `.unity-mcp`); `ffu-sandboxes`, under daemon.json `ffuSlotLease` on: each `slot<N>`, its holder's own
+ * (w5616, machine/ffuSlots.ts), not the shared clone, slots.json or the lock, which only the daemon writes then.
+ */
+export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string) => boolean {
+  const root = path.resolve(i.root);
+  const tmp = path.resolve(i.tempDir ?? path.join(root, 'tmp'));
+  const cache = path.join(root, 'cache');
+  const lockedInCache = i.sharedLock ? (sharedLockParents().get('cache') ?? new Set<string>()) : new Set<string>();
+  return (top, name) => {
+    const t = path.resolve(top);
+    // Session temps are in the temp root; editor temps are always in <root>/tmp (slotWriteSet), wherever tempDir is.
+    if (t === tmp && name.startsWith('ffa-')) return true;
+    if (t === path.join(root, 'tmp') && name.startsWith('editor-')) return true;
+    if (t === tmp) return false;
+    if (t === cache) return name === SLOTS_CHILD || lockedInCache.has(name);
+    if (t === path.join(root, 'gamedata')) return name === 'sandboxes';
+    if (t === path.join(root, 'claude')) return name === 'projects' || name === SLOT_HOMES_CHILD;
+    if (t === path.join(root, 'home')) return name === WORKER_HOMES_CHILD || name === EDITOR_HOMES_CHILD;
+    if (t === path.join(root, ROOT_SPOOL_DIR)) return testHistorySlotDir(root, name) !== undefined && !name.endsWith('.json');
+    // ffuSlots.ts FFU_SLOTS_DIR (not imported: that module starts git and the spawn thread).
+    if (i.ffuSlotLease && t === path.join(root, 'ffu-sandboxes')) return /^slot\d+$/.test(name);
+    return false;
+  };
+}
+
+/** At most this many top-level names of one watched folder are logged an hour (w6851's review); then one line. */
+export const TOP_NAMES_PER_HOUR = 20;
+
+/** The line once a watched folder passes TOP_NAMES_PER_HOUR new names in an hour. */
+export function slotFenceCapLine(top: string): string {
+  return `slot fence (warn): more than ${TOP_NAMES_PER_HOUR} names changed at the top of ${top} this hour; the rest are not logged until the hour is over (w5616)`;
+}
+
+/** The warn line for one change (a key of slotCaches.ts sharedEventHandler: one an hour per top entry or folder). */
+export function slotFenceWarnLine(file: string, groupedIn?: string): string {
+  return `slot fence (warn): ${file} changed${groupedIn ? ` (random .tmp names in ${groupedIn} make one line an hour)` : ''}; it is in no sandbox's own folders, so with slot_fence on a sandbox worker's write there is refused. The watch cannot tell who wrote it: a worker, an unfenced editor or the daemon (w5616)`;
+}
+
+/** Start the "warn" watch (slotCaches.ts watchShared: each folder and its first level, one line an hour per folder). */
+export function watchSlotFence(i: SlotFenceWatchInput, log: (l: string) => void, o: SharedWatchOptions = {}): () => void {
+  return watchShared(slotFenceWatched(i), log, { ...o, skipTop: slotOwnedTop(i), line: slotFenceWarnLine, perFolder: true, topCap: { names: TOP_NAMES_PER_HOUR, line: slotFenceCapLine } });
+}

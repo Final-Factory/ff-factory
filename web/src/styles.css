@@ -599,7 +599,6 @@ select.input {
 
 .brand-stacked .brand-host {
   max-width: 100%;
-  white-space: nowrap;
 }
 
 .brand-name {
@@ -613,9 +612,10 @@ select.input {
   color: var(--text-3);
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* w6825: the factory's name wraps to a second line rather than being cut short. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .side-scroll {
@@ -1461,7 +1461,9 @@ select.input {
 }
 
 .orch-name,
-.page-title {
+.page-title,
+.sb-head-top h2.pane-title,
+.wp-title h2.pane-title {
   font-weight: 650;
   font-size: var(--fs-lg);
   white-space: nowrap;
@@ -2232,6 +2234,14 @@ button.react-chip:hover {
   font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* What the request is and why it is asked now (w7369): under the question, above the buttons; the Waiting tab's .qc-subject look. */
+.ask-about {
+  margin: 0;
+  font-size: var(--fs-base);
+  color: var(--text-2);
   overflow-wrap: anywhere;
 }
 
@@ -3844,6 +3854,67 @@ button.react-chip:hover {
   color: var(--text-3);
 }
 
+/* A tab row that may be wider than its pane (TabRow, w6907: the Dispatcher's beside the chat, and on a phone). The end with
+   more to scroll to fades out, as .wc-chips does, and an arrow there scrolls that way. The rule under the row is the
+   wrapper's, so the fade leaves it whole. */
+.tab-row {
+  position: relative;
+  flex: none;
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-row > .tabs {
+  position: relative;
+  border-bottom: none;
+}
+
+.tab-row > .tabs.more-end {
+  mask-image: linear-gradient(to left, transparent 30px, #000 128px);
+}
+
+.tab-row > .tabs.more-start {
+  mask-image: linear-gradient(to right, transparent 30px, #000 128px);
+}
+
+.tab-row > .tabs.more-start.more-end {
+  mask-image: linear-gradient(to right, transparent 30px, #000 128px, #000 calc(100% - 128px), transparent calc(100% - 30px));
+}
+
+.tab-row-arrow {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  height: auto;
+  width: 32px;
+}
+
+/* After an arrow's click the tab that slid under the pointer keeps its resting colour: only the selected tab is bright. */
+.tab-row > .tabs.quiet .tab:hover:not(.active) {
+  color: var(--text-2);
+}
+
+/* The selected tab is scrolled out that way: its arrow is drawn bright, as the selected tab's label (no underline of its
+   own: a second accent mark beside the tab's reads as the selection, w6907's critic). */
+.tab-row-arrow.picked {
+  color: var(--text);
+}
+
+.tab-row-start {
+  left: 2px;
+}
+
+.tab-row-end {
+  right: 2px;
+}
+
+@media (max-width: 860px) {
+  /* A thumb's width (44 px, as the other tap targets on a phone). */
+  .tab-row-arrow {
+    width: 44px;
+  }
+}
+
 /* The details: an inline collapsible panel on desktop… */
 .details-sheet {
   flex: none;
@@ -4398,6 +4469,33 @@ button.react-chip:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* A request opened from a link (w7954): highlighted for a moment, and marked when the filters would hide it. */
+.work-row.work-row-flash {
+  animation: work-link-flash 2.4s var(--ease);
+}
+
+/* An outline drawn inside the row: the list's rounded box clips a glow outside it, and the row's own parts (its top, its
+   detail) paint over an inset shadow or a background. */
+@keyframes work-link-flash {
+  0%, 65% { outline: 2px solid var(--amber); outline-offset: -2px; }
+  100% { outline: 2px solid transparent; outline-offset: -2px; }
+}
+
+.work-from-link {
+  display: inline-block;
+  margin-right: var(--s-2);
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: var(--fs-sm);
+  vertical-align: 1px;
+}
+
+.ledger-linked {
+  margin-bottom: var(--s-2);
 }
 
 .work-row.open .work-title {
@@ -6696,6 +6794,42 @@ body {
   gap: var(--s-1);
 }
 
+/* A machine's ffu build slots (w5912): a list of their own, with a left rule, so they never read as game sandboxes. */
+.ffu-slots {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+
+.ffu-slot {
+  border-left: 3px solid var(--blue);
+  padding: 2px var(--s-2);
+  min-width: 0;
+}
+
+.ffu-slot-free {
+  border-left-color: var(--green);
+}
+
+.ffu-slot-stale {
+  border-left-color: var(--amber);
+}
+
+.ffu-slot-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-1);
+}
+
+.ffu-slot-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
 @media (hover: none) {
   .fl-agent {
     min-height: 40px;
@@ -6730,6 +6864,8 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   align-items: start;
+  /* w6993: rows as tall as their cards; a short board (only agents at work listed) no longer spreads its rows down the page. */
+  align-content: start;
   gap: var(--s-4);
   padding: var(--s-4) var(--s-6) var(--s-6);
 }
@@ -8020,6 +8156,8 @@ a.wc-pr:hover {
 .qc-media {
   display: flex;
   flex-wrap: wrap;
+  /* w6825: a still beside a clip keeps its own height instead of stretching to the clip's. */
+  align-items: flex-start;
   gap: var(--s-2);
 }
 
@@ -8032,6 +8170,20 @@ a.wc-pr:hover {
   overflow: hidden;
   background: var(--bg-2);
   cursor: zoom-in;
+}
+
+/* w6825: a still with its file's name under it. */
+.qc-still-fig {
+  margin: 0;
+  display: grid;
+  gap: 2px;
+  width: 130px;
+}
+
+.qc-cap {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .qc-thumb:hover {
@@ -8209,4 +8361,316 @@ a.wc-pr:hover {
 .qc-details-body .wait-brief {
   max-height: none;
   font-size: var(--fs-sm);
+}
+
+/* ---------- Waiting on you (w6825, layout B of r228): the orchestrator page's right panel, or its own page ---------- */
+
+.show-mid {
+  display: none !important;
+}
+
+@media (min-width: 861px) and (max-width: 1279px) {
+  .show-mid {
+    display: inline-flex !important;
+  }
+}
+
+.wp {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  background: var(--bg-2);
+}
+
+.main-split > .wp-panel {
+  border-left: 1px solid var(--border);
+}
+
+.wp-head {
+  flex: none;
+  padding: 0 var(--s-4) var(--s-3);
+  border-bottom: 1px solid var(--border);
+}
+
+/* The title row is as tall as the conversation's header beside it (56 px), so the two titles share a line (w6825 critic). */
+.wp-title {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-height: 56px;
+  color: var(--amber);
+}
+
+.wp-title h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 680;
+  color: var(--text);
+}
+
+.wp-count {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--amber);
+  color: #1d1300;
+  font-weight: 700;
+  font-size: var(--fs-sm);
+  display: inline-grid;
+  place-items: center;
+}
+
+.wp-count-none {
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+
+.wp-sub {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.wp-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s-3) var(--s-4) var(--s-6);
+}
+
+.wp-sec + .wp-sec {
+  margin-top: var(--s-4);
+}
+
+.wp-h {
+  margin: var(--s-2) var(--s-1) var(--s-2);
+  font-size: var(--fs-xs);
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.wp-prompt {
+  margin-bottom: var(--s-3);
+}
+
+.wp-prompt .perm {
+  margin: 0;
+}
+
+.wp-prompt .perm-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wp-aside {
+  flex: none;
+  font-weight: 400;
+}
+
+/* w6825: "Show the details" and "Open the agent" on one row inside the prompt's card. */
+.perm-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-4);
+}
+
+.wp-open-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.wp-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  width: 100%;
+  text-align: left;
+  padding: var(--s-2) var(--s-3);
+  margin-bottom: var(--s-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text-2);
+  cursor: pointer;
+  font: inherit;
+}
+
+.wp-row:hover,
+.wp-row:focus-visible {
+  background: var(--hover);
+  border-color: var(--border-2);
+  color: var(--text);
+}
+
+.wp-row > .icon {
+  flex: none;
+  color: var(--text-3);
+}
+
+.wp-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wp-row-q {
+  color: var(--text);
+  font-size: var(--fs-md);
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.wp-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-2);
+  min-width: 0;
+}
+
+.wp-chip {
+  font-size: var(--fs-xs);
+}
+
+.wp-row-other .wp-row-q {
+  color: var(--text-2);
+}
+
+.wp-open {
+  margin: var(--s-2) 0 var(--s-3);
+  scroll-margin-top: var(--s-2);
+}
+
+/* The open card: an amber bar down its left edge. */
+.wp-open > * {
+  margin: 0;
+  border-left: 3px solid var(--amber) !important;
+}
+
+.wp-deleg {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.wp-deleg-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+/* Who asks is the line above; what it asks for is the card's heading (critic, w6825). */
+.wp-deleg-head strong {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.wp-deleg-title {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wp-deleg-task {
+  color: var(--text-2);
+}
+
+.wp-deleg .deleg-actions {
+  flex-wrap: wrap;
+}
+
+.wp-receipt {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  margin-bottom: var(--s-1);
+  border: 1px solid rgba(60, 207, 138, 0.25);
+  border-radius: var(--radius);
+  background: var(--green-soft);
+}
+
+.wp-receipt > .icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--green);
+}
+
+.wp-receipt-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.wp-receipt-line {
+  color: var(--text);
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+}
+
+.wp-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--s-1);
+  padding: var(--s-8) var(--s-4) var(--s-6);
+}
+
+.wp-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--green-soft);
+  color: var(--green);
+  margin-bottom: var(--s-2);
+}
+
+.wp-empty p {
+  margin: 0;
+  max-width: 40ch;
+}
+
+.wp-more {
+  margin: var(--s-1) var(--s-1) 0;
+}
+
+.wp-everyone {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: var(--s-4) var(--s-1) 0;
+}
+
+@media (max-width: 860px) {
+  .wp-row,
+  .wp-everyone,
+  .wp-open-agent {
+    min-height: 44px;
+  }
+
+  .wp-scroll {
+    padding: var(--s-2) var(--s-4) var(--s-6);
+  }
 }

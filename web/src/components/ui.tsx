@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { SessionInfo } from '../../../shared/types';
 import { modelGlance } from '../../../shared/models';
 import type { Tone } from '../util';
@@ -356,5 +356,94 @@ export function ModelChip({ session, className = '', who }: { session: Pick<Sess
       {g.name}
       {g.configured && <span className="model-chip-mark"> (configured)</span>}
     </span>
+  );
+}
+
+/**
+ * A row of tabs that may be wider than its pane (w6907: the Dispatcher's, beside the chat on a 1440 px desktop and on a
+ * phone). It scrolls sideways; the end that has more fades out (as `.wc-chips` does) and shows an arrow that scrolls a
+ * pane's width that way, so no tab is cut off unseen. The selected tab is scrolled into view.
+ */
+export function TabRow({ children, selected }: { children: ReactNode; selected?: string }) {
+  const ref = useRef<HTMLElement>(null);
+  // start/end: tabs hidden that way; picked: the selected tab is one of them (its arrow is drawn bright).
+  const [more, setMore] = useState({ start: false, end: false, picked: 0 as -1 | 0 | 1 });
+  // After an arrow's click the tab that slides under the still pointer is not hovered: it stays quiet till the pointer moves.
+  // Chrome sends a pointermove when the content scrolls under a still pointer: only one that moves it counts.
+  const [quiet, setQuiet] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    // By the tabs, not scrollWidth: a row whose only overflow is its own end padding hides no tab and gets no arrow.
+    const measure = () => {
+      const first = el.firstElementChild as HTMLElement | null;
+      const last = el.lastElementChild as HTMLElement | null;
+      const start = !!first && first.offsetLeft < el.scrollLeft - 1;
+      const end = !!last && last.offsetLeft + last.offsetWidth > el.scrollLeft + el.clientWidth + 1;
+      const tab = el.querySelector<HTMLElement>('[aria-selected="true"]');
+      // Hidden: its middle under the fade's clear part or beyond (48 px, styles.css .tab-row).
+      const mid = tab ? tab.offsetLeft + tab.offsetWidth / 2 : 0;
+      const picked = !tab ? 0 : mid < el.scrollLeft + 48 ? -1 : mid > el.scrollLeft + el.clientWidth - 48 ? 1 : 0;
+      setMore((m) => (m.start === start && m.end === end && m.picked === picked ? m : { start, end, picked }));
+    };
+    measure();
+    el.addEventListener('scroll', measure, { passive: true });
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    for (const c of Array.from(el.children)) ro.observe(c);
+    return () => {
+      el.removeEventListener('scroll', measure);
+      ro.disconnect();
+    };
+  }, [children, selected]);
+  useEffect(() => {
+    const el = ref.current;
+    const tab = el?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!el || !tab) return;
+    // The row is the tab's offset parent (.tab-row > .tabs is positioned): offsetLeft is in its scrolled content.
+    const left = tab.offsetLeft;
+    if (left < el.scrollLeft) el.scrollLeft = left - 24;
+    else if (left + tab.offsetWidth > el.scrollLeft + el.clientWidth) el.scrollLeft = left + tab.offsetWidth - el.clientWidth + 24;
+  }, [selected]);
+  // A page that way, to a tab's edge: the first tab cut by the far end (or the last cut by the near one) lands just inside
+  // the fade the arrow leaves on the other side, so no label stops half under it.
+  const page = (dir: 1 | -1, e: MouseEvent) => {
+    const el = ref.current;
+    if (!el) return;
+    const tabs = Array.from(el.children) as HTMLElement[];
+    const view = { left: el.scrollLeft, right: el.scrollLeft + el.clientWidth };
+    // Past the fade (128 px, styles.css .tab-row), so the tab it brings in reads whole.
+    const edge = 128;
+    // A tab wide beside a phone's row can stand at both fades at once: take the next one that moves the row on.
+    const to = (t: HTMLElement) => (dir > 0 ? t.offsetLeft - edge : t.offsetLeft + t.offsetWidth - el.clientWidth + edge);
+    const cut =
+      dir > 0
+        ? tabs.find((t) => t.offsetLeft + t.offsetWidth > view.right - edge && to(t) > view.left + 16)
+        : [...tabs].reverse().find((t) => t.offsetLeft < view.left + edge && to(t) < view.left - 16);
+    const left = cut ? to(cut) : dir > 0 ? el.scrollWidth : 0;
+    setQuiet({ x: e.clientX, y: e.clientY });
+    el.scrollTo({ left, behavior: 'smooth' });
+  };
+  return (
+    <div className="tab-row">
+      <nav
+        ref={ref}
+        className={`tabs${more.start ? ' more-start' : ''}${more.end ? ' more-end' : ''}${quiet ? ' quiet' : ''}`}
+        role="tablist"
+        onPointerMove={quiet ? (e) => Math.abs(e.clientX - quiet.x) + Math.abs(e.clientY - quiet.y) > 2 && setQuiet(null) : undefined}
+      >
+        {children}
+      </nav>
+      {more.start && (
+        <button type="button" className={`btn btn-ghost btn-icon tab-row-arrow tab-row-start${more.picked < 0 ? ' picked' : ''}`} onClick={(e) => page(-1, e)} title="Earlier tabs" aria-label="Earlier tabs">
+          <Icon name="back" size={15} />
+        </button>
+      )}
+      {more.end && (
+        <button type="button" className={`btn btn-ghost btn-icon tab-row-arrow tab-row-end${more.picked > 0 ? ' picked' : ''}`} onClick={(e) => page(1, e)} title="More tabs" aria-label="More tabs">
+          <Icon name="chevron" size={15} />
+        </button>
+      )}
+    </div>
   );
 }

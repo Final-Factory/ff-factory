@@ -26,10 +26,10 @@ The groups (`TOOL_GROUPS`), picked from what the tools are used for together:
 | Group | Tools |
 |---|---|
 | `core` | `read_rules`, `compact_conversation`, `delete_memory`, `restore_memory`, `message_person`, `ask_person` |
-| `ledger` | `list_work`, `request_work`, `file_follow_ups`, `update_work`, `decide_work`, `conditional_decisions`, `grant_bench_turn`, `clear_crash_hold`, `read_work`, `spend_export`, `work_timing`, `file_report`, `list_reports`, `read_report`, `test_history` |
+| `ledger` | `list_work`, `request_work`, `file_follow_ups`, `record_decline`, `update_work`, `decide_work`, `conditional_decisions`, `grant_bench_turn`, `clear_crash_hold`, `read_work`, `spend_export`, `work_timing`, `file_report`, `list_reports`, `read_report`, `test_history` |
 | `workers` | `start_agent`, `message_agent`, `set_agent_title`, `interrupt_agent`, `stop_agent`, `agent_transcript`, `search_transcripts` (every worker has these two with no grant since w4528, refused only on a request quoting players' text) |
 | `sandboxes` | `list_sandboxes`, `create_sandbox`, `delete_sandbox`, `list_branches`, `switch_branch`, `unity`, `live_view` |
-| `machines` | `list_machines`, `system_status`, `add_machine`, `set_machine_label`, `machine_daemon`, `convert_machine`, `relocate_machines`, `machine_cleanup`, `cleanup_log`, `remove_machine`, `host_recovery`, `ops_worker`, `portal_logs`, `build_plan`, `timed_run`, `timed_place`, `stop_bench_ticket` |
+| `machines` | `list_machines`, `system_status`, `add_machine`, `set_machine_label`, `hold_machine`, `machine_daemon`, `convert_machine`, `relocate_machines`, `machine_cleanup`, `cleanup_log`, `remove_machine`, `host_recovery`, `ops_worker`, `portal_logs`, `build_plan`, `timed_run`, `timed_place`, `stop_bench_ticket` |
 | `timers` | `wake_me`, `set_timer`, `list_timers`, `update_timer`, `cancel_timer`, `set_heartbeat`, `cancel_wake`, `blocked_on`, `waiting_on_person` |
 | `ffbox` | `ffbox_activity`, `send_to_ffbox`, `reply_to_ffbox`, `fetch_ffbox_report`, `fetch_discord_thread_files`, `fetch_ffbox_history`, `list_ffbox_files`, `fetch_ffbox_symbols` |
 | `max` | `max_activity`, `post_as_max`, `open_bug_threads`, `close_bug_threads` (a person's orchestrator only, w2670) |
@@ -169,7 +169,7 @@ little less and carrying pays even less. Workers carry none.
   numbers), each coordinator tool's `_meta` says `alwaysLoad` only when the manifest does, every tool carries its group
   hint, and a kind with deferred tools has `ToolSearch` while one without it (ops) carries all of its tools.
 
-The worker spec (`orchestrators.test.ts`) and the standing spec (`standing.test.ts`) are checked against the manifest
+The worker spec (`orchestrators*.test.ts`) and the standing spec (`standing.test.ts`) are checked against the manifest
 too. `server/coordinatorContext.test.ts` keeps w1158's size budget (always-carried tools at most 24,000 characters; the dispatcher's are 23,436).
 
 ## Changing it

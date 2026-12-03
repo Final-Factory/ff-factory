@@ -5,11 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
+import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { HOST_ROLES, FINAL_FACTORY_PRODUCT_NAME, brandName, configPath, loadConfig, productName, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
-import { SessionManager, compactCommand, isMidTurn, seedSdkCost, snapshotOf } from './sessions.ts';
+import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
 import { BenchStopError } from './benchStop.ts';
 import { TIMER_LIMITS } from './timers.ts';
@@ -25,13 +26,18 @@ import { MaxManager } from './max.ts';
 import { IntakeManager } from './intake.ts';
 import { BugThreadWatch } from './bugThreads.ts';
 import { FfboxBugThreads } from './ffboxBugThreads.ts';
-import { setAppConfig, toggleNightly } from './appConfig.ts';
+import { setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { LedgerSweep, slugOf } from './ledgerSweep.ts';
-import { AutoDeploy, ghAutoDeploy, heldLine } from './autoDeploy.ts';
+import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './autoDeploy.ts';
+import { DEPLOY_NOTICE_LIMITS, DeployNotice, prsInRelease } from './deployNotice.ts';
 import { run as runProc } from './proc.ts';
 import { portalPrEvidence } from '../machine/evidenceGate.ts';
+import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
+import { BatchReverts } from './batchRevert.ts';
+import { RouteRequests } from './routeRequests.ts';
+import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
 import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, type QueryArgs } from './testHistory.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
@@ -64,19 +70,20 @@ import { ReportError, ReportStore, backfillAudienceOf, isReportKind } from './re
 import { HostHealthMonitor } from './hostHealth.ts';
 import { PATH_HEALTH_FILE, PathHealthMonitor, filePathHealth } from './pathHealth.ts';
 import { withDismissed } from '../shared/dismissals.ts';
+import { quietChatOn } from '../shared/quietTurns.ts';
 import { diskCriticalNotice } from '../shared/blockers.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
-import { dataRecoveries, describeRecovery } from './durable.ts';
+import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, SnapshotFile } from './durable.ts';
 import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.ts';
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
-import { TokenSwitch, orchestratorOut, type RateLimitInfo } from './tokenSwitch.ts';
-import { accountSetupLines, addSecretEnv, addSecretValues, reserveLines, reserveWarnings, hostRoleOf, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
+import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
+import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
@@ -87,12 +94,14 @@ import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
 import { CiReadWatch, ciReadBanner, ciReadLine, repoSlug } from './ciReadHealth.ts';
+import { ghLoginBanner, ghLoginStatusLines } from '../shared/ghLogin.ts';
 import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
 import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideWatchState, watchedPortalUrl, watcherOf } from './outsideWatch.ts';
 import { endMaybeGzip } from './compress.ts';
 import { serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
+import { checkoutPinMode } from './checkoutPin.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
@@ -101,15 +110,16 @@ import { appVersion, formatVersion, portalCommit } from './version.ts';
 import { VoiceService } from './voice.ts';
 import { startBaseRefresh } from './baseRefresh.ts';
 import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
-import { portalPublicKey, tailnetAddress } from './machineSsh.ts';
+import { portalAddresses, portalPublicKey, portalSshMessage, portalSshMode, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
 import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
 import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken } from './machineTokens.ts';
-import { originOf, tailnetDeviceAddress, tailnetOnly } from './remoteChat.ts';
-import { OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
-import { clientAddress, configureClientAddress } from './clientAddress.ts';
+import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp } from './remoteChat.ts';
+import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
+import { clientAddress, configureClientAddress, directAddress } from './clientAddress.ts';
+import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
 import type { AccountUsage, AppState, CreateSandboxRequest, HostStatus, Machine, TokenWarning, PermissionDecisionRequest, Requester, ServerEvent, SessionInfo, SessionKind, StandingAgentInput, StartSessionRequest, SystemStats, LiveKnobRequest, PoolPerson, TranscriptEvent, WorkItem } from '../shared/types.ts';
@@ -122,8 +132,16 @@ import { configureAgentAccount } from './agentAccount.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch } from './loopWatch.ts';
+import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectTiming.ts';
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
+import { PageOpenQueue } from './pageOpenQueue.ts';
+import { costMark, costSince } from './placeCost.ts';
+import { pageAllStats } from './ffuSlotsView.ts';
+import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
+import { dropKeptParts } from '../shared/pageParts.ts';
+import { holdsOwnCopy } from '../shared/pageCache.ts';
 import { StallProfiler } from './stallProfile.ts';
+import { drainOf, drainHold } from './machineDrain.ts';
 
 // The VM's vault key (w5506): the descriptor systemd opened for this service (OpenFile=), read and closed first, before this
 // process starts anything that could inherit it.
@@ -198,7 +216,7 @@ setInterval(() => writeAlive(cfg.dataDir), 30_000);
 // A blocked event loop says so in the log, and /api/health carries the last minute's worst lag (w1377).
 const loopWatch = new LoopWatch().start();
 // A stall names the functions that held the loop, from V8's sampling profiler in this process (w2026, server/stallProfile.ts).
-if (!isDryRun) new StallProfiler({ dataDir: cfg.dataDir, worstLagSince: (t) => loopWatch.worstLagSince(t), blocksSince: (t) => loopWatch.blocksSince(t) }).start();
+const stallProfiler = isDryRun ? undefined : new StallProfiler({ dataDir: cfg.dataDir, worstLagSince: (t) => loopWatch.worstLagSince(t), blocksSince: (t) => loopWatch.blocksSince(t) }).start();
 
 const store = new Store(cfg.dataDir);
 // What each request costs (w859, docs/spend.md): fed by every transcript event, whether the session runs here or on a machine.
@@ -271,6 +289,13 @@ setGithubTokens(github);
 github.start();
 // w3758: the portal's gh calls by caller, with the token's budget beside them, every 15 minutes (server/ghBudget.ts).
 startGhCallLog(ghRunner(undefined, 'the rate limit read'));
+// w5888: what a start can put off waits until the coordinators resumed after a restart have answered (their first turns waited
+// 2-5 min while these chores held the VM's two vCPUs, measured 2026-11-26), from 30 s after the start (the resumes are asked
+// for at 2 s) and never more than 5 min.
+const startedAt = Date.now();
+const afterResumes: Promise<void> = new Promise<void>((r) => setTimeout(r, 30_000).unref())
+  .then(() => resumesAnswered(5 * 60_000))
+  .then((all) => console.log(`start: ${all ? 'the resumed agents answered' : `${resumesUnanswered()} resumed agent(s) not answered yet`} ${((Date.now() - startedAt) / 1000).toFixed(0)} s after the start; the put-off chores run now (w5888)`));
 // Records and files written before their store redacted, or before a token shape was known (w1584): masked at start, once
 // per scrub version for the whole data folder (server/scrubSecrets.ts). Paths and counts only in the log.
 setTimeout(async () => {
@@ -279,8 +304,8 @@ setTimeout(async () => {
   if (held) console.log(`secrets: redacted ${held} secret(s) in the sessions and work items held`);
   void scrubAtStart(cfg.dataDir, (line) => console.log(`secrets: ${line}`));
   // The orchestrators' own Claude Code transcripts on this host (w1688), masked in place as they are written; the first pass
-  // looks through every one of them for the values known now.
-  if (process.env.FF_CLI_SCRUB !== 'off') new CliScrubber({ root: cliProjectsDir(), log: (line) => console.log(line) }).start();
+  // looks through every one of them for the values known now, once the resumes have answered (w5888).
+  if (process.env.FF_CLI_SCRUB !== 'off') new CliScrubber({ root: cliProjectsDir(), log: (line) => console.log(line) }).start({ backScanAfter: afterResumes });
 }, 5000);
 const sessions = new SessionManager(cfg, store);
 sessions.keepTranscript = (id) => {
@@ -378,6 +403,8 @@ function joinHttpScript(kind: keyof typeof JOIN_FILES): string | undefined {
     return undefined;
   }
 }
+/** w5897: the Tailscale path of a slow or cut update bundle, one journal line per probe. */
+const tailscalePath = new TailscalePathProbe(runProc);
 const joinWhois = async (addr: string) => tailscaleWhois((await import('./proc.ts')).run, addr);
 const joinHttp = machineJoinHttp({
   codes: machines.joins,
@@ -393,6 +420,7 @@ const joinHttp = machineJoinHttp({
   githubToken: (machineId, person) => githubTokens()?.forMachine(machineId, person, `${machineId}'s worker install (the game repo's clone)`),
   script: (kind) => joinHttpScript(kind),
   commit: () => portalCommit(),
+  project: () => ({ name: projectOf(cfg).name, unity: projectOf(cfg).unity, repoUrl: cfg.repo.url }),
   refused: () => (dryRun() ? DRY_RUN_WHY : undefined),
   report: (text) => machines.report?.(text),
 });
@@ -425,16 +453,31 @@ machines.linkRefusedAlert = (_machineId, title, text) => {
   notifier.host(title, text);
   machines.report?.(text);
 };
-machines.cleanupFor = (id) => (store.machines.get(id)?.local ? { everyMinutes: 0, softFreeGB: 0 } : machineCleanupSettings(cfg, id));
+// w5916: a person's hold on a machine (a drain, or config placement.hold) drains its CI runners (machine/loadRunners.ts)
+machines.runnerHoldFor = (id) => {
+  const d = drainOf(store.machines.get(id));
+  return d ? drainHold(d) : cfg.placement?.hold?.[id] || undefined;
+};
+// w7100: each daemon's checkout pin mode (server/checkoutPin.ts) rides with its clean-up config.
+machines.cleanupFor = (id) => ({ ...(store.machines.get(id)?.local ? { everyMinutes: 0, softFreeGB: 0 } : machineCleanupSettings(cfg, id)), checkoutPin: checkoutPinMode(cfg.checkoutPin, id) });
+// w7722: what each daemon audits the portal's ssh key against (its key, its tailnet addresses, unused or not); w7957 its
+// mode, and the last good addresses when `tailscale ip` cannot say now.
+const portalSshAddrsFile = path.join(cfg.dataDir, 'portal-ssh-addrs.json');
+const portalSshAddrs = () => portalAddresses(() => tailnetAddresses(runProc), portalSshAddrsFile);
+machines.portalSshFor = async (id) => portalSshMessage(portalPublicKey(), await portalSshAddrs(), portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh), portalSshMode(cfg.portalSsh, id));
 // The activity pause (w1574, docs/machines.md "Pausing a machine"): config machines.activityPause, per machine, off by default.
 machines.activityFor = (id) => machineActivityPause(cfg, id);
 // A person playing Final Factory on a machine (w1894): config machines.personPlay, on at LothDesktop by default.
 machines.personPlayFor = (id) => machinePersonPlay(cfg, id);
+// w7002: an enforcing machine's config file's personPlay, activityPause or cleanup, field by field (every machine's
+// cleanup.staleOutput stays the portal's).
+machines.setMachineAppConfig = (id, key, value) => setMachineAppConfigFields(configPath(), cfg, id, key, value);
 /** Set machine `id`'s activity pause in config (its own entry) and log who did; the caller pushes it to the daemon. */
 function setActivityPause(id: string, a: { enabled?: boolean; idleMinutes?: number }, by: string) {
   const was = machineActivityPause(cfg, id);
   if (a.enabled !== undefined && a.enabled !== was.enabled) setAppConfig(configPath(), cfg, 'machines.activityPause.enabled', a.enabled, { machine: id });
   if (a.idleMinutes !== undefined && a.idleMinutes !== was.idleMinutes) setAppConfig(configPath(), cfg, 'machines.activityPause.idleMinutes', a.idleMinutes, { machine: id });
+  machines.machineConfigChanged(id);
   const now = machineActivityPause(cfg, id);
   const text = (x: typeof now) => (x.enabled ? `on (${x.idleMinutes} min idle)` : 'off');
   console.log(`app config: machines.activityPause (${id}) ${text(was)} -> ${text(now)}, set by ${by}`);
@@ -467,12 +510,18 @@ const watcher = () =>
         cfg.outsideWatch?.machine,
         machines.list().map((m) => m.id),
         machines.list().filter((m) => m.local).map((m) => m.id),
+        providers.enabled ? [providers.id] : [],
       );
 // Without publicUrl, the address the other machines were deployed with (add_machine's portal_url) is the same portal; the
 // local machine's loopback address is not (w424).
 const portalUrl = () => watchedPortalUrl(cfg.publicUrl, machines.list());
 const watchConfig = () => outsideWatchConfig({ ...cfg.outsideWatch, publicUrl: portalUrl(), name: os.hostname() }, outside);
 machines.outsideWatchFor = (id) => (id === watcher() ? (watchConfig() ?? null) : null);
+// FFBox watches through its connector (w5892): it gets the topic while it is the watcher, null otherwise. Every minute,
+// so a config change reaches it without a hook; the manager sends a value once per link.
+const pushProviderWatch = () => providers.setOutsideWatch(watcher() === providers.id ? (watchConfig()?.ntfyTopic ?? null) : null);
+pushProviderWatch();
+setInterval(pushProviderWatch, 60_000).unref();
 const learnNetwork = () =>
   void collectNetwork()
     .then((n) => {
@@ -496,6 +545,8 @@ const auth = new Auth(cfg.dataDir, {
   ownerDeviceApproval: () => cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT,
   onTailnet: (req) => tailnetOnly(req) === undefined,
 });
+// w7474: a portal that starts with ownerDeviceApproval "enforce" ends the owner sessions enforce would not have let in.
+auth.endUnapprovedOwnerSessions('portal start');
 {
   // w5533: counts only, never a key, a name or a session: what the refusal of logins that no longer exist cuts off.
   const gone = auth.goneLogins();
@@ -513,6 +564,7 @@ const agents = new Agents(cfg, store, sessions, machines, identity);
 observeAsk = (sid, e) => agents.orchestrators.observeAsk(sid, e);
 // Each machine's bench queue orders tickets by their worker's request priority first (w1628): at connect and each minute.
 machines.benchPrioritiesFor = (id) => agents.benchPriorities(id);
+machines.benchPass = (fn) => agents.placementRead(fn);
 machines.timedAskFor = (id) => agents.timedAskFor(id);
 setInterval(() => machines.pushBenchPriorities(), 60_000).unref();
 // A holder warned that its bench turn ends (w1832, server/benchWarnings.ts): its worker is messaged once per deadline.
@@ -636,7 +688,7 @@ setInterval(() => {
 }, 60_000).unref();
 // w1996: a computer timing another worker's run hosts more than its own worker, so its bench queue keeps the turn limits
 machines.timedRunsOn = (id) => timedRuns.runsOn(id).length;
-machines.timedHello = (id, active) => timedRuns.onHello(id, active);
+machines.timedHello = (id, active, bootedAt) => timedRuns.onHello(id, active, bootedAt);
 machines.timedReport = (id, msg) => timedRuns.onReport(id, msg);
 // The nightly lab's fixtures for workers on any computer (w3939): the portal's attachment store caches them, copied from the
 // computer that holds them (lothdesktop) when asked, and when its daemon says hello.
@@ -670,16 +722,23 @@ machines.testHistory = (id, sandbox, file, record) => {
   if (!r.tests.length && !r.running) return { ok: true };
   const key = localRunKey(id, sandbox, file);
   const tags = localRunTags(agents, id, sandbox, r.session, testHistory.startTags(key));
-  testHistory.addRun(
-    { ...r.info, source: 'local', key, repo: testHistorySettings(cfg).repo, machine: id, sandbox: sandbox || undefined, ...tags },
-    r.tests,
-  );
-  return { ok: true };
+  // In the writer thread (w6415: 13.2 s on the loop on 2026-11-27); the daemon is answered once the run is committed, and
+  // sends the file again later when it is not.
+  return testHistory
+    // w7904: an ffu record names its repository (Final-Factory/ffu); the game's recorder names none.
+    .addRunApart({ ...r.info, source: 'local', key, repo: r.info.repo ?? testHistorySettings(cfg).repo, machine: id, sandbox: sandbox || undefined, ...tags }, r.tests)
+    .then(() => ({ ok: true }));
 };
 // A run's workers as it starts: the daemon sends its finished file later, maybe after the worker has left the sandbox.
 machines.testHistoryStarted = (id, sandbox, file) => {
   const tags = localRunTags(agents, id, sandbox);
-  if (tags.tagged !== 'none') testHistory.noteStart(localRunKey(id, sandbox, file), tags);
+  if (tags.tagged !== 'none') {
+    const key = localRunKey(id, sandbox, file);
+    void testHistory
+      .idle()
+      .then(() => testHistory.noteStart(key, tags))
+      .catch((e: Error) => console.warn(`test history start of ${id}: ${e.message}`));
+  }
 };
 setInterval(() => {
   try {
@@ -700,6 +759,8 @@ agents.review = review;
 // Reports (w2541, docs/reports.md): a design, an analysis or a profile a worker filed, kept beside the ledger with copies
 // of the review media it shows, so it outlives the review folder's retention.
 const reports = new ReportStore(cfg.dataDir, () => [review.root]);
+// w6382: the excerpts every page connect lists, worked out before the first one asks.
+void reports.warmExcerpts();
 agents.reports = reports;
 // w5223: every report filed before w5223 gets its audience once: people when asked or a cost, else a worker note.
 {
@@ -791,8 +852,8 @@ const guardData = async () => {
 setTimeout(() => void guardData(), 3 * 60_000).unref();
 setInterval(() => void guardData(), dataGuardSettings(cfg).everyMinutes * 60_000).unref();
 // The transcript search index (w5111, server/searchIndex.ts) is built in its own thread a little after the start, so the first
-// search_transcripts does not wait for it.
-setTimeout(() => void warmSearchIndex(store.transcriptsDir).catch((e) => console.warn(`transcript search: index build failed: ${(e as Error).message}`)), 30_000).unref();
+// search_transcripts does not wait for it; after the resumes (w5888: its thread took one of the two vCPUs for 65 s).
+void afterResumes.then(() => warmSearchIndex(store.transcriptsDir)).catch((e) => console.warn(`transcript search: index build failed: ${(e as Error).message}`));
 // Sessions that ran before the spend record existed are read from their transcripts once, then the record's repairs run once per
 // session (w859, w1209, w1160, w2007; docs/spend.md "Backfill", "Corrections to history"). server/spendJobs.ts: read off the main
 // thread and parsed in slices with a pause after each session, so a start never holds the loop (w2026).
@@ -1015,8 +1076,11 @@ const intake = new IntakeManager({
   // FFBox runs ffbox master, which takes maybe: no offer list gates it (docs/ffbox-connector-contract.md, "No negotiation").
   takesMaybe: () => true,
   // The nightly run's key (w864): minted at each fire under one name, so the night before's dies; redacted from now on.
-  mintNightlyKey: () => {
-    const key = auth.createApiKey('nightly-run', undefined, 'nightly');
+  // w6761: an extra key for the same night after a portal restart goes under a name of its own (nightly-run.<time>), so
+  // the night holding the first keeps it; each fire's plain mint revokes those too.
+  mintNightlyKey: (extra) => {
+    if (!extra) for (const k of auth.apiKeyInfos()) if (k.name.startsWith('nightly-run.')) auth.revokeApiKey(k.name);
+    const key = auth.createApiKey(extra ? `nightly-run.${Date.now().toString(36)}` : 'nightly-run', undefined, 'nightly');
     addSecretValues([key]);
     return key;
   },
@@ -1048,6 +1112,7 @@ const ledgerSweep = new LedgerSweep({
 }).start();
 // Blocked requests (w643, docs/orchestrators.md "Waiting, Queued, Blocked"): each starts by itself when its blocker clears.
 let nightlyAt: number | undefined;
+const githubStatus = new GithubStatus();
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
@@ -1064,6 +1129,10 @@ const blockerWatch = new BlockerWatch({
   nightlyAt: () => nightlyAt,
   room: () => agents.roomNow(),
   roomFacts: () => agents.roomFacts(),
+  // w6769: the look's last synchronous steps read places() and the claims once between them.
+  placementOnce: (fn) => agents.placementRead(fn),
+  placementChanged: () => agents.placementReadChanged(),
+  legacyPairs: () => agents.recheckLegacyPairs(),
   // w2079: a worker whose work a resume's move is carrying away is not lost: the sweep leaves it be.
   queued: (id) => sessions.queued().some((q) => q.id === id) || agents.isMoving(id),
   // w2422: a worker whose own check-in is pending comes back by itself; its reported wait is not recorded for it.
@@ -1075,7 +1144,11 @@ const blockerWatch = new BlockerWatch({
   evidenceScript: () => portalPrEvidence({ dataDir: cfg.dataDir, run: runProc }),
   // w4925: a pair run of a commit whose CI failed to compile ends with the errors before its legs run players.
   compile: (repo, sha, person) => ghCompileVerdict(repo, sha, ghRunner(person, `the compile of ${sha.slice(0, 10)}`)),
+  // w7760: an open GitHub Actions or Webhooks incident holds the "no CI run after 10 min" wake (cached a minute, fail open).
+  githubStatus: () => githubStatus.read(),
 });
+// w6381: the board check's concepts made in slices soon after a start, before FFBox's first board_check needs them all at once.
+setTimeout(() => void agents.orchestrators.boardWarmed(intake.settings.lookbackDays), 5_000).unref();
 agents.blockerWatch = blockerWatch;
 // A usage gate keeps the pool's own name for its ref and the hold's end (w1126: "vault-lothsahn-1" never matched and never cleared).
 agents.usageRef = (ref) => usageRefOf(ref);
@@ -1110,6 +1183,8 @@ max.onEvent = (ev) => intake.onMaxEvent(ev);
 providers.onConversation = (c) => intake.onConversation(c);
 providers.onRequest = (m) => intake.onRequest(m);
 providers.onBoardCheck = (m) => intake.onBoardCheck(m);
+// w6381: a board_check waits for the warm-up above (started now if it has not yet) rather than making it all in one go.
+providers.boardReady = () => agents.orchestrators.boardWarmed(intake.settings.lookbackDays);
 providers.onWorkReply = (m) => intake.onWorkReply(m);
 providers.onResult = (m) => intake.onResult(m);
 // FFBox operators' ffdev turns handed over (docs/ffbox.md, "Dev requests"): filed as the operator's mapped person's own.
@@ -1119,8 +1194,9 @@ providers.dev = new DevRequests(
     identity,
     orchestrators: agents.orchestrators,
     attachments,
-    sendFiles: (id, text, files, requestedBy) => agents.sendWithAttachments(id, text, 'system', { attachments: files, requestedBy }),
-    sendText: (id, text, requestedBy) => void sessions.send(id, text, 'system', undefined, { requestedBy }),
+    // w5896: what FFBox hands over besides an operator's own words is a third party's text relayed: it demotes a person's turn.
+    sendFiles: (id, text, files, requestedBy) => agents.sendWithAttachments(id, text, 'system', { attachments: files, requestedBy, relay: true }),
+    sendText: (id, text, requestedBy) => void sessions.send(id, text, 'system', undefined, { requestedBy, relay: true }),
     // An operator's own authenticated words: a turn of theirs, as if typed in FF Factory (w831).
     sendAsPerson: (person, text) => void agents.operatorTurn(person, text),
   },
@@ -1155,10 +1231,31 @@ runWaitsMigration({
   tell: (text) => agents.orchestrators.toDispatcher(text),
 });
 blockerWatch.start();
-// A red master batch of the game repo goes back to the culprit PR's request as an urgent revert request (w1180, docs/intake.md).
-const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators }).start();
+// w7754: a batch culprit's revert, in the game repo and ffu alike, is a pull request FF Factory opens and merges on green
+// (server/batchRevert.ts, docs/intake.md "Reverting a batch culprit"); what it cannot merge goes to the ops people.
+const batchReverts = new BatchReverts({
+  dataDir: cfg.dataDir,
+  person: () => identity.systemPayer().userId,
+  toOps: (text) => {
+    const people = OPS_PEOPLE.map((id) => identity.requester(id)).filter((r): r is Requester => !!r);
+    console.warn(text);
+    agents.orchestrators.toPeople(people.length ? people : [identity.systemPayer()], text);
+  },
+  // The culprit's request hears a revert FF Factory cannot merge and reverts by hand (w7779's review).
+  toRequest: (id, a) => agents.orchestrators.revertFailed(id, a),
+}).start();
+// A red master batch of the game repo goes back to the culprit PR's request as an urgent request to land the fix again,
+// after FF Factory opened the revert (w1180, w7754, docs/intake.md).
+const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
+// w5914: a worker's "no other route" for a shell command files a request to build that route, and the waiting cards are
+// denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
+const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
 // ffu's post-merge revert verdicts to the reverted PR's request (w4930).
-const ffuPostMerge = new FfuPostMergeWatch({ cfg, store, identity, orchestrators: agents.orchestrators }).start();
+const ffuPostMerge = new FfuPostMergeWatch({
+  cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts,
+  // w7904: the culprit job's verdict labels the red main run's failures in the per-test history.
+  onVerdict: (repo, v) => void testHistory.idle().then(() => testHistory.noteMainVerdict(repo, v)).catch((e: Error) => console.warn(`test history: ffu verdict: ${e.message}`)),
+}).start();
 const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) }).start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) }).start();
 
@@ -1170,39 +1267,130 @@ function poolPeople(): PoolPerson[] {
   return identity.list().map((u) => ({ userId: u.userId, displayName: u.displayName, hasPool: owners.includes(u.userId.toLowerCase()) }));
 }
 
-/** The app as `user` (a login name) sees it: their own orchestrator is the home chat (made on first sight). */
-function appState(user: string | undefined): AppState {
+/** When each session last changed, for a reconnecting page's state (w5907, server/pageState.ts). */
+const sessionRevs = new SessionRevs(undefined, { ready: false });
+// w6382: kept across restarts with a content key per session, so a page that reconnects after one keeps the sessions
+// it holds unchanged. Saved in the background once loaded, and at every stop (stopServer) so the last revs a page saw
+// are in it.
+const sessionRevsFile = new SnapshotFile(path.join(cfg.dataDir, SESSION_REVS_FILE), () => JSON.stringify(sessionRevs.saved(store.sessions)), { delayMs: 5_000, intervalMs: 30_000, generations: 0, label: 'session revs' });
+/** What each page connect's pageSessions worked out, kept while a session is unchanged (w6382). */
+const pageSessionsCache = new PageSessionsCache();
+// w6456: a page copy that gains or loses its report is a new rev, so a reconnect after any gap gets it again.
+pageSessionsCache.onCopy = (id, withResult) => {
+  if (sessionRevs.pageCopy(id, withResult) && sessionRevs.isReady) sessionRevsFile.changed();
+};
+bus.on('event', (e: ServerEvent) => {
+  sessionRevs.note(e);
+  pageSessionsCache.note(e);
+  if (sessionRevs.isReady && (e.type === 'session' || e.type === 'session_removed')) sessionRevsFile.changed();
+});
+{
+  const t0 = performance.now();
+  void sessionRevs.load(readJsonDurable(path.join(cfg.dataDir, SESSION_REVS_FILE), { check: checkObject, generations: 0 }), store.sessions).then(({ kept, changed }) => {
+    console.log(`session revs: ${kept} kept, ${changed} changed since the last run (${Math.round(performance.now() - t0)} ms)`);
+    sessionRevsFile.changed();
+  });
+}
+/** Flush the session revs at a stop; not before they are loaded, which would save over the last run's. */
+const flushSessionRevs = () => {
+  if (sessionRevs.isReady) sessionRevsFile.flushSync();
+};
+
+/**
+ * The app as `user` (a login name) sees it: their own orchestrator is the home chat (made on first sight). `have`: the
+ * sessionsRev of the state a reconnecting page holds (w5907): its sessions part then holds only what changed since.
+ */
+function appState(user: string | undefined, have?: string | null, phases?: [string, number][]): AppState {
   // w5533: only a signed-in login gets a state; a page whose login is gone is closed before it gets here (openPages).
   const me = auth.userInfo(user);
   if (!me) throw new HttpError(401, 'login required');
+  const lap = phaseLap(phases);
   const mine = agents.orchestrators.personalFor(me);
+  lap('personal');
+  // w6336: one placement pass for the whole build (it changes no placement). Outside one, each machine's free() rebuilt
+  // every sandbox's claims over all sessions, and roomNow/roomExtras computed places() three times: 0.6-1.2 s of the
+  // page's connect (stall profiles 2026-11-27, appState > free > claimedBy > claims).
+  // w6428: and each sandbox's FREE once (Agents.pageRead): placesNow asked it twice more after the machine views.
+  return agents.pageRead(() => appStateIn(me, mine, have, lap));
+}
+
+/**
+ * w6382: times the phases of a state's build for the 'page socket open' line (pageSockets.ts phasesOf): each call ends
+ * the phase begun at the call before. A no-op without `phases` (/api/state).
+ */
+function phaseLap(phases: [string, number][] | undefined): (name: string) => void {
+  if (!phases) return () => undefined;
+  let t = performance.now();
+  return (name) => {
+    const now = performance.now();
+    phases.push([name, now - t]);
+    t = now;
+  };
+}
+
+function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: ReturnType<typeof agents.orchestrators.personalFor>, have: string | null | undefined, lap: (name: string) => void): AppState {
+  const work = agents.orchestrators.forPage();
+  lap('work');
+  const standingAgents = agents.standing.list();
+  lap('standing');
+  const machineList = machines.list().map(machineView);
+  lap('machines');
+  const live = liveHub.viewsFor(me.userId);
+  // w5861: without the fields the page never reads; w5907: only the sessions the page shows on open (server/pageState.ts).
+  // w6993: a sandbox's newest agents from its whole history, not only the ones at work machineView lists: its tabs, details
+  // sheet, Max's activity rows and the Waiting cards read those sessions from the state (the overview lists only machineView's).
+  const named = pageNamedSessions({ work, ids: [mine.info.id, agents.dispatcherId], standing: standingAgents, machines: machines.list(), live });
+  const kept = pageSessions(store.sessions.values(), named, Date.now(), pageSessionsCache);
+  const sessions = sessionsPart(kept.sessions, sessionRevs, sessionRevs.since(have));
+  lap('sessions');
+  const delegations = [...store.delegations.values()];
+  const app = appNow();
+  const provider = providers.summary();
+  const maxSummary = max.summary();
+  const hostNow = hostForUser({ ...host, drain: drainer.status }, me.userId);
+  lap('summaries');
+  const accounts = accountsNow();
+  lap('accounts');
+  const machineStats = pageAllStats(machines.allStats());
+  lap('machineStats');
+  const reportList = reports.all();
+  lap('reports');
+  const room = agents.roomNow();
+  lap('room');
+  const roomExtras = agents.roomExtras();
+  lap('roomExtras');
+  const intakeSummary = intake.summary();
+  const ledger = ledgerSweep.state();
+  const people = poolPeople();
+  lap('rest');
   return {
-    app: appNow(),
-    sessions: [...store.sessions.values()],
-    standingAgents: agents.standing.list(),
-    delegations: [...store.delegations.values()],
-    machines: machines.list().map(machineView),
-    providers: providers.enabled || providers.summary().tokenSet ? [providers.summary()] : [],
-    ffbox: providers.summary(),
-    max: max.summary(),
+    app,
+    ...sessions,
+    olderSessions: kept.older,
+    standingAgents,
+    delegations,
+    machines: machineList,
+    providers: providers.enabled || provider.tokenSet ? [provider] : [],
+    ffbox: provider,
+    max: maxSummary,
     system: lastSystem,
-    host: hostForUser({ ...host, drain: drainer.status }, me.userId),
+    host: hostNow,
     usage: usage.usage,
-    accounts: accountsNow(),
-    machineStats: machines.allStats(),
+    accounts,
+    machineStats,
     orchestratorId: mine.info.id,
     dispatcherId: agents.dispatcherId,
     me,
-    work: agents.orchestrators.forPage(),
-    reports: reports.all(),
-    room: agents.roomNow(),
-    ...agents.roomExtras(),
-    intake: intake.summary(),
-    ledger: ledgerSweep.state(),
-    config: { defaultModel: cfg.defaultModel, models: cfg.models, defaultBase: cfg.defaultBase, attachments: attachments.settings, live: { enabled: cfg.live?.enabled === true }, project: projectView(cfg) },
+    work,
+    reports: reportList,
+    room,
+    ...roomExtras,
+    intake: intakeSummary,
+    ledger,
+    config: { defaultModel: cfg.defaultModel, models: cfg.models, defaultBase: cfg.defaultBase, attachments: attachments.settings, live: { enabled: cfg.live?.enabled === true }, project: projectView(cfg), ...(quietChatOn(cfg.orchestrator?.quietChat, me.userId) ? { quietChat: true } : {}) },
     settings: store.settings,
-    poolPeople: poolPeople(),
-    live: liveHub.viewsFor(me.userId),
+    poolPeople: people,
+    live,
     // w4238: an owner's page offers the buttons of another owner's waiting question; a member's page never needs the list.
     ...(me.role === 'owner' ? { owners: identity.list().filter((x) => x.role === 'owner').map((x) => ({ userId: x.userId, displayName: x.displayName })) } : {}),
   };
@@ -1252,6 +1440,18 @@ const routes: [string, RegExp, Handler][] = [];
 const route = (method: string, pattern: string, h: Handler) => routes.push([method, new RegExp(`^${pattern}$`), h]);
 
 route('GET', '/api/state', async (req) => appState(auth.user(req)));
+// w5907: sessions the page's state left out (finished, older than its window), as the page gets them, for a view that
+// shows one (a session's page, a sandbox's older agent). At most 200 ids; an unknown id is left out of the answer.
+route('GET', '/api/sessions', async (req, _p, url) => {
+  if (!auth.userInfo(auth.user(req))) throw new HttpError(401, 'login required');
+  const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+  if (!ids.length || ids.length > 200) throw new HttpError(400, '"ids" takes 1 to 200 session ids');
+  const named = new Set(ids);
+  return ids.flatMap((id) => {
+    const s = store.sessions.get(id);
+    return s ? [pageSession(s, named, Date.now())] : [];
+  });
+});
 
 // ---- the live view (w1398, docs/live-view.md): a session's knobs, for its requester and the owners
 const liveFor = (req: http.IncomingMessage, sessionId: string) => {
@@ -1429,14 +1629,12 @@ route('GET', '/api/devices', async (req) => {
   requireDeviceOwner(req);
   return { deviceApproval: cfg.deviceApproval ?? 'off', ownerDeviceApproval: cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, devices: deviceViews(), current: auth.currentDevice(req), log: deviceLogViews() };
 });
-route('POST', '/api/devices/(d[A-Za-z0-9_-]{8})/(approve|deny|revoke)', async (req, [id, action]) => {
-  const me = requireDeviceOwner(req);
-  try {
-    const device = auth.decideDevice(id, action as 'approve' | 'deny' | 'revoke', me.userId);
-    return { device, devices: deviceViews() };
-  } catch (e) {
-    throw new HttpError(404, e instanceof Error ? e.message : String(e));
-  }
+route('POST', DEVICE_DECISION_PATH, async (req, [id, action]) => {
+  // w7465: under enforce, only a browser already approved (or the tailnet) decides, so a held browser never approves itself.
+  // w7474: the route's checks live in auth.deviceDecisionRoute, so ownerDevices.test.ts runs them.
+  const r = auth.deviceDecisionRoute(req, id, action as 'approve' | 'deny' | 'revoke');
+  if (r.status !== 200) throw new HttpError(r.status, r.error);
+  return { device: r.device, devices: deviceViews() };
 });
 route('GET', '/api/vault', async (req) => {
   requireOwner(req);
@@ -2197,7 +2395,14 @@ route('POST', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity', async (req, [
   return { note: await machines.unity(id, action, false, sb) };
 });
 
-route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity-log', async (_r, [id, sb], url) => ({
+// w6993: a sandbox's every agent, the oldest first, for its own page's tabs (the page's state names only those at work).
+route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/sessions', async (_r, [id, sb]) => {
+  const x = store.machines.get(id)?.sandboxes?.find((s) => s.id === sb);
+  if (!x) throw new HttpError(404, `no sandbox ${id}/${sb}`);
+  return { sessionIds: x.sessionIds };
+});
+
+route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity-log',async (_r, [id, sb], url) => ({
   lines: (await machines.sandboxLog(id, sb, Math.min(5000, Number(url.searchParams.get('lines')) || 200))).split('\n'),
 }));
 
@@ -2431,7 +2636,7 @@ const server = http.createServer(async (req, res) => {
     if (isMachineLinkPath(url.pathname)) {
       const v = checkMachineLink(req, machineLinkMode(cfg.machineLinkTailnet), `HTTP ${url.pathname.split('/').slice(0, 3).join('/')}`);
       if (v.refuse) {
-        machines.linkRefused(req, v.address, v.why ?? '');
+        if (!v.gone) machines.linkRefused(req, v.address, v.why ?? '');
         return send(res, 403, { error: 'the daemon link is tailnet-only' });
       }
     }
@@ -2476,7 +2681,21 @@ const server = http.createServer(async (req, res) => {
       const t0 = Date.now();
       const start = parseRange(req.headers.range, updateBundle.size);
       const sent = sendStream(req, res, new StreamReply('application/octet-stream', updateBundle.file, updateBundle.size, 'attachment; filename="ff-factory.bundle"'));
-      res.on('close', () => console.log(bundleServedLine(updateBundle.machineId, { start: start && start !== 'unsatisfiable' ? start.start : 0, sent: sent(), size: updateBundle.size, ms: Date.now() - t0, finished: res.writableFinished })));
+      // w5897: a cut or slow bundle also logs the Tailscale path to that machine (server/tailscalePath.ts), read-only.
+      const peerAddr = directAddress(req);
+      const tailnetPeer = tailnetIp(peerAddr) ? peerAddr : undefined;
+      const midCheck = setTimeout(() => {
+        const why = slowRunningReason(sent(), Date.now() - t0, updateBundle.size);
+        if (why) void tailscalePath.probe(updateBundle.machineId, why, tailnetPeer);
+      }, MID_TRANSFER_CHECK_MS);
+      midCheck.unref();
+      res.on('close', () => {
+        clearTimeout(midCheck);
+        const served = { start: start && start !== 'unsatisfiable' ? start.start : 0, sent: sent(), size: updateBundle.size, ms: Date.now() - t0, finished: res.writableFinished };
+        console.log(bundleServedLine(updateBundle.machineId, served));
+        const why = slowBundleReason(served);
+        if (why) void tailscalePath.probe(updateBundle.machineId, why, tailnetPeer);
+      });
       return;
     }
     // A machine's daemon sending a file its agent published as an attachment (docs/attachments.md, "Agents' files"): its
@@ -2506,6 +2725,7 @@ const server = http.createServer(async (req, res) => {
           },
           publicKey: () => portalPublicKey(),
           tailnetAddress: () => tailnetAddress(run),
+          strict: async (id) => ({ mode: portalSshMode(cfg.portalSsh, id), unused: portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh), addrs: await portalSshAddrs() }),
           register: (id, ssh) => machines.registerSsh(id, ssh),
           check: (id) => machines.checkSsh(id),
           refused: () => (dryRun() ? DRY_RUN_WHY : undefined),
@@ -2605,9 +2825,23 @@ const server = http.createServer(async (req, res) => {
 
 // Big messages (the full state a page gets when it connects, megabytes at thousands of sessions) go compressed;
 // the stream of small events does not pay for zlib. No context takeover: no zlib memory kept per page between messages.
-const wss = new WebSocketServer({ noServer: true, maxPayload: PAGE_MAX_PAYLOAD, perMessageDeflate: { threshold: 16 * 1024, serverNoContextTakeover: true, clientNoContextTakeover: true } });
+/** Page messages under this go out uncompressed (ws's perMessageDeflate threshold; zlib's buffer: PAGE_DEFLATE, w6762). */
+const PAGE_DEFLATE_THRESHOLD = PAGE_DEFLATE.threshold;
+/** w6762: samples the VM's CPU at each page connect's open and hand-off (connectTiming.ts). */
+const cpuSampler = new CpuSampler();
+const wss = new WebSocketServer({ noServer: true, maxPayload: PAGE_MAX_PAYLOAD, perMessageDeflate: { ...PAGE_DEFLATE, zlibDeflateOptions: { ...PAGE_DEFLATE.zlibDeflateOptions } } });
 /** Every page's socket, with the login it signed in as (notices meant for one person go to their pages only). */
 const clients = new Map<WebSocket, string>();
+/**
+ * w5861: a page whose first state (megabytes) is still on its way over a slow path cannot answer a ping queued behind it,
+ * and was dropped by the ping timeout before it ever got the state, again on each reconnect (lothsahn, 2026-11-25
+ * 16:16-16:20, eight drops at 15-27 s open). For this long after it opens, a missed pong does not end a page's socket
+ * (by time: the send's callback comes once the last bytes are in the kernel's buffer, still megabytes from the page).
+ */
+const FIRST_STATE_GRACE_MS = 60_000;
+const firstStateUntil = new WeakMap<WebSocket, number>();
+/** When the log last broke a page state down by field (stateSizes): at most once an hour. */
+let lastSizesAt = 0;
 /** The open pages, each with its login; a page whose login no longer exists is closed instead (w5533). */
 function* openPages(): Generator<[WebSocket, string]> {
   for (const [c, user] of clients) {
@@ -2616,8 +2850,23 @@ function* openPages(): Generator<[WebSocket, string]> {
     else c.close(4401, 'login gone');
   }
 }
+/**
+ * w7497: the session each page and live-view socket opened with (Auth.sessionKey, the stored SHA-256, never logged). When
+ * Auth ends that session (logout, enforce, a password change, a revoked browser), its sockets close with 4401: a page
+ * keyed only by login would go on getting state pushes, owner-scope ones after a promotion, until it next asked over HTTP.
+ * The page reconnects, the upgrade is refused, and /api/me's 401 shows the sign-in.
+ */
+const socketSession = new Map<WebSocket, string>();
+auth.onSessionEnded = (key) => {
+  for (const [ws, k] of socketSession) if (k === key) {
+    socketSession.delete(ws);
+    if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(4401, 'session ended');
+  }
+};
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();
+/** w7668: page sockets waiting for their first state, built one per turn of the loop. */
+const pageOpens = new PageOpenQueue();
 /** Pages watching a live view (w1398): binary JPEG frames, never compressed (they do not compress). */
 const liveWss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
 
@@ -2644,7 +2893,7 @@ server.on('upgrade', (req, socket, head) => {
   if (linkVerdict?.refuse) {
     // The daemon link from the tailnet only (w5575), refused before its token opens anything; the token only names the
     // machine, so a refused real machine is logged and alerted, not taken for an offline one.
-    machines.linkRefused(req, linkVerdict.address, linkVerdict.why ?? '');
+    if (!linkVerdict.gone) machines.linkRefused(req, linkVerdict.address, linkVerdict.why ?? '');
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
@@ -2671,8 +2920,13 @@ server.on('upgrade', (req, socket, head) => {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       return socket.destroy();
     }
+    const liveKey = auth.sessionKey(req);
     liveWss.handleUpgrade(req, socket, head, (ws) => {
       ws.on('error', () => undefined);
+      if (liveKey) {
+        socketSession.set(ws, liveKey);
+        ws.on('close', () => socketSession.delete(ws));
+      }
       if (!liveHub.addViewer(watch[1], ws, requesterOf(req).displayName)) ws.close(4404, 'no live view for this session');
     });
     return;
@@ -2682,23 +2936,78 @@ server.on('upgrade', (req, socket, head) => {
     return socket.destroy();
   }
   const user = auth.user(req)!;
+  const pageKey = auth.sessionKey(req);
+  // w6762: the server's clock when the page's upgrade arrived, set beside the page's own on its ready line.
+  const arrivedAt = Date.now();
   wss.handleUpgrade(req, socket, head, (ws) => {
-    clients.set(ws, user);
+    if (pageKey) socketSession.set(ws, pageKey);
     alive.add(ws);
     ws.on('pong', () => alive.add(ws));
     ws.on('close', (code, reason) => {
       clients.delete(ws);
+      socketSession.delete(ws);
       pageSockets.closed(ws, code, reason.toString());
     });
     // A malformed frame (e.g. unmasked) emits 'error'; unhandled, that would kill the process.
     ws.on('error', (e) => {
       console.warn('websocket error:', e.message);
       clients.delete(ws);
+      socketSession.delete(ws);
     });
-    const t0 = performance.now();
-    const first = JSON.stringify({ type: 'state', state: appState(user) } satisfies ServerEvent);
-    ws.send(first);
-    pageSockets.opened(ws, user, req, { ms: performance.now() - t0, bytes: first.length });
+    // w6336: the page says when its first state is on screen (pageSockets.ready logs each phase); it sends nothing else.
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) pageSockets.ready(ws, data.toString());
+    });
+    // w7668: the first state is built on a turn of the loop of its own (server/pageOpenQueue.ts), after the machine links'
+    // and other sockets' I/O that came in meanwhile, and not at all for a socket the page already closed. The page joins
+    // the broadcasts (clients) only with it, so no event reaches it before its state.
+    pageOpens.add(
+      () => ws.readyState === ws.OPEN,
+      (queuedMs) => {
+        try {
+          clients.set(ws, user);
+          const t0 = performance.now();
+          // w6762: the CPU and the thread pool over this connect's handoff (connectTiming.ts), for the sent and ready lines.
+          const cpuAtOpen = cpuSampler.sample();
+          probePool((lag) => pageSockets.pool(ws, lag));
+          const q = new URL(req.url ?? '/', 'http://x').searchParams;
+          // w6336: a reconnecting page's parts it holds unchanged are left out (shared/pageParts.ts).
+          const phases: [string, number][] = [];
+          // w6428: what placement cost within this build (free, places, claims), for the line's 'place' part.
+          const marks = [costMark(agents.placeCost.free), costMark(agents.placeCost.places), costMark(agents.placeAgain.claimsCost)] as const;
+          // w6763: a fresh load's rev and hashes come from the page's saved copy, taken only when it is this person's.
+          const own = holdsOwnCopy(q.get('u'), user);
+          const whole = appState(user, own ? q.get('have') : null, phases);
+          const place = `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`.trim();
+          const tKeep = performance.now();
+          const state = dropKeptParts(whole, own ? q.get('parts') : null);
+          const t1 = performance.now();
+          phases.push(['kept', t1 - tKeep]);
+          // w6382: a slow build is named function by function in the journal at the profile window's end (stallProfile.ts noteSpan).
+          stallProfiler?.noteSpan('state build', t1 - t0);
+          const first = JSON.stringify({ type: 'state', state } satisfies ServerEvent);
+          const built = performance.now() - t0;
+          firstStateUntil.set(ws, Date.now() + FIRST_STATE_GRACE_MS);
+          // w5861: the log says how long the first state took to build and to hand to the network (on a slow path the last
+          // of it waits for the page to take what came before), so a slow open shows where its seconds went.
+          const deflate = first.length >= PAGE_DEFLATE_THRESHOLD ? timeNextDeflate(ws) : {};
+          ws.send(first, () => {
+            const sentPerf = performance.now();
+            pageSockets.cpu(ws, cpuSampler.between(cpuAtOpen, cpuSampler.sample()));
+            pageSockets.sent(ws, sentPerf - t0, sentPerf);
+          });
+          pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids?.length ?? whole.work?.length ?? 0 } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
+          if (Date.now() - lastSizesAt >= 3_600_000) {
+            lastSizesAt = Date.now();
+            setImmediate(() => console.log(`page state sizes: ${stateSizes(state)}`));
+          }
+        } catch (e) {
+          ws.close(1011, 'state build failed');
+          throw e;
+        }
+      },
+      (queuedMs) => console.log(`page socket closed before its first state: ${user}, after ${Math.round(queuedMs)}ms queued (${pageOpens.size} queued)`),
+    );
   });
 });
 
@@ -2733,7 +3042,7 @@ function sendStream(req: http.IncomingMessage, res: http.ServerResponse, f: Stre
 const alive = new WeakSet<WebSocket>();
 setInterval(() => {
   for (const c of clients.keys()) {
-    if (!alive.has(c)) {
+    if (!alive.has(c) && (firstStateUntil.get(c) ?? 0) <= Date.now()) {
       clients.delete(c);
       pageSockets.serverClosing(c, 'ping-timeout');
       c.terminate();
@@ -2759,21 +3068,53 @@ function hostForUser(h: HostStatus, user: string): HostStatus {
  * "1/3 sandboxes" counts in use as the agents' tools do and never works it out a second way.
  */
 function machineView(m: Machine): Machine {
-  return m.sandboxes?.length ? { ...m, sandboxes: m.sandboxes.map((sb) => ({ ...sb, free: agents.sandboxFree(m.id, sb) })) } : m;
+  if (!m.sandboxes?.length) return { ...m, sessionIds: agentsAtWork(m).machine };
+  // w6381: one claims pass for the machine's sandboxes (Agents.sandboxesFree), not one per sandbox.
+  const free = agents.sandboxesFree(m.id, m.sandboxes);
+  const at = agentsAtWork(m);
+  return { ...m, sandboxes: m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: at.sandboxes[i] })), sessionIds: at.machine };
 }
 /**
+ * w6993 (lothsahn: "Isn't this a bunch of data the portal tracks and sends that can slow things down?"): a machine and each
+ * of its sandboxes name only their agents at work (Agents.agentIdsAtWork), not every agent they ever ran; a sandbox's page
+ * fetches its whole history (GET /api/machines/<id>/sandboxes/<sb>/sessions), and transcripts keep every session.
+ */
+function agentsAtWork(m: Machine): { sandboxes: string[][]; machine: string[] } {
+  const atWork = (id: string) => {
+    const s = store.sessions.get(id);
+    return !!s && (s.kind === 'standing' || agents.agentAtWork(s, false));
+  };
+  // w7668: one placement pass for every sandbox of the machine (each agentIdsAtWork alone is a pass of its own).
+  // w7787: and for the machine's own list too (atWork > agentAtWork read places once per session outside it).
+  return agents.withPlacesOnce(() => {
+    const sandboxes = (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb));
+    const placed = new Set(sandboxes.flat());
+    const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
+    return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  });
+}
+const atWorkKey = (a: { sandboxes: string[][]; machine: string[] }) => `${a.sandboxes.map((x) => x.join('+')).join(',')};${a.machine.join('+')}`;
+/** w6993: the agents at work each machine was last sent with (broadcast), so a session's change re-sends only a moved one. */
+const atWorkSent = new Map<string, string>();
+/**
  * What makes a sandbox free changes without a machine event (a worker's turn ends, a claim lapses, a bench lock goes):
- * every few seconds a machine whose FREE set moved is sent again (w2067).
+ * every few seconds a machine whose FREE set or agents at work moved is sent again (w2067, w6993).
  */
 const freeSent = new Map<string, string>();
-const freeKey = (v: Machine) => (v.sandboxes ?? []).map((sb) => `${sb.id}:${sb.free ? 1 : 0}`).join(',');
+// w6993: and whose agents at work moved (machineView names only those): an agent that starts working again, or one that
+// finishes, changes no machine record, so without this the page kept the list it got last.
+const freeKey = (v: Machine) => `${(v.sandboxes ?? []).map((sb) => `${sb.id}:${sb.free ? 1 : 0}:${sb.sessionIds.join('+')}`).join(',')};${v.sessionIds.join('+')}`;
 setInterval(() => {
-  for (const m of machines.list()) if (freeSent.get(m.id) !== freeKey(machineView(m))) emit({ type: 'machine', machine: m });
+  // w6381: every machine's FREE read in one claims memo, then the moved ones sent (each send builds its own view).
+  // w7668: and in one placement pass, not one per sandbox of every machine.
+  const moved = agents.withPlacesOnce(() => agents.placeAgain.withClaimsMemo(() => machines.list().filter((m) => freeSent.get(m.id) !== freeKey(machineView(m)))));
+  for (const m of moved) emit({ type: 'machine', machine: m });
 }, 5_000).unref();
 function broadcast(e: ServerEvent) {
   if (e.type === 'machine') {
     const machine = machineView(e.machine);
     freeSent.set(machine.id, freeKey(machine));
+    atWorkSent.set(machine.id, atWorkKey({ sandboxes: (machine.sandboxes ?? []).map((sb) => sb.sessionIds), machine: machine.sessionIds }));
     e = { ...e, machine };
   }
   if (e.type === 'host') {
@@ -2786,6 +3127,26 @@ function broadcast(e: ServerEvent) {
   for (const [c, user] of clients) if (c.readyState === c.OPEN && (!only || only.has(user.toLowerCase()))) c.send(data);
 }
 bus.on('event', broadcast);
+// w6993: a session's change can move its machine's agents at work (a new worker's first turn starts, a turn ends with its
+// work over): its machine goes again at once when it moved, not on the next 5 s pass.
+// w7787: once per machine for the session changes of the last AT_WORK_COALESCE_MS, in one placement pass: a daemon's
+// reconnect saves every session it runs, and each save worked out the machine's agents at work again (atWork, live,
+// holdsItsPlace for each of its agents), a 4.5 s block at 20:35:34Z on 2026-12-02 (onMessage > emit > this listener).
+const AT_WORK_COALESCE_MS = 100;
+const atWorkDue = new Set<string>();
+const sendAtWorkMoved = () => {
+  const due = [...atWorkDue];
+  atWorkDue.clear();
+  const moved = agents.withPlacesOnce(() =>
+    agents.placeAgain.withClaimsMemo(() => due.flatMap((id) => store.machines.get(id) ?? []).filter((m) => atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m)))),
+  );
+  for (const m of moved) emit({ type: 'machine', machine: m });
+};
+bus.on('event', (e: ServerEvent) => {
+  if (e.type !== 'session' || !e.session.machineId) return;
+  if (!atWorkDue.size) setTimeout(sendAtWorkMoved, AT_WORK_COALESCE_MS).unref();
+  atWorkDue.add(e.session.machineId);
+});
 // A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {
   if (e.type === 'session_removed') void liveHub.sessionGone(e.id);
@@ -2818,6 +3179,9 @@ setInterval(refreshSystem, 5000);
 
 wss.on('error', (e) => console.warn('websocket server error:', e.message));
 server.on('clientError', (_e, socket) => socket.destroy());
+// Idle connections outlast Tailscale serve's (90 s), so the portal never closes one under a request it sent: a POST
+// written as the portal closed one was reset, and the proxy answered 502 (w7098, server/httpKeepAlive.ts).
+keepIdleConnections(server);
 // Failing to listen (port taken) is fatal, not something to "keep running" through: exit, and let
 // the supervisor retry, instead of idling as a server that serves nothing.
 server.on('error', (e) => {
@@ -2855,6 +3219,7 @@ let stopping = false;
 function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set()) {
   if (stopping) return;
   stopping = true;
+  if (!isDryRun) deployNotice.stopping();
   console.log(`stopping (${req.reason}): stopping the portal's agent processes (the machines' agents and editors are their daemons')`);
   try {
     const f = agents.resumeFile(req, drained, appHead());
@@ -2877,10 +3242,12 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   blockerWatch.close();
   masterBatch.close();
   ffuPostMerge.close();
+  batchReverts.close();
   testHistoryCi.close();
   gateTuning.close();
   agents.rollout.close();
   store.flush();
+  flushSessionRevs();
   spend.flush();
   usage.flush();
   process.exit(0);
@@ -2901,6 +3268,11 @@ usage.personTokens = () => vault.claudeTokens();
 const vaultProblems: { at: string; line: string }[] = [];
 /** Live sessions whose process started on this credential key, not counting `except` (the asking session's own). */
 const liveOnKey = (key: string, except?: string) => liveOnAccount(store.sessions.values(), key, except);
+/** w6381: liveOn by fingerprint for one pick or one pools() read, counted in one pass over the sessions. */
+const liveOnNow = () => {
+  let count: ((key: string, except?: string) => number) | undefined;
+  return (fp: string, except?: string) => (count ??= liveCounter(store.sessions.values()))(`token:${fp}`, except);
+};
 /** Whether a vault Claude token is the dispatcher's pinned one (w971, w996), and for whom its reserve is kept. */
 function reservedFor(fingerprint: string): string | undefined {
   const c = reservedCredentials(cfg).find((x) => x.key === `token:${fingerprint}`);
@@ -2931,10 +3303,12 @@ setVaultContext({
   vault,
   usageOf: (fp) => usage.usageOf(`token:${fp}`),
   liveOn: (fp, except) => liveOnKey(`token:${fp}`, except),
+  liveOnNow,
   limits: () => poolLimits(cfg),
   reservedFor,
   payer: () => identity.systemPayer().userId,
   poolOf: (person) => agents.poolOf(person),
+  dispatcherOn: () => dispatcherAccount(),
   githubUsable: github.usable,
   onGithubUse: (e, what) => github.noteUse(e, what),
   onGithubMissing: (person, machineId, what) => {
@@ -2989,7 +3363,7 @@ function ownerPoolServes(label: string): boolean | undefined {
 }
 /** Every person's pool as a usage gate reads it (server/usageGate.ts). */
 function gatePoolsRaw() {
-  return vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: (fp, except) => liveOnKey(`token:${fp}`, except), limits: () => poolLimits(cfg), reservedFor });
+  return vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
 }
 function gatePools(): [string, GatePoolToken[]][] {
   const pools = gatePoolsRaw();
@@ -3017,7 +3391,7 @@ function accountsNow() {
   const machineList = machines.list().map((m) => ({ id: m.id, usesToken: false, onVault: true }));
   // A vault token's pool state and score, for the accounts page (w971).
   const poolOf = new Map<string, NonNullable<AccountUsage['pool']>>();
-  for (const [person, list] of vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: (fp, except) => liveOnKey(`token:${fp}`, except), limits: () => poolLimits(cfg), reservedFor })) {
+  for (const [person, list] of vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor })) {
     for (const t of list) poolOf.set(`token:${t.entry.fingerprint}`, { person, state: t.view.state, text: poolLabel(t.view, t.priority) });
   }
   const built = buildAccounts(usage.effectiveEntries(), {
@@ -3061,16 +3435,20 @@ agents.usageLines = () => {
     ...accountLines(accountsNow(), store.sessions, new Date()),
   ];
 };
+// w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
+agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');
 // usagePollMinutes changed (set_app_config): this host's next poll moves, and the daemons hear the new interval.
 agents.usagePollChanged = () => {
   usage.reschedule();
   machines.pushUsageConfig();
 };
 agents.machineStatusLines = () => machines.list().map((m) => machineLoadLine(m, machines.statsOf(m.id), machines.isOnline(m.id), machines.protocolOf(m.id)));
+/** Each machine's own gh login as the warnings read it (w5932). */
+const ghLoginMachines = () => machines.list().map((m) => ({ id: m.id, online: machines.isOnline(m.id), ...(m.gh ? { gh: m.gh } : {}) }));
 agents.extraStatusLines = () => {
   const ffbox = providers.statusLine();
   const idle = liveIdleStatusLine(cfg.live?.enabled === true, cfg.live?.idleCloseMinutes ?? LIVE_IDLE_DEFAULT_MINUTES, machines.list(), liveIdle.keptOpen());
-  return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...(retiredKeys ? [retiredKeys] : [])];
+  return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...ghLoginStatusLines(ghLoginMachines()), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...(retiredKeys ? [retiredKeys] : [])];
 };
 /** The vault's summary for system_status, and its fallbacks in the last 24 hours (docs/vault.md). Never a value. */
 const vaultLines = () => {
@@ -3085,7 +3463,7 @@ const vaultLines = () => {
 function tokenReport(now = Date.now()): { lines: string[]; warnings: TokenWarning[] } {
   const usageOfKey = (key: string) => usage.usageOf(key);
   const titlesOn = (key: string) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => s.title);
-  const pools = vault.pools({ usageOf: (fp) => usageOfKey(`token:${fp}`), liveOn: (fp, except) => liveOnKey(`token:${fp}`, except), limits: () => poolLimits(cfg), now: () => now, reservedFor });
+  const pools = vault.pools({ usageOf: (fp) => usageOfKey(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), now: () => now, reservedFor });
   const lines: string[] = [];
   const warnings: TokenWarning[] = [];
   for (const [person, list] of [...pools].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -3125,6 +3503,9 @@ function tokenReport(now = Date.now()): { lines: string[]; warnings: TokenWarnin
   // CI the portal cannot read (w889): for everyone, as a CI wait is anybody's.
   const ci = ciReadBanner(ciRead.health);
   if (ci) warnings.push({ id: 'ci-read', kind: 'ci-read', text: ci });
+  // A machine's own gh login that GitHub refuses with 401 (w5932): for the owners, whose login it is.
+  const ghl = ghLoginBanner(ghLoginMachines());
+  if (ghl) warnings.push({ id: 'gh-login', kind: 'gh-login', owners: true, text: ghl });
   // A GitHub token that lacks a required repository or permission (w904), or GitHub rate limiting its account (w1186): for its person and the owners.
   for (const b of github.banners()) warnings.push({ id: b.id, kind: b.kind, ...(b.person ? { person: b.person } : {}), owners: true, text: b.text });
   return { lines, warnings };
@@ -3147,8 +3528,28 @@ function refreshTokenWarnings() {
 }
 setInterval(refreshTokenWarnings, 20_000).unref();
 setTimeout(refreshTokenWarnings, 8_000).unref();
-/** The dispatcher's pinned vault token, for its stop line (w1109): its meters' key, its name and whose pool it is in. */
+/** The credential key the dispatcher's process runs on (or last ran on), for its reserve on a pool (w5891). */
+function dispatcherAccount(): string | undefined {
+  const id = agents.orchestrators.dispatcherId;
+  return id ? store.sessions.get(id)?.account : undefined;
+}
+/** The enabled tokens of `person`'s own Claude pool as the gate reads them now (case-insensitive). */
+function poolTokensOf(person: string) {
+  return [...gatePoolsRaw()].find(([who]) => who.toLowerCase() === person.toLowerCase())?.[1] ?? [];
+}
+/**
+ * The dispatcher's vault token for its stop line (w1109): its meters' key, its name and whose pool it is in. Pinned: that
+ * token. On a pool (w5891): the token it runs on, only once no other token of that pool has room below the stop line,
+ * because before then it moves to one (w5921) and its workers need not stop: the stop fires only when the whole pool is out.
+ */
 function dispatcherToken(): { key: string; name: string; owner?: string } | undefined {
+  const pool = dispatcherPoolPerson(cfg);
+  if (pool !== undefined) {
+    const on = dispatcherAccount();
+    const mine = poolTokensOf(pool).find((t) => `token:${t.entry.fingerprint}` === on);
+    if (!on || !mine) return undefined;
+    return dispatcherRoomIn(pool, on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
+  }
   const pinned = pinnedDispatcherEntry(cfg);
   const got = pinned !== undefined ? vault.claudeByName(pinned) : undefined;
   return got ? { key: `token:${got.entry.fingerprint}`, name: `${got.entry.name} …${got.entry.last4}`, ...(got.entry.owner ? { owner: got.entry.owner } : {}) } : undefined;
@@ -3194,6 +3595,49 @@ const tokenLabel = (account: string) => {
 };
 const poolViews = () => [...gatePoolsRaw()].map(([person, list]) => [person, list.map((t) => ({ key: `token:${t.entry.fingerprint}`, label: `${t.entry.name} …${t.entry.last4}`, state: t.view.state, why: t.view.why, ...(t.view.capped ? { capped: true } : {}) }))] as const);
 agents.orchestratorTokenOut = (account, pool) => orchestratorOut(poolViews(), account, pool);
+/**
+ * w5921: a token of `pool` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not marked
+ * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
+ * #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing moved).
+ */
+function dispatcherRoomIn(pool: string, except?: string) {
+  return poolTokensOf(pool).find((t) => {
+    const k = `token:${t.entry.fingerprint}`;
+    return k !== except && !usage.outOf(k) && !['exhausted', 'retired', 'held'].includes(t.view.state) && !t.view.capped && !stopMeters(usage.usageOf(k), poolLimits(cfg)).length;
+  });
+}
+/** w5921: whether the dispatcher would start on a token now, as its config names it (a pin that is not out, or room in its pool). */
+function dispatcherHasRoom(): boolean {
+  const c = dispatcherAccountCfg();
+  if (c.pinned) return !!c.pinned.key && !usage.outOf(c.pinned.key) && !agents.tokenUnusable?.(c.pinned.key);
+  return !!dispatcherRoomIn(c.pool);
+}
+/** w5921: why the dispatcher's process on `account` restarts on another token, else undefined (dispatcherMove). */
+function dispatcherMoveWhy(account: string): { why: string; out: boolean } | undefined {
+  const c = dispatcherAccountCfg();
+  const room = !c.pinned && !!dispatcherRoomIn(c.pool, account);
+  return dispatcherMove(c, poolViews(), account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
+}
+agents.dispatcherAccountMove = dispatcherMoveWhy;
+agents.tokenLabel = tokenLabel;
+agents.dispatcherHeldWhy = () => (dispatcherHasRoom() ? undefined : dispatcherWaitWhy());
+agents.operatorAlert = (line) => agents.orchestrators.toPeople(identity.list().filter((u) => u.role === 'owner' || vault.hasClaudeFor(u.userId)), line, true);
+/** What claudeAccounts.dispatcher names now, as dispatcherMove reads it. */
+function dispatcherAccountCfg(): DispatcherAccount {
+  const pinned = pinnedDispatcherEntry(cfg);
+  if (pinned !== undefined) {
+    const got = vault.claudeByName(pinned);
+    return { pinned: { name: pinned, key: got ? `token:${got.entry.fingerprint}` : undefined, label: got ? `${got.entry.name} …${got.entry.last4}` : undefined }, pool: '', named: false };
+  }
+  const named = dispatcherPoolPerson(cfg);
+  return { pool: named ?? agents.poolOf(identity.systemPayer().userId), named: named !== undefined };
+}
+/** w5921: why the dispatcher waits when no token it may run on has room, with the first reset. */
+function dispatcherWaitWhy(): string {
+  const c = dispatcherAccountCfg();
+  const tokens = c.pinned ? [] : poolTokensOf(c.pool).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
+  return dispatcherWait(c, tokens, Date.now());
+}
 const tokenSwitch = new TokenSwitch({
   file: path.join(cfg.dataDir, 'token-switches.json'),
   label: tokenLabel,
@@ -3204,6 +3648,9 @@ const tokenSwitch = new TokenSwitch({
     // A standing agent's new run picks its token at its start, and waits for its pool when no token has room (w1126).
     if (s.kind === 'standing') return true;
     if (s.kind !== 'orchestrator') return limitsClearFor(s);
+    // w5921: the dispatcher's pool (its config's) has a token it would be better on.
+    // A config move into a pool with no room is no resume (it waits; the config change alerted, review of #1312).
+    if (agents.orchestrators.isDispatcher(s)) return !!s.account && !!dispatcherMoveWhy(s.account) && dispatcherHasRoom();
     const person = agents.orchestrators.ownerOf(s)?.userId;
     return !!person && !!s.account && !!orchestratorOut(poolViews(), s.account, agents.poolOf(person));
   },
@@ -3218,8 +3665,24 @@ const tokenSwitch = new TokenSwitch({
   hold: (s, ref, what) => agents.orchestrators.tokenStopBlocked(s.id, { ref, what }, { stamp: "stopped on its Claude token's usage limit (w1745)", told: "stopped on its Claude token's usage limit" }),
   note: (s, line) => agents.orchestrators.noteOnHeld(s.id, line),
   log: (line) => console.log(line),
+  // w5921: an orchestrator (the dispatcher) stuck on a used-up token tells the operators: the owners and everyone with a Claude
+  // pool (lothsahn's and Ben's orchestrators), never the stuck orchestrator itself.
+  alert: (s, line) => {
+    const own = agents.orchestrators.ownerOf(s)?.userId;
+    const to = identity.list().filter((u) => (u.role === 'owner' || vault.hasClaudeFor(u.userId)) && !(own && u.userId.toLowerCase() === own.toLowerCase()));
+    // Only orchestrators that exist: an alert starts none (a new one would spend a turn, maybe on the same used-up pool).
+    agents.orchestrators.toPeople(to, line, true);
+  },
+  dispatcherId: () => agents.orchestrators.dispatcherId,
+  outUntil: (account) => usage.outOf(account)?.until,
+  dispatcherWait: dispatcherWaitWhy,
 });
 agents.accountMoving = (info, why) => tokenSwitch.moving(info, why);
+// w5921: the ledger says why a request sits undecided when the dispatcher is rate-limited, and does not offer it again then.
+agents.orchestrators.dispatcherLimited = () => tokenSwitch.dispatcherLimited();
+// w5921: a config change, a vault change or a token that ran out moves an idle dispatcher (and a person's orchestrator whose
+// pool setting changed) at once; one mid-turn moves at the first check after its turn ends. Not in a dry run.
+if (!isDryRun) setInterval(() => agents.applyAccountConfig('the 30-second check'), 30_000).unref();
 if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.
@@ -3243,14 +3706,64 @@ const outsideWatchLines = () => {
   const w = watcher();
   const c = watchConfig();
   if (!w || !c) return [`Outside watchdog: off (${isDryRun ? 'a dry run' : cfg.outsideWatch?.enabled === false ? 'outsideWatch.enabled is false' : !c ? 'no publicUrl to watch' : 'no machine to watch from'})`];
+  if (w === providers.id) return [providerWatchLine(c.ntfyTopic)];
   return [
     `Outside watchdog: ${w} checks ${c.healthUrl} and pings ${c.host} every 60 s${machines.isOnline(w) ? '' : ` (${w} is offline now)`}; alerts go to ntfy topic "${c.ntfyTopic}" (subscribe in the ntfy app); Wake-on-LAN ${c.mac ? `to ${c.mac}${c.broadcast ? ` via ${c.broadcast}` : ''}` : 'not possible yet (MAC unknown)'}`,
   ];
+};
+/** The outside watchdog's line while FFBox watches (w5892): what FFBox last reported, never more than the topic shown. */
+const providerWatchLine = (topic: string) => {
+  const o = providers.outsideWatch;
+  const at = (iso?: string) => (iso ? `${iso.slice(11, 16)}Z` : '?');
+  const link = !providers.online ? ' (its connector is offline now)' : !providers.takesOutsideWatch ? " (its connector does not take outside_watch yet: update FFBox)" : '';
+  const seen = !o
+    ? 'no report from it yet'
+    : o.state === 'idle'
+      ? `idle (no topic or no URL), reported ${at(o.at)}`
+      : `last check ${o.state} at ${at(o.checkedAt)}${o.state === 'down' && o.failingSince ? ` (failing since ${at(o.failingSince)})` : ''}, ${o.checks} checks and ${o.alerts} alerts since FFBox's ffwatch started${o.announcedAt ? `, test alert sent ${o.announcedAt.slice(0, 16).replace('T', ' ')}Z` : ''}${o.lastAlert && !o.lastAlert.ok ? `; its last alert ("${o.lastAlert.title}") failed to reach ntfy` : ''}`;
+  return `Outside watchdog: FFBox checks ${o?.healthUrl ?? 'the portal'} every ${o?.intervalSecs ?? 60} s, alerting after ${o?.failures ?? 3} misses${link}; ${seen}; alerts go to ntfy topic "${topic}" (subscribe in the ntfy app); no ping or Wake-on-LAN (FFBox is not on the tailnet); the machines' copies are off (m5's retired, w5892)`;
 };
 usage.start();
 
 /** Backlog step 2: a restart leaves the agents machine daemons run alone (config machines.keepAgentsOnRestart). */
 const keepDaemonAgents = () => cfg.machines?.keepAgentsOnRestart === true;
+// w5887 (server/deployNotice.ts): a restart or deploy says so in every active orchestrator's chat before the portal goes
+// down, and the next server says it is back. A system line, not a message: no turn opens, so no drain waits for it.
+const deployNotice = new DeployNotice({
+  dataDir: cfg.dataDir,
+  orchestrators: () => {
+    const since = Date.now() - DEPLOY_NOTICE_LIMITS.activeMs;
+    return [...sessions.sessions.values()]
+      .map((h) => h.info)
+      .filter((i) => agents.orchestrators.isDispatcher(i) || (agents.orchestrators.isPersonal(i) && Date.parse(i.lastActivityAt) >= since))
+      .map((i) => i.id);
+  },
+  note: (id, text) => sessions.note(id, text),
+});
+/** What a restart request deploys: the prepared release fff-update built, and the pull requests it brings. */
+function deployWhat(req: RestartRequest): { from?: string; to?: string; prs?: BatchPr[] } {
+  if (!req.update) return {};
+  const from = appVersion().sha;
+  let prepared: { sha?: string; dir?: string } = {};
+  try {
+    prepared = JSON.parse(fs.readFileSync(path.join(cfg.dataDir, 'update.prepared.json'), 'utf8').replace(/^\uFEFF/, '')) as typeof prepared;
+  } catch {
+    // not a VM deploy, or not prepared yet
+  }
+  const to = prepared.sha ?? autoDeploy.state.requested?.sha;
+  // The automatic deploy's batch, or a recent one of the same commit (it may be done already: fffctl update put it out).
+  const asked = [autoDeploy.state.requested, ...autoDeploy.state.history].find((r) => r && to && sameCommit(r.sha, to) && r.prs.length);
+  if (asked) return { from, to, prs: asked.prs };
+  let prs: BatchPr[] | undefined;
+  if (prepared.dir && from && to) {
+    try {
+      prs = prsInRelease(prepared.dir, from, to);
+    } catch (e) {
+      console.log(`deploy notice: the pull requests in ${prepared.dir} could not be read: ${(e as Error).message.split('\n')[0]}`);
+    }
+  }
+  return { from, to, prs };
+}
 const drainer = new Drainer({
   dataDir: cfg.dataDir,
   // With keepAgentsOnRestart the daemons' agents are not asked to wrap up: the restart does not stop them.
@@ -3261,11 +3774,22 @@ const drainer = new Drainer({
   log: (line) => console.log(line),
   // The cut-over (w499, docs/portal-on-ffbox-host.md 7.3): restart.request's relocate sends the daemons to the new portal.
   relocate: (url) => machines.relocateAll(url),
+  cancelled: (why) => deployNotice.cancelled(why),
 });
 agents.requestRestart = (req) => {
   // An update survives a power cut or a crash during the drain: the next server retries it (below).
   if (!drainer.status) writePendingRestart(cfg.dataDir, req);
+  const before = drainer.requested;
   const note = drainer.request(req);
+  if (!before && drainer.requested && !isDryRun) {
+    let what: ReturnType<typeof deployWhat> = {};
+    try {
+      what = deployWhat(req);
+    } catch (e) {
+      console.log(`deploy notice: ${(e as Error).message}`);
+    }
+    deployNotice.started(req, what);
+  }
   broadcast({ type: 'host', host: { ...host, drain: drainer.status } });
   return note;
 };
@@ -3456,6 +3980,8 @@ setTimeout(() => {
     }
     const clean = takeResumeFile(cfg.dataDir);
     const pending = takePendingRestart(cfg.dataDir);
+    // w5887: the restart's done line, and its downtime as a sample for the next estimate.
+    deployNotice.booted({ running: appVersion().sha, resumeAt: clean?.at, update: clean?.update });
     if (clean) {
       agents.resumeAfterRestart(clean, cutOff, { head: appHead(), version: appVersion().version }, notes);
       return;
@@ -3474,6 +4000,7 @@ setTimeout(() => {
       writeResumeFile(cfg.dataDir, { ...f, reason: pending.reason, update: true });
       fs.writeFileSync(path.join(cfg.dataDir, 'update.request'), new Date().toISOString());
       store.flush();
+      flushSessionRevs();
       spend.flush();
       usage.flush();
       process.exit(0);

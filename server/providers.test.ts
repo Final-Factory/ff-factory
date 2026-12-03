@@ -1,11 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { ProviderManager, conversationQueryId, conversationView, describeLogs, describeQuery, describeRunFile, devRequestsFrom, ffboxLogsArgs, ffboxRunArgs } from './providers.ts';
+import { ProviderManager, type ProviderOutsideWatch, conversationQueryId, conversationView, describeLogs, describeQuery, describeRunFile, devRequestsFrom, ffboxLogsArgs, ffboxRunArgs } from './providers.ts';
 import { ffboxConversationHref, isFfboxConversationId } from '../shared/ffboxLinks.ts';
 import { devRequestsHealth } from '../shared/devRequestsHealth.ts';
 import { cpuPct, metricsLine, metricsStale, METRICS_STALE_MS } from '../shared/providerMetrics.ts';
@@ -17,6 +16,7 @@ import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { redactSecrets } from './secrets.ts';
 import { MockConnector, SAMPLE_CLASSES, SAMPLE_CONVERSATION_ANSWER, SAMPLE_CONVERSATIONS, SAMPLE_INTAKE } from '../e2e/mockConnector.ts';
 import type { Config } from './config.ts';
+import { tmpDir } from './testTmp.ts';
 
 const until = async (what: string, cond: () => boolean, ms = 5000) => {
   const end = Date.now() + ms;
@@ -27,7 +27,7 @@ const until = async (what: string, cond: () => boolean, ms = 5000) => {
 };
 
 async function setup(t: { after: (fn: () => Promise<void> | void) => void }, opts: { enabled?: boolean; dataDir?: string } = {}) {
-  const dataDir = opts.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-providers-'));
+  const dataDir = opts.dataDir ?? tmpDir('ffsb-providers-');
   const token = mintProviderToken();
   const cfg = { dataDir, providers: { ffbox: { enabled: opts.enabled ?? true, tokenSha256: tokenSha256(token) } } } as unknown as Config;
   const pm = new ProviderManager(cfg);
@@ -49,7 +49,8 @@ async function setup(t: { after: (fn: () => Promise<void> | void) => void }, opt
     for (const c of connectors) c.close();
     pm.close();
     server.close();
-    if (!opts.dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
+    // w6476: the folder goes when this file's process exits (tmpDir): the links' close events, after pm.close(), arm a save that
+    // would write providers/ffbox.json back into a folder removed here.
   });
   return { cfg, pm, url, token, connect, dataDir, remote };
 }
@@ -65,8 +66,7 @@ test('tokens: ffpv1_ plus 43 base64url characters, stored as SHA-256, redacted e
 });
 
 test('set_app_config: providers.ffbox.token is kept only as its hash, never echoed; enabled is a boolean', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'appcfg-prov-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('appcfg-prov-', t);
   const file = path.join(dir, 'config.json');
   fs.writeFileSync(file, JSON.stringify({ port: 8790 }, null, 2));
   const was = process.env.FFSB_SECRETS_DIR;
@@ -292,7 +292,7 @@ test('the first message must be a hello, within the hello timeout; a bad hello i
 
 test('no negotiation: any protocol or none is welcomed with the static accepts; protocol 1 or 2 echoed, else 2', async (t) => {
   const { connect, pm } = await setup(t);
-  const all = ['board_check', 'board_summary', 'request', 'accepted', 'refused', 'result', 'metrics', 'dev_request', 'dev_chunk', 'dev_message', 'dev_received', 'updater', 'report_chunk', 'report_end'];
+  const all = ['board_check', 'board_summary', 'request', 'accepted', 'refused', 'result', 'metrics', 'dev_request', 'dev_chunk', 'dev_message', 'dev_received', 'updater', 'report_chunk', 'report_end', 'outside_watch_status'];
   for (const [protocol, want] of [[1, 1], [2, 2], [3, 2], [null, 2]] as const) {
     const c = connect();
     const w = (await c.hello({ protocol, accepts: protocol === 1 ? undefined : ['board'] })) as unknown as Record<string, unknown>;
@@ -358,8 +358,7 @@ test('switched off while connected: closed with 4403 at once; a newer connection
 });
 
 test('state survives a restart, and the welcome gives back where each stream left off', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-providers-restart-'));
-  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const dataDir = tmpDir('ffsb-providers-restart-');
   {
     const { connect, pm } = await setup(t, { dataDir });
     const c = connect();
@@ -430,8 +429,7 @@ test('queries: asked live, and the answer is kept for later; the last query is i
 });
 
 test('queries: no answer in time, offline or refused: the last answer kept, labelled with its time', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-providers-q-'));
-  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const dataDir = tmpDir('ffsb-providers-q-');
   const { connect, pm, cfg } = await setup(t, { dataDir });
   const c = connect();
   await c.hello({ protocol: 2, accepts: ['query'], queries: ['config', 'status'] });
@@ -682,6 +680,65 @@ test('updater health: an updater with no pass for three intervals is stale, and 
   assert.equal(updaterHealth(running, Date.parse('2026-10-03T18:17:01Z'))!.state, 'stale', 'a pass hung for over 9 min: stale');
   const failingAndStale = updater({ ok: false, checkouts: [{ name: 'agents', status: 'diverged', ok: false }] });
   assert.equal(updaterHealth(failingAndStale, at + limit + 1)!.state, 'stale', 'a stalled updater says so first: its checkout news is old');
+});
+
+const WATCH_STATUS = {
+  type: 'outside_watch_status',
+  outside_watch: {
+    at: '2026-11-25T06:00:00Z',
+    interval_secs: 60,
+    failures: 3,
+    state: 'up',
+    checks: 4,
+    alerts: 1,
+    pings: false,
+    health_url: 'https://fff.example.ts.net/api/health',
+    topic_tag: '0123456789ab',
+    checked_at: '2026-11-25T06:00:00Z',
+    ok_at: '2026-11-25T06:00:00Z',
+    announced_at: '2026-11-25T05:57:00Z',
+    last_alert: { at: '2026-11-25T05:57:00Z', title: 'Outside watchdog on FFBox', ok: true },
+    some_future_field: 1,
+  },
+};
+
+test('outside watch (w5892): the topic goes to a connector that takes it, once per value per link, and on reconnect; its status is kept', async (t) => {
+  const { connect, pm } = await setup(t);
+  pm.setOutsideWatch('ffsb-topic-0123456789');
+  const old = connect();
+  await old.hello({ protocol: 2, accepts: ['board'] });
+  old.capacity();
+  await until('capacity', () => !!pm.summary().capacity);
+  assert.equal(old.received.some((m) => m.type === 'outside_watch'), false, 'a connector that does not list it is sent none');
+  assert.equal(pm.takesOutsideWatch, false);
+  old.close();
+  await until('offline', () => !pm.online);
+
+  const c = connect();
+  await c.hello({ protocol: 2, accepts: ['board', 'outside_watch'] });
+  assert.deepEqual(await c.next('outside_watch'), { type: 'outside_watch', topic: 'ffsb-topic-0123456789' }, 'sent on the new link');
+  assert.equal(pm.takesOutsideWatch, true);
+  pm.setOutsideWatch('ffsb-topic-0123456789');
+  pm.setOutsideWatch(null);
+  assert.deepEqual(await c.next('outside_watch'), { type: 'outside_watch', topic: null }, 'a change goes at once');
+  c.capacity();
+  await until('capacity again', () => !!pm.summary().capacity);
+  assert.equal(c.received.filter((m) => m.type === 'outside_watch').length, 0, 'the same value is not sent twice on one link');
+
+  assert.equal(pm.outsideWatch, undefined);
+  c.send(WATCH_STATUS);
+  await until('status', () => !!pm.outsideWatch);
+  const o = pm.outsideWatch!;
+  assert.equal(o.state, 'up');
+  assert.equal(o.healthUrl, 'https://fff.example.ts.net/api/health');
+  assert.equal(o.announcedAt, '2026-11-25T05:57:00Z');
+  assert.deepEqual(o.lastAlert, { at: '2026-11-25T05:57:00Z', title: 'Outside watchdog on FFBox', ok: true });
+  assert.equal('some_future_field' in o, false, 'an unknown field is dropped, not refused');
+  c.send({ ...WATCH_STATUS, outside_watch: { ...WATCH_STATUS.outside_watch, topic_tag: 'ffsb-topic-0123456789' } });
+  assert.equal((await c.next('error')).code, 'bad_message', 'a topic where its hash goes is refused');
+  c.send({ ...WATCH_STATUS, outside_watch: { ...WATCH_STATUS.outside_watch, state: 'sideways' } });
+  assert.equal((await c.next('error')).code, 'bad_message');
+  assert.equal((pm.outsideWatch as ProviderOutsideWatch | undefined)?.topicTag, '0123456789ab', 'and the last good one stays');
 });
 
 test('updater: pushed by the connector, kept and shown; ok -> failing -> ok on one link; bad values refused, unknown fields ignored', async (t) => {

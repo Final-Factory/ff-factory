@@ -13,6 +13,14 @@ export interface DurableOptions {
   spacingMs?: number;
   /** File mode for a new file (tokens: 0o600). Versions share it: they are hard links. */
   mode?: number;
+  /**
+   * w5957 (N5): write over the file itself, keeping its inode and security descriptor, for a file the worker fences give
+   * back (server/daemonReads.ts FENCE_FILE_WRITERS): a rename makes a new file, which a Landlock grant (by inode) does not
+   * cover and which on Windows takes its folder's No-Read-Up label. The previous version is first copied to `.1` and
+   * fsynced (a copy, not a hard link, which the write would change too), so a crash during the write leaves a torn file
+   * that readJsonDurable heals from `.1`: the old or the new content, as with the rename.
+   */
+  inPlace?: boolean;
 }
 
 /** A data file found damaged at load, and what was done about it. */
@@ -96,8 +104,10 @@ async function fsyncDirAsync(dir: string) {
  * `.2` up to a minute, `.3` one to eleven minutes: a failure that damaged every recent write still leaves an older one.
  * A version is replaced only by a newer good one, and a slot moves on only once it is old enough (its content's mtime).
  */
-function rotate(file: string, generations: number, spacingMs: number, tries: number) {
+function rotate(file: string, generations: number, spacingMs: number, tries: number, copy = false) {
   if (generations <= 0 || !fs.existsSync(file)) return;
+  // inPlace: a version that is still a hard link of the file (written before inPlace) would change with it; copy it apart.
+  if (copy) for (let k = 1; k <= generations; k++) unlink(file, generationPath(file, k));
   const now = Date.now();
   let top = 1;
   for (let k = 2; k <= generations; k++) {
@@ -112,16 +122,49 @@ function rotate(file: string, generations: number, spacingMs: number, tries: num
   const g1 = generationPath(file, 1);
   retrySync(() => fs.rmSync(g1, { force: true }), tries);
   try {
+    if (copy) throw new Error('inPlace: a copy');
     fs.linkSync(file, g1);
   } catch {
-    // no hard links on this file system: a copy, on disk before it counts
-    fs.copyFileSync(file, g1);
-    const fd = fs.openSync(g1, 'r+');
-    try {
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
+    // no hard links on this file system (or inPlace): a copy, on disk before it counts
+    copySynced(file, g1);
+  }
+}
+
+function copySynced(from: string, to: string) {
+  fs.copyFileSync(from, to);
+  const fd = fs.openSync(to, 'r+');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Replace `g` with a copy of itself when it is the same file as `file` (a hard link). */
+function unlink(file: string, g: string) {
+  const a = fs.statSync(file, { throwIfNoEntry: false, bigint: true });
+  const b = fs.statSync(g, { throwIfNoEntry: false, bigint: true });
+  if (!a || !b || a.ino !== b.ino || a.dev !== b.dev || a.ino === 0n) return;
+  copySynced(g, `${g}.tmp`);
+  fs.renameSync(`${g}.tmp`, g);
+}
+
+/** inPlace: the new bytes over the old, cut to their length, fsynced; the same file (inode, security descriptor) stays. */
+function writeOver(file: string, data: string | Buffer, mode: number) {
+  const b = typeof data === 'string' ? Buffer.from(data) : data;
+  let fd: number;
+  try {
+    fd = fs.openSync(file, 'r+');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    fd = fs.openSync(file, 'w', mode);
+  }
+  try {
+    fs.writeSync(fd, b, 0, b.length, 0);
+    fs.ftruncateSync(fd, b.length);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -146,6 +189,19 @@ function commit(file: string, tmp: string, o: DurableOptions, tries: number) {
 
 /** Write a file so that a crash at any moment leaves either the old or the new content, never a torn or zeroed file. */
 export function writeFileDurable(file: string, data: string | Buffer, o: DurableOptions = {}) {
+  if (o.inPlace) {
+    try {
+      rotate(file, o.generations ?? DEFAULT_GENERATIONS, o.spacingMs ?? DEFAULT_SPACING_MS, 5, true);
+      // w5968 review of #1324: .1's entry on disk before the live file starts to change.
+      fsyncDir(path.dirname(file));
+    } catch (e) {
+      // Still in place (w5968: a rename here would take the file's give-back away until the next start); only this write
+      // has no fresh previous version, so a crash inside it falls back to an older generation.
+      console.warn(`durable: could not keep the previous version of ${path.basename(file)} (${(e as Error).message}); written in place without it this time`);
+    }
+    writeOver(file, data, o.mode ?? 0o666);
+    return;
+  }
   const tmp = `${file}.tmp`;
   const fd = fs.openSync(tmp, 'w', o.mode ?? 0o666);
   try {
@@ -161,17 +217,57 @@ export function writeFileDurable(file: string, data: string | Buffer, o: Durable
 export const writeJsonDurable = (file: string, value: unknown, o: DurableOptions & { indent?: number } = {}) =>
   writeFileDurable(file, JSON.stringify(value, null, o.indent) + (o.indent ? '\n' : ''), o);
 
+/** How many UTF-16 units of a big text writeFileDurableAsync encodes at a time. */
+export const WRITE_PIECE_CHARS = 1 << 20;
+
+/** A text's pieces (stringifyPrettyPieces) gathered into writes of about `size` UTF-16 units; a bigger piece is cut (textPieces). */
+export function* joinedPieces(pieces: readonly string[], size = WRITE_PIECE_CHARS): Generator<string> {
+  let group: string[] = [];
+  let n = 0;
+  for (const p of pieces) {
+    if (p.length > size) {
+      if (group.length) yield group.join('');
+      group = [];
+      n = 0;
+      yield* textPieces(p, size);
+      continue;
+    }
+    group.push(p);
+    n += p.length;
+    if (n >= size) {
+      yield group.join('');
+      group = [];
+      n = 0;
+    }
+  }
+  if (group.length) yield group.join('');
+}
+
+/** The text in pieces of about `size` UTF-16 units, never splitting a surrogate pair (w6381). */
+export function* textPieces(text: string, size = WRITE_PIECE_CHARS): Generator<string> {
+  for (let i = 0; i < text.length; ) {
+    let end = Math.min(text.length, i + size);
+    const last = text.charCodeAt(end - 1);
+    // The pair goes whole into this piece or the next; a piece of one unit holds the whole pair.
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end += end - 1 > i ? -1 : 1;
+    yield text.slice(i, end);
+    i = end;
+  }
+}
+
 /**
  * The same, with the write and the fsync (the slow part) off the main thread. `stillWanted` is asked once the data is
  * on disk: false (a newer version was written meanwhile) drops this one. The rename runs on the main thread, so a
  * synchronous write in between cannot be overtaken by an older one; it is tried once, never slept on: a refused rename
  * throws, and the caller writes again later. Returns whether it was committed.
  */
-export async function writeFileDurableAsync(file: string, data: string | Buffer, o: DurableOptions & { stillWanted?: () => boolean } = {}): Promise<boolean> {
+export async function writeFileDurableAsync(file: string, data: string | Buffer | readonly string[], o: DurableOptions & { stillWanted?: () => boolean } = {}): Promise<boolean> {
   const tmp = `${file}.async.tmp`;
   const h = await fs.promises.open(tmp, 'w', o.mode ?? 0o666);
   try {
-    await h.writeFile(data);
+    // A big text goes in pieces (w6381): encoding all of it at once held the event loop 0.4 s (stall profile 2026-11-27
+    // 10:47Z: utf8Write under writeFileDurableAsync). Each piece is encoded and written whole before the next.
+    await h.writeFile(typeof data === 'string' ? (data.length > WRITE_PIECE_CHARS ? textPieces(data) : data) : Buffer.isBuffer(data) ? data : joinedPieces(data));
     await h.sync();
   } finally {
     await h.close();
@@ -246,7 +342,7 @@ const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date
  * Returns undefined when there is no file at all (a first start) or when nothing good is left (then it starts empty,
  * and the recovery says so).
  */
-export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number } = {}): T | undefined {
+export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number; inPlace?: boolean } = {}): T | undefined {
   const first = readCandidate(file, o.check);
   if (first.ok) return first.value as T;
   const candidates = [...Array.from({ length: o.generations ?? DEFAULT_GENERATIONS }, (_, i) => generationPath(file, i + 1)), ...(o.extra ?? [])];
@@ -266,7 +362,7 @@ export function readJsonDurable<T>(file: string, o: { check?: Check; generations
     rec.from = c;
     rec.fromTime = iso(mtimeOf(c));
     try {
-      writeFileDurable(file, r.text, { generations: 0, mode: o.mode });
+      writeFileDurable(file, r.text, { generations: 0, mode: o.mode, inPlace: o.inPlace });
     } catch (e) {
       console.error(`durable: restored ${path.basename(file)} from ${path.basename(c)} in memory, but could not write it back: ${(e as Error).message}`);
     }
@@ -340,6 +436,65 @@ export async function stringifyObjectSliced<T>(entries: [string, T][], value: (v
   return `{${out.join(',')}}`;
 }
 
+/** A plain object or array JSON.stringify writes member by member (no toJSON, not a Date, Map or boxed value). */
+const descends = (v: unknown): v is object => {
+  if (typeof v !== 'object' || v === null) return false;
+  if (Array.isArray(v)) return true;
+  const proto = Object.getPrototypeOf(v);
+  return (proto === Object.prototype || proto === null) && typeof (v as { toJSON?: unknown }).toJSON !== 'function';
+};
+
+/**
+ * `JSON.stringify(value, null, 2)`, byte for byte, in slices: the event loop runs every sliceMs (w6381). state.json's and
+ * work.json's one-go pretty serialize held the portal 0.5-1.7 s every few seconds after the 0966c33 restart (stall
+ * profiles 2026-11-27 10:42-10:52Z: Store.stateFile and Store.workFile's SnapshotFile). It walks plain objects and arrays
+ * `depth` levels down (the snapshot, then its lists) and writes each value there (a session, a request) in one go with
+ * JSON.stringify, indented where it sits (a JSON text has no raw newline inside a string, so the indent goes after each
+ * newline). It may yield only between two such values, so each is whole as it was at one moment; one changed meanwhile
+ * is written as it is then. The one difference: a toJSON below the top is called with key "" (Date's ignores it). Throws
+ * where JSON.stringify would (a cycle, a BigInt).
+ */
+export async function stringifyPrettySliced(value: unknown, sliceMs = STRINGIFY_SLICE_MS, depth = 2): Promise<string> {
+  return (await stringifyPrettyPieces(value, sliceMs, depth)).join('');
+}
+
+/**
+ * stringifyPrettySliced's text as the pieces it is made of, in order, never joined (w6381): writeFileDurableAsync writes them
+ * as they are, so a 70 MB work.json is never one string on the main thread (its join alone held the loop 70 ms in
+ * scripts/bench-loop-blocks.ts).
+ */
+export async function stringifyPrettyPieces(value: unknown, sliceMs = STRINGIFY_SLICE_MS, depth = 2): Promise<string[]> {
+  let start = performance.now();
+  const out: string[] = [];
+  const leaf = (v: unknown, pad: string): string | undefined => {
+    const j = JSON.stringify(v, null, 2);
+    return j === undefined || !pad || !j.includes('\n') ? j : j.replace(/\n/g, `\n${pad}`);
+  };
+  const walk = async (v: object, pad: string, level: number): Promise<void> => {
+    const inner = `${pad}  `;
+    const arr = Array.isArray(v);
+    const [open, close] = arr ? ['[', ']'] : ['{', '}'];
+    let n = 0;
+    for (const k of arr ? (v as unknown[]).keys() : Object.keys(v)) {
+      if (performance.now() - start >= sliceMs) {
+        await new Promise((r) => setImmediate(r));
+        start = performance.now();
+      }
+      const x = (v as Record<string | number, unknown>)[k];
+      const deeper = level + 1 < depth && descends(x);
+      const j = deeper ? '' : leaf(x, inner);
+      if (j === undefined && !arr) continue;
+      out.push(`${n++ ? ',' : open}\n${inner}${arr ? '' : `${JSON.stringify(k)}: `}`);
+      if (deeper) await walk(x as object, inner, level + 1);
+      else out.push(j ?? 'null');
+    }
+    out.push(n ? `\n${pad}${close}` : `${open}${close}`);
+  };
+  if (depth < 1 || !descends(value)) out.push(leaf(value, '') as string);
+  else await walk(value, '', 0);
+  return out;
+}
+
 /**
  * One JSON file saved in the background. Changes are coalesced: a write starts at most delayMs after the first change
  * (a steady stream of changes can no longer postpone it, as the old trailing debounce did) and at most once per
@@ -362,9 +517,9 @@ export class SnapshotFile {
   private readonly serialize: () => string;
   private readonly o: SnapshotOptions;
   /** The same text built in slices, for the background write (w3855); flushSync still uses serialize. */
-  private readonly serializeAsync?: () => Promise<string>;
+  private readonly serializeAsync?: () => Promise<string | readonly string[]>;
 
-  constructor(file: string, serialize: () => string, o: SnapshotOptions, serializeAsync?: () => Promise<string>) {
+  constructor(file: string, serialize: () => string, o: SnapshotOptions, serializeAsync?: () => Promise<string | readonly string[]>) {
     this.file = file;
     this.serialize = serialize;
     this.o = o;

@@ -16,11 +16,14 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ghEnvFor, readGhAppTokens, remotesOf } from './ghApp.ts';
-import { gitFenceSync, isGit } from '../server/safeGit.ts';
-import { awayLabelsOf, awayNote, failedNote, offlineLabels, settleJobs, type Leg } from './awayRunners.ts';
-import { noPrCi } from './ciPaths.ts';
+import { gitFenceSync, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
+import { slotWriteRefusal } from './ffuSlots.ts';
+import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
+import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
+import { pinnedClaude } from './baseline.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateLocalPlugin } from './evidenceGate.ts';
+import { isMainModule } from './isMain.ts';
 
 export interface Ran {
   code: number;
@@ -43,6 +46,8 @@ export interface PrDeps {
   updatePlugin?: () => string | undefined;
   /** The environment ff-pr runs in, named when gh cannot authenticate (w5430). None: nothing is named. */
   env?: NodeJS.ProcessEnv;
+  /** w6038: the folder ff-pr runs in; in an ffu slot its session does not hold (FF_SESSION_ID in env), push and merge refuse. None: no check. */
+  cwd?: string;
 }
 
 /** One workflow run on the PR's head, as `gh run list --json` answers it. */
@@ -52,6 +57,10 @@ export interface WorkflowRun {
   workflowName?: string;
   status: string;
   conclusion?: string;
+  /** w7771: its workflow file (.github/workflows/ci.yml), on a run read by id. */
+  path?: string;
+  /** w7771: found through the commit's check runs, not gh run list (unindexedHeadRuns). */
+  unindexed?: boolean;
 }
 
 export interface CiVerdict {
@@ -150,17 +159,57 @@ export const USAGE = `usage: ff-pr push [--base <branch>] [--title <t> --body-fi
 Exit: 0 done, 1 you must act (conflict, red, push not landed, Evidence check failed), 2 usage, 3 CI still running.
 `;
 
-const PR_FIELDS = 'number,url,headRefOid,mergeable,state,baseRefName,baseRefOid,headRefName,isCrossRepository';
+// w5836: gh 2.46.0 (Ubuntu's apt gh, on biscuit) has no baseRefOid among `gh pr view --json` fields and refuses the whole
+// call with `Unknown JSON field: "baseRefOid"`, so ff-pr said "no PR" for every PR there. The fields ff-pr cannot do
+// without come first; the rest are asked only of a gh that has them, and baseRefOid then comes from the REST API.
+const PR_NEEDED = ['number', 'url', 'headRefOid', 'mergeable', 'state', 'baseRefName'];
+const PR_FIELDS = [...PR_NEEDED, 'baseRefOid', 'headRefName', 'isCrossRepository'];
 
-function prView(d: PrDeps, pr?: string): Pr | undefined {
-  const r = d.run('gh', ['pr', 'view', ...(pr ? [pr] : []), '--json', PR_FIELDS]);
-  if (r.code !== 0) return undefined;
-  try {
-    return JSON.parse(r.out) as Pr;
-  } catch {
-    return undefined;
+/** The fields gh lists after `Unknown JSON field: "x"` / `Available fields:`, or undefined when it said something else. */
+export function ghAvailableFields(said: string): Set<string> | undefined {
+  const m = /Unknown JSON field[\s\S]*?Available fields:\s*([\s\S]*)$/i.exec(said);
+  if (!m) return undefined;
+  const names = m[1].split(/\s+/).filter((w) => /^[A-Za-z][A-Za-z0-9]*$/.test(w));
+  return names.length ? new Set(names) : undefined;
+}
+
+/** What gh said when it failed, short enough for one ff-pr line and never empty. */
+function ghSaid(r: Ran, what: string): string {
+  const s = (r.err || r.out).trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 4).join(' / ');
+  return s ? s.slice(0, 600) : `${what} exited ${r.code} and said nothing`;
+}
+
+/** The PR (of this branch, or number `pr`), or gh's own words for why it could not be read (w5836: never hidden). */
+function prView(d: Pick<PrDeps, 'run'>, pr?: string): { pr?: Pr; err?: string } {
+  let fields = PR_FIELDS;
+  for (;;) {
+    const r = d.run('gh', ['pr', 'view', ...(pr ? [pr] : []), '--json', fields.join(',')]);
+    if (r.code !== 0) {
+      const said = ghSaid(r, 'gh pr view');
+      const has = ghAvailableFields(`${r.err}\n${r.out}`);
+      const kept = has ? fields.filter((f) => has.has(f)) : fields;
+      if (has && kept.length < fields.length && PR_NEEDED.every((f) => kept.includes(f))) {
+        fields = kept;
+        continue;
+      }
+      return { err: said };
+    }
+    let got: Pr;
+    try {
+      got = JSON.parse(r.out) as Pr;
+    } catch {
+      return { err: `gh pr view answered no JSON: ${r.out.trim().slice(0, 200)}` };
+    }
+    if (!fields.includes('baseRefOid') && got.url && got.number) {
+      const b = d.run('gh', ['api', `repos/${repoOf(got.url)}/pulls/${got.number}`, '--jq', '.base.sha']);
+      if (b.code === 0 && /^[0-9a-f]{40}$/.test(b.out.trim())) got.baseRefOid = b.out.trim();
+    }
+    return { pr: got };
   }
 }
+
+/** gh pr view's "this branch has none", as opposed to gh failing (w5836). */
+const NO_PR_FOR_BRANCH = /no (?:open )?pull requests? found/i;
 
 function repoOf(url: string): string {
   return /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(url)?.[1] ?? '<owner/repo>';
@@ -175,7 +224,40 @@ function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string
   } catch {
     return 'gh run list answered no JSON';
   }
+  if (!runs.length && repo && !repo.startsWith('<')) runs = unindexedHeadRuns(d, repo, sha);
   if (repo) settleAwayRuns(d, repo, runs);
+  return runs;
+}
+
+/**
+ * w7771: a head's workflow runs when `gh run list --commit` found none. That list is GitHub's filtered run search, which
+ * can miss runs for hours (w6158, server/blockerWatch.ts orUnindexedRuns): measured 2026-12-02 on ff-factory#1870, head
+ * 5ad45658, its four runs (two pull_request, two workflow_dispatch started by hand, all green) were absent from
+ * `actions/runs?head_sha=` and `?branch=` while each read fine by id and the commit's check runs named them. So the commit's
+ * check runs give the run ids (details_url .../actions/runs/<id>/job/<job>), and each run is read by id: any event counts
+ * (pull_request, workflow_dispatch, push). Nothing readable: none, as before.
+ */
+export function unindexedHeadRuns(d: Pick<PrDeps, 'run'>, repo: string, sha: string): WorkflowRun[] {
+  // every page (a head with more than 100 check runs keeps its later runs), one details_url per line
+  const c = d.run('gh', ['api', `repos/${repo}/commits/${sha}/check-runs?per_page=100`, '--paginate', '--jq', '.check_runs[] | (.details_url // .html_url // "")']);
+  if (c.code !== 0) return [];
+  const ids = new Set<number>();
+  for (const line of c.out.split('\n')) {
+    const m = /\/actions\/runs\/(\d+)/.exec(line);
+    if (m) ids.add(Number(m[1]));
+  }
+  const runs: WorkflowRun[] = [];
+  for (const id of ids) {
+    const r = d.run('gh', ['api', `repos/${repo}/actions/runs/${id}`]);
+    if (r.code !== 0) continue;
+    try {
+      const w = JSON.parse(r.out) as { id?: number; name?: string; path?: string; status?: string; conclusion?: string | null; head_sha?: string };
+      if (w.head_sha && w.head_sha.toLowerCase() !== sha.toLowerCase()) continue;
+      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined, path: w.path, unindexed: true });
+    } catch {
+      /* unreadable: skipped */
+    }
+  }
   return runs;
 }
 
@@ -187,13 +269,28 @@ function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string
 export function settleAwayRuns(d: Pick<PrDeps, 'run'>, repo: string, runs: WorkflowRun[]): number {
   const labels = awayLabelsOf(repo);
   if (!labels.length || runs.every((w) => w.status === 'completed')) return 0;
-  const rr = d.run('gh', ['api', `repos/${repo}/actions/runners?per_page=100`]);
-  let away: string[] = [];
-  try {
-    if (rr.code === 0) away = offlineLabels(JSON.parse(rr.out) as Parameters<typeof offlineLabels>[0], labels);
-  } catch {
-    away = [];
-  }
+  // w6828: the repository's runner list and the organization's, merged (w6824 moved the machines' ffu runners to an
+  // organization runner group); either refused, the other stands alone. ff-pr has no link to FF Factory's machines, so a
+  // label no listed runner carries is not away here (the portal's CI wait asks the machine link for it).
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
+  const list = (path: string): { runners?: GhRunner[] } | undefined => {
+    const runners: GhRunner[] = [];
+    for (let page: number | undefined = 1; page !== undefined; ) {
+      const rr = d.run('gh', ['api', `${path}?per_page=100${page > 1 ? `&page=${page}` : ''}`]);
+      if (rr.code !== 0) return undefined;
+      let body: { runners?: GhRunner[]; total_count?: number };
+      try {
+        body = JSON.parse(rr.out) as typeof body;
+      } catch {
+        return undefined;
+      }
+      runners.push(...(body.runners ?? []));
+      page = nextRunnerPage(page, body, runners.length);
+    }
+    return { runners };
+  };
+  const paths = runnerListPaths(repo);
+  const away = awayLabels(mergeRunners(list(paths.repo), list(paths.org)), labels);
   let legs = 0;
   for (const w of runs) {
     if (w.status === 'completed') continue;
@@ -230,13 +327,20 @@ function ciLine(v: CiVerdict): string {
  * at the PR's base, leave out every file it changes (ffu's ci.yml ignores docs/**). Anything it cannot read says no.
  */
 export function prSkipsCi(d: Pick<PrDeps, 'run'>, pr: Pr): { skips: boolean; why: string } {
+  const w = prWorkflows(d, pr);
+  if (typeof w === 'string') return { skips: false, why: w };
+  return noPrCi(w.names, w.load, w.files);
+}
+
+/** The PR's changed files and its base's workflow files (names, and a loader of each one's text), or why they could not be read. */
+function prWorkflows(d: Pick<PrDeps, 'run'>, pr: Pr): { files: string[]; names: string[]; load: (name: string) => string | undefined } | string {
   const repo = repoOf(pr.url);
   const ref = pr.baseRefOid || pr.baseRefName;
   const f = d.run('gh', ['api', `repos/${repo}/pulls/${pr.number}/files`, '--paginate', '--jq', '.[] | .filename, (.previous_filename // empty)']);
-  if (f.code !== 0) return { skips: false, why: `its changed files could not be read: ${(f.err || f.out).trim().split('\n').pop()}` };
+  if (f.code !== 0) return `its changed files could not be read: ${(f.err || f.out).trim().split('\n').pop()}`;
   const files = [...new Set(f.out.split('\n').map((l) => l.trim()).filter(Boolean))];
   const l = d.run('gh', ['api', `repos/${repo}/contents/.github/workflows?ref=${ref}`, '--jq', '.[] | select(.type == "file") | .name']);
-  if (l.code !== 0) return { skips: false, why: `the base's workflows could not be listed: ${(l.err || l.out).trim().split('\n').pop()}` };
+  if (l.code !== 0) return `the base's workflows could not be listed: ${(l.err || l.out).trim().split('\n').pop()}`;
   const names = l.out
     .split('\n')
     .map((n) => n.trim())
@@ -245,7 +349,51 @@ export function prSkipsCi(d: Pick<PrDeps, 'run'>, pr: Pr): { skips: boolean; why
     const r = d.run('gh', ['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/.github/workflows/${name}?ref=${ref}`]);
     return r.code === 0 ? r.out : undefined;
   };
-  return noPrCi(names, load, files);
+  return { files, names, load };
+}
+
+/**
+ * w7771: when the head's runs were found only through its check runs (unindexedHeadRuns: GitHub's run search missed them, as
+ * it does while pull_request events are dropped and CI is started by hand), each base workflow whose pull_request trigger
+ * matches the PR's files must have one of them, or the head is not green yet: a hand start may have left out a path-filtered
+ * workflow (vm-scripts.yml) that the pull request would have run (w7760's caution). Each one missing, or a list that cannot be
+ * read, is named as still to run, with the command that starts it.
+ */
+export function workflowsWithoutRun(d: Pick<PrDeps, 'run'>, pr: Pr, runs: WorkflowRun[]): string[] {
+  const w = prWorkflows(d, pr);
+  if (typeof w === 'string') return [`the pull request's workflows (${w})`];
+  // GitHub runs the merge commit's workflow files: the head's copy of one the PR adds or changes, the base's copy of every
+  // other (a head behind its base has stale copies); one the PR deletes or renames away is not run
+  const repo = repoOf(pr.url);
+  const h = d.run('gh', ['api', `repos/${repo}/contents/.github/workflows?ref=${pr.headRefOid}`, '--jq', '.[] | select(.type == "file") | .name']);
+  if (h.code !== 0) return [`the pull request's workflows (the head's workflows could not be listed: ${(h.err || h.out).trim().split('\n').pop()})`];
+  const headNames = h.out
+    .split('\n')
+    .map((n) => n.trim())
+    .filter((n) => /\.ya?ml$/.test(n));
+  const loadHead = (name: string) => {
+    const r = d.run('gh', ['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/.github/workflows/${name}?ref=${pr.headRefOid}`]);
+    return r.code === 0 ? r.out : undefined;
+  };
+  const isTouched = (n: string) => w.files.includes(`.github/workflows/${n}`);
+  const names = [...new Set([...headNames.filter(isTouched), ...w.names.filter((n) => !isTouched(n))])];
+  const ran = new Set(runs.map((r) => (r.path ?? '').replace(/^\.github\/workflows\//, '')).filter(Boolean));
+  const out: string[] = [];
+  for (const name of names) {
+    if (ran.has(name)) continue;
+    const yaml = isTouched(name) ? loadHead(name) : w.load(name);
+    if (yaml === undefined) {
+      out.push(`${name} (could not be read)`);
+      continue;
+    }
+    // over MAX_FILES GitHub reads no path filter (a filtered workflow runs too), while its branch filter still holds
+    if (workflowTrigger(yaml, w.files, pr.baseRefName, w.files.length <= MAX_FILES).kind !== 'runs') continue;
+    // workflow_dispatch starts only a workflow on the default branch: one the PR adds runs only on a pull_request event
+    if (!w.names.includes(name))
+      out.push(`${name} (no run on this head, and the pull request would run it; it is new in this pull request, so gh workflow run cannot start it until it is on the default branch: only a pull_request event runs it, else merge by hand)`);
+    else out.push(`${name} (no run on this head, and the pull request would run it: gh workflow run ${name} --ref ${pr.headRefName ?? '<branch>'})`);
+  }
+  return out;
 }
 
 function noCiLine(pr: Pr, why: string): string {
@@ -306,7 +454,13 @@ export function push(d: PrDeps, o: Opts): number {
     d.write(`ff-pr: you are on ${branch}, which takes changes only through a pull request: commit on your own branch\n`);
     return 1;
   }
-  let pr = prView(d);
+  const first = prView(d);
+  // w5836: gh failing is not "this branch has no PR": say gh's words before anything is pushed.
+  if (first.err && !NO_PR_FOR_BRANCH.test(first.err)) {
+    d.write(`ff-pr: gh pr view failed, so nothing is pushed: ${first.err}\n`);
+    return 1;
+  }
+  let pr = first.pr;
   const base = o.base ?? pr?.baseRefName ?? defaultBase(d);
   if (base === branch) {
     d.write(`ff-pr: the base (${base}) is the branch itself\n`);
@@ -358,13 +512,14 @@ export function push(d: PrDeps, o: Opts): number {
   }
   // w907: the push must show as the PR's head, and the PR must not conflict, before a CI wait means anything. GitHub
   // takes a few seconds to move the head and work out mergeable (UNKNOWN until then).
+  let viewErr: string | undefined;
   for (let i = 0; i < 12; i++) {
-    pr = prView(d);
+    ({ pr, err: viewErr } = prView(d));
     if (pr && pr.headRefOid === sha && pr.mergeable !== 'UNKNOWN') break;
     d.sleep(5_000);
   }
   if (!pr) {
-    d.write('ff-pr: pushed, but gh pr view finds no PR for this branch\n');
+    d.write(`ff-pr: pushed, but gh pr view finds no PR for this branch: ${viewErr ?? 'no answer'}\n`);
     return 1;
   }
   if (pr.headRefOid !== sha) {
@@ -423,9 +578,9 @@ function evidenceWarning(d: PrDeps, pr: Pr): void {
 }
 
 function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict } | number {
-  const pr = prView(d, o.pr);
+  const { pr, err } = prView(d, o.pr);
   if (!pr) {
-    d.write(`ff-pr: no PR ${o.pr ? o.pr : 'for this branch'} (gh pr view failed)\n`);
+    d.write(`ff-pr: no PR ${o.pr ? o.pr : 'for this branch'}: gh pr view failed: ${err ?? 'no answer'}\n`);
     return 1;
   }
   const runs = headRuns(d, pr.headRefOid, repoOf(pr.url));
@@ -433,7 +588,12 @@ function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict } | number {
     d.write(`ff-pr: ${pr.url}: could not read its CI: ${runs}\n`);
     return 1;
   }
-  return { pr, v: ciVerdict(runs) };
+  const v = ciVerdict(runs);
+  if (pr.state === 'OPEN' && runs.some((r) => r.unindexed)) {
+    const missing = workflowsWithoutRun(d, pr, runs);
+    if (missing.length) return { pr, v: { ...v, state: v.state === 'red' ? 'red' : 'pending', pending: [...v.pending, ...missing] } };
+  }
+  return { pr, v };
 }
 
 export function status(d: PrDeps, o: Opts): number {
@@ -522,7 +682,7 @@ export function merge(d: PrDeps, o: Opts): number {
     d.write(`ff-pr: gh pr merge refused:\n${(m.err || m.out).trim()}\n`);
     return 1;
   }
-  const after = prView(d, String(pr.number));
+  const after = prView(d, String(pr.number)).pr;
   d.write(`ff-pr: ${pr.url} ${after?.state === 'MERGED' ? 'merged' : `merge asked (state ${after?.state ?? 'unknown'})`} at head ${pr.headRefOid.slice(0, 10)}\n`);
   return 0;
 }
@@ -556,6 +716,12 @@ export function prMain(argv: string[], d: PrDeps): number {
     d.write(`ff-pr: ${a}\n${USAGE}`);
     return 2;
   }
+  // w6038: ff-pr's own git runs FF Factory's hooks, not the ffu slot's, so it checks the slot's holder and branch itself.
+  const slot = a.cmd !== 'status' && d.cwd ? slotWriteRefusal(d.cwd, d.env?.FF_SESSION_ID, `ff-pr ${a.cmd}`) : undefined;
+  if (slot) {
+    d.write(`${slot}\n`);
+    return 1;
+  }
   const auth = ghAuthProblem(d);
   if (auth) {
     d.write(auth);
@@ -570,16 +736,26 @@ export const realPrDeps: PrDeps = {
     // gh shim (a .cmd), so ff-pr asks machine/ghApp.ts directly; elsewhere the shim would do the same.
     const env = cmd === 'gh' && process.env.FF_GH_APP_NAMES ? (ghEnvFor(args, process.env, readGhAppTokens(process.env.FF_GH_APP_SESSION_FILE), remotesOf(process.cwd()), Date.now()) as NodeJS.ProcessEnv) : undefined;
     // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-    const f = isGit(cmd) ? gitFenceSync(args, { env }) : { args, env };
+    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? gitFenceSync(args, { env }) : { args, env };
+    if (f.refused !== undefined) return { code: REFUSED_EXIT, out: '', err: refusedStderr(f.refused) };
     const r = spawnSync(cmd, f.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
     return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
   },
   write: (s) => void process.stdout.write(s),
   sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   evidenceScript: () => findLocalPrEvidence(),
-  updatePlugin: () => updateLocalPlugin(),
+  updatePlugin: () => updateLocalPlugin(process.env, process.platform, pluginClaude(process.env)),
   env: process.env,
+  cwd: process.cwd(),
 };
+
+/**
+ * w7004 step 7: the claude ff-pr's plugin update runs: the one the daemon's agents run (FF_AGENT_CLAUDE, which the daemon sets
+ * from its own choice, so daemon.json pinnedClaude 'off' reaches here), else the pinned one, else undefined (the PATH's).
+ */
+export function pluginClaude(env: NodeJS.ProcessEnv, pinned: () => string | undefined = () => pinnedClaude()): string | undefined {
+  return env.FF_AGENT_CLAUDE || pinned();
+}
 
 /** Write the ff-pr shims (sh for Git Bash and macOS/Linux, .cmd for PowerShell) into the agents' bin folder. */
 export function installPrShim(bin: string, node = process.execPath, nodeArgs = process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script = import.meta.filename): void {
@@ -594,7 +770,7 @@ export function installPrShim(bin: string, node = process.execPath, nodeArgs = p
 }
 
 // Run when started directly (the ff-pr shim).
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
+if (isMainModule(import.meta.filename)) {
   try {
     process.exit(prMain(process.argv.slice(2), realPrDeps));
   } catch (e) {

@@ -23,11 +23,22 @@ export function withFileLock<T>(file: string, fn: () => T): T {
   const lock = `${file}.lock`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let fd: number | undefined;
+  let refused: unknown;
   for (let i = 0; i < 50 && fd === undefined; i++) {
     try {
       fd = fs.openSync(lock, 'wx', 0o600);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      const code = (e as NodeJS.ErrnoException).code;
+      // w6885: Windows can refuse the create for a moment (EPERM): w6869's run7 on a loaded BEAST got it on the first create in
+      // a fresh folder, with no holder of ours (what refused it is not known; durable.ts treats such refusals of renames and
+      // reads as passing). Tried again like a held lock; the refusal itself is thrown once the tries run out.
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+        refused = e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+        continue;
+      }
+      refused = undefined;
+      if (code !== 'EEXIST') throw e;
       try {
         if (Date.now() - fs.statSync(lock).mtimeMs > 10_000) fs.rmSync(lock, { force: true });
       } catch {
@@ -36,6 +47,7 @@ export function withFileLock<T>(file: string, fn: () => T): T {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
     }
   }
+  if (fd === undefined && refused) throw refused;
   if (fd === undefined) throw new Error(`${path.basename(file)} is locked by another writer (${lock})`);
   try {
     return fn();

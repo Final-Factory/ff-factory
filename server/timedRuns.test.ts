@@ -10,7 +10,8 @@ import { AttachmentStore, machineAttachment, machineUploadHttp } from './attachm
 import { agentCap, poolSettingsOf } from './machines.ts';
 import { TimedRuns, variantProblem } from './timedRuns.ts';
 import { GROUP_MAX_BYTES, legArgs, legOrder, legTimeoutS, perfSummaryOf, PIECE_MAX_BYTES, planPieces, runBoundMinutes, runTurns, SMALL_FILE_BYTES, timedArgsProblem, timedSettingsOf, TIMED_DEFAULTS, TURN_PLAN_MS, type TimedRunOrder, type TimedSettings } from '../shared/timedRun.ts';
-import { foreignTicket, releaseTicket, takeTicket, TimedRunner, writeTarGz } from '../machine/timedRunner.ts';
+import { foreignTicket, releaseLeases, releaseTicket, takeTicket, TimedRunner, writeTarGz } from '../machine/timedRunner.ts';
+import { TIMED_SLOTS } from '../shared/timedRun.ts';
 import { readBenchLock } from '../machine/benchLock.ts';
 import { insideRoots, scanBuild, timedRunFromMachine } from '../machine/timedRunPack.ts';
 import type { Machine } from '../shared/types.ts';
@@ -101,6 +102,13 @@ test('the legs are probe_ab_win.sh\'s: its arguments, and the order flipped on e
   assert.equal(at('-ffAutomationAutoQuit'), 'true');
   assert.equal(at('-logFile'), 'V:/out/player.log');
   assert.equal(a[a.length - 1], '-ffX');
+  // w6744: vsync and the frame cap off, as probe_ab_win.sh's legs (a 60 Hz screen otherwise reads 16.7 ms on every arm),
+  // before the variant's args so its own -ffFeelVsync wins; the variant may still ask for it.
+  assert.ok(a.includes('-ffFeelProbe'));
+  assert.equal(at('-ffFeelVsync'), '0');
+  assert.equal(at('-ffFeelFps'), '-1');
+  assert.ok(a.indexOf('-ffFeelVsync') < a.indexOf('-ffX'));
+  assert.equal(timedArgsProblem(['-ffFeelVsync', '1']), undefined);
   assert.deepEqual(legArgs(TIMED_DEFAULTS, { name: 'igpu', args: ['-force-device-index', '1'] }, 1, 's', 'l').slice(-2), ['-force-device-index', '1']);
   assert.deepEqual(
     legOrder(['base', 'fix'], 2).map((l) => `${l.variant}${l.round}`),
@@ -219,6 +227,7 @@ test('end to end: two builds made on one computer are timed on a play-only one u
     },
     deliver: async (session, text, files) => void delivered.push({ session, text, files }),
   });
+  const marks: { folders: string[]; ended: boolean }[] = [];
   const deskDeps: ConstructorParameters<typeof TimedRunner>[0] = {
     root: deskRoot,
     portalUrl,
@@ -226,6 +235,12 @@ test('end to end: two builds made on one computer are timed on a play-only one u
     send: (m) => setImmediate(() => tr.onReport('desk', m)),
     log: () => {},
     personBusy: () => undefined,
+    // w6314 (review w6316 finding 2): its layouts in players/<slot> are marked as the daemon's writes, and each mark ends.
+    daemonWrites: (folders) => {
+      const m = { folders, ended: false };
+      marks.push(m);
+      return () => void (m.ended = true);
+    },
     savesDir: path.join(d, 'saves'),
     pollMs: 5,
     spawnPlayer: (_exe, args, cwd) => spawn(process.execPath, [fake, ...args], { cwd, stdio: 'ignore', env: { ...process.env, FAKE_LOCK: path.join(deskRoot, 'daemon', 'bench.lock') } }),
@@ -256,10 +271,14 @@ test('end to end: two builds made on one computer are timed on a play-only one u
     return tr.go('sess-1', a);
   };
   const call = (builds: unknown[]) => timedRunFromMachine({ portalUrl, token: 'tok-beast', roots: [sandbox], cwd: sandbox, tempDir: path.join(d, 'beast', 'tmp'), args: { builds, save: 'bench.zip', rounds: 2, sample_s: 5, settle_s: 5 }, rpc });
+  // w6852: each run's result waited for up to 4 minutes, not 60 s. It is the delivery the test then checks, so a longer wait
+  // changes no assertion and a passing run takes no longer (about 4 s for all three runs here); in the full suite on a loaded
+  // BEAST, 4 node players a run and a 35-50 s stall took one run past 60 s (w6834 run 5), and passing runs took up to 110 s.
+  // A leg's own bound (legTimeoutS, about 270 s at these settings) is what would end a hung player, not this wait.
   const done = (n: number) =>
     new Promise<void>((resolve, reject) => {
-      const until = Date.now() + 60_000;
-      const look = () => (delivered.length >= n ? resolve() : Date.now() > until ? reject(new Error('no result in 60 s')) : setTimeout(look, 50));
+      const until = Date.now() + 240_000;
+      const look = () => (delivered.length >= n ? resolve() : Date.now() > until ? reject(new Error('no result in 4 minutes')) : setTimeout(look, 50));
       look();
     });
 
@@ -328,6 +347,8 @@ test('end to end: two builds made on one computer are timed on a play-only one u
   assert.match(tar3, /turn 4: holds the exclusive bench ticket t\d{8}: 1 legs left/);
   assert.equal([...tar3.matchAll(/lock: timed run tr_[0-9a-f]{10}: /g)].length >= 4, true, 'every leg still played under a ticket');
   assert.equal(readBenchLock(deskRoot), undefined, 'the last turn gave its ticket back');
+  assert.ok(marks.some((m) => m.folders.includes(path.join(deskRoot, 'players', TIMED_SLOTS[0]))), JSON.stringify(marks));
+  assert.ok(marks.every((m) => m.ended && m.folders.every((f) => f.startsWith(path.join(deskRoot, 'players')))), JSON.stringify(marks));
 
   // A build outside the worker's folders is refused before anything is read.
   await assert.rejects(call([{ name: 'x', path: path.join(d, 'desk') }]), /outside your sandbox/);
@@ -367,4 +388,53 @@ test("w3398: every leg the settings allow fits in one planned turn, which ends b
   assert.ok(runBoundMinutes(w3252, 2) > 30, 'its bound is longer than one turn: the run takes more than one');
   assert.equal(runTurns(max, 4), 80, 'the longest leg plays one per turn');
   assert.equal(runTurns(timedSettingsOf({ rounds: 1, sample_s: 5, settle_s: 5 }) as TimedSettings, 2), 1, 'a short run: one turn');
+});
+
+test("w5973: a leg past its bound is 'timeout' even when the player's exit comes before the tree's stop answers", async () => {
+  const { EventEmitter } = await import('node:events');
+  const { legExit } = await import('../machine/timedRunner.ts');
+  type Fake = InstanceType<typeof EventEmitter> & { exitCode: null; signalCode: null };
+  const fake = () => Object.assign(new EventEmitter(), { exitCode: null, signalCode: null }) as Fake;
+  // The stop makes the player exit at once, and answers only later (Windows' taskkill, measured on lothdesktop by w5998).
+  const c1 = fake();
+  let answered = false;
+  const got = legExit(c1 as never, 10, async (c) => {
+    (c as unknown as Fake).emit('exit', 1);
+    await new Promise((r) => setTimeout(r, 30));
+    answered = true;
+  });
+  assert.equal(await got, 'timeout');
+  assert.equal(answered, true, 'the leg ends once the stop answered');
+  // An error after the bound is a timeout too.
+  const c2 = fake();
+  assert.equal(await legExit(c2 as never, 10, async (c) => void (c as unknown as Fake).emit('error', new Error('gone'))), 'timeout');
+  // A failed stop still ends the leg.
+  assert.equal(await legExit(fake() as never, 10, async () => { throw new Error('access denied'); }), 'timeout');
+  // Within the bound: its own exit code and error, and no stop.
+  const c3 = fake();
+  const own = legExit(c3 as never, 60_000, async () => assert.fail('stopped'));
+  c3.emit('exit', 0);
+  assert.equal(await own, 0);
+  const c4 = fake();
+  const err = legExit(c4 as never, 60_000, async () => assert.fail('stopped'));
+  c4.emit('error', new Error('ENOENT'));
+  assert.equal(await err, 'error: ENOENT');
+});
+
+// w6322 finding A: the lease release's daemon-write mark ends even when an rm throws.
+test('releaseLeases ends its daemon-write mark when removing a lease throws', () => {
+  const marks: { folders: string[]; ended: boolean }[] = [];
+  const daemonWrites = (folders: string[]) => {
+    const m = { folders, ended: false };
+    marks.push(m);
+    return () => void (m.ended = true);
+  };
+  assert.throws(() => releaseLeases(['a.lease', 'b.lease'], ['slotA', 'slotB'], daemonWrites, () => {
+    throw new Error('EBUSY');
+  }), /EBUSY/);
+  assert.deepEqual(marks, [{ folders: ['slotA', 'slotB'], ended: true }]);
+  const gone: string[] = [];
+  releaseLeases(['c.lease'], ['slotC'], daemonWrites, (f) => gone.push(f));
+  assert.deepEqual(gone, ['c.lease']);
+  assert.equal(marks[1].ended, true);
 });
