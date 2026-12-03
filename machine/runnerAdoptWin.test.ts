@@ -73,6 +73,30 @@ const NO_REPLACE_BLOCK = [
   'Write-Output "OK: task $task"',
 ].join('\r\n');
 
+/**
+ * The step install-ffu-runner.ps1 (ffu 525cda6c, lines 223-239) runs on its task after creating it, word for word but for
+ * the first lines (its $priority and $logonTask as the adopt profile sets them) and its comments: the task the daemon's
+ * clean-up reads is the one after this step (w7876).
+ */
+const SETTINGS_BLOCK = [
+  'param([string]$task)',
+  "$ErrorActionPreference = 'Stop'",
+  '$priority = 4',
+  '$logonTask = $true',
+  '$t = Get-ScheduledTask -TaskName $task',
+  '$t.Settings.Priority = [int]$priority',
+  "$t.Settings.ExecutionTimeLimit = 'PT0S'",
+  'if ($logonTask) {',
+  '  $atLogon = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)',
+  "  $atLogon.Delay = 'PT2M'",
+  '  $t.Triggers = @($atLogon)',
+  '  $t.Settings.DisallowStartIfOnBatteries = $false',
+  '  $t.Settings.StopIfGoingOnBatteries = $false',
+  '}',
+  'Set-ScheduledTask -InputObject $t | Out-Null',
+  'Write-Output "OK: settings $task"',
+].join('\r\n');
+
 test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of that name and stops; without one it makes the task (w7772)', { skip }, async (t) => {
   const root = tmpDir('adopt-noreplace-', t);
   const dir = path.join(root, 'ffu-runners', 'ffu-wintest');
@@ -124,6 +148,16 @@ test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of t
   assert.equal(made.code, 0, `${made.stdout}\n${made.stderr}`);
   assert.match(made.stdout, /^OK: task /m);
   assert.ok(namesFolder(await xml(), dir), (await xml()).slice(0, 2000));
+  // and after the installer's settings step, the task as the clean-up reads it (w7876)
+  const settings = path.join(root, 'settings.ps1');
+  fs.writeFileSync(settings, SETTINGS_BLOCK);
+  const set = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', settings, name], { timeoutMs: 60_000 });
+  assert.equal(set.code, 0, `${set.stdout}\n${set.stderr}`);
+  const after = await xml();
+  console.log(`task after the settings step: ${after.replace(/\s+/g, ' ').slice(0, 1500)}`);
+  assert.match(after, /<LogonTrigger>/);
+  assert.match(after, /<Priority>4<\/Priority>/);
+  assert.ok(namesFolder(after, dir), after.slice(0, 2000));
   // a hand install (no switch) still replaces a task of that name
   execFileSync(schtasks, ['/create', '/f', '/tn', name, '/sc', 'once', '/st', '23:59', '/tr', 'cmd.exe /c echo person-made'], { stdio: 'pipe' });
   const hand = await block({});

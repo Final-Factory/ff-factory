@@ -253,6 +253,10 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck' | 
   taskThere?: boolean;
   /** schtasks' listing: its exit code and output, instead of the usual list. */
   taskList?: { code: number; out: string };
+  /** schtasks /delete answers this exit code instead of 0 (w7876). */
+  deleteCode?: number;
+  /** After a failed /delete, the next listing: 'none' (no rows, which is no answer), 'gone', or the task still there (default). */
+  listAfterDelete?: 'none' | 'gone';
   /** More listener folders for the census (listeningIn's are in it too); 'throw' when the processes cannot be read. */
   roots?: string[] | 'throw';
   /** listening() throws from this look on (0-based), as a census error after the task started. */
@@ -289,6 +293,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
   let looks = 0;
   let made = false;
   let lists = 0;
+  let deleteFailed = false;
   let deletedWhileTarget: boolean | undefined;
   // a clock that moves only by the fake sleep: a wait that loops (the listener poll) ends at once, never a busy spin
   let clock = 0;
@@ -317,6 +322,8 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       if (verb === 'run' && o.runAnswer) return o.runAnswer;
       if (verb === 'list') {
         if (o.taskList) return o.taskList;
+        if (deleteFailed && o.listAfterDelete === 'none') return { code: 0, out: '' };
+        if (deleteFailed && o.listAfterDelete === 'gone') return { code: 0, out: TASKS };
         // the installer makes the task: from its run on it is listed, unless it failed before (taskMadeByScript false)
         const there = o.taskThere || (o.taskAppearsAt !== undefined && lists >= o.taskAppearsAt) || (made && o.taskMadeByScript !== false);
         lists++;
@@ -325,6 +332,10 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       if (verb === 'xml' && o.xmlCode) return { code: o.xmlCode, out: 'ERROR: Access is denied.' };
       if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d ${o.taskBare ? '' : '&quot;'}${o.taskFolder ?? path.join(root, 'ffu-runners', name)}${o.taskBare ? '' : '&quot;'} &amp;&amp; run.cmd</Arguments></Exec>` };
       if (verb === 'delete') deletedWhileTarget = fs.existsSync(path.join(root, 'ffu-runners', name));
+      if (verb === 'delete' && o.deleteCode) {
+        deleteFailed = true;
+        return { code: o.deleteCode, out: 'ERROR: Access is denied.' };
+      }
       return { code: 0, out: '' };
     },
     listening: async (dir) => {
@@ -623,7 +634,15 @@ test('the undo deletes only a task that is there and names the target, before th
     { o: { scriptCode: 2, taskMadeByScript: false }, del: false, text: /was removed, and the registration stays/ },
     { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /a task .* does not name .*was kept \(not this install's, so not deleted: leave it to whoever made it.*; \S+ was removed, and the registration stays in \S+$/ },
     // its action could not be read: kept, and the answer says to delete it only if it names the target
-    { o: { scriptCode: 1, xmlCode: 1 }, del: false, text: /the clean-up left a task \S+ whose action could not be read \(schtasks exit 1\), so it was not deleted: remove it by hand before asking again \(a task only if its action names \S+, since it may be a person's\); the registration stays in \S+$/ },
+    { o: { scriptCode: 1, xmlCode: 1 }, del: false, text: /the clean-up left a task \S+ whose action could not be read \(schtasks exit 1\), so it was not deleted: remove it by hand before asking again \(a task only if its action names \S+, since it may be a person's; a new ask is refused while a task \S+ is there\); the registration stays in \S+$/ },
+    // w7876: a /delete that failed counts as done only when a listing that answered shows the task gone
+    {
+      o: { scriptCode: 1, deleteCode: 1, listAfterDelete: 'none' },
+      del: true,
+      text: /the clean-up left its task \S+ \(schtasks \/delete exit 1, and the tasks could not be listed again\): remove it by hand before asking again \(a task only if its action names \S+, since it may be a person's; a new ask is refused while a task \S+ is there\); the registration stays in \S+$/,
+    },
+    { o: { scriptCode: 1, deleteCode: 1 }, del: true, text: /the clean-up left its task \S+ \(schtasks \/delete exit 1\): remove it by hand before asking again \(a task only if/ },
+    { o: { scriptCode: 1, deleteCode: 1, listAfterDelete: 'gone' }, del: true, text: /was removed and its task deleted, and the registration stays in \S+, so it can be asked again$/ },
     { o: { scriptCode: 1, taskFolder: 'X' }, del: false, text: /not this install's/ },
     // w7772: a person made the task after the last listing; the installer (FFU_RUNNER_NO_REPLACE_TASK) kept it and stopped
     {
@@ -725,6 +744,26 @@ test('w7705 F3: a task that appears before the installer runs stops it, and the 
   }
 });
 
+test('w7876: a worker root with a "." or ".." part or a doubled separator is refused before anything is written', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    for (const odd of [`${root}${path.sep}x${path.sep}..`, `${root}${path.sep}.`, root.replace(path.sep, `${path.sep}${path.sep}`)]) {
+      const { d, calls } = fakeDeps(root);
+      const r = await new RunnerAdopt({ ...d, root: odd }).adopt(NAME, 'w');
+      assert.equal(r.state, 'refused', odd);
+      assert.match(r.text, /is not a plain path/);
+      assert.deepEqual(calls.filter((c) => !c.startsWith('log ')), []);
+    }
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readdirSync(source).length, 4);
+    // a trailing separator is plain
+    const { d } = fakeDeps(root);
+    assert.notEqual((await new RunnerAdopt({ ...d, root: `${root}${path.sep}` }).adopt(NAME, 'w')).state, 'refused');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('w7705 F3: a second listing that is no answer stops the installer too (fails closed)', async () => {
   const { root, source, target } = makeRoot();
   try {
@@ -735,6 +774,9 @@ test('w7705 F3: a second listing that is no answer stops the installer too (fail
     const r = await new RunnerAdopt(d).adopt(NAME, 'w');
     assert.equal(r.state, 'failed', r.text);
     assert.match(r.text, /could not be listed again before the installer \(schtasks exit 1\)/);
+    // whether a task is there is not known, so the answer promises no new ask (w7876)
+    assert.match(r.text, /; whether a task \S+ is there is not known, and a new ask is refused while one is$/);
+    assert.doesNotMatch(r.text, /asked again/);
     assert.ok(!calls.some((c) => c.startsWith('run ')), 'the installer never ran');
     assert.equal(fs.existsSync(target), false);
     assert.equal(fs.readdirSync(source).length, 4);
