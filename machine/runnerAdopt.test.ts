@@ -755,7 +755,7 @@ test('w7705 F3: a task that appears before the installer runs stops it, and the 
 test('w7876: a worker root with a "." or ".." part or a doubled separator is refused before anything is written', async () => {
   const { root, source, target } = makeRoot();
   try {
-    for (const odd of [`${root}${path.sep}x${path.sep}..`, `${root}${path.sep}.`, root.replace(path.sep, `${path.sep}${path.sep}`)]) {
+    for (const odd of [`${root}${path.sep}x${path.sep}..`, `${root}${path.sep}.`, root.replace(path.sep, `${path.sep}${path.sep}`), 'ffw']) {
       const { d, calls } = fakeDeps(root);
       const r = await new RunnerAdopt({ ...d, root: odd }).adopt(NAME, 'w');
       assert.equal(r.state, 'refused', odd);
@@ -775,7 +775,7 @@ test('w7876: a worker root with a "." or ".." part or a doubled separator is ref
 test('w7876: plainRoot on Windows paths: drive roots, UNC paths, trailing separators; not relative, ".", ".." or a doubled separator inside', () => {
   for (const ok of ['V:\\ffw', 'F:\\ffw', 'v:\\FFW', 'V:\\ffw\\', 'V:\\ffw\\\\', 'V:/ffw/', 'V:\\', '\\\\srv\\share', '\\\\srv\\share\\ffw', 'D:\\work\\ffw'])
     assert.equal(plainRoot(ok, path.win32), true, ok);
-  for (const odd of ['V:\\a\\..\\ffw', 'V:\\.\\ffw', 'V:\\ffw\\.', 'V:\\ffw\\x\\..', 'V:\\\\ffw', 'V:\\a\\\\ffw', '\\\\srv\\share\\\\ffw', 'V:', '.', '.\\', '..', '..\\ffw', 'ffw', 'V:ffw', 'V:..\\ffw'])
+  for (const odd of ['V:\\a\\..\\ffw', 'V:\\.\\ffw', 'V:\\ffw\\.', 'V:\\ffw\\x\\..', 'V:\\\\ffw', 'V:\\a\\\\ffw', '\\\\srv\\share\\\\ffw', 'V:', '.', '.\\', '..', '..\\ffw', 'ffw', 'V:ffw', 'V:..\\ffw', '\\ffw', '/ffw'])
     assert.equal(plainRoot(odd, path.win32), false, odd);
 });
 

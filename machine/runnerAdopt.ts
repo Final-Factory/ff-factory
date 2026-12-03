@@ -571,16 +571,21 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
 }
 
 /**
- * Whether a worker root is a plain path: absolute, with no "." or ".." part and no doubled separator inside it. The
- * installer builds its folder with Join-Path, which keeps those parts, and the task's action names that folder; the
- * daemon's target is normalised, so with such a root this install's own task would not read as its own (w7876).
+ * Whether a worker root is a plain path (w7876):
+ * - absolute, and on Windows with a drive letter or a UNC share: a relative root (or "\ffw", on the current drive) names
+ *   a different folder for the daemon, the installer (run from its stage folder) and the task (run from wherever it
+ *   starts);
+ * - with no "." or ".." part and no doubled separator inside it: the installer builds its folder with Join-Path, which
+ *   keeps those parts, and the task's action names that folder, while the daemon's target is normalised, so this
+ *   install's own task would not read as its own.
  * Trailing separators, one or more, are allowed: the installer trims them all before Join-Path (install-ffu-runner.ps1
  * line 44, TrimEnd('\', '/')), and so does this check. `p` is the path module the root is read with (path.win32 on the
  * machines that adopt).
  */
-export function plainRoot(root: string, p: { normalize(x: string): string; isAbsolute(x: string): boolean } = path): boolean {
+export function plainRoot(root: string, p: { normalize(x: string): string; isAbsolute(x: string): boolean; sep: string } = path): boolean {
   const plain = (x: string) => x.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-  return p.isAbsolute(root) && plain(p.normalize(root)) === plain(root);
+  const anchored = p.sep !== '\\' || /^([a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(root);
+  return p.isAbsolute(root) && anchored && plain(p.normalize(root)) === plain(root);
 }
 
 /**
@@ -741,7 +746,7 @@ export class RunnerAdopt {
     const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
     if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
     if (!plainRoot(d.root))
-      return refuse(`the worker root ${d.root} is not a plain path (not absolute, a "." or ".." part, or a doubled separator), so this install's scheduled task could not be told from another's; set the root as a plain path first`);
+      return refuse(`the worker root ${d.root} is not a plain path: a relative root (or one with no drive) names a different folder for the daemon, the installer and the scheduled task, and a "." or ".." part or a doubled separator stays in the task's action, so this install's task could not be told from another's; set the root as a plain absolute path first`);
     const home = path.join(d.root, 'ffu-runners');
     const target = path.join(home, name);
     const sandboxes = path.join(d.root, 'sandboxes');

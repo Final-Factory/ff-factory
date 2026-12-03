@@ -969,9 +969,10 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     be a person's (its action could not be read, the tasks could not be listed, or its `/delete` failed), the answer also
     says a new ask is refused while a task of that name is there; when the second listing before the installer fails,
     it says whether a task is there is not known (w7876). The action is matched after the installer's settings step
-    (`Set-ScheduledTask`, checked on Windows CI). A worker root that is not absolute, or has a `.` or `..` part or a
-    doubled separator inside it, is refused up front: the installer's `Join-Path` keeps them in the task's action, so
-    the install's own task would read as another's. Trailing separators are fine: the installer trims them.
+    (`Set-ScheduledTask`, checked on Windows CI). A worker root that is relative or has no drive (`\ffw`) is refused up
+    front, since it names a different folder for the daemon, the installer and the task; so is one with a `.` or `..`
+    part or a doubled separator inside it, which the installer's `Join-Path` keeps in the task's action, so the
+    install's own task would read as another's. Trailing separators are fine: the installer trims them.
     One gap stays: schtasks has no delete-if-unchanged, so a task of that name replaced by hand (`/create /f`) between
     the clean-up's read of its action and its `/delete` would be deleted (a second or so, while an adopt that was asked
     fails).
