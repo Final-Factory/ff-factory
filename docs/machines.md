@@ -812,8 +812,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   refuses it first, before any search, with state `already` and a word on whether a runner listens there: nothing is
   read beyond that, written, deleted, stopped or started (lothsahn installed LothLaptop's two by hand on 2026-12-02, and
   they run jobs; an adopt must never touch a runner that is installed already). A scheduled task named `<name>` that
-  exists already (a runner started from another folder) is refused the same way: the installer's `schtasks /create /f`
-  would replace it, and a failed run's clean-up would delete it. So is a runner of that name listening from any other
+  exists already (a runner started from another folder) is refused the same way, before anything is written (the
+  installer would stop on it too, w7772, but only after its toolchain download). So is a runner of that name listening from any other
   folder (the runner census, by folder name or by its `.runner`'s `agentName`): a copy would be a second listener on the
   same registration. A listener in a sandbox is refused as `refused` ("end it first"). Both checks fail closed: a census
   that cannot be read, or a `schtasks /query /fo csv /nh` that exits non-zero or lists no task at all, refuses with
@@ -844,6 +844,11 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     logon trigger for themselves only (MS-TSCH 3.2.5.1.1), which is the case here. It also clears the AC-power-only
     conditions `schtasks` leaves on (DisallowStartIfOnBatteries, StopIfGoingOnBatteries): the task is a laptop's only
     start route;
+  - `FFU_RUNNER_NO_REPLACE_TASK=1` (ffu#1548, w7772): the task is created without `/f`, `N` piped into schtasks' "replace
+    it (Y/N)?" prompt. Over a task of that name, schtasks says "Invalid input" and exits 1, and the installer stops with
+    `schtasks /create <name> failed (1), so nothing of the task was changed` before anything of the task is set (measured
+    on GitHub's Windows runner, `runnerAdoptWin.test.ts`). With nothing on its stdin, schtasks waits on that prompt for
+    good, hence the `N`. An exit 0 is checked against the task's action, which must be this install's;
   - `FFU_RUNNER_TASK_PRIORITY` from the profile;
   - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
 
@@ -892,13 +897,11 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
   while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
-  is removed. The window from that listing to the installer's `schtasks /create /f`, which comes after the toolchain
-  download, stays open; closing it needs an installer switch that drops `/f`, and with it a new pin. A task made by
-  hand in that window is replaced by the installer's (and then names the new folder, so a failed run's clean-up deletes
-  it): the person's task is lost either way, and nothing here protects it. Rechecked at w7768 after ffu#1492 merged:
-  the pinned installer (97e5e210, `install-ffu-runner.ps1` line 191) still runs `schtasks /create /f ... | Out-Null`
-  and never reads its exit code, so the window stands; the switch (create without `/f`, stop on a non-zero exit) and the
-  re-pin are a follow-up.
+  is removed. A task made by hand after that listing, during the toolchain download, is kept: the installer creates its
+  task without `/f` (`FFU_RUNNER_NO_REPLACE_TASK=1`, w7772), so it fails on that task and exits non-zero. The failed-installer
+  clean-up below then deletes a task only if its action names the new folder, so the person's task stays, and the
+  answer says so ("a task <name> that does not name <folder> (not this install's, so not deleted)"). Up to w7772 the
+  pinned installer ran `schtasks /create /f ... | Out-Null` and replaced such a task.
 
   The installer gets 25 min (`SCRIPT_TIMEOUT_MS`, w7705 `runKillingTree`). On a timeout the daemon looks up its
   `powershell.exe` in a fresh process listing (its own child whose command line names the staged script), ends the whole

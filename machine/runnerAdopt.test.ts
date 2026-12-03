@@ -207,6 +207,8 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck' | 
   lockHome?: boolean;
   /** false: the installer failed before it made the task, so the listing never shows it. */
   taskMadeByScript?: boolean;
+  /** The installer's output when scriptCode is not 0 (default: boom). */
+  scriptOut?: string;
   /** The folder the task's action names (default: the target). */
   taskFolder?: string;
   /** From this listing on (0-based) a task of the name is listed: one made by hand while the adopt runs. */
@@ -240,7 +242,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
     },
     runScript: async (script, labels, name, env) => {
       o.staged?.push({ script, held: fs.readdirSync(path.dirname(script)).sort() });
-      calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START} logon=${env.FFU_RUNNER_LOGON_TASK}`);
+      calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START} logon=${env.FFU_RUNNER_LOGON_TASK} noreplace=${env.FFU_RUNNER_NO_REPLACE_TASK}`);
       const dir = path.join(env.FF_WORKER_ROOT, 'ffu-runners', name);
       fs.writeFileSync(path.join(dir, '.path'), `${env.CARGO_HOME}\\bin;C:\\Program Files\\Git\\bin;C:\\Windows`);
       fs.writeFileSync(path.join(dir, '.env'), [`CARGO_HOME=${env.CARGO_HOME}`, `RUSTUP_HOME=${env.RUSTUP_HOME}`, ...['TEMP', 'TMP', 'TMPDIR'].map((k) => `${k}=${dir}\\_tmp`), 'DOTNET_EnableDiagnostics=0', ''].join('\r\n'));
@@ -248,7 +250,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       const code = o.scriptCode ?? 0;
       if (o.lockHome) fs.chmodSync(path.dirname(dir), 0o555);
       if (o.runTimedOut) return { code: -1, out: 'rustup: downloading', timedOut: o.runTimedOut, ended: o.runEnded ?? true };
-      return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : 'boom' };
+      return { code, out: code === 0 ? `zip ok\nOK: ${name} (registered before) installed` : (o.scriptOut ?? 'boom') };
     },
     task: async (verb, name) => {
       calls.push(`task ${verb} ${name}`);
@@ -301,7 +303,7 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
+      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1 noreplace=1`, `task run ${NAME}`],
     );
     // w7725: the installer's fresh stage is gone after the run
     assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), []);
@@ -557,6 +559,12 @@ test('the undo deletes only a task that is there and names the target, before th
     { o: { scriptCode: 2, taskMadeByScript: false }, del: false, text: /was removed, and the registration stays/ },
     { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /clean-up left a task .* does not name .*not this install's/ },
     { o: { scriptCode: 1, taskFolder: 'X' }, del: false, text: /not this install's/ },
+    // w7772: a person made the task after the last listing; the installer (FFU_RUNNER_NO_REPLACE_TASK) kept it and stopped
+    {
+      o: { scriptCode: 1, taskFolder: 'D:\\by-hand\\ffu-lothlaptop-1', scriptOut: `schtasks /create ${NAME} failed (1), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): WARNING: ...` },
+      del: false,
+      text: /the installer failed \(exit 1\): schtasks \/create \S+ failed \(1\), so nothing of the task was changed.*clean-up left a task .* does not name .*not this install's/,
+    },
   ];
   for (const c of cases) {
     const { root, source, target } = makeRoot();

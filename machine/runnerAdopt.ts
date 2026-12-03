@@ -15,7 +15,8 @@
 //    the official zip, checked by its SHA-256 in the script, supplies. No registration token is used;
 // 3. runs ffu's own tools/ci-runners/install-ffu-runner.ps1, fetched at a pinned commit and checked against its pinned
 //    SHA-256 (ffu is private and ff-factory public, so it is fetched, never copied here), with FFU_RUNNER_SKIP_CONFIG=1,
-//    FFU_RUNNER_NO_START=1 and FFU_RUNNER_LOGON_TASK=1 (ffu#1492): the runner zip, rust 1.94.0 in <root>/ffu-runners/cargo
+//    FFU_RUNNER_NO_START=1, FFU_RUNNER_LOGON_TASK=1 (ffu#1492) and FFU_RUNNER_NO_REPLACE_TASK=1 (ffu#1548: the task is
+//    created without /f, and the install stops on a task of that name that is there already): the runner zip, rust 1.94.0 in <root>/ffu-runners/cargo
 //    and rustup, .path, .env and the scheduled task at the machine's priority with no time limit, started by its own logon
 //    trigger (2 minutes after this user's logon). No Startup file: lothsahn's rules are "never touch C:" and "Anything
 //    outside ffw on a worker machine shouldn't be written by our tooling";
@@ -713,8 +714,9 @@ export class RunnerAdopt {
     const runs = roots.find((r) => runsAs(r, name));
     if (runs && isInside(runs, sandboxes)) return refuse(`a runner ${name} listens in ${runs}: end it first (it would take jobs beside the copy); nothing was changed`);
     if (runs) return { ok: false, state: 'already', text: `a runner ${name} listens from ${runs} already: refused, nothing was changed` };
-    // A task of that name starts some runner already (installed by hand, from another folder): the installer's schtasks
-    // /create /f would replace it, and a failed run's undo would delete it (review of #1839). Only a listing that came back
+    // A task of that name starts some runner already (installed by hand, from another folder): it is refused here, before
+    // anything is written; the installer would stop on it too (FFU_RUNNER_NO_REPLACE_TASK), but only after its toolchain
+    // download (review of #1839, w7772). Only a listing that came back
     // with tasks in it says there is none; anything else is refused, nothing changed.
     const listed = await d.task('list', name);
     const t = taskListed(listed.out, name);
@@ -830,14 +832,18 @@ export class RunnerAdopt {
         FFU_RUNNER_SKIP_CONFIG: '1',
         FFU_RUNNER_NO_START: '1',
         FFU_RUNNER_LOGON_TASK: '1',
+        // w7772 (ffu#1548): schtasks /create without /f; a task of that name made since the listing below is kept, and
+        // the installer stops on it (non-zero exit), so the undo runs and deletes only a task whose action names the target
+        FFU_RUNNER_NO_REPLACE_TASK: '1',
         FFU_RUNNER_TASK_PRIORITY: String(profile.priority),
         CARGO_HOME: path.join(home, 'cargo'),
         RUSTUP_HOME: path.join(home, 'rustup'),
         TEMP: tmp,
         TMP: tmp,
       };
-      // Listed again just before the installer, whose schtasks /create /f would replace a task made since the first look (a
-      // person installing by hand meanwhile; w7705): one there now, or a listing that is no answer, stops it here.
+      // Listed again just before the installer (w7705): a task made since the first look (a person installing by hand
+      // meanwhile), or a listing that is no answer, stops it here, before the toolchain download. One made after this
+      // listing is kept by the installer, which creates its task without /f and stops on one that is there (w7772).
       const again = await d.task('list', name);
       const t2 = taskListed(again.out, name);
       if (again.code !== 0 || !t2.listed) return { result: await undo(`the scheduled tasks could not be listed again before the installer (schtasks exit ${again.code})`) };
@@ -846,7 +852,7 @@ export class RunnerAdopt {
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
       const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
       if (ran.timedOut && !ran.ended)
-        // something of the install may still run and write (New-Item, schtasks /create /f), so nothing is removed under it,
+        // something of the install may still run and write (New-Item, schtasks /create), so nothing is removed under it,
         // its stage included (its TEMP)
         return {
           keepStage: true,
