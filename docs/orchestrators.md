@@ -1624,8 +1624,9 @@ While a hold is in place:
 - Every worker whose whole wait is CI on pull requests in that repo when the hold is set waits for the hold's PRs
   instead. This is judged per worker: in a pair run one leg can be held while the other leg's wait on something else
   stays. A worker that also waits on something else keeps its gates: a stand-in beside another gate of the same
-  worker would keep that gate's failure from waking it. If its CI then reads cancelled, it is woken as ever, and
-  told that the cancel is the hold's and to block on its CI again (which the hold then catches).
+  worker would keep that gate's failure from waking it. If its CI then reads cancelled, that gate clears as ever while
+  the worker still waits on the rest (`cancelledBeside` keeps the fact), and when the worker is woken it is told that the
+  cancel is the hold's and to block on its CI again (which the hold then catches).
   CI on the hold's own PRs runs as usual, and so does the CI of the request the hold serves; their workers, if their
   runs were cancelled, are told to re-run them at once (their PRs are the ones going first).
 - **A hold never delays a real result.** The blocker watch keeps reading the CI it set aside and asks the ordinary `ci`
@@ -1659,14 +1660,17 @@ The hold clears when all its PRs have merged (or closed), when it is lifted, whe
 Then:
 
 - Each held request gets its CI wait back, oldest first, at most one a minute (the first at once). It stays Blocked on
-  CI.
+  CI. A wait keeps its own start time, so a run that hung before or during the hold still wakes its worker 6 hours after
+  it was set; only one whose runs were read cancelled while held (`heldCancelled`) starts its clocks when the hold clears.
+- A held request moved to another computer takes its set-aside waits with it, in its new worker's name.
 - Its worker is woken once. If the owner's re-run finishes, green or red, the worker is woken then and told about the
   hold. If its runs are still only cancelled 15 minutes after the hold cleared, the worker is woken to re-run them once
   itself and block on its CI again.
 - A request whose worker moved on to another wait meanwhile just drops what was held.
 
-A worker is told "cancelled, not failed" (and, under a hold, not to re-run) only when each gate it was waiting on is a
-CI wait read cancelled: beside a hung, conflicting or failed one, it gets the usual hints.
+A worker is told "cancelled, not failed" per pull request whose CI was read cancelled, now or earlier while it still
+waited on more, and only when none of its waits failed: under a hold of that repo not to re-run (the hold's own PRs and
+request: re-run now), and with no hold the plain note (`cancelNotes`). A failure beside a cancel is told as a failure.
 
 Known limits: a request whose gates are cleared by hand with only a stamp (no gate reason in the text) loses the fact
 that its CI was cancelled or held, and its worker is woken with the usual CI hints. A job cancelled at its time limit

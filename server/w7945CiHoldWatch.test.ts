@@ -28,7 +28,7 @@ type Reading = { done: boolean; text: string; head?: string; cancelled?: true; f
 const CANCELLED: Reading = { done: true, cancelled: true, failed: 'ci: cancelled', text: `CI on ${PR} finished: 1 of 1 workflow runs cancelled, not failed (ci)`, head: 'abc1234' };
 const FAILED: Reading = { done: true, failed: 'ci: failure', text: `CI on ${PR} finished: 1 of 1 workflow runs failed (ci: failure)`, head: 'abc1234' };
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }, setAt = at(-10 * MIN)) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, setAt = at(-10 * MIN), more: Partial<WorkItem> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w7945watch-'));
   const cfg = {
     dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'),
@@ -62,7 +62,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, set
     ({ id, title: `Request ${id}`, brief: 'Do it.', priority: 'normal', keys: [], requestedBy: LOTH, requesters: [LOTH], humanAsked: true, status: 'active', createdAt: at(-120 * MIN), updatedAt: at(-5 * MIN), sessionIds: [], overlaps: [], asks: 0, log: [], ...more }) as WorkItem;
   store.putWork(item('w7942'));
   store.putSession({ id: 's1', kind: 'worker', title: 'worker s1', status: 'stopped', permissionMode: 'default', createdAt: at(-60 * MIN), lastActivityAt: at(-5 * MIN), turns: 3, costUsd: 0, pendingPermissions: [], machineId: 'lothdesktop' } as unknown as SessionInfo);
-  store.putWork(item('w100', { status: 'blocked', sessionIds: ['s1'], blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: setAt, by: 'worker s1', head: 'abc1234' } }));
+  store.putWork(item('w100', { status: 'blocked', sessionIds: ['s1'], blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: setAt, by: 'worker s1', head: 'abc1234' }, ...more }));
   const person = { info: { id: 'orch', kind: 'orchestrator', orchestratorRole: 'personal', requestedBy: LOTH }, turnFrom: 'human', lastFrom: 'human', turnRelayed: false } as unknown as SessionHandle;
   const ci: Record<string, Reading> = {};
   const prs: Record<string, { state: string; text: string }> = {};
@@ -84,7 +84,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, set
     return undefined;
   };
   const hold = () => o.ciHold(person, { repo: FFU, prs: [1605], request: 'w7942', why: 'queue-jump' });
-  return { store, o, wakes, ci, prs, health, run, hold };
+  return { store, o, wakes, ci, prs, health, run, hold, setNow: (m: number) => (now = T0 + m * MIN) };
 }
 
 test('w7945 watch: a plain cancel stays parked for the whole hold, then gets its wait back with the re-run window', async (t) => {
@@ -136,4 +136,60 @@ test('w7945 watch: no CI run, or a run hung for 6 h, wakes its worker at the sam
   const hung = await minute(false, at(-5 * 60 * MIN), undefined, 11 * 60, 5);
   assert.ok(hung !== undefined);
   assert.equal(await minute(true, at(-5 * 60 * MIN), undefined, 11 * 60, 5), hung, 'hung: not delayed by the hold');
+});
+
+test('w7945 watch: a run hung when the hold clears keeps its own 6 h clock (review 6)', async (t) => {
+  const base = await (await setup(t, at(-5 * 60 * MIN))).run(1, 120);
+  assert.ok(base !== undefined);
+  const s = await setup(t, at(-5 * 60 * MIN));
+  s.hold();
+  const m = await s.run(1, 120, 1, (mm) => {
+    if (mm === 30) s.prs[`${FFU}#1605`] = { state: 'merged', text: `PR ${FFU}#1605 merged` };
+  });
+  assert.equal(m, base, 'given back with its own start time, not the hold clearing');
+});
+
+test('w7945 watch: a worker that also waits on a time is not held, and its wake says its CI was cancelled under the hold (review 6)', async (t) => {
+  const s = await setup(t, at(-10 * MIN), { alsoBlocked: [{ kind: 'time', until: at(20 * MIN), what: 'cool-down', at: at(-10 * MIN), by: 'worker s1' }] });
+  s.hold();
+  assert.equal(s.store.work.get('w100')!.ciHeld, undefined);
+  const m = await s.run(1, 40, 1, (mm) => {
+    if (mm === 2) s.ci[PR] = CANCELLED;
+  });
+  assert.equal(m, 20, 'woken when its time comes, as without a hold');
+  assert.match(s.wakes[0].note, /cancelled, not failed, and on purpose/);
+  assert.match(s.wakes[0].note, /w7942\.h1/);
+  assert.match(s.wakes[0].note, /Do not re-run/);
+});
+
+test('w7945: the cancel note is chosen per pull request: held, the hold’s own, or plain (review 6)', async (t) => {
+  const s = await setup(t);
+  s.hold();
+  const w = s.store.work.get('w100')!;
+  const mixed = s.o.cancelNotes(w, [PR, 'Final-Factory/FinalFactory#300']);
+  assert.match(mixed, new RegExp(`For CI on ${PR}: Its runs were cancelled, not failed, and on purpose`));
+  assert.match(mixed, /For CI on Final-Factory\/FinalFactory#300: Its runs were cancelled, not failed\. A cancel is often on purpose/);
+  assert.doesNotMatch(mixed, /this pull request is one of them/);
+  assert.match(s.o.cancelNotes(w, [`${FFU}#1605`]), /this pull request is one of them: re-run/);
+  assert.match(s.o.cancelNotes(s.store.work.get('w7942')!, [PR]), /this pull request is one of them: re-run/, 'the hold’s own request re-runs its CI');
+});
+
+test('w7945 watch: a held request moved to another computer keeps its set-aside waits in the new worker’s name (review 6)', async (t) => {
+  const minute = async (held: boolean) => {
+    const s = await setup(t);
+    s.store.putSession({ id: 's2', kind: 'worker', title: 'worker s2', status: 'stopped', permissionMode: 'default', createdAt: at(0), lastActivityAt: at(0), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'm2' } as unknown as SessionInfo);
+    if (held) s.hold();
+    s.setNow(1);
+    const mv = s.o as unknown as { movedForRoom: (...a: unknown[]) => void; linkWorker: (...a: unknown[]) => void };
+    mv.movedForRoom(s.store.work.get('w100'), { id: 's1', title: 'worker s1' }, { machine: 'lothdesktop', sandbox: 'slot0', why: 'offline', note: 'n', how: 'moved by FF Factory', to: 'm2/slot1' });
+    mv.linkWorker('w100', { id: 's2', title: 'worker s2', machineId: 'm2' }, 'moved', { moved: true });
+    if (held) assert.deepEqual(s.store.work.get('w100')!.ciHeld?.gates.map((g) => g.by), ['worker s2']);
+    const m = await s.run(2, 30, 1, (mm) => {
+      if (mm === 5) s.ci[PR] = FAILED;
+    });
+    return { m, sid: s.wakes[0]?.sid };
+  };
+  const base = await minute(false);
+  assert.ok(base.m !== undefined);
+  assert.deepEqual(await minute(true), base, 'its failure wakes the new worker at the same minute');
 });

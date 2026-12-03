@@ -372,7 +372,9 @@ export class BlockerWatch {
       const pr = new Map<string, PrState | undefined>();
       // w7945: a repo-wide CI hold's PRs are read first; a hold whose PRs all merged clears, one still holding sets aside the
       // CI waits set in its repo since the last look, and the waits of a cleared hold are given back, staggered.
-      for (const { ref, w } of this.d.orchestrators.ciHoldPrs?.() ?? []) if (!pr.has(ref)) pr.set(ref, await this.prOf(ref, this.d.githubPerson?.(w)));
+      // A pr gate on one of them set after its last read reads it again (w7730), as below.
+      const prGateAt = (ref: string) => Math.max(0, ...[...this.d.store.work.values()].filter((x) => x.status === 'blocked').flatMap((x) => gatesOf(x)).filter((g) => g.kind === 'pr' && g.ref?.toLowerCase() === ref.toLowerCase()).map((g) => Date.parse(g.at) || 0));
+      for (const { ref, w } of this.d.orchestrators.ciHoldPrs?.() ?? []) if (!pr.has(ref)) pr.set(ref, await this.prOf(ref, this.d.githubPerson?.(w), prGateAt(ref)));
       for (const [id, why] of this.d.orchestrators.ciHoldsPass?.((ref) => pr.get(ref)) ?? []) did.set(id, why);
       const blocked = [...this.d.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup');
       const ci = new Map<string, CiState | undefined>();
@@ -410,7 +412,11 @@ export class BlockerWatch {
         if (r?.done && r.cancelled && !(hl?.state === 'open' && hl.conflict)) return false;
         return blockerVerdict({ ...g, afterHold: undefined }, heldFacts, w.id).state === 'clear';
       };
-      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake) ?? []) did.set(id, why);
+      const cancelledNow = (g: WorkBlocker) => {
+        const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+        return !!r?.done && !!r.cancelled;
+      };
+      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, cancelledNow) ?? []) did.set(id, why);
       // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
       // A pull request that conflicts, merged or closed is not caught: its verdict wakes its worker with what to do.
       for (const [id, why] of this.d.orchestrators.ciHoldCatch?.((ref, head) => {

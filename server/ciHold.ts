@@ -119,6 +119,11 @@ export function ownHoldNote(h: CiHold): string {
   return ` Its runs were cancelled, not failed. ${h.by} holds PR CI on ${h.repo} so that ${prList(h.prs)} go first (${h.id}), and this pull request is one of them: re-run its cancelled runs now (gh run list --commit <head>, then gh run rerun <run>; if its log says a job hit its time limit, it hung, and that is yours to fix) and block on its CI again.`;
 }
 
+/** The pull requests whose CI a gate-clearing reason says finished only cancelled ("CI on <ref> finished: … cancelled, not failed"). */
+export function cancelledRefs(text: string): string[] {
+  return [...new Set([...text.matchAll(/CI on (\S+#\d+) finished: \d+ of \d+ (?:workflow runs|checks) cancelled, not failed/g)].map((m) => m[1]))];
+}
+
 /** The hint a worker gets when its CI's runs were all cancelled, none failed, with no hold to explain it (w7945). */
 export function cancelledNote(prs: string): string {
   return (
