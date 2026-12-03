@@ -1249,6 +1249,15 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
   session exempt "nightly", the mark `runs/start` checks). The night keeps its history and the lab lock there. A
   fetched lab fixture is added to `nightly-history/fixtures` by the daemon (`installFixture`), so no other slot writes
   the folder (w5616)
+- its claims folder of the ffu build gate, `ffu-sandboxes/build-gate/claims/<slot>` (`buildGateClaimsDir`, w5616).
+  Since ffu #1572 the gate (`tools/ci-runners/build_gate.py` in Final-Factory/ffu) keeps a worker's claims there, by
+  `FF_SANDBOX_ID`, and opens `admit.lock` and `slot-N.lock` read-only when it may not write them: an flock needs no
+  write (measured on m5 under Seatbelt: a read-only fd took and contended the lock; Landlock has no right for locks).
+  The rest of `build-gate` is no slot's. Under enforce the lock files and each slot's claims folder must exist before a
+  fenced worker starts (Landlock rules hold existing paths; a missing lock file runs that step ungated):
+  `ensureBuildGateFiles` (machine/buildGate.ts) makes them as the daemon, never through a link, for the enforce stage
+  to call. A branch of ffu from before #1572 still writes `build-gate/claim-*` and opens the locks to write, so under
+  enforce its gate runs the step ungated and says so until the branch merges main
 
 On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
 
@@ -1302,7 +1311,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
-| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); the rest each its own route |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); `ffu-sandboxes/build-gate`: done, each slot's own `claims/<slot>` and read-only locks (ffu #1572, `buildGateClaimsDir`, above); the rest each its own route |
 
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
 is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
@@ -1683,6 +1692,9 @@ the worker root, the sandbox and the temp folder stay searchable.
   loud (the editor aborts or a step fails with EPERM), and the fix is one line here.
 - `sandbox-exec` is marked deprecated by Apple but ships in macOS 26.4 and is what Chromium, Bazel and Claude Code's own
   sandbox use.
+- **A fenced worker cannot test a profile with a nested `sandbox-exec`**: it is refused ("sandbox_apply: Operation not
+  permitted", measured on m5, w5616). Probe under the worker's own fence instead, against a path outside the root that
+  it may read (open read-only; never `$HOME`, which is the worker home inside the root, so an append makes a file there).
 - A person's own editor and the daemon are never fenced.
 - **Sandbox editors** the daemon starts on a Mac run under this profile, warn-only unless daemon.json says
   `"editorFence": true` (w5630; docs/worker-root.md 4.1, "macOS: sandbox editors start under the workers' Seatbelt
