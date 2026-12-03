@@ -58,3 +58,12 @@ test('w5920: a command that releases its slot is not noted (it held one while ca
   assert.equal(note(await h(call('cargo test -p ffu-sim && ffu-slot release'), undefined, signal)), undefined);
   assert.equal(note(await h(call('cargo test -p ffu-sim'), undefined, signal)), FFU_SLOT_BUILD_NOTE);
 });
+
+test('w5920 review (w7886): every cargo build with the measurement opt-out is logged', async (t) => {
+  const r = root(t, { slots: [] });
+  const lines: string[] = [];
+  const h = ffuSlotBuildHook({ root: r, session: 'me', log: (l) => lines.push(l) });
+  assert.equal(note(await h(call('FF_FFU_SLOT_FENCE=off cargo build -p ffu-client'), undefined, signal)), undefined);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /me ran a cargo build with FF_FFU_SLOT_FENCE=off/);
+});

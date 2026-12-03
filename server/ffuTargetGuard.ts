@@ -18,7 +18,7 @@
 import path from 'node:path';
 import { expandVars } from './guard.ts';
 import { heldSlots, readSlotState, slotTarget } from '../machine/ffuSlots.ts';
-import { ffuSlotFenced, ffuSlotRefusal } from './ffuSlotBuildGuard.ts';
+import { fenceOptedOut, ffuSlotFenced, ffuSlotRefusal, runsCargoBuild } from './ffuSlotBuildGuard.ts';
 
 type ShellEnv = Record<string, string | undefined>;
 
@@ -64,7 +64,9 @@ export function checkPrivateFfuTarget(cmd: string, ctx: FfuTargetContext): strin
   };
   if (!ids.length) {
     // w5920: no slot, and the fence is on: no ffu target in the temp folder either (the old fallback); wait for a slot.
-    if (!ctx.noSlotFence || !/ffu/i.test(cmd)) return undefined;
+    // only a command that runs a cargo build, and not an ordered measurement's opt-out (review w7886: `export
+    // CARGO_TARGET_DIR=...; cd ffu-notes && ls` was refused, and so was the documented FF_FFU_SLOT_FENCE=off leg)
+    if (!ctx.noSlotFence || !/ffu/i.test(cmd) || fenceOptedOut(cmd) || !runsCargoBuild(cmd)) return undefined;
     const d = dirs.find(inTemp);
     if (d === undefined || !ffuSlotFenced({ env: ctx.env, root: ctx.root, session: ctx.session, ...(ctx.hasFfuSlot ? { hasFfuSlot: ctx.hasFfuSlot } : {}) })) return undefined;
     return ffuSlotRefusal({ text: `cargo target ${d}` });

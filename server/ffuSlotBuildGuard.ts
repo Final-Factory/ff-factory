@@ -27,7 +27,10 @@ import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
 
 type ShellEnv = Record<string, string | undefined>;
 
-export const FFU_BUILD_SUBCOMMANDS = new Set(['build', 'test', 'check', 'clippy', 'run', 'bench', 'nextest']);
+export const FFU_BUILD_SUBCOMMANDS = new Set(['build', 'test', 'check', 'clippy', 'run', 'bench', 'nextest', 'b', 't', 'c', 'r']);
+
+/** "ffu" as a word of its own (`ffu`, `ffu-sim`, `/ffu/`), never inside another (`diffusion`, `buffer_ffu_case`; review w7886). */
+const FFU_WORD = /(^|[^a-z0-9_])ffu\d*([^a-z0-9_]|$)/i; // ffu, ffu2, ffu-read
 
 const key = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 const inside = (p: string, dir: string) => key(p) === key(dir) || key(p).startsWith(key(dir) + '/');
@@ -105,26 +108,81 @@ export function withoutDataHeredocs(cmd: string): string {
 const namesFfuCrate = (rest: string[]) =>
   rest.some((x, i) => /^(-p|--package|--bin|--example)$/.test(rest[i - 1] ?? '') ? /^ffu(-|$)/.test(x) : /^(-p|--package=|--bin=)ffu(-|$)/.test(x));
 
-/** The per-command opt-out a brief may order for a measured build outside a slot (an A/B's cold target): FF_FFU_SLOT_FENCE=off. */
-export const FENCE_OPT_OUT = /(^|[\s;&|(])(export\s+)?FF_FFU_SLOT_FENCE=["']?off\b/;
+/**
+ * The per-command opt-out a brief may order for a measured build outside a slot (an A/B's cold target): FF_FFU_SLOT_FENCE=off
+ * as an assignment before a command, or exported, in a command's place (not inside an echo; review w7886). The note hook logs
+ * every use (server/ffuSlotBuildHook.ts), so a use no brief ordered shows up.
+ */
+export function fenceOptedOut(cmd: string): boolean {
+  if (!/FF_FFU_SLOT_FENCE/.test(cmd)) return false;
+  for (const seg of splitCommands(withoutDataHeredocs(cmd))) {
+    const w = words(seg.trim());
+    const at = programAt(w);
+    const lead = at < 0 ? w : w.slice(0, at);
+    if (lead.some((x) => /^\(*FF_FFU_SLOT_FENCE=off$/.test(x))) return true;
+    if (at >= 0 && w[at] === 'export' && w.slice(at + 1).includes('FF_FFU_SLOT_FENCE=off')) return true;
+  }
+  return false;
+}
+
+/** The slot set up in a command's place (`eval "$(ffu-slot where)"`, `ffu-slot take ...`), not a mention in an echo (review w7886). */
+function setsUpSlot(cmd: string): boolean {
+  if (!/ffu-slot/.test(cmd)) return false;
+  for (const seg of splitCommands(cmd)) {
+    const w = words(seg.trim());
+    const at = programAt(w);
+    if (at < 0) continue;
+    const prog = w[at].replace(/^\(+/, '').replace(/^.*[\\/]/, '').toLowerCase();
+    if (/^ffu-slot(\.cmd)?$/.test(prog) && /^(where|take)$/.test(w[at + 1] ?? '')) return true;
+    if (/^(eval|source|\.|invoke-expression|iex)$/.test(prog) && w.slice(at + 1).some((x) => /ffu-slot(\.cmd)?\s+(where|take)\b/.test(x))) return true;
+    if (/^[A-Za-z_]\w*=\$\(ffu-slot(\.cmd)?\s+(where|take)\b/.test(w[at])) return true;
+  }
+  return false;
+}
+
+/** The index of cargo's build subcommand in a command's words, or -1. */
+function cargoBuildAt(w: string[], at: number): number {
+  if (!isCargo(w[at])) return -1;
+  let i = at + 1;
+  if (w[i]?.startsWith('+')) i++;
+  while (w[i] !== undefined && /^-/.test(w[i]) && !/^--manifest-path/.test(w[i])) i++;
+  // a subshell's closing paren sticks to the word: `(cd ffu && cargo build)` (review w7886)
+  return FFU_BUILD_SUBCOMMANDS.has((w[i] ?? '').replace(/\)+$/, '')) ? i : -1;
+}
+
+/** Whether the command runs a cargo build in a command's place (any project): ffuTargetGuard's no-slot branch (review w7886). */
+export function runsCargoBuild(cmd: string): boolean {
+  if (!/cargo/i.test(cmd)) return false;
+  for (const seg of splitCommands(withoutDataHeredocs(cmd))) {
+    const w = words(seg.trim());
+    const at = programAt(w);
+    if (at >= 0 && cargoBuildAt(w, at) >= 0) return true;
+  }
+  return false;
+}
 
 const isCargo = (w: string) => /(^|[\\/])cargo(\.exe)?$/i.test(w.replace(/^\(+/, ''));
 
 /** The Cargo.toml folder at or above dir (at most 8 levels), and whether it is ffu's workspace (names an `ffu-` crate). */
 export function cargoProjectIsFfu(dir: string, read: (p: string) => string | undefined = readText): boolean | undefined {
   let d = dir;
+  let sawPackage = false;
   for (let i = 0; i < 8; i++) {
     const t = read(path.join(d, 'Cargo.toml'));
     if (t !== undefined) {
-      if (/\bffu-[a-z]/.test(t) || /^\s*name\s*=\s*"ffu"/m.test(t)) return true;
-      // a crate inside a workspace: keep looking up for the workspace's own Cargo.toml
-      if (/^\s*\[workspace\]/m.test(t)) return false;
+      const toml = t.replace(/#[^\n]*/g, ''); // a comment names nothing (review w7886)
+      // a crate or workspace member named ffu or ffu-*: `name = "ffu-sim"`, `members = ["crates/ffu-sim"]`
+      // or a dependency on one (ffu's own workspace: `members = ["crates/*"]`, `ffu-sim = { path = "crates/ffu-sim" }`)
+      if (/["/]ffu(-[a-z][\w-]*)?["/]/.test(toml) || /^\s*ffu(-[a-z][\w-]*)?\s*=/m.test(toml)) return true;
+      if (/^\s*\[workspace\]/m.test(toml)) return false;
+      // a crate that is not ffu: look up for an ffu workspace it belongs to; none above means not ffu (review w7886)
+      if (/^\s*\[package\]/m.test(toml)) sawPackage = true;
     }
     const up = path.dirname(d);
     if (up === d) break;
     d = up;
   }
-  return undefined;
+  return sawPackage ? false : undefined;
 }
 
 function readText(p: string): string | undefined {
@@ -156,53 +214,58 @@ export interface FfuBuild {
  */
 export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slots: string, env?: ShellEnv, read: (p: string) => string | undefined = readText): FfuBuild[] {
   if (!/cargo/i.test(cmd)) return [];
-  if (FENCE_OPT_OUT.test(cmd)) return [];
+  if (fenceOptedOut(cmd)) return [];
   cmd = withoutDataHeredocs(cmd);
   if (!/cargo/i.test(cmd)) return [];
   // the slot set up in the command itself: `eval "$(ffu-slot where)"` / `take` cds into it
-  if (/ffu-slot(\.cmd)?\s+(where|take)\b/.test(cmd)) return [];
+  if (setsUpSlot(cmd)) return [];
   const out: FfuBuild[] = [];
+  // variables set earlier in the same command: `D=$TMPDIR/ffu; cd $D && cargo test` (review w7886)
+  const vars: ShellEnv = { ...env };
   let dir: string | undefined = cwd;
   let known = cwd !== undefined;
   let saidFfu = false;
   for (const seg of splitCommands(cmd)) {
     const w = words(seg.trim());
     const at = programAt(w);
+    // `D=$TMPDIR/ffu` alone, or `export D=...`: later words of the command may use it
+    const assigns = at < 0 ? w : w[at] === 'export' ? w.slice(at + 1) : [];
+    for (const a of assigns) {
+      const m = /^\(*([A-Za-z_]\w*)=(.*)$/.exec(a);
+      if (m) vars[m[1]] = expandVars(m[2], vars);
+    }
     if (at < 0) continue;
     const prog = w[at].replace(/^\(+/, '');
-    if ((prog === 'cd' || prog === 'pushd' || /^(set-location|sl)$/i.test(prog)) && w[at + 1] !== undefined) {
-      const arg = w.slice(at + 1).find((x) => !x.startsWith('-'));
+    if ((prog === 'cd' || prog === 'pushd' || /^(set-location|sl|push-location)$/i.test(prog)) && w[at + 1] !== undefined) {
+      const arg = w.slice(at + 1).find((x) => !x.startsWith('-'))?.replace(/\)+$/, '');
       if (arg !== undefined) {
-        if (/ffu/i.test(arg)) saidFfu = true;
-        const r = resolveIn(dir, arg, env);
+        if (FFU_WORD.test(arg)) saidFfu = true;
+        const r = resolveIn(dir, arg, vars);
         dir = r;
         known = r !== undefined;
       }
       continue;
     }
-    if (!isCargo(prog)) continue;
-    let i = at + 1;
-    if (w[i]?.startsWith('+')) i++;
-    while (w[i] !== undefined && /^-/.test(w[i]) && !/^--manifest-path/.test(w[i])) i++;
-    if (!FFU_BUILD_SUBCOMMANDS.has(w[i] ?? '')) continue;
+    const i = cargoBuildAt(w, at);
+    if (i < 0) continue;
     const rest = w.slice(i);
     let here = known ? dir : undefined;
     const mi = rest.findIndex((x) => x === '--manifest-path' || x.startsWith('--manifest-path='));
     if (mi >= 0) {
       const mp = rest[mi].includes('=') ? rest[mi].slice(rest[mi].indexOf('=') + 1) : rest[mi + 1];
-      const r = mp ? resolveIn(here, mp, env) : undefined;
+      const r = mp ? resolveIn(here, mp, vars) : undefined;
       here = r ? path.dirname(r) : undefined;
-      if (mp && /ffu/i.test(mp)) saidFfu = true;
+      if (mp && FFU_WORD.test(mp)) saidFfu = true;
     }
-    const text = w.slice(at, at + 8).join(' ');
+    const text = w.slice(at, at + 8).join(' ').replace(/\)+$/, '');
     if (here !== undefined) {
       if (inside(here, slots)) continue;
       const ffu = cargoProjectIsFfu(here, read);
-      // no Cargo.toml found where it runs: judged by the words, as an unknown folder is
-      if (ffu === false || (ffu === undefined && !(saidFfu || /ffu/i.test(seg) || /ffu/i.test(here)))) continue;
+      // no Cargo.toml found where it runs (a clone made earlier in the same command): judged by the words, "ffu" as a word
+      if (ffu === false || (ffu === undefined && !(saidFfu || FFU_WORD.test(seg) || FFU_WORD.test(here)))) continue;
     } else {
-      // a folder the text cannot resolve (a shell variable set earlier, `$B/slot$n/ffu`): refused only when cargo names an
-      // ffu crate, since a folder name alone proved nothing (census case 6, a probe crate in fake slotN/ffu folders)
+      // a folder the text cannot resolve (a shell variable set in an earlier command, `$B/slot$n/ffu`): refused only when
+      // cargo names an ffu crate, since a folder name alone proved nothing (census case 6, a probe crate in fake slotN/ffu folders)
       if (key(seg).includes(key(slots) + '/')) continue;
       if (!namesFfuCrate(rest) && !(mi >= 0 && saidFfu)) continue;
     }

@@ -21,6 +21,11 @@ function machine(t: { after: (f: () => void) => void }, o: { slots?: boolean; sh
   fs.writeFileSync(path.join(tmp, 'ffu', 'crates', 'ffu-sim', 'Cargo.toml'), '[package]\nname = "ffu-sim"\n');
   fs.mkdirSync(path.join(tmp, 'other'), { recursive: true });
   fs.writeFileSync(path.join(tmp, 'other', 'Cargo.toml'), '[package]\nname = "sccache-probe"\n');
+  // review w7886: single crates that are not ffu, in folders whose names hold "ffu"
+  for (const [d, n] of [['probe-ffu', 'probe'], ['diffusion', 'diffusion'], ['ffu-notes', 'notes # not ffu-sim']] as const) {
+    fs.mkdirSync(path.join(tmp, d), { recursive: true });
+    fs.writeFileSync(path.join(tmp, d, 'Cargo.toml'), `[package]\nname = "${n.split(' ')[0]}"\n# ${n}\n`);
+  }
   if (o.slots !== false) {
     fs.mkdirSync(path.join(root, 'ffu-sandboxes', 'slot1', 'ffu'), { recursive: true });
     fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: o.holder ?? 'other', takenAt: 0 }] }));
@@ -47,6 +52,12 @@ test('w5920: real ffu builds outside a slot are found, wherever the text says th
     [`git clone -q x "$TMPDIR/ffu2" && cd "$TMPDIR/ffu2" && cargo build`, sb],
     [`bash <<'EOF'\ncd "$TMPDIR/ffu"\ncargo test -p ffu-sim\nEOF`, sb],
     ['(cd "$TMPDIR/ffu" && cargo run --bin ffu -- --frames 10)', sb],
+    // review w7886's misses
+    ['(cd "$TMPDIR/ffu" && cargo build)', sb],
+    ['D=$TMPDIR/ffu; cd $D && cargo test', sb],
+    ['Push-Location "$TMPDIR/ffu"; cargo b', sb],
+    ['cd "$TMPDIR/ffu" && echo "ffu-slot take later"; cargo build', sb],
+    ['cd "$TMPDIR/ffu" && echo "FF_FFU_SLOT_FENCE=off"; cargo build', sb],
   ] as const)
     assert.equal(ffuBuildsOutsideSlots(cmd, cwd, m.slots, m.env).length, 1, cmd);
 });
@@ -79,6 +90,12 @@ test('w5920: no false positive for cargo as data, in a slot, set up in the comma
     [`cd $TMPDIR/ffu && python - $TMPDIR/pr.md <<PY\nimport sys\n# cargo build -p ffu-client\nPY`, sb, 'census 4: unquoted heredoc into python'],
     ['cd $B/slot$n/ffu && CARGO_TARGET_DIR=$B/slot$n/target RUSTC_WRAPPER=$S cargo build -q', sb, 'census 6: a probe crate in fake slotN/ffu folders'],
     ['FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR="$TMPDIR/ab-A" cargo build --release -p ffu-client', path.join(m.tmp, 'ffu'), 'census D: a measured leg a brief ordered'],
+    ['export FF_FFU_SLOT_FENCE=off; cargo build -p ffu-client', path.join(m.tmp, 'ffu'), 'census D, exported'],
+    ['cargo build', path.join(m.tmp, 'probe-ffu'), 'review w7886: crate "probe" in a folder named probe-ffu'],
+    ['cd "$TMPDIR/probe-ffu" && cargo build', sb, 'review w7886: the same by cd'],
+    ['cargo build', path.join(m.tmp, 'diffusion'), 'review w7886: "diffusion" holds the letters ffu'],
+    ['cargo test -- buffer_ffu_case', path.join(m.tmp, 'other'), 'review w7886: a test filter naming ffu in another crate'],
+    ['cargo build', path.join(m.tmp, 'ffu-notes'), 'review w7886: a comment naming ffu-sim is no ffu crate'],
   ] as const)
     assert.equal(ffuBuildsOutsideSlots(withoutTextArgs(cmd), cwd, m.slots, m.env).length, 0, why);
 });
@@ -108,10 +125,23 @@ test('w5920: the escapes: no ffu-sandboxes, no ffu-slot command, an agent outsid
   assert.equal(checkFfuBuildOutsideSlot(cmd, undefined, { ...m.ctx, holds: () => { throw new Error('bad slots.json'); } }), undefined, 'a throw lets it run');
 });
 
+test('w5920 review (w7886): the full guard honours the opt-out, and a target set with no build is not refused', async (t) => {
+  const m = machine(t);
+  const sb = path.join(m.tmp, 'ffu');
+  const run = async (command: string) =>
+    ((await sandboxGuard({ sandboxId: 'm/a', sandboxPath: sb, protectedPaths: [], workerRoot: m.root, env: m.env, session: 'aaaa1111', ffuSlotEnforce: true })(
+      { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: sb, session_id: 's', transcript_path: '' } as never, 'u', { signal: new AbortController().signal },
+    )) as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision;
+  assert.notEqual(await run('FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR="$TMPDIR/ab-A" cargo build --release -p ffu-client'), 'deny', 'census D, the docs\' own example');
+  assert.notEqual(await run('export CARGO_TARGET_DIR="$TMPDIR/probe-target"; cd "$TMPDIR/ffu-notes" && ls'), 'deny', 'no cargo build');
+  assert.equal(await run('CARGO_TARGET_DIR="$TMPDIR/ab-A" cargo build --release -p ffu-client'), 'deny', 'no opt-out: refused');
+  assert.equal(await run('cd "$TMPDIR/ffu" && echo "FF_FFU_SLOT_FENCE=off" && cargo build'), 'deny', 'the words in an echo are no opt-out');
+});
+
 test('w5920: the temp-folder fallback for a worker with no slot is gone while the fence is on', (t) => {
   const m = machine(t);
   const ctx = { ...m.ctx, heldSlot: () => undefined };
-  const cmd = 'export CARGO_TARGET_DIR="$TMPDIR/ffu-target"';
+  const cmd = 'export CARGO_TARGET_DIR="$TMPDIR/ffu-target"; cargo build -p ffu-client';
   assert.equal(checkPrivateFfuTarget(cmd, ctx), undefined, 'fence off (warn): the old fallback');
   assert.match(checkPrivateFfuTarget(cmd, { ...ctx, noSlotFence: true }) ?? '', /w5920: refused.*ffu-slot take --wait 9/s);
   assert.equal(checkPrivateFfuTarget('CARGO_TARGET_DIR=$TMPDIR/t cargo build --release', { ...ctx, noSlotFence: true }), undefined, 'not ffu');

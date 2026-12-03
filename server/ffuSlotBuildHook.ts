@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
-import { ffuBuildsOutsideSlots } from './ffuSlotBuildGuard.ts';
+import { fenceOptedOut, ffuBuildsOutsideSlots, runsCargoBuild } from './ffuSlotBuildGuard.ts';
 import { withoutTextArgs } from './guard.ts';
 
 /** How often one worker is told again (a guess: once per stretch of work, not on every leg). */
@@ -44,6 +44,8 @@ export interface FfuSlotBuildOpts {
   /** The worker's shell variables, to follow `cd "$TMPDIR/ffu"` (w5920). */
   env?: Record<string, string | undefined>;
   now?: () => number;
+  /** Where an opt-out's line goes (default console.log, the portal's log). */
+  log?: (line: string) => void;
 }
 
 /** The PostToolUse hook of one worker process (server/sessions.ts). */
@@ -55,7 +57,10 @@ export function ffuSlotBuildHook(o: FfuSlotBuildOpts): HookCallback {
     if (input.hook_event_name !== 'PostToolUse') return {};
     if (input.tool_name !== 'Bash' && input.tool_name !== 'PowerShell') return {};
     const cmd = (input.tool_input as { command?: unknown } | null)?.command;
-    if (typeof cmd !== 'string' || !buildsOutsideSlots(cmd, input.cwd, slots, o.env)) return {};
+    if (typeof cmd !== 'string') return {};
+    // w5920 review: every use of the measurement opt-out is logged, so one no brief ordered shows up in the log
+    if (fenceOptedOut(cmd) && runsCargoBuild(cmd)) (o.log ?? console.log)(`ffu slot fence: ${o.session} ran a cargo build with FF_FFU_SLOT_FENCE=off (w5920): ${cmd.replace(/\s+/g, ' ').slice(0, 200)}`);
+    if (!buildsOutsideSlots(cmd, input.cwd, slots, o.env)) return {};
     // the slot released in the same command: it was held while cargo ran, and this reads slots.json after (census case 5)
     if (/ffu-slot(\.cmd)?\s+release\b/.test(cmd)) return {};
     if (now() - last < FFU_SLOT_BUILD_NOTE_EVERY_MS) return {};

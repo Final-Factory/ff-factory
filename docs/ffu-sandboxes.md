@@ -281,8 +281,10 @@ w4258 guard's old fallback, "a worker with no slot still builds in its temp fold
 What counts as such a build: `cargo` in a command's place (after `;`, `&&`, `|`, env assignments, `time`, `env`, `nice`,
 `timeout N`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, the body of a heredoc fed to
 anything but a shell: python writing a README, cat writing a PR body), with one of those subcommands, in a folder followed
-through `cd`, `pushd` and `--manifest-path`, whose Cargo.toml names an `ffu-` crate (a folder not made yet, as in
-`git clone ... && cd ffu && cargo build`, is judged by "ffu" in its path). When the folder cannot be known from the text (a
+through `cd`, `pushd`, `Push-Location`, `--manifest-path` and variables set earlier in the same command, whose Cargo.toml
+names an `ffu-` crate or depends on one (comments do not count; a single crate that is not ffu, with no ffu workspace above
+it, passes whatever its folder is called). A folder not made yet, as in `git clone ... && cd ffu && cargo build`, is judged by
+"ffu" as a word in its path or the command (`ffu`, `ffu2`, `ffu-read`; never `diffusion` or `buffer_ffu_case`). When the folder cannot be known from the text (a
 shell variable set in an earlier command), only a cargo that names an ffu crate (`-p ffu-sim`, `--bin ffu`) or an ffu
 `--manifest-path` counts: a folder name alone proved nothing (the w5920 census found a probe crate in fake `slotN/ffu`
 folders). A cargo build of another Rust project passes. A command that sets the slot up itself (`ffu-slot take` or
@@ -290,7 +292,10 @@ folders). A cargo build of another Rust project passes. A command that sets the 
 
 A brief that orders a measured build outside a slot (an A/B's cold target, as the sccache legs w7864, w7872 and w7880 did)
 says so, and the leg puts `FF_FFU_SLOT_FENCE=off` before its cargo (`FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR=... cargo build
-...`): the guard and the note pass that command. It is for an ordered measurement only, never a way round a busy slot.
+...`, or `export FF_FFU_SLOT_FENCE=off` first): the guard, its temp-target check and the note pass that command. It counts
+only in a command's place, not inside an echo, and the portal logs every cargo build that uses it ("ffu slot fence: <session>
+ran a cargo build with FF_FFU_SLOT_FENCE=off"), so a use no brief ordered shows up. It is for an ordered measurement only,
+never a way round a busy slot. A temp-folder `CARGO_TARGET_DIR` set by a command that runs no cargo build is not refused.
 
 The w5920 census (the warn note's week, 2026-11-26 to 12-03, about 120 worker commands sampled from the transcripts, since
 they do not keep hook notes) found 6 false notes, all fixed above: five where cargo was text in a heredoc (two README edits
