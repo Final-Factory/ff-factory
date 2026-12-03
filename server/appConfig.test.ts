@@ -195,7 +195,13 @@ test('app config: orchestrator.quietChat (w7859), per person, live, true or fals
   assert.deepEqual([quietChatOn(full.orchestrator.quietChat, 'lothsahn'), quietChatOn(full.orchestrator.quietChat, 'Lothsahn'), quietChatOn(full.orchestrator.quietChat, 'ben')], [true, true, false]);
   assert.equal(readBackSetting(full, 'orchestrator.quietChat', { lothsahn: true }).ok, true);
   assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', { nobody: true }, { users }), /no login "nobody"/);
-  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', { lothsahn: 'yes' }, { users }), /orchestrator\.quietChat\.lothsahn is true or false/);
+  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', { lothsahn: 'yes' }, { users }), /orchestrator\.quietChat\.lothsahn is true, false or null/);
+  // One person at a time (w7859 review): setting Ben's keeps Lothsahn's, and null drops only the person it names.
+  setAppConfig(file, full, 'orchestrator.quietChat', { ben: true }, { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true, ben: true }, 'merged, not replaced');
+  setAppConfig(file, full, 'orchestrator.quietChat', { Ben: null }, { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true }, 'null drops that person only');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).orchestrator, { quietChat: { lothsahn: true } });
   assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', true, { users }), /is an object/);
   setAppConfig(file, full, 'orchestrator.quietChat', null, { users });
   assert.equal(full.orchestrator.quietChat, undefined, 'null: removed, every chat shows every turn');

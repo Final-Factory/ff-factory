@@ -259,19 +259,21 @@ function objectOf(value: unknown, key: string, example: string): Record<string, 
 }
 
 /**
- * orchestrator.quietChat (w7859): { <login>: true or false }, the whole map replaced; a login that exists (stored in lower
- * case, as quietChatOn reads it). false is kept as given: off, as a person not named.
+ * orchestrator.quietChat (w7859): { <login>: true, false or null }, merged into the map in effect, so setting one person's
+ * keeps everyone else's (null drops that person: off, as a person not named); a login that exists (stored in lower case,
+ * as quietChatOn reads it).
  */
-export function checkQuietChat(value: unknown, users: readonly string[]): Record<string, boolean> {
+export function checkQuietChat(value: unknown, users: readonly string[], now?: Record<string, boolean>): Record<string, boolean> | undefined {
   const o = objectOf(value, 'orchestrator.quietChat', '{ "lothsahn": true }');
-  const out: Record<string, boolean> = {};
+  const out: Record<string, boolean> = { ...(now ?? {}) };
   for (const [k, v] of Object.entries(o)) {
     const login = users.find((u) => u.toLowerCase() === k.trim().toLowerCase());
     if (!login) throw new Error(`orchestrator.quietChat: no login ${JSON.stringify(k.slice(0, 40))}; the logins are ${users.join(', ') || '(none)'}`);
-    if (typeof v !== 'boolean') throw new Error(`orchestrator.quietChat.${login} is true or false`);
-    out[login.toLowerCase()] = v;
+    if (v === null) delete out[login.toLowerCase()];
+    else if (typeof v !== 'boolean') throw new Error(`orchestrator.quietChat.${login} is true, false or null (drop it)`);
+    else out[login.toLowerCase()] = v;
   }
-  return out;
+  return Object.keys(out).length ? out : undefined;
 }
 
 /**
@@ -848,7 +850,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'orchestrator.timerFilingsPerMessage':
       return checkTimerFilings(value, users ?? []);
     case 'orchestrator.quietChat':
-      return checkQuietChat(value, users ?? []);
+      return checkQuietChat(value, users ?? [], cfg?.orchestrator?.quietChat);
     case 'attachments.maxPerMessage': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < MAX_ATTACHMENTS_RANGE.min || n > MAX_ATTACHMENTS_RANGE.max) throw new Error(`attachments.maxPerMessage is a whole number of files from ${MAX_ATTACHMENTS_RANGE.min} to ${MAX_ATTACHMENTS_RANGE.max}`);

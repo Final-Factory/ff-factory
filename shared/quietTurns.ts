@@ -2,15 +2,16 @@
 // of mine. Is there some way to silence a lot of this noise without breaking the site?"). With a person's `quietChat` setting
 // on, their own orchestrator chat hides the routine harness turns: a turn no person started ([dispatch], [worker update],
 // [ledger cleanup], a timer, a check-in, ...) that asks them nothing, leaves them no [for you] message and whose replies are
-// empty or a bare mark ("-"). Only the page hides them: the transcript, the logs and search keep every turn, and the
-// orchestrator runs each turn as before. A "Show hidden" toggle over the chat brings them back (lothsahn: "in case I want to
-// debug").
+// empty, a bare mark ("-") or a bare "ok"/"noted". Only the page hides them: the transcript, the logs and search keep every
+// turn, and the orchestrator runs each turn as before. The chat's "Show routine turns" box brings them back (lothsahn: "in
+// case I want to debug").
 //
-// The rule fails open: any word of the orchestrator's, any question, card, permission wait, error or message of a person
-// shows the whole turn. There is no "quiet" mark for the orchestrator to set (w7859's design check): the empty or "-" reply
-// its brief already asks for when a turn has nothing for its person is that mark, and an explicit one would let a slip hide
-// a turn that does say something; here a reply that says anything shows. No imports from the page or the server beyond
-// import-free shared files, so the browser bundle and `node --test` both load it.
+// The rule fails open: a reply with more than those few words, a question card, a permission wait, an error, a person's
+// message or reaction, and a harness line that needs the person (ALWAYS_SHOWS, parseNotice's attention) show the whole turn.
+// There is no "quiet" mark for the orchestrator to set (w7859's design check): with quiet chat on, its brief (agents.ts
+// personalBrief) asks for a "-" reply in a turn with nothing for its person, and that reply is the mark; an explicit mark
+// would let a slip hide a turn that does say something, while here a reply that says anything shows. No imports from the
+// page or the server beyond import-free shared files, so the browser bundle and `node --test` both load it.
 import { isAskTool } from './ask.ts';
 import { splitForYou } from './forYou.ts';
 import { parseNotice } from './notices.ts';
@@ -32,11 +33,19 @@ export function isTrivialReply(text: string): boolean {
   return TRIVIAL.test(text);
 }
 
+/**
+ * Harness lines that need the person though parseNotice does not mark them: a heartbeat (it asks for a status line to them),
+ * another owner's note on their work, and the dispatcher's word that a request stalled, may wait forever or was handed to
+ * them (each a decision or news that is theirs; server/orchestrators.ts dispatchNotice).
+ */
+const ALWAYS_SHOWS = /^\[(?:heartbeat|from another owner)\]|^\[dispatch\] w\d+ .*": (?:stalled:|may wait forever:|handed to you\b)/;
+
 /** Whether a harness or person line in the transcript makes its turn one the person must see. */
 function userShows(e: Extract<TranscriptEvent, { kind: 'user' }>): boolean {
   if (e.from === 'human') return true;
   // A person's reaction reaches the orchestrator as a harness line: that turn is theirs.
   if (parseReaction(e.text)) return true;
+  if (ALWAYS_SHOWS.test(e.text)) return true;
   // [needs you], another person's message, a worker's permission wait, a dispatcher's question, a blocked editor.
   return parseNotice(e.text).attention;
 }
@@ -62,30 +71,44 @@ function shows(e: TranscriptEvent): boolean {
   }
 }
 
+type Turn = { uuid?: string; events: TranscriptEvent[]; show: boolean };
+
 /**
- * The seqs of the events in routine turns: what a quiet chat hides. A turn runs from a message in (a 'user' event after the
- * last turn's 'result', or the first) to its 'result'; a turn still running is judged on what it holds so far, so it shows
- * the moment it says something. Events before the first message in (a resumed transcript's tail) are never hidden.
+ * The seqs of the events in routine turns: what a quiet chat hides. Each message in (a 'user' event) opens a turn of its own;
+ * what the orchestrator does goes to the oldest turn still open (the one the CLI is on), and a 'result' closes the turns it
+ * answers (its `answers` uuids: a message queued while a turn ran is answered by a result of its own, server/sessions.ts,
+ * w2007), together: one shows them all. A result that names none of them (an older transcript, a message without a uuid)
+ * closes every open turn, as one. A turn still running is judged on what it holds so far, so it shows the moment it says
+ * something. Events before the first message in (a resumed transcript's tail) are never hidden.
  */
 export function quietSeqs(events: readonly TranscriptEvent[]): Set<number> {
   const hidden = new Set<number>();
-  let turn: TranscriptEvent[] | null = null;
-  let show = false;
-  const close = () => {
-    if (turn && !show) for (const e of turn) hidden.add(e.seq);
-    turn = null;
-    show = false;
+  let open: Turn[] = [];
+  const hide = (turns: Turn[]) => {
+    if (turns.some((t) => t.show)) return;
+    for (const t of turns) for (const e of t.events) hidden.add(e.seq);
   };
   for (const e of events) {
-    if (!turn) {
-      if (e.kind !== 'user') continue;
-      turn = [];
+    if (e.kind === 'user') {
+      open.push({ uuid: e.uuid, events: [e], show: userShows(e) });
+      continue;
     }
-    turn.push(e);
-    if (!show && shows(e)) show = true;
-    if (e.kind === 'result') close();
+    if (!open.length) continue;
+    if (e.kind === 'result') {
+      const named = e.answers?.length ? open.filter((t) => t.uuid && e.answers!.includes(t.uuid)) : [];
+      const closing = named.length ? named : open;
+      // The result itself belongs with what it closes; a failed one shows them.
+      closing[0].events.push(e);
+      if (shows(e)) closing[0].show = true;
+      hide(closing);
+      open = open.filter((t) => !closing.includes(t));
+      continue;
+    }
+    open[0].events.push(e);
+    if (!open[0].show && shows(e)) open[0].show = true;
   }
-  close();
+  // Still running: each open turn on its own.
+  for (const t of open) hide([t]);
   return hidden;
 }
 
