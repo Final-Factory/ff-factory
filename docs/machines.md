@@ -930,7 +930,7 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - An installer that ends by itself while its pid is looked up is answered as it is, and nothing is killed.
 - **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
   hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
-  - labels `ffu-windows,ffu-gpu`, priority 7 (BelowNormal);
+  - labels `ffu,ffu-gpu` (w7959: the OS is GitHub's own `Windows` label, which config.cmd adds), priority 7 (BelowNormal);
   - the NVIDIA card only (`WGPU_ADAPTER_NAME=NVIDIA`, `VK_LOADER_DRIVERS_DISABLE=amd-vulkan64.json`);
   - one build slot, 4 build jobs, 2 test jobs, a 12 GB target limit;
   - FF Factory's stamped python first on the runner's PATH when `tools\python`'s stamp checks.
