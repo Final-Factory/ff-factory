@@ -774,3 +774,33 @@ test('w7745 (lothsahn, 2026-12-03): the final write raises below-normal priority
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('w7745 review 11 (P2): a value the heal wrote never overwrites one the portal holds; the portal\'s goes into the file', async () => {
+  const dir = tmp('healkeep');
+  try {
+    const file = path.join(dir, 'machine.json');
+    const live = { ...fenced, sandboxIdleStopMinutes: 5 };
+    const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    await machineConfigWrite(file, first, live, { repair: async () => [] });
+    const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    await machineConfigWrite(file, again, live, { platform: 'win32', repair: async () => [], heal: true });
+    const now = readMachineConfigFile(file);
+    assert.ok(now.state === 'read');
+    const portal = (JSON.parse(now.text) as { portal: Record<string, unknown> }).portal;
+    assert.equal(portal.slotRepos, 'all');
+    // A person's choices on the portal, with no agreement yet (a first turn-on) and with an older agreement.
+    for (const base of [undefined, { slotRepos: 'off', unityBelowNormal: false }]) {
+      const sync = portalConfigSync(portal, { slotRepos: 'off', unityBelowNormal: false }, base);
+      assert.equal(sync.plan.take.find((t) => t.key === 'slotRepos'), undefined, `slot repos off stands (base ${JSON.stringify(base)})`);
+      assert.equal(sync.plan.take.find((t) => t.key === 'unityBelowNormal'), undefined, `below-normal false stands (base ${JSON.stringify(base)})`);
+      assert.equal(sync.write.slotRepos, 'off');
+      assert.equal(sync.write.unityBelowNormal, false);
+    }
+    assert.equal(portalConfigSync(portal, { slotRepos: 'new' }, undefined).write.slotRepos, 'new', "a person's new stands too");
+    // Unset on the portal (biscuit, LothLaptop): it takes the heal's value; once agreed, a file change is taken as before.
+    assert.deepEqual(portalConfigSync(portal, {}, undefined).plan.take.find((t) => t.key === 'slotRepos')?.to, 'all');
+    assert.deepEqual(portalConfigSync({ slotRepos: 'all' }, { slotRepos: 'new' }, { slotRepos: 'all' }).write.slotRepos, 'new', 'the portal moved since: its value');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -553,8 +553,11 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 - **Slot repos** (the brief's "slot repos everywhere", no go needed): the same final write puts `slotRepos: "all"` into
   the file's portal section where it is unset, on every OS, and the portal takes it. The daemon then converts each
   worktree sandbox only while it is idle or at a placement, keeping its branch, index, stash, uncommitted files and warm
-  Library (machines.md, "Slot repos (w5614)"); storeLock and runnerPlace are raised by a later update once no worktree is
-  left. A person's `new` or `off` stays.
+  Library (machines.md, "Slot repos (w5614)"); storeLock and runnerPlace are raised by a later update once the main clone
+  has no worktree left at all (`mainCloneWorktrees`: a person's own worktree of it holds them back too, since the daemon
+  never converts one). A person's `new` or `off` (and below-normal `false`) stays: the portal never takes a file value
+  that is the heal's and not the agreed one over a value it holds (`portalConfigSync`, w7745 review 11), and writes its
+  own into the file instead.
 - **Not healed, only reported:** the fences and sizing.
 - **The way back:** `machine_standard warn` on the ops worker's `machine_update` (by ssh or over the daemon's link), or
   `-MachineStandard warn` (install.ps1) / `--machine-standard warn` (install.sh, worker.ts) on an install or update. It is
