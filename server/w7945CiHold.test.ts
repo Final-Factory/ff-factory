@@ -14,7 +14,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { checksState, runsState, type PrState } from './blockerWatch.ts';
 import { blockerVerdict, CI_RERUN_WAIT_MS, gatesOf, type BlockerFacts } from '../shared/blockers.ts';
-import { cancelledNote, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, prList } from './ciHold.ts';
+import { cancelledNote, cancelledOnly, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
 import type { Config } from './config.ts';
 import type { CiHold, Requester, SessionInfo, UserInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 
@@ -23,7 +23,8 @@ const T0 = Date.parse('2026-12-03T16:00:00Z');
 const at = (ms: number) => new Date(T0 + ms).toISOString();
 const FFU = 'Final-Factory/ffu';
 const LOTH: Requester = { userId: 'lothsahn', displayName: 'lothsahn' };
-const PEOPLE: UserInfo[] = [{ ...LOTH, role: 'owner' }];
+const SAM: Requester = { userId: 'sam', displayName: 'Sam' };
+const PEOPLE: UserInfo[] = [{ ...LOTH, role: 'owner' }, { ...SAM, role: 'member' }];
 
 test('w7945: a reading of only cancelled runs or checks says "cancelled, not failed"; a mixed one still fails', () => {
   const ref = `${FFU}#1500`;
@@ -43,12 +44,12 @@ test('w7945: a reading of only cancelled runs or checks says "cancelled, not fai
   const mc = checksState(checks(['ci', 'CANCELLED'], ['clippy', 'FAILURE']), ref);
   assert.equal(mc.cancelled, undefined);
   assert.match(mc.text, /2 of 2 checks failed/);
-  // In ffu (away runner labels) a failed leg ends the wait while others run (w3272); a cancelled one no longer does.
+  // In ffu (away runner labels) a finished bad leg ends the wait while others run (w3272), a cancelled one included: a job
+  // cancelled at its time limit reads cancelled, and a hang must keep waking its worker as a failure does.
   const running = { name: 'b', status: 'IN_PROGRESS', conclusion: undefined };
-  assert.equal(checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' }, running] }, ref).done, false, 'a cancel among running legs waits');
-  const fast = checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' }, { name: 'clippy', status: 'COMPLETED', conclusion: 'FAILURE' }, running] }, ref);
-  assert.equal(fast.done, true, 'a real failure still ends it at once');
-  assert.match(fast.text, /2 of 3 checks failed/);
+  const fast = checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' }, running] }, ref);
+  assert.equal(fast.done, true);
+  assert.match(fast.text, /1 of 2 checks failed/, 'with a leg still running it is not "only cancelled": unchanged');
 });
 
 test('w7945: a gate a hold set stays open whatever its PR does; a CI wait given back waits 15 min for a re-run of cancelled runs', () => {
@@ -73,7 +74,11 @@ test('w7945: a gate a hold set stays open whatever its PR does; a CI wait given 
   // A plain CI wait (no hold) still clears on a cancel, as on a failure: the worker is woken and told it was cancelled.
   const plain: WorkBlocker = { kind: 'ci', ref: `${FFU}#1500`, what: 'CI', at: at(0), by: 'worker s1' };
   assert.equal(blockerVerdict(plain, f(cancelled)).state, 'clear');
-  assert.match(cancelledNote(`${FFU}#1500`), /cancelled, not failed.*re-run the cancelled runs once/s);
+  assert.match(cancelledNote(`${FFU}#1500`), /cancelled, not failed.*time limit.*re-run the cancelled runs once/s);
+  // The resume's note: one gate's failure next to another's cancel is a failure (BlockerWatch.clearAll joins their reasons).
+  assert.equal(cancelledOnly(cancelled.text), true);
+  assert.equal(cancelledOnly(`${cancelled.text}; CI on ${FFU}#1501 finished: 1 of 1 workflow runs failed (ci: failure)`), false);
+  assert.equal(cancelledOnly(`${cancelled.text}; CI on ${FFU}#1501 finished: 1 of 2 checks failed (clippy)`), false);
 });
 
 test('w7945: ciHold helpers: its input, which CI it holds, when it clears', () => {
@@ -99,6 +104,7 @@ test('w7945: ciHold helpers: its input, which CI it holds, when it clears', () =
   assert.match(ciHoldClears(h, f({ 1605: 'merged', 1606: 'closed' }))!, /#1606 closed unmerged/);
   assert.match(ciHoldClears(h, f({}, { holderOpen: false }))!, /request it was set on closed/);
   assert.match(ciHoldClears(h, f({}, { now: T0 + CI_HOLD_MAX_MS }))!, /lapsed after 24 h/);
+  assert.equal(holderOf(h), 'w7942');
 });
 
 type Sent = { id: string; text: string };
@@ -162,7 +168,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
 
 test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn once, and gives the waits back one a minute once its PRs merge', async (t) => {
   const { store, o, sent, cancelled, onCi, item, session, chat, setNow } = await setup(t);
-  store.putWork(item('w7942', { title: 'ffu queue-jump' }));
+  onCi('w7942', 's0', `${FFU}#1503`); // the request the hold serves runs its own CI
   onCi('w100', 's1', `${FFU}#1500`, at(-30 * MIN));
   onCi('w101', 's2', `${FFU}#1501`, at(-20 * MIN));
   onCi('w102', 's3', `${FFU}#1605`); // CI on the hold's own PR keeps running
@@ -172,6 +178,9 @@ test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn onc
   const dispatcher = chat({ orchestratorRole: 'dispatcher' });
 
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /^Error: for:/, 'the dispatcher names the person');
+  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Sam' }), /only an owner can set one, and Sam is not one/);
+  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'nobody' }), /no person "nobody"/);
+  assert.throws(() => o.ciHold(chat({ orchestratorRole: 'personal', requestedBy: SAM }), { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /only an owner can set one/);
   assert.throws(() => o.ciHold(person, { repo: FFU, prs: [1605], request: 'w9999', why: 'go first' }), /not in the ledger/);
   const said = o.ciHold(person, { repo: FFU, prs: [1605, 1606, 1607], request: 'w7942', why: 'cancel the queue so these go first, then re-run them' });
   assert.match(said, /^Set w7942\.h1: PR CI on Final-Factory\/ffu waits for #1605, #1606 and #1607 merging\. Held now: w100, w101; told now \(in a turn\): s1\./);
@@ -186,21 +195,34 @@ test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn onc
   assert.deepEqual(w100.ciHeld!.gates.map((g) => g.ref), [`${FFU}#1500`]);
   assert.equal(gatesOf(store.work.get('w102')!)[0].kind, 'ci', "the hold's own PR still waits on its CI");
   assert.equal(gatesOf(store.work.get('w103')!)[0].kind, 'ci', 'another repo is not held');
+  assert.equal(gatesOf(store.work.get('w7942')!)[0].kind, 'ci', 'nor the request the hold serves');
   assert.deepEqual(cancelled, ['s2'], "s2's pending check-in is cancelled (and kept for its unblock)");
   assert.equal(store.work.get('w101')!.heldCheckIns?.[0]?.session, 's2');
   assert.deepEqual(sent.map((s) => s.id), ['s1'], 'only the worker mid-turn is told; a stopped one is not woken');
   assert.match(sent[0].text, /^\[CI hold\] lothsahn holds PR CI on Final-Factory\/ffu until #1605, #1606 and #1607 merge .*Do not re-run, re-push or dispatch its CI/s);
 
-  // Each look: nothing is told twice; a CI wait set later in the repo is held as it is set.
+  // A CI wait set later in the repo runs: green or red it wakes its worker as ever; only cancelled runs are held.
   const open = (ref: string): PrState => ({ state: 'open', text: `PR ${ref} is open` });
   setNow(2 * MIN);
   onCi('w104', 's5', `${FFU}#1502`);
-  const pass1 = o.ciHoldsPass(open);
-  assert.deepEqual(pass1.map(([id]) => id), ['w104']);
-  assert.equal(sent.length, 1);
+  assert.deepEqual(o.ciHoldsPass(open), []);
+  const reading: Record<string, { done: boolean; cancelled?: true }> = { [`${FFU}#1502`]: { done: false } };
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), [], 'still running');
+  reading[`${FFU}#1502`] = { done: true };
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), [], 'failed or green: its worker wakes as ever');
+  reading[`${FFU}#1502`] = { done: true, cancelled: true };
+  reading[`${FFU}#1503`] = { done: true, cancelled: true };
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]).map(([id]) => id), ['w104'], 'cancelled: held, and not the hold\'s own request');
+  assert.equal(sent.length, 1, 'nothing told twice; s5 is stopped');
   assert.equal(store.work.get('w104')!.ciHeld?.hold, 'w7942.h1');
   assert.match(o.ciHold(person, {}), /w7942\.h1: PR CI on Final-Factory\/ffu waits for .*holding \(on w7942; 3 held\)/);
 
+  // The request it serves stalls: the hold stays (only a close lifts it).
+  const holder = store.work.get('w7942')!;
+  holder.status = 'stalled';
+  store.putWork(holder);
+  o.ciHoldsPass(open);
+  assert.equal(h.cleared, undefined, 'a stalled request still holds');
   // #1606 merged, the rest open: still held.
   const states: Record<string, PrState['state']> = { 1605: 'merged', 1606: 'merged', 1607: 'open' };
   const pr = (ref: string): PrState => ({ state: states[ref.split('#')[1]], text: `PR ${ref} ${states[ref.split('#')[1]]}` });
@@ -221,8 +243,8 @@ test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn onc
   assert.deepEqual(o.ciHoldsPass(pr).map(([id]) => id), [], 'a second look in the same minute releases none');
   setNow(20 * MIN + CI_HOLD_STAGGER_MS);
   assert.deepEqual(o.ciHoldsPass(pr).map(([id]) => id), ['w101']);
-  setNow(20 * MIN + 2 * CI_HOLD_STAGGER_MS);
-  assert.deepEqual(o.ciHoldsPass(pr).map(([id]) => id), ['w104']);
+  setNow(20 * MIN + 10 * CI_HOLD_STAGGER_MS);
+  assert.deepEqual(o.ciHoldsPass(pr).map(([id]) => id), ['w104'], 'after a long gap (a restart) still one a look');
   assert.equal(sent.length, 1, 'no worker was woken by the clearing itself');
   assert.equal(gatesOf(store.work.get('w101')!)[0].kind, 'ci');
 });
@@ -231,7 +253,7 @@ test('w7945: lifting a hold gives the waits back; a request whose worker moved o
   const { store, o, onCi, item, chat, setNow } = await setup(t);
   store.putWork(item('w7942'));
   onCi('w100', 's1', `${FFU}#1500`);
-  onCi('w101', 's2', `${FFU}#1501`);
+  onCi('w101', 's2', `${FFU}#1501`, at(-9 * MIN));
   const dispatcher = chat({ orchestratorRole: 'dispatcher' });
   assert.match(o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'queue-jump', for: 'lothsahn' }), /Held now: w100, w101/);
   assert.equal(store.work.get('w7942')!.ciHolds![0].by, 'the dispatcher, for lothsahn');

@@ -72,7 +72,7 @@ import { minPriorityText } from '../shared/capacity.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
-import { afterHoldText, cancelledNote, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import { afterHoldText, cancelledNote, cancelledOnly, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -5256,8 +5256,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // Not the "read its checks" hint when CI could not start (w907: the PR conflicts, or its head never got a run): the worker pushes first.
     // w3906: nor when GitHub refused the merge on green as not mergeable: the job is to merge main in, push and block again.
     // w7945: nor when its runs were cancelled, not failed: there is nothing red to read, and the cancel may be on purpose.
-    const cancelled = ciGates.length > 0 && /cancelled, not failed/.test(cleared);
-    const ci = ciGates.length > 0 && !cancelled && !/CI can't run|no CI run exists|not mergeable as it stands/.test(cleared);
+    // Its hint is added to the usual one, never instead of it: a job cancelled at its time limit reads cancelled too.
+    const cancelled = ciGates.length > 0 && cancelledOnly(cleared);
+    const ci = ciGates.length > 0 && !/CI can't run|no CI run exists|not mergeable as it stands/.test(cleared);
     // A deploy (w890): its worker was released while it waited, and does its check after the deploy now.
     const deploy = gates.some((g) => g.kind === 'deploy');
     const prs = ciGates.map((g) => g.ref).filter(Boolean).join(', ');
@@ -5544,10 +5545,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string }): string {
     const owner = this.ownerOf(chat.info);
-    const who = owner?.displayName ?? (input.for?.trim() ? `the dispatcher, for ${input.for.trim()}` : undefined);
     const all = [...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ w, h })));
+    // A hold parks every person's CI waits in the repo: only an owner sets or lifts one, through their own orchestrator or
+    // the dispatcher acting for them (`for`, a person of this portal).
+    const whoFor = (doing: string): string => {
+      const person = owner ?? (input.for?.trim() ? this.personNamed(input.for, `to ${doing} a CI hold for`) : undefined);
+      if (!person) throw new Error(`for: the owner whose decision this is (the dispatcher can ${doing} a CI hold only on an owner's behalf: their name)`);
+      if (!this.isOwnerRole(person.userId)) throw new Error(`a repo-wide CI hold parks every person's CI waits in the repo: only an owner can ${doing} one, and ${person.displayName} is not one`);
+      return owner ? owner.displayName : `the dispatcher, for ${person.displayName}`;
+    };
     if (input.lift?.trim()) {
-      if (!who) throw new Error('for: the person whose decision lifting it is (the dispatcher lifts a CI hold only for a person)');
+      const who = whoFor('lift');
       const id = input.lift.trim().toLowerCase();
       const hit = all.find(({ h }) => h.id === id);
       if (!hit) throw new Error(`no CI hold "${input.lift}"${all.length ? `; there are ${all.map(({ h }) => h.id).join(', ')}` : ''}`);
@@ -5562,12 +5570,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const live = all.filter(({ h }) => !h.cleared || this.now().getTime() - Date.parse(h.cleared.at) < 86_400_000);
       return live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (on ${w.id}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
     }
-    if (!who) throw new Error('for: the person whose decision this hold is (the dispatcher sets a CI hold only on a person\'s behalf: their name)');
+    const who = whoFor('set');
     const problem = ciHoldProblem(input);
     if (problem) throw new Error(problem);
     const w = input.request ? this.store.work.get(input.request.trim().toLowerCase()) : undefined;
     if (!w) throw new Error(`request: the open request this hold serves (the one whose PRs go first, or that cancelled the runs)${input.request ? `; ${input.request} is not in the ledger` : ''}`);
-    if (!isOpen(w)) throw new Error(`${w.id} is ${w.status}: a hold is kept on an open request, and lifts when it closes`);
+    if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a hold is kept on an open request, and lifts when it closes`);
     const repo = input.repo!.trim();
     const same = all.find(({ h }) => !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
     if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${prList(same.h.prs)}): lift it first (lift "${same.h.id}"), then set the new one`);
@@ -5579,7 +5587,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
     console.log(`ledger: ${ciHoldLine(h)}`);
     const { held, told } = this.applyCiHold(h);
-    return `Set ${h.id}: PR CI on ${repo} waits for ${prList(prs)} merging. ${held.length ? `Held now: ${held.join(', ')}` : 'No request is Blocked on CI there now'}${told.length ? `; told now (in a turn): ${told.join(', ')}` : ''}. A stopped worker is not woken: it hears of the hold in its one wake after it clears. Requests that block on CI there later are held as they do. It clears when ${prList(prs)} have all merged (or closed), when lifted, when ${w.id} closes, or after ${CI_HOLD_MAX_MS / 3600_000} h; then each held request gets its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s, and waits up to ${CI_RERUN_WAIT_MS / 60_000} min for its cancelled runs to be re-run before its worker is woken to re-run them once.`;
+    return `Set ${h.id}: PR CI on ${repo} waits for ${prList(prs)} merging. ${held.length ? `Held now: ${held.join(', ')}` : 'No request is Blocked on CI there now'}${told.length ? `; told now (in a turn): ${told.join(', ')}` : ''}. A stopped worker is not woken: it hears of the hold in its one wake after it clears. A CI wait there that later reads only cancelled runs is held too, instead of waking its worker; one that passes or fails wakes it as ever. It clears when ${prList(prs)} have all merged (or closed), when lifted, when ${w.id} closes, or after ${CI_HOLD_MAX_MS / 3600_000} h; then each held request gets its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s, and waits up to ${CI_RERUN_WAIT_MS / 60_000} min for its cancelled runs to be re-run before its worker is woken to re-run them once.`;
   }
 
   /**
@@ -5588,14 +5596,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * handed back when it is unblocked), and a worker in a turn is told once now; a stopped one is not woken (a wake is what
    * re-ran the cancelled CI on 2026-12-03): it hears of the hold in its one wake after the hold clears (afterHold).
    */
-  applyCiHold(h: CiHold): { held: string[]; told: string[] } {
+  applyCiHold(h: CiHold, only: (g: WorkBlocker) => boolean = () => true): { held: string[]; told: string[] } {
     const now = this.now().toISOString();
     const held: string[] = [];
     const told: string[] = [];
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked' || !w.blocked) continue;
+      // The request the hold serves runs its own CI (its PRs are the ones going first; a stand-in gate on them would park it).
+      if (w.id === holderOf(h)) continue;
       const gates = gatesOf(w);
-      const aside = gates.filter((g) => heldBy(g, h));
+      const aside = gates.filter((g) => heldBy(g, h) && only(g));
       if (!aside.length) continue;
       const left = gates.filter((g) => !aside.includes(g));
       const by = aside[0].by;
@@ -5607,7 +5617,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
       const kept = (w.ciHeld?.hold === h.id ? w.ciHeld.gates : []).filter((g) => !aside.some((a) => sameGate(a, g)));
       w.ciHeld = { hold: h.id, at: w.ciHeld?.hold === h.id ? w.ciHeld.at : now, gates: [...kept, ...aside.map(({ read: _read, ...g }) => g)], ...(w.ciHeld?.hold === h.id && w.ciHeld.told ? { told: w.ciHeld.told } : {}) };
-      w.gateResumes = undefined;
       const refs = aside.map((g) => g.ref!);
       const setters = [...new Set(aside.map(gateSetter).filter((x): x is string => !!x))];
       const cancelled = setters.map((sid) => this.cancelCheckIns(w, sid)).join('');
@@ -5632,6 +5641,22 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w7945, each look of the blocker watch, after CI is read and before any gate clears: a CI wait in a held repo whose runs
+   * finished only cancelled waits for the hold's PRs instead of waking its worker. One that passed or failed wakes it as ever.
+   */
+  ciHoldCatch(ci: (ref: string, head?: string) => { done: boolean; cancelled?: true } | undefined): [string, string][] {
+    const did: [string, string][] = [];
+    for (const w of [...this.store.work.values()]) {
+      for (const h of w.ciHolds ?? []) {
+        if (h.cleared) continue;
+        const caught = (g: WorkBlocker) => !g.afterHold && !!g.ref && !!ci(g.ref, g.head)?.done && !!ci(g.ref, g.head)?.cancelled;
+        for (const id of this.applyCiHold(h, caught).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled; it waits for ${prList(h.prs)} merging instead of waking its worker`]);
+      }
+    }
+    return did;
+  }
+
+  /**
    * w7945, each look of the blocker watch: a hold whose PRs have all merged or closed, whose request closed, or that lapsed,
    * clears; one still holding sets aside the CI waits set since. The requests of a cleared hold get their CI wait back
    * (with afterHold), oldest held first, one every CI_HOLD_STAGGER_MS from its clearing. Returns request id to what was done.
@@ -5644,11 +5669,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       for (const h of w.ciHolds ?? []) {
         holds.set(h.id, { h, w });
         if (h.cleared) continue;
-        const why = ciHoldClears(h, { now: now.getTime(), holderOpen: isOpen(w), pr });
-        if (!why) {
-          for (const id of this.applyCiHold(h).held) did.push([id, `CI hold ${h.id}: its CI wait on ${h.repo} waits for ${prList(h.prs)} merging`]);
-          continue;
-        }
+        const why = ciHoldClears(h, { now: now.getTime(), holderOpen: !workClosed(w), pr });
+        if (!why) continue;
         h.cleared = { at: now.toISOString(), why };
         this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
         this.store.putWork(w);
@@ -5668,10 +5690,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         continue;
       }
       if (h && !h.cleared) continue;
-      // The i-th request a hold gives back gets it CI_HOLD_STAGGER_MS * i after the hold cleared, however often the watch looks.
-      if (h?.cleared && now.getTime() < Date.parse(h.cleared.at) + (h.released ?? 0) * CI_HOLD_STAGGER_MS) continue;
+      // One request a CI_HOLD_STAGGER_MS, however often the watch looks and however long it did not (a restart).
+      if (h?.releasedAt && now.getTime() - Date.parse(h.releasedAt) < CI_HOLD_STAGGER_MS) continue;
       if (h && holder) {
-        h.released = (h.released ?? 0) + 1;
+        h.releasedAt = now.toISOString();
         this.store.putWork(holder.w);
       }
       const text = h ? afterHoldText(h) : `the CI hold ${c.hold} that held it is gone`;

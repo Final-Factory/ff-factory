@@ -1605,18 +1605,22 @@ workers re-ran their CI, which undid the cancel. Two things now stop that:
 - **A cancel is told as a cancel.** A CI wait whose runs or checks all ended cancelled, with none failed, reads
   "N of M workflow runs cancelled, not failed (…)", and the worker it wakes is told that nothing in its change failed.
   It is told to look for a message asking it to wait, and with none, to re-run the cancelled runs once
-  (`gh run rerun`) and block again. A mix of cancelled and failed runs is still a failure, read and told as before.
-  In ffu, whose checks fail fast while other legs still run (w3272), a cancelled leg no longer ends the wait; a failed
-  one still does. Auto-deploy still treats a cancelled run as not green.
-- **`ci_hold`**, an orchestrator tool. A person's own orchestrator can use it, and so can the dispatcher for a person it
-  names in `for`. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
+  (`gh run rerun`) and block again. A mix of cancelled and failed runs is still a failure, read and told as before,
+  and so is one gate's failure next to another's cancel. GitHub also reports a job that hit its time limit as
+  cancelled, so the worker keeps the usual failure hints and is told to read the log first: a hang is its own to fix.
+  For the same reason ffu's fail-fast (w3272) is unchanged: a finished cancelled leg still ends the wait while others
+  run. Auto-deploy still treats a cancelled run as not green.
+- **`ci_hold`**, an orchestrator tool, for owners only: a personal orchestrator of an owner sets one for its owner,
+  and the dispatcher for an owner it names in `for`; a member's is refused. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
   words). The hold is kept on the open request it serves (`request`), with an id such as `w7942.h1`. One hold per
   repo. Without arguments the tool lists the holds; `lift` with an id lifts one.
 
 While a hold is in place:
 
-- Every request Blocked on CI on a pull request in that repo waits for the hold's PRs instead. This covers requests
-  that block there later, since the blocker watch looks every minute. CI on the hold's own PRs runs as usual.
+- Every request Blocked on CI on a pull request in that repo when the hold is set waits for the hold's PRs instead.
+  CI on the hold's own PRs runs as usual, and so does the CI of the request the hold serves.
+- A CI wait set in that repo later runs as usual: green or failed, it wakes its worker as ever. Only when its runs end
+  cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it.
 - Its CI gates are set aside (`WorkItem.ciHeld`), and `pr` gates marked `ciHold` stand in for them. These never clear
   by themselves.
 - Its workers' pending check-ins are cancelled and kept, and are handed back when it unblocks.
@@ -1626,7 +1630,7 @@ While a hold is in place:
 The hold clears when all its PRs have merged (or closed), when it is lifted, when its request closes, or after 24 hours.
 Then:
 
-- Each held request gets its CI wait back, oldest first, one a minute counted from the clearing. It stays Blocked on
+- Each held request gets its CI wait back, oldest first, at most one a minute (the first at once). It stays Blocked on
   CI.
 - Its worker is woken once. If the owner's re-run finishes, green or red, the worker is woken then and told about the
   hold. If its runs are still only cancelled 15 minutes after the hold cleared, the worker is woken to re-run them once

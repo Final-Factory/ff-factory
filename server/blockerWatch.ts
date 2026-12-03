@@ -74,7 +74,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass'>>;
+    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -394,6 +394,8 @@ export class BlockerWatch {
           else if (g.kind === 'pr' && !pr.has(g.ref)) pr.set(g.ref, await this.prOf(g.ref, this.d.githubPerson?.(w), gateSetAt.get(g.ref.toLowerCase())));
         }
       }
+      // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
+      for (const [id, why] of this.d.orchestrators.ciHoldCatch?.((ref, head) => ci.get(ciKey(ref, head))) ?? []) did.set(id, why);
       // w7760: GitHub's status, only while some head has no run (the one case it changes), from its cache most looks.
       this.ghStatus = [...ci.values()].some((c) => c?.none) ? await this.d.githubStatus?.().catch(() => undefined) : undefined;
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
@@ -1109,8 +1111,7 @@ export function checksState(pr: { state?: string; statusCheckRollup?: GhCheck[] 
   if (!checks.length) return { done: false, text: `${ref} has no checks yet`, none: true };
   const failed = checks.filter((c) => ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED'].includes((c.conclusion ?? c.state ?? '').toUpperCase()));
   // w3272: in a repository with away labels (ffu), a failed leg ends the wait at once, as the Actions-runs reading does.
-  // w7945: a cancelled leg is not a failed one: an owner's queue-wide cancel woke ffu's waits while their other legs ran.
-  const failFast = failed.some((c) => (c.conclusion ?? c.state ?? '').toUpperCase() !== 'CANCELLED') && awayLabelsOf(CI_REF.exec(ref)?.[1] ?? '').length > 0;
+  const failFast = failed.length > 0 && awayLabelsOf(CI_REF.exec(ref)?.[1] ?? '').length > 0;
   if (running.length && !failFast) return { done: false, text: `${running.length} of ${checks.length} checks on ${ref} still running` };
   // w7945: only cancelled ones, none still running: said so, never "failed".
   if (failed.length && !running.length && failed.every((c) => (c.conclusion ?? c.state ?? '').toUpperCase() === 'CANCELLED')) return { done: true, cancelled: true, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks cancelled, not failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` };

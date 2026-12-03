@@ -96,10 +96,23 @@ export function afterHoldText(h: CiHold): string {
   return `PR CI on ${h.repo} was held for ${prList(h.prs)} by ${h.by} (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"), and the hold cleared: ${h.cleared?.why ?? 'it was lifted'}`;
 }
 
+/** The request a hold is kept on ("w7942" of "w7942.h1"). */
+export function holderOf(h: Pick<CiHold, 'id'>): string {
+  return h.id.replace(/\.h\d+$/, '');
+}
+
+/**
+ * Whether the reasons a worker's gates cleared with say its CI was cancelled and nothing failed. Each gate's reason is in
+ * the text (BlockerWatch.clearAll joins them), so one gate's failure next to another's cancel is a failure.
+ */
+export function cancelledOnly(cleared: string): boolean {
+  return /cancelled, not failed/.test(cleared) && !/(runs|checks) failed/.test(cleared);
+}
+
 /** The hint a worker gets when its CI's runs were all cancelled, none failed, with no hold to explain it (w7945). */
 export function cancelledNote(prs: string): string {
   return (
-    ` Its runs were cancelled, not failed: nothing in your change failed. A cancel is often on purpose (an owner clearing the queue so other pull requests go first): read your request's log and any message about ${prs || 'its CI'} first, and leave it cancelled if one asks you to wait. ` +
-    `With none, re-run the cancelled runs once (gh run list --commit <head>, then gh run rerun <run>) and block on its CI again.`
+    ` Its runs were cancelled, not failed. A cancel is often on purpose (an owner clearing the queue so other pull requests go first): read your request's log and any message about ${prs || 'its CI'} first, and leave it cancelled if one asks you to wait. ` +
+    `A job that hit its time limit is cancelled too: if its log says so, it hung, and that is yours to fix. Otherwise re-run the cancelled runs once (gh run list --commit <head>, then gh run rerun <run>) and block on its CI again.`
   );
 }

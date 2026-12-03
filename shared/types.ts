@@ -3329,8 +3329,8 @@ export interface CiHold {
   at: string;
   /** Set once it cleared: every PR merged or closed, it was lifted, it lapsed, or its request closed. */
   cleared?: { at: string; why: string };
-  /** How many held requests it has given their CI wait back since it cleared (the stagger counts from it). */
-  released?: number;
+  /** When it last gave a held request its CI wait back (the next waits CI_HOLD_STAGGER_MS from it). */
+  releasedAt?: string;
 }
 
 /** w7945: the CI waits of a request that a repo-wide CI hold set aside. */
