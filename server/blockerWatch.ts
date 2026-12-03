@@ -1755,6 +1755,13 @@ async function awayNow(repo: string, run: Runner, opts: RunOptions, online?: (ma
   return awayLabels(mergeRunners(own, org), labels, online);
 }
 
+/** w7945 (review 15): whether a run's ended bad legs are all cancels that never ran on a runner for CANCEL_RAN_MS. */
+const lcOf = (x: string | null | undefined) => (x ?? '').toLowerCase();
+export function ownerCancel(jobs: readonly (Leg & { runner_name?: string | null; started_at?: string | null; completed_at?: string | null })[]): boolean {
+  const bad = jobs.filter((x) => !!x.conclusion && !['success', 'skipped', 'neutral'].includes(lcOf(x.conclusion)));
+  return bad.length > 0 && bad.every((x) => lcOf(x.conclusion) === 'cancelled' && !(x.runner_name && Date.parse(x.completed_at ?? '') - Date.parse(x.started_at ?? '') >= CANCEL_RAN_MS));
+}
+
 /**
  * w3147: mark each unfinished run that waits only on away legs as a green finish, in place; answers how many away legs it
  * skipped. w3272: and each unfinished run with a failed leg as a red one, whether or not a label is away now.
@@ -1775,6 +1782,13 @@ async function settleAwayRuns(repo: string, runs: (GhRun & { id?: number })[], a
     const s = settleJobs(jobs, away);
     if (!s) continue;
     w.status = 'completed';
+    // w7945 (review 15): an owner's cancel of an ffu batch run keeps it in progress for minutes (crosscompare runs always()),
+    // and fail-fast would read its cancelled legs as failed. When every bad leg is a cancel that did not run on a runner for
+    // CANCEL_RAN_MS (not a possible time-limit hang), the run is settled cancelled: told "cancelled, not failed" and held as one.
+    if (s.conclusion === 'failure' && ownerCancel(jobs)) {
+      w.conclusion = 'cancelled';
+      continue;
+    }
     w.conclusion = s.conclusion;
     if (s.conclusion === 'failure') w.name = `${w.name ?? w.id}${failedNote(s.failed)}`;
     else legs += s.legs;

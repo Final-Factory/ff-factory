@@ -1608,8 +1608,11 @@ workers re-ran their CI, which undid the cancel. Two things now stop that:
   (`gh run rerun`) and block again. A mix of cancelled and failed runs is still a failure, read and told as before,
   and so is one gate's failure next to another's cancel. GitHub also reports a job that hit its time limit as
   cancelled, so the worker keeps the usual failure hints and is told to read the log first: a hang is its own to fix.
-  For the same reason ffu's fail-fast (w3272) is unchanged: a finished cancelled leg still ends the wait while others
-  run. Auto-deploy still treats a cancelled run as not green.
+  ffu's fail-fast (w3272) still ends the wait when a leg failed while others run, and when a cancelled leg ran on a
+  runner for 5 minutes or more (it may have hit its time limit). An owner's cancel of a whole run, whose cancelled legs
+  never ran that long, is settled cancelled instead (`ownerCancel` in server/blockerWatch.ts, review 15): an ffu batch
+  run stays in progress for up to 14 minutes after a cancel while its `always()` crosscompare runs (measured on run
+  47145167276, 2026-12-03), and was read "failed" in that window. The rollup path's fail-fast and ff-pr's are unchanged. Auto-deploy still treats a cancelled run as not green.
 - **`ci_hold`**, an orchestrator tool, for owners only: a personal orchestrator of an owner sets one for its owner in
   a turn that owner started (or with `words`, the owner's earlier message quoted verbatim; `turnOwnWords`), never on a
   check-in or a worker's update alone, and the dispatcher only in a turn that owner started by writing to it, with no relayed message joined (`for`, checked
