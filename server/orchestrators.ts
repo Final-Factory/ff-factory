@@ -5699,7 +5699,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const gates = gatesOf(w);
       const setters = [...new Set(c.gates.filter(ready).map((g) => g.by))].filter((by) => gates.some((g) => g.ciHold === c.hold && g.by === by));
       if (!setters.length) continue;
-      const back = c.gates.filter((g) => setters.includes(g.by) && !gates.some((x) => sameGate(x, g))).map(({ heldCancelled, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? nowIso : g.at }));
+      // An earlier hold's afterHold goes: this wait was held again since, and its re-run window is that hold's no more.
+      const back = c.gates.filter((g) => setters.includes(g.by) && !gates.some((x) => sameGate(x, g))).map(({ heldCancelled, afterHold: _ah, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? nowIso : g.at }));
       const next = [...gates.filter((g) => !(g.ciHold === c.hold && setters.includes(g.by))), ...back];
       const rest = c.gates.filter((g) => !setters.includes(g.by));
       w.ciHeld = rest.length ? { ...c, gates: rest } : undefined;
@@ -5753,14 +5754,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w7945, each look of the blocker watch, after CI is read and before any gate clears: a CI wait in a held repo whose runs
    * finished only cancelled waits for the hold's PRs instead of waking its worker. One that passed or failed wakes it as ever.
    */
-  ciHoldCatch(ci: (ref: string, head?: string) => { done: boolean; cancelled?: true; green?: true } | undefined): [string, string][] {
+  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true } | undefined): [string, string][] {
     const did: [string, string][] = [];
     for (const w of [...this.store.work.values()]) {
       for (const h of w.ciHolds ?? []) {
         if (h.cleared) continue;
         // A wait an earlier hold gave back is caught by this one too (its cancelled runs must not be re-run while this holds).
         // Every CI gate of the worker must read cancelled (applyCiHold): one that failed or runs on keeps all of them.
-        const caught = (g: WorkBlocker) => g.afterHold?.hold !== h.id && !!g.ref && !!ci(g.ref, g.head)?.done && !!ci(g.ref, g.head)?.cancelled;
+        const caught = (g: WorkBlocker) => g.afterHold?.hold !== h.id && !!g.ref && !!ci(g.ref, g.head, g)?.done && !!ci(g.ref, g.head, g)?.cancelled;
         for (const id of this.applyCiHold(h, caught, true).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled; it waits for ${prList(h.prs)} merging instead of waking its worker`]);
       }
     }
@@ -5769,7 +5770,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   /**
    * w7945, each look of the blocker watch: a hold whose PRs have all merged or closed, whose request closed, or that lapsed,
-   * clears; one still holding sets aside the CI waits set since. The requests of a cleared hold get their CI wait back
+   * clears (a CI wait set while one holds is set aside by ciHoldCatch, once it reads cancelled). The requests of a cleared hold get their CI wait back
    * (with afterHold), oldest held first, one every CI_HOLD_STAGGER_MS from its clearing. Returns request id to what was done.
    */
   ciHoldsPass(pr: (ref: string) => PrState | undefined): [string, string][] {

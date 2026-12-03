@@ -14,7 +14,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { checksState, runsState, type PrState } from './blockerWatch.ts';
 import { blockerVerdict, CI_RERUN_WAIT_MS, gatesOf, type BlockerFacts } from '../shared/blockers.ts';
-import { cancelledNote, cancelledOnly, heldNote, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
+import { cancelledNote, heldNote, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
 import type { Config } from './config.ts';
 import type { CiHold, Requester, SessionInfo, UserInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 
@@ -76,10 +76,6 @@ test('w7945: a gate a hold set stays open whatever its PR does; a CI wait given 
   const plain: WorkBlocker = { kind: 'ci', ref: `${FFU}#1500`, what: 'CI', at: at(0), by: 'worker s1' };
   assert.equal(blockerVerdict(plain, f(cancelled)).state, 'clear');
   assert.match(cancelledNote(`${FFU}#1500`), /cancelled, not failed.*time limit.*re-run the cancelled runs once/s);
-  // The resume's note: one gate's failure next to another's cancel is a failure (BlockerWatch.clearAll joins their reasons).
-  assert.equal(cancelledOnly(cancelled.text), true);
-  assert.equal(cancelledOnly(`${cancelled.text}; CI on ${FFU}#1501 finished: 1 of 1 workflow runs failed (ci: failure)`), false);
-  assert.equal(cancelledOnly(`${cancelled.text}; CI on ${FFU}#1501 finished: 1 of 2 checks failed (clippy)`), false);
 });
 
 test('w7945: ciHold helpers: its input, which CI it holds, when it clears', () => {
@@ -459,16 +455,22 @@ test('w7945: a cancelled job that ran on a runner for 5 min or more reads ranLon
   const { ranLongOf, checksState } = await import('./blockerWatch.ts');
   const s = { done: true, cancelled: true as const, text: 'CI on o/r#1 finished: 1 of 1 workflow runs cancelled, not failed (ci)' };
   const jobs = (j: object[]) => async () => ({ code: 0, stdout: JSON.stringify({ jobs: j }), stderr: '' });
-  const runs = [{ id: 7, name: 'ci', conclusion: 'cancelled' }];
+  // Each case its own run: ranLongOf reads a finished attempt's jobs once (review 8).
+  const run = (id: number) => [{ id, name: 'ci', conclusion: 'cancelled' }];
   // Measured 2026-12-03 on Final-Factory/ffu: a queued job cancelled has no runner, and started_at is its created_at.
   const queued = { conclusion: 'cancelled', runner_name: null, started_at: '2026-12-03T14:34:01Z', completed_at: '2026-12-03T15:54:04Z' };
-  assert.equal((await ranLongOf(s, 'o/r', runs, jobs([queued]) as never)).ranLong, undefined);
+  assert.equal((await ranLongOf(s, 'o/r', run(1), jobs([queued]) as never)).ranLong, undefined);
   const ran = { conclusion: 'cancelled', runner_name: 'ffu-beast-2', started_at: '2026-12-03T14:00:00Z', completed_at: '2026-12-03T15:30:00Z' };
-  assert.equal((await ranLongOf(s, 'o/r', runs, jobs([queued, ran]) as never)).ranLong, true);
+  assert.equal((await ranLongOf(s, 'o/r', run(2), jobs([queued, ran]) as never)).ranLong, true);
   const short = { ...ran, completed_at: '2026-12-03T14:02:00Z' };
-  assert.equal((await ranLongOf(s, 'o/r', runs, jobs([short]) as never)).ranLong, undefined);
-  assert.equal((await ranLongOf(s, 'o/r', runs, (async () => ({ code: 1, stdout: '', stderr: 'HTTP 403' })) as never)).ranLong, true, 'unreadable jobs: woken, never held');
-  assert.equal((await ranLongOf({ done: true, text: 'x' }, 'o/r', runs, jobs([ran]) as never)).ranLong, undefined, 'only a cancelled reading');
+  assert.equal((await ranLongOf(s, 'o/r', run(3), jobs([short]) as never)).ranLong, undefined);
+  assert.equal((await ranLongOf(s, 'o/r', run(4), (async () => ({ code: 1, stdout: '', stderr: 'HTTP 403' })) as never)).ranLong, true, 'unreadable jobs: woken, never held');
+  assert.equal((await ranLongOf({ done: true, text: 'x' }, 'o/r', run(5), jobs([ran]) as never)).ranLong, undefined, 'only a cancelled reading');
+  let reads = 0;
+  const counted = async () => (reads++, { code: 0, stdout: JSON.stringify({ jobs: [ran] }), stderr: '' });
+  assert.equal((await ranLongOf(s, 'o/r', run(6), counted as never)).ranLong, true);
+  assert.equal((await ranLongOf(s, 'o/r', run(6), counted as never)).ranLong, true);
+  assert.equal(reads, 1, 'a finished attempt read once');
   const c = (startedAt: string, completedAt: string) => checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED', startedAt, completedAt }] }, 'o/r#1');
   assert.equal(c('2026-12-03T14:00:00Z', '2026-12-03T14:01:00Z').ranLong, undefined);
   assert.equal(c('2026-12-03T14:00:00Z', '2026-12-03T15:30:00Z').ranLong, true);

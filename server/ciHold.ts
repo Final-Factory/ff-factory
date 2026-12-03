@@ -101,14 +101,6 @@ export function holderOf(h: Pick<CiHold, 'id'>): string {
   return h.id.replace(/\.h\d+$/, '');
 }
 
-/**
- * Whether the reasons a worker's gates cleared with say its CI was cancelled and nothing failed. Each gate's reason is in
- * the text (BlockerWatch.clearAll joins them), so one gate's failure next to another's cancel is a failure.
- */
-export function cancelledOnly(cleared: string): boolean {
-  return /cancelled, not failed/.test(cleared) && !/(runs|checks) failed/.test(cleared);
-}
-
 /** The hint a worker woken for cancelled runs gets while a hold holds its repo (a request that also waited on other things). */
 export function heldNote(h: CiHold): string {
   return ` Its runs were cancelled, not failed, and on purpose (if its log says a job hit its time limit, it hung: that is yours to fix): ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears and then gives it back.`;

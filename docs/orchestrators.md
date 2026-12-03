@@ -1680,8 +1680,9 @@ Known limits: a request whose gates are cleared by hand with only a stamp (no ga
 that its CI was cancelled or held, and its worker is woken with the usual CI hints. A job cancelled at its time limit
 reads cancelled too (ffu#1328's first attempt, at its 90-minute limit). A hold tells it apart by its jobs (`ranLong`,
 `ranLongOf` in server/blockerWatch.ts): a cancelled job that ran on a runner for 5 minutes or more may be a time-limit
-hang, so its wait is never held and wakes its worker as without a hold, told of the hold and to read the log for a hang
-first. A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
+hang, so its wait is not held and wakes its worker as without a hold, told of the hold and to read the log for a hang
+first. That wake comes once: a CI wait on the same reading set after the watch first read it (the worker found no hang
+and blocked again, as its note says) is held like any cancel (`ranLongSeen` in BlockerWatch; review 8). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
 15:53Z clear-out have no `runner_name`, and their `started_at` is when they were queued, up to 80 minutes before the
 cancel). Jobs that cannot be read, more than three cancelled runs, and a check read with no times count as `ranLong` too:
 the hold errs to waking. A job with a time limit under 5 minutes is held like an owner's cancel. A request holds one hold's record at a time, so a request waiting on CI in two repos that each have a hold is

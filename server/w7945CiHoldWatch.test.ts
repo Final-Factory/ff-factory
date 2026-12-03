@@ -230,6 +230,22 @@ test('w7945 watch: a cancel after a long run on a runner (a time-limit hang) wak
   assert.match(held.note, /hit its time limit, it hung: that is yours to fix/);
 });
 
+test('w7945 watch: a time-limit cancel under a hold wakes its worker once; its wait set again after that is held, not woken every look (review 8)', async (t) => {
+  const s = await setup(t);
+  s.hold();
+  const first = await s.run(1, 30, 1, (mm) => {
+    if (mm === 3) s.ci[PR] = { ...CANCELLED, ranLong: true } as Reading;
+  });
+  assert.equal(first, 3);
+  assert.match(s.wakes[0].note, /block on its CI again/);
+  // The worker read the log (no hang) and blocked on its CI again, as its note says.
+  const w = s.store.work.get('w100')!;
+  s.store.putWork({ ...w, status: 'blocked', blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: at(5 * MIN), by: 'worker s1', head: 'abc1234' } });
+  s.wakes.length = 0;
+  assert.equal(await s.run(6, 90), undefined, 'not woken again while the hold holds');
+  assert.equal(s.store.work.get('w100')!.ciHeld?.hold, 'w7942.h1', 'held like any cancel');
+});
+
 test('w7945 watch: a held PR merged at a head someone else moved wakes its worker at the same minute as without a hold (review 7)', async (t) => {
   const minute = async (held: boolean) => {
     const s = await setup(t);
