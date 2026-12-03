@@ -759,10 +759,10 @@ test('w7876: a relative worker root, or one with a "." or ".." part or a doubled
       const { d, calls } = fakeDeps(root);
       const r = await new RunnerAdopt({ ...d, root: odd }).adopt(NAME, 'w');
       assert.equal(r.state, 'refused', odd);
-      assert.ok(r.text.includes(String.raw`is not a plain path on a drive letter: a relative root names another folder for the scheduled task than for the daemon, \ffw may name another drive's, a share or a \\?\ device path is one the task's cd /d may not enter`), r.text);
-      assert.ok(r.text.includes(String.raw`on a drive letter (V:\ffw) first`), r.text);
+      // the whole reason, word for word (w7876)
+      const why = String.raw`is not a plain path on a drive letter, so it is refused: a relative root names another folder for the scheduled task than for the daemon; \ffw may name another drive's folder; a share or a \\?\ device path is one the task's cd /d may not enter, and a runner there is one the listener check cannot place, which stops every later adopt; and a "." or ".." part or a doubled separator stays in the task's action, so this install's own task would read as another's. Set the root as a plain path on a drive letter (V:\ffw) first`;
+      assert.equal(r.text, `the worker root ${odd} ${why}`);
       assert.doesNotMatch(r.text, /[\x00-\x1f]/, 'no control characters (an unescaped "\\f" in the template)');
-      assert.match(r.text, /a "\." or "\.\." part or a doubled separator stays in the task's action/);
       assert.deepEqual(calls.filter((c) => !c.startsWith('log ')), []);
     }
     assert.equal(fs.existsSync(target), false);

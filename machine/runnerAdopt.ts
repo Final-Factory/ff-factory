@@ -747,7 +747,7 @@ export class RunnerAdopt {
     const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
     if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
     if (!plainRoot(d.root))
-      return refuse(`the worker root ${d.root} is not a plain path on a drive letter: a relative root names another folder for the scheduled task than for the daemon, \\ffw may name another drive's, a share or a \\\\?\\ device path is one the task's cd /d may not enter and the listener check does not read, and a "." or ".." part or a doubled separator stays in the task's action, so this install's task could not be told from another's; set the root as a plain path on a drive letter (V:\\ffw) first`);
+      return refuse(`the worker root ${d.root} is not a plain path on a drive letter, so it is refused: a relative root names another folder for the scheduled task than for the daemon; \\ffw may name another drive's folder; a share or a \\\\?\\ device path is one the task's cd /d may not enter, and a runner there is one the listener check cannot place, which stops every later adopt; and a "." or ".." part or a doubled separator stays in the task's action, so this install's own task would read as another's. Set the root as a plain path on a drive letter (V:\\ffw) first`);
     const home = path.join(d.root, 'ffu-runners');
     const target = path.join(home, name);
     const sandboxes = path.join(d.root, 'sandboxes');

@@ -970,11 +970,11 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     says a new ask is refused while a task of that name is there; when the second listing before the installer fails,
     it says whether a task is there is not known (w7876). The action is matched after the installer's settings step
     (`Set-ScheduledTask`, checked on Windows CI). A worker root not on a drive letter is refused up front: a relative
-    root names a different folder for the daemon, the installer and the task, `\ffw` may name another drive's for the
-    task, and a share or a `\\?\` device path is one the task's `cd /d` may not enter and the listener check (drive roots
-    only) does not read. So is a root with a `.` or `..` part or a doubled separator inside it, which the installer's
-    `Join-Path` keeps in the task's action, so the install's own task would read as another's. Trailing separators
-    are fine: the installer trims them.
+    root names a different folder for the daemon, the installer and the task, `\ffw` may name another drive's folder for
+    the task, and a share or a `\\?\` device path is one the task's `cd /d` may not enter, and a runner there is one the
+    listener check (drive roots only) cannot place, which stops every later adopt. So is a root with a `.` or `..` part
+    or a doubled separator inside it, which the installer's `Join-Path` keeps in the task's action, so the install's own
+    task would read as another's. Trailing separators are fine: the installer trims them.
     One gap stays: schtasks has no delete-if-unchanged, so a task of that name replaced by hand (`/create /f`) between
     the clean-up's read of its action and its `/delete` would be deleted (a second or so, while an adopt that was asked
     fails).
