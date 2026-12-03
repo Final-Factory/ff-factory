@@ -37,7 +37,7 @@
  * the daemon from the machine's, so a slot's target never rebuilds for a taker from another sandbox and a holder writes no
  * cargo home another slot builds with. `where` and `list` still run here (they write nothing). docs/ffu-sandboxes.md.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -1737,6 +1737,55 @@ export function runFfuSlotSweep(o: { root: string; factsFile: string; max: numbe
 export const FFU_BROKER_MAX_WAIT_MIN = 240;
 /** How long past its wait a worker waits for the daemon's answer to a take, release or sweep (a cold slot's fetch and checkout, a rescue's push). */
 export const FFU_BROKER_SLACK_MS = 45 * 60_000;
+
+/**
+ * Review w7796 2: the run's own limit (ms), which the daemon sets a minute past its own (FFU_RUN_LIMIT_MARGIN_MS), so the
+ * daemon's kill comes first and this one only when the daemon is gone. `detached` puts the run in a session of its own, so
+ * a Mac daemon restart (launchd ends the job's process group) leaves it running, and the daemon's timer died with the daemon.
+ */
+export const FFU_RUN_LIMIT_VAR = 'FF_FFU_SLOT_RUN_LIMIT_MS';
+export const FFU_RUN_LIMIT_MARGIN_MS = 60_000;
+
+/**
+ * The watchdog's script ($1 seconds, $2 the run's pid, which leads its group). `kill -KILL "-<pgid>"`, never with `--` or
+ * `-s`: Linux's /bin/sh is dash, whose kill answers "Illegal number" to `kill -KILL -- -<pgid>` and left the group running
+ * (PR #1883's Linux CI), and bash's kill refuses `-s KILL -<pgid>`. This form kills the group in dash, bash, zsh and
+ * macOS's sh; the lease test runs it under each shell present. Review w7801 1: the `sleep` is the shell's own child, so a
+ * TERM (a run that ends sends one) ends it too through the trap, and no `sleep` outlives its run for the whole limit. The
+ * kill fires only when the sleep ran its course (`wait` answers 0). Left: a TERM between the trap and `s=$!` (the shell's
+ * first microseconds, while a run takes milliseconds) leaves that one sleep to its limit, with nothing to kill after it.
+ */
+export const RUN_WATCHDOG_SCRIPT = `trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
+
+/**
+ * Review w7796 2: under FFU_SLOT_LEASE_VAR "run" on a Mac or Linux, a watchdog in the run's own process group: past
+ * FFU_RUN_LIMIT_VAR it kills the whole group (the run, the git it started and itself). A timer in the run could not do it:
+ * ffuSlotMain is synchronous and holds the loop for the whole run. The run leads its group (runFfuSlotBrokered starts it
+ * detached), and the watchdog keeps the group's id from being reused while it waits; a run that ends sends its watchdog
+ * TERM, which ends the watchdog's sleep too (review w7801 1).
+ * Windows has no process group here (the run is not detached there): nothing is armed. Answers the watchdog's pid, or 0.
+ */
+export function armRunWatchdog(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): number {
+  const ms = Number(env[FFU_RUN_LIMIT_VAR]);
+  if (platform === 'win32' || env[FFU_SLOT_LEASE_VAR] !== 'run' || !(ms > 0)) return 0;
+  try {
+    // Not detached: the watchdog stays in the run's group, so the daemon's own kill of the group ends it too.
+    const w = spawn('/bin/sh', ['-c', RUN_WATCHDOG_SCRIPT, 'ffu-slot-watchdog', String(ms / 1000), String(process.pid)], { stdio: 'ignore' });
+    w.on('error', () => undefined);
+    w.unref();
+    process.on('exit', () => {
+      try {
+        // TERM, not KILL: the script's trap ends its own sleep (review w7801 1); a KILL left it orphaned for the limit.
+        w.kill('SIGTERM');
+      } catch {
+        // gone already
+      }
+    });
+    return w.pid ?? 0;
+  } catch {
+    return 0;
+  }
+}
 const BROKER_NAME = /^[A-Za-z0-9._/-]+$/;
 
 /**
@@ -1785,8 +1834,12 @@ export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.
  * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
  * not kill it (brokeredTake stops asking and gives back what it took).
  */
-export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; script?: string; timeoutMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
+export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
   const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
+  // Review w7796 2: the run's own limit (armRunWatchdog), a minute past the daemon's, for when the daemon is gone.
+  delete env[FFU_RUN_LIMIT_VAR];
+  const runLimit = o.runLimitMs ?? (o.timeoutMs ? o.timeoutMs + FFU_RUN_LIMIT_MARGIN_MS : 0);
+  if (runLimit > 0) env[FFU_RUN_LIMIT_VAR] = String(runLimit);
   for (const k of [MEDIUM_AGENT_VAR, RPC_ENV, TOKEN_ENV, 'FF_PINNED_RUST_BIN', 'FF_PINNED_RUST_WHY']) delete env[k];
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, ...o.argv];
   return new Promise((resolve) => {
@@ -1873,7 +1926,10 @@ export async function brokeredTake(o: { argv: string[]; waitMin: number; signal?
         if (before.includes(a.slot)) return { code: 0, slot: a.slot, say: [...said, rest, `ffu-slot: the worker that asked hung up; ${a.slot} stays its own, as it held it before this take (w5616)\n`].join('') };
         // Only the slot this look took: a plain release gives back every slot the session holds (review w7786 1).
         const r = await o.release(a.slot);
-        return { code: 3, say: [...said, rest, `ffu-slot: the worker that asked hung up; ${a.slot} is given back${r.code ? ` (its release said: ${r.say.trim()})` : ''} (w5616)\n`].join('') };
+        // Review w7796 1: a release can be refused (a slot a sweep freed from this session comes back with its changes, and
+        // releaseSlot keeps uncommitted work): the slot then stays the worker's, answered 0 and seeded, as one held before.
+        if (r.code) return { code: 0, slot: a.slot, say: [...said, rest, `ffu-slot: the worker that asked hung up; ${a.slot} stays its own, as its release was refused (${r.say.trim().replace(/^ffu-slot: /, '')}) (w5616)\n`].join('') };
+        return { code: 3, say: [...said, rest, `ffu-slot: the worker that asked hung up; ${a.slot} is given back (w5616)\n`].join('') };
       }
       const hungUp = o.signal?.aborted && a.code ? 'ffu-slot: stopped waiting: the worker that asked hung up (w5616)\n' : '';
       return { code: a.code === FFU_BROKER_LOCK_BUSY ? 3 : a.code, ...(a.slot ? { slot: a.slot } : {}), say: [...said, rest, hungUp].join('') };
@@ -2063,6 +2119,7 @@ if (isMainModule(import.meta.filename)) {
       const argv = process.argv.slice(2);
       const answered = slotArgsAnswer(argv, (s) => void process.stderr.write(s));
       if (answered !== undefined) process.exit(answered);
+      armRunWatchdog();
       const d = realFfuSlotDeps();
       const local = (dd: FfuSlotDeps = d) => ffuSlotMain(argv, dd);
       process.exit(brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local());

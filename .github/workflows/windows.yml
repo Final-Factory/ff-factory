@@ -46,6 +46,7 @@ on:
       - 'server/elevation.ts'
       - 'server/firefox.test.ts'
       - 'server/hostWatch.test.ts'
+      - 'server/ffuSlotLease.test.ts'
       - 'server/junctionDelete.test.ts'
       - 'server/junctionRmWarn.test.ts'
       - 'server/junctionRmWarn.ts'
