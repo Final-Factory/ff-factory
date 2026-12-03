@@ -269,6 +269,8 @@ type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck' | 
   scriptOut?: string;
   /** The folder the task's action names (default: the target). */
   taskFolder?: string;
+  /** The task's action without quotes round the folder, as Windows PowerShell 5.1's installer stores it (w7772). */
+  taskBare?: boolean;
   /** From this listing on (0-based) a task of the name is listed: one made by hand while the adopt runs. */
   taskAppearsAt?: number;
   /** The installer timed out: runScript answers so (its tree ended), after making its task when taskMadeByScript allows. */
@@ -321,7 +323,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
         return { code: 0, out: there ? `${TASKS}"\\${name.toUpperCase()}","N/A","Ready"\r\n` : TASKS };
       }
       if (verb === 'xml' && o.xmlCode) return { code: o.xmlCode, out: 'ERROR: Access is denied.' };
-      if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d &quot;${o.taskFolder ?? path.join(root, 'ffu-runners', name)}&quot; &amp;&amp; run.cmd</Arguments></Exec>` };
+      if (verb === 'xml') return { code: 0, out: `<Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c cd /d ${o.taskBare ? '' : '&quot;'}${o.taskFolder ?? path.join(root, 'ffu-runners', name)}${o.taskBare ? '' : '&quot;'} &amp;&amp; run.cmd</Arguments></Exec>` };
       if (verb === 'delete') deletedWhileTarget = fs.existsSync(path.join(root, 'ffu-runners', name));
       return { code: 0, out: '' };
     },
@@ -615,6 +617,9 @@ test('a /run that answers an error or times out keeps the folder and the task (t
 test('the undo deletes only a task that is there and names the target, before the folder, and says so honestly', async () => {
   const cases: { o: FakeOpts; del: boolean; text: RegExp }[] = [
     { o: { scriptCode: 1 }, del: true, text: /was removed and its task deleted/ },
+    // the action as Windows PowerShell 5.1's installer stores it, quotes dropped: still this install's (review of #1890)
+    { o: { scriptCode: 1, taskBare: true }, del: true, text: /was removed and its task deleted/ },
+    { o: { scriptCode: 1, taskBare: true, taskFolder: 'X' }, del: false, text: /not this install's/ },
     { o: { scriptCode: 2, taskMadeByScript: false }, del: false, text: /was removed, and the registration stays/ },
     { o: { scriptCode: 1, taskFolder: 'V:\\elsewhere\\ffu-lothlaptop-1' }, del: false, text: /a task .* does not name .*was kept \(not this install's, so not deleted: leave it to whoever made it.*; \S+ was removed, and the registration stays in \S+$/ },
     // its action could not be read: kept, and the answer says to delete it only if it names the target
@@ -655,7 +660,12 @@ test('namesFolder finds the installer action for the folder, any case and slash,
   // as Windows PowerShell 5.1's installer stores it (quotes dropped), and with plain quotes or a trailing slash
   const bare = `<Arguments>--headless cmd.exe /c cd /d ${dir} &amp;&amp; run.cmd</Arguments>`;
   assert.equal(namesFolder(bare, dir), true);
-  assert.equal(namesFolder(`cd /d "${dir}\\" && run.cmd`, dir), true);
+  assert.equal(namesFolder(`<Arguments>cd /d "${dir}\\" && run.cmd</Arguments>`, dir), true);
+  // only at the end of an <Arguments> element (review of #1890)
+  assert.equal(namesFolder(`<Description>cd /d ${dir} &amp;&amp; run.cmd</Description><Arguments>/c other.cmd</Arguments>`, dir), false);
+  assert.equal(namesFolder(bare.replace('run.cmd', 'run.cmd.bak'), dir), false);
+  assert.equal(namesFolder(bare.replace('run.cmd', 'run.cmd &amp;&amp; del x'), dir), false);
+  assert.equal(namesFolder(`cd /d ${dir} && run.cmd`, dir), false, 'no <Arguments> element');
   // a person's copy whose name starts with the folder's (review of #1890), quoted or not
   for (const other of [`${dir} - Copy`, `${dir} old`, `${dir}-old`, `${dir}\\sub`]) {
     assert.equal(namesFolder(xml.replace(`${dir}&quot;`, `${other}&quot;`), dir), false, other);

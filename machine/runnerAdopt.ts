@@ -572,15 +572,18 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
 
 /**
  * Whether a task's XML definition holds the installer's action for `dir`: `cd /d "<dir>" && run.cmd`, its quotes kept or
- * dropped (Windows PowerShell 5.1 drops them, w7772), any case and slash. Only that action: a folder that merely starts
- * with `dir` ("<dir> - Copy", "<dir> old", "<dir>-old") is a person's, not this install's (review of #1890).
+ * dropped (Windows PowerShell 5.1 drops them, w7772), any case and slash, at the end of an <Arguments> element. Only that
+ * action: a folder that merely starts with `dir` ("<dir> - Copy", "<dir> old", "<dir>-old"), the same text in a
+ * <Description>, or an action that goes on after run.cmd ("run.cmd.bak") is not this install's (reviews of #1890).
  */
 export function namesFolder(xml: string, dir: string): boolean {
   const norm = (x: string) => x.replace(/\//g, '\\').toLowerCase();
   const d = norm(dir).replace(/\\$/, '');
   const esc = d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const q = '(&quot;|")?';
-  return d.length > 3 && new RegExp(`cd\\s+\\\\d\\s+${q}${esc}(\\\\)?${q}\\s+(&amp;&amp;|&&)\\s*run\\.cmd`).test(norm(xml));
+  const act = new RegExp(`(^|\\s)cd\\s+\\\\d\\s+${q}${esc}(\\\\)?${q}\\s+(&amp;&amp;|&&)\\s*run\\.cmd\\s*$`);
+  // norm turned "</arguments>" into "<\arguments>"; an element's text holds no "<" (XML escapes it)
+  return d.length > 3 && [...norm(xml).matchAll(/<arguments>([^<]*)<\\arguments>/g)].some((m) => act.test(m[1]));
 }
 
 /** Whether `p` is `dir` or inside it, compared as Windows paths (either slash, any case). */
@@ -877,8 +880,9 @@ export class RunnerAdopt {
         left.push(`${target} (${(e as Error).message.slice(0, 200)})`);
       }
       const care = unsure ? ` (a task only if its action names ${target}, since it may be a person's)` : '';
-      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}${kept}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again${care}; the registration stays in ${source}` };
-      const again = kept ? '' : taskStays ? `; a new ask is refused while the task ${name} is there` : ', so it can be asked again';
+      const stays = taskStays ? `; a new ask is refused while the task ${name} is there` : '';
+      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}${kept}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again${care}${stays}; the registration stays in ${source}` };
+      const again = kept ? '' : taskStays ? stays : ', so it can be asked again';
       return { ok: false, state: 'failed', text: `${text}${kept}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}${again}` };
     };
     try {

@@ -964,6 +964,9 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     be read, is named in the answer ("the clean-up left ..."), to be removed by hand ("a task only if its action names
     <folder>, since it may be a person's"): a second ask is refused while the folder or the task is there. A task that
     appeared before the installer ran is left as it is, and the answer says a new ask is refused while it is there.
+    One gap stays: schtasks has no delete-if-unchanged, so a task of that name replaced by hand (`/create /f`) between
+    the clean-up's read of its action and its `/delete` would be deleted (a second or so, while an adopt that was asked
+    fails).
   - From `schtasks /run` on nothing is removed: whatever it answers (a timeout, an error after the start), the runner
     may have started, so a failed `/run` answers `failed` and keeps the folder and the task. (Looking for its listener
     cannot settle it: a listener shows seconds after the start, and the daemon's process list is cached up to 5 s.)
