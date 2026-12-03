@@ -279,10 +279,24 @@ check-in and take again. The same holds for a temp-folder target for ffu (`CARGO
 w4258 guard's old fallback, "a worker with no slot still builds in its temp folder", is gone.
 
 What counts as such a build: `cargo` in a command's place (after `;`, `&&`, `|`, env assignments, `time`, `env`, `nice`,
-`timeout N`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, a heredoc's text), with one of
-those subcommands, in a folder followed through `cd`, `pushd` and `--manifest-path`, whose Cargo.toml names an `ffu-`
-crate; when the folder cannot be known from the text, the command must say "ffu". A cargo build of another Rust project
-passes. A command that sets the slot up itself (`ffu-slot take` or `where`) passes, as does one in or into a slot.
+`timeout N`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, the body of a heredoc fed to
+anything but a shell: python writing a README, cat writing a PR body), with one of those subcommands, in a folder followed
+through `cd`, `pushd` and `--manifest-path`, whose Cargo.toml names an `ffu-` crate (a folder not made yet, as in
+`git clone ... && cd ffu && cargo build`, is judged by "ffu" in its path). When the folder cannot be known from the text (a
+shell variable set in an earlier command), only a cargo that names an ffu crate (`-p ffu-sim`, `--bin ffu`) or an ffu
+`--manifest-path` counts: a folder name alone proved nothing (the w5920 census found a probe crate in fake `slotN/ffu`
+folders). A cargo build of another Rust project passes. A command that sets the slot up itself (`ffu-slot take` or
+`where`) passes, as does one in or into a slot.
+
+A brief that orders a measured build outside a slot (an A/B's cold target, as the sccache legs w7864, w7872 and w7880 did)
+says so, and the leg puts `FF_FFU_SLOT_FENCE=off` before its cargo (`FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR=... cargo build
+...`): the guard and the note pass that command. It is for an ordered measurement only, never a way round a busy slot.
+
+The w5920 census (the warn note's week, 2026-11-26 to 12-03, about 120 worker commands sampled from the transcripts, since
+they do not keep hook notes) found 6 false notes, all fixed above: five where cargo was text in a heredoc (two README edits
+by python, three PR bodies, one a command that also ran `ffu-slot release`, so the after-the-run note saw no slot held;
+the guard judges before the command runs, and the note now skips a command that releases its slot), and one probe crate in
+folders named `slotN/ffu`. Its true hits were 4 ordered measurement legs, which the opt-out covers.
 
 Left alone (the escapes): a machine with no `ffu-sandboxes` folder, or no `ffu-slot` command on the worker's PATH; an agent
 outside the worker fences (`FF_MEDIUM_AGENT_CACHES` "on", whose `take` exits 5 and which builds in its own temp folder); a

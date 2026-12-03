@@ -56,6 +56,8 @@ export function ffuSlotBuildHook(o: FfuSlotBuildOpts): HookCallback {
     if (input.tool_name !== 'Bash' && input.tool_name !== 'PowerShell') return {};
     const cmd = (input.tool_input as { command?: unknown } | null)?.command;
     if (typeof cmd !== 'string' || !buildsOutsideSlots(cmd, input.cwd, slots, o.env)) return {};
+    // the slot released in the same command: it was held while cargo ran, and this reads slots.json after (census case 5)
+    if (/ffu-slot(\.cmd)?\s+release\b/.test(cmd)) return {};
     if (now() - last < FFU_SLOT_BUILD_NOTE_EVERY_MS) return {};
     try {
       if (!fs.existsSync(slots)) return {};

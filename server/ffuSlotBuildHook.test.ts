@@ -22,7 +22,7 @@ const signal = { signal: new AbortController().signal };
 test('w5885: a cargo build outside the ffu slots is told apart from one in a slot, and from no build', () => {
   const slots = 'F:/ffw/ffu-sandboxes';
   assert.equal(buildsOutsideSlots('CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo test --workspace', 'F:/ffw/tmp/ffa-1/ffu', slots), true);
-  assert.equal(buildsOutsideSlots('cd "$TMPDIR/ffu" && cargo +1.94.0 clippy --all-targets', undefined, slots), true);
+  assert.equal(buildsOutsideSlots('cd "$TMPDIR/ffu" && cargo +1.94.0 clippy --all-targets', undefined, slots, { TMPDIR: 'F:/ffw/tmp/ffa-1' }), true);
   assert.equal(buildsOutsideSlots('cargo build', 'F:\\ffw\\ffu-sandboxes\\slot2\\ffu', slots), false, 'cwd in a slot');
   assert.equal(buildsOutsideSlots('cd F:/ffw/ffu-sandboxes/slot1/ffu && cargo test', 'F:/ffw/sandboxes/slot4', slots), false, 'cd into a slot');
   assert.equal(buildsOutsideSlots('eval "$(ffu-slot where)" && cargo test', 'F:/x', slots), false, 'the slot set up in the command');
@@ -50,4 +50,11 @@ test('w5885: a machine with no ffu-sandboxes folder (no ffu-slot) is left alone'
   const r = root(t);
   const h = ffuSlotBuildHook({ root: r, session: 'me' });
   assert.equal(note(await h(call('cargo test'), undefined, signal)), undefined);
+});
+
+test('w5920: a command that releases its slot is not noted (it held one while cargo ran; slots.json is read after)', async (t) => {
+  const r = root(t, { slots: [] });
+  const h = ffuSlotBuildHook({ root: r, session: 'me' });
+  assert.equal(note(await h(call('cargo test -p ffu-sim && ffu-slot release'), undefined, signal)), undefined);
+  assert.equal(note(await h(call('cargo test -p ffu-sim'), undefined, signal)), FFU_SLOT_BUILD_NOTE);
 });

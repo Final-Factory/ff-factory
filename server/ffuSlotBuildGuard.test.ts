@@ -41,7 +41,11 @@ test('w5920: real ffu builds outside a slot are found, wherever the text says th
     ['cargo nextest run -p ffu-sim', path.join(m.tmp, 'ffu', 'crates', 'ffu-sim')],
     ['git -C "$TMPDIR/ffu" fetch -q && cargo check --manifest-path "$TMPDIR/ffu/Cargo.toml"', sb],
     ['timeout 600 cargo test -p ffu-sim 2>&1 | tail -40', path.join(m.tmp, 'ffu')],
-    ['export PATH=$HOME/.cargo/bin:$PATH; cd "$WORK/ffu" && cargo build', sb],
+    ['export PATH=$HOME/.cargo/bin:$PATH; cd "$WORK/ffu" && cargo build -p ffu-client', sb],
+    ['cd "$WORK" && cargo test --package=ffu-sim', sb],
+    ['cargo build --manifest-path "$WORK/ffu/Cargo.toml"', sb],
+    [`git clone -q x "$TMPDIR/ffu2" && cd "$TMPDIR/ffu2" && cargo build`, sb],
+    [`bash <<'EOF'\ncd "$TMPDIR/ffu"\ncargo test -p ffu-sim\nEOF`, sb],
     ['(cd "$TMPDIR/ffu" && cargo run --bin ffu -- --frames 10)', sb],
   ] as const)
     assert.equal(ffuBuildsOutsideSlots(cmd, cwd, m.slots, m.env).length, 1, cmd);
@@ -69,6 +73,12 @@ test('w5920: no false positive for cargo as data, in a slot, set up in the comma
     ['cargo test', path.join(m.tmp, 'other'), 'another Rust project, by cwd'],
     ['cd "$SOMEWHERE" && cargo build', sb, 'an unknown folder and no word of ffu'],
     ['git -C "$TMPDIR/ffu" merge origin/main', sb, 'a light clone with no build'],
+    // the w5920 census's false positives of the warn note (2026-11-26 to 12-03)
+    [`cd "$TMPDIR/ffu" && python - <<'EOF'\np="art/ff1/README.md"\nopen(p,"a").write('''\ncargo run -p ffu-ui --example stills\n''')\nEOF`, sb, 'census 1, 2: README text written by python'],
+    [`head -9 "$TMPDIR/body.md" > "$TMPDIR/b2.md"; cat >> "$TMPDIR/b2.md" <<'EOF'\n**Gaps:**\ncargo test --release -p ffu-headless\nEOF`, sb, 'census 3, 5: a PR body appended'],
+    [`cd $TMPDIR/ffu && python - $TMPDIR/pr.md <<PY\nimport sys\n# cargo build -p ffu-client\nPY`, sb, 'census 4: unquoted heredoc into python'],
+    ['cd $B/slot$n/ffu && CARGO_TARGET_DIR=$B/slot$n/target RUSTC_WRAPPER=$S cargo build -q', sb, 'census 6: a probe crate in fake slotN/ffu folders'],
+    ['FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR="$TMPDIR/ab-A" cargo build --release -p ffu-client', path.join(m.tmp, 'ffu'), 'census D: a measured leg a brief ordered'],
   ] as const)
     assert.equal(ffuBuildsOutsideSlots(withoutTextArgs(cmd), cwd, m.slots, m.env).length, 0, why);
 });

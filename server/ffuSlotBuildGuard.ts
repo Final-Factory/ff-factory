@@ -85,6 +85,29 @@ function programAt(w: string[]): number {
   return -1;
 }
 
+/**
+ * A heredoc's body taken out when the program it feeds only reads it as data (python writing a README, cat writing a PR
+ * body: the w5920 census's false positives 1 to 5), kept when a shell runs it (`bash <<'EOF'`). Quoted or not.
+ */
+const HEREDOC = /(^|\n)([^\n]*?)<<-?\s*(['"]?)(\w+)\3([^\n]*)\n([\s\S]*?)\n[ \t]*\4[ \t]*(?=\n|$)/g;
+const HEREDOC_RUNNERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'pwsh', 'powershell', 'ssh', 'eval', 'source', '.', 'xargs', 'sudo']);
+export function withoutDataHeredocs(cmd: string): string {
+  return cmd.replace(HEREDOC, (m, lead: string, before: string, _q: string, delim: string, after: string) => {
+    const seg = before.split(/&&|\|\||[;|(]/).pop()?.trim() ?? '';
+    const w = words(seg);
+    const at = programAt(w);
+    const prog = (at >= 0 ? w[at] : '').replace(/^.*[\\/]/, '').toLowerCase().replace(/\.exe$/, '');
+    return HEREDOC_RUNNERS.has(prog) ? m : `${lead}${before}<<'${delim}'${after}\n${delim}`;
+  });
+}
+
+/** An ffu crate or binary named in cargo's words: `-p ffu-sim`, `--package=ffu-client`, `--bin ffu`. */
+const namesFfuCrate = (rest: string[]) =>
+  rest.some((x, i) => /^(-p|--package|--bin|--example)$/.test(rest[i - 1] ?? '') ? /^ffu(-|$)/.test(x) : /^(-p|--package=|--bin=)ffu(-|$)/.test(x));
+
+/** The per-command opt-out a brief may order for a measured build outside a slot (an A/B's cold target): FF_FFU_SLOT_FENCE=off. */
+export const FENCE_OPT_OUT = /(^|[\s;&|(])(export\s+)?FF_FFU_SLOT_FENCE=["']?off\b/;
+
 const isCargo = (w: string) => /(^|[\\/])cargo(\.exe)?$/i.test(w.replace(/^\(+/, ''));
 
 /** The Cargo.toml folder at or above dir (at most 8 levels), and whether it is ffu's workspace (names an `ffu-` crate). */
@@ -133,6 +156,9 @@ export interface FfuBuild {
  */
 export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slots: string, env?: ShellEnv, read: (p: string) => string | undefined = readText): FfuBuild[] {
   if (!/cargo/i.test(cmd)) return [];
+  if (FENCE_OPT_OUT.test(cmd)) return [];
+  cmd = withoutDataHeredocs(cmd);
+  if (!/cargo/i.test(cmd)) return [];
   // the slot set up in the command itself: `eval "$(ffu-slot where)"` / `take` cds into it
   if (/ffu-slot(\.cmd)?\s+(where|take)\b/.test(cmd)) return [];
   const out: FfuBuild[] = [];
@@ -175,8 +201,10 @@ export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slot
       // no Cargo.toml found where it runs: judged by the words, as an unknown folder is
       if (ffu === false || (ffu === undefined && !(saidFfu || /ffu/i.test(seg) || /ffu/i.test(here)))) continue;
     } else {
+      // a folder the text cannot resolve (a shell variable set earlier, `$B/slot$n/ffu`): refused only when cargo names an
+      // ffu crate, since a folder name alone proved nothing (census case 6, a probe crate in fake slotN/ffu folders)
       if (key(seg).includes(key(slots) + '/')) continue;
-      if (!(saidFfu || /ffu/i.test(seg))) continue;
+      if (!namesFfuCrate(rest) && !(mi >= 0 && saidFfu)) continue;
     }
     out.push({ text, ...(here !== undefined ? { dir: here } : {}) });
   }
