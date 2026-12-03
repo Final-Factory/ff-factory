@@ -1610,8 +1610,9 @@ workers re-ran their CI, which undid the cancel. Two things now stop that:
   cancelled, so the worker keeps the usual failure hints and is told to read the log first: a hang is its own to fix.
   For the same reason ffu's fail-fast (w3272) is unchanged: a finished cancelled leg still ends the wait while others
   run. Auto-deploy still treats a cancelled run as not green.
-- **`ci_hold`**, an orchestrator tool, for owners only: a personal orchestrator of an owner sets one for its owner,
-  and the dispatcher only in a turn that owner started by writing to it, with no relayed message joined (`for`, checked
+- **`ci_hold`**, an orchestrator tool, for owners only: a personal orchestrator of an owner sets one for its owner in
+  a turn that owner started (or with `words`, the owner's earlier message quoted verbatim; `turnOwnWords`), never on a
+  check-in or a worker's update alone, and the dispatcher only in a turn that owner started by writing to it, with no relayed message joined (`for`, checked
   with `dispatcherHeardPerson` and the turn's `lastRequestedBy`; a notice or report naming an owner, another person's
   turn, or the system payer does not count); a member's is refused. Set the hold before the runs are cancelled: a worker
   woken by a cancel before it exists gets only the plain "cancelled, not failed" note. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
@@ -1627,9 +1628,13 @@ While a hold is in place:
   told that the cancel is the hold's and to block on its CI again (which the hold then catches).
   CI on the hold's own PRs runs as usual, and so does the CI of the request the hold serves; their workers, if their
   runs were cancelled, are told to re-run them at once (their PRs are the ones going first).
-- **A hold never delays a real result.** The blocker watch keeps reading the CI it set aside: a wait whose runs passed or
-  failed, or whose pull request conflicts, merged or closed, is given back at once (`ciHoldRelease`), without
-  `afterHold`, and its worker is woken in that same look as if it had never been held. Only cancelled runs stay held.
+- **A hold never delays a real result.** The blocker watch keeps reading the CI it set aside and asks the ordinary `ci`
+  verdict of each held wait: one that would wake its worker without a hold (its runs passed or failed, its pull request
+  conflicts, merged or closed, no run exists for its head after 10 minutes, or its run has hung for 6 hours) is given
+  back at once (`ciHoldRelease`), without `afterHold`, and its worker is woken in that same look, at the same minute as
+  if it had never been held. Only a plain cancel stays held. A cancelled run on a pull request that conflicts with its
+  base is told as the conflict ("merge main in"), with or without a hold, since a re-run cannot help it, and the hold
+  never catches a conflicting, merged or closed pull request's CI (`ciHoldCatch`).
 - A CI wait set in that repo later runs as usual: green or failed, it wakes its worker as ever. Only when its runs end
   cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it. A wait
   that an earlier hold gave back is caught the same way by a new one.
@@ -1666,10 +1671,13 @@ CI wait read cancelled: beside a hung, conflicting or failed one, it gets the us
 Known limits: a request whose gates are cleared by hand with only a stamp (no gate reason in the text) loses the fact
 that its CI was cancelled or held, and its worker is woken with the usual CI hints. A job cancelled at its time limit
 looks like an owner's cancel, so in a held repo it is held too; its wake after the hold says to read the log for a hang
-first.
+first. A request holds one hold's record at a time, so a request waiting on CI in two repos that each have a hold is
+held by the first only: a cancel in the other repo wakes its worker with the plain "cancelled, not failed" note.
 
-The code is in server/ciHold.ts, `Orchestrators.ciHold`, `applyCiHold` and `ciHoldsPass` (run at the start of each
-blocker-watch look), and the `afterHold` branch of the `ci` verdict in shared/blockers.ts.
+The code is in server/ciHold.ts; `Orchestrators.ciHold`, `applyCiHold`, `ciHoldsPass` (run at the start of each
+blocker-watch look), `ciHoldRelease` (a held wait whose own verdict would wake its worker) and `ciHoldCatch` (a cancel in
+a held repo); and the `afterHold` and cancelled-on-a-conflict branches of the `ci` verdict in shared/blockers.ts. Tests:
+server/w7945CiHold.test.ts and server/w7945CiHoldWatch.test.ts (through the whole blocker-watch look).
 
 ### Capacity is never a question (w2147)
 

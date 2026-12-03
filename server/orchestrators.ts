@@ -5551,17 +5551,21 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * (a hold id): lift it; the blocker watch gives the waits back, staggered. With neither: list the holds.
    * An owner's own orchestrator sets it as that owner; the dispatcher only for an owner its conversation shows asking (`for`).
    */
-  ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string }): string {
+  ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string; words?: string }): string {
     const owner = this.ownerOf(chat.info);
     const all = [...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ w, h })));
     // A hold parks every person's CI waits in the repo: only an owner sets or lifts one, through their own orchestrator or
     // the dispatcher acting for them (`for`, a person of this portal).
     // The dispatcher acts only in a turn that person started by writing to it, with no relayed text joined
     // (dispatcherHeardPerson, as conditional_decisions does), so a worker's report, a notice naming an owner, or another
-    // person's message cannot set or lift one in an owner's name.
+    // person's message cannot set or lift one in an owner's name. An owner's own orchestrator likewise acts in a turn its owner
+    // started, or on their own earlier words quoted in `words` (turnOwnWords), never on a check-in or a worker's update alone.
     const whoFor = (doing: string): string => {
       let person = owner;
-      if (!person) {
+      if (person) {
+        const m = this.turnOwnWords(chat, input.words);
+        if (!m.own) throw new Error(`words: an owner's orchestrator can ${doing} a CI hold only on ${person.displayName}'s own word${m.hint}`);
+      } else {
         const f = input.for?.trim().toLowerCase();
         const h = this.dispatcherId ? this.sessions.sessions.get(this.dispatcherId) : undefined;
         const asking = h && this.dispatcherHeardPerson() ? h.info.lastRequestedBy : undefined;
@@ -5661,22 +5665,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
-   * w7945, each look of the blocker watch, before ciHoldCatch: a CI wait a hold set aside that finished other than cancelled
-   * (it passed or failed), or whose pull request conflicts, is given back at once with its worker's other set-aside waits,
-   * without afterHold: the verdicts of this look then wake its worker as if it had never been held. A hold never delays a
-   * real result. Returns request id to what was done.
+   * w7945, each look of the blocker watch, before ciHoldCatch: a CI wait a hold set aside whose own verdict would wake its
+   * worker for anything but runs read cancelled (`wouldWake`: passed, failed, conflicts, merged or closed, no run, hung,
+   * unreadable) is given back at once with its worker's other set-aside waits, without afterHold: the verdicts of this look
+   * then wake its worker as if it had never been held. A hold never delays a real result. Returns request id to what was done.
    */
-  ciHoldRelease(ci: (ref: string, head?: string) => { done: boolean; cancelled?: true } | undefined, health: (ref: string) => { state: string; conflict?: unknown } | undefined): [string, string][] {
+  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean): [string, string][] {
     const did: [string, string][] = [];
     for (const w of [...this.store.work.values()]) {
       const c = w.ciHeld;
       if (!c || w.status !== 'blocked' || !w.blocked) continue;
-      const ready = (g: WorkBlocker) => {
-        if (g.kind !== 'ci' || !g.ref) return false;
-        const r = ci(g.ref, g.head);
-        const hl = health(g.ref);
-        return (!!r?.done && !r.cancelled) || (hl?.state === 'open' && !!hl.conflict) || hl?.state === 'merged' || hl?.state === 'closed';
-      };
+      const ready = (g: WorkBlocker) => g.kind === 'ci' && !!g.ref && wouldWake(w, g);
       const gates = gatesOf(w);
       const setters = [...new Set(c.gates.filter(ready).map((g) => g.by))].filter((by) => gates.some((g) => g.ciHold === c.hold && g.by === by));
       if (!setters.length) continue;

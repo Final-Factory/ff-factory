@@ -543,6 +543,10 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // times in 90 s by a reading of the old head 3514881 ("3 of 4 workflow runs failed") while its own runs were queued.
       const stale = !!b.head && !!read?.head && !sameCommit(read.head, b.head);
       const c = stale ? { done: false, text: `CI on ${b.ref} at ${b.head!.slice(0, 7)} is not read yet (the last reading is of ${read!.head!.slice(0, 7)})` } : read;
+      // w7945: cancelled runs on a pull request that conflicts with its base: the conflict is the news (a re-run cannot help;
+      // a merge of the base and a push can), with or without a hold.
+      const hc = b.ref ? f.prHealth?.(b.ref) : undefined;
+      if (c?.done && c.cancelled && hc?.state === 'open' && hc.conflict) return { state: 'clear', why: conflictText(b.ref, hc.conflict.base) };
       // w7945: a wait a repo-wide CI hold gave back waits CI_RERUN_WAIT_MS for its cancelled runs to be re-run, then wakes its
       // worker to re-run them once; any other finish (a re-run's, green or red) wakes it as ever, told of the hold.
       if (c?.done && b.afterHold) {

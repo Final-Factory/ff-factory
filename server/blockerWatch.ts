@@ -401,9 +401,22 @@ export class BlockerWatch {
         if (!health.has(g.ref!)) health.set(g.ref!, await this.healthOf(g.ref!, this.d.githubPerson?.(w)));
         if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head));
       }
-      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.((ref, head) => ci.get(ciKey(ref, head)), (ref) => health.get(ref)) ?? []) did.set(id, why);
+      // Released by the ordinary verdict of the held gate itself (its own start time, so a hung run's 6 h, an unreadable
+      // read's and a missing run's clocks run on while it is held), for anything but runs read cancelled.
+      const heldFacts = this.facts(ci, pr, health);
+      const wouldWake = (w: WorkItem, g: WorkBlocker) => {
+        const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+        const hl = g.ref ? health.get(g.ref) : undefined;
+        if (r?.done && r.cancelled && !(hl?.state === 'open' && hl.conflict)) return false;
+        return blockerVerdict({ ...g, afterHold: undefined }, heldFacts, w.id).state === 'clear';
+      };
+      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake) ?? []) did.set(id, why);
       // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
-      for (const [id, why] of this.d.orchestrators.ciHoldCatch?.((ref, head) => ci.get(ciKey(ref, head))) ?? []) did.set(id, why);
+      // A pull request that conflicts, merged or closed is not caught: its verdict wakes its worker with what to do.
+      for (const [id, why] of this.d.orchestrators.ciHoldCatch?.((ref, head) => {
+        const hl = health.get(ref);
+        return hl && (hl.state !== 'open' || hl.conflict) ? undefined : ci.get(ciKey(ref, head));
+      }) ?? []) did.set(id, why);
       // w7760: GitHub's status, only while some head has no run (the one case it changes), from its cache most looks.
       this.ghStatus = [...ci.values()].some((c) => c?.none) ? await this.d.githubStatus?.().catch(() => undefined) : undefined;
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.

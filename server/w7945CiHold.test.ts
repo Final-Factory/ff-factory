@@ -172,7 +172,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     store.putSession(session(sid, 'stopped'));
     store.putWork(item(id, { status: 'blocked', sessionIds: [sid], blocked: { kind: 'ci', ref, what: `CI on ${ref}`, at: setAt, by: `worker ${sid}`, head: 'abc1234' } }));
   };
-  const chat = (info: Partial<SessionInfo>) => ({ info: { id: 'orch', kind: 'orchestrator', ...info } }) as unknown as SessionHandle;
+  const chat = (info: Partial<SessionInfo>, turnFrom = 'human') => ({ info: { id: 'orch', kind: 'orchestrator', ...info }, turnFrom, lastFrom: turnFrom, turnRelayed: false }) as unknown as SessionHandle;
   return { store, o, sent, cancelled, onCi, item, session, chat, asks, setNow: (ms: number) => (now = T0 + ms) };
 }
 
@@ -192,10 +192,11 @@ test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn onc
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Sam' }), /only an owner can set one, and Sam is not one/);
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'lothsahn' }), /this turn is not "lothsahn"'s/, "Sam's turn cannot set one in lothsahn's name");
   asks(BEN, true);
-  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Ben' }), /with no relayed message joined/, 'a relayed text in an owner’s turn is not his word');
+  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Ben' }), /with no relayed message joined/, 'a relayed text in an owner’s turn is not their word');
   asks(LOTH);
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'nobody' }), /this turn is not "nobody"'s/);
   assert.throws(() => o.ciHold(chat({ orchestratorRole: 'personal', requestedBy: SAM }), { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /only an owner can set one/);
+  assert.throws(() => o.ciHold(chat({ orchestratorRole: 'personal', requestedBy: LOTH }, 'system'), { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /^Error: words: .*this turn is the harness/, 'an owner’s orchestrator in a check-in turn cannot set one on its own');
   assert.throws(() => o.ciHold(person, { repo: FFU, prs: [1605], request: 'w9999', why: 'go first' }), /not in the ledger/);
   const said = o.ciHold(person, { repo: FFU, prs: [1605, 1606, 1607], request: 'w7942', why: 'cancel the queue so these go first, then re-run them' });
   assert.match(said, /^Set w7942\.h1: PR CI on Final-Factory\/ffu waits for #1605, #1606 and #1607 merging\. Held now: w100, w101; told now \(in a turn\): s1\./);
@@ -437,15 +438,15 @@ test('w7945 review 4: a held wait that fails or passes is given back at once; th
   onCi('w102', 's3', `${FFU}#1605`); // the hold's own PR
   o.ciHold(person, { repo: FFU, prs: [1605], request: 'w7942', why: 'queue-jump' });
   assert.equal(store.work.get('w100')!.ciHeld?.hold, 'w7942.h1');
-  const reading: Record<string, { done: boolean; cancelled?: true; green?: true }> = { [`${FFU}#1500`]: { done: true }, [`${FFU}#1501`]: { done: true, cancelled: true } };
-  const did = o.ciHoldRelease((ref) => reading[ref], () => ({ state: 'open' }));
+  // BlockerWatch passes whether a gate's own verdict (no afterHold) would wake its worker; a plain cancel never does.
+  const did = o.ciHoldRelease((_w, g) => g.ref === `${FFU}#1500`);
   assert.deepEqual(did.map(([id]) => id), ['w100'], 'the failed one only; a cancelled one stays held');
   const w100 = store.work.get('w100')!;
   assert.equal(w100.ciHeld, undefined);
   assert.deepEqual(gatesOf(w100).map((g) => [g.kind, g.ref, g.afterHold]), [['ci', `${FFU}#1500`, undefined]], 'back as without a hold: this look wakes its worker');
   assert.equal(store.work.get('w101')!.ciHeld?.hold, 'w7942.h1');
   // A conflict needs a push: given back too.
-  assert.deepEqual(o.ciHoldRelease(() => undefined, (ref) => (ref.endsWith('#1501') ? { state: 'open', conflict: { base: 'main' } } : { state: 'open' })).map(([id]) => id), ['w101']);
+  assert.deepEqual(o.ciHoldRelease((_w, g) => !!g.ref?.endsWith('#1501')).map(([id]) => id), ['w101']);
   // The hold's own PR, cancelled: told to re-run now, never "do not re-run".
   let note = '';
   (o as unknown as { wakeNow: (sid: string, n: string) => boolean }).wakeNow = (_sid, n) => ((note = n), true);
