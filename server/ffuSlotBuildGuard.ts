@@ -6,11 +6,13 @@
  * w5885's warn stage (server/ffuSlotBuildHook.ts, #1299) noted the same commands after they ran; it now uses this file's
  * matcher too, so a note and a refusal always agree.
  *
- * What counts as such a build (ffuBuildOutsideSlot): `cargo` in a command's place (after `;`, `&&`, `|`, env assignments and
- * `time`/`env`/`nice`/`timeout N`), never as a word of data (a grep pattern, an echo, a commit message), followed by one of
- * those subcommands; run in a folder that is not under ffu-sandboxes (the shell's cwd, followed through `cd`/`pushd`/
- * `--manifest-path`); and on ffu: the Cargo.toml above that folder names an `ffu-` crate, or, when the folder cannot be known
- * from the text, the command says "ffu". A cargo build of another Rust project passes.
+ * What counts as such a build (ffuBuildsOutsideSlots): `cargo` in a command's place (after `;`, `&&`, `|`, `if`, env
+ * assignments and runners with their flags: `nice -n 10`, `env -u X`, `/usr/bin/time -l`, `timeout N`), never as a word of
+ * data (a grep pattern, an echo, a commit message), followed by a build subcommand; run in a folder that is not under
+ * ffu-sandboxes (the shell's cwd, followed through `cd`/`pushd`/`cargo -C`/`--manifest-path`/`install --path`); and on ffu:
+ * the Cargo.toml at or above that folder is ffu's workspace (a crate's own name never counts), or the folder is an ffu clone
+ * made earlier in the same command. A cargo build of another Rust project passes. A slot set up in the command
+ * (`eval "$(ffu-slot take ...)" && cargo ...`) moves the build into it only through `&&`: a failed take prints `false` (w7899).
  *
  * Escapes, so the fence never locks a machine or an agent out (lothsahn's lockout rule):
  * - config `ffuSlotFence` "warn" (an owner's key, set from the portal: nobody at the machine) stops the refusals; the
@@ -27,7 +29,8 @@ import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
 
 type ShellEnv = Record<string, string | undefined>;
 
-export const FFU_BUILD_SUBCOMMANDS = new Set(['build', 'test', 'check', 'clippy', 'run', 'bench', 'nextest', 'b', 't', 'c', 'r']);
+// review w7891: doc, rustc, fix and `install --path` compile into a target folder too
+export const FFU_BUILD_SUBCOMMANDS = new Set(['build', 'test', 'check', 'clippy', 'run', 'bench', 'nextest', 'doc', 'rustc', 'rustdoc', 'fix', 'install', 'b', 't', 'c', 'r', 'd']);
 
 /** "ffu" as a word of its own (`ffu`, `ffu-sim`, `/ffu/`), never inside another (`diffusion`, `buffer_ffu_case`; review w7886). */
 const FFU_WORD = /(^|[^a-z0-9_])ffu\d*([^a-z0-9_]|$)/i; // ffu, ffu2, ffu-read
@@ -66,9 +69,32 @@ function words(seg: string): string[] {
   return out;
 }
 
-const PREFIXES = new Set(['time', 'env', 'nice', 'command', 'exec', 'nohup', 'then', 'do', 'else', '!', '{', '(']);
+/** Words that start a command without being its program: `if cargo test; then`, `! cargo build`, `{ cargo build; }`. */
+const KEYWORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', '(']);
 
-/** The program's index in a command's words: past env assignments, `time`/`env`/`nice`, `timeout <n>` and a leading `(`. */
+/**
+ * Programs that run the command after them, with their flags that take a value (review w7891: `nice -n 10 cargo build`,
+ * `env -u RUSTFLAGS cargo build`, `/usr/bin/time -l cargo build`, `caffeinate -i cargo build`).
+ */
+const RUNNERS: Record<string, RegExp | undefined> = {
+  time: /^-o$/,
+  env: /^(-u|--unset|-C|--chdir|-S|--split-string)$/,
+  nice: /^(-n|--adjustment)$/,
+  timeout: /^(-s|--signal|-k|--kill-after)$/,
+  caffeinate: /^(-t|-w)$/,
+  sudo: /^(-u|-g|-C|-D|-h|-p|-U|-r|-t)$/,
+  command: undefined,
+  exec: /^-a$/,
+  nohup: undefined,
+};
+
+const baseName = (x: string) =>
+  x
+    .replace(/^.*[\\/]/, '')
+    .toLowerCase()
+    .replace(/\.exe$/, '');
+
+/** The program's index in a command's words: past env assignments, keywords and runners with their flags, and a leading `(`. */
 function programAt(w: string[]): number {
   let i = 0;
   while (i < w.length) {
@@ -77,13 +103,24 @@ function programAt(w: string[]): number {
       i++;
       continue;
     }
-    if (/^[A-Za-z_]\w*=/.test(x) || /^\$env:\w+=/i.test(x)) i++;
-    else if (PREFIXES.has(x)) i++;
-    else if (x === 'timeout') {
+    if (/^[A-Za-z_]\w*=/.test(x) || /^\$env:\w+=/i.test(x) || KEYWORDS.has(x)) {
       i++;
-      while (i < w.length && (w[i].startsWith('-') || /^\d/.test(w[i]))) i++;
-    } else if (x.startsWith('-') && i > 0) i++;
-    else return i;
+      continue;
+    }
+    const b = baseName(x);
+    if (b in RUNNERS) {
+      const takesValue = RUNNERS[b];
+      i++;
+      while (w[i] !== undefined && w[i].startsWith('-') && w[i] !== '-') i += takesValue?.test(w[i]) ? 2 : 1;
+      if (b === 'timeout' && /^\d/.test(w[i] ?? '')) i++; // its duration
+      continue;
+    }
+    // `rustup run <toolchain> cargo build`
+    if (b === 'rustup' && w[i + 1] === 'run') {
+      i += 3;
+      continue;
+    }
+    return i;
   }
   return -1;
 }
@@ -125,19 +162,37 @@ export function fenceOptedOut(cmd: string): boolean {
   return false;
 }
 
-/** The slot set up in a command's place (`eval "$(ffu-slot where)"`, `ffu-slot take ...`), not a mention in an echo (review w7886). */
-function setsUpSlot(cmd: string): boolean {
-  if (!/ffu-slot/.test(cmd)) return false;
-  for (const seg of splitCommands(cmd)) {
-    const w = words(seg.trim());
-    const at = programAt(w);
-    if (at < 0) continue;
-    const prog = w[at].replace(/^\(+/, '').replace(/^.*[\\/]/, '').toLowerCase();
-    if (/^ffu-slot(\.cmd)?$/.test(prog) && /^(where|take)$/.test(w[at + 1] ?? '')) return true;
-    if (/^(eval|source|\.|invoke-expression|iex)$/.test(prog) && w.slice(at + 1).some((x) => /ffu-slot(\.cmd)?\s+(where|take)\b/.test(x))) return true;
-    if (/^[A-Za-z_]\w*=\$\(ffu-slot(\.cmd)?\s+(where|take)\b/.test(w[at])) return true;
+/**
+ * A slot set up in a command's place (not a mention in an echo; review w7886): "enter" when its env lines are evaluated
+ * (`eval "$(ffu-slot take ...)"`, `source`, `iex`), which cds into the slot; "plain" when ffu-slot only runs (`ffu-slot where`).
+ */
+function slotSetup(w: string[], at: number): 'enter' | 'plain' | undefined {
+  const prog = baseName(w[at].replace(/^\(+/, ''));
+  if (/^ffu-slot(\.cmd)?$/.test(prog)) return /^(where|take)$/.test(w[at + 1] ?? '') ? 'plain' : undefined;
+  if (/^(eval|source|\.|invoke-expression|iex)$/.test(prog) && /ffu-slot(\.cmd)?\s+(where|take)\b/.test(w.slice(at + 1).join(' '))) return 'enter';
+  return undefined;
+}
+
+/** The folder a `git clone` or `gh repo clone` makes, and whether it is ffu by its URL or name (review w7891: a clone into `eng2`). */
+const CLONE_VALUE_FLAGS = /^(-b|--branch|--depth|-o|--origin|--reference|-c|--config|-j|--jobs|--separate-git-dir|--template|-u|--upload-pack|--shallow-since|--shallow-exclude)$/;
+function cloneAt(w: string[], at: number): { dest: string; ffu: boolean } | undefined {
+  const prog = baseName(w[at].replace(/^\(+/, ''));
+  let i: number;
+  if (prog === 'git' && w[at + 1] === 'clone') i = at + 2;
+  else if (prog === 'gh' && w[at + 1] === 'repo' && w[at + 2] === 'clone') i = at + 3;
+  else return undefined;
+  const args: string[] = [];
+  for (; i < w.length && w[i] !== '--'; i++) {
+    if (w[i].startsWith('-')) {
+      if (CLONE_VALUE_FLAGS.test(w[i])) i++;
+      continue;
+    }
+    args.push(w[i].replace(/\)+$/, ''));
   }
-  return false;
+  const url = args[0];
+  if (!url) return undefined;
+  const dest = args[1] ?? url.replace(/[\\/]+$/, '').replace(/^.*[\\/:]/, '').replace(/\.git$/, '');
+  return { dest, ffu: FFU_WORD.test(url) || FFU_WORD.test(dest) };
 }
 
 /** The index of cargo's build subcommand in a command's words, or -1. */
@@ -164,16 +219,17 @@ export function runsCargoBuild(cmd: string): boolean {
 
 const isCargo = (w: string) => /(^|[\\/])cargo(\.exe)?$/i.test(w.replace(/^\(+/, ''));
 
-/** The Cargo.toml folder at or above dir (at most 8 levels), and whether it is ffu's workspace (names an `ffu-` crate). */
+/** The Cargo.toml folder at or above dir (at most 8 levels), and whether it is ffu's workspace (a member or dependency named `ffu-*`). */
 export function cargoProjectIsFfu(dir: string, read: (p: string) => string | undefined = readText): boolean | undefined {
   let d = dir;
   let sawPackage = false;
   for (let i = 0; i < 8; i++) {
     const t = read(path.join(d, 'Cargo.toml'));
     if (t !== undefined) {
-      const toml = t.replace(/#[^\n]*/g, ''); // a comment names nothing (review w7886)
-      // a crate or workspace member named ffu or ffu-*: `name = "ffu-sim"`, `members = ["crates/ffu-sim"]`
-      // or a dependency on one (ffu's own workspace: `members = ["crates/*"]`, `ffu-sim = { path = "crates/ffu-sim" }`)
+      // a comment names nothing (review w7886), and neither does a crate's own name: a lone `cargo new ffu-probe` is no ffu
+      // (review w7891); ffu's crates depend on each other or sit under its workspace, which names them
+      const toml = t.replace(/#[^\n]*/g, '').replace(/^\s*name\s*=[^\n]*/gm, '');
+      // a workspace member named ffu or ffu-* (`members = ["crates/ffu-sim"]`) or a dependency on one (ffu's own workspace: `members = ["crates/*"]`, `ffu-sim = { path = "crates/ffu-sim" }`)
       if (/["/]ffu(-[a-z][\w-]*)?["/]/.test(toml) || /^\s*ffu(-[a-z][\w-]*)?\s*=/m.test(toml)) return true;
       if (/^\s*\[workspace\]/m.test(toml)) return false;
       // a crate that is not ffu: look up for an ffu workspace it belongs to; none above means not ffu (review w7886)
@@ -218,15 +274,18 @@ export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slot
   if (fenceOptedOut(cmd)) return [];
   cmd = withoutDataHeredocs(cmd);
   if (!/cargo/i.test(cmd)) return [];
-  // the slot set up in the command itself: `eval "$(ffu-slot where)"` / `take` cds into it
-  if (setsUpSlot(cmd)) return [];
   const out: FfuBuild[] = [];
   // variables set earlier in the same command: `D=$TMPDIR/ffu; cd $D && cargo test` (review w7886)
   const vars: ShellEnv = { ...env };
   let dir: string | undefined = cwd;
   let known = cwd !== undefined;
   let saidFfu = false;
+  // ffu clones made earlier in the same command, whose Cargo.toml the guard cannot read yet (review w7891)
+  const clones: string[] = [];
+  let pos = 0;
   for (const seg of splitCommands(cmd)) {
+    const at0 = cmd.indexOf(seg.trim(), pos);
+    if (at0 >= 0) pos = at0 + seg.trim().length;
     const w = words(seg.trim());
     const at = programAt(w);
     // `D=$TMPDIR/ffu` alone, or `export D=...`: later words of the command may use it
@@ -236,6 +295,26 @@ export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slot
       if (m) vars[m[1]] = expandVars(m[2], vars);
     }
     if (at < 0) continue;
+    const setup = slotSetup(w, at);
+    if (setup) {
+      // the slot's env lines: `cd "$FFU_DIR"` and its target lead into the slots
+      const slot = path.join(slots, 'slot');
+      vars.FFU_DIR = slot;
+      vars.CARGO_TARGET_DIR = path.join(slot, 'target');
+      // review w7891's P2: they cd into the slot only when the take worked. A failed take prints `false` (w7899), which
+      // stops an `&&` chain; after `;`, `||` or a new line the next command runs where the shell was, and is judged there.
+      if (setup === 'enter' && at0 >= 0 && /^[\s)]*&&/.test(cmd.slice(pos))) {
+        dir = slot;
+        known = true;
+      }
+      continue;
+    }
+    const clone = cloneAt(w, at);
+    if (clone) {
+      const d = resolveIn(dir, clone.dest, vars);
+      if (clone.ffu && d) clones.push(d);
+      continue;
+    }
     const prog = w[at].replace(/^\(+/, '');
     if ((prog === 'cd' || prog === 'pushd' || /^(set-location|sl|push-location)$/i.test(prog)) && w[at + 1] !== undefined) {
       const arg = w.slice(at + 1).find((x) => !x.startsWith('-'))?.replace(/\)+$/, '');
@@ -251,12 +330,21 @@ export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slot
     if (i < 0) continue;
     const rest = w.slice(i);
     let here = known ? dir : undefined;
-    // `cargo -C <dir> build` runs in that folder
-    const ci = w.slice(at + 1, i).findIndex((x) => x === '-C');
-    if (ci >= 0) {
-      const c = w[at + 1 + ci + 1];
-      if (c && FFU_WORD.test(c)) saidFfu = true;
-      here = c ? resolveIn(here, c, vars) : undefined;
+    // `cargo -C <dir> build`, or `-C<dir>` as one word (review w7891), runs in that folder
+    for (let j = at + 1; j < i; j++) {
+      const c = w[j] === '-C' ? w[j + 1] : /^-C./.test(w[j]) ? w[j].slice(2) : undefined;
+      if (c === undefined) continue;
+      if (FFU_WORD.test(c)) saidFfu = true;
+      here = here !== undefined || /^[/~$]|^[a-zA-Z]:/.test(c) ? resolveIn(here, c, vars) : undefined;
+      break;
+    }
+    if (/^(install)$/.test(rest[0])) {
+      // `cargo install <name>` builds a crate from the registry in a folder of its own; `--path <dir>` builds that folder
+      const pi = rest.findIndex((x) => x === '--path' || x.startsWith('--path='));
+      if (pi < 0) continue;
+      const pp = rest[pi].includes('=') ? rest[pi].slice(rest[pi].indexOf('=') + 1) : rest[pi + 1];
+      if (pp && FFU_WORD.test(pp)) saidFfu = true;
+      here = pp ? resolveIn(here, pp, vars) : undefined;
     }
     const mi = rest.findIndex((x) => x === '--manifest-path' || x.startsWith('--manifest-path='));
     if (mi >= 0) {
@@ -269,8 +357,9 @@ export function ffuBuildsOutsideSlots(cmd: string, cwd: string | undefined, slot
     if (here !== undefined) {
       if (inside(here, slots)) continue;
       const ffu = cargoProjectIsFfu(here, read);
-      // no Cargo.toml found where it runs (a clone made earlier in the same command): judged by the words, "ffu" as a word
-      if (ffu === false || (ffu === undefined && !(saidFfu || FFU_WORD.test(seg) || FFU_WORD.test(here)))) continue;
+      // no Cargo.toml where it runs: ffu only in an ffu clone made earlier in the same command; a folder that does not exist
+      // yet otherwise (`cargo new ffu-probe && cd ffu-probe && cargo run`, review w7891) is not ffu, whatever its name
+      if (ffu === false || (ffu === undefined && !clones.some((c) => inside(here!, c)))) continue;
     } else {
       // a folder the text cannot resolve (a shell variable set in an earlier command, `$B/slot$n/ffu`): refused only when
       // cargo names an ffu crate, since a folder name alone proved nothing (census case 6, a probe crate in fake slotN/ffu folders)
@@ -325,7 +414,7 @@ export function ffuSlotRefusal(build: FfuBuild): string {
   return (
     `w5920: refused: \`${build.text}\` builds ffu outside an ffu slot${build.dir ? ` (in ${build.dir.replace(/\\/g, '/')})` : ''}, and you hold none. ` +
     `ffu builds only in a slot, whose warm target is shared: take one with \`eval "$(ffu-slot take --branch ${branchHint})"\`, ` +
-    `then build in its checkout. If none is free (exit 4), wait for one: \`ffu-slot take --wait 9 --branch ${branchHint}\` ` +
+    `then build in its checkout, chained with \`&&\` (a failed take prints \`false\`, which stops the chain). If none is free (exit 4), wait for one: \`ffu-slot take --wait 9 --branch ${branchHint}\` ` +
     `(it looks every 30 s), or set a wake_me check-in, end your turn and take again. Never build ffu in your temp folder or a ` +
     `clone of your own: their targets filled LothDesktop on 2026-11-25 (w5885). A light clone with no cargo build is fine. ` +
     `ff-factory docs/ffu-sandboxes.md.`
