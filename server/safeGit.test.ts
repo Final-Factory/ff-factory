@@ -19,7 +19,16 @@ const slash = (p: string) => p.replace(/\\/g, '/');
 
 // ---------------------------------------------------------------- the lint
 
-/** Where the daemon's, the agent host's and the machine install's code lives (tests and test fixtures aside). */
+/**
+ * Files under those folders that no Medium process runs, each with who runs it and why its git grants nothing. Each is only
+ * copied (never imported or started) by the code here, as the test below checks.
+ */
+const WORKER_SIDE: Record<string, string> = {
+  'machine/ffuTestRunner.ts':
+    "cargo's runner in an ffu slot (w7904): ffuSlots.ts copies it into the slot's .cargo/ folder (which workers can write), and cargo runs it in the worker's shell. It runs git (the checkout's fingerprint) only when FF_TEST_HISTORY_DIR is set, which only a sandbox agent's and editor's environment carries, and only inside a cargo run that has already built and run that checkout's own build scripts, proc macros and test binaries as the same user: its git can grant nothing more",
+};
+
+/** Where the daemon's, the agent host's and the machine install's code lives (tests, test fixtures and WORKER_SIDE aside). */
 function sources(): string[] {
   const out: string[] = [];
   const walk = (dir: string) => {
@@ -27,7 +36,7 @@ function sources(): string[] {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (!['node_modules', 'test', 'tray'].includes(e.name)) walk(p);
-      } else if (/\.ts$/.test(e.name) && !/\.test\.ts$/.test(e.name)) out.push(p);
+      } else if (/\.ts$/.test(e.name) && !/\.test\.ts$/.test(e.name) && !WORKER_SIDE[slash(path.relative(ROOT, p))]) out.push(p);
     }
   };
   for (const d of ['server', 'machine', 'shared', path.join('scripts', 'worker')]) walk(path.join(ROOT, d));
@@ -173,6 +182,18 @@ test('w5541: no daemon, agent host or install code spawns git past server/safeGi
   const files = sources().map((p) => ({ rel: slash(path.relative(ROOT, p)), text: fs.readFileSync(p, 'utf8') }));
   assert.ok(files.length > 100, `found the sources (${files.length})`);
   assert.deepEqual(gitSpawnProblems(files), []);
+});
+
+test('w7904: a WORKER_SIDE file is run by workers only: no daemon, agent host or install code imports it', () => {
+  const files = sources().map((p) => ({ rel: slash(path.relative(ROOT, p)), text: fs.readFileSync(p, 'utf8') }));
+  for (const rel of Object.keys(WORKER_SIDE)) {
+    assert.ok(fs.existsSync(path.join(ROOT, rel)), `${rel} exists`);
+    const base = path.basename(rel).replace(/\.ts$/, '');
+    const re = new RegExp(`(?:from|import)\\s*\\(?\\s*['"\`][^'"\`]*/${base}(?:\\.ts)?['"\`]`);
+    assert.deepEqual(files.filter((f) => re.test(f.text)).map((f) => f.rel), [], `nothing imports ${rel}`);
+    // only ffuSlots.ts names the file at all (to copy it): a new spawn or import(variable) of it elsewhere shows up here
+    assert.deepEqual(files.filter((f) => f.text.includes(`'${path.basename(rel)}'`)).map((f) => f.rel), ['machine/ffuSlots.ts'], `only ffuSlots.ts names ${rel}`);
+  }
 });
 
 test('w5541: the lint catches a raw git spawn, an aliased one and a new generic runner', () => {

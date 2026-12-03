@@ -45,6 +45,43 @@ export const STALE_MS = 2 * 60 * 60_000;
 export const MAX_RECORD_BYTES = 12 * 1024 * 1024;
 const NAME = /^[0-9TZ]{18,20}-[0-9a-f]{8}(\.running)?\.json$/;
 
+/**
+ * How long a running record whose owner (cargo) is gone is left unwritten before it is sent (w7904): a margin for the
+ * slow filesystem; a runner that ends after its cargo writes a record of its own (machine/ffuTestRunner.ts, pidAlive).
+ */
+export const OWNER_GRACE_MS = 10_000;
+
+/** Whether a process runs (signal 0 tests it; EPERM: it runs, as another user's). */
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * w7904: the cargo run that owns a running record (ffu slots' runner, machine/ffuTestRunner.ts: `owner.pid`, cargo's pid)
+ * has exited, so the record is whole; false for a record no process owns (the game's recorder) or whose owner runs.
+ */
+export function ownerGone(full: string, alive: (pid: number) => boolean = pidAlive): boolean {
+  // Only the file's start: the runner writes owner first, and a game recorder's running file can be megabytes.
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(full, 'r');
+    const buf = Buffer.alloc(128);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const m = /^\{"owner":\{"pid":(\d{1,10})\}/.exec(buf.subarray(0, n).toString('utf8'));
+    const pid = m ? Number(m[1]) : 0;
+    return pid > 0 && !alive(pid);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 export interface SpoolPlace {
   id: string;
   path: string;
@@ -82,7 +119,10 @@ export class TestHistorySpool {
   private readonly log: (line: string) => void;
   private readonly now: () => number;
 
-  constructor(o: { places: () => SpoolPlace[]; root?: string; send: SpoolSend; log?: (line: string) => void; now?: () => number }) {
+  private readonly alive: (pid: number) => boolean;
+
+  constructor(o: { places: () => SpoolPlace[]; root?: string; send: SpoolSend; log?: (line: string) => void; now?: () => number; alive?: (pid: number) => boolean }) {
+    this.alive = o.alive ?? pidAlive;
     this.places = o.places;
     this.root = o.root;
     this.send = o.send;
@@ -127,11 +167,21 @@ export class TestHistorySpool {
       } catch {
         continue;
       }
-      for (const file of names) {
+      for (let file of names) {
         if (budget <= 0) break;
-        const full = path.join(d.dir, file);
+        let full = path.join(d.dir, file);
         try {
-          const st = fs.statSync(full);
+          let st = fs.statSync(full);
+          // w7904: an ffu cargo run's record is whole once cargo exited: it becomes the finished file (same key), sent now.
+          // OWNER_GRACE_MS past the last write; the runner itself writes apart once cargo is gone
+          if (file.endsWith('.running.json') && now - st.mtimeMs > OWNER_GRACE_MS && ownerGone(full, this.alive)) {
+            const done = full.replace(/\.running\.json$/, '.json');
+            fs.renameSync(full, done);
+            this.announced.delete(full);
+            full = done;
+            file = path.basename(done);
+            st = fs.statSync(full);
+          }
           if (file.endsWith('.running.json') && now - st.mtimeMs < STALE_MS) {
             if (!this.announced.has(full) && this.send({ type: 'test_history_started', sandbox: d.sandbox ?? this.sandboxOf(full, places), file })) this.announced.add(full);
             continue;

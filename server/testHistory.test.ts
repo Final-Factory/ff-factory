@@ -424,6 +424,28 @@ test("the daemon's spool sends each sandbox's records a few at a time and delete
   assert.deepEqual(sent, names.slice(1));
 });
 
+test("w7904: an ffu cargo run's running record is sent once its owner (cargo) has exited, not before; a game recorder's waits as before", () => {
+  const root = tmp('spool-owner');
+  const dir = path.join(root, SPOOL_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  const cargo = '20261203T080000000-000000a1.running.json';
+  const game = '20261203T080001000-000000a2.running.json';
+  fs.writeFileSync(path.join(dir, cargo), JSON.stringify({ owner: { pid: 4242 }, version: 1, tests: [] }));
+  fs.writeFileSync(path.join(dir, game), JSON.stringify({ version: 1, status: 'running', tests: [] }));
+  // written a minute before the spool's clock: past OWNER_GRACE_MS
+  for (const n of [cargo, game]) fs.utimesSync(path.join(dir, n), new Date(T0 - 60_000), new Date(T0 - 60_000));
+  const live = new Set([4242]);
+  const sent: { type: string; file: string }[] = [];
+  const spool = new TestHistorySpool({ places: () => [{ id: 'slot4', path: root }], send: (m) => (sent.push({ type: m.type, file: m.file }), true), now: () => T0, alive: (pid) => live.has(pid) });
+  spool.tick();
+  assert.deepEqual(sent.map((m) => m.type), ['test_history_started', 'test_history_started'], 'both only announced while running');
+  sent.length = 0;
+  live.delete(4242);
+  spool.tick();
+  assert.deepEqual(sent, [{ type: 'test_history', file: '20261203T080000000-000000a1.json' }], 'cargo exited: sent as finished, same key');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['20261203T080000000-000000a1.json', game]);
+});
+
 test('hand labels are recorded as whose they are: a worker replaces the labeller, a person replaces a worker, never the other way', async () => {
   const h = history();
   h.addRun({ source: 'pr-gate', key: 'k', repo: 'o/r', branch: 'b', sha: 's', finished: iso(0) }, [tc('A.T.one', 'fail'), tc('A.T.two', 'fail')]);
