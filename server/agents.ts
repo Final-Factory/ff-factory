@@ -9506,8 +9506,8 @@ ${w.repo ?? ''}
               console.log(`app config: ${key}${machine ? ` (${machine})` : ''} ${show(before)} -> ${show(after)}, set by ${by}`);
             }
             if (key === 'publicUrl') this.machines.pushOutsideWatch(); // the outside watchdog watches this URL
-            // w7859 review: the brief is built at a process start, so a person whose quiet chat changed is told now, by their
-            // running orchestrator only (none is started for it).
+            // w7859 review: the brief is built at a process start, so a person whose quiet chat changed is told now, through
+            // the orchestrator they have (none is made for it; a stopped one wakes for this one turn).
             if (key === 'orchestrator.quietChat') {
               for (const u of this.identity.list()) {
                 const was = quietChatOn(before, u.userId);
@@ -11570,5 +11570,5 @@ export function releasedFrom(info: Pick<SessionInfo, 'placeReleased' | 'machineS
 
 /** The quiet chat line of a person's brief (w7859), also sent to their running orchestrator when the setting changes. */
 export function quietChatRule(n: string): string {
-  return `${n} has quiet chat on (w7859): their chat hides a turn no person started that asks them nothing (no ask_person), leaves no [for you] message and whose replies are empty or a bare "-". So in such a turn (a [dispatch], a [worker update], a timer, a check-in, a ledger sweep) with nothing they need, do your work as ever and reply "-" instead of the line you would relay; what they must see (a decision, a failure, a merge they wait for, anything stuck) goes in words, a [for you] message or ask_person, and shows. Replies to ${n}'s own messages, a [heartbeat], [from another owner], and a [dispatch] that asks a question, says stalled, may wait forever or hands them a request always show: answer those as ever.`;
+  return `${n} has quiet chat on (w7859): their chat hides a turn no person started that asks them nothing (no ask_person), leaves no [for you] message and whose replies are empty, a bare "-", or only "ok", "noted", "ack", "nothing to report" or "no action needed" (a bare "Done." shows). So in such a turn (a [dispatch], a [worker update], a timer, a check-in, a ledger sweep) with nothing they need, do your work as ever and reply "-" instead of the line you would relay; what they must see (a decision, a failure, a merge they wait for, anything stuck) goes in words, a [for you] message or ask_person, and shows. Replies to ${n}'s own messages, a [heartbeat], [from another owner], and a [dispatch] that asks a question, says stalled, may wait forever or hands them a request always show: answer those as ever.`;
 }

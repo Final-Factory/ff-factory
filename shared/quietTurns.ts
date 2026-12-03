@@ -2,7 +2,7 @@
 // of mine. Is there some way to silence a lot of this noise without breaking the site?"). With a person's `quietChat` setting
 // on, their own orchestrator chat hides the routine harness turns: a turn no person started ([dispatch], [worker update],
 // [ledger cleanup], a timer, a check-in, ...) that asks them nothing, leaves them no [for you] message and whose replies are
-// empty, a bare mark ("-") or a bare "ok"/"noted". Only the page hides them: the transcript, the logs and search keep every
+// empty, a bare mark ("-") or a bare "ok", "noted", "ack", "nothing to report" or "no action needed". Only the page hides them: the transcript, the logs and search keep every
 // turn, and the orchestrator runs each turn as before. The chat's "Show routine turns" box brings them back (lothsahn: "in
 // case I want to debug").
 //
@@ -25,7 +25,7 @@ export const QUIET_CHAT_KEY = 'quietChat';
  * A reply with nothing for the person: empty, or only marks and punctuation ("-", "—", "…", "."), or one of the few words
  * an orchestrator answers a routine message with. Anything longer shows.
  */
-const TRIVIAL = /^[\s\-–—_.·…*`'"~]*$|^\s*(?:ok(?:ay)?|noted|ack(?:nowledged)?|done|nothing (?:for (?:you|him|her|them) )?(?:here|now|to do|to report)?|no action(?: needed)?)[\s.!\-–—]*$/i;
+const TRIVIAL = /^[\s\-–—_.·…*`'"~]*$|^\s*(?:ok(?:ay)?|noted|ack(?:nowledged)?|nothing (?:for (?:you|him|her|them) )?(?:here|now|to do|to report)?|no action(?: needed)?)[\s.!\-–—]*$/i;
 
 /** Whether an orchestrator's message says nothing to its person (and carries no [for you] mark). */
 export function isTrivialReply(text: string): boolean {
@@ -36,9 +36,10 @@ export function isTrivialReply(text: string): boolean {
 /**
  * Harness lines that need the person though parseNotice does not mark them: a heartbeat (it asks for a status line to them),
  * another owner's note on their work, and the dispatcher's word that a request stalled, may wait forever or was handed to
- * them (each a decision or news that is theirs; server/work.ts dispatchNotice), and a non-owner's note on their work.
+ * them (each a decision or news that is theirs; server/work.ts dispatchNotice), a non-owner's note on their work, and the
+ * restart notice that picks a person's cut-off turn up again (server/agents.ts).
  */
-const ALWAYS_SHOWS = /^\[(?:heartbeat|from another (?:owner|person))\]|^\[dispatch\] w\d+ .*": (?:stalled:|may wait forever:|handed to you\b)/;
+const ALWAYS_SHOWS = /^\[(?:heartbeat|from another (?:owner|person))\]|^\[app restarted\] .* while you were working on |^\[dispatch\] w\d+ .*": (?:stalled:|may wait forever:|handed to you\b)/;
 
 /** Whether a harness or person line in the transcript makes its turn one the person must see. */
 function userShows(e: Extract<TranscriptEvent, { kind: 'user' }>): boolean {

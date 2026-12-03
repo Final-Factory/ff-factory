@@ -2647,8 +2647,8 @@ breaking the site?", and: "Make that setting a toggle in case I want to debug, b
 - **The setting**: `orchestrator.quietChat`, per person (`{ "lothsahn": true }`; set_app_config, from Ben's or Lothsahn's own orchestrator in
   a turn they started, or the dispatcher through a request; not owner-only), off for anyone not named. Each write is merged into the map in effect, so setting one person's keeps
   everyone else's; `{ "lothsahn": null }` drops that person (a plain `null` still clears the whole map). A person whose
-  setting changed gets a `[settings] Quiet chat is now on/off` line in their running orchestrator at once (none is started
-  for it), since the brief line below is built only when an orchestrator starts. It is read live: the page state carries
+  setting changed gets a `[settings] Quiet chat is now on/off` line in their orchestrator at once (none is made for it; a
+  stopped one wakes for that one turn), since the brief line below is built only when an orchestrator starts. It is read live: the page state carries
   `config.quietChat` for the signed-in person (`server/index.ts` appStateIn), so a page shows the change at its next load.
 - **What it hides**: in that person's own chat only, a turn no person started that has nothing for them
   (`quietSeqs`, `shared/quietTurns.ts`). Each message in is a turn of its own, closed by the result that answers it (the
@@ -2659,10 +2659,11 @@ breaking the site?", and: "Make that setting a toggle in case I want to debug, b
   - a message of a person (theirs, or one that came in mid-turn), or a reaction of theirs;
   - a harness line that needs them (`parseNotice(...).attention`: `[needs you]`, a `[person message]`, a worker's
     permission wait, a dispatcher's question, a blocked editor, a standing agent's delegation), a `[heartbeat]`, a
-    `[from another owner]` or `[from another person]` note, or a `[dispatch]` that says stalled, may wait forever or hands them a request;
+    `[from another owner]` or `[from another person]` note, the `[app restarted]` line that picks their cut-off turn
+    up again, or a `[dispatch]` that says stalled, may wait forever or hands them a request;
   - an ask_person call, a permission wait, an error or a failed turn;
   - a reply that says anything: only an empty reply, marks and punctuation ("-", "—", "…") or a bare "ok", "noted",
-    "ack", "done", "nothing for you here" or "no action needed" counts as nothing (`isTrivialReply`). A `[for you]`
+    "ack", "nothing for you here" or "no action needed" counts as nothing (`isTrivialReply`). A `[for you]`
     message is never trivial.
   A turn still running is judged on what it holds so far, so it appears the moment it says something.
 - **No quiet mark** (the design question in w7859): the empty or "-" reply is the mark. An explicit mark (a tool or a tag

@@ -71,7 +71,7 @@ test('a person message that arrives mid-turn shows that turn', () => {
 
 test('trivial replies, and what is not', () => {
   for (const t of ['', ' ', '-', '—', '–', '.', '…', 'ok', 'OK.', 'Noted', 'ack', 'Nothing for you here.', 'no action needed']) assert.ok(isTrivialReply(t), t);
-  for (const t of ['[for you] -', 'Done: w7001 merged.', 'No.', 'Yes', 'ok, merged #12', '1']) assert.ok(!isTrivialReply(t), t);
+  for (const t of ['[for you] -', 'Done.', 'done', 'Done: w7001 merged.', 'No.', 'Yes', 'ok, merged #12', '1']) assert.ok(!isTrivialReply(t), t);
 });
 
 test('the setting is per person and off unless true', () => {
@@ -90,6 +90,7 @@ test('the dispatcher\'s question, a stalled request, one that may wait forever o
     '[dispatch] w7001 "Fix the belt": handed to you by Ben; it is yours now, Ben is off it.',
     '[heartbeat] 2 worker(s) busy:\n- a\n- b\nPost the user a one-line status.',
     '[from another owner] Ben answered the question on it: yes, on your w7001 "Fix the belt".',
+    "[app restarted] FF Factory restarted (a deploy) while you were working on Lothsahn's message, so that turn was cut off. Pick it up again where it stopped.",
   ]) assert.equal(quietSeqs([user(text), say('-'), done()]).size, 0, text);
 });
 
