@@ -70,6 +70,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/readLog.ts|e': 'the read-log ETW helper (machine/winReadLog.cs, w6599)',
   'machine/longRuns.ts|node': "the long-run keeper: the daemon's Low node copy (w6367)",
   'machine/longRuns.ts|b': "the keeper script's run: Git Bash for agents on the sandbox's nightly_run.sh (w6367)",
+  'machine/ffuTestRunner.ts|exe': 'the program cargo hands its runner: a binary it built (target/<profile>/deps, build scripts, examples), never git (w7904)',
   'machine/ffuSlots.ts|tk': "Windows' taskkill.exe by full path on a brokered ffu-slot run's tree at its time limit (killProcessTree, w5616)",
   'machine/longRuns.ts|tk': "the keeper's time limit and runs/stop: Windows' taskkill.exe on its run's tree (w6367)",
   'machine/longRuns.ts|helper': 'the Windows job-object helper ffjob.exe, around a long run (w6367)',

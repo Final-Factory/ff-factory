@@ -127,8 +127,10 @@ are left off in two cases:
   a pipe, so libtest prints no colour; all of it is passed on as it comes, and the binary's exit code or signal is kept.
   `RUSTC_BOOTSTRAP=1` is in the binary's environment, so the processes a test starts inherit it.
 - One record per `cargo test`: the first binary writes `<stamp>-<8 hex>.running.json` owned by cargo's pid (the runner's
-  parent, read as the runner starts) with the checkout's fingerprint, and each later binary adds its tests to it while cargo
-  runs. The daemon's spool sends it once that pid has exited and the file was not written for 10 s (it reads only the
+  parent, read as the runner starts) naming the folder cargo ran in (`checkout`), and each later binary adds its tests to it
+  while cargo runs. The runner runs no git: the spool reads the checkout's fingerprint (head, base, branch, changed paths
+  with their blob hashes) with FF Factory's fenced git (server/safeGit.ts) off its event loop, writes it into the record,
+  and sends it on its next look. The daemon's spool sends it once that pid has exited and the file was not written for 10 s (it reads only the
   file's first bytes for the owner), or after two hours without a write. A binary that ends after its cargo was killed
   writes a finished record of its own.
 - Anything else runs untouched: `cargo run`, doctests, a person's shell, a binary that is not libtest.
