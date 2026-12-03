@@ -759,7 +759,9 @@ test('w7876: a relative worker root, or one with a "." or ".." part or a doubled
       const { d, calls } = fakeDeps(root);
       const r = await new RunnerAdopt({ ...d, root: odd }).adopt(NAME, 'w');
       assert.equal(r.state, 'refused', odd);
-      assert.match(r.text, /is not a plain path on a drive: a relative root, or one not on a drive letter .*, may name another folder for the scheduled task than for the daemon/);
+      assert.ok(r.text.includes(String.raw`is not a plain path on a drive letter: a relative root names another folder for the scheduled task than for the daemon, \ffw may name another drive's, a share or a \\?\ device path is one the task's cd /d may not enter`), r.text);
+      assert.ok(r.text.includes(String.raw`on a drive letter (V:\ffw) first`), r.text);
+      assert.doesNotMatch(r.text, /[\x00-\x1f]/, 'no control characters (an unescaped "\\f" in the template)');
       assert.match(r.text, /a "\." or "\.\." part or a doubled separator stays in the task's action/);
       assert.deepEqual(calls.filter((c) => !c.startsWith('log ')), []);
     }
