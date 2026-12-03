@@ -2870,6 +2870,8 @@ export interface WorkItem {
   ciHolds?: CiHold[];
   /** w7945: this request's CI waits a repo-wide CI hold set aside, given back when the hold clears (Orchestrators.ciHoldsPass). */
   ciHeld?: CiHeld;
+  /** w7945: the workers told of a hold ("<hold id> <session>"), so each is told once per hold, whatever re-blocks between. */
+  ciHoldTold?: string[];
   /**
    * w3906: the report a worker left with merge_on_green, kept when GitHub refused the merge on green CI as not mergeable (main
    * moved under the pull request: a conflict). The worker is resumed to merge main in and push; its next blocked_on on the same
@@ -3307,9 +3309,9 @@ export interface WorkBlocker {
   ciHold?: string;
   /**
    * ci (w7945): another gate of this request already cleared with a CI failure, its worker not woken yet (it still waits on
-   * this one). A repo-wide CI hold never sets this request's CI aside, so the failure wakes its worker when this one finishes.
+   * this one): that gate's reason. A repo-wide CI hold never sets this worker's CI aside, and its wake names the failure.
    */
-  failedBeside?: true;
+  failedBeside?: string;
   /**
    * ci (w7945): a CI wait given back after a repo-wide CI hold cleared. A reading whose runs were all cancelled (the hold's own
    * cancel) holds it for CI_RERUN_WAIT_MS from `at`, waiting for the re-run; then it wakes its worker to re-run it once.
@@ -3349,8 +3351,6 @@ export interface CiHeld {
   at: string;
   /** Its CI gates as they were, given back (with afterHold) when the hold clears. */
   gates: WorkBlocker[];
-  /** The workers told of the hold while it held (only one in a turn is told then; a stopped one hears it in its one wake). */
-  told?: string[];
 }
 
 /**

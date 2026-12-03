@@ -1611,31 +1611,37 @@ workers re-ran their CI, which undid the cancel. Two things now stop that:
   For the same reason ffu's fail-fast (w3272) is unchanged: a finished cancelled leg still ends the wait while others
   run. Auto-deploy still treats a cancelled run as not green.
 - **`ci_hold`**, an orchestrator tool, for owners only: a personal orchestrator of an owner sets one for its owner,
-  and the dispatcher for an owner its conversation shows asking (`for`, checked as every on-behalf tool checks it); a
-  member's is refused. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
+  and the dispatcher only for an owner who wrote to it themselves recently (`for`: a `from: human` message of that
+  owner in its transcript; a harness notice that names an owner, or the system payer, does not count); a member's is
+  refused. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
   words). The hold is kept on the open request it serves (`request`), with an id such as `w7942.h1`. One hold per
   repo. Without arguments the tool lists the holds; `lift` with an id lifts one.
 
 While a hold is in place:
 
-- Every request whose whole wait is CI on pull requests in that repo when the hold is set waits for the hold's PRs
-  instead. A request that also waits on something else keeps its gates: a stand-in beside another gate of the same
-  worker would keep that gate's failure from waking it. If its CI then reads cancelled, its worker is woken as ever, and
+- Every worker whose whole wait is CI on pull requests in that repo when the hold is set waits for the hold's PRs
+  instead. This is judged per worker: in a pair run one leg can be held while the other leg's wait on something else
+  stays. A worker that also waits on something else keeps its gates: a stand-in beside another gate of the same
+  worker would keep that gate's failure from waking it. If its CI then reads cancelled, it is woken as ever, and
   told that the cancel is the hold's and to block on its CI again (which the hold then catches).
   CI on the hold's own PRs runs as usual, and so does the CI of the request the hold serves.
 - A CI wait set in that repo later runs as usual: green or failed, it wakes its worker as ever. Only when its runs end
   cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it. A wait
   that an earlier hold gave back is caught the same way by a new one.
-- A request whose CI failed on another gate (in the same look, or earlier while it still waited on this one) is never
-  held: the failure wakes its worker as ever.
+- A worker whose CI failed on another gate (in the same look, or earlier while it still waited on this one) is never
+  held: the failure wakes it as ever. An earlier failure is kept on its remaining CI gates (`failedBeside`, the
+  failure's reason), so a later cancel wakes it as a failure that names the earlier one, never as "cancelled, do not
+  re-run".
 - Its CI gates are set aside (`WorkItem.ciHeld`), and one `pr` gate marked `ciHold` stands in for each worker whose
   waits were set aside, in that worker's name (a pair run's legs keep their own). These never clear by themselves, and a
   request never has more gates than before. A worker whose own `blocked_on` replaces its stand-in has moved on: its set
   aside waits are dropped, not given back. A request that goes to a question keeps its stand-ins and what they stand
-  for, and gets its CI wait back once it is Blocked again; a stand-in with nothing kept behind it (a reopened request)
-  is removed, and a request left with no gate resumes.
+  for, and gets its CI wait back once it is Blocked again. A closed request keeps them too while the hold holds
+  (`gatesAtClose`), and a reopen gives them back. A stand-in with nothing kept behind it is removed, and a request left
+  with no gate resumes.
 - Its workers' pending check-ins are cancelled and kept, and are handed back when it unblocks.
-- A worker that is mid-turn is told once with a `[CI hold]` message: do not re-run, re-push or dispatch its CI, and end
+- A worker that is mid-turn is told once per hold (`WorkItem.ciHoldTold`, whatever re-blocks in between) with a
+  `[CI hold]` message: do not re-run, re-push or dispatch its CI, and end
   the turn with its still-open line. A stopped worker is not woken, because waking is what undid the cancel.
 
 The hold clears when all its PRs have merged (or closed), when it is lifted, when its request closes, or after 24 hours.
@@ -1647,6 +1653,9 @@ Then:
   hold. If its runs are still only cancelled 15 minutes after the hold cleared, the worker is woken to re-run them once
   itself and block on its CI again.
 - A request whose worker moved on to another wait meanwhile just drops what was held.
+
+A known limit: a request whose gates are cleared by hand with only a stamp (no gate reason in the text) loses the fact
+that its CI was cancelled or held, and its worker is woken with the usual CI hints.
 
 The code is in server/ciHold.ts, `Orchestrators.ciHold`, `applyCiHold` and `ciHoldsPass` (run at the start of each
 blocker-watch look), and the `afterHold` branch of the `ci` verdict in shared/blockers.ts.
