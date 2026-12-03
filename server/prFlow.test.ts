@@ -63,16 +63,16 @@ test('ciVerdict: the newest run of each workflow counts, so a rerun that went gr
 });
 
 test('parseArgs: commands, options and the pairs that go together', () => {
-  assert.deepEqual(parseArgs(['push', '--base', 'master']), { cmd: 'push', o: { draft: false, mergeBase: true, base: 'master' } });
+  assert.deepEqual(parseArgs(['push', '--base', 'master']), { cmd: 'push', o: { draft: false, mergeBase: 'conflict', base: 'master' } });
   assert.equal(parseArgs(['push', '--title', 'x']), '--title and --body-file go together');
   assert.equal(parseArgs(['push', '--base']), '--base needs a value');
   // w5166: the PR number as the ci-release skill writes it, bare or with --pr, in either order
-  const pr4198 = { cmd: 'merge', o: { draft: false, mergeBase: true, pr: '4198' } };
+  const pr4198 = { cmd: 'merge', o: { draft: false, mergeBase: 'conflict', pr: '4198' } };
   assert.deepEqual(parseArgs(['merge', '4198']), pr4198);
   assert.deepEqual(parseArgs(['merge', '--pr', '4198']), pr4198);
   assert.deepEqual(parseArgs(['merge', '4198', '--pr', '4198']), pr4198);
   assert.deepEqual(parseArgs(['merge', '--pr', '4198', '4198']), pr4198);
-  assert.deepEqual(parseArgs(['status', '4198']), { cmd: 'status', o: { draft: false, mergeBase: true, pr: '4198' } });
+  assert.deepEqual(parseArgs(['status', '4198']), { cmd: 'status', o: { draft: false, mergeBase: 'conflict', pr: '4198' } });
   assert.match(String(parseArgs(['merge', '4198', '--pr', '4199'])), /name different pull requests/);
   assert.match(String(parseArgs(['merge', '--pr', '4199', '4198'])), /name different pull requests/);
   assert.match(String(parseArgs(['merge', '4198', '4199'])), /name different pull requests/);
@@ -81,11 +81,13 @@ test('parseArgs: commands, options and the pairs that go together', () => {
   assert.equal(prMain([], fake({})), 2);
 });
 
-test('push: merges the base, pushes, finds the open PR at HEAD and prints the blocked_on to wait with', () => {
+test('push: leaves a base that merges cleanly out (w7947), pushes, finds the open PR at HEAD and prints the blocked_on to wait with', () => {
   const d = fake({ ...base, 'gh pr view': ok(pr()) });
   assert.equal(prMain(['push'], d), 0);
   assert.ok(d.ran.includes('git fetch -q origin main'), d.ran.join('\n'));
-  assert.ok(d.ran.includes('git merge --no-edit origin/main'));
+  assert.ok(d.ran.includes('git merge-tree --write-tree --quiet HEAD origin/main'), d.ran.join('\n'));
+  assert.ok(!d.ran.some((l) => l.startsWith('git merge --no-edit')), d.ran.join('\n'));
+  assert.match(d.said, /merges cleanly, so it is not merged in/);
   assert.ok(d.ran.includes('git push -u origin HEAD:refs/heads/w1478-x'));
   assert.match(d.said, /next: mcp__machine__blocked_on with head "a{40}" and prs \["ci:Final-Factory\/ff-factory#7"\]/);
 });
@@ -99,8 +101,24 @@ test('push: refuses master, main and develop, which the shell guard cannot see i
   }
 });
 
+test('push: the base merges in when it conflicts, on --merge-base, or with a git that has no merge-tree --write-tree; never on --no-merge-base (w7947)', () => {
+  const conflicting = fake({ ...base, 'gh pr view': ok(pr()), 'git merge-tree': fail('') });
+  assert.equal(prMain(['push'], conflicting), 0, conflicting.said);
+  assert.ok(conflicting.ran.includes('git merge --no-edit origin/main'), conflicting.ran.join('\n'));
+  const asked = fake({ ...base, 'gh pr view': ok(pr()) });
+  assert.equal(prMain(['push', '--merge-base'], asked), 0, asked.said);
+  assert.ok(asked.ran.includes('git merge --no-edit origin/main'));
+  assert.ok(!asked.ran.some((l) => l.startsWith('git merge-tree')));
+  const oldGit = fake({ ...base, 'gh pr view': ok(pr()), 'git merge-tree': { code: 129, out: '', err: 'usage: git merge-tree' } });
+  assert.equal(prMain(['push'], oldGit), 0);
+  assert.ok(oldGit.ran.includes('git merge --no-edit origin/main'));
+  const never = fake({ ...base, 'gh pr view': ok(pr()) });
+  assert.equal(prMain(['push', '--no-merge-base'], never), 0);
+  assert.ok(!never.ran.some((l) => l.startsWith('git merge ') || l.startsWith('git merge-tree') || l.startsWith('git fetch')), never.ran.join('\n'));
+});
+
 test('push: a merge conflict stops before the push and names the files', () => {
-  const d = fake({ ...base, 'gh pr view': ok(pr()), 'git merge': fail('CONFLICT (content)'), 'git diff --name-only': ok('server/a.ts\n') });
+  const d = fake({ ...base, 'gh pr view': ok(pr()), 'git merge-tree': fail(''), 'git merge': fail('CONFLICT (content)'), 'git diff --name-only': ok('server/a.ts\n') });
   assert.equal(prMain(['push'], d), 1);
   assert.ok(!d.ran.some((l) => l.startsWith('git push')));
   assert.match(d.said, /conflicts in:\nserver\/a\.ts/);

@@ -1,12 +1,12 @@
 // ff-pr (w1478): a worker's pull request routine in one command each, so it costs a model call or two, not ten.
 // Measured on 81 beast worker sessions of 2026-10-15..18: 163 pull requests took 825 CI-polling calls, 581 git
 // fetch/merge/push calls and 141 create/merge calls, about 10 calls each, and every call re-reads the session's ~346k
-// tokens of context. `ff-pr push` does the merge of the base, the push, the PR and the w907 check that the push landed
+// tokens of context. `ff-pr push` does the merge of the base (only when it conflicts, w7947), the push, the PR and the w907 check that the push landed
 // (the PR's head is HEAD, not CONFLICTING) in one call and prints the blocked_on line to wait with; after the wait,
 // `ff-pr merge` reads the head's check runs (the fine-grained token cannot read check runs through `gh pr checks`, so
 // it reads workflow runs) and merges on green with --match-head-commit, or names what is red or still running.
 //
-//   ff-pr push [--base <branch>] [--title <t> --body-file <f>] [--draft] [--no-merge-base]
+//   ff-pr push [--base <branch>] [--title <t> --body-file <f>] [--draft] [--merge-base | --no-merge-base]
 //   ff-pr status [--pr <n>]
 //   ff-pr merge [--pr <n>]
 //
@@ -109,13 +109,14 @@ interface Opts {
   title?: string;
   bodyFile?: string;
   draft: boolean;
-  mergeBase: boolean;
+  /** w7947: 'conflict' merges the base in only when it conflicts with HEAD; 'always' (--merge-base) and 'never' (--no-merge-base). */
+  mergeBase: 'conflict' | 'always' | 'never';
   pr?: string;
 }
 
 export function parseArgs(argv: string[]): { cmd: string; o: Opts } | string {
   const cmd = argv[0] ?? '';
-  const o: Opts = { draft: false, mergeBase: true };
+  const o: Opts = { draft: false, mergeBase: 'conflict' };
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     const val = () => {
@@ -133,7 +134,8 @@ export function parseArgs(argv: string[]): { cmd: string; o: Opts } | string {
         o.pr = v;
       }
       else if (a === '--draft') o.draft = true;
-      else if (a === '--no-merge-base') o.mergeBase = false;
+      else if (a === '--no-merge-base') o.mergeBase = 'never';
+      else if (a === '--merge-base') o.mergeBase = 'always';
       else if (!a.startsWith('-') && (cmd === 'status' || cmd === 'merge')) {
         // the form the ci-release skill writes: ff-pr merge <n> (w5166)
         if (o.pr !== undefined && o.pr !== a) return `${a} and ${o.pr} name different pull requests`;
@@ -148,10 +150,11 @@ export function parseArgs(argv: string[]): { cmd: string; o: Opts } | string {
   return { cmd, o };
 }
 
-export const USAGE = `usage: ff-pr push [--base <branch>] [--title <t> --body-file <f>] [--draft] [--no-merge-base]
+export const USAGE = `usage: ff-pr push [--base <branch>] [--title <t> --body-file <f>] [--draft] [--merge-base | --no-merge-base]
        ff-pr status [<n> | --pr <n>]
        ff-pr merge [<n> | --pr <n>]
-  push: merge origin/<base> in (stops on a conflict), push the branch, open its PR when --title/--body-file are given
+  push: merge origin/<base> in only when it conflicts with the branch (stops on the conflict; --merge-base merges it
+        anyway, when the branch needs code that just landed on the base; w7947), push the branch, open its PR when --title/--body-file are given
         and it has none, check that the PR's head is HEAD and it does not conflict (w907), and print the blocked_on to wait with
   status: the PR and its head's CI (workflow runs), nothing changed
   merge: merge the PR (--merge --match-head-commit) when every workflow run on its head finished green and, in
@@ -468,12 +471,22 @@ export function push(d: PrDeps, o: Opts): number {
   }
   const dirty = git(d, ['status', '--porcelain', '--untracked-files=no']).out.trim();
   if (dirty) d.write(`ff-pr: note: ${dirty.split('\n').length} changed file(s) not committed; they are not pushed\n`);
-  if (o.mergeBase) {
+  // w7947 (lothsahn, 2026-12-03: "merge main only on conflict, no up-to-date rule, the main batch catches the rest"): a
+  // pull_request run already tests the branch merged with the base as it is when the run starts, so merging the base in
+  // only to stay current bought nothing and cost every open PR a whole CI run per merge to the base (66 of ffu's 85 PR
+  // runs in 3 hours, w7942). The base comes in when it conflicts, which GitHub would refuse to merge, or on --merge-base.
+  if (o.mergeBase !== 'never') {
     const f = git(d, ['fetch', '-q', 'origin', base]);
     if (f.code !== 0) {
       d.write(`ff-pr: git fetch origin ${base} failed: ${(f.err || f.out).trim()}\n`);
       return 1;
     }
+  }
+  // git merge-tree --write-tree (git 2.38+) answers 0 for a clean merge and 1 for a conflict and touches nothing; any
+  // other answer (an older git) merges as before.
+  const clean = o.mergeBase === 'conflict' && git(d, ['merge-tree', '--write-tree', '--quiet', 'HEAD', `origin/${base}`]).code === 0;
+  if (clean) d.write(`ff-pr: origin/${base} merges cleanly, so it is not merged in (w7947: the PR's CI tests the merge with ${base}; --merge-base when the branch needs its new code)\n`);
+  if (o.mergeBase === 'always' || (o.mergeBase === 'conflict' && !clean)) {
     const m = git(d, ['merge', '--no-edit', `origin/${base}`]);
     if (m.code !== 0) {
       const conflicts = git(d, ['diff', '--name-only', '--diff-filter=U']).out.trim();
