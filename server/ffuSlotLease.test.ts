@@ -260,6 +260,14 @@ test("w5616: the daemon's run of ffu-slot gets the caller's session and the leas
   assert.equal(slotOfEnvLines("export FFU_SLOT='../x'\n"), undefined);
 });
 
+/** Review w7827 note: the end-to-end test's own run limit, and the watchdog sleeps it left (pgrep, Mac and Linux). */
+const E2E_RUN_LIMIT_MS = 1_234_567;
+function e2eSleeps(): number[] {
+  if (process.platform === 'win32') return [];
+  const out = String(spawnSync('pgrep', ['-f', `^sleep ${E2E_RUN_LIMIT_MS / 1000}$`], { encoding: 'utf8' }).stdout ?? '');
+  return out.split('\n').map(Number).filter((n) => n > 0);
+}
+
 test("w5616: a worker's release goes through the daemon's ffu/slot end to end (the real ffu-slot run for the token's session, not the worker's own)", async (t) => {
   const dir = tmp(t, 'w5616-e2e');
   const root = path.join(dir, 'install');
@@ -281,12 +289,23 @@ test("w5616: a worker's release goes through the daemon's ffu/slot end to end (t
         sharedWrite: (f) => f(),
         seed: async () => '',
         log: () => {},
-        run: (o) => (calls.push({ session: o.session, argv: o.argv }), runFfuSlotBrokered({ ...o, max: 2 })),
+        // Review w7827 note: a limit of its own, so the watchdog's sleep is `sleep 1234.567` and the test can find it (a
+        // regression left two 46-minute sleeps behind on the reviewer's machine), check it went, and end any left.
+        run: (o) => (calls.push({ session: o.session, argv: o.argv }), runFfuSlotBrokered({ ...o, max: 2, runLimitMs: E2E_RUN_LIMIT_MS })),
       }),
     },
   });
   await rpc.start();
   t.after(() => rpc.close());
+  t.after(() => {
+    for (const p of e2eSleeps()) {
+      try {
+        process.kill(p, 'SIGKILL');
+      } catch {
+        // gone
+      }
+    }
+  });
   const env = { FF_WORKER_ROOT: root, FF_SESSION_ID: 'bbbb2222', [FFU_SLOT_LEASE_VAR]: 'on', [RPC_ENV]: path.join(dir, 'rpc', 'rpc.json'), [TOKEN_ENV]: makeToken(key, { session: 'aaaa1111', sandbox: 'slot2' }) };
   const d = deps(root, 'bbbb2222', { lease: true, env });
   let locals = 0;
@@ -296,6 +315,12 @@ test("w5616: a worker's release goes through the daemon's ffu/slot end to end (t
   assert.deepEqual(calls, [{ session: 'aaaa1111', argv: ['release'] }]);
   assert.match(d.said.join(''), /released slot1/);
   assert.equal(readSlotState(root).slots[0].holder, undefined, "the token's session's slot was released");
+  if (process.platform !== 'win32') {
+    // Review w7827 note: the run ended, so its watchdog's sleep went with it (a TERM at exit), not left for the limit.
+    const until = Date.now() + 5_000;
+    while (e2eSleeps().length && Date.now() < until) await new Promise((res) => setTimeout(res, 50));
+    assert.deepEqual(e2eSleeps(), [], "the run's watchdog sleep outlived the run");
+  }
 
   // A token with no sandbox (a Medium agent's, the daemon's own) is refused, and nothing runs here either.
   const medium = { ...env, [TOKEN_ENV]: makeToken(key, { session: 'cccc3333' }) };
@@ -709,6 +734,49 @@ test('PR #1883 Linux CI: the watchdog\'s kill ends the whole group under every s
     while (alive(sleeper) && Date.now() < until2) await new Promise((res) => setTimeout(res, 50));
     assert.notEqual(w.exitCode ?? w.signalCode, null, `${sh}: the watchdog ended on TERM`);
     assert.equal(alive(sleeper), false, `${sh}: the watchdog's sleep went with it, not orphaned for the limit`);
+    assert.equal(alive(bystander.pid!), true, `${sh}: a TERM kills no group`);
+  }
+});
+
+test('review w7827: a TERM before the watchdog has recorded its sleep still ends the sleep (the trap kills $!, not $s)', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  const shells = ['/bin/sh', '/bin/dash', '/usr/bin/dash', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s));
+  // Widen the gap between starting the sleep and `s=$!` to a second, as w7827 did to reproduce it, and TERM inside it.
+  const widened = RUN_WATCHDOG_SCRIPT.replace('& s=$!', '& sleep 1; s=$!');
+  assert.notEqual(widened, RUN_WATCHDOG_SCRIPT, 'the script still starts its sleep with `& s=$!`');
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const kids = (pid: number) => String(spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout ?? '').split('\n').map(Number).filter((n) => n > 0);
+  for (const sh of shells) {
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { detached: true, stdio: 'ignore' });
+    const w = spawn(sh, ['-c', widened, 'ffu-slot-watchdog', '30', String(bystander.pid)], { stdio: 'ignore' });
+    const wGone = new Promise<void>((res) => w.once('exit', () => res()));
+    let both: number[] = [];
+    for (let i = 0; i < 100 && both.length < 2; i++) {
+      await new Promise((res) => setTimeout(res, 10));
+      both = kids(w.pid!);
+    }
+    t.after(() => {
+      for (const p of [...both, w.pid!, bystander.pid!]) {
+        try {
+          process.kill(p, 'SIGKILL');
+        } catch {
+          // gone
+        }
+      }
+    });
+    assert.equal(both.length, 2, `${sh}: TERM lands while the watchdog still waits on its gap (the sleep and the gap's sleep 1 both run)`);
+    w.kill('SIGTERM');
+    await Promise.race([wGone, new Promise((res) => setTimeout(res, 5_000))]);
+    const until = Date.now() + 5_000;
+    while (both.some(alive) && Date.now() < until) await new Promise((res) => setTimeout(res, 50));
+    assert.notEqual(w.exitCode ?? w.signalCode, null, `${sh}: the watchdog ended on TERM`);
+    assert.deepEqual(both.filter(alive), [], `${sh}: the sleep went too, though TERM came before \`s=$!\``);
     assert.equal(alive(bystander.pid!), true, `${sh}: a TERM kills no group`);
   }
 });

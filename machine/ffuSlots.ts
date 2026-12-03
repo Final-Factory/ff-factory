@@ -1755,7 +1755,7 @@ export const FFU_RUN_LIMIT_MARGIN_MS = 60_000;
  * kill fires only when the sleep ran its course (`wait` answers 0). Left: a TERM between the trap and `s=$!` (the shell's
  * first microseconds, while a run takes milliseconds) leaves that one sleep to its limit, with nothing to kill after it.
  */
-export const RUN_WATCHDOG_SCRIPT = `trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
+export const RUN_WATCHDOG_SCRIPT = `trap 'kill "$!" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
 
 /**
  * Review w7796 2: under FFU_SLOT_LEASE_VAR "run" on a Mac or Linux, a watchdog in the run's own process group: past
