@@ -50,12 +50,14 @@ test('windows: schtasks lists and defines a task the way taskListed and namesFol
 });
 
 /**
- * The block install-ffu-runner.ps1 runs with FFU_RUNNER_NO_REPLACE_TASK=1 (ffu, w7772), word for word but for the
- * param line and the OK line: the pinned installer is fetched from private ffu at run time, so CI runs this copy.
+ * The block install-ffu-runner.ps1 runs with FFU_RUNNER_NO_REPLACE_TASK=1 (ffu, w7772), word for word but for the first
+ * three lines and the OK line: the pinned installer is fetched from private ffu at run time, so CI runs this copy. With
+ * `zero` a stand-in schtasks answers 0 and makes nothing, for the check after an exit 0.
  */
 const NO_REPLACE_BLOCK = [
   'param([string]$task, [string]$dir, [string]$feed)',
   "$ErrorActionPreference = 'Stop'",
+  "if ($feed -eq 'zero') { function schtasks { $null = @($input); $global:LASTEXITCODE = 0 } }",
   '$taskRun = "conhost.exe --headless cmd.exe /c cd /d `"$dir`" && run.cmd"',
   "if ($env:FFU_RUNNER_NO_REPLACE_TASK -eq '1') {",
   "  $ErrorActionPreference = 'Continue'",
@@ -63,6 +65,8 @@ const NO_REPLACE_BLOCK = [
   '  $code = $LASTEXITCODE',
   "  $ErrorActionPreference = 'Stop'",
   '  if ($code) { throw "schtasks /create $task failed ($code), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): $(($made -join \' \').Trim())" }',
+  '  $acts = @((Get-ScheduledTask -TaskName $task).Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" })',
+  '  if (-not ($acts -join "`n").Contains("cd /d `"$dir`" && run.cmd")) { throw "schtasks /create $task answered 0 but the task runs \'$($acts -join \'; \')\', not $dir; it was left as it is (FFU_RUNNER_NO_REPLACE_TASK=1)" }',
   '} else {',
   '  schtasks /create /f /it /tn $task /sc once /st 23:59 /sd 01/01/2030 /tr $taskRun | Out-Null',
   '}',
@@ -101,6 +105,12 @@ test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of t
   const bare = await runAsync(schtasks, ['/create', '/it', '/tn', name, '/sc', 'once', '/st', '23:59', '/tr', 'cmd.exe /c echo bare'], { timeoutMs: 30_000 });
   console.log(`schtasks /create without /f over a task, stdin empty: exit ${bare.code}${bare.timedOut ? ' (timed out)' : ''}: ${`${bare.stdout} ${bare.stderr}`.replace(/\s+/g, ' ').slice(0, 300)}`);
   assert.match(await xml(), /person-made/, 'and still kept');
+  // a schtasks that answered 0 over it: the task is read, is not this install's, and the install stops
+  const zero = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, name, dir, 'zero'], { timeoutMs: 60_000, env: { ...process.env, FFU_RUNNER_NO_REPLACE_TASK: '1' } });
+  assert.notEqual(zero.code, 0, zero.stdout);
+  assert.match(`${zero.stdout}\n${zero.stderr}`, new RegExp(`schtasks /create ${name} answered 0 but the task runs '[^']*person-made`));
+  assert.doesNotMatch(zero.stdout, /^OK: /m);
+  assert.match(await xml(), /person-made/, 'and kept again');
   // no task of that name: the block makes it, naming the folder
   del();
   const made = await block({ FFU_RUNNER_NO_REPLACE_TASK: '1' });
