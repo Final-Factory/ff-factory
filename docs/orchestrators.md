@@ -2638,6 +2638,38 @@ clear?"
   there when the chat has open questions.
 - Each person's list is their own chat's, so Ben's and lothsahn's are separate.
 
+### Quiet chat: routine harness turns hidden (w7859)
+
+lothsahn, 2026-12-03: "You provide status updates on all jobs. I don't really need all of these. I really only care when you
+have a question for me or when you answer a question of mine. Is there some way to silence a lot of this noise without
+breaking the site?", and: "Make that setting a toggle in case I want to debug, but leave it to hide the noise by default."
+
+- **The setting**: `orchestrator.quietChat`, per person (`{ "lothsahn": true }`, the whole map replaced; set_app_config, any
+  person's own word, not owner-only), off for anyone not named. It is read live: the page state carries
+  `config.quietChat` for the signed-in person (`server/index.ts` appStateIn), so a page shows the change at its next load.
+- **What it hides**: in that person's own chat only, a turn no person started that has nothing for them
+  (`quietSeqs`, `shared/quietTurns.ts`). A turn runs from a message in to its result; it is hidden, whole (the harness
+  line, the tool calls, the reply), unless it holds any of:
+  - a message of a person (theirs, or one that came in mid-turn), or a reaction of theirs;
+  - a harness line that needs them (`parseNotice(...).attention`: `[needs you]`, a `[person message]`, a worker's
+    permission wait, a dispatcher's question, a blocked editor, a standing agent's delegation);
+  - an ask_person call, a permission wait, an error or a failed turn;
+  - a reply that says anything: only an empty reply, marks and punctuation ("-", "—", "…") or a bare "ok", "noted",
+    "ack", "done", "nothing for you here" or "no action needed" counts as nothing (`isTrivialReply`). A `[for you]`
+    message is never trivial.
+  A turn still running is judged on what it holds so far, so it appears the moment it says something.
+- **No quiet mark** (the design question in w7859): the empty or "-" reply is the mark. An explicit mark (a tool or a tag
+  the orchestrator sets) would hide whatever it was set on, so one slip hides a turn that does say something; the rule here
+  fails open, since any word, question or card shows the turn. The person's brief gets one line while the setting is on
+  (`personalBrief`, "quiet chat on (w7859)"): reply "-" to a routine harness turn with nothing they need, and put what
+  they must see in words, a `[for you]` message or ask_person. Nothing else the orchestrator does changes: it runs every
+  harness turn and manages work as before.
+- **Nothing is lost**: only the page leaves the turns out (`Transcript`'s `hideRoutine`). The transcript, the logs,
+  search_transcripts, agent_transcript and the cost records keep every turn.
+- **The toggle**: with quiet chat on, the chat's menu (Conversation options) has "Show routine turns", which brings the
+  hidden turns back in this tab (kept across a reload for up to 6 hours, `useKeptState`), for debugging. Someone else's
+  chat, read only, always shows every turn.
+
 ## Evidence and labels
 
 In October 2026 an ad campaign went live on click caps nobody had researched, relayed to the person as recommendations,

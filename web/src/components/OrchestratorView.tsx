@@ -7,6 +7,7 @@ import { IdLinksOn } from './IdLink';
 import { PeopleMessages } from './PeopleMessages';
 import { ModeSelect } from './SessionView';
 import { Transcript } from './Transcript';
+import { useKeptState } from '../keep';
 import { AttentionButton, DrawerButton, WaitingButton } from './ShellButtons';
 import { Confirm, Icon, Menu, ModelChip, StateText } from './ui';
 import { chatOwner, contextGlance, fmtCost, fmtRelative, sessionLabel, sessionTone, useNow } from '../util';
@@ -48,6 +49,9 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
   const now = useNow(30_000);
   const account = useStore((s) => (s.app && session ? accountOf(s.app, session.id) : undefined));
   const project = useStore((s) => s.app?.config?.project);
+  // Quiet chat (w7859): the person's setting hides routine harness turns; "Show routine turns" brings them back here, for a while.
+  const quiet = useStore((s) => s.app?.config?.quietChat === true) && !readOnly;
+  const [showRoutine, setShowRoutine] = useKeptState('quiet.showRoutine', false);
 
   useEffect(() => (session ? openSession(session.id) : undefined), [session?.id]);
 
@@ -148,6 +152,15 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
                 </span>
                 <HeartbeatSelect />
               </label>
+              {quiet && (
+                <label className="menu-field">
+                  <span>
+                    Show routine turns
+                    <small>Quiet chat hides harness turns with nothing for you</small>
+                  </span>
+                  <input type="checkbox" checked={showRoutine} aria-label="Show routine turns" onChange={(e) => setShowRoutine(e.target.checked)} />
+                </label>
+              )}
               <label className="menu-field">
                 <span>
                   Permissions
@@ -191,7 +204,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       </header>
       {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
       <IdLinksOn.Provider value>
-        <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive />
+        <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
       </IdLinksOn.Provider>
       <div className="orch-composer-wrap">
         {/* Messages from other people, unread until cleared here (w1546): right over the box, where you look to write. */}

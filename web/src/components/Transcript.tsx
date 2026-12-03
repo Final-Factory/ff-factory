@@ -5,6 +5,7 @@ import { parseReaction, reactionsByMessage } from '../../../shared/replies';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { checkAsk, isAskTool, type Ask } from '../../../shared/ask';
+import { quietSeqs } from '../../../shared/quietTurns';
 import { AskCard, markJump } from './AskCard';
 import { holdReload } from '../freshness';
 import { keptMap, useKeptState } from '../keep';
@@ -204,6 +205,7 @@ export const Transcript = memo(function Transcript({
   empty,
   readOnlyFor,
   interactive,
+  hideRoutine,
 }: {
   session: SessionInfo;
   size?: 'normal' | 'large';
@@ -212,6 +214,8 @@ export const Transcript = memo(function Transcript({
   readOnlyFor?: string;
   /** Your own orchestrator chat (w866): its messages take a Reply and emoji reactions. */
   interactive?: boolean;
+  /** Quiet chat (w7859, shared/quietTurns.ts): leave out the routine harness turns. The transcript itself keeps them. */
+  hideRoutine?: boolean;
 }) {
   const events = useStore((s) => s.transcripts[session.id]);
   const me = useStore((s) => s.app?.me);
@@ -219,7 +223,12 @@ export const Transcript = memo(function Transcript({
   const streaming = useStore((s) => s.streaming[session.id]);
   const focusId = useStore((s) => s.focusRequestId);
 
-  const items = useMemo(() => buildItems(events ?? [], Date.now()), [events]);
+  const items = useMemo(() => {
+    const all = events ?? [];
+    if (!hideRoutine) return buildItems(all, Date.now());
+    const quiet = quietSeqs(all);
+    return buildItems(quiet.size ? all.filter((e) => !quiet.has(e.seq)) : all, Date.now());
+  }, [events, hideRoutine]);
   // Reactions on each message (w866), kept as one object while they do not change so a message does not redraw for another's.
   const reactionsKey = useMemo(() => JSON.stringify([...reactionsByMessage((events ?? []).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => e.kind === 'user' || e.kind === 'system'))]), [events]);
   const actions = useMemo<ChatActions | undefined>(
