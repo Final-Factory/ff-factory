@@ -994,12 +994,13 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
  * so a build in the checkout lands in the slot's target even without CARGO_TARGET_DIR (a new shell, a script that resets
  * its environment), never in a second `ffu/target` beside it. The environment variable still wins when it is set.
  */
-export function writeSlotCargoConfig(root: string, id: string, node: string = process.execPath, runnerSource: string = path.join(import.meta.dirname, 'ffuTestRunner.ts')): void {
+export function writeSlotCargoConfig(root: string, id: string, node: string = process.execPath, runnerSource: string = path.join(import.meta.dirname, 'ffuTestRunner.ts'), nodeArgs: readonly string[] = process.execArgv.filter((a) => /strip-types|transform-types/.test(a))): void {
   const file = path.join(slotDir(root, id), '.cargo', 'config.toml');
   // w7904: every binary cargo runs in the slot starts through FF Factory's runner (machine/ffuTestRunner.ts, its own copy
   // beside this file, so an update never pulls it from under a running test), which records a worker's libtest results and
   // times for the test history (docs/test-history.md) and passes everything else through untouched. The take and the
-  // daemon's sweep rewrite it, so an update's new node path reaches a held slot within one sweep.
+  // daemon's slot report (refreshSlotCargoConfigs, every few minutes) rewrite it, so an update's new node path reaches a held
+  // slot within minutes. The node flags are this process's own (strip-types on a node older than 23.6), as the shim's.
   const runner = path.join(path.dirname(file), 'ffu-test-runner.ts');
   let runs = false;
   try {
@@ -1013,7 +1014,7 @@ export function writeSlotCargoConfig(root: string, id: string, node: string = pr
   } catch {
     // best effort: without the runner the slot builds and tests as before, unrecorded
   }
-  const runnerLines = runs ? `# w7904: FF Factory's test runner records libtest results for the test history; FF_FFU_TEST_RUNNER=off skips the record.\n[target.'cfg(all())']\nrunner = [${JSON.stringify(fwd(node))}, ${JSON.stringify(fwd(runner))}]\n` : '';
+  const runnerLines = runs ? `# w7904: FF Factory's test runner records libtest results for the test history; FF_FFU_TEST_RUNNER=off skips the record.\n[target.'cfg(all())']\nrunner = [${[fwd(node), ...nodeArgs, fwd(runner)].map((a) => JSON.stringify(a)).join(', ')}]\n` : '';
   // w5499: incremental off, as ffu CI builds (ci.yml, CARGO_INCREMENTAL: 0). debug/incremental was the biggest and fastest
   // growing part of every slot target (BEAST slot2: 38 of 55 GB; a fresh workspace test build 14.2 GB with it, 9.1 GB
   // without) for an edit rebuild about 60 s faster (docs/ffu-sandboxes.md, "Incremental off"). CARGO_INCREMENTAL=1 in a
@@ -1026,6 +1027,11 @@ export function writeSlotCargoConfig(root: string, id: string, node: string = pr
   } catch {
     // best effort: CARGO_TARGET_DIR from envLines still points the build there
   }
+}
+
+/** w7904: every made slot's cargo config and runner on this process's node (an update moves the node); a no-op when unchanged. */
+export function refreshSlotCargoConfigs(root: string, st: FfuSlotState = readSlotState(root)): void {
+  for (const s of st.slots) if (fs.existsSync(slotDir(root, s.id))) writeSlotCargoConfig(root, s.id);
 }
 
 /** Put a slot's checkout on `branch` (or detached at origin/main), discarding what a stopped holder left only when it held no work. */
@@ -1388,8 +1394,6 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
     // w6803: rescues GitHub refused before, first, so their branches reach origin on a later sweep.
     retryRescuePushes(d, st);
     for (const s of st.slots) {
-      // w7904: keep each slot's runner on the node this FF Factory runs (an update moves it); a no-op when unchanged.
-      if (!d.session && fs.existsSync(slotDir(d.root, s.id))) writeSlotCargoConfig(d.root, s.id);
       if (!s.holder || s.holder === d.session) continue;
       if (!d.session && holderRuns(d, s.holder)) continue;
       const f = slotFree(d, s);
@@ -1593,6 +1597,8 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       return 0;
     }
     if (cmd === 'list' && opts.has('--json')) {
+      // w7904: the daemon's report runs on the daemon's node every few minutes, so it keeps each slot's cargo runner current.
+      if (!d.session) refreshSlotCargoConfigs(d.root);
       d.write(`${JSON.stringify(slotsReport(d))}\n`);
       return 0;
     }

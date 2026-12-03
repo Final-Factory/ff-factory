@@ -107,8 +107,9 @@ export interface RunInfo {
  * module path ("ffu-sim/ffu_sim::belt::tests::moves" → "ffu-sim/ffu_sim::belt::tests").
  */
 export function classOf(name: string): string {
-  if (name.includes('::')) return name.slice(0, name.lastIndexOf('::'));
+  // only the name before its arguments: a game test's case can hold `::` ("Ns.Class.Method(\"a::b\")")
   const bare = name.includes('(') ? name.slice(0, name.indexOf('(')) : name;
+  if (bare.includes('::')) return bare.slice(0, bare.lastIndexOf('::'));
   const i = bare.lastIndexOf('.');
   return i > 0 ? bare.slice(0, i) : bare;
 }
@@ -154,7 +155,7 @@ export function labelFromChange(paths: readonly string[] | undefined, again: str
  * game repo's way to add a request's cases to a class; w5254 wrote its cases there and the failures stayed fp).
  */
 export function ownSourceIn(test: string, paths: Iterable<string>): string[] {
-  if (test.includes('::')) return ownRustSourceIn(test, paths);
+  if (test.split('(')[0]!.includes('::')) return ownRustSourceIn(test, paths);
   const cls = classOf(test);
   const name = (cls.slice(cls.lastIndexOf('.') + 1).split('+')[0] ?? '').toLowerCase();
   if (!name) return [];
@@ -946,8 +947,11 @@ export function ffuMainLabel(v: { verdict: string; culprit: string | null; pr: n
 const STREAK = 3;
 /** The master line: the batches and release runs on master (ffu's main since w7904), each running the whole suite. */
 const MASTER_LINE = "r.branch IN ('master', 'main') AND r.source IN ('master-batch', 'release')";
-/** One batch: a CI run (its artifacts side by side: the master batch's EditMode and smoke, ffu's check and test legs). */
-const BATCH = "r.sha || '|' || coalesce(r.ci_run, r.finished)";
+/**
+ * One batch: ffu's CI run (its check, check-oracle and test legs side by side), or the game repo's run at one time, as before
+ * w7904 (a re-run attempt of the master batch is a batch of its own).
+ */
+const BATCH = `r.sha || '|' || CASE WHEN r.repo = '${FFU_REPO}' THEN coalesce(r.ci_run, r.finished) ELSE r.finished END`;
 
 /**
  * A test that fails in STREAK or more master-line batches in a row is no flake, whatever each batch's confirm said (w5465:
@@ -1084,8 +1088,11 @@ export async function readyQuery(h: TestHistory, a: QueryArgs, now = Date.now(),
          FROM runs ${repo ? 'WHERE coalesce(repo, ?) = ?' : ''} GROUP BY 1, source ORDER BY 1, source`,
         GAME_REPO, ...(repo ? [GAME_REPO, repo] : []),
       );
-      const labels = await read(`SELECT coalesce(label, 'pending') AS label, count(*) AS failures FROM failures GROUP BY label ORDER BY failures DESC`);
-      const tests = (await read(`SELECT count(*) AS tests, sum(performance) AS performance_tests FROM tests`))[0]!;
+      const labels = await read(
+        `SELECT coalesce(f.label, 'pending') AS label, count(*) AS failures FROM failures f JOIN tests t ON t.id = f.test_id ${repo ? 'WHERE t.repo = ?' : ''} GROUP BY 1 ORDER BY failures DESC`,
+        ...(repo ? [repo] : []),
+      );
+      const tests = (await read(`SELECT count(*) AS tests, sum(performance) AS performance_tests FROM tests ${repo ? 'WHERE repo = ?' : ''}`, ...(repo ? [repo] : [])))[0]!;
       return {
         title: `Recorded since ${h.meta('recorded_since') ?? '?'}; ${tests.tests} tests (${tests.performance_tests ?? 0} Performance-tagged); coverage from ${h.meta('coverage_sha')?.slice(0, 9) ?? 'none yet'}; CI backfilled to ${h.meta('ci_oldest') ?? 'not yet'}.\nLabels: ${labels.map((l) => `${l.label} ${l.failures}`).join(', ') || 'none yet'}`,
         rows,

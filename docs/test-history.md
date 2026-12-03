@@ -116,16 +116,33 @@ are left off in two cases:
   - anything else is `ci-other`.
 
 **Locally.** In an ffu slot, every binary cargo runs starts through FF Factory's runner, `machine/ffuTestRunner.ts`.
-- `writeSlotCargoConfig` copies the runner to `<slot>/.cargo/ffu-test-runner.ts` and names it as the
-  `[target.'cfg(all())'] runner` in the slot's `.cargo/config.toml`. It does this on every take and every sweep, so after an
-  update a held slot gets the new node path.
+- `writeSlotCargoConfig` copies the runner to `<slot>/.cargo/ffu-test-runner.ts` and names it, with the node that runs the
+  daemon and its flags, as the `[target.'cfg(all())'] runner` in the slot's `.cargo/config.toml`. It does this on every take
+  and on every slot report the daemon makes (`ffu-slot list --json`, every few minutes), so after an update a held slot
+  gets the new node path within minutes.
 - The runner records a binary only when it is a libtest binary in `deps/` and `FF_TEST_HISTORY_DIR` is set (a worker's
-  shell). It then adds the timing flags, passes the output through as it comes, and writes one local record per binary.
-- Anything else runs untouched: `cargo run`, a person's shell, a binary that is not libtest.
+  shell), and the caller set no output of its own (`--format`, `--list`, `-q`, `-Z`, `--bench`) and asked for no
+  `--exact` test (cargo-nextest runs each test that way, in parallel: not recorded).
+- A recorded binary gets the timing flags, so each result line gains its time (`ok <0.130s>`). Its stdout comes through
+  a pipe, so libtest prints no colour; all of it is passed on as it comes, and the binary's exit code or signal is kept.
+  `RUSTC_BOOTSTRAP=1` is in the binary's environment, so the processes a test starts inherit it.
+- One record per `cargo test`: the first binary writes `<stamp>-<8 hex>.running.json` owned by cargo's pid (the runner's
+  parent) with the checkout's fingerprint, and each later binary adds its tests to it. The daemon's spool sends it once
+  that pid has exited (it reads only the file's first bytes for the owner), or after two hours without a write.
+- Anything else runs untouched: `cargo run`, doctests, a person's shell, a binary that is not libtest.
 - `FF_FFU_TEST_RUNNER=off` turns the record off.
 - `run_tests_parallel.py` runs the binaries itself, not through cargo's runner, so it writes its own record there.
 - If a record fails to write, the binary's output and exit stay the same.
 - The daemon's spool sends both kinds of record like any local run, tagged `session` by `FF_SESSION_ID`.
+
+**How far back, and the gaps.**
+- ffu's artifacts are listed newest first, 5 pages (500 artifacts) per look, and the collector never marks ffu's backfill
+  done, so a look reads what is newest. ffu's CI made about 100 artifacts of every kind in 9 hours (measured 2026-12-03),
+  so a look reaches back about two days: plenty while the portal looks every few minutes, but a portal down for longer
+  than that misses the results in between.
+- The culprit job's verdict is read by `server/ffuPostMerge.ts`'s watch, for red main runs it sees from the time the portal
+  runs w7904's code. A red run it had already handled before then has no verdict in `main_verdicts`; its failures become
+  `unknown` a day later.
 
 **Labels.** A gate or local failure is labelled the same way as the game repo's (below), using ffu's paths.
 - Test files: anything under a crate's `tests/` or `benches/`, a `tests.rs`, a `*_test.rs` or `*_tests.rs`, or `fuzz/`.

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { binaryTests, noHarness, parseLibtest, recordable, reportArgs, targetOf, writeRecord } from './ffuTestRunner.ts';
 import { parseLocalRecord } from '../server/testHistory.ts';
+import { ownerGone } from './testHistorySpool.ts';
 
 // What a libtest binary printed with -Z unstable-options --report-time (rustc 1.94, a probe crate, 2026-12-03).
 const CAPTURED = `
@@ -71,14 +72,15 @@ test('w7904: a binary that fails naming no failing test is one failing (binary) 
 
 test('w7904: only a worker\'s libtest binaries in deps/ are timed and recorded; the rest pass through untouched', (t) => {
   const d = tmp(t);
-  fs.writeFileSync(path.join(d, 'Cargo.toml'), '[package]\nname = "p"\n\n[[test]]\nname = "monitor"\nharness = false\n\n[[test]]\nname = "plain"\n\n[dependencies]\nharness = "1"\n');
-  assert.deepEqual([...noHarness(fs.readFileSync(path.join(d, 'Cargo.toml'), 'utf8'))], ['monitor']);
+  fs.writeFileSync(path.join(d, 'Cargo.toml'), '[package]\nname = "p"\n\n[[test]]\nname = "crash-monitor"\nharness = false\n\n[[test]]\nname = "plain"\n\n[dependencies]\nharness = "1"\n');
+  assert.deepEqual([...noHarness(fs.readFileSync(path.join(d, 'Cargo.toml'), 'utf8'))], ['crash_monitor'], 'named as cargo names its file');
   const exe = (n: string) => path.join(d, 'target', 'debug', 'deps', `${n}-0123456789abcdef${process.platform === 'win32' ? '.exe' : ''}`);
   assert.equal(targetOf(exe('plain')), 'plain');
   assert.equal(targetOf(path.join(d, 'target', 'debug', 'ffu')), undefined, 'cargo run of a binary is no test');
   const env = { FF_TEST_HISTORY_DIR: path.join(d, 'h'), CARGO_PKG_NAME: 'p', CARGO_MANIFEST_DIR: d };
   assert.deepEqual(recordable(exe('plain'), [], env), { target: 'plain', pkg: 'p' });
-  assert.equal(recordable(exe('monitor'), [], env), undefined, 'harness = false takes no libtest flag');
+  assert.equal(recordable(exe('crash_monitor'), [], env), undefined, 'harness = false takes no libtest flag');
+  assert.equal(recordable(exe('plain'), ['--exact', 'a::b'], env), undefined, 'one test by name (nextest): no record');
   assert.equal(recordable(exe('plain'), ['--format=json'], env), undefined);
   assert.equal(recordable(exe('plain'), ['--bench'], env), undefined);
   assert.equal(recordable(exe('plain'), [], { ...env, FF_TEST_HISTORY_DIR: '' }), undefined, 'a person\'s shell records nothing');
@@ -99,6 +101,22 @@ test('w7904: the record is the spool\'s local test record, which the portal read
   assert.equal(writeRecord(d, [], 0, 1, 'cargo test', d), undefined, 'no tests, no record');
 });
 
+test("w7904: one cargo run's binaries join one running record, owner first, which the spool reads", (t) => {
+  const d = tmp(t);
+  const at = Date.parse('2026-12-03T08:20:00Z');
+  const one = writeRecord(d, [{ name: 'p/x::a', outcome: 'fail', ms: 3 }], at, at + 10, 'cargo test', d, {}, 777)!;
+  assert.match(path.basename(one), /^[0-9TZ]{18,20}-[0-9a-f]{8}\.running\.json$/);
+  assert.ok(fs.readFileSync(one, 'utf8').startsWith('{"owner":{"pid":777}'), 'the spool reads the owner from the first bytes');
+  const two = writeRecord(d, [{ name: 'p/y::b', outcome: 'pass', ms: 5 }, { name: 'p/x::a', outcome: 'pass', ms: 4 }], at + 20, at + 30, 'cargo test', d, {}, 777);
+  assert.equal(two, one, 'the same run, the same file');
+  const other = writeRecord(d, [{ name: 'p/z::c', outcome: 'pass', ms: 1 }], at + 40, at + 50, 'cargo test', d, {}, 778);
+  assert.notEqual(other, one, 'another cargo run, its own record');
+  assert.equal(ownerGone(one, (pid) => pid !== 777), true);
+  assert.equal(ownerGone(one, () => true), false);
+  const rec = parseLocalRecord(fs.readFileSync(one, 'utf8'));
+  assert.deepEqual(rec?.tests.map((r) => [r.name, r.outcome]), [['p/y::b', 'pass'], ['p/x::a', 'pass']], 'a re-run test keeps its last result');
+});
+
 test('w7904: the runner passes output and exit through and writes the record', { skip: process.platform === 'win32' && 'a shell script stands in for the test binary' }, (t) => {
   const d = tmp(t);
   const deps = path.join(d, 'target', 'debug', 'deps');
@@ -113,6 +131,8 @@ test('w7904: the runner passes output and exit through and writes the record', {
   assert.match(r.stdout, /^args: --nocapture -Z unstable-options --report-time$/m);
   assert.match(r.stdout, /test t::b \.\.\. FAILED/);
   const [file] = fs.readdirSync(hist);
+  assert.match(file!, /\.running\.json$/, "a running record, owned by the runner's parent (cargo; here this test)");
+  assert.ok(fs.readFileSync(path.join(hist, file!), 'utf8').startsWith(`{"owner":{"pid":${process.pid}}`));
   const rec = parseLocalRecord(fs.readFileSync(path.join(hist, file!), 'utf8'));
   assert.deepEqual(rec?.tests.map((x) => [x.name, x.outcome, x.ms]), [['pk/probe::t::a', 'pass', 50], ['pk/probe::t::b', 'fail', 1]]);
   // A program cargo runs that is no test binary: untouched, nothing recorded.

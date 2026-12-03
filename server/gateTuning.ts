@@ -144,9 +144,9 @@ export async function findMisses(h: TestHistory, repo: string, prHead: PrHead, b
     const head = heads.get(miss.pr);
     // The culprit's last gate run before the batch caught it, that kept its results (60 days).
     const gate = (await read(
-      `SELECT r.id FROM runs r WHERE r.source = 'pr-gate' AND r.finished <= ? AND (r.pr = ? OR r.sha = ? OR r.branch = ?)
+      `SELECT r.id FROM runs r WHERE r.source = 'pr-gate' AND coalesce(r.repo, '') IS NOT ? AND r.finished <= ? AND (r.pr = ? OR r.sha = ? OR r.branch = ?)
          AND EXISTS (SELECT 1 FROM results x WHERE x.run_id = r.id) ORDER BY r.finished DESC LIMIT 1`,
-      miss.caught, miss.pr, head?.sha ?? '-', head?.ref ?? '-',
+      FFU_REPO, miss.caught, miss.pr, head?.sha ?? '-', head?.ref ?? '-',
     ))[0];
     if (!gate) continue;
     miss.gateRun = Number(gate.id);

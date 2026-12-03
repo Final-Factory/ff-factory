@@ -35,6 +35,8 @@ const labelOf = (h: TestHistory, name: string) => h.all('SELECT f.label, f.reaso
 test('w7904: Rust names, paths and repositories', () => {
   assert.equal(classOf('ffu-sim/ffu_sim::belt::tests::moves'), 'ffu-sim/ffu_sim::belt::tests');
   assert.equal(classOf('A.B.C'), 'A.B');
+  assert.equal(classOf('Ns.T.Case("a::b")'), 'Ns.T', 'a game case whose argument holds :: stays a game name');
+  assert.deepEqual(ownSourceIn('Ns.PanelTest.Case("a::b")', ['Assets/Tests/PanelTest.cs']), ['Assets/Tests/PanelTest.cs']);
   assert.equal(pathKind('crates/ffu-sim/src/belt.rs'), 'game');
   assert.equal(pathKind('crates/ffu-sim/tests/belts.rs'), 'test');
   assert.equal(pathKind('crates/ffu-sim/src/belt/tests.rs'), 'test');
@@ -95,7 +97,7 @@ test('w7904: the CI collector reads ffu artifacts by prefix, labels gate and mai
   h.noteMainVerdict(FFU_REPO, { tip: TIP2, verdict: 'named', culprit: 'cafe00112233', pr: 1499, why: 'bisected' });
   const ci = new TestHistoryCi({ cfg: { dataDir: tmpDir('test-history-ffu-ci-') }, history: h, gh, now: () => now });
   const got = await ci.look();
-  assert.equal(got.ingested, 4, 'the four ffu-test-results artifacts, not the crosscheck one');
+  assert.equal(got?.ingested, 4, 'the four ffu-test-results artifacts, not the crosscheck one');
   assert.equal(downloads, 4);
   assert.equal(labelOf(h, 'ffu-sim/ffu_sim::belt::tests::moves')[0]!.label, 'fp');
   assert.equal(labelOf(h, 'ffu-net/net::flaky')[0]!.label, 'fp');
@@ -112,6 +114,9 @@ test('w7904: the CI collector reads ffu artifacts by prefix, labels gate and mai
   assert.deepEqual(fp, ['ffu-net/net::flaky', 'ffu-sim/ffu_sim::belt::tests::moves']);
   const summary = (await readyQuery(h, { query: 'summary', repo: 'ffu' }, now)).rows;
   assert.ok(summary.length && summary.every((r) => r.repo === FFU_REPO), JSON.stringify(summary));
+  const sumTitle = (await readyQuery(h, { query: 'summary', repo: 'FinalFactory' }, now)).title;
+  assert.match(sumTitle, / 1 tests /, 'the game repo has one test');
+  assert.match(sumTitle, /Labels: none yet/, "ffu's labels are not the game repo's"); 
   await assert.rejects(readyQuery(h, { query: 'slowest', repo: 'not a repo!' }, now), /no repository/);
   assert.deepEqual(await ci.look(), { ingested: 0, tests: 0, labelled: 0 });
 });

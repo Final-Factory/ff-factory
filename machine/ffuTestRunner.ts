@@ -3,12 +3,15 @@
 // (`cargo test`, `cargo run`, `cargo bench`). Self-contained on purpose: the slot keeps its own copy (.cargo/ffu-test-runner.ts),
 // which runs on the node FF Factory runs on, and imports nothing of FF Factory's.
 //
-// A libtest binary (cargo's deps/ folder, not harness = false, no --bench or own output format) run in a worker's shell
-// (FF_TEST_HISTORY_DIR set) runs with `-Z unstable-options --report-time` (RUSTC_BOOTSTRAP=1 in its own environment only:
-// libtest's per-test timer is unstable), its output passed through as it comes, and once it ends, each test's result and time
-// go to FF_TEST_HISTORY_DIR as one local test record (the same one ffu's tools/test_results.py writes), which the machine
-// daemon sends to the portal (machine/testHistorySpool.ts). Everything else (`cargo run`, a person's shell, a binary that is no
-// libtest) runs untouched. The record is a by-product: it never changes what the binary prints or how it exits.
+// A libtest binary (cargo's deps/ folder, not harness = false, no --bench, --exact or own output format) run in a worker's
+// shell (FF_TEST_HISTORY_DIR set) runs with `-Z unstable-options --report-time` (RUSTC_BOOTSTRAP=1 in its environment, which
+// the processes a test starts inherit: libtest's per-test timer is unstable), so each result line gains its time
+// (`ok <0.130s>`), and its stdout comes through a pipe (no colour; passed through as it comes, all of it before the runner
+// exits, with the binary's exit code or signal). Once it ends, its tests' results and times join the one local test record
+// of its cargo run (`<stamp>-<8 hex>.running.json` in FF_TEST_HISTORY_DIR, owned by cargo's pid, the runner's parent), which
+// the machine daemon sends once cargo has exited (machine/testHistorySpool.ts): one record per `cargo test`, not one per
+// binary, and the checkout's fingerprint taken once. Everything else (`cargo run`, doctests, a person's shell, a binary that
+// is no libtest) runs untouched. A record that cannot be written changes nothing.
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -19,7 +22,8 @@ export const FFU_REPO = 'Final-Factory/ffu';
 const MAX_MESSAGE = 4000;
 /** What the record keeps of a binary's output: the result lines are read from it (a long log keeps its newest part). */
 const MAX_OUTPUT = 32 * 1024 * 1024;
-const OWN_FORMAT = ['--format', '--list', '-q', '--quiet', '-Z', '--report-time', '--bench', '--help', '-h', '--exact-list'];
+// --exact: one test by name, as cargo-nextest runs each test, in parallel: no record, so no two runs append at once.
+const OWN_FORMAT = ['--format', '--list', '-q', '--quiet', '-Z', '--report-time', '--bench', '--help', '-h', '--exact'];
 
 export interface RunnerTest {
   name: string;
@@ -42,7 +46,8 @@ export function noHarness(manifestText: string): Set<string> {
     const head = (nl < 0 ? block : block.slice(0, nl)).trim();
     const body = nl < 0 ? '' : block.slice(nl + 1);
     if (!/^\[?(test|bench|bin|lib|example)\]\]?/.test(head)) continue;
-    if (/^\s*harness\s*=\s*false\b/m.test(body)) out.add(/^\s*name\s*=\s*"([^"]+)"/m.exec(body)?.[1] ?? '');
+    // the file cargo builds names the target with `_` for each `-`, as targetOf reads it
+    if (/^\s*harness\s*=\s*false\b/m.test(body)) out.add((/^\s*name\s*=\s*"([^"]+)"/m.exec(body)?.[1] ?? '').replace(/-/g, '_'));
   }
   return out;
 }
@@ -65,7 +70,6 @@ export function parseLibtest(text: string, prefix: string): RunnerTest[] {
     const outcome = word === 'ok' ? 'pass' : word === 'FAILED' ? 'fail' : word.startsWith('ignored') ? 'skip' : undefined;
     if (!outcome) return;
     const full = `${prefix}::${name}`;
-    tests.delete(full);
     tests.set(full, { name: full, outcome, ms: secs ? Math.round(Number(secs) * 1000) : 0 });
   };
   const lines = text.split(/\r?\n/);
@@ -166,16 +170,54 @@ export function fingerprint(cwd: string): Record<string, unknown> {
 const iso = (t: number) => new Date(t).toISOString();
 const stamp = (t: number) => iso(t).replace(/[-:]/g, '').replace(/\.(\d{3})Z$/, '$1Z');
 
-/** Write one run's record into dir as the spool names it (`<stamp>-<8 hex>.json`); answers its path. Never throws. */
-export function writeRecord(dir: string, tests: readonly RunnerTest[], started: number, finished: number, mode: string, cwd: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+const RUNNING = /^[0-9TZ]{18,20}-[0-9a-f]{8}\.running\.json$/;
+
+/** The running record in dir that cargo run `owner` (its pid) started, if any. */
+function ownedRecord(dir: string, owner: number): { file: string; rec: Record<string, unknown> } | undefined {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => RUNNING.test(n));
+  } catch {
+    return undefined;
+  }
+  for (const n of names) {
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')) as Record<string, unknown>;
+      if ((rec.owner as { pid?: unknown } | undefined)?.pid === owner) return { file: path.join(dir, n), rec };
+    } catch {
+      // being replaced, or not ours
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Add one binary's tests to the record of its cargo run in dir (`owner`: cargo's pid): the run's `.running.json`, made by its
+ * first binary with the checkout's fingerprint, which the daemon sends once that pid has exited. Without an owner, one
+ * finished `.json` record. Answers the file. Never throws.
+ */
+export function writeRecord(dir: string, tests: readonly RunnerTest[], started: number, finished: number, mode: string, cwd: string, env: NodeJS.ProcessEnv = process.env, owner?: number): string | undefined {
   try {
     if (!tests.length) return undefined;
-    const rec = {
-      version: 1, repo: FFU_REPO, mode, started: iso(started), finished: iso(finished), machine: env.FF_MACHINE_ID ?? os.hostname(),
-      ...fingerprint(cwd), ...(env.FF_SESSION_ID ? { session: env.FF_SESSION_ID } : {}), tmp: env.TMPDIR ?? env.TEMP ?? '', tests,
-    };
     fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, `${stamp(finished)}-${randomBytes(4).toString('hex')}.json`);
+    const had = owner === undefined ? undefined : ownedRecord(dir, owner);
+    let file: string;
+    let rec: Record<string, unknown>;
+    if (had) {
+      file = had.file;
+      const names = new Set(tests.map((t) => t.name));
+      const old = Array.isArray(had.rec.tests) ? (had.rec.tests as RunnerTest[]).filter((t) => !names.has(t.name)) : [];
+      rec = { ...had.rec, finished: iso(finished), tests: [...old, ...tests] };
+    } else {
+      file = path.join(dir, `${stamp(started)}-${randomBytes(4).toString('hex')}${owner === undefined ? '' : '.running'}.json`);
+      // owner first: the daemon's spool reads only the start of a running file for it (testHistorySpool.ts ownerGone)
+      rec = {
+        ...(owner === undefined ? {} : { owner: { pid: owner } }),
+        version: 1, repo: FFU_REPO, mode, started: iso(started), finished: iso(finished), machine: env.FF_MACHINE_ID ?? os.hostname(),
+        ...fingerprint(cwd), ...(env.FF_SESSION_ID ? { session: env.FF_SESSION_ID } : {}), tmp: env.TMPDIR ?? env.TEMP ?? '',
+        tests,
+      };
+    }
     fs.writeFileSync(`${file}.part`, JSON.stringify(rec));
     fs.renameSync(`${file}.part`, file);
     return file;
@@ -211,6 +253,8 @@ function main(argv: string[]): void {
     env: rec ? { ...process.env, RUSTC_BOOTSTRAP: '1' } : process.env,
     windowsHide: false,
   });
+  // a reader that went away early (`| head`): stop passing output on, never crash
+  process.stdout.on('error', () => undefined);
   const chunks: Buffer[] = [];
   let size = 0;
   child.stdout?.on('data', (b: Buffer) => {
@@ -235,15 +279,19 @@ function main(argv: string[]): void {
   child.on('close', (code, signal) => {
     if (rec) {
       const exit = signal ? `signal ${signal}` : code ? `exit ${code}` : undefined;
-      writeRecord(process.env.FF_TEST_HISTORY_DIR!, binaryTests(rec.pkg, rec.target, exit, Buffer.concat(chunks).toString('utf8')), started, Date.now(), 'cargo test', process.env.CARGO_MANIFEST_DIR ?? process.cwd());
+      writeRecord(process.env.FF_TEST_HISTORY_DIR!, binaryTests(rec.pkg, rec.target, exit, Buffer.concat(chunks).toString('utf8')), started, Date.now(), 'cargo test', process.env.CARGO_MANIFEST_DIR ?? process.cwd(), process.env, process.ppid);
     }
-    if (signal) {
-      for (const s of signals) process.removeAllListeners(s);
-      process.kill(process.pid, signal);
-      return;
-    }
-    process.exit(code ?? 101);
+    // Leave once stdout has taken everything (a pipe to a slow reader is still being written: process.exit would cut it).
+    process.stdout.write('', () => {
+      if (signal) {
+        for (const s of signals) process.removeAllListeners(s);
+        process.kill(process.pid, signal);
+        return;
+      }
+      process.exitCode = code ?? 101;
+    });
   });
 }
 
-if (import.meta.main) main(process.argv.slice(2));
+// import.meta.main is node 24.2+ (and 22.18+); the argv check covers the nodes before it, as scripts/prepush.ts does.
+if (import.meta.main ?? process.argv[1] === import.meta.filename) main(process.argv.slice(2));
