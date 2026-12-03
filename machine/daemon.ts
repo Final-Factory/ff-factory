@@ -170,7 +170,7 @@ import { ensureOwnDir } from './ownDir.ts';
 import { ensureEditorHome, existingEditorStatusDirs, editorStatusDir } from './editorHome.ts';
 import { TimedRunner, timedRunEnv } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
-import { findFixtures, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
+import { findFixtures, fixturesDir, installFixture, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
 import { timedRunFromMachine } from './timedRunPack.ts';
 import { readBenchState } from './benchState.ts';
 import { attachmentLine, fetchingDetail, playerAttachmentOf } from '../shared/attachments.ts';
@@ -4757,17 +4757,28 @@ export class Daemon {
     };
     // fetch_lab_fixture (docs/intake.md, "Nightly e2e regressions", w3939): the portal has the lab's fixture from its store, or
     // from the computer that holds them (up to 15 min for a big save), then it comes here like an attachment.
+    // w5616: and the daemon adds it to <root>/nightly-history/fixtures itself (installFixture), which under the per-slot
+    // fence only the night's own slot may write; the agent copies it only when that was skipped, as the text then says.
     all.fetch_lab_fixture = async (args) => {
-      const r = JSON.parse(await call('fetch_lab_fixture', 1_200_000)(args)) as { text: string; refs: AttachmentRef[] };
+      const r = JSON.parse(await call('fetch_lab_fixture', 1_200_000)(args)) as { text: string; refs: AttachmentRef[]; install?: { name?: unknown; line?: unknown } };
       const folder = this.entries.get(sessionId)?.spec?.cwd;
       if (!folder) throw new Error('this session has no working folder on this machine yet');
       const lines: string[] = [];
+      let text = r.text;
       for (const ref of r.refs) {
         const dest = await prepareInbox(folder, ref);
         await fetchAttachment(this.cfg.portalUrl, this.cfg.token, ref, dest);
         lines.push(attachmentLine({ ...ref, path: dest }));
+        const inst = r.install;
+        if (r.refs.length === 1 && inst && typeof inst.name === 'string' && typeof inst.line === 'string' && text.includes(inst.line)) {
+          const dir = fixturesDir(this.cfg.root ?? '');
+          const got = await this.sharedWrite(() => installFixture(this.cfg.root, dest, inst.name as string, ref.sha256), [dir]);
+          if (got.state === 'skipped') log(`fetch_lab_fixture: ${inst.name} not added to the fixtures folder: ${got.why}`);
+          else text = text.replace(inst.line, `${got.state === 'installed' ? 'Added' : 'Already'} at ${got.file} by this computer's FF Factory, so scripts/nightly/ffnightly.py finds it as lab:${inst.name}; no copy needed.`);
+          if (got.state === 'skipped') text = text.replace(inst.line, `${inst.line} (FF Factory could not add it: ${got.why}.)`);
+        }
       }
-      return [r.text, ...(lines.length ? ['In your Inbox (a lab fixture):', ...lines] : [])].join('\n');
+      return [text, ...(lines.length ? ['In your Inbox (a lab fixture):', ...lines] : [])].join('\n');
     };
     // fetch_review (w4926, docs/review.md "Getting review files back"): review files from the portal's computer, the same way.
     all.fetch_review = async (args) => {

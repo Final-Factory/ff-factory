@@ -66,10 +66,18 @@ export interface SlotWriteSetInput {
   sessions?: string[];
   /** The Unity slots mailbox (FF_UNITY_SLOTS, `<root>/unity-slots`); with it the set holds the slot's folders in it. */
   slotsDir?: string;
+  /**
+   * A session in the slot works a nightly-run request (the portal marks it exempt "nightly", machine/benchState.ts; the same
+   * mark machine/longRuns.ts checks): the slot also writes `<root>/nightly-history`, the night's history and lab lock.
+   */
+  nightly?: boolean;
 }
 
 /** A sandbox id as the portal makes them (server/machines.ts SANDBOX_ID): lower case, digits and `-`, at most 40. */
 export const SLOT_WRITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** The nights' history folder in the worker root (scripts/nightly/nightly_root.sh in the game repo, w1099). */
+export const NIGHTLY_HISTORY_CHILD = 'nightly-history';
 
 /**
  * One slot's own write set (w5616): its sandbox, its editor's temp (`tmp/editor-<slot>`, sharedCaches.ts
@@ -96,6 +104,11 @@ export const SLOT_WRITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
  * w5616 (review w7708 of #1844): a name that is no sandbox id (SLOT_WRITE_ID, the id rule of server/machines.ts SANDBOX_ID:
  * `''`, `..`, `a/b`, upper case) and `agent-work` itself get an empty set, not a folder of the root or the shared light
  * folder. Upper case is refused, not folded: on a Mac's case-insensitive disk `Agent-Work` or `SLOT1` would name another's.
+ *
+ * w5616: `<root>/nightly-history` (the nights' history, the lab lock and the lab fixtures, scripts/nightly/nightly_root.sh in
+ * the game repo) only with `nightly`: the night runs in the slot of a worker whose session works a nightly-run request, and
+ * another slot's run takes a folder of its own (FF_NIGHTLY_HISTORY) rather than the night's lab lock (w1461). The fixtures a
+ * worker fetches the daemon places there itself (labFixtures.ts installFixture), so no other slot needs the folder.
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
   if (!SLOT_WRITE_ID.test(i.sandbox) || i.sandbox === LIGHT_DIR) return [];
@@ -119,6 +132,7 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
     ...(home ? [home] : []),
     ...(editorHome ? [editorHome] : []),
     ...mailboxes,
+    ...(i.nightly ? [path.join(root, NIGHTLY_HISTORY_CHILD)] : []),
   ];
 }
 
