@@ -3,26 +3,26 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import {
-  COMPILE_CACHE_KEY_PREFIX, COMPILE_CACHE_START_MS, REMOTE_TRIPPED_FILE, slotLocalPairs, startSccacheServerAsync, stopSccacheServerAsync,
-} from './compileCache.ts';
+import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, stopSccacheServerAsync } from './compileCache.ts';
 
 /**
  * The compile cache's breaker (w7864; ci-actions' rust-cache.sh has one for the runners). A slot's sccache server with the remote
- * level (SCCACHE_MULTILEVEL_CHAIN, ffu-slot take) reads the LAN cache server on every miss, and a cache server that accepts and
+ * level (the slot's conf file, SCCACHE_CONF, ffu-slot take) reads the LAN cache server on every miss, and a cache server that accepts and
  * never answers holds each of those reads for its timeout (measured: a 5-crate chain 25.6 s against 0.76 s healthy and 0.22 s with
  * no cache), whatever the take found when it started. The daemon owns the slots' servers' ports, so it watches: every 5 s, while
  * any slot's server has the remote level, it asks `<url>/v1/health` and then the store, `<url>/cache/<prefix>/.sccache_check` (each: connect 1 s, total 2 s; any HTTP code from the store answers); after two failures in a row it
- * starts each such server again on the same port with the local level alone (the same folder, base dirs, temp folder and holder
- * stamp, no WebDAV variables), so a client whose shell still exports the WebDAV variables goes on using that server, which does
- * not read them. It keeps doing so while the server stays down: a server that idled out and is started again by a client from its
- * shell's environment has the remote level back, and is taken from again at the next look. The remote level comes back only at the
- * next `take` after the cache server answers again (compileCacheLines finds the marker file REMOTE_TRIPPED_FILE this leaves in
- * the slot's temp folder). One log line per trip.
+ * takes the remote level from each such slot: it rewrites the slot's conf file with the local level alone, stops the slot's server and
+ * leaves the marker file REMOTE_TRIPPED_FILE in the slot's temp folder. It never starts a server: the daemon is not inside the
+ * fence the agents and their builds run in, and a server it started would run the slot's rustc and proc-macros outside it. The
+ * slot's next server is started by its own client (the build's sccache, or `ffu-slot take`/`where`, inside the fence) and reads the
+ * conf file, so it comes up on the local level alone, whatever webdav the shell once knew. It keeps doing so while the cache server
+ * stays down (a server that came up with the remote level again is seen at the next look and taken from again). The remote level
+ * comes back only at the next `take` after the cache server answers again (compileCacheLines finds the marker and writes the
+ * remote conf). One log line per trip.
  *
  * Everything on this path is asynchronous (execFile/spawn with timeouts, fs.promises): the daemon's event loop is never held.
  *
- * Nothing here decides a build's result: a server restarted loses its in-memory state and the compiles in flight on it fail
+ * Nothing here decides a build's result: a server stopped loses its in-memory state and the compiles in flight on it fail
  * their request, which the client (SCCACHE_IGNORE_SERVER_IO_ERROR) runs plainly.
  */
 
@@ -44,11 +44,11 @@ export interface BreakerDeps {
   /** The cache server's address now (daemon.json compileCache.url); none: nothing to watch. */
   url: () => string | undefined;
   slots: () => BreakerSlot[];
-  /** What runs on the slot's port: undefined when nothing, or nothing of this slot's; `remote` when it has the remote level, `basedirs` as it reports them. */
-  inspect: (s: BreakerSlot) => Promise<{ remote: boolean; basedirs: string[] } | undefined>;
+  /** What runs on the slot's port: undefined when nothing, or nothing of this slot's; `remote` when it has the remote level. */
+  inspect: (s: BreakerSlot) => Promise<{ remote: boolean } | undefined>;
   health: (url: string) => Promise<boolean>;
-  /** Stops the slot's server and starts it again on its port with the local level alone (same base dirs), leaving the marker; false when it could not. */
-  restartLocal: (s: BreakerSlot, basedirs: string[]) => Promise<boolean>;
+  /** Takes the remote level from the slot: its conf file local-only, its server stopped (never started again here), the marker left; false when the server is still up. */
+  dropRemote: (s: BreakerSlot) => Promise<boolean>;
   log: (line: string) => void;
   now?: () => number;
 }
@@ -88,10 +88,9 @@ export class CacheBreaker {
       this.fails = 0;
       return;
     }
-    const remote: { slot: BreakerSlot; basedirs: string[] }[] = [];
+    const remote: BreakerSlot[] = [];
     for (const slot of this.d.slots()) {
-      const i = await this.d.inspect(slot);
-      if (i?.remote) remote.push({ slot, basedirs: i.basedirs });
+      if ((await this.d.inspect(slot))?.remote) remote.push(slot);
     }
     if (!remote.length) return; // nothing is reading the cache server: its health is nobody's business here
     // a failure from a long time back is not one of two in a row
@@ -105,11 +104,11 @@ export class CacheBreaker {
     this.fails++;
     if (this.fails < BREAKER_FAILS) return;
     const done: string[] = [];
-    for (const r of remote) {
-      if (await this.d.restartLocal(r.slot, r.basedirs)) done.push(r.slot.id);
-      else if (!this.said.has(r.slot.id)) {
-        this.said.add(r.slot.id);
-        this.d.log(`compile cache breaker: ${r.slot.id}: could not start its server again on the local level alone (w7864)`);
+    for (const slot of remote) {
+      if (await this.d.dropRemote(slot)) done.push(slot.id);
+      else if (!this.said.has(slot.id)) {
+        this.said.add(slot.id);
+        this.d.log(`compile cache breaker: ${slot.id}: could not stop its server to take the remote level from it (w7864)`);
       }
     }
     if (done.length) this.d.log(`compile cache breaker: ${url} did not answer ${this.fails} health checks in a row: ${done.join(', ')} on the local level alone until the next ffu-slot take after it answers (w7864)`);
@@ -162,7 +161,7 @@ export async function healthAnswers(url: string, connectMs = BREAKER_CONNECT_MS,
   return (await httpStatus(`${base}/cache/${COMPILE_CACHE_KEY_PREFIX}/.sccache_check`, connectMs, totalMs)) !== undefined;
 }
 
-/** Whether something listens on 127.0.0.1:`port` (the sccache program asked for stats starts a server of its own when none is there, which is never wanted here). */
+/** Whether something listens on 127.0.0.1:`port` (the program asked for stats with no server there prints empty stats; this saves the spawn). */
 export function listening(port: number, ms = 300): Promise<boolean> {
   return new Promise((resolve) => {
     const s = net.connect({ port, host: '127.0.0.1' });
@@ -182,7 +181,8 @@ const trim = (p: string) => p.replace(/(?<=.)[\\/]+$/, '');
 /**
  * The deps of the real thing: the slots of a root (`slot1`.. with the ports `ports` has), what runs on a port from the
  * program's own `--show-stats --stats-format=json` (ReadOnly, and the slot's checkout among its base dirs: a foreign server
- * on the port is left alone), and the restart from compileCache.ts's own start and stop.
+ * on the port is left alone; sccache 0.20.1 prints empty stats and starts nothing when no server is there), and the drop of the
+ * remote level from a conf file and a `--stop-server`. The only arguments the daemon gives the program are those two stats and stop ones: it never starts a server (test: w7864CompileCache).
  */
 export function realBreakerDeps(i: {
   sccache: () => string | undefined;
@@ -207,24 +207,32 @@ export function realBreakerDeps(i: {
       try {
         const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; cache_location?: unknown; basedirs?: unknown };
         if (j.effective_cache_mode !== 'ReadOnly' || typeof j.cache_location !== 'string' || !Array.isArray(j.basedirs) || !j.basedirs.every((x) => typeof x === 'string')) return undefined;
-        const basedirs = (j.basedirs as string[]).map(trim);
-        if (!basedirs.some((b) => same(b, trim(s.checkout)))) return undefined;
-        return { remote: /^Multi-level/.test(j.cache_location), basedirs };
+        if (!(j.basedirs as string[]).map(trim).some((b) => same(b, trim(s.checkout)))) return undefined;
+        return { remote: /^Multi-level/.test(j.cache_location) };
       } catch {
         return undefined;
       }
     },
     health: healthAnswers,
-    restartLocal: async (s, basedirs) => {
+    dropRemote: async (s) => {
       const exe = i.sccache();
-      const dir = i.dir();
-      if (!exe || !dir) return false;
-      const env: Record<string, string> = Object.fromEntries(slotLocalPairs(dir, basedirs.join(platform === 'win32' ? ';' : ':'), s.port));
-      env.TMPDIR = env.TMP = env.TEMP = s.tmp;
+      if (!exe) return false;
       try {
         await fs.promises.mkdir(s.tmp, { recursive: true });
+        // the file first: a client that starts a server after this reads the local level alone
+        const conf = path.join(s.tmp, SLOT_CONF_FILE);
+        const tmp = `${conf}.${process.pid}.tmp`;
+        try {
+          await fs.promises.writeFile(tmp, LOCAL_ONLY_CONF);
+          await fs.promises.rename(tmp, conf);
+        } catch (e) {
+          await fs.promises.rm(tmp, { force: true });
+          throw e;
+        }
         await stopSccacheServerAsync(exe, s.port);
-        if (!(await startSccacheServerAsync(exe, env, COMPILE_CACHE_START_MS))) return false;
+        // the stop answers before the server's socket is gone
+        for (let n = 0; n < 10 && (await listening(s.port)); n++) await new Promise((r) => setTimeout(r, 100));
+        if (await listening(s.port)) return false;
         await fs.promises.writeFile(path.join(s.tmp, REMOTE_TRIPPED_FILE), new Date().toISOString());
         return true;
       } catch {

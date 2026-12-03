@@ -78,9 +78,8 @@ const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DI
 /** What sccache's server of a slot is told, in every set of lines (the names `unset` after a take that sets none of them). */
 export const SLOT_SCCACHE_NAMES = [
   'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_SERVER_PORT', 'SCCACHE_IDLE_TIMEOUT',
-  'SCCACHE_ALLOW_INCREMENTAL', 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_MULTILEVEL_CHAIN', 'SCCACHE_WEBDAV_ENDPOINT',
-  'SCCACHE_WEBDAV_RW_MODE', 'SCCACHE_WEBDAV_KEY_PREFIX', 'SCCACHE_WEBDAV_DISABLE_CREATE_DIR', 'SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY',
-  'SCCACHE_SKIP_CACHE_CHECK', 'SCCACHE_CACHE_READ_TIMEOUT_SECS',
+  'SCCACHE_ALLOW_INCREMENTAL', 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CONF', 'SCCACHE_SKIP_CACHE_CHECK',
+  'SCCACHE_CACHE_READ_TIMEOUT_SECS',
 ] as const;
 
 /**
@@ -308,8 +307,8 @@ function runCaptured(exe: string, args: string[], env: Record<string, string>, m
 }
 
 /**
- * runCapped without blocking the caller (the daemon's breaker runs it; `take` is a process of its own and runs the sync ones):
- * killed at `ms`, no pipe held open for the server it leaves running.
+ * runCapped without blocking the caller (the daemon's breaker stops a server with it; `take` is a process of its own and runs the
+ * sync ones): killed at `ms`, no pipe held open.
  */
 function runCappedAsync(exe: string, args: string[], env: Record<string, string>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -320,28 +319,6 @@ function runCappedAsync(exe: string, args: string[], env: Record<string, string>
       c.once('exit', (code) => (clearTimeout(t), resolve(code === 0)));
     } catch {
       resolve(false);
-    }
-  });
-}
-
-/** runCaptured without blocking the caller: what the program printed on stdout, undefined when it failed or was killed at `ms`. */
-function runCapturedAsync(exe: string, args: string[], env: Record<string, string>, ms: number): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    try {
-      const c = spawn(exe, args, { env: { ...process.env, ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-      let out = '';
-      let over = false;
-      c.stdout!.setEncoding('utf8');
-      c.stdout!.on('data', (x: string) => {
-        out += x;
-        if (out.length > 1 << 20) over = true;
-      });
-      const t = setTimeout(() => c.kill('SIGKILL'), ms);
-      c.once('error', () => (clearTimeout(t), resolve(undefined)));
-      // 'exit', not 'close': a server this started holds the pipe open
-      c.once('exit', (code) => (clearTimeout(t), resolve(code === 0 && !over ? out : undefined)));
-    } catch {
-      resolve(undefined);
     }
   });
 }
@@ -368,7 +345,7 @@ function sameBasedirs(got: unknown, want: string | undefined, platform: NodeJS.P
  * Whether the server on the port in `env` is this slot's: `--show-stats --stats-format=json` answered with a live server
  * (effective_cache_mode "ReadOnly": it is null when the program found no server and printed empty stats with exit 0), the
  * pinned version, and its place the slot's. On the local level alone that is cache_location, `Local disk: "<SCCACHE_DIR>"`. With
- * a remote level (SCCACHE_MULTILEVEL_CHAIN set) cache_location is only "Multi-level (2 levels)", which names no folder, so the
+ * a remote level (the slot's conf file, SCCACHE_CONF, holds one) cache_location is only "Multi-level (2 levels)", which names no folder, so the
  * identity is the server's `basedirs` (sccache adds a trailing slash to each) against the slot's SCCACHE_BASEDIRS, its own
  * checkout. A server of another mode (a runner's READ_WRITE one that a process pointed the port at) or another place is
  * refused. `ms` caps it. Never throws.
@@ -377,17 +354,12 @@ export function slotServerOk(exe: string, env: Record<string, string>, ms = 2000
   return slotServerVerdict(runCaptured(exe, ['--show-stats', '--stats-format=json'], env, ms), env, platform);
 }
 
-/** slotServerOk without blocking the caller. */
-export async function slotServerOkAsync(exe: string, env: Record<string, string>, ms = 2000, platform: NodeJS.Platform = process.platform): Promise<boolean> {
-  return slotServerVerdict(await runCapturedAsync(exe, ['--show-stats', '--stats-format=json'], env, ms), env, platform);
-}
-
 function slotServerVerdict(out: string | undefined, env: Record<string, string>, platform: NodeJS.Platform): boolean {
   if (!out) return false;
   try {
     const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; version?: unknown; cache_location?: unknown; basedirs?: unknown };
     if (j.effective_cache_mode !== 'ReadOnly' || j.version !== SERVER_VERSION || typeof j.cache_location !== 'string') return false;
-    if (env.SCCACHE_MULTILEVEL_CHAIN) return /^Multi-level \(\d+ levels\)$/.test(j.cache_location) && sameBasedirs(j.basedirs, env.SCCACHE_BASEDIRS, platform);
+    if (confHasRemote(env.SCCACHE_CONF)) return /^Multi-level \(\d+ levels\)$/.test(j.cache_location) && sameBasedirs(j.basedirs, env.SCCACHE_BASEDIRS, platform);
     const at = /"(.*)"/s.exec(j.cache_location)?.[1];
     return !!env.SCCACHE_DIR && at !== undefined && sameDir(at, env.SCCACHE_DIR, platform);
   } catch {
@@ -404,12 +376,6 @@ function slotServerVerdict(out: string | undefined, env: Record<string, string>,
 export function startSccacheServer(exe: string, env: Record<string, string>, ms = COMPILE_CACHE_START_MS): boolean {
   runCapped(exe, ['--start-server'], env, ms);
   return slotServerOk(exe, env, Math.min(ms, 2000));
-}
-
-/** startSccacheServer without blocking the caller (the daemon's breaker). */
-export async function startSccacheServerAsync(exe: string, env: Record<string, string>, ms = COMPILE_CACHE_START_MS): Promise<boolean> {
-  await runCappedAsync(exe, ['--start-server'], env, ms);
-  return slotServerOkAsync(exe, env, Math.min(ms, 2000));
 }
 
 /** stopSccacheServer without blocking the caller. */
@@ -431,7 +397,7 @@ export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; sccacheOk?:
   (i.stop ?? stopSccacheServer)(sccache, port);
 }
 
-/** The slot server's local level, as `take` starts it and the daemon's breaker starts it again (`basedirs` is SCCACHE_BASEDIRS joined). READ_ONLY, never evicting. */
+/** The slot server's local level, as `take` starts it (`basedirs` is SCCACHE_BASEDIRS joined). READ_ONLY, never evicting. */
 export function slotLocalPairs(dir: string, basedirs: string, port: number): [string, string][] {
   return [
     ['SCCACHE_DIR', fwd(dir)],
@@ -448,6 +414,54 @@ export function slotLocalPairs(dir: string, basedirs: string, port: number): [st
 
 /** The file in a slot's temp folder the daemon's breaker writes when it took the remote level from the slot's server (compileCacheBreaker.ts). */
 export const REMOTE_TRIPPED_FILE = 'remote-tripped';
+
+/**
+ * The slot's sccache conf file in its temp folder (SCCACHE_CONF): the one place the remote level is configured, so that whoever
+ * starts the slot's server next, `take` or a build's own sccache client from the shell's environment, both inside the slot's fence,
+ * reads what the file says then. The daemon's breaker never starts a server (it is not fenced): it rewrites this file local-only
+ * and stops the server. sccache 0.20.1 rejects a conf file with a name it does not know, and takes the rest (SCCACHE_DIR and the
+ * other variables) from the environment.
+ */
+export const SLOT_CONF_FILE = 'sccache.toml';
+
+/** The conf file with no remote level. */
+export const LOCAL_ONLY_CONF = '# w7864: the slot\'s sccache server uses the local disk level alone (no compile cache server, or the breaker took it away)\n';
+
+/** The conf file with the remote level: READ_ONLY WebDAV at `<url>/cache`, the same key prefix as ci-actions' rust-cache.sh (the runners fill what this reads), after the disk level. */
+export function remoteConf(url: string): string {
+  // the endpoint has no trailing slash (sccache joins its own, and two make every request path /cache//<prefix>/...)
+  return [
+    '[cache.webdav]',
+    `endpoint = ${JSON.stringify(`${url.replace(/\/+$/, '')}/cache`)}`,
+    `key_prefix = ${JSON.stringify(COMPILE_CACHE_KEY_PREFIX)}`,
+    'rw_mode = "READ_ONLY"',
+    'disable_create_dir = true',
+    '',
+    '[cache.multilevel]',
+    'chain = ["disk", "webdav"]',
+    'write_error_policy = "ignore"',
+    '',
+  ].join('\n');
+}
+
+/** Whether the conf file at `file` configures a remote level. */
+function confHasRemote(file: string | undefined): boolean {
+  const t = file ? readText(file) : undefined;
+  return t !== undefined && /^\[cache\.multilevel\]/m.test(t);
+}
+
+/** Writes `text` to `file` through a temp file in its folder and a rename (a server starting meanwhile reads the old file or the new, never half), only when it differs. */
+export function writeConfFile(file: string, text: string): void {
+  if (readText(file) === text) return;
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
 
 /**
  * The `export` lines `ffu-slot take` adds so a slot's cargo builds go through the compile cache, READ_ONLY on both levels
@@ -496,20 +510,16 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   }
   const sep = i.platform === 'win32' ? ';' : ':';
   const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), port);
-  // The same level, key prefix and endpoint shape as ci-actions' rust-cache.sh (the runners fill what this reads): the endpoint
-  // is `<url>/cache` with no trailing slash (sccache joins its own, and two make every request path /cache//<prefix>/...).
-  // sccache's check of the level, a GET of <prefix>/.sccache_check with no timeout, runs again after every miss, READ_ONLY too:
-  // a stalled server would hang the build, so it is off (the probe stands in for it, once) and a read is given 2 s.
+  // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
+  // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check
+  // with no timeout, runs again after every miss, READ_ONLY too: a stalled server would hang the build, so it is off (the probe
+  // stands in for it, once) and a read is given 2 s.
   let remote: [string, string][] = [];
+  let remoteUp = false;
   if (url) {
     if ((i.probe ?? probeCacheServer)(url)) {
+      remoteUp = true;
       remote = [
-        ['SCCACHE_MULTILEVEL_CHAIN', 'disk,webdav'],
-        ['SCCACHE_WEBDAV_ENDPOINT', `${url.replace(/\/+$/, '')}/cache`],
-        ['SCCACHE_WEBDAV_RW_MODE', 'READ_ONLY'],
-        ['SCCACHE_WEBDAV_KEY_PREFIX', COMPILE_CACHE_KEY_PREFIX],
-        ['SCCACHE_WEBDAV_DISABLE_CREATE_DIR', 'true'],
-        ['SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY', 'ignore'],
         ['SCCACHE_SKIP_CACHE_CHECK', 'true'],
         ['SCCACHE_CACHE_READ_TIMEOUT_SECS', COMPILE_CACHE_READ_TIMEOUT_SECS],
       ];
@@ -525,19 +535,30 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   }
   const stamp = i.tmp ? `${fwd(i.tmp)}/server-holder` : undefined;
   const marker = i.tmp ? `${fwd(i.tmp)}/${REMOTE_TRIPPED_FILE}` : undefined;
+  const conf = i.tmp ? `${fwd(i.tmp)}/${SLOT_CONF_FILE}` : undefined;
+  // a conf file needs the folder: with no temp folder (never in a real take) there is no remote level
+  if (!conf) remoteUp = false;
   // the breaker took the remote level from this slot's server, and the remote server answers again: the server it left is local-only
   const tripped = marker !== undefined && readText(marker) !== undefined;
   // `where` leaves a server alone: one mid-compile would lose its compiles to a restart, and a `take` brings the level back. So
   // while the marker stands it prints the local level alone, which the server it finds there has.
-  if (tripped && !i.fresh) remote = [];
-  const rearm = remote.length > 0 && tripped;
+  if (tripped && !i.fresh) remoteUp = false;
+  if (!remoteUp) remote = [];
+  const rearm = remoteUp && tripped;
   const stopHere = () => stopSlotServer({ slot: i.slot, env: i.env, ...(i.sccacheOk ? { sccacheOk: i.sccacheOk } : {}), ...(i.stop ? { stop: i.stop } : {}) });
   // One try with a set of pairs: a take that finds its own holder's server working (its stamp names this holder, in the
   // slot's permanent temp folder, and it answers as this slot's) leaves it be, since a re-take mid-build would kill the compiles
   // in flight; any other server on the port is stopped first, and a fresh one started with the slot's environment.
-  const attempt = (pairs: [string, string][], force: boolean): boolean => {
+  const attempt = (pairs: [string, string][], force: boolean, withRemote: boolean): boolean => {
     const env: Record<string, string> = Object.fromEntries(pairs);
     if (i.tmp) env.TMPDIR = env.TMP = env.TEMP = i.tmp;
+    if (conf) {
+      try {
+        writeConfFile(conf, withRemote && url ? remoteConf(url) : LOCAL_ONLY_CONF);
+      } catch {
+        return false;
+      }
+    }
     if (i.fresh || force) {
       const mine = !force && stamp !== undefined && i.holder !== undefined && readText(stamp) === i.holder;
       if (mine && (i.check ?? ((e: Record<string, string>) => slotServerOk(sccache, e, 2000, i.platform)))(env)) return true;
@@ -553,14 +574,21 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     }
     return true;
   };
-  let pairs = [...local, ...remote];
-  let ok = attempt(pairs, rearm);
-  if (ok && rearm && marker) fs.rmSync(marker, { force: true });
-  if (!ok && remote.length) {
+  const confPair: [string, string][] = conf ? [['SCCACHE_CONF', conf]] : [];
+  let pairs = [...local, ...confPair, ...remote];
+  let ok = attempt(pairs, rearm, remoteUp);
+  if (ok && rearm && marker) {
+    try {
+      fs.rmSync(marker, { force: true });
+    } catch {
+      // the next take brings the level back again: harmless
+    }
+  }
+  if (!ok && remoteUp) {
     // a server that is not this slot's with the remote level (or one that would not start with it): the local level alone, once
-    pairs = local;
+    pairs = [...local, ...confPair];
     i.say(`ffu-slot: the compile cache server ${url} could not be used by this slot's sccache: this build uses the local compile cache only\n`);
-    ok = attempt(pairs, false);
+    ok = attempt(pairs, false, false);
   }
   if (!ok) {
     i.say(`ffu-slot: WARNING: no sccache server could be had on port ${port} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);

@@ -163,9 +163,7 @@ test('w6853: a runner this daemon restarted before the owner rule is still start
     });
     await env.tick(); // gone on two looks
     await env.tick();
-    // (the first state written is the stamp of the temp lines this pass wrote, w7864: the start is what is asked)
-    assert.deepEqual(started.filter((x) => x.startsWith('start')), ['start ffu-beast-2']);
-    assert.equal(started.at(-1), 'state 1');
+    assert.deepEqual(started, ['start ffu-beast-2', 'state 1']);
   } finally {
     fs.rmSync(m.top, { recursive: true, force: true });
   }

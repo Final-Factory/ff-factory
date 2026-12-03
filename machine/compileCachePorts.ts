@@ -34,6 +34,8 @@ const LOCK_WAIT_MS = 3000;
  */
 export const DAEMON_LOCK_WAIT_MS = 500;
 const LOCK_STALE_MS = 15_000;
+/** A lock dated this far ahead of now is not a live process's (the allowance covers a coarse file time). */
+const LOCK_FUTURE_MS = 5_000;
 
 export interface PortRegistry {
   /** The port of `key`: the one it has, else a new one written down; undefined when none can be given. */
@@ -44,8 +46,9 @@ export interface PortRegistry {
  * The registry file: `cache/sccache-ports/ports.json` of the outermost worker root above this instance's, so every instance of the
  * machine (BEAST: F:\ffw, F:\ffw\ben-factory\worker, F:\ffw\math-factory\worker) reads one file, and a lone root has its own. An
  * enclosing root is the parent's or, past an instance's container folder (`ben-factory`), the grandparent's; a folder is a
- * worker root by machine/runnerOwner.ts's isRoot (a root.json or a daemon folder). `FF_SCCACHE_PORTS_FILE` names another place (two
- * instances that are not nested need it, set to one path for both).
+ * worker root by machine/runnerOwner.ts's isRoot (a root.json or a daemon folder). `FF_SCCACHE_PORTS_FILE` names another file, but only
+ * one inside a worker root (this instance's or the outermost): anything else is refused (undefined: no port is given), since a
+ * daemon locks and renames files there and the variable is read from an environment a worker may share.
  *
  * In a folder of its own, a locked one (machine/sharedLockPaths.ts SHARED_LOCK_CACHE_DIRS): a fenced worker may write the files of
  * `cache` itself (the Seatbelt profile denies a literal for `cache` and what is under the locked folders only) and would write a
@@ -55,17 +58,25 @@ export interface PortRegistry {
  */
 export function portRegistryFile(workerRoot: string | undefined, d: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; isRoot?: (dir: string) => boolean } = {}): string | undefined {
   const env = d.env ?? process.env;
-  if (env.FF_SCCACHE_PORTS_FILE) return env.FF_SCCACHE_PORTS_FILE;
   if (!workerRoot) return undefined;
   const p = (d.platform ?? process.platform) === 'win32' ? path.win32 : path.posix;
   const isRoot = d.isRoot ?? isWorkerRoot;
-  let top = p.resolve(workerRoot);
+  const own = p.resolve(workerRoot);
+  let top = own;
   for (;;) {
     const up = p.dirname(top);
     const up2 = p.dirname(up);
     const outer = up !== top && isRoot(up) ? up : up2 !== up && isRoot(up2) ? up2 : undefined;
     if (!outer) break;
     top = outer;
+  }
+  if (env.FF_SCCACHE_PORTS_FILE) {
+    const file = p.resolve(own, env.FF_SCCACHE_PORTS_FILE);
+    const inside = (root: string) => {
+      const rel = p.relative(root, file);
+      return rel !== '' && !rel.startsWith('..') && !p.isAbsolute(rel);
+    };
+    return inside(own) || inside(top) ? file : undefined;
   }
   return p.join(top, 'cache', 'sccache-ports', 'ports.json');
 }
@@ -140,15 +151,17 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
    */
   const takeOverStale = () => {
     const staleMs = d.lockStaleMs ?? LOCK_STALE_MS;
+    // older than staleMs is a dead process's; so is one dated ahead of the clock (a lock that is never old would hold the registry for good)
+    const stale = (mtimeMs: number) => now() - mtimeMs > staleMs || mtimeMs - now() > LOCK_FUTURE_MS;
     const dead = `${lock}.stale-${process.pid}-${now()}`;
     try {
-      if (now() - fs.statSync(lock).mtimeMs <= staleMs) return;
+      if (!stale(fs.statSync(lock).mtimeMs)) return;
       fs.renameSync(lock, dead);
     } catch {
       return; // gone already: the next try makes it
     }
     try {
-      if (now() - fs.statSync(dead).mtimeMs <= staleMs) fs.linkSync(dead, lock); // fails with EEXIST when one was made since
+      if (!stale(fs.statSync(dead).mtimeMs)) fs.linkSync(dead, lock); // fails with EEXIST when one was made since
     } catch {
       // not put back: that one's maker finds its lock gone and the next look at the file is under its own lock again
     }

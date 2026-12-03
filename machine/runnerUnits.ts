@@ -48,9 +48,6 @@ const flat = (p: string) => p.replace(/\/+$/, '');
 /** The second drop-in (d): the runner's temp folder inside the worker root, and no .NET diagnostic pipes. */
 export const TMPDIR_DROPIN_NAME = 'ff-runner-tmpdir.conf';
 
-/** The third drop-in (w7864): the compile cache's FF_* names (machine/compileCache.ts compileCacheEnv), for the rust-cache action. */
-export const COMPILE_CACHE_DROPIN_NAME = 'ff-runner-compilecache.conf';
-
 /** systemd's double-quoted form of one word (a path with a space stays one word). */
 const sdQuote = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 
@@ -62,16 +59,6 @@ export function tmpdirDropin(tmp: string): string {
     `Environment=${sdQuote(`TMPDIR=${tmp}`)}`,
     'Environment=DOTNET_EnableDiagnostics=0',
     `ExecStartPre=-/bin/mkdir -p ${sdQuote(tmp)}`,
-    '',
-  ].join('\n');
-}
-
-/** The compile cache drop-in's text; an empty value (the cache off, no server) is written empty, which unsets what an older one set. */
-export function compileCacheDropin(pairs: readonly (readonly [string, string])[]): string {
-  return [
-    '# Written by FF Factory (w7864): where the compile cache is, for the ci-actions rust-cache action (docs/ffu-sandboxes.md).',
-    '[Service]',
-    ...pairs.map(([k, v]) => `Environment=${sdQuote(`${k}=${v}`)}`),
     '',
   ].join('\n');
 }
@@ -201,10 +188,6 @@ export interface RunnerUnitsDeps {
   startedTmpdir?(pid: number): string | null | undefined;
   /** w7013: DOTNET_EnableDiagnostics as the process started (/proc/<pid>/environ; null unset); undefined when unreadable. */
   startedDiag?(pid: number): string | null | undefined;
-  /** w7864: the compile cache's FF_* pairs for the runner at `root` (compileCacheEnv, withRunnerPort); none (or no dep): no drop-in, nothing restarted. */
-  compileEnv?(root: string): [string, string][];
-  /** w7864: a listener's environment value as it started (/proc/<pid>/environ); null unset; undefined when unreadable. */
-  startedEnv?(pid: number, key: string): string | null | undefined;
   /** w7013: an operations runner (machine/benchRunners.ts isOpsRunner, w3424): never healed. */
   opsRunner?(root: string): boolean;
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts), read at every look; unset: "warn". */
@@ -433,93 +416,13 @@ export class RunnerUnits {
     return true;
   }
 
-  /**
-   * w7864: restarts an idle listener (the caller's look) whose environment, as it started, lacks the compile cache pairs its
-   * drop-in now holds, so the rust-cache action finds them. A heal in w7013's sense: never an operations runner, never under a
-   * load-gate hold or while a daemon-reload is owed (it would come back without them), never twice for one value seen, under
-   * HEALS_PER_DAY, only under daemon.json runnerEnvHeal "enforce" ("warn" says it would, once), and only when a fresh look
-   * still finds it idle. A listener whose environment cannot be read is left alone.
-   */
-  private async compileRestart(u: RunnerUnit, pid: number, want: [string, string][]): Promise<boolean> {
-    if (!this.d.startedEnv || this.reloadOwed) return false;
-    const diff: string[] = [];
-    for (const [k, v] of want) {
-      const had = this.d.startedEnv(pid, k);
-      if (had === undefined) return false;
-      if ((had ?? '') !== v) diff.push(`${k}=${had ?? '(unset)'}`);
-    }
-    if (!diff.length) return false;
-    const seen = diff.join(', ');
-    const said = (k: string, text: string) => {
-      if (!this.said.has(k)) this.d.log(`runner units: ${u.unit} (${u.root}): ${text} (w7864)`);
-      this.said.add(k);
-    };
-    if (this.d.opsRunner?.(u.root)) {
-      said(`${u.unit}/cc-ops`, 'an operations runner: not restarted, it takes its compile cache environment at its next start');
-      return false;
-    }
-    if (this.d.held?.()) {
-      said(`${u.unit}/cc-held`, "a load-gate hold has this machine's runners: not restarted for its compile cache environment while it lasts");
-      return false;
-    }
-    const key = healKey(want, seen);
-    const v = healVerdict(this.tmpRestarted.get(u.unit), key, this.d.now());
-    if (v === 'again') {
-      said(`${u.unit}/cc-again/${key}`, `listener pid ${pid} still started with ${seen} after its restart for it: left running; check \`systemctl --user show -p Environment ${u.unit}\` for an override`);
-      return false;
-    }
-    if (v === 'capped') {
-      said(`${u.unit}/cc-capped/${key}`, `listener pid ${pid} started with ${seen}, but it was restarted ${HEALS_PER_DAY} times in 24 h for its environment: left running`);
-      return false;
-    }
-    const mode = this.d.healMode?.() ?? 'warn';
-    if (mode === 'off') return false;
-    if (mode === 'warn') {
-      said(`${u.unit}/cc-warn/${key}`, `idle listener pid ${pid} started with ${seen}, not its compile cache environment: would restart it once (${HEAL_WARN_TAIL})`);
-      return false;
-    }
-    const fresh = await this.d.census();
-    const r = flat(u.root);
-    const l = fresh.listeners.find((x) => x.pid === pid);
-    if (!l || l.busy || fresh.workers.some((w) => flat(w.root) === r) || this.d.paused().has(pid) || busySince(this.d.diag(u.root)) !== undefined) return false;
-    this.tmpRestarted.set(u.unit, addMark(this.tmpRestarted.get(u.unit), key, this.d.now()));
-    this.saveHeals(); // before the restart: a daemon that dies in it does not restart it again for this value
-    this.last.set(u.unit, this.d.now());
-    try {
-      await this.d.systemctl(['restart', u.unit]);
-      this.d.log(`runner units: ${u.unit} (${u.root}): idle listener pid ${pid} started with ${seen}: restarted once for its compile cache environment (w7864)`);
-    } catch (e) {
-      this.d.log(`runner units: ${u.unit} (${u.root}): restarting idle listener pid ${pid} for its compile cache environment failed: ${(e as Error).message} (w7864)`);
-    }
-    return true;
-  }
-
   private async step() {
     const units = this.d.units();
     if (!units.length) return;
     // (c) the drop-in, then one daemon-reload for all of them
     let wrote = 0;
     const tmp = new Map<string, string>();
-    const ccWritten = new Set<string>();
-    const ccOf = new Map<string, [string, string][]>();
     for (const u of units) {
-      const cc = this.d.compileEnv?.(u.root) ?? [];
-      const ccText = cc.length ? compileCacheDropin(cc) : undefined;
-      ccOf.set(u.unit, cc);
-      // w7864: the compile cache's drop-in; a failure is said once and changes nothing else
-      if (ccText !== undefined) {
-        try {
-          if (this.d.readDropin(u.unit, COMPILE_CACHE_DROPIN_NAME) !== ccText) {
-            this.d.writeDropin(u.unit, ccText, COMPILE_CACHE_DROPIN_NAME);
-            wrote++;
-            this.d.log(`runner units: ${u.unit} (${u.root}): wrote ${COMPILE_CACHE_DROPIN_NAME} (the compile cache, w7864)`);
-          }
-          ccWritten.add(u.unit);
-        } catch (e) {
-          if (!this.said.has(`${u.unit}/cc`)) this.d.log(`runner units: ${u.unit}: could not write ${COMPILE_CACHE_DROPIN_NAME}: ${(e as Error).message}`);
-          this.said.add(`${u.unit}/cc`);
-        }
-      }
       // (d) the temp folder drop-in; a failure here is said once and changes nothing else
       let t: string | undefined;
       if (this.d.tempDir) {
@@ -612,8 +515,6 @@ export class RunnerUnits {
           }
         }
       }
-      // w7864: an idle listener started before its compile cache environment (or with another): healed once per value seen
-      if (idle && since === undefined && ccWritten.has(u.unit) && (await this.compileRestart(u, l.pid, ccOf.get(u.unit) ?? []))) continue;
       // w7320: an idle listener started before its .env named the ci-park hook (the w7315 install): restarted once for it
       if (idle && since === undefined && (await this.hookRestart(u, l.pid))) continue;
       if (!idle || since === undefined) {

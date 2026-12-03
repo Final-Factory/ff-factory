@@ -364,8 +364,7 @@ test('RunnerEnv: a fresh census just before the restart wins over the pass censu
   h.deps.census = async () => (++n === 2 ? { listeners: [{ pid: 7, root: 'V:/ffw/ffu-runners/ffu-x-1', busy: true }], workers: [], leftovers: [] } : census());
   await h.env.tick();
   assert.deepEqual(h.did, ['configure']);
-  assert.deepEqual(h.state()?.restarting ?? [], [], 'no restart recorded for a runner not restarted');
-  assert.deepEqual(h.state()?.done ?? {}, {}, 'and none done');
+  assert.equal(h.state(), undefined, 'nothing recorded for a runner not restarted');
 });
 
 test('RunnerEnv: a runner gone after its restart is started again after two looks, at most every 10 minutes, never while held', async () => {

@@ -1120,10 +1120,11 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    cache folder `<root>/cache/sccache` (w7864, `server/agentSccache.ts`, pins in `server/sccachePin.ts`). Placed as step 8a places the
    uv and gh (a stage of this run's own, the pinned SHA-256, run once from the stage, a whole-folder stamp, a Windows label check,
    Medium: `sccache-0.20.1` is in `MEDIUM_TOOLS` and `SHARED_LOCK_TOOLS`), but on Mac and Linux too (musl builds on Linux). A failure prints
-   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. The daemon writes `FF_SCCACHE`,
-   `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT` where the CI runners read their
-   environment once the stamp checks; a listener that is running has them from its next start (under the default `runnerEnvHeal`
-   `warn` no runner is restarted for them, `enforce` restarts an idle one once), and `ffu-slot take` starts a slot's sccache
+   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. Once the stamp checks the daemon writes
+   `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
+   `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
+   default `_work`), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
+   touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
    server and adds its lines, read-only. `cache/sccache` is locked like the seeds: only the CI runners write it. daemon.json
    `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'

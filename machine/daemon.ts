@@ -158,6 +158,7 @@ import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, r
 import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
+import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
@@ -957,6 +958,8 @@ export class Daemon {
   private compileCargoEnv: () => Record<string, string> = () => ({});
   /** w7864: watches the cache server for the slots' servers that have the remote level (machine/compileCacheBreaker.ts); none in a test daemon. */
   private compileBreaker?: CacheBreaker;
+  /** w7864: each CI runner's `<work folder>/.ff-compile-cache.env`, which ci-actions' rust-cache.sh reads at a job's start (machine/runnerCacheFile.ts); nothing restarts for it. */
+  private runnerCache?: RunnerCacheFiles;
   /** w7864: the machine-wide registry of the compile cache's sccache server ports (machine/compileCachePorts.ts); a daemon of a test has none. */
   private compilePorts: PortRegistry = { port: () => undefined };
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
@@ -1605,6 +1608,7 @@ export class Daemon {
     this.compileCargoEnv = compileCacheCargoEnvSource(cfg, real);
     const portsFile = real ? portRegistryFile(cfg.root) : undefined;
     if (portsFile) this.compilePorts = portRegistry(portsFile, { lockWaitMs: DAEMON_LOCK_WAIT_MS });
+    else if (real && process.env.FF_SCCACHE_PORTS_FILE) log(`compile cache: FF_SCCACHE_PORTS_FILE=${process.env.FF_SCCACHE_PORTS_FILE} is not inside the worker root: refused, so no compile cache port is given (w7864)`);
     const compilePorts = this.compilePorts;
     if (real && cfg.root) {
       const root = cfg.root;
@@ -1641,8 +1645,6 @@ export class Daemon {
       },
       startedTmpdir: (pid) => procEnvValue(pid, 'TMPDIR'),
       startedDiag: (pid) => procEnvValue(pid, 'DOTNET_EnableDiagnostics'),
-      compileEnv: (root) => (real && process.platform === 'linux' ? withRunnerPort(compileEnv(), root, compilePorts, 'linux') : []),
-      startedEnv: (pid, key) => procEnvValue(pid, key),
       opsRunner: (root) => real && isOpsRunner(root),
       healMode: () => runnerEnvHealMode(cfg),
       held: () => !!this.loadGate.state().hold,
@@ -1688,7 +1690,6 @@ export class Daemon {
           return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
         opsRunner: (root) => isOpsRunner(root),
-        extraEnv: (r) => withRunnerPort(compileEnv(), r.root, compilePorts, envPlatform),
         owns: (root) => owners.mine(root, 'runner env'),
         healMode: () => runnerEnvHealMode(cfg),
         // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
@@ -1714,6 +1715,14 @@ export class Daemon {
       if (!real || process.platform !== 'linux') return [];
       return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
     };
+    if (real && cfg.root) {
+      this.runnerCache = new RunnerCacheFiles({
+        platform: process.platform,
+        runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
+        env: (root) => withRunnerPort(compileEnv(), root, compilePorts, process.platform),
+        log,
+      });
+    }
     this.runnerPlace = new RunnerPlace({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
@@ -1897,7 +1906,7 @@ export class Daemon {
         return hookInstallMode(real, file ? file.ciHookInstall : cfg.configFile ? 'warn' : cfg.ciHookInstall);
       },
       platform: process.platform,
-      envChanged: (root) => this.runnerEnv?.recheck(root),
+      envChanged: () => this.runnerEnv?.recheck(),
       python: () => {
         const dir = this.agentPythonDir();
         const exe = dir ? path.join(dir, 'python.exe') : undefined;
@@ -3022,6 +3031,7 @@ export class Daemon {
       log(`github apps: could not write the gh shim: ${(e as Error).message}`);
     }
     this.timers.push(setInterval(loopLabel('timer slotTick', () => void this.slotTick()), 5_000));
+    if (this.runnerCache) this.timers.push(setInterval(loopLabel('timer runnerCache.tick', () => void this.runnerCache?.tick()), 60_000));
     if (this.compileBreaker) this.timers.push(setInterval(loopLabel('timer compileBreaker.tick', () => void this.compileBreaker?.tick()), BREAKER_EVERY_MS));
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
     this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
