@@ -1234,8 +1234,11 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 
 **One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
 
-- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`; the
-  name `agent-work` itself is no slot
+- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`. A
+  name that is no sandbox id (`SLOT_WRITE_ID`, the portal's own rule: lower case, digits and `-`; so `..`, `a/b`, an
+  empty name or `SLOT1`) and the name `agent-work` itself are no slot and get an empty set, not one entry of it (review
+  w7708 of #1844). Upper case is refused, not folded, since on a Mac's case-insensitive disk it would name another
+  slot's folder
 - its editor's temp, `tmp/editor-<slot>`
 - its cache clones, `cache/slots/<slot>` (w5615)
 - its game data, `gamedata/sandboxes/<slot>`
