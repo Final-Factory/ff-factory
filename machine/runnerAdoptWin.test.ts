@@ -98,10 +98,13 @@ test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of t
   console.log(`no-replace over a task: exit ${kept.code}: ${`${kept.stdout} ${kept.stderr}`.replace(/\s+/g, ' ').slice(0, 600)}`);
   assert.notEqual(kept.code, 0, kept.stdout);
   assert.match(`${kept.stdout}\n${kept.stderr}`, new RegExp(`schtasks /create ${name} failed \\(\\d+\\), so nothing of the task was changed`));
-  // what the daemon's answer carries of it: runScript's out is stdout, a newline, stderr (review of #1890)
+  // what the daemon's answer carries of it: runScript's out is stdout, a newline, stderr (reviews of #1890); the message
+  // as PowerShell wrapped it, so compared with its line breaks as spaces
+  console.log(`no-replace stderr as printed: ${JSON.stringify(kept.stderr)}`);
   const tail = installerTail(`${kept.stdout}\n${kept.stderr}`);
   console.log(`no-replace answer tail: ${tail}`);
-  assert.match(tail, new RegExp(`schtasks /create ${name} failed \\(\\d+\\), so nothing of the task was changed`));
+  assert.doesNotMatch(tail, /CategoryInfo|FullyQualifiedErrorId|char:\d/);
+  assert.match(tail.replace(/ \| /g, ' ').replace(/\s+/g, ' '), new RegExp(`schtasks /create ${name} failed \\(1\\), so nothing of the task was changed \\(FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already\\): .*Invalid input`));
   assert.doesNotMatch(kept.stdout, /^OK: /m);
   assert.match(await xml(), /person-made/, 'the person\'s task is kept');
   assert.equal(namesFolder(await xml(), dir), false);

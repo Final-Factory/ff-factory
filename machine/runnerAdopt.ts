@@ -518,17 +518,22 @@ export interface RunnerAdoptDeps {
 }
 
 /**
- * The installer's last lines for an answer (w7772, review of #1890): Windows PowerShell 5.1 prints an uncaught throw as its
- * message, then "At <script>:<line> char:<n>", "+ <code>", "+ ~~~" and the "+ CategoryInfo" and "+ FullyQualifiedErrorId"
- * lines, so the last four lines of the output were only that position; those lines are dropped first, so the message is
- * what the answer carries.
+ * The installer's last words for an answer (w7772, reviews of #1890): Windows PowerShell 5.1 prints an uncaught throw as
+ * its message, then a position record from "At <script>:<line> char:<n>" to a blank line ("+ <code>", "+ ~~~",
+ * "+ CategoryInfo", "+ FullyQualifiedErrorId" and its continuation lines), all wrapped at the host's width (120 on
+ * GitHub's runner; measured, Windows tests run 47033630596). Each position record is dropped whole, whatever the width, and
+ * the answer keeps the last 600 characters of what is left, so the message is what it carries.
  */
 export function installerTail(out: string): string {
-  const lines = out
-    .trim()
-    .split(/\r?\n/)
-    .filter((l) => l.trim() && !/^At .*:\d+ char:\d+$/.test(l.trim()) && !/^\s*\+ /.test(l));
-  return lines.slice(-4).join(' | ').slice(0, 600);
+  const keep: string[] = [];
+  let record = false;
+  for (const l of out.split(/\r?\n/)) {
+    if (/^At .*:\d+ char:\d+$/.test(l.trim())) record = true;
+    else if (record) record = l.trim() !== '';
+    else if (l.trim()) keep.push(l.trim());
+  }
+  const s = keep.join(' | ');
+  return s.length > 600 ? `...${s.slice(-597)}` : s;
 }
 
 /**
@@ -819,12 +824,12 @@ export class RunnerAdopt {
         // that is not this install's (made by hand meanwhile) is never deleted: only one whose action names the target.
         try {
           const t = taskListed((await d.task('list', name)).out, name);
-          if (!t.listed) left.push(`perhaps a task ${name} (the tasks could not be listed)`);
+          if (!t.listed) left.push(`perhaps a task ${name} (the tasks could not be listed: delete it only if its action names ${target}, since it may be a person's)`);
           else if (t.there) {
             const xml = await d.task('xml', name);
-            if (xml.code !== 0) left.push(`perhaps its task ${name} (its action could not be read, schtasks exit ${xml.code}, so it was not deleted: check whose it is first)`);
+            if (xml.code !== 0) left.push(`a task ${name} whose action could not be read (schtasks exit ${xml.code}), so it was not deleted: delete it only if its action names ${target}, since it may be a person's`);
             else if (!namesFolder(xml.out, target))
-              kept = `; a task ${name} that does not name ${target} was kept (not this install's, so not deleted: it is whoever made it's, and a new ask is refused while it is there)`;
+              kept = `; a task ${name} that does not name ${target} was kept (not this install's, so not deleted: leave it to whoever made it; a new ask is refused while it is there)`;
             else {
               const del = await d.task('delete', name);
               if (del.code !== 0 && taskListed((await d.task('list', name)).out, name).there !== false) left.push(`its task ${name} (schtasks /delete exit ${del.code})`);
@@ -832,7 +837,7 @@ export class RunnerAdopt {
             }
           }
         } catch (e) {
-          left.push(`perhaps its task ${name} (${(e as Error).message.slice(0, 200)})`);
+          left.push(`perhaps a task ${name} (${(e as Error).message.slice(0, 200)}: delete it only if its action names ${target}, since it may be a person's)`);
         }
       }
       try {
@@ -878,7 +883,7 @@ export class RunnerAdopt {
           result: {
             ok: false,
             state: 'failed',
-            text: `the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}; it may still be running, so ${target}, its stage ${stage} and any task ${name} were kept: end it and remove them by hand before asking again; the registration stays in ${source}`,
+            text: `the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}; it may still be running, so ${target}, its stage ${stage} and any task ${name} were kept: end it and remove the folder and the stage by hand, and the task only if its action names ${target} (it may be a person's), before asking again; the registration stays in ${source}`,
           },
         };
       if (ran.timedOut) return { result: await undo(`the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}`) };

@@ -848,7 +848,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     it (Y/N)?" prompt. Over a task of that name, schtasks says "Invalid input" and exits 1, and the installer stops with
     `schtasks /create <name> failed (1), so nothing of the task was changed` before anything of the task is set (measured
     on GitHub's Windows runner, `runnerAdoptWin.test.ts`). With a stdin nothing writes to (an open pipe), schtasks waited on that prompt until killed at 30 s;
-    hence the `N`. The answer carries the installer's message, not PowerShell's position lines (`installerTail`). An exit 0 is checked against the task's action, which must be this install's;
+    hence the `N`. The answer carries the installer's message without PowerShell's position record ("At ... char:" to the blank line
+    after it, at any wrap width: `installerTail`; checked on GitHub's Windows runner). An exit 0 is checked against the task's action, which must be this install's;
   - `FFU_RUNNER_TASK_PRIORITY` from the profile;
   - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
 
@@ -923,8 +924,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - Only when taskkill answered 0 and the run then answered does the clean-up above remove the folder (and a task that
     names it).
   - Otherwise (no pid found, taskkill failed, or no answer after the abort) something of the install may still run and
-    write, so the folder and any task are kept, and the answer says so: end it and remove them by hand before asking
-    again.
+    write, so the folder and any task are kept, and the answer says so: end it and remove the folder by hand, and the
+    task only if its action names the folder (it may be a person's, w7772), before asking again.
   - An installer that ends by itself while its pid is looked up is answered as it is, and nothing is killed.
 - **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
   hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
@@ -954,7 +955,7 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   where; one swapped in after the open changes nothing, since the file deleted is the file checked. If the helper
   cannot be built, nothing is deleted and the answer says so.
   - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
-    so it can be asked again. It deletes a task only if one of that name is listed now and its action
+    so it can be asked again (once a kept task of that name is gone: below). It deletes a task only if one of that name is listed now and its action
     (`schtasks /query /tn <name> /xml`) names the new folder: the installer makes the task late, so a failed one often
     made none, and a task made by hand meanwhile is not this install's: that one is named as kept ("was kept (not this
     install's ...)"), never as something to remove. A step of that clean-up that fails, or a task whose action could not
