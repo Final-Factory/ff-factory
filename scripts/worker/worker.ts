@@ -2510,6 +2510,8 @@ export interface UpdateFlags {
   runnerPlace?: 'warn' | 'move' | 'off';
   /** w5557, w7745: daemon.json workerIntegrityLockGameData, Windows only (accepted and written on every OS, read on Windows): keeps the owner's own Final Factory game-data folder Medium under the fence. Its own flag so machineStandardKeep can remember a lowering. */
   workerIntegrityLockGameData?: boolean;
+  /** w5703, w7745: Windows only (accepted and written on every OS, read on Windows): daemon.json workerTranscriptLabels: on labels projects Medium so a Low worker cannot plant a file there; lothsahn's heal (2026-12-03) turns it on, off is the way back. Its own flag so machineStandardKeep can remember a lowering. */
+  workerTranscriptLabels?: boolean;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2834,6 +2836,18 @@ export function applyWorkerIntegrityLockGameData(config: Record<string, unknown>
   return setting === undefined ? config : { ...config, workerIntegrityLockGameData: setting };
 }
 
+/** `--transcript-labels on|off` (w5703, w7745): on is true, off is false in daemon.json; anything else is refused. Exported for tests. */
+export function transcriptLabelsFlag(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'on' && v !== 'off') throw new Error(`--transcript-labels is on or off, not "${v}"`);
+  return v === 'on';
+}
+
+/** daemon.json with workerTranscriptLabels set (false is written too, the way back); written on every platform, read on Windows. Exported for tests. */
+export function applyWorkerTranscriptLabels(config: Record<string, unknown>, setting: boolean | undefined): Record<string, unknown> {
+  return setting === undefined ? config : { ...config, workerTranscriptLabels: setting };
+}
+
 /** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
 export function healExplicit(f: object): string[] {
   return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
@@ -2961,7 +2975,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyFfuSlotLease(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3407,6 +3421,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.workerSsh) say(`worker ssh: ${f.workerSsh}`);
   if (f.runnerPlace) say(`runner place: ${f.runnerPlace}`);
   if (f.workerIntegrityLockGameData !== undefined) say(`worker integrity lock game data: ${f.workerIntegrityLockGameData ? 'on' : 'off'} (Windows only)`);
+  if (f.workerTranscriptLabels !== undefined) say(`worker transcript labels: ${f.workerTranscriptLabels ? 'on' : 'off'} (Windows only)`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.workerIsolation) say(`worker isolation: ${f.workerIsolation}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
@@ -4869,6 +4884,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--integrity-lock-game-data on|off] (w5557, Windows only; accepted and written on every OS, in effect on Windows: on keeps the owner's own
              Final Factory game-data folder Medium under the worker fence, so a Low worker cannot write there; off, the default, the way back;
              daemon.json workerIntegrityLockGameData; default: as daemon.json has it, off if it has none)
+            [--transcript-labels on|off] (w5703, w7745, Windows only; accepted and written on every OS, in effect on Windows: on labels projects Medium
+             so a Low worker cannot plant a file there; off, the way back; daemon.json workerTranscriptLabels; default: as daemon.json has it, off if it has none)
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
@@ -5063,6 +5080,7 @@ export async function main(argv = process.argv.slice(2)) {
     const workerSsh = flags.has('worker-ssh') ? workerSshFlag('') : workerSshFlag(opts['worker-ssh']);
     const runnerPlace = flags.has('runner-place') ? runnerPlaceFlag('') : runnerPlaceFlag(opts['runner-place']);
     const workerIntegrityLockGameData = flags.has('integrity-lock-game-data') ? integrityLockGameDataFlag('') : integrityLockGameDataFlag(opts['integrity-lock-game-data']);
+    const workerTranscriptLabels = flags.has('transcript-labels') ? transcriptLabelsFlag('') : transcriptLabelsFlag(opts['transcript-labels']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const workerIsolation = flags.has('worker-isolation') ? workerIsolationFlag('') : workerIsolationFlag(opts['worker-isolation']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
@@ -5104,6 +5122,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(workerSsh ? { workerSsh } : {}),
       ...(runnerPlace ? { runnerPlace } : {}),
       ...(workerIntegrityLockGameData !== undefined ? { workerIntegrityLockGameData } : {}),
+      ...(workerTranscriptLabels !== undefined ? { workerTranscriptLabels } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(workerIsolation ? { workerIsolation } : {}),
       ...(readLog ? { readLog } : {}),

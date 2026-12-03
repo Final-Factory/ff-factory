@@ -7,3 +7,4 @@
 - A fresh install reads the way back only from a trusted machine config file, and a reinstall's own `--machine-config enforce` over a warn daemon.json empties a stale portal section too (w7800 review).
 - A fresh install reads the way back from exactly the machine config files its rebuild acts on, so under the default writers warn a recorded warn is kept (w7826 review).
 - Under writers enforce a fresh install repairs the machine config file's writers before it reads the way back, as its rebuild does, so a repairable file that records warn keeps the install on warn (w7841 review).
+- The heal also raises hostRestage to on everywhere, Windows transcript labels to on, and Windows below-normal editor priority (through the machine config file's portal section), lothsahn's go of 2026-12-03; `--transcript-labels off` / `transcript_labels off` is the new way back for the labels.

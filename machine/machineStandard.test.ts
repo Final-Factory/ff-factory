@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { baselineDrift, FEATURE_KEYS, featureFlags } from '../shared/machineBaseline.ts';
-import { FLAG_DEFAULTS, HEAL, OS_KEYS, PORTAL_HEAL, ROLE_KEYS, STANDARD, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, standardGaps, standardLine, standardOf } from '../shared/machineStandard.ts';
+import { FLAG_DEFAULTS, HEAL, OS_KEYS, PORTAL_HEAL, ROLE_KEYS, STANDARD, healKeep, healPortalToStandard, healToStandard, withKeep, healTurnsConfigOn, machineStandardMode, standardGaps, standardLine, standardOf } from '../shared/machineStandard.ts';
 import { convergeDaemonConfig } from '../shared/machineConfig.ts';
 import { healExplicit, healLines, machineStandardFlag } from '../scripts/worker/worker.ts';
 
@@ -149,4 +149,12 @@ test('w7745 (lothsahn, 2026-12-03): the heal raises below-normal editor priority
   assert.deepEqual(healPortalToStandard('win32', theirs, { heal: true }).raised, []);
   assert.equal(healPortalToStandard('darwin', {}, { heal: true }).raised.length, 0, 'a Windows setting');
   assert.equal(healPortalToStandard('win32', {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
+});
+
+test('w7745: --transcript-labels off keeps the labels off against the heal, as every healed switch\'s own flag does', () => {
+  assert.deepEqual(healKeep({}, { workerTranscriptLabels: false }), ['workerTranscriptLabels']);
+  const d = withKeep({ workerTranscriptLabels: false }, ['workerTranscriptLabels']);
+  assert.equal(healToStandard('win32', d, { heal: true, worktrees: 0 }).daemon.workerTranscriptLabels, false);
+  assert.deepEqual(healKeep(d, { workerTranscriptLabels: true }), [], '--transcript-labels on gives it back to the heal');
+  assert.deepEqual(healExplicit({ workerTranscriptLabels: false, hostRestage: 'warn' }).sort(), ['hostRestage', 'workerTranscriptLabels']);
 });
