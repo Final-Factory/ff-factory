@@ -976,7 +976,7 @@ export class AgentSession implements SessionHandle {
       // w5885: and is told to wait for an ffu slot when it builds ffu without one (server/ffuSlotBuildHook.ts, warn-only).
       const env = options.env as Record<string, string | undefined> | undefined;
       const root = env?.FF_WORKER_ROOT;
-      const slotNote = root ? [ffuSlotBuildHook({ root, session: env?.FF_SESSION_ID || this.info.id })] : [];
+      const slotNote = root ? [ffuSlotBuildHook({ root, session: env?.FF_SESSION_ID || this.info.id, env })] : [];
       // w6008: and is told when its shell wrote into /tmp or another system temp folder outside ffw (server/tmpWriteFence.ts, warn-only).
       const tmpNote = tmpWriteHook({ root, temp: this.tempDir, sandbox: this.cwd, env, session: env?.FF_SESSION_ID || this.info.id });
       options.hooks = { ...options.hooks, PostToolUse: [...(options.hooks?.PostToolUse ?? []), { hooks: [watch, capNotesHook(), ...slotNote, tmpNote] }] };

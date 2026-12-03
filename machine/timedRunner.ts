@@ -27,7 +27,7 @@ import { benchQueueDir, queueTickets, type TicketState } from './benchQueue.ts';
 import { sendChunks } from './review.ts';
 import { PLAYER_EXE } from './timedRunPack.ts';
 import { systemTempEnv } from './daemonTemp.ts';
-import { exeReadsGameDataDir, playerHomeEnv, preparePlayerHome, savesDirsFor } from './gameData.ts';
+import { exeReadsGameDataDir, playerHomeEnv, playerTempEnv, preparePlayerHome, preparePlayerTemp, savesDirsFor } from './gameData.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { fencedPlayer, playerFenceFor, playerWritable, type PlayerFence } from './playerFence.ts';
 
@@ -178,6 +178,18 @@ export { TURN_PLAN_MS };
  * 974429a3's leftover while it waited for ticket t00007358).
  */
 export const timedRunEnv = (base: NodeJS.ProcessEnv, session: string, run: string): NodeJS.ProcessEnv => ({ ...base, FF_SESSION_ID: session, FF_TIMED_RUN: run });
+
+/**
+ * A timed leg's player environment: the run's, the system temp folder it had before the daemon moved its own (w6000: a Low
+ * player on Windows and the write fence on Linux and macOS close the daemon-only <root>/tmp-daemon), its player home
+ * (w5344) and, on Windows, TEMP and TMP inside FF_PLAYER_HOME (w7894: the Low player cannot write the user's own temp).
+ */
+export const timedPlayerEnv = (base: NodeJS.ProcessEnv, session: string, run: string, home: Record<string, string>, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv => ({
+  ...timedRunEnv(base, session, run),
+  ...systemTempEnv(base),
+  ...home,
+  ...playerTempEnv(base, platform),
+});
 
 export function spawnOwner(): { pid: number; end: () => void } {
   const parent = process.pid;
@@ -1104,9 +1116,9 @@ export class TimedRunner {
     // w5344: and a home of its own under FF_PLAYER_HOME, so Unity's own PlayerPrefs stay inside the install (Linux, macOS)
     const home = playerHomeEnv(process.env, exeReadsGameDataDir(exe));
     preparePlayerHome(home);
-    // w6000: the system temp folder it had before, not the daemon's own <root>/tmp-daemon, which its fence closes (a Low
-    // player on Windows, the write fence on Linux and macOS).
-    const env = { ...timedRunEnv(process.env, o.session, o.id), ...systemTempEnv(process.env), ...home };
+    // w6000, w7894: the system temp folder (Linux, macOS) or one in its player home (Windows), not the daemon's own
+    preparePlayerTemp(playerTempEnv(process.env));
+    const env = timedPlayerEnv(process.env, o.session, o.id, home);
     this.checkStop(o.id);
     // w5564: on Linux and macOS the player, a file in a folder workers write, runs inside a write fence of its own
     const fence = this.d.playerFence ? this.d.playerFence() : this.d.spawnPlayer ? ({ kind: 'none' } as const) : this.ownFence();

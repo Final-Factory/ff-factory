@@ -272,10 +272,48 @@ The `ffu-slot` shim (`machine/ffuSlots.ts`) is written by the machine daemon int
 `ff-pr`, which is first on every worker's PATH. Its default is 4 slots per machine (`FFU_SLOTS_DEFAULT_MAX`, a guess),
 so 4 × the 16 GB cap is 64 GB at most.
 
-**A cargo build outside a slot is noted** (w5885, warn-only, `server/ffuSlotBuildHook.ts`): when a worker that holds no slot
-runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench` or `nextest` outside `ffu-sandboxes`, its next step carries a
-note to take a slot or wait for one, at most once per 30 min. A machine with no `ffu-sandboxes` folder is left alone. A
-refusal would come in a later, separate change, by lothsahn's lockout rule (warn first).
+**A cargo build of ffu outside a slot is refused** (w5920, the enforce step after w5885's warn stage; `server/ffuSlotBuildGuard.ts`
+in the PreToolUse guard). A worker that holds no slot and runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench` or
+`nextest` on ffu outside `ffu-sandboxes` is refused, and told to run `ffu-slot take --wait 9 --branch <b>` or set a wake_me
+check-in and take again, whatever its target: the w4258 guard's old fallback, "a worker with no slot still builds in its
+temp folder", is gone. That guard no longer judges a worker with no slot at all, so a temp target for another Rust project
+(`CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo build` in a probe crate) passes: whether a build is ffu is decided once, from
+the crate's Cargo.toml, not from letters in a path (review w7889). `cargo -C <dir> build` is read in that folder.
+
+What counts as such a build: `cargo` in a command's place (after `;`, `&&`, `|`, env assignments, `time`, `env`, `nice`,
+`timeout N`), never as data (a grep or rg pattern, an echo, a commit message, a PR body, the body of a heredoc fed to
+anything but a shell: python writing a README, cat writing a PR body), with one of those subcommands, in a folder followed
+through `cd`, `pushd`, `Push-Location`, `--manifest-path` and variables set earlier in the same command, whose Cargo.toml
+names an `ffu-` crate or depends on one (comments do not count; a single crate that is not ffu, with no ffu workspace above
+it, passes whatever its folder is called). A folder not made yet, as in `git clone ... && cd ffu && cargo build`, is judged by
+"ffu" as a word in its path or the command (`ffu`, `ffu2`, `ffu-read`; never `diffusion` or `buffer_ffu_case`). When the folder cannot be known from the text (a
+shell variable set in an earlier command), only a cargo that names an ffu crate (`-p ffu-sim`, `--bin ffu`) or an ffu
+`--manifest-path` counts: a folder name alone proved nothing (the w5920 census found a probe crate in fake `slotN/ffu`
+folders). A cargo build of another Rust project passes. A command that sets the slot up itself (`ffu-slot take` or
+`where`) passes, as does one in or into a slot.
+
+A brief that orders a measured build outside a slot (an A/B's cold target, as the sccache legs w7864, w7872 and w7880 did)
+says so, and the leg puts `FF_FFU_SLOT_FENCE=off` before its cargo (`FF_FFU_SLOT_FENCE=off CARGO_TARGET_DIR=... cargo build
+...`, or `export FF_FFU_SLOT_FENCE=off` first): the guard and the note pass that command. It counts
+only in a command's place, not inside an echo, and the portal logs every cargo build that uses it ("ffu slot fence: <session>
+ran a cargo build with FF_FFU_SLOT_FENCE=off"), so a use no brief ordered shows up. It is for an ordered measurement only,
+never a way round a busy slot. A temp-folder `CARGO_TARGET_DIR` set by a command that runs no cargo build is not refused.
+
+The w5920 census (the warn note's week, 2026-11-26 to 12-03, about 120 worker commands sampled from the transcripts, since
+they do not keep hook notes) found 6 false notes, all fixed above: five where cargo was text in a heredoc (two README edits
+by python, three PR bodies, one a command that also ran `ffu-slot release`, so the after-the-run note saw no slot held;
+the guard judges before the command runs, and the note now skips a command that releases its slot), and one probe crate in
+folders named `slotN/ffu`. Its true hits were 4 ordered measurement legs, which the opt-out covers.
+
+Left alone (the escapes): a machine with no `ffu-sandboxes` folder, or no `ffu-slot` command on the worker's PATH; an agent
+outside the worker fences (`FF_MEDIUM_AGENT_CACHES` "on", whose `take` exits 5 and which builds in its own temp folder); a
+guard that throws (the command runs).
+
+**The recovery switch, which needs nobody at the machine:** config `ffuSlotFence`, an owner's key (`set_app_config` or the
+portal's settings). `"on"` (unset) refuses; `"warn"` stops refusing, and only w5885's after-the-run note stays
+(`server/ffuSlotBuildHook.ts`, at most once per 30 min, now with the guard's matcher so the two agree). The portal sends the
+mode in each worker's launch spec, so a change reaches a worker at its next turn; a daemon older than w5920 ignores it and
+only warns.
 
 **A git write in a slot you do not hold is refused** (w6038). In w5681 a worker resumed after a long wait, cd'd into a slot
 path from a saved `$TMPDIR` script, and made a merge commit on another worker's branch; five skill lessons had not stopped
