@@ -782,6 +782,11 @@ export interface Config {
      * with the rest since they last wrote; a person not named has filingsPerMessage there too. Each 1 to 100.
      */
     timerFilingsPerMessage?: Record<string, number>;
+    /**
+     * w7859: per person (user id, lower case), quiet chat: true hides the routine harness turns from their own orchestrator
+     * chat (shared/quietTurns.ts); the page only, the transcript keeps them. A person not named sees every turn.
+     */
+    quietChat?: Record<string, boolean>;
     /** Follow-ups (message_agent) to one worker between two of the person's messages, default 3. */
     followUpsPerMessage?: number;
     /** message_person messages to one person until the sender or the recipient writes to their own orchestrator, default 10. Not between the owners (w627, server/orchestrators.ts ownersPair). */

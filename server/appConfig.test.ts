@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
+import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, readBackSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { githubFromVault } from './githubTokens.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { tokenSha256 } from './providerProtocol.ts';
@@ -12,6 +12,7 @@ import { attachmentSettings } from './attachments.ts';
 import { machineActivityPause, machineCleanupSettings, machinePersonPlay, privacyGuardsOn, type Config } from './config.ts';
 import { FILINGS_PER_MESSAGE, timerFilings } from './orchestrators.ts';
 import { checkMachineLink, machineLinkMode, resetMachineLinkWarnings } from './machineLinkGate.ts';
+import { quietChatOn } from '../shared/quietTurns.ts';
 
 const setup = (t: { after: (fn: () => void) => void }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'appcfg-'));
@@ -179,6 +180,31 @@ test('app config: the orchestrators’ loop guards (w571), live, 1 to 100', (t) 
     for (const bad of ['0', '101', '2.5', 'many']) assert.throws(() => setAppConfig(file, full, key, bad), /is a whole number from 1 to 100/, `${key} ${bad}`);
   setAppConfig(file, full, 'orchestrator.messagesPerPerson', null);
   assert.equal(full.orchestrator.messagesPerPerson, undefined, 'null: back to the default (10)');
+});
+
+test('app config: orchestrator.quietChat (w7859), per person, live, true or false, anyone may set it; the page reads it per person', (t) => {
+  const { file, cfg } = setup(t);
+  const full = { ...cfg, orchestrator: { model: 'opus', effort: 'medium', notifyOnWorkerEvents: true } } as unknown as Config;
+  const users = ['ben', 'lothsahn'];
+  assert.ok(SETTABLE_KEYS.includes('orchestrator.quietChat'));
+  assert.ok(!OWNER_ONLY_KEYS.has('orchestrator.quietChat'));
+  assert.equal(quietChatOn(full.orchestrator.quietChat, 'lothsahn'), false, 'not set: off');
+  setAppConfig(file, full, 'orchestrator.quietChat', '{ "Lothsahn": true }', { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true }, 'applies at once, the login in lower case');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).orchestrator, { quietChat: { lothsahn: true } });
+  assert.deepEqual([quietChatOn(full.orchestrator.quietChat, 'lothsahn'), quietChatOn(full.orchestrator.quietChat, 'Lothsahn'), quietChatOn(full.orchestrator.quietChat, 'ben')], [true, true, false]);
+  assert.equal(readBackSetting(full, 'orchestrator.quietChat', { lothsahn: true }).ok, true);
+  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', { nobody: true }, { users }), /no login "nobody"/);
+  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', { lothsahn: 'yes' }, { users }), /orchestrator\.quietChat\.lothsahn is true, false or null/);
+  // One person at a time (w7859 review): setting Ben's keeps Lothsahn's, and null drops only the person it names.
+  setAppConfig(file, full, 'orchestrator.quietChat', { ben: true }, { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true, ben: true }, 'merged, not replaced');
+  setAppConfig(file, full, 'orchestrator.quietChat', { Ben: null }, { users });
+  assert.deepEqual(full.orchestrator.quietChat, { lothsahn: true }, 'null drops that person only');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).orchestrator, { quietChat: { lothsahn: true } });
+  assert.throws(() => setAppConfig(file, full, 'orchestrator.quietChat', true, { users }), /is an object/);
+  setAppConfig(file, full, 'orchestrator.quietChat', null, { users });
+  assert.equal(full.orchestrator.quietChat, undefined, 'null: removed, every chat shows every turn');
 });
 
 test("app config: orchestrator.timerFilingsPerMessage (w1867), per person, live, 1 to 100, the owner's only; a person not named has the filings limit", (t) => {
