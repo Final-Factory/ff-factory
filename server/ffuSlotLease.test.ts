@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import {
   FFU_BROKER_MAX_WAIT_MIN,
   FFU_BROKER_SLACK_MS,
@@ -13,6 +14,10 @@ import {
   FFU_BROKER_LOCK_BUSY,
   abortableSleep,
   killProcessTree,
+  armRunWatchdog,
+  RUN_WATCHDOG_SCRIPT,
+  FFU_RUN_LIMIT_VAR,
+  FFU_RUN_LIMIT_MARGIN_MS,
   brokeredDeadlineMs,
   brokeredTake,
   ffuSlotRpcHandler,
@@ -474,6 +479,24 @@ test('review w7747 A, w7766 1: a take that finishes after its caller hung up giv
   assert.equal(kept.code, 0);
   assert.equal(kept.slot, 'slot3');
   assert.match(kept.say, /slot3 stays its own/);
+  // Review w7796 1: a release that is refused (a swept slot came back with its changes) leaves the slot the worker's:
+  // answered 0 with it and seeded, never "given back".
+  const ac3 = new AbortController();
+  const v = handlerProbe({
+    run: async (r) => {
+      v.seen.runs.push({ argv: r.argv, session: r.session });
+      if (r.argv[0] === 'release') return { code: 3, say: 'ffu-slot: slot3 has uncommitted changes; commit or stash them first\n' };
+      ac3.abort();
+      return { code: 0, slot: 'slot3', say: '' };
+    },
+  });
+  const refused = (await v.h({ session: 'aaaa1111', sandbox: 'slot2' }, { cmd: 'take', wait: 5 }, ac3.signal)) as { code: number; slot?: string; say: string };
+  assert.deepEqual(v.seen.runs.map((r) => r.argv), [['take'], ['release', '--slot', 'slot3']]);
+  assert.equal(refused.code, 0);
+  assert.equal(refused.slot, 'slot3');
+  assert.match(refused.say, /slot3 stays its own, as its release was refused \(slot3 has uncommitted changes/);
+  assert.doesNotMatch(refused.say, /given back/);
+  assert.deepEqual(v.seen.seeded, ['slot3'], 'a slot that stays the worker\'s is seeded');
 });
 
 test('review w7786 2: a busy lock\'s 5 reaches no worker, for a release and a sweep too', async () => {
@@ -594,6 +617,164 @@ test('review w7766 1: a run past its limit is killed with what it started (a git
   const until = Date.now() + 10_000;
   while (alive() && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
   assert.equal(alive(), false, 'the run\'s own child went with it');
+});
+
+test('review w7796 2: a run the daemon no longer stops (a Mac daemon restart) ends at its own limit, with what it started', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  const dir = tmp(t, 'rvW');
+  const kidFile = path.join(dir, 'kid.pid');
+  const script = path.join(dir, 'tree.mjs');
+  const lib = pathToFileURL(path.join(import.meta.dirname, '..', 'machine', 'ffuSlots.ts')).href;
+  // As ffu-slot's entry: the watchdog armed, then a child (as git) and a run that holds the loop (ffuSlotMain is synchronous).
+  fs.writeFileSync(script, `import { spawn } from 'node:child_process'; import fs from 'node:fs'; import { armRunWatchdog } from ${JSON.stringify(lib)};\nif (!armRunWatchdog()) process.exit(9);\nconst k = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 90_000)'], { stdio: 'ignore' });\nfs.writeFileSync(${JSON.stringify(kidFile)}, String(k.pid));\nAtomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);\n`);
+  let kid = 0;
+  t.after(() => {
+    try {
+      if (kid) process.kill(kid, 'SIGKILL');
+    } catch {
+      // gone, as it should be
+    }
+  });
+  const t0 = Date.now();
+  // The daemon's own kill does nothing here (as when the daemon is gone); only the run's watchdog can end it.
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, timeoutMs: 60_000, runLimitMs: 2_000, killTree: async () => undefined });
+  kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  assert.notEqual(a.code, 0);
+  assert.notEqual(a.code, 9, 'the watchdog was armed');
+  assert.ok(Date.now() - t0 < 20_000, `ended by its own limit, not the 60 s run (${Date.now() - t0} ms)`);
+  const alive = () => {
+    try {
+      process.kill(kid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const until = Date.now() + 10_000;
+  while (alive() && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(alive(), false, "the run's own child went with it");
+});
+
+test('PR #1883 Linux CI: the watchdog\'s kill ends the whole group under every shell present (dash refused `kill -KILL -- -<pgid>`)', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  const shells = ['/bin/sh', '/bin/dash', '/usr/bin/dash', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s));
+  assert.ok(shells.includes('/bin/sh'));
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const sh of shells) {
+    // A group leader (as the detached run) with a child (as its git).
+    const leader = spawn(process.execPath, ['-e', "const k = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { stdio: 'ignore' }); console.log(k.pid); setTimeout(() => {}, 30_000);"], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const kid = await new Promise<number>((resolve) => leader.stdout!.once('data', (d) => resolve(Number(String(d).trim()))));
+    t.after(() => {
+      for (const p of [kid, leader.pid!]) {
+        try {
+          process.kill(p, 'SIGKILL');
+        } catch {
+          // gone, as it should be
+        }
+      }
+    });
+    const r = spawnSync(sh, ['-c', RUN_WATCHDOG_SCRIPT, 'ffu-slot-watchdog', '0', String(leader.pid)], { encoding: 'utf8' });
+    const until = Date.now() + 5_000;
+    while ((alive(leader.pid!) || alive(kid)) && Date.now() < until) await new Promise((res) => setTimeout(res, 50));
+    assert.equal(alive(kid), false, `${sh}: the run's child went with the group (kill said: ${r.stderr.trim() || 'nothing'})`);
+    assert.equal(alive(leader.pid!), false, `${sh}: the run went (kill said: ${r.stderr.trim() || 'nothing'})`);
+
+    // Review w7801 1: a TERM (the run ended) ends the watchdog and its own sleep, and kills nothing.
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { detached: true, stdio: 'ignore' });
+    const w = spawn(sh, ['-c', RUN_WATCHDOG_SCRIPT, 'ffu-slot-watchdog', '30', String(bystander.pid)], { stdio: 'ignore' });
+    const wGone = new Promise<void>((res) => w.once('exit', () => res()));
+    let sleeper = 0;
+    for (let i = 0; i < 100 && !sleeper; i++) {
+      await new Promise((res) => setTimeout(res, 50));
+      sleeper = Number(String(spawnSync('pgrep', ['-P', String(w.pid)], { encoding: 'utf8' }).stdout).trim().split('\n')[0]) || 0;
+    }
+    t.after(() => {
+      for (const p of [sleeper, w.pid!, bystander.pid!]) {
+        try {
+          if (p) process.kill(p, 'SIGKILL');
+        } catch {
+          // gone
+        }
+      }
+    });
+    assert.ok(sleeper > 0, `${sh}: the watchdog's sleep was seen`);
+    w.kill('SIGTERM');
+    await Promise.race([wGone, new Promise((res) => setTimeout(res, 5_000))]);
+    const until2 = Date.now() + 5_000;
+    while (alive(sleeper) && Date.now() < until2) await new Promise((res) => setTimeout(res, 50));
+    assert.notEqual(w.exitCode ?? w.signalCode, null, `${sh}: the watchdog ended on TERM`);
+    assert.equal(alive(sleeper), false, `${sh}: the watchdog's sleep went with it, not orphaned for the limit`);
+    assert.equal(alive(bystander.pid!), true, `${sh}: a TERM kills no group`);
+  }
+});
+
+test('review w7801 2a: the daemon sets the run\'s own limit a minute past its own timeout, and passes on none it did not set', async (t) => {
+  const dir = tmp(t, 'rvL');
+  const out = path.join(dir, 'limit.txt');
+  const script = path.join(dir, 'env.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(out)}, process.env[${JSON.stringify(FFU_RUN_LIMIT_VAR)}] ?? 'none');\n`);
+  const run = async (o: { timeoutMs?: number; runLimitMs?: number }) => {
+    fs.rmSync(out, { force: true });
+    await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, killTree: async () => undefined, ...o });
+    return fs.readFileSync(out, 'utf8');
+  };
+  assert.equal(await run({ timeoutMs: 45 * 60_000 }), String(45 * 60_000 + 60_000), 'a minute past the daemon\'s limit');
+  assert.equal(await run({ timeoutMs: 45 * 60_000, runLimitMs: 7_000 }), '7000');
+  const was = process.env[FFU_RUN_LIMIT_VAR];
+  process.env[FFU_RUN_LIMIT_VAR] = '5';
+  try {
+    assert.equal(await run({}), 'none', 'a limit the daemon inherited is not passed on');
+  } finally {
+    if (was === undefined) delete process.env[FFU_RUN_LIMIT_VAR];
+    else process.env[FFU_RUN_LIMIT_VAR] = was;
+  }
+});
+
+test('review w7801 2b: a run that ends sends its watchdog TERM, and the watchdog and its sleep both go', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  const dir = tmp(t, 'rvE');
+  const pids = path.join(dir, 'pids.json');
+  const script = path.join(dir, 'ends.mjs');
+  const lib = pathToFileURL(path.join(import.meta.dirname, '..', 'machine', 'ffuSlots.ts')).href;
+  // As ffu-slot's entry: the watchdog armed, its sleep seen, then the run ends on its own, long before its limit.
+  fs.writeFileSync(script, `import { spawnSync } from 'node:child_process'; import fs from 'node:fs'; import { armRunWatchdog } from ${JSON.stringify(lib)};\nconst w = armRunWatchdog(); if (!w) process.exit(9);\nlet s = 0;\nfor (let i = 0; i < 100 && !s; i++) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); s = Number(String(spawnSync('pgrep', ['-P', String(w)], { encoding: 'utf8' }).stdout).trim().split('\\n')[0]) || 0; }\nfs.writeFileSync(${JSON.stringify(pids)}, JSON.stringify({ w, s }));\n`);
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'f.json'), max: 2, session: 'aaaa1111', argv: ['take'], script, timeoutMs: 60_000, runLimitMs: 60_000, killTree: async () => undefined });
+  assert.notEqual(a.code, 9, 'the watchdog was armed');
+  const { w, s } = JSON.parse(fs.readFileSync(pids, 'utf8')) as { w: number; s: number };
+  t.after(() => {
+    for (const p of [s, w]) {
+      try {
+        if (p) process.kill(p, 'SIGKILL');
+      } catch {
+        // gone, as it should be
+      }
+    }
+  });
+  assert.ok(w > 0 && s > 0, `the watchdog (${w}) and its sleep (${s}) were seen`);
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const until = Date.now() + 5_000;
+  while ((alive(w) || alive(s)) && Date.now() < until) await new Promise((res) => setTimeout(res, 50));
+  assert.equal(alive(w), false, 'the watchdog went when its run ended');
+  assert.equal(alive(s), false, 'its sleep went too, not left for the 60 s limit');
+});
+
+test('review w7796 2: the watchdog is armed only for the daemon\'s run, with a limit, off Windows; the daemon sets the limit a minute past its own', () => {
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'on', [FFU_RUN_LIMIT_VAR]: '1000' }, 'darwin'), 0);
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'run' }, 'linux'), 0);
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'run', [FFU_RUN_LIMIT_VAR]: 'x' }, 'linux'), 0);
+  assert.equal(armRunWatchdog({ [FFU_SLOT_LEASE_VAR]: 'run', [FFU_RUN_LIMIT_VAR]: '1000' }, 'win32'), 0);
+  assert.equal(FFU_RUN_LIMIT_MARGIN_MS, 60_000);
 });
 
 test('review w7747 D: rpcCallLong reads an answer with no JSON, or one that breaks off, as asked (no fallback) and leaves no timer behind', async (t) => {
