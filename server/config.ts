@@ -449,8 +449,8 @@ export interface Config {
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string };
   /**
    * The per-test history (w4922, server/testHistory.ts, docs/test-history.md): CI's test artifacts of repo
-   * (Final-Factory/FinalFactory) and, since w7904, ffu's `ffu-test-results-*` artifacts of ffuRepo (Final-Factory/ffu; '' reads
-   * none) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
+   * (Final-Factory/FinalFactory) and, since w7904, ffu's `ffu-test-results-*` artifacts of Final-Factory/ffu (ffuRepo '' reads
+   * none; any other value reads Final-Factory/ffu) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
    */
   testHistory?: { enabled?: boolean; repo?: string; ffuRepo?: string; backfillDays?: number };
   /**

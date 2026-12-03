@@ -46,6 +46,9 @@ export const MAX_RECORD_BYTES = 12 * 1024 * 1024;
 const NAME = /^[0-9TZ]{18,20}-[0-9a-f]{8}(\.running)?\.json$/;
 
 /** Whether a process runs (signal 0 tests it; EPERM: it runs, as another user's). */
+/** How long a running record with no owner left is kept unwritten before it is sent (w7904). */
+export const OWNER_GRACE_MS = 10_000;
+
 export function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -167,7 +170,8 @@ export class TestHistorySpool {
         try {
           let st = fs.statSync(full);
           // w7904: an ffu cargo run's record is whole once cargo exited: it becomes the finished file (same key), sent now.
-          if (file.endsWith('.running.json') && ownerGone(full, this.alive)) {
+          // OWNER_GRACE_MS: a runner whose read of the record came just before cargo exited has written by then
+          if (file.endsWith('.running.json') && now - st.mtimeMs > OWNER_GRACE_MS && ownerGone(full, this.alive)) {
             const done = full.replace(/\.running\.json$/, '.json');
             fs.renameSync(full, done);
             this.announced.delete(full);

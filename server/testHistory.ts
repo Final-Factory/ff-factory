@@ -6,7 +6,7 @@
 //
 // Since w7904 FFU's Rust tests too (Final-Factory/ffu; lothsahn: "record FFU's tests in the ledger too: every PR, main and
 // local run, with times and flaky labels"): ffu's tools/run_tests_parallel.py and FF Factory's cargo runner in every ffu slot
-// (machine/ffuTestRunner.mjs) write the same local record, CI uploads it as `ffu-test-results-*` artifacts, and every test
+// (machine/ffuTestRunner.ts) write the same local record, CI uploads it as `ffu-test-results-*` artifacts, and every test
 // row carries its repository (tests.repo). An FFU test's name is `<package>/<target>::<module path>::<test>`.
 //
 // Every failure gets a label once what happened next shows it (labelFailures):
@@ -120,13 +120,15 @@ export type PathKind = 'test' | 'game' | 'other';
 
 /**
  * A changed path's kind: the tests' own folders, the rest of the game (Assets, Packages, ProjectSettings), or neither. FFU's
- * (w7904): a crate's tests/ folder, a tests.rs or *_test(s).rs file and fuzz/ are tests; the rest of crates/, golden/,
- * assets/, Cargo.toml, Cargo.lock and the toolchain are the game; tools/, .github/ and docs/ are neither.
+ * (w7904): a crate's tests/ folder, a tests.rs or *_test(s).rs file, fuzz/ and the expected outputs (golden/ hashes and
+ * traces, lavapipe-captures/ images) are tests; the rest of crates/, the data the engine loads (art/, looks/, as ffu's
+ * tools/ci-runners/gate_select.py DATA_DIRS), Cargo.toml, Cargo.lock and the toolchain are the game; tools/, .github/ and
+ * docs/ are neither.
  */
 export function pathKind(p: string): PathKind {
   const f = p.replace(/\\/g, '/');
-  if (/^crates\/[^/]+\/(tests|benches)\//.test(f) || /(^|\/)(tests|[\w-]+_tests?)\.rs$/.test(f) || /(^|\/)tests\/[^/]*\.rs$/.test(f) || /^fuzz\//.test(f)) return 'test';
-  if (/^(crates|golden|assets)\//.test(f) || /^(Cargo\.(toml|lock)|rust-toolchain(\.toml)?|\.cargo\/config\.toml)$/.test(f)) return 'game';
+  if (/^crates\/[^/]+\/(tests|benches)\//.test(f) || /(^|\/)(tests|[\w-]+_tests?)\.rs$/.test(f) || /(^|\/)tests\/[^/]*\.rs$/.test(f) || /^(fuzz|golden|lavapipe-captures)\//.test(f)) return 'test';
+  if (/^(crates|art|looks)\//.test(f) || /^(Cargo\.(toml|lock)|rust-toolchain(\.toml)?|\.cargo\/config\.toml)$/.test(f)) return 'game';
   if (/^Assets\/(Tests|TestsSlow|Scripts\/PlayModeTests)\//.test(f) || /^Assets\/.*\/(Tests|Editor\/Tests)\//.test(f)) return 'test';
   if (/^(Assets|Packages|ProjectSettings)\//.test(f)) return 'game';
   return 'other';

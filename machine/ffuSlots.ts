@@ -1007,8 +1007,9 @@ export function writeSlotCargoConfig(root: string, id: string, node: string = pr
     const src = fs.readFileSync(runnerSource, 'utf8');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (!fs.existsSync(runner) || fs.readFileSync(runner, 'utf8') !== src) {
-      fs.writeFileSync(`${runner}.tmp`, src);
-      fs.renameSync(`${runner}.tmp`, runner);
+      // this process's own temp name: a take and the daemon's report may write at once
+      fs.writeFileSync(`${runner}.${process.pid}.tmp`, src);
+      fs.renameSync(`${runner}.${process.pid}.tmp`, runner);
     }
     runs = fs.existsSync(node);
   } catch {

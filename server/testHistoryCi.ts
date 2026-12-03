@@ -48,7 +48,8 @@ export function testHistorySettings(cfg: Pick<Config, 'testHistory'>): TestHisto
   return {
     enabled: t.enabled !== false,
     repo: typeof t.repo === 'string' && REPO.test(t.repo) ? t.repo : 'Final-Factory/FinalFactory',
-    ffuRepo: t.ffuRepo === '' ? '' : typeof t.ffuRepo === 'string' && REPO.test(t.ffuRepo) ? t.ffuRepo : FFU_REPO,
+    // on or off only: ffu's labels, master line and gate-tuning exclusions are keyed to FFU_REPO
+    ffuRepo: t.ffuRepo === '' ? '' : FFU_REPO,
     backfillDays: typeof days === 'number' && Number.isFinite(days) ? Math.min(90, Math.max(0, Math.round(days))) : 21,
   };
 }

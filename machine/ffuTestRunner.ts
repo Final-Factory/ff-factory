@@ -170,6 +170,19 @@ export function fingerprint(cwd: string): Record<string, unknown> {
 const iso = (t: number) => new Date(t).toISOString();
 const stamp = (t: number) => iso(t).replace(/[-:]/g, '').replace(/\.(\d{3})Z$/, '$1Z');
 
+/** Remove the .part files of runners killed while writing, an hour on. */
+function clearParts(dir: string, now: number): void {
+  try {
+    for (const n of fs.readdirSync(dir)) {
+      if (!n.endsWith('.part')) continue;
+      const f = path.join(dir, n);
+      if (now - fs.statSync(f).mtimeMs > 3_600_000) fs.rmSync(f, { force: true });
+    }
+  } catch {
+    // another runner cleared it
+  }
+}
+
 const RUNNING = /^[0-9TZ]{18,20}-[0-9a-f]{8}\.running\.json$/;
 
 /** The running record in dir that cargo run `owner` (its pid) started, if any. */
@@ -196,6 +209,16 @@ function ownedRecord(dir: string, owner: number): { file: string; rec: Record<st
  * first binary with the checkout's fingerprint, which the daemon sends once that pid has exited. Without an owner, one
  * finished `.json` record. Answers the file. Never throws.
  */
+/** Whether a process runs (kill 0; EPERM: it runs, as another user's). */
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 export function writeRecord(dir: string, tests: readonly RunnerTest[], started: number, finished: number, mode: string, cwd: string, env: NodeJS.ProcessEnv = process.env, owner?: number): string | undefined {
   try {
     if (!tests.length) return undefined;
@@ -218,8 +241,11 @@ export function writeRecord(dir: string, tests: readonly RunnerTest[], started: 
         tests,
       };
     }
-    fs.writeFileSync(`${file}.part`, JSON.stringify(rec));
-    fs.renameSync(`${file}.part`, file);
+    // the spool never reads a .part; this one's name is this process's, and a killed runner's is cleared below
+    const part = `${file}.${process.pid}.part`;
+    fs.writeFileSync(part, JSON.stringify(rec));
+    fs.renameSync(part, file);
+    clearParts(dir, finished);
     return file;
   } catch {
     return undefined;
@@ -247,6 +273,8 @@ function main(argv: string[]): void {
     process.exit(101);
   }
   const rec = recordable(exe, args, process.env);
+  // cargo's pid, read now: once cargo is gone (Ctrl-C, a timeout) the runner is re-parented to 1 or a subreaper
+  const owner = process.ppid;
   const started = Date.now();
   const child = spawn(exe, rec ? [...args, ...reportArgs(args)] : args, {
     stdio: ['inherit', rec ? 'pipe' : 'inherit', 'inherit'],
@@ -279,7 +307,9 @@ function main(argv: string[]): void {
   child.on('close', (code, signal) => {
     if (rec) {
       const exit = signal ? `signal ${signal}` : code ? `exit ${code}` : undefined;
-      writeRecord(process.env.FF_TEST_HISTORY_DIR!, binaryTests(rec.pkg, rec.target, exit, Buffer.concat(chunks).toString('utf8')), started, Date.now(), 'cargo test', process.env.CARGO_MANIFEST_DIR ?? process.cwd(), process.env, process.ppid);
+      writeRecord(process.env.FF_TEST_HISTORY_DIR!, binaryTests(rec.pkg, rec.target, exit, Buffer.concat(chunks).toString('utf8')), started, Date.now(), 'cargo test', process.env.CARGO_MANIFEST_DIR ?? process.cwd(), process.env,
+        // a cargo run that already ended (killed before its binary) has a record the daemon may be sending: this one stands alone
+        owner > 1 && pidAlive(owner) ? owner : undefined);
     }
     // Leave once stdout has taken everything (a pipe to a slow reader is still being written: process.exit would cut it).
     process.stdout.write('', () => {

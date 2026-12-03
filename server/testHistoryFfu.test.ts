@@ -41,6 +41,10 @@ test('w7904: Rust names, paths and repositories', () => {
   assert.equal(pathKind('crates/ffu-sim/tests/belts.rs'), 'test');
   assert.equal(pathKind('crates/ffu-sim/src/belt/tests.rs'), 'test');
   assert.equal(pathKind('Cargo.lock'), 'game');
+  assert.equal(pathKind('art/ff1/vfx/shaders/VfxImpact.shader'), 'game', 'include_str! into the engine');
+  assert.equal(pathKind('looks/ffu.look'), 'game');
+  assert.equal(pathKind('golden/hashcheck.txt'), 'test', 'an expected output');
+  assert.equal(pathKind('lavapipe-captures/hud.png'), 'test');
   assert.equal(pathKind('Assets/Scripts/Belt.cs'), 'game', 'the game repo keeps its own rules');
   assert.deepEqual(ownSourceIn('ffu-sim/belts::moves', ['crates/ffu-sim/tests/belts.rs', 'crates/ffu-sim/src/belt.rs']), ['crates/ffu-sim/tests/belts.rs']);
   assert.equal(repoNamed('ffu'), FFU_REPO);

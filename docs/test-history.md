@@ -127,8 +127,10 @@ are left off in two cases:
   a pipe, so libtest prints no colour; all of it is passed on as it comes, and the binary's exit code or signal is kept.
   `RUSTC_BOOTSTRAP=1` is in the binary's environment, so the processes a test starts inherit it.
 - One record per `cargo test`: the first binary writes `<stamp>-<8 hex>.running.json` owned by cargo's pid (the runner's
-  parent) with the checkout's fingerprint, and each later binary adds its tests to it. The daemon's spool sends it once
-  that pid has exited (it reads only the file's first bytes for the owner), or after two hours without a write.
+  parent, read as the runner starts) with the checkout's fingerprint, and each later binary adds its tests to it while cargo
+  runs. The daemon's spool sends it once that pid has exited and the file was not written for 10 s (it reads only the
+  file's first bytes for the owner), or after two hours without a write. A binary that ends after its cargo was killed
+  writes a finished record of its own.
 - Anything else runs untouched: `cargo run`, doctests, a person's shell, a binary that is not libtest.
 - `FF_FFU_TEST_RUNNER=off` turns the record off.
 - `run_tests_parallel.py` runs the binaries itself, not through cargo's runner, so it writes its own record there.
@@ -136,8 +138,8 @@ are left off in two cases:
 - The daemon's spool sends both kinds of record like any local run, tagged `session` by `FF_SESSION_ID`.
 
 **How far back, and the gaps.**
-- ffu's artifacts are listed newest first, 5 pages (500 artifacts) per look, and the collector never marks ffu's backfill
-  done, so a look reads what is newest. ffu's CI made about 100 artifacts of every kind in 9 hours (measured 2026-12-03),
+- ffu's artifacts are listed newest first, 5 pages (500 artifacts) per look, and every look starts again from the newest
+  (nothing reads the backfill mark it sets). ffu's CI made about 100 artifacts of every kind in 9 hours (measured 2026-12-03),
   so a look reaches back about two days: plenty while the portal looks every few minutes, but a portal down for longer
   than that misses the results in between.
 - The culprit job's verdict is read by `server/ffuPostMerge.ts`'s watch, for red main runs it sees from the time the portal
@@ -145,8 +147,10 @@ are left off in two cases:
   `unknown` a day later.
 
 **Labels.** A gate or local failure is labelled the same way as the game repo's (below), using ffu's paths.
-- Test files: anything under a crate's `tests/` or `benches/`, a `tests.rs`, a `*_test.rs` or `*_tests.rs`, or `fuzz/`.
-- Game code: the rest of `crates/`, plus `golden/`, `assets/`, `Cargo.toml`, `Cargo.lock` and the toolchain files.
+- Test files: anything under a crate's `tests/` or `benches/`, a `tests.rs`, a `*_test.rs` or `*_tests.rs`, `fuzz/`, and
+  the expected outputs: `golden/` (hashes, traces) and `lavapipe-captures/` (images).
+- Game code: the rest of `crates/`, the data the engine loads (`art/`, `looks/`, as ffu's `gate_select.py` `DATA_DIRS`),
+  `Cargo.toml`, `Cargo.lock` and the toolchain files.
 - A pull request's diff is taken against `main`.
 
 A failure on main is labelled by the culprit job's verdict on that red run (w7728). `server/ffuPostMerge.ts` reads the job's
@@ -165,8 +169,9 @@ labelled `detect` too.
 The master-line streak rule (w5465) holds per repository. The merge-gate tuning ([gate-tuning.md](gate-tuning.md)) reads
 only the game repo's tests.
 
-**Backfill.** ffu kept no per-test results before #1587, so there is no older FFU history to read. It starts with the first
-CI run after #1587 merged, and with the first local run after the portal and the machine's daemon updated.
+**Backfill.** ffu kept no per-test results before #1587, so there is no older FFU history to read. CI history starts with
+the first CI run after ffu PR #1587 merged, `run_tests_parallel.py`'s local records with an ffu checkout that has #1587, and
+`cargo test`'s local records with the first run after the portal and the machine's daemon updated to w7904.
 
 ## Labels
 

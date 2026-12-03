@@ -432,6 +432,8 @@ test("w7904: an ffu cargo run's running record is sent once its owner (cargo) ha
   const game = '20261203T080001000-000000a2.running.json';
   fs.writeFileSync(path.join(dir, cargo), JSON.stringify({ owner: { pid: 4242 }, version: 1, tests: [] }));
   fs.writeFileSync(path.join(dir, game), JSON.stringify({ version: 1, status: 'running', tests: [] }));
+  // written a minute before the spool's clock: past OWNER_GRACE_MS
+  for (const n of [cargo, game]) fs.utimesSync(path.join(dir, n), new Date(T0 - 60_000), new Date(T0 - 60_000));
   const live = new Set([4242]);
   const sent: { type: string; file: string }[] = [];
   const spool = new TestHistorySpool({ places: () => [{ id: 'slot4', path: root }], send: (m) => (sent.push({ type: m.type, file: m.file }), true), now: () => T0, alive: (pid) => live.has(pid) });
