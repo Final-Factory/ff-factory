@@ -964,6 +964,17 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     be read, is named in the answer ("the clean-up left ..."), to be removed by hand ("a task only if its action names
     <folder>, since it may be a person's"): a second ask is refused while the folder or the task is there. A task that
     appeared before the installer ran is left as it is, and the answer says a new ask is refused while it is there.
+    In the clean-up a listing answers only when it exits 0 with task rows in it; one that does not names the task as
+    left. A `/delete` that fails counts as done only when a listing that answered shows the task gone. Where a task may
+    be a person's (its action could not be read, the tasks could not be listed, or its `/delete` failed), the answer also
+    says a new ask is refused while a task of that name is there; when the second listing before the installer fails,
+    it says whether a task is there is not known (w7876). The action is matched after the installer's settings step
+    (`Set-ScheduledTask`, checked on Windows CI). A worker root not on a drive letter is refused up front: a relative
+    root names a different folder for the daemon, the installer and the task, `\ffw` may name another drive's folder for
+    the task, and a share or a `\\?\` device path is one the task's `cd /d` may not enter, and a runner there is one the
+    listener check (drive roots only) cannot place, which stops every later adopt. So is a root with a `.` or `..` part
+    or a doubled separator inside it, which the installer's `Join-Path` keeps in the task's action, so the install's own
+    task would read as another's. Trailing separators are fine: the installer trims them.
     One gap stays: schtasks has no delete-if-unchanged, so a task of that name replaced by hand (`/create /f`) between
     the clean-up's read of its action and its `/delete` would be deleted (a second or so, while an adopt that was asked
     fails).
@@ -1143,8 +1154,8 @@ Nothing acts on the line.
 The Windows installer and every update put the daemon on it (`installDaemonWin`, scripts/worker/worker.ts):
 `ensureDaemonNode` places the daemon's own copy at `<root>\daemon\node-<version>\node.exe`, in the daemon's folder that no
 daemon labels Low, unpacked from the zip the agents' node keeps in `<root>\daemon\agent-node` (one download for both) and
-hashed against the pin before it is used. It is not `<root>\tools\node`, which every rollout swaps while agents run from
-it. A copy there that hashes to the pin is kept as it is (the running daemon holds it open); anything else is replaced.
+hashed against the pin before it is used. It is not `<root>\tools\node`, which a rollout swaps (when its node fails a check or
+the pin changed, w7898) while agents run from it. A copy there that hashes to the pin is kept as it is (the running daemon holds it open); anything else is replaced.
 npm ci and `run-daemon.ps1` then use that node. When it cannot be placed (no download, a wrong hash), the install says
 `WARNING: Daemon node: ...`, keeps the node the daemon had, and the next update tries again: a machine is never left with
 no node for its daemon.

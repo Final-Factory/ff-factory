@@ -75,8 +75,9 @@ async function versionOf(d: AgentNodeDeps, exe: string): Promise<string | undefi
  * and the folder's identity (`folderId`). It lives in `<root>\daemon\agent-node` (`agentNodeHome`), which no daemon
  * version labels Low, and whose labels are read before the record is; the records of before (`legacyStamps`), in
  * folders a rolled-back daemon labels Low, are never read.
- * Every tools run swaps in a fresh copy of the pinned node, whatever it finds (w5964's review, B1: a Low process can hide
- * a write handle from the holder read), and the checks below say in the rollout line what they found: a folder that is
+ * A tools run swaps in a fresh copy of the pinned node only when the node there fails a check below or the pin changed
+ * (w7898; from w5964's review until then every run swapped, since a Low process can hide a write handle from the holder
+ * read), and the checks say in the rollout line what they found: a folder that is
  * not the recorded one (a Low worker's copy of the pinned bytes, its write handles kept open across a relabel: w5868's
  * review), and the rest. The record must itself be the pinned download's (its files'
  * digest is `AGENT_NODE.treeSha256`), so one a Low worker wrote while `tools` was Low (before w5717, or a daemon
@@ -424,7 +425,7 @@ function sweepAside(daemonDir: string): void {
 
 /**
  * The pinned zip's bytes: the copy kept in the record's folder when its SHA-256 is the pinned one, else a download, kept
- * there for the next rollout (every rollout swaps the node, w5964's review, so it needs no network once one has it). The
+ * there for the next swap (so a swap needs no network once a machine has it). The
  * bytes are hashed in memory and those same bytes unpacked, so nothing that changes the kept file after the read counts.
  */
 async function pinnedZip(medium: string, d: AgentNodeDeps): Promise<Buffer> {
@@ -453,11 +454,11 @@ async function pinnedZip(medium: string, d: AgentNodeDeps): Promise<Buffer> {
 /**
  * Put a fresh copy of the pinned node at `<root>\tools\node` on every run, from the zip kept in the record's folder
  * (`pinnedZip`). Everything it writes stays in `<root>\tools` and `<root>\daemon\agent-node`. Each run says one line the
- * rollout log keeps: "node reinstalled (why)", where why starts "verified: ..." when the node there passed every check,
- * or a WARNING "node not reinstalled (why)" when it could not, and then the node there stays (lothsahn's lockout rule:
- * never leave the machine without node). A folder that cannot be moved aside keeps its node: 'busy', and the next rollout
- * tries again. The checks no longer decide whether to swap (w5964's review: a Low process can hide a write handle from
- * the holder read), only what the line says; 'current' is never returned now.
+ * rollout log keeps: "node verified, not swapped" ('current') when the node there passed every check, and nothing is
+ * renamed or unpacked (w7898); else "node reinstalled (why)", or a WARNING "node not reinstalled (why)" when it could not,
+ * and then the node there stays (lothsahn's lockout rule: never leave the machine without node). A folder that cannot be
+ * moved aside keeps its node: 'busy', its Low holders named and never ended (the warn-only stage), and the next rollout
+ * tries again.
  *
  * A node with no record is always swapped for the fresh one, even when its files match: a folder this run unpacked and
  * labelled Medium is known to be nobody else's, while one a Low worker could once write may hold a Low label of its own
@@ -499,7 +500,7 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
   // The labels first, then the holders (w5951's review, N3): once the labels let no Low process open the files for writing,
   // no new write handle can appear, so the holder read after them sees every one there will be, and what is hashed next
   // stays what runs.
-  // Since every rollout swaps (B1 below), neither read decides the swap; both say why in the line. The holder read runs
+  // Either read failing makes the node untrusted and swapped (w7898); both say why in the line. The holder read runs
   // when the labels already fail too (w5986, N4): a node a Low label leaves writable is the one whose Low writers the
   // next stage (w5952) must know by name, and the label read is the only one that sees a label any Low process can use.
   const lab = !homeBad && !notAFolder(dir) && fs.existsSync(path.join(dir, 'node.exe')) ? await labelCheck(dir, d) : undefined;
@@ -511,13 +512,23 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
       : held
         ? { ok: false as const, why: held }
         : stampCheck(stampFile, dir, pin);
-  // A node that passes every check is swapped all the same (w5964's review, B1): a Low process can hide a write handle
-  // from the holder read by moving it to a new handle value while the read copies them one at a time (measured: named in
-  // 0 of 12 reads), so the read cannot vouch for it. A fresh copy is Medium from birth and no handle to the old one
-  // reaches it; the checks above still name what they find, in the line.
-  const why = st.ok
-    ? `verified: node.exe and its ${st.files} files match the record of the pinned download, no Low label or access entry of their own lets a Low worker write them, and the holder read named no process below Medium with write access; swapped anyway, since a Low process can hide a write handle from that read`
-    : st.why;
+  // w7898 (lothsahn: "Skip the node swap when the installed node already verifies"): a node that passes every check stays
+  // where it is; nothing is renamed or unpacked. Swapping it on every rollout (w5964's review, B1) made every agent then
+  // running npm or npx (bash scripts that run node without exec, so bash holds `npm`/`npx` open) refuse the rename, and
+  // the holder warning then named live agents' work on 15 rollouts of LothDesktop and 8 of BEAST and no rollback leftover
+  // (w5952). The cost lothsahn took: a Low process that hides a write handle from the holder read (by moving it to a new
+  // handle value while the read copies them one at a time, named in 0 of 12 reads) keeps it on a verified node until a
+  // check fails or the pin changes. Only a failed check or a new pin swaps it.
+  if (st.ok) {
+    // The Low run's launcher goes where a stage would (a folder a run leaves is swept as a stage is), and the node there
+    // is read as the agents meet it (w6865), as after a swap.
+    const probe = path.join(medium, `node-${AGENT_NODE.version}-${(d.now ?? Date.now)()}.part`);
+    const agents = agentsLine(await agentsCannotRun(dir, path.join(probe, 'low-probe'), d).catch((x: Error) => ({ problem: x.message })));
+    remove(probe);
+    d.say(`Agent node: node verified, not swapped: ${AGENT_NODE.version} at ${dir} (node.exe and its ${st.files} files match the record of the pinned download, no Low label or access entry of their own lets a Low worker write them, and the holder read named no process below Medium with write access)${agents}.`);
+    return 'current';
+  }
+  const why = st.why;
   // Unpacked in the record's folder, which no daemon labels Low (`agentNodeHome`): its files are Medium from birth, so no
   // Low worker ever holds a handle to one, even while `tools` is Low (w5868's review). A rename keeps them so on the way to
   // `tools\node`, on the same volume.
@@ -632,7 +643,7 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
  * w6603: the daemon's own copy of the agents' pinned node, `<root>\daemon\node-<version>\node.exe`, so every Windows
  * worker runs its daemon on the same node as its agents, not whatever newest node the machine has (lothsahn: "every
  * windows box should be the same"). It lives in the daemon's folder, which no daemon version labels Low (`agentNodeHome`),
- * not in `tools\node`, which every rollout swaps while the agents run from it. One folder per version: a rollback's
+ * not in `tools\node`, which a rollout swaps (when its node fails a check or the pin changes) while the agents run from it. One folder per version: a rollback's
  * supervisor (run-daemon.ps1.old, machineDeployWin.ts) still finds the node it named, and a new pin never replaces the
  * folder the running daemon holds open.
  */

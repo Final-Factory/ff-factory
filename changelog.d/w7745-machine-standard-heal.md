@@ -8,3 +8,4 @@
 - A fresh install reads the way back from exactly the machine config files its rebuild acts on, so under the default writers warn a recorded warn is kept (w7826 review).
 - Under writers enforce a fresh install repairs the machine config file's writers before it reads the way back, as its rebuild does, so a repairable file that records warn keeps the install on warn (w7841 review).
 - The heal also raises hostRestage to on everywhere, Windows transcript labels to on, and Windows below-normal editor priority (through the machine config file's portal section), lothsahn's go of 2026-12-03; `--transcript-labels off` / `transcript_labels off` is the new way back for the labels.
+- The heal also sets slot repos to `all` (through the machine config file's portal section, every OS) where unset, so the remaining worktree sandboxes convert while idle; `add_machine slot_repos off` or `new` is kept.

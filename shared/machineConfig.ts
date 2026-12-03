@@ -12,6 +12,7 @@
 
 import path from 'node:path';
 import { FEATURE_KEYS, flagValue, type Drift } from './machineBaseline.ts';
+import { PORTAL_HEAL } from './machineStandard.ts';
 import type { Machine } from './types.ts';
 
 export const MACHINE_CONFIG_VERSION = 1;
@@ -898,7 +899,12 @@ export function portalConfigSync(file: Record<string, unknown>, portal: Record<s
     // No agreement on the key yet is the file's: it is the system of record.
     // A key the portal wrote and the daemon is not done with yet (`pending`): the file may still show an older write of the
     // portal's own, never the file's change, so the portal's value stands (w7002 review 4).
-    const portalMoved = o.pending?.includes(k) || (base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]));
+    // w7745 review 11 (P2): the installer's heal writes its standard into a file section where the key was unset
+    // (healPortalToStandard), which can be before the portal's own value reached the file (a turn-on emptied it). So a file
+    // value that is the heal's and not the agreed one never overwrites a value the portal holds: a person's
+    // add_machine slot_repos off or unity_below_normal false stands, and goes into the file.
+    const healed = k in PORTAL_HEAL && portal[k] !== undefined && samePortalValue(k, file[k], PORTAL_HEAL[k].to) && !(base !== undefined && k in base && samePortalValue(k, file[k], base[k]));
+    const portalMoved = healed || o.pending?.includes(k) || (base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]));
     if (!o.installOwned?.includes(k) && !portalMoved) continue;
     changed.push(k);
     delete view[k];

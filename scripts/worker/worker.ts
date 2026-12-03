@@ -4217,7 +4217,7 @@ async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, af
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
-  if (wrote && portalHeal?.raised.length) out.push(`Machine standard (w7745, heal): raised ${portalHeal.raised.length} portal setting(s) in the file to the standard lothsahn approved (2026-12-03), which the portal takes from it: ${portalHeal.raised.join('; ')}.`);
+  if (wrote && portalHeal?.raised.length) out.push(`Machine standard (w7745, heal): raised ${portalHeal.raised.length} portal setting(s) in the file to the machine standard (lothsahn's go of 2026-12-03; slot repos: the w7745 brief), which the portal takes from it: ${portalHeal.raised.join('; ')}.`);
   // w7076: nobody but its owner, administrators and SYSTEM (root) may write it or its folder; the give below comes after.
   out.push(...(await (o.repair ?? ((f: string) => repairMachineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file)));
   // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file

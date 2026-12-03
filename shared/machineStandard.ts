@@ -232,8 +232,10 @@ export function standardLine(gaps: StandardGap[]): string | undefined {
 // - "Yes, turn hostRestage on everywhere through the installer." (hostRestage)
 // - "Yes, turn both on everywhere through the installer." (workerTranscriptLabels, and portal.belowNormal through the
 //   machine config file's portal section: PORTAL_HEAL, which the portal takes from the file under enforce)
-// Not healed, so only reported: the fences (FENCE_DAEMON_KEYS and the macOS and Linux ones: never asked), and
-// portal.slotRepos (a portal setting whose move needs the sandboxes converted first).
+// portal.slotRepos (the brief's own end state, no go needed: NO_GO) is raised the same way, through the file's portal
+// section; the daemon then converts each sandbox only while it is idle or at a placement (machines.md "Slot repos (w5614)"),
+// and storeLock and runnerPlace follow once no worktree is left.
+// Not healed, so only reported: the fences (FENCE_DAEMON_KEYS and the macOS and Linux ones: never asked).
 // The way back: `--machine-standard warn` on an install or update (daemon.json `machineStandard: "warn"`, carried by every
 // update and kept in the machine config file), then the switch's own flag; an update's own flag always wins over the heal.
 
@@ -273,11 +275,13 @@ export const HEAL: Readonly<Record<string, Heal>> = {
  * The portal settings the heal raises (lothsahn, 2026-12-03: "Yes, turn both on everywhere through the installer."): written
  * into the machine config file's portal section by the install's or update's final write (machineConfigWrite), where the
  * portal takes a value that differs from its own (portalConfigSync). Only from unset: a value the portal wrote there (a
- * person's machine_update unity_below_normal false) is theirs and stays. The key as the file holds it, and the list_machines
+ * person's add_machine unity_below_normal false) is theirs and stays. The key as the file holds it, and the list_machines
  * standard key it answers.
  */
 export const PORTAL_HEAL: Readonly<Record<string, Heal & { standard: string }>> = {
   unityBelowNormal: { to: true, from: [undefined], os: ['win32'], standard: 'portal.belowNormal' },
+  // w7745's brief: "slot repos everywhere". Only from unset: a person's 'new' or 'off' stays.
+  slotRepos: { to: 'all', from: [undefined], standard: 'portal.slotRepos' },
 };
 
 const PORTAL_HEAL_KEYS: Readonly<Record<string, true>> = Object.fromEntries(Object.values(PORTAL_HEAL).map((h) => [h.standard, true]));
