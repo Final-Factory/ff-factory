@@ -49,6 +49,71 @@ test('windows: schtasks lists and defines a task the way taskListed and namesFol
   assert.equal(namesFolder(xml.out, path.join(root, 'ffu-runners', 'ffu-wintes')), false);
 });
 
+/**
+ * The block install-ffu-runner.ps1 runs with FFU_RUNNER_NO_REPLACE_TASK=1 (ffu, w7772), word for word but for the
+ * param line and the OK line: the pinned installer is fetched from private ffu at run time, so CI runs this copy.
+ */
+const NO_REPLACE_BLOCK = [
+  'param([string]$task, [string]$dir, [string]$feed)',
+  "$ErrorActionPreference = 'Stop'",
+  '$taskRun = "conhost.exe --headless cmd.exe /c cd /d `"$dir`" && run.cmd"',
+  "if ($env:FFU_RUNNER_NO_REPLACE_TASK -eq '1') {",
+  "  $ErrorActionPreference = 'Continue'",
+  "  $made = 'N' | schtasks /create /it /tn $task /sc once /st 23:59 /sd 01/01/2030 /tr $taskRun 2>&1 | ForEach-Object { \"$_\" }",
+  '  $code = $LASTEXITCODE',
+  "  $ErrorActionPreference = 'Stop'",
+  '  if ($code) { throw "schtasks /create $task failed ($code), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): $(($made -join \' \').Trim())" }',
+  '} else {',
+  '  schtasks /create /f /it /tn $task /sc once /st 23:59 /sd 01/01/2030 /tr $taskRun | Out-Null',
+  '}',
+  'Write-Output "OK: task $task"',
+].join('\r\n');
+
+test('windows: with FFU_RUNNER_NO_REPLACE_TASK=1 the installer keeps a task of that name and stops; without one it makes the task (w7772)', { skip }, async (t) => {
+  const root = tmpDir('adopt-noreplace-', t);
+  const dir = path.join(root, 'ffu-runners', 'ffu-wintest');
+  const name = `ff-adopt-noreplace-${process.pid}`;
+  const script = path.join(root, 'block.ps1');
+  fs.writeFileSync(script, NO_REPLACE_BLOCK);
+  const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // as the daemon runs it: -NonInteractive, stdin not a console (proc.ts run: 'ignore')
+  const block = (env: Record<string, string>) => runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, name, dir], { timeoutMs: 60_000, env: { ...process.env, ...env } });
+  const d = deps(root);
+  const xml = async () => (await d.task('xml', name)).out;
+  const del = () => {
+    try {
+      execFileSync(schtasks, ['/delete', '/f', '/tn', name], { stdio: 'pipe' });
+    } catch {
+      /* none */
+    }
+  };
+  t.after(del);
+  // a person's task of that name, made by hand
+  execFileSync(schtasks, ['/create', '/f', '/tn', name, '/sc', 'once', '/st', '23:59', '/tr', 'cmd.exe /c echo person-made'], { stdio: 'pipe' });
+  const kept = await block({ FFU_RUNNER_NO_REPLACE_TASK: '1' });
+  console.log(`no-replace over a task: exit ${kept.code}: ${`${kept.stdout} ${kept.stderr}`.replace(/\s+/g, ' ').slice(0, 600)}`);
+  assert.notEqual(kept.code, 0, kept.stdout);
+  assert.match(`${kept.stdout}\n${kept.stderr}`, new RegExp(`schtasks /create ${name} failed \\(\\d+\\), so nothing of the task was changed`));
+  assert.doesNotMatch(kept.stdout, /^OK: /m);
+  assert.match(await xml(), /person-made/, 'the person\'s task is kept');
+  assert.equal(namesFolder(await xml(), dir), false);
+  // for the record: schtasks without /f and without the N, its stdin empty, as the daemon's child would have it
+  const bare = await runAsync(schtasks, ['/create', '/it', '/tn', name, '/sc', 'once', '/st', '23:59', '/tr', 'cmd.exe /c echo bare'], { timeoutMs: 30_000 });
+  console.log(`schtasks /create without /f over a task, stdin empty: exit ${bare.code}${bare.timedOut ? ' (timed out)' : ''}: ${`${bare.stdout} ${bare.stderr}`.replace(/\s+/g, ' ').slice(0, 300)}`);
+  assert.match(await xml(), /person-made/, 'and still kept');
+  // no task of that name: the block makes it, naming the folder
+  del();
+  const made = await block({ FFU_RUNNER_NO_REPLACE_TASK: '1' });
+  assert.equal(made.code, 0, `${made.stdout}\n${made.stderr}`);
+  assert.match(made.stdout, /^OK: task /m);
+  assert.ok(namesFolder(await xml(), dir), (await xml()).slice(0, 2000));
+  // a hand install (no switch) still replaces a task of that name
+  execFileSync(schtasks, ['/create', '/f', '/tn', name, '/sc', 'once', '/st', '23:59', '/tr', 'cmd.exe /c echo person-made'], { stdio: 'pipe' });
+  const hand = await block({});
+  assert.equal(hand.code, 0, `${hand.stdout}\n${hand.stderr}`);
+  assert.ok(namesFolder(await xml(), dir), 'replaced, as before');
+});
+
 test('windows: a timed-out installer\'s whole tree is ended by taskkill /T, and the run answers ended (w7705 F5)', { skip }, async (t) => {
   const root = tmpDir('adopt-kill-', t);
   const stage = path.join(root, 'tmp-daemon', 'runner-adopt-x');
