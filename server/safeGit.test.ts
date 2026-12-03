@@ -19,7 +19,16 @@ const slash = (p: string) => p.replace(/\\/g, '/');
 
 // ---------------------------------------------------------------- the lint
 
-/** Where the daemon's, the agent host's and the machine install's code lives (tests and test fixtures aside). */
+/**
+ * Files under those folders that no Medium process runs, each with who runs it. Each is only copied (never imported) by
+ * the code here, as the test below checks: its git runs as the worker that started it, inside the worker's own fence.
+ */
+const WORKER_SIDE: Record<string, string> = {
+  'machine/ffuTestRunner.ts':
+    "cargo's runner in an ffu slot (w7904): ffuSlots.ts copies it into the slot's .cargo/ folder, and cargo runs it in the worker's shell; it runs git (the checkout's fingerprint, taken as the tests end) only when the worker's FF_TEST_HISTORY_DIR is set",
+};
+
+/** Where the daemon's, the agent host's and the machine install's code lives (tests, test fixtures and WORKER_SIDE aside). */
 function sources(): string[] {
   const out: string[] = [];
   const walk = (dir: string) => {
@@ -27,7 +36,7 @@ function sources(): string[] {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (!['node_modules', 'test', 'tray'].includes(e.name)) walk(p);
-      } else if (/\.ts$/.test(e.name) && !/\.test\.ts$/.test(e.name)) out.push(p);
+      } else if (/\.ts$/.test(e.name) && !/\.test\.ts$/.test(e.name) && !WORKER_SIDE[slash(path.relative(ROOT, p))]) out.push(p);
     }
   };
   for (const d of ['server', 'machine', 'shared', path.join('scripts', 'worker')]) walk(path.join(ROOT, d));
@@ -70,7 +79,6 @@ const NOT_GIT: Record<string, string> = {
   'machine/readLog.ts|e': 'the read-log ETW helper (machine/winReadLog.cs, w6599)',
   'machine/longRuns.ts|node': "the long-run keeper: the daemon's Low node copy (w6367)",
   'machine/longRuns.ts|b': "the keeper script's run: Git Bash for agents on the sandbox's nightly_run.sh (w6367)",
-  'machine/ffuTestRunner.ts|exe': 'the program cargo hands its runner: a binary it built (target/<profile>/deps, build scripts, examples), never git (w7904)',
   'machine/ffuSlots.ts|tk': "Windows' taskkill.exe by full path on a brokered ffu-slot run's tree at its time limit (killProcessTree, w5616)",
   'machine/longRuns.ts|tk': "the keeper's time limit and runs/stop: Windows' taskkill.exe on its run's tree (w6367)",
   'machine/longRuns.ts|helper': 'the Windows job-object helper ffjob.exe, around a long run (w6367)',
@@ -174,6 +182,16 @@ test('w5541: no daemon, agent host or install code spawns git past server/safeGi
   const files = sources().map((p) => ({ rel: slash(path.relative(ROOT, p)), text: fs.readFileSync(p, 'utf8') }));
   assert.ok(files.length > 100, `found the sources (${files.length})`);
   assert.deepEqual(gitSpawnProblems(files), []);
+});
+
+test('w7904: a WORKER_SIDE file is run by workers only: no daemon, agent host or install code imports it', () => {
+  const files = sources().map((p) => ({ rel: slash(path.relative(ROOT, p)), text: fs.readFileSync(p, 'utf8') }));
+  for (const rel of Object.keys(WORKER_SIDE)) {
+    assert.ok(fs.existsSync(path.join(ROOT, rel)), `${rel} exists`);
+    const base = path.basename(rel).replace(/\.ts$/, '');
+    const re = new RegExp(`(?:from|import\\()\\s*['"][^'"]*/${base}(?:\\.ts)?['"]`);
+    assert.deepEqual(files.filter((f) => re.test(f.text)).map((f) => f.rel), [], `nothing imports ${rel}`);
+  }
 });
 
 test('w5541: the lint catches a raw git spawn, an aliased one and a new generic runner', () => {

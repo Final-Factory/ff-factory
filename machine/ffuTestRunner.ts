@@ -10,9 +10,9 @@
 // exits, with the binary's exit code or signal). Once it ends, its tests' results and times join the one local test record
 // of its cargo run (`<stamp>-<8 hex>.running.json` in FF_TEST_HISTORY_DIR, owned by cargo's pid, the runner's parent), which
 // the machine daemon sends once cargo has exited (machine/testHistorySpool.ts): one record per `cargo test`, not one per
-// binary; the daemon adds the checkout's fingerprint (`checkout`: where cargo ran) with FF Factory's fenced git. Everything else (`cargo run`, doctests, a person's shell, a binary that
+// binary, and the checkout's fingerprint taken once. Everything else (`cargo run`, doctests, a person's shell, a binary that
 // is no libtest) runs untouched. A record that cannot be written changes nothing.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -144,6 +144,31 @@ export function binaryTests(pkg: string, target: string, exit: string | undefine
   return got;
 }
 
+const git = (cwd: string, ...args: string[]) => {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  return r.status === 0 ? r.stdout.trim() : '';
+};
+
+/** The checkout's head, base (merge base with origin/main), branch and each path that differs from the base with its blob hash. */
+export function fingerprint(cwd: string): Record<string, unknown> {
+  const top = git(cwd, 'rev-parse', '--show-toplevel');
+  if (!top) return {};
+  const head = git(top, 'rev-parse', 'HEAD');
+  const base = git(top, 'merge-base', 'HEAD', 'origin/main');
+  const branch = git(top, 'rev-parse', '--abbrev-ref', 'HEAD');
+  const out: Record<string, unknown> = { project: top, head, base, branch };
+  if (!base) return out;
+  const paths = [...new Set([...git(top, 'diff', '--name-only', base).split('\n'), ...git(top, 'ls-files', '--others', '--exclude-standard').split('\n')])].filter(Boolean).sort();
+  if (paths.length > 2000) return { ...out, changesTruncated: true };
+  const there = paths.filter((p) => fs.existsSync(path.join(top, p)) && fs.statSync(path.join(top, p)).isFile());
+  const hashes = there.length ? git(top, 'hash-object', '--', ...there).split('\n') : [];
+  // a hash that failed (a file gone meanwhile, a path git quotes): no changes, so the run is labelled unknown, never compared
+  if (hashes.length !== there.length || hashes.some((h) => !/^[0-9a-f]{40,64}$/.test(h))) return out;
+  const got = new Map(there.map((p, i) => [p, hashes[i] ?? '']));
+  out.changes = Object.fromEntries(paths.map((p) => [p, got.get(p) || 'deleted']));
+  return out;
+}
+
 const iso = (t: number) => new Date(t).toISOString();
 const stamp = (t: number) => iso(t).replace(/[-:]/g, '').replace(/\.(\d{3})Z$/, '$1Z');
 
@@ -214,7 +239,7 @@ export function writeRecord(dir: string, tests: readonly RunnerTest[], started: 
       rec = {
         ...(owner === undefined ? {} : { owner: { pid: owner } }),
         version: 1, repo: FFU_REPO, mode, started: iso(started), finished: iso(finished), machine: env.FF_MACHINE_ID ?? os.hostname(),
-        checkout: cwd, ...(env.FF_SESSION_ID ? { session: env.FF_SESSION_ID } : {}), tmp: env.TMPDIR ?? env.TEMP ?? '',
+        ...fingerprint(cwd), ...(env.FF_SESSION_ID ? { session: env.FF_SESSION_ID } : {}), tmp: env.TMPDIR ?? env.TEMP ?? '',
         tests,
       };
     }

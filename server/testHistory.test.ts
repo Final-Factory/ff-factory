@@ -23,7 +23,7 @@ import {
 } from './testHistory.ts';
 import { BATCH_ARTIFACT, EDITMODE_ARTIFACT, TestHistoryCi, prDiffFrom, sourceOf, type ArtifactRef, type TestHistoryGh } from './testHistoryCi.ts';
 import { DatabaseSync } from 'node:sqlite';
-import { ROOT_SPOOL_DIR, STALE_MS, TestHistorySpool, checkoutFingerprint, SPOOL_DIR, sandboxOfProject } from '../machine/testHistorySpool.ts';
+import { ROOT_SPOOL_DIR, STALE_MS, TestHistorySpool, SPOOL_DIR, sandboxOfProject } from '../machine/testHistorySpool.ts';
 import { tmpDir } from './testTmp.ts';
 
 // The per-test history (w4922, docs/test-history.md): what goes in, how failures are labelled, the queries.
@@ -444,56 +444,6 @@ test("w7904: an ffu cargo run's running record is sent once its owner (cargo) ha
   spool.tick();
   assert.deepEqual(sent, [{ type: 'test_history', file: '20261203T080000000-000000a1.json' }], 'cargo exited: sent as finished, same key');
   assert.deepEqual(fs.readdirSync(dir).sort(), ['20261203T080000000-000000a1.json', game]);
-});
-
-test("w7904: the spool reads an ffu record's checkout fingerprint (fenced git, off the event loop) before it sends it; one that fails still goes", async () => {
-  const root = tmp('spool-fp');
-  const dir = path.join(root, SPOOL_DIR);
-  fs.mkdirSync(dir, { recursive: true });
-  const ok = '20261203T080000000-000000b1.json';
-  const bad = '20261203T080001000-000000b2.json';
-  fs.writeFileSync(path.join(dir, ok), JSON.stringify({ version: 1, checkout: '/w/ffu/crates/a', tests: [] }));
-  fs.writeFileSync(path.join(dir, bad), JSON.stringify({ version: 1, checkout: '/gone', tests: [] }));
-  const sent: string[] = [];
-  const asked: string[] = [];
-  const spool = new TestHistorySpool({
-    places: () => [{ id: 'slot4', path: root }],
-    send: (m) => (sent.push(m.type === 'test_history' ? m.record : ''), true),
-    fingerprint: async (cwd) => {
-      asked.push(cwd);
-      if (cwd === '/gone') throw new Error('no such folder');
-      return { project: '/w/ffu', head: 'h1', base: 'b1', branch: 'x', changes: { 'crates/a/src/lib.rs': 'abc' } };
-    },
-  });
-  assert.equal(spool.tick(), 0, 'nothing sent while the fingerprints are read');
-  spool.tick();
-  assert.deepEqual(asked, ['/w/ffu/crates/a', '/gone'], 'each read once');
-  await new Promise((r) => setImmediate(r));
-  spool.tick();
-  const got = sent.map((r) => JSON.parse(r) as Record<string, unknown>);
-  assert.equal(got.length, 2);
-  assert.deepEqual(got[0], { version: 1, tests: [], project: '/w/ffu', head: 'h1', base: 'b1', branch: 'x', changes: { 'crates/a/src/lib.rs': 'abc' } });
-  assert.deepEqual(got[1], { version: 1, tests: [] });
-});
-
-test('w7904: checkoutFingerprint reads head, base, branch and each changed path with its hash', async () => {
-  const repo = tmp('fp-repo');
-  fs.writeFileSync(path.join(repo, 'new.rs'), 'x');
-  const calls: string[] = [];
-  const git = async (cwd: string, args: string[]) => {
-    calls.push(args[0]!);
-    const a = args.join(' ');
-    if (a === 'rev-parse --show-toplevel') return repo;
-    if (a === 'rev-parse HEAD') return 'h';
-    if (a === 'merge-base HEAD origin/main') return 'b';
-    if (a === 'rev-parse --abbrev-ref HEAD') return 'br';
-    if (a === 'diff --name-only b') return 'gone.rs';
-    if (a.startsWith('ls-files')) return 'new.rs';
-    if (a === 'hash-object -- new.rs') return 'n1';
-    return '';
-  };
-  assert.deepEqual(await checkoutFingerprint(repo, git), { project: repo, head: 'h', base: 'b', branch: 'br', changes: { 'gone.rs': 'deleted', 'new.rs': 'n1' } });
-  assert.deepEqual(await checkoutFingerprint('/nowhere', async () => ''), {});
 });
 
 test('hand labels are recorded as whose they are: a worker replaces the labeller, a person replaces a worker, never the other way', async () => {

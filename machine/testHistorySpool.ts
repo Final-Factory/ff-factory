@@ -13,7 +13,6 @@
 // after they have left.
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitExecFile } from '../server/safeGit.ts';
 
 export const SPOOL_DIR = path.join('Library', 'FFTestHistory');
 /** The machine-wide spool under the worker root: a run in any project (a temp worktree too) lands here. */
@@ -109,37 +108,6 @@ export function sandboxOfProject(project: string | undefined, places: readonly S
   return '';
 }
 
-/** git in cwd through server/safeGit.ts's fence; '' when it fails. */
-const fencedGit = (cwd: string, args: string[]) =>
-  new Promise<string>((resolve) => gitExecFile(args, { cwd, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (e, out) => resolve(e ? '' : out.trim())));
-
-/**
- * w7904: the fingerprint of the checkout an ffu cargo run's record names (`checkout`): its head, base (merge base with
- * origin/main), branch and each path that differs from the base with its blob hash, read by the daemon with fenced git
- * (the runner in the slot runs no git). {} for a folder that is no checkout.
- */
-export async function checkoutFingerprint(cwd: string, git: (cwd: string, args: string[]) => Promise<string> = fencedGit): Promise<Record<string, unknown>> {
-  const top = await git(cwd, ['rev-parse', '--show-toplevel']);
-  if (!top) return {};
-  const [head, base, branch] = await Promise.all([git(top, ['rev-parse', 'HEAD']), git(top, ['merge-base', 'HEAD', 'origin/main']), git(top, ['rev-parse', '--abbrev-ref', 'HEAD'])]);
-  const out: Record<string, unknown> = { project: top, head, base, branch };
-  if (!base) return out;
-  const [diff, others] = await Promise.all([git(top, ['diff', '--name-only', base]), git(top, ['ls-files', '--others', '--exclude-standard'])]);
-  const paths = [...new Set([...diff.split('\n'), ...others.split('\n')])].filter(Boolean).sort();
-  if (paths.length > 2000) return { ...out, changesTruncated: true };
-  const there = paths.filter((p) => {
-    try {
-      return fs.statSync(path.join(top, p)).isFile();
-    } catch {
-      return false;
-    }
-  });
-  const hashes = there.length ? (await git(top, ['hash-object', '--', ...there])).split('\n') : [];
-  const got = new Map(there.map((p, i) => [p, hashes[i] ?? '']));
-  out.changes = Object.fromEntries(paths.map((p) => [p, got.get(p) || 'deleted']));
-  return out;
-}
-
 export class TestHistorySpool {
   /** Sent and not yet answered: "<sandbox>/<file>" → when, and the file's full path. */
   private readonly sent = new Map<string, { at: number; full: string }>();
@@ -152,51 +120,14 @@ export class TestHistorySpool {
   private readonly now: () => number;
 
   private readonly alive: (pid: number) => boolean;
-  private readonly fingerprint: (cwd: string) => Promise<Record<string, unknown>>;
-  /** Finished records whose checkout's fingerprint is being read, by full path (w7904). */
-  private readonly filling = new Set<string>();
 
-  constructor(o: { places: () => SpoolPlace[]; root?: string; send: SpoolSend; log?: (line: string) => void; now?: () => number; alive?: (pid: number) => boolean; fingerprint?: (cwd: string) => Promise<Record<string, unknown>> }) {
+  constructor(o: { places: () => SpoolPlace[]; root?: string; send: SpoolSend; log?: (line: string) => void; now?: () => number; alive?: (pid: number) => boolean }) {
     this.alive = o.alive ?? pidAlive;
-    this.fingerprint = o.fingerprint ?? ((cwd) => checkoutFingerprint(cwd));
     this.places = o.places;
     this.root = o.root;
     this.send = o.send;
     this.log = o.log ?? (() => {});
     this.now = o.now ?? Date.now;
-  }
-
-  /**
-   * w7904: a finished ffu record that names its `checkout` but has no fingerprint yet: read it off the event loop and write it
-   * into the file (which a later tick sends); true while that is under way. A fingerprint that fails still drops `checkout`,
-   * so the record goes, unlabelled by its changes.
-   */
-  private fillCheckout(full: string, record: string): boolean {
-    if (this.filling.has(full)) return true;
-    let rec: Record<string, unknown>;
-    try {
-      rec = JSON.parse(record) as Record<string, unknown>;
-    } catch {
-      return false;
-    }
-    if (typeof rec.checkout !== 'string') return false;
-    const cwd = rec.checkout;
-    this.filling.add(full);
-    const write = (fp: Record<string, unknown>) => {
-      try {
-        if (!fs.existsSync(full)) return;
-        const { checkout: _, ...rest } = rec;
-        const part = `${full}.${process.pid}.part`;
-        fs.writeFileSync(part, JSON.stringify({ ...rest, ...fp }));
-        fs.renameSync(part, full);
-      } catch (e) {
-        this.log(`test history: ${full}: ${(e as Error).message}`);
-      }
-    };
-    this.fingerprint(cwd)
-      .then(write, (e: Error) => (this.log(`test history: ${full}: no fingerprint of ${cwd}: ${e.message}`), write({})))
-      .finally(() => this.filling.delete(full));
-    return true;
   }
 
   private key(sandbox: string, file: string) {
@@ -261,7 +192,6 @@ export class TestHistorySpool {
             continue;
           }
           const record = fs.readFileSync(full, 'utf8');
-          if (this.fillCheckout(full, record)) continue;
           let sandbox = d.sandbox;
           if (sandbox === undefined) {
             let project: string | undefined;
