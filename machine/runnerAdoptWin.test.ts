@@ -66,7 +66,7 @@ const NO_REPLACE_BLOCK = [
   "  $ErrorActionPreference = 'Stop'",
   '  if ($code) { throw "schtasks /create $task failed ($code), so nothing of the task was changed (FFU_RUNNER_NO_REPLACE_TASK=1; a task of that name may be there already): $(($made -join \' \').Trim())" }',
   '  $acts = @((Get-ScheduledTask -TaskName $task).Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" })',
-  '  if (-not ($acts -join "`n").Contains("cd /d `"$dir`" && run.cmd")) { throw "schtasks /create $task answered 0 but the task runs \'$($acts -join \'; \')\', not $dir; it was left as it is (FFU_RUNNER_NO_REPLACE_TASK=1)" }',
+  '  if (-not ($acts -join "`n").Replace(\'"\', \'\').Contains("cd /d $dir && run.cmd")) { throw "schtasks /create $task answered 0 but the task runs \'$($acts -join \'; \')\', not $dir; it was left as it is (FFU_RUNNER_NO_REPLACE_TASK=1)" }',
   '} else {',
   '  schtasks /create /f /it /tn $task /sc once /st 23:59 /sd 01/01/2030 /tr $taskRun | Out-Null',
   '}',
