@@ -861,10 +861,22 @@ test('review w7747 D: rpcCallLong reads an answer with no JSON, or one that brea
   fs.writeFileSync(path.join(dir, 'rpc.json'), JSON.stringify({ v: 1, port: (server.address() as { port: number }).port }));
   const env = { [RPC_ENV]: path.join(dir, 'rpc.json'), [TOKEN_ENV]: 't' };
   // Two minutes each, far past this test's run; review w7766 3: one left armed is counted here, so the test fails at once and the file ends within 2 min instead of hanging.
-  const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
-  const before = timers();
+  // Only the timers rpcCallLong arms are counted (w7898: counting every Timeout in the process read 4 for 5 on CI when an
+  // earlier test's timer fired in between).
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const armed = new Set<unknown>();
+  let arms = 0;
+  t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+    const h = realSet(fn, ms, ...rest);
+    if (ms === 120_000) { arms++; armed.add(h); }
+    return h;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, 'clearTimeout', ((h: Parameters<typeof clearTimeout>[0]) => { armed.delete(h); realClear(h); }) as typeof clearTimeout);
   await assert.rejects(rpcCallLong('ffu/nojson', {}, env, 120_000), RpcTimedOut);
   await assert.rejects(rpcCallLong('ffu/broken', {}, env, 120_000), RpcTimedOut);
   await new Promise((r) => setImmediate(r));
-  assert.equal(timers(), before, 'no timer left armed');
+  t.mock.restoreAll();
+  assert.equal(arms, 2, 'each call armed its timer');
+  assert.equal(armed.size, 0, 'no timer left armed');
 });
