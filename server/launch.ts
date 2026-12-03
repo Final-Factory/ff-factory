@@ -47,6 +47,7 @@ export const TEST_HISTORY_ARGS = {
   limit: z.number().int().min(1).max(200).optional().describe('At most this many rows; default 20 (sql: 200).'),
   sources: z.array(z.enum(TEST_HISTORY_SOURCES)).max(5).optional().describe('Only runs of these sources; default all.'),
   test: z.string().max(300).optional().describe("A part of the test's full name (query test needs it)."),
+  repo: z.string().max(140).optional().describe('w7904: only this repository\'s tests: "ffu" (Final-Factory/ffu, the Rust engine) or "FinalFactory" (the game), or owner/name; default both.'),
   byRate: z.boolean().optional().describe('false_positives: rank by fp / runs instead of count.'),
   minRuns: z.number().int().min(1).max(100000).optional().describe('false_positives with byRate: at least this many runs; default 5.'),
   performance: z.boolean().optional().describe('Include Performance-tagged tests (left out by default).'),

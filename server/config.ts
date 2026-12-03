@@ -449,9 +449,10 @@ export interface Config {
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string };
   /**
    * The per-test history (w4922, server/testHistory.ts, docs/test-history.md): CI's test artifacts of repo
-   * (Final-Factory/FinalFactory) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
+   * (Final-Factory/FinalFactory) and, since w7904, ffu's `ffu-test-results-*` artifacts of ffuRepo (Final-Factory/ffu; '' reads
+   * none) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
    */
-  testHistory?: { enabled?: boolean; repo?: string; backfillDays?: number };
+  testHistory?: { enabled?: boolean; repo?: string; ffuRepo?: string; backfillDays?: number };
   /**
    * The daily merge-gate tuning (w4928, server/gateTuning.ts, docs/gate-tuning.md), from the per-test history: on unless
    * enabled is false, due from hourUtc (9) each day; its one request a day for the tests the gate missed is auto-approved

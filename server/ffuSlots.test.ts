@@ -94,6 +94,10 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   assert.match(cfg, /^\[build\]$/m);
   assert.match(cfg, /^incremental = false$/m, 'w5499: a slot builds with incremental off, as ffu CI does');
   assert.ok(cfg.includes(`target-dir = ${JSON.stringify(slotTarget(root, id).split(path.sep).join('/'))}`), cfg);
+  // w7904: binaries run through the slot's own copy of FF Factory's test runner, on the node FF Factory runs.
+  const runner = path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'ffu-test-runner.ts');
+  assert.ok(fs.readFileSync(runner, 'utf8').includes('FF_TEST_HISTORY_DIR'), 'the runner is copied into the slot');
+  assert.ok(cfg.includes(`runner = [${JSON.stringify(process.execPath.split(path.sep).join('/'))}, ${JSON.stringify(runner.split(path.sep).join('/'))}]`), cfg);
   fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
   fs.writeFileSync(path.join(slotTarget(root, id), 'debug', 'warm.rlib'), 'x');
 

@@ -994,13 +994,31 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
  * so a build in the checkout lands in the slot's target even without CARGO_TARGET_DIR (a new shell, a script that resets
  * its environment), never in a second `ffu/target` beside it. The environment variable still wins when it is set.
  */
-export function writeSlotCargoConfig(root: string, id: string): void {
+export function writeSlotCargoConfig(root: string, id: string, node: string = process.execPath, runnerSource: string = path.join(import.meta.dirname, 'ffuTestRunner.ts')): void {
   const file = path.join(slotDir(root, id), '.cargo', 'config.toml');
+  // w7904: every binary cargo runs in the slot starts through FF Factory's runner (machine/ffuTestRunner.ts, its own copy
+  // beside this file, so an update never pulls it from under a running test), which records a worker's libtest results and
+  // times for the test history (docs/test-history.md) and passes everything else through untouched. The take and the
+  // daemon's sweep rewrite it, so an update's new node path reaches a held slot within one sweep.
+  const runner = path.join(path.dirname(file), 'ffu-test-runner.ts');
+  let runs = false;
+  try {
+    const src = fs.readFileSync(runnerSource, 'utf8');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(runner) || fs.readFileSync(runner, 'utf8') !== src) {
+      fs.writeFileSync(`${runner}.tmp`, src);
+      fs.renameSync(`${runner}.tmp`, runner);
+    }
+    runs = fs.existsSync(node);
+  } catch {
+    // best effort: without the runner the slot builds and tests as before, unrecorded
+  }
+  const runnerLines = runs ? `# w7904: FF Factory's test runner records libtest results for the test history; FF_FFU_TEST_RUNNER=off skips the record.\n[target.'cfg(all())']\nrunner = [${JSON.stringify(fwd(node))}, ${JSON.stringify(fwd(runner))}]\n` : '';
   // w5499: incremental off, as ffu CI builds (ci.yml, CARGO_INCREMENTAL: 0). debug/incremental was the biggest and fastest
   // growing part of every slot target (BEAST slot2: 38 of 55 GB; a fresh workspace test build 14.2 GB with it, 9.1 GB
   // without) for an edit rebuild about 60 s faster (docs/ffu-sandboxes.md, "Incremental off"). CARGO_INCREMENTAL=1 in a
   // worker's shell turns it back on for a tight edit loop; the clean-up drops an idle incremental cache.
-  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n# w5499: incremental off, as ffu CI builds; CARGO_INCREMENTAL=1 turns it on for one shell.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\nincremental = false\n`;
+  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n# w5499: incremental off, as ffu CI builds; CARGO_INCREMENTAL=1 turns it on for one shell.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\nincremental = false\n${runnerLines}`;
   try {
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1370,6 +1388,8 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
     // w6803: rescues GitHub refused before, first, so their branches reach origin on a later sweep.
     retryRescuePushes(d, st);
     for (const s of st.slots) {
+      // w7904: keep each slot's runner on the node this FF Factory runs (an update moves it); a no-op when unchanged.
+      if (!d.session && fs.existsSync(slotDir(d.root, s.id))) writeSlotCargoConfig(d.root, s.id);
       if (!s.holder || s.holder === d.session) continue;
       if (!d.session && holderRuns(d, s.holder)) continue;
       const f = slotFree(d, s);

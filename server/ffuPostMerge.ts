@@ -151,6 +151,8 @@ export interface FfuPostMergeDeps {
   /** w7754: opens a named culprit's revert as a pull request and merges it on green (batchRevert.ts). */
   reverts?: Pick<BatchReverts, 'open'> & Partial<Pick<BatchReverts, 'attach'>>;
   now?: () => number;
+  /** w7904: every verdict read, for the per-test history's labels of the red run's failures (TestHistory.noteMainVerdict). */
+  onVerdict?: (repo: string, v: PostMergeVerdict) => void;
 }
 
 const short = (sha: string) => sha.slice(0, 10);
@@ -266,7 +268,15 @@ export class FfuPostMergeWatch {
         continue;
       }
       // False when the reverted pull request could not be read: looked at again at the next look, until it is 48 hours old.
-      if (!(await this.route(s, run, parsePostMergeVerdict(log), did))) continue;
+      const verdict = parsePostMergeVerdict(log);
+      if (verdict) {
+        try {
+          this.d.onVerdict?.(s.repo, verdict);
+        } catch (e) {
+          console.warn(`ffu post-merge: the test history did not take run ${run.id}'s verdict: ${(e as Error).message}`);
+        }
+      }
+      if (!(await this.route(s, run, verdict, did))) continue;
       this.markSeen(run);
       this.save();
     }

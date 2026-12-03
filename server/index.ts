@@ -722,7 +722,8 @@ machines.testHistory = (id, sandbox, file, record) => {
   // In the writer thread (w6415: 13.2 s on the loop on 2026-11-27); the daemon is answered once the run is committed, and
   // sends the file again later when it is not.
   return testHistory
-    .addRunApart({ ...r.info, source: 'local', key, repo: testHistorySettings(cfg).repo, machine: id, sandbox: sandbox || undefined, ...tags }, r.tests)
+    // w7904: an ffu record names its repository (Final-Factory/ffu); the game's recorder names none.
+    .addRunApart({ ...r.info, source: 'local', key, repo: r.info.repo ?? testHistorySettings(cfg).repo, machine: id, sandbox: sandbox || undefined, ...tags }, r.tests)
     .then(() => ({ ok: true }));
 };
 // A run's workers as it starts: the daemon sends its finished file later, maybe after the worker has left the sandbox.
@@ -1247,7 +1248,11 @@ const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: 
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
 // ffu's post-merge revert verdicts to the reverted PR's request (w4930).
-const ffuPostMerge = new FfuPostMergeWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
+const ffuPostMerge = new FfuPostMergeWatch({
+  cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts,
+  // w7904: the culprit job's verdict labels the red main run's failures in the per-test history.
+  onVerdict: (repo, v) => void testHistory.idle().then(() => testHistory.noteMainVerdict(repo, v)).catch((e: Error) => console.warn(`test history: ffu verdict: ${e.message}`)),
+}).start();
 const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) }).start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) }).start();
 

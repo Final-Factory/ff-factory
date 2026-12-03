@@ -12,6 +12,10 @@ agents having to remember or do work to ensure the runs appear" and "the actual 
 deterministically with every work order"). Orchestrators and workers query it with the `test_history` tool, and may add a
 label by hand, recorded as theirs. The game repo's side is `Documentation/Test-History.md` there.
 
+Since w7904 it also keeps the Rust tests of Final Factory Universe (Final-Factory/ffu) beside the game's (lothsahn: "record
+FFU's tests in the ledger too: every PR, main and local run, with times and flaky labels"). Every test row carries its
+repository (`tests.repo`), and `repo: "ffu"` narrows any query to FFU's tests. See [FFU's tests](#ffus-tests-w7904) below.
+
 ## Where the runs come from
 
 | Source (`runs.source`) | What | How it arrives |
@@ -68,7 +72,10 @@ label by hand, recorded as theirs. The game repo's side is `Documentation/Test-H
 | A person's own editor outside FF Factory (no `FF_WORKER_ROOT`, not in a sandbox) | no | its file stays in that project's `Library/FFTestHistory/`, which no daemon reads |
 | The game repo's `scripts/tests` (Python unittest), locally or in CI | no | not a Unity run; a recorder is separate work |
 | FF Factory's own `npm test` | no | separate work |
-| ffu's `cargo test` | no | another repo, its own runners; separate work |
+| ffu's PR gate, and main's `check`, `check-oracle` and Windows `test` legs | yes (w7904) | their `ffu-test-results-*` artifacts ([FFU's tests](#ffus-tests-w7904)) |
+| `cargo test` or `tools/run_tests_parallel.py` in an ffu slot, by a worker | yes (w7904) | the slot's cargo runner or `run_tests_parallel.py` writes to `$FF_TEST_HISTORY_DIR`; tagged `session` |
+| ffu's other CI jobs (crosscheck, lavapipe, benches, nightly fuzz) | no | they run no libtest suite through `run_tests_parallel.py`; to record one, give it an upload step |
+| `cargo test` in an ffu checkout outside a slot, or in a person's shell | no | there is no runner, or no `FF_TEST_HISTORY_DIR` |
 | The nightly e2e | no | its intake keeps only a night's failing and flaky scenarios (`server/nightlyRules.ts` `NightlyReport`), with no passes or times |
 
 **Where the daemon reads (w5616).** The per-slot write fence lets a sandbox write only its own folders, so the daemon gives
@@ -79,6 +86,70 @@ worktree's run, and a recorder from before this change), then every subfolder wi
 is the sandbox; a link is not followed), then each sandbox's `Library/FFTestHistory/`; the delete after the portal's answer
 looks in all of them. The recorder side (it prefers `FF_TEST_HISTORY_DIR`) is a separate game repo change; until it lands,
 the recorder keeps writing the top folder, which the daemon still reads.
+
+## FFU's tests (w7904)
+
+**Names.** An FFU test is named `<package>/<target>::<module path>::<test>`, for example
+`ffu-sim/ffu_sim::belt::tests::moves`. Its class is everything before the last `::`. Sometimes a binary fails without
+naming a failing test: a crash, an abort, or the OOM killer. Then it is recorded as one failing
+`<package>/<target>::(binary)` entry, with its exit.
+
+**Times.** libtest times each test only with `-Z unstable-options --report-time`. That option is unstable, so
+`RUSTC_BOOTSTRAP=1` is set in the test binary's own environment only; the compiler and the build never see it. The flags
+are left off in two cases:
+- a `harness = false` target (ffu-crash's `monitor`, ffu-crash-receiver's `route`);
+- a caller that set libtest's output itself (`--format`, `--list`, `-q`, `-Z`).
+
+**CI.** The writer is ffu's `tools/test_results.py` (ffu PR #1587).
+- `tools/run_tests_parallel.py` writes one record per run to `$RUNNER_TEMP/ffu-test-results`.
+- ci.yml uploads it as `ffu-test-results-<job>-<os>-<index>-<attempt>` after each step that runs it: the PR `gate`, and
+  main's `check`, `check-oracle` and Windows `test`. The upload keeps it 30 days, runs `if: always()`, and is
+  `continue-on-error`.
+- No test runs twice, and no job is added.
+- The collector lists ffu's artifacts unfiltered, because their names differ by job, and picks the ones with this prefix.
+  ffu has its own budget of 12 downloads and 5 pages per look, so the game's artifacts never wait on ffu's.
+- `runs.mode` is the job and OS (`gate-Linux`).
+- The source comes from `ffuSourceOf`:
+  - a pull request's run is `pr-gate`;
+  - a push to main, or a dispatch on main (the culprit job's verify run), is `master-batch`;
+  - a push of a `v*` tag is `release`;
+  - anything else is `ci-other`.
+
+**Locally.** In an ffu slot, every binary cargo runs starts through FF Factory's runner, `machine/ffuTestRunner.ts`.
+- `writeSlotCargoConfig` copies the runner to `<slot>/.cargo/ffu-test-runner.ts` and names it as the
+  `[target.'cfg(all())'] runner` in the slot's `.cargo/config.toml`. It does this on every take and every sweep, so after an
+  update a held slot gets the new node path.
+- The runner records a binary only when it is a libtest binary in `deps/` and `FF_TEST_HISTORY_DIR` is set (a worker's
+  shell). It then adds the timing flags, passes the output through as it comes, and writes one local record per binary.
+- Anything else runs untouched: `cargo run`, a person's shell, a binary that is not libtest.
+- `FF_FFU_TEST_RUNNER=off` turns the record off.
+- `run_tests_parallel.py` runs the binaries itself, not through cargo's runner, so it writes its own record there.
+- If a record fails to write, the binary's output and exit stay the same.
+- The daemon's spool sends both kinds of record like any local run, tagged `session` by `FF_SESSION_ID`.
+
+**Labels.** A gate or local failure is labelled the same way as the game repo's (below), using ffu's paths.
+- Test files: anything under a crate's `tests/` or `benches/`, a `tests.rs`, a `*_test.rs` or `*_tests.rs`, or `fuzz/`.
+- Game code: the rest of `crates/`, plus `golden/`, `assets/`, `Cargo.toml`, `Cargo.lock` and the toolchain files.
+- A pull request's diff is taken against `main`.
+
+A failure on main is labelled by the culprit job's verdict on that red run (w7728). `server/ffuPostMerge.ts` reads the job's
+`POSTMERGE_VERDICT` line and keeps it in `main_verdicts`.
+
+| Verdict | Label |
+|---|---|
+| `not reproduced` (the failed checks passed again at the same commit) | `fp` |
+| a culprit was bisected (`named`, `reverted`, `already reverted`, `would revert`) | `detect`, naming its pull request |
+| any other verdict | `unknown` |
+| no verdict at that commit a day later | `unknown` |
+
+The job judges the whole run, not each test. So a flaky test that fails in the same red run as a culprit's failure is
+labelled `detect` too.
+
+The master-line streak rule (w5465) holds per repository. The merge-gate tuning ([gate-tuning.md](gate-tuning.md)) reads
+only the game repo's tests.
+
+**Backfill.** ffu kept no per-test results before #1587, so there is no older FFU history to read. It starts with the first
+CI run after #1587 merged, and with the first local run after the portal and the machine's daemon updated.
 
 ## Labels
 
@@ -152,8 +223,10 @@ loop the old way. In the writer thread the loop was held at most 29 ms.
 
 ## The tables
 
-- `tests(id, name, class, categories, performance, first_seen, last_seen)`: `performance` = tagged
-  `[Category("Performance")]`. The ready-made queries leave these tests out unless `performance: true`.
+- `tests(id, name, class, categories, performance, first_seen, last_seen, repo)`: `performance` = tagged
+  `[Category("Performance")]`. The ready-made queries leave these tests out unless `performance: true`. `repo` is
+  `Final-Factory/FinalFactory` or `Final-Factory/ffu` (w7904). A database made before w7904 fills it with the game repo's.
+- `main_verdicts(repo, sha, verdict, culprit, pr, why, at)`: ffu's culprit job's verdict for each red main commit (w7904).
 - `runs(id, source, key, repo, ci_run, attempt, sha, base, pr, branch, machine, sandbox, requests, sessions, tagged,
   started, finished, mode, tests, passed, failed, skipped, total_ms, verdict, changes, url, recorded)`: `requests` and
   `sessions` are comma lists; `tagged` is how a local run's request was found (above); `verdict` starts "incomplete" for
@@ -176,7 +249,8 @@ only; `set_label` is its one write.
 
 | Call | Answers |
 |---|---|
-| `{query: "summary"}` | runs per source, labels, since when |
+| `{query: "summary"}` | runs per repository and source, labels, since when |
+| `{query: "slowest", repo: "ffu"}` | any query narrowed to one repository: `ffu`, `FinalFactory` or `owner/name` (w7904); without it, both |
 | `{query: "slowest", limit: 10}` | slowest by average time |
 | `{query: "false_positives", byRate: true, minRuns: 5, limit: 10}` | most false positives by rate (leave out byRate for count) |
 | `{query: "detections", limit: 10}` | most correct detections |

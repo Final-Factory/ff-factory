@@ -17,6 +17,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | `ffu-sandboxes/slot<N>/ffu` | a git worktree of it: the worker's checkout |
 | `ffu-sandboxes/slot<N>/target` | the slot's `CARGO_TARGET_DIR`, kept between workers. It sits outside the checkout, so a reset or a `git clean` never touches it |
 | `ffu-sandboxes/slot<N>/.cargo/config.toml` | `[build] target-dir` naming the slot's target (w4258), written on every `take`: cargo reads config from the folders above where it runs, so a build in the checkout lands in the slot's target even in a shell without `CARGO_TARGET_DIR` |
+| `ffu-sandboxes/slot<N>/.cargo/ffu-test-runner.ts` | FF Factory's cargo runner (w7904, `machine/ffuTestRunner.ts`), named in that `config.toml` and rewritten on every take and sweep: it records a worker's libtest results and times for the test history ([test-history.md](test-history.md#ffus-tests-w7904)) and runs every other binary untouched |
 | `ffu-sandboxes/slot<N>/bin` | where a script copies `ffu-server.exe` to run it (w5442): it has a firewall rule, a temp folder has none |
 | `ffu-sandboxes/slots.json` | each slot's holder (the session id), branch and last use |
 | `ffu-sandboxes/.lock` | a folder made atomically around every change, its `owner` naming the session and process; another worker takes it over at once when that process no longer runs, else after 15 min (w7548) |
