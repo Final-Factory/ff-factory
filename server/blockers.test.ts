@@ -200,7 +200,7 @@ test('w829: the checks of #1338 (w814) and #1335 (w818) as they finished read as
   }
   // #1328 (w808): its editmode job hung and was cancelled after 90 minutes: done, and named as cancelled, not failed (w7945). No times here: ranLong, so a CI hold never holds it.
   const cancelled = checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'Test in editmode', status: 'COMPLETED', conclusion: 'CANCELLED' }, { name: 'Release', status: 'COMPLETED', conclusion: 'SKIPPED' }] }, 'Final-Factory/FinalFactory#1328');
-  assert.deepEqual(cancelled, { done: true, cancelled: true, ranLong: true, text: 'CI on Final-Factory/FinalFactory#1328 finished: 1 of 2 checks cancelled, not failed (Test in editmode)' });
+  assert.deepEqual(cancelled, { done: true, cancelled: true, ranLong: true, cancelId: 'checks:', text: 'CI on Final-Factory/FinalFactory#1328 finished: 1 of 2 checks cancelled, not failed (Test in editmode)' });
 });
 
 test('w829: Actions runs, the reading without Checks permission: running, green, red, cancelled (#1328), none yet', () => {

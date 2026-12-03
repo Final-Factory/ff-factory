@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
-import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, type PrHealth } from '../shared/blockers.ts';
+import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type BlockerVerdict, CI_NO_RUN_MS, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
 import { comesBackByItself } from '../shared/agentState.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
@@ -74,10 +74,10 @@ export const GATE_SLICE_MS = 25;
  * Final-Factory/ffu: the cancelled queued jobs of the 15:53Z clear-out have no runner_name, and their started_at is their
  * created_at, up to 80 min before the cancel).
  */
-export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true };
+export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true; cancelId?: string };
 
 /** w7945: a cancelled job that ran on a runner this long may have hit its time limit (ranLong). */
-export const CANCEL_RAN_MS = 5 * 60_000;
+export const CANCEL_RAN_MS = CANCEL_RAN_MIN * 60_000;
 /** A pull request's state (w754): open, merged, or closed without merging, and a line saying how. */
 export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?: string };
 
@@ -166,8 +166,11 @@ export class BlockerWatch {
   /** w1094: since when this portal has read each pull request's checks as finished. */
   private readonly ciDoneAt = new Map<string, number>();
   /**
-   * w7945 (review 8): when each ranLong cancel (ref@head) was first read. Its worker is woken for it once; a CI wait on it
-   * set after that (the worker read the log and blocked again, as its note says) is held like any cancel, not woken again.
+   * w7945 (reviews 8, 9): when each ranLong cancel was first read on a wait, keyed by who set the wait, ref@head and the
+   * cancel itself (cancelId: its runs and attempts). Its worker is woken for it once; a CI wait on that same cancel set
+   * after that by the same setter (the worker read the log and blocked again, as its note says) is held like any cancel.
+   * A re-run (a new attempt, or the reading seen running) is a new cancel, and wakes again. In memory: after a portal
+   * restart such a re-blocked wait wakes its worker once more.
    */
   private readonly ranLongSeen = new Map<string, number>();
   /** w1094: requests the sweep has said are still Blocked on finished CI ("<id>@<ref>"), so it says each once. */
@@ -427,14 +430,24 @@ export class BlockerWatch {
       // RESUME_SWEEP_MS is released too, as the sweep below wakes a live wait on it (a PR merged at a head someone moved).
       const heldFacts = this.facts(ci, pr, health);
       const tickNow = this.now();
-      for (const [key, r] of ci) if (r?.done && r.cancelled && r.ranLong && !this.ranLongSeen.has(key)) this.ranLongSeen.set(key, tickNow);
-      for (const [key, t] of this.ranLongSeen) if (tickNow - t > 86_400_000) this.ranLongSeen.delete(key);
-      // A ranLong cancel is held only for a wait set after it was first read (its worker was woken for it once already).
+      const seenKey = (g: WorkBlocker, r: CiState) => `${g.by}|${ciKey(g.ref!, g.head)}|${r.cancelId ?? r.text}`;
+      for (const w of blocked) {
+        for (const g of [...gatesOf(w), ...(w.ciHeld?.gates ?? [])]) {
+          const r = g.kind === 'ci' && g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+          if (r?.done && r.cancelled && r.ranLong && !this.ranLongSeen.has(seenKey(g, r))) this.ranLongSeen.set(seenKey(g, r), tickNow);
+        }
+      }
+      for (const [key, t] of this.ranLongSeen) {
+        const r = ci.get(key.split('|')[1]);
+        if (tickNow - t > 86_400_000 || (r && !r.done)) this.ranLongSeen.delete(key);
+      }
+      // A ranLong cancel is held only for a wait its setter set after it was first read on one of theirs (woken once already).
       const heldCancel = (r: CiState | undefined, g: WorkBlocker) => {
         if (!r?.done || !r.cancelled) return false;
         if (!r.ranLong) return true;
-        const seen = g.ref ? this.ranLongSeen.get(ciKey(g.ref, g.head)) : undefined;
-        return seen !== undefined && (Date.parse(g.at) || 0) >= seen;
+        const seen = g.ref ? this.ranLongSeen.get(seenKey(g, r)) : undefined;
+        // Strictly after: a wait given back in this look (its `at` is now) is not caught again in it.
+        return seen !== undefined && (Date.parse(g.at) || 0) > seen;
       };
       const wouldWake = (w: WorkItem, g: WorkBlocker) => {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
@@ -1176,7 +1189,8 @@ export function checksState(pr: { state?: string; statusCheckRollup?: GhCheck[] 
   // A check with no times, or one that ran CANCEL_RAN_MS or more, may have hit its time limit (ranLong): a check has no runner
   // to tell a queued one by, so this errs to waking its worker.
   const ranLong = failed.some((c) => !c.startedAt || !c.completedAt || Date.parse(c.completedAt) - Date.parse(c.startedAt) >= CANCEL_RAN_MS);
-  if (failed.length && !running.length && failed.every((c) => (c.conclusion ?? c.state ?? '').toUpperCase() === 'CANCELLED')) return { done: true, cancelled: true, ...(ranLong ? { ranLong: true as const } : {}), text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks cancelled, not failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` };
+  const cancelId = `checks:${failed.map((c) => c.completedAt ?? '').sort().pop() ?? ''}`;
+  if (failed.length && !running.length && failed.every((c) => (c.conclusion ?? c.state ?? '').toUpperCase() === 'CANCELLED')) return { done: true, cancelled: true, ...(ranLong ? { ranLong: true as const } : {}), cancelId, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks cancelled, not failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` };
   return failed.length ? { done: true, text: `CI on ${ref} finished: ${failed.length} of ${checks.length} checks failed (${failed.slice(0, 3).map((c) => c.name ?? c.context).join(', ')})` } : { done: true, green: true, text: `CI on ${ref} finished: all ${checks.length} checks passed or skipped${note}` };
 }
 
@@ -1547,39 +1561,61 @@ export async function ghChecks(ref: string, run: Runner = runProc, online?: (mac
   return settled && s.green ? { ...s, text: s.text + awayNote(settled, away) } : s;
 }
 
-/** w7945: each finished run attempt's jobs read by ranLongOf ("owner/repo/<run id>/<attempt>"): whether one ran long. */
-const ranLongRuns = new Map<string, boolean>();
+/** w7945: what each finished run attempt's jobs say ("owner/repo/<run id>/<attempt>"): a job failed, or one ran long. */
+const cancelRuns = new Map<string, { failed?: string; long?: true }>();
+/** The most cancelled runs of one reading whose jobs ranLongOf reads; more count as ranLong. */
+const CANCEL_RUNS_READ = 10;
+const JOB_FAILED = ['failure', 'timed_out', 'startup_failure', 'action_required'];
 
 /**
- * w7945: a cancelled reading's `ranLong`, from the jobs of its cancelled runs (at most three): a cancelled job with a runner
- * that ran CANCEL_RAN_MS or more, or jobs that cannot be read, may be a time-limit hang, which a CI hold never holds.
+ * w7945: a cancelled reading looked at through the jobs of its cancelled runs (at most CANCEL_RUNS_READ).
+ * - A job that failed inside a run GitHub reports cancelled (lint failed, then an owner's clear-out cancelled the rest:
+ *   14 of 60 cancelled ffu PR runs, measured 2026-12-03 in review 9) makes it a failure, worded and woken as one.
+ * - A cancelled job with a runner that ran CANCEL_RAN_MS or more, jobs that cannot be read, or too many runs to read,
+ *   may be a time-limit hang (`ranLong`), which a CI hold does not hold.
+ * `cancelId` names the cancel (its runs and attempts), so a re-run's cancel is a new one.
  */
 export async function ranLongOf(s: CiState, repo: string, runs: readonly (GhRun & { id?: number; run_attempt?: number })[], get: (path: string) => Promise<RunResult>): Promise<CiState> {
   if (!s.cancelled) return s;
-  const cancelled = runs.filter((r) => (r.conclusion ?? '').toLowerCase() === 'cancelled');
-  for (const r of cancelled.slice(0, 3)) {
-    if (!r.id) return { ...s, ranLong: true };
-    // A finished attempt's jobs never change: read once (review 8).
-    const key = `${repo}/${r.id}/${r.run_attempt ?? 1}`;
-    const known = ranLongRuns.get(key);
-    if (known !== undefined) {
-      if (known) return { ...s, ranLong: true };
+  const lc = (x: string | null | undefined) => (x ?? '').toLowerCase();
+  const cancelled = runs.filter((r) => lc(r.conclusion) === 'cancelled');
+  const out: CiState = { ...s, cancelId: `runs:${cancelled.map((r) => `${r.id ?? '?'}/${r.run_attempt ?? 1}`).sort().join(',')}` };
+  let long = cancelled.length > CANCEL_RUNS_READ;
+  for (const r of cancelled.slice(0, CANCEL_RUNS_READ)) {
+    if (!r.id) {
+      long = true;
       continue;
     }
-    const j = await get(`repos/${repo}/actions/runs/${r.id}/jobs?per_page=100`);
-    if (j.code !== 0) return { ...s, ranLong: true };
-    let jobs: { conclusion?: string | null; runner_name?: string | null; started_at?: string | null; completed_at?: string | null }[];
-    try {
-      jobs = (JSON.parse(j.stdout) as { jobs?: typeof jobs }).jobs ?? [];
-    } catch {
-      return { ...s, ranLong: true };
+    const key = `${repo}/${r.id}/${r.run_attempt ?? 1}`;
+    let v = cancelRuns.get(key);
+    if (!v) {
+      const j = await get(`repos/${repo}/actions/runs/${r.id}/jobs?per_page=100`);
+      let jobs: { name?: string; status?: string | null; conclusion?: string | null; runner_name?: string | null; started_at?: string | null; completed_at?: string | null }[];
+      try {
+        if (j.code !== 0) throw new Error(j.stderr);
+        jobs = (JSON.parse(j.stdout) as { jobs?: typeof jobs }).jobs ?? [];
+      } catch {
+        long = true;
+        continue;
+      }
+      const bad = jobs.filter((x) => JOB_FAILED.includes(lc(x.conclusion)));
+      v = {
+        ...(bad.length ? { failed: `${r.name}: ${bad.slice(0, 3).map((x) => `${x.name ?? 'a job'} ${lc(x.conclusion)}`).join(', ')}, then cancelled` } : {}),
+        ...(jobs.some((x) => lc(x.conclusion) === 'cancelled' && !!x.runner_name && Date.parse(x.completed_at ?? '') - Date.parse(x.started_at ?? '') >= CANCEL_RAN_MS) ? { long: true as const } : {}),
+      };
+      // Read once: a finished attempt's jobs never change (review 8); kept only once every job reads completed.
+      if (jobs.every((x) => lc(x.status ?? 'completed') === 'completed')) {
+        cancelRuns.set(key, v);
+        if (cancelRuns.size > 2000) cancelRuns.delete(cancelRuns.keys().next().value!);
+      }
     }
-    const long = jobs.some((x) => (x.conclusion ?? '').toLowerCase() === 'cancelled' && !!x.runner_name && Date.parse(x.completed_at ?? '') - Date.parse(x.started_at ?? '') >= CANCEL_RAN_MS);
-    ranLongRuns.set(key, long);
-    if (ranLongRuns.size > 2000) ranLongRuns.delete(ranLongRuns.keys().next().value!);
-    if (long) return { ...s, ranLong: true };
+    if (v.failed) {
+      const { cancelled: _c, ranLong: _r, cancelId: _i, ...rest } = s;
+      return { ...rest, failed: v.failed, text: s.text.replace(/cancelled, not failed \(.*\)$/, `failed (${v.failed})`) };
+    }
+    if (v.long) long = true;
   }
-  return cancelled.length > 3 ? { ...s, ranLong: true } : s;
+  return long ? { ...out, ranLong: true } : out;
 }
 
 /**

@@ -246,6 +246,28 @@ test('w7945 watch: a time-limit cancel under a hold wakes its worker once; its w
   assert.equal(s.store.work.get('w100')!.ciHeld?.hold, 'w7942.h1', 'held like any cancel');
 });
 
+test('w7945 watch: under a hold, a re-run that hangs again at the same head wakes its worker as without a hold (review 9)', async (t) => {
+  const minute = async (held: boolean, rerunSeen: boolean) => {
+    const s = await setup(t);
+    if (held) s.hold();
+    assert.equal(await s.run(1, 30, 1, (mm) => {
+      if (mm === 3) s.ci[PR] = { ...CANCELLED, ranLong: true, cancelId: 'runs:7/1' } as Reading;
+    }), 3);
+    s.wakes.length = 0;
+    // gh run rerun on the same head, read running (or not, between two looks: its attempt then names a new cancel).
+    if (rerunSeen) delete s.ci[PR];
+    const w = s.store.work.get('w100')!;
+    s.store.putWork({ ...w, status: 'blocked', blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, at: at(5 * MIN), by: 'worker s1', head: 'abc1234' } });
+    return s.run(6, 300, 1, (mm) => {
+      if (mm === 100) s.ci[PR] = { ...CANCELLED, ranLong: true, cancelId: 'runs:7/2' } as Reading;
+    });
+  };
+  const base = await minute(false, true);
+  assert.equal(base, 100);
+  assert.equal(await minute(true, true), base, 're-run seen running');
+  assert.equal(await minute(true, false), base, 're-run never seen running: a new attempt');
+});
+
 test('w7945 watch: a held PR merged at a head someone else moved wakes its worker at the same minute as without a hold (review 7)', async (t) => {
   const minute = async (held: boolean) => {
     const s = await setup(t);

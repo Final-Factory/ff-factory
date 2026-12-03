@@ -41,7 +41,7 @@ test('w7945: a reading of only cancelled runs or checks says "cancelled, not fai
   assert.equal(runsState(runs(['ci', 'timed_out']), ref).cancelled, undefined, 'a timeout is a failure');
   // The checks rollup reads the same.
   const checks = (...c: [string, string][]) => ({ state: 'OPEN', statusCheckRollup: c.map(([name, conclusion]) => ({ name, status: 'COMPLETED', conclusion })) });
-  assert.deepEqual(checksState(checks(['ci', 'CANCELLED']), ref), { done: true, cancelled: true, ranLong: true, text: `CI on ${ref} finished: 1 of 1 checks cancelled, not failed (ci)` }); // no times: it may have hit its time limit (review 7)
+  assert.deepEqual(checksState(checks(['ci', 'CANCELLED']), ref), { done: true, cancelled: true, ranLong: true, cancelId: 'checks:', text: `CI on ${ref} finished: 1 of 1 checks cancelled, not failed (ci)` }); // no times: it may have hit its time limit (review 7)
   const mc = checksState(checks(['ci', 'CANCELLED'], ['clippy', 'FAILURE']), ref);
   assert.equal(mc.cancelled, undefined);
   assert.match(mc.text, /2 of 2 checks failed/);
@@ -72,6 +72,10 @@ test('w7945: a gate a hold set stays open whatever its PR does; a CI wait given 
   assert.equal(red.state, 'clear');
   assert.match(red.why, /failed \(ci: failure\) \(PR CI on Final-Factory\/ffu was held/);
   assert.equal(blockerVerdict(back(5), f({ done: false, text: 'running' })).state, 'open');
+  // Review 9: a cancel in the window after a job ran long (the re-run may have hung) wakes at once.
+  const hung = blockerVerdict(back(5), f({ ...cancelled, ranLong: true } as typeof cancelled));
+  assert.equal(hung.state, 'clear');
+  assert.match(hung.why, /time limit, it hung/);
   // A plain CI wait (no hold) still clears on a cancel, as on a failure: the worker is woken and told it was cancelled.
   const plain: WorkBlocker = { kind: 'ci', ref: `${FFU}#1500`, what: 'CI', at: at(0), by: 'worker s1' };
   assert.equal(blockerVerdict(plain, f(cancelled)).state, 'clear');
@@ -449,6 +453,21 @@ test('w7945 review 4: a held wait that fails or passes is given back at once; th
   o.unblock('w102', `CI on ${FFU}#1605 finished: 1 of 1 workflow runs cancelled, not failed (ci: cancelled)`);
   assert.match(note, /this pull request is one of them: re-run its cancelled runs now/);
   assert.doesNotMatch(note, /Do not re-run/);
+});
+
+test('w7945: a run GitHub reports cancelled after one of its jobs failed is a failure, worded and woken as one (review 9)', async () => {
+  const { ranLongOf, runsState } = await import('./blockerWatch.ts');
+  // Measured 2026-12-03 on Final-Factory/ffu run 47147132279: lint failed at 17:01:47Z, the queued gate-gpu was cancelled at 17:07:52Z.
+  const run = { id: 47147132279, name: 'ci', status: 'completed', conclusion: 'cancelled', head_sha: 'abc1234' };
+  const jobs = [
+    { name: 'lint', status: 'completed', conclusion: 'failure', runner_name: 'ffghr-loth2400-ffu3', started_at: '2026-12-03T17:00:20Z', completed_at: '2026-12-03T17:01:47Z' },
+    { name: 'gate-gpu', status: 'completed', conclusion: 'cancelled', runner_name: '', started_at: '2026-12-03T16:25:03Z', completed_at: '2026-12-03T17:07:52Z' },
+  ];
+  const s = await ranLongOf(runsState({ workflow_runs: [run] }, `${FFU}#1500`, 'abc1234'), FFU, [run], async () => ({ code: 0, stdout: JSON.stringify({ jobs }), stderr: '' }));
+  assert.equal(s.cancelled, undefined);
+  assert.equal(s.done, true);
+  assert.equal(s.text, `CI on ${FFU}#1500 finished: 1 of 1 workflow runs failed (ci: lint failure, then cancelled)`);
+  assert.equal(blockerVerdict({ kind: 'ci', ref: `${FFU}#1500`, what: 'CI', at: at(0), by: 'worker s1' }, { now: T0, work: () => undefined, ci: () => s, pr: () => undefined } as BlockerFacts).state, 'clear');
 });
 
 test('w7945: a cancelled job that ran on a runner for 5 min or more reads ranLong; queued ones cancelled do not (review 7)', async () => {

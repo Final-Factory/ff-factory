@@ -1668,23 +1668,30 @@ Then:
   re-run hours into a hold is not "hung", and a re-run that does hang wakes its worker 6 hours after it started.
 - A held request moved to another computer takes its set-aside waits with it, in its new worker's name.
 - Its worker is woken once. If the owner's re-run finishes, green or red, the worker is woken then and told about the
-  hold. If its runs are still only cancelled 15 minutes after the hold cleared, the worker is woken to re-run them once
-  itself and block on its CI again.
+  hold. If its runs are still only cancelled 15 minutes after the hold gave this wait back (the first at the clear, the
+  rest a minute apart), the worker is woken to re-run them once itself and block on its CI again. A cancel in that window
+  after a job ran long on a runner (`ranLong`, below: the re-run may have hung) wakes it at once.
 - A request whose worker moved on to another wait meanwhile just drops what was held.
 
 A worker is told "cancelled, not failed" per pull request whose CI was read cancelled, now or earlier while it still
 waited on more, and only when none of its waits failed: under a hold of that repo not to re-run (the hold's own PRs and
-request: re-run now), and with no hold the plain note (`cancelNotes`). A failure beside a cancel is told as a failure.
+request: re-run now), and with no hold the plain note (`cancelNotes`). A failure beside a cancel is told as a failure,
+and so is a run GitHub reports cancelled in which a job failed first (lint failed, then a clear-out cancelled the queued
+rest: 14 of 60 cancelled ffu PR runs read on 2026-12-03 in review 9): `ranLongOf` reads the jobs of a cancelled reading's
+runs and makes it a failure, worded "failed (ci: lint failure, then cancelled)".
 
 Known limits: a request whose gates are cleared by hand with only a stamp (no gate reason in the text) loses the fact
 that its CI was cancelled or held, and its worker is woken with the usual CI hints. A job cancelled at its time limit
 reads cancelled too (ffu#1328's first attempt, at its 90-minute limit). A hold tells it apart by its jobs (`ranLong`,
 `ranLongOf` in server/blockerWatch.ts): a cancelled job that ran on a runner for 5 minutes or more may be a time-limit
 hang, so its wait is not held and wakes its worker as without a hold, told of the hold and to read the log for a hang
-first. That wake comes once: a CI wait on the same reading set after the watch first read it (the worker found no hang
-and blocked again, as its note says) is held like any cancel (`ranLongSeen` in BlockerWatch; review 8). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
+first. That wake comes once per cancel and setter: a CI wait on the same cancel (its runs and attempts, `cancelId`) set
+by the same setter after the watch first read it on one of theirs (the worker found no hang and blocked again, as its
+note says) is held like any cancel (`ranLongSeen` in BlockerWatch; reviews 8 and 9). A re-run is a new cancel: if it
+hangs again, its worker is woken again. `ranLongSeen` is in memory, so after a portal restart such a re-blocked wait
+wakes its worker once more (then it is held). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
 15:53Z clear-out have no `runner_name`, and their `started_at` is when they were queued, up to 80 minutes before the
-cancel). Jobs that cannot be read, more than three cancelled runs, and a check read with no times count as `ranLong` too:
+cancel). Jobs that cannot be read, more than ten cancelled runs, and a check read with no times count as `ranLong` too:
 the hold errs to waking. A job with a time limit under 5 minutes is held like an owner's cancel. A request holds one hold's record at a time, so a request waiting on CI in two repos that each have a hold is
 held by the first only: a cancel in the other repo wakes its worker with the plain "cancelled, not failed" note.
 
