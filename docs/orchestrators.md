@@ -1611,7 +1611,8 @@ workers re-ran their CI, which undid the cancel. Two things now stop that:
   For the same reason ffu's fail-fast (w3272) is unchanged: a finished cancelled leg still ends the wait while others
   run. Auto-deploy still treats a cancelled run as not green.
 - **`ci_hold`**, an orchestrator tool, for owners only: a personal orchestrator of an owner sets one for its owner,
-  and the dispatcher for an owner it names in `for`; a member's is refused. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
+  and the dispatcher for an owner its conversation shows asking (`for`, checked as every on-behalf tool checks it); a
+  member's is refused. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
   words). The hold is kept on the open request it serves (`request`), with an id such as `w7942.h1`. One hold per
   repo. Without arguments the tool lists the holds; `lift` with an id lifts one.
 
@@ -1620,9 +1621,14 @@ While a hold is in place:
 - Every request Blocked on CI on a pull request in that repo when the hold is set waits for the hold's PRs instead.
   CI on the hold's own PRs runs as usual, and so does the CI of the request the hold serves.
 - A CI wait set in that repo later runs as usual: green or failed, it wakes its worker as ever. Only when its runs end
-  cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it.
-- Its CI gates are set aside (`WorkItem.ciHeld`), and `pr` gates marked `ciHold` stand in for them. These never clear
-  by themselves.
+  cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it. A wait
+  that an earlier hold gave back is caught the same way by a new one.
+- A request whose CI failed on another gate (in the same look, or earlier while it still waited on this one) is never
+  held: the failure wakes its worker as ever.
+- Its CI gates are set aside (`WorkItem.ciHeld`), and one `pr` gate marked `ciHold` stands in for each worker whose
+  waits were set aside, in that worker's name (a pair run's legs keep their own). These never clear by themselves, and a
+  request never has more gates than before. A worker whose own `blocked_on` replaces its stand-in has moved on: its set
+  aside waits are dropped, not given back.
 - Its workers' pending check-ins are cancelled and kept, and are handed back when it unblocks.
 - A worker that is mid-turn is told once with a `[CI hold]` message: do not re-run, re-push or dispatch its CI, and end
   the turn with its still-open line. A stopped worker is not woken, because waking is what undid the cancel.

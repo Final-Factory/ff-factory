@@ -140,6 +140,14 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
   const o = agents.orchestrators;
+  // The dispatcher acts for a person its conversation shows asking (dispatcherActor reads its transcript): here lothsahn
+  // and Sam asked; anyone else is refused as it refuses them.
+  (o as unknown as { dispatcherActor: (f?: string) => Requester }).dispatcherActor = (f?: string) => {
+    if (!f) throw new Error('say whom this is for');
+    const hit = [LOTH, SAM].find((r) => r.userId.toLowerCase() === f.toLowerCase() || r.displayName.toLowerCase() === f.toLowerCase());
+    if (!hit) throw new Error(`for_user "${f}" has not asked for anything in this conversation recently`);
+    return hit;
+  };
   let now = T0;
   (o as unknown as { now: () => Date }).now = () => new Date(now);
   const sent: Sent[] = [];
@@ -179,7 +187,7 @@ test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn onc
 
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /^Error: for:/, 'the dispatcher names the person');
   assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'Sam' }), /only an owner can set one, and Sam is not one/);
-  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'nobody' }), /no person "nobody"/);
+  assert.throws(() => o.ciHold(dispatcher, { repo: FFU, prs: [1605], request: 'w7942', why: 'go first', for: 'nobody' }), /has not asked for anything in this conversation/);
   assert.throws(() => o.ciHold(chat({ orchestratorRole: 'personal', requestedBy: SAM }), { repo: FFU, prs: [1605], request: 'w7942', why: 'go first' }), /only an owner can set one/);
   assert.throws(() => o.ciHold(person, { repo: FFU, prs: [1605], request: 'w9999', why: 'go first' }), /not in the ledger/);
   const said = o.ciHold(person, { repo: FFU, prs: [1605, 1606, 1607], request: 'w7942', why: 'cancel the queue so these go first, then re-run them' });
@@ -191,7 +199,7 @@ test('w7945: a hold parks every CI wait in its repo, tells a worker mid-turn onc
 
   const w100 = store.work.get('w100')!;
   assert.equal(w100.status, 'blocked');
-  assert.deepEqual(gatesOf(w100).map((g) => [g.kind, g.ref, g.ciHold]), [['pr', `${FFU}#1605`, 'w7942.h1'], ['pr', `${FFU}#1606`, 'w7942.h1'], ['pr', `${FFU}#1607`, 'w7942.h1']]);
+  assert.deepEqual(gatesOf(w100).map((g) => [g.kind, g.ref, g.ciHold, g.by]), [['pr', `${FFU}#1605`, 'w7942.h1', 'worker s1']], 'one stand-in for its worker, in its name');
   assert.deepEqual(w100.ciHeld!.gates.map((g) => g.ref), [`${FFU}#1500`]);
   assert.equal(gatesOf(store.work.get('w102')!)[0].kind, 'ci', "the hold's own PR still waits on its CI");
   assert.equal(gatesOf(store.work.get('w103')!)[0].kind, 'ci', 'another repo is not held');
@@ -271,4 +279,53 @@ test('w7945: lifting a hold gives the waits back; a request whose worker moved o
   assert.equal(gatesOf(store.work.get('w100')!)[0].afterHold?.hold, 'w7942.h1');
   assert.equal(store.work.get('w101')!.ciHeld, undefined);
   assert.equal(store.work.get('w101')!.blocked?.ref, 'w7000', 'its own new wait is untouched');
+});
+
+test("w7945 review: a failure beside a cancel keeps the request out of the hold; a second hold catches the first one's given-back waits; a pair run's legs keep their own", async (t) => {
+  const { store, o, chat, item, session, setNow } = await setup(t);
+  const person = chat({ orchestratorRole: 'personal', requestedBy: LOTH });
+  store.putWork(item('w7942'));
+  store.putSession(session('s1', 'stopped'));
+  store.putSession(session('s2', 'stopped'));
+  const gate = (ref: string, by: string): WorkBlocker => ({ kind: 'ci', ref, what: `CI on ${ref}`, at: at(MIN), by, head: 'abc1234' });
+  o.ciHold(person, { repo: FFU, prs: [1605], request: 'w7942', why: 'queue-jump' });
+  // Same look: #1500 cancelled, #1501 failed: nothing is held, so the failure wakes the worker (with both reasons).
+  store.putWork(item('w200', { status: 'blocked', sessionIds: ['s1'], blocked: gate(`${FFU}#1500`, 'worker s1'), alsoBlocked: [gate(`${FFU}#1501`, 'worker s1')] }));
+  const reading: Record<string, { done: boolean; cancelled?: true; green?: true }> = { [`${FFU}#1500`]: { done: true, cancelled: true }, [`${FFU}#1501`]: { done: true } };
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), []);
+  // #1501 failed a look earlier (it cleared, its worker still waiting on #1500): #1500's cancel is not held either.
+  o.gatesCleared('w200', [gate(`${FFU}#1501`, 'worker s1')], `CI on ${FFU}#1501 finished: 1 of 1 workflow runs failed (ci: failure)`);
+  assert.equal(gatesOf(store.work.get('w200')!)[0].failedBeside, true);
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), []);
+  // A green next to a cancel is no failure: held.
+  store.putWork(item('w201', { status: 'blocked', sessionIds: ['s1'], blocked: gate(`${FFU}#1502`, 'worker s1'), alsoBlocked: [gate(`${FFU}#1503`, 'worker s1')] }));
+  reading[`${FFU}#1502`] = { done: true, cancelled: true };
+  reading[`${FFU}#1503`] = { done: true, green: true };
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]).map(([id]) => id), ['w201']);
+
+  // A pair run: each leg's wait is set aside under its own stand-in.
+  store.putWork(item('w202', { status: 'blocked', sessionIds: ['s1', 's2'], blocked: gate(`${FFU}#1504`, 'worker s1'), alsoBlocked: [gate(`${FFU}#1505`, 'worker s2')] }));
+  reading[`${FFU}#1504`] = { done: true, cancelled: true };
+  reading[`${FFU}#1505`] = { done: true, cancelled: true };
+  o.ciHoldCatch((ref) => reading[ref]);
+  assert.deepEqual(gatesOf(store.work.get('w202')!).map((g) => [g.ciHold, g.by]), [['w7942.h1', 'worker s1'], ['w7942.h1', 'worker s2']]);
+  // Leg s1 moves on (its blocked_on replaces its own gates); s2's wait comes back when the hold is lifted.
+  const w202 = store.work.get('w202')!;
+  w202.blocked = { kind: 'request', ref: 'w7000', what: 'w7000', at: at(2 * MIN), by: 'worker s1' };
+  w202.alsoBlocked = [gatesOf(w202)[1]];
+  store.putWork(w202);
+  setNow(3 * MIN);
+  o.ciHold(person, { lift: 'w7942.h1' });
+  const pass = () => o.ciHoldsPass(() => undefined).map(([id]) => id);
+  setNow(4 * MIN);
+  assert.deepEqual(pass(), ['w201'], 'the oldest held first');
+  assert.equal(gatesOf(store.work.get('w201')!).find((g) => g.ref === `${FFU}#1502`)?.afterHold?.hold, 'w7942.h1');
+  // A second hold, set while the first still gives its waits back: w201 (given back) is held at once, and w202, given back
+  // after it with the first hold's afterHold, is held as soon as its runs read cancelled.
+  assert.match(o.ciHold(person, { repo: FFU, prs: [1606], request: 'w7942', why: 'another queue-jump' }), /Held now: w201\./);
+  setNow(6 * MIN);
+  assert.deepEqual(pass(), ['w202']);
+  assert.deepEqual(gatesOf(store.work.get('w202')!).map((g) => [g.kind, g.ref, g.by, g.afterHold?.hold]), [['request', 'w7000', 'worker s1', undefined], ['ci', `${FFU}#1505`, 'worker s2', 'w7942.h1']], "leg s2's wait is back; leg s1 moved on");
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]).map(([id]) => id), ['w202']);
+  assert.equal(store.work.get('w202')!.ciHeld?.hold, 'w7942.h2');
 });

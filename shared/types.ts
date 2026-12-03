@@ -3300,8 +3300,16 @@ export interface WorkBlocker {
    * Blocked"): when the dispatcher was told the machine had been offline past ledger.offlineNoticeMinutes. Once per gate.
    */
   noticedAt?: string;
-  /** pr (w7945): set by a repo-wide CI hold (its id, "w7942.h1"): it never clears by itself; the hold's clearing gives back the CI wait. */
+  /**
+   * pr (w7945): set by a repo-wide CI hold (its id, "w7942.h1"), one for each worker whose CI waits it set aside (`by`): it
+   * never clears by itself; the hold's clearing gives back that worker's CI wait.
+   */
   ciHold?: string;
+  /**
+   * ci (w7945): another gate of this request already cleared with a CI failure, its worker not woken yet (it still waits on
+   * this one). A repo-wide CI hold never sets this request's CI aside, so the failure wakes its worker when this one finishes.
+   */
+  failedBeside?: true;
   /**
    * ci (w7945): a CI wait given back after a repo-wide CI hold cleared. A reading whose runs were all cancelled (the hold's own
    * cancel) holds it for CI_RERUN_WAIT_MS from `at`, waiting for the re-run; then it wakes its worker to re-run it once.
