@@ -100,9 +100,11 @@ a move. Do it only when a person has decided it is worth that, and in this order
 3. Rename the tailnet, then bring the portal up on its new name (Tailscale Serve's certificate follows the new name).
 4. Recover every machine with route 2(a) in "Recovery" below, one at a time: the ops worker sshes to the machine by
    its bare ssh alias (`ssh m3`), never by IP: `fff-ops-ssh` checks host keys strictly (`StrictHostKeyChecking=yes`)
-   and the pinned `known_hosts` lines are keyed by name, so an ssh to the IP is refused. If the alias resolved through
-   the old MagicDNS name, first copy its name's `known_hosts` line under its IP from step 2's list (the same key), or give the alias a
-   `HostName` of that IP. It sets `portalUrl` in daemon.json to the new URL, runs the installer's update, and checks the
+   and the pinned `known_hosts` lines are keyed by name, so an ssh to the IP is refused. If the bare alias no longer
+   resolves after the rename (unchecked), give its block in the ssh config both `HostName <its IP from step 2>` and
+   `HostKeyAlias <the alias>`: `HostName` alone is refused too, because ssh looks the key up under the `HostName`
+   unless `HostKeyAlias` is set. `fff-machine-ssh --fix` rewrites that block, so do not run it until the machine is
+   back. It sets `portalUrl` in daemon.json to the new URL, runs the installer's update, and checks the
    machine is back online in `list_machines` before it moves to the next one. One at a time keeps a mistake to one
    machine.
 5. A `-NoSsh` machine has no route 2: a person at that machine reruns its installer with the new `--portal-url`.
@@ -122,8 +124,10 @@ a move. Do it only when a person has decided it is worth that, and in this order
      (`deploy/vm/guest/fff-ops-ssh`), and every machine's line for the portal's key carries `from=` with the portal's
      tailnet addresses (`server/machineSshHttp.ts`; w7957 enforce writes them all and never loosens,
      [portal-ssh-key.md](portal-ssh-key.md)). So this route reaches a machine only from a portal host whose address
-     is in that line: the same node (a tailnet rename keeps node addresses), or a new node whose addresses were added
-     to every machine's `from=` over the link before the move. **A move to a new node whose addresses no machine
+     is in that line, which today means the same node (a tailnet rename keeps node addresses). `from=` is only ever the
+     serving portal's own `tailscale ip` addresses, every install and update rewrites the line with them
+     (`scripts/worker/portalSsh.ts`), and no tool or setting adds another node's addresses (a hand edit is undone by
+     the next update). **A move to a new node whose addresses no machine
      knows leaves ssh machines like `-NoSsh` ones: route 1 (keep the old host running) is the only route.** Rewriting
      `from=` afterwards needs the link, which is down, and on BEAST and LothDesktop an administrator step. Where it
      fits, the ops worker, over ssh, takes the first of these:
