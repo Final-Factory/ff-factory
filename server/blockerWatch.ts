@@ -1782,7 +1782,7 @@ async function settleAwayRuns(repo: string, runs: (GhRun & { id?: number })[], a
     const s = settleJobs(jobs, away);
     if (!s) continue;
     w.status = 'completed';
-    // w7945 (review 15): an owner's cancel of an ffu batch run keeps it in progress for minutes (crosscompare runs always()),
+    // w7945 (review 15): an owner's cancel of an ffu batch run keeps it in progress for minutes, at times over an hour (crosscompare and culprit run always()),
     // and fail-fast would read its cancelled legs as failed. When every bad leg is a cancel that did not run on a runner for
     // CANCEL_RAN_MS (not a possible time-limit hang), the run is settled cancelled: told "cancelled, not failed" and held as one.
     if (s.conclusion === 'failure' && ownerCancel(jobs)) {
