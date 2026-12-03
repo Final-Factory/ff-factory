@@ -14,7 +14,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { checksState, runsState, type PrState } from './blockerWatch.ts';
 import { blockerVerdict, CI_RERUN_WAIT_MS, gatesOf, type BlockerFacts } from '../shared/blockers.ts';
-import { cancelledNote, cancelledOnly, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
+import { cancelledNote, cancelledOnly, heldNote, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldProblem, heldBy, holderOf, prList } from './ciHold.ts';
 import type { Config } from './config.ts';
 import type { CiHold, Requester, SessionInfo, UserInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 
@@ -297,13 +297,23 @@ test("w7945 review: a failure beside a cancel keeps the request out of the hold;
   o.gatesCleared('w200', [gate(`${FFU}#1501`, 'worker s1')], `CI on ${FFU}#1501 finished: 1 of 1 workflow runs failed (ci: failure)`);
   assert.equal(gatesOf(store.work.get('w200')!)[0].failedBeside, true);
   assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), []);
-  // A green next to a cancel is no failure: held.
+  // Only a request whose whole wait is CI in the repo is held: a cancel beside a run still going, or beside another wait,
+  // is not (its worker is woken as ever, and told of the hold: heldNote).
   store.putWork(item('w201', { status: 'blocked', sessionIds: ['s1'], blocked: gate(`${FFU}#1502`, 'worker s1'), alsoBlocked: [gate(`${FFU}#1503`, 'worker s1')] }));
   reading[`${FFU}#1502`] = { done: true, cancelled: true };
-  reading[`${FFU}#1503`] = { done: true, green: true };
+  reading[`${FFU}#1503`] = { done: false };
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), []);
+  store.putWork(item('w205', { status: 'blocked', sessionIds: ['s1'], blocked: gate(`${FFU}#1502`, 'worker s1'), alsoBlocked: [{ kind: 'request', ref: 'w7000', what: 'w7000', at: at(MIN), by: 'worker s1' }] }));
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), []);
+  store.work.delete('w205');
+  // Every gate cancelled: held, under one stand-in.
+  reading[`${FFU}#1503`] = { done: true, cancelled: true };
   assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]).map(([id]) => id), ['w201']);
+  assert.equal(gatesOf(store.work.get('w201')!).length, 1);
 
   // A pair run: each leg's wait is set aside under its own stand-in.
+  store.putWork(item('w203', { status: 'blocked', sessionIds: ['s1'], blocked: gate(`${FFU}#1506`, 'worker s1') }));
+  reading[`${FFU}#1506`] = { done: true, cancelled: true };
   store.putWork(item('w202', { status: 'blocked', sessionIds: ['s1', 's2'], blocked: gate(`${FFU}#1504`, 'worker s1'), alsoBlocked: [gate(`${FFU}#1505`, 'worker s2')] }));
   reading[`${FFU}#1504`] = { done: true, cancelled: true };
   reading[`${FFU}#1505`] = { done: true, cancelled: true };
@@ -326,6 +336,43 @@ test("w7945 review: a failure beside a cancel keeps the request out of the hold;
   setNow(6 * MIN);
   assert.deepEqual(pass(), ['w202']);
   assert.deepEqual(gatesOf(store.work.get('w202')!).map((g) => [g.kind, g.ref, g.by, g.afterHold?.hold]), [['request', 'w7000', 'worker s1', undefined], ['ci', `${FFU}#1505`, 'worker s2', 'w7942.h1']], "leg s2's wait is back; leg s1 moved on");
-  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]).map(([id]) => id), ['w202']);
-  assert.equal(store.work.get('w202')!.ciHeld?.hold, 'w7942.h2');
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]), [], 'w202 waits on more than CI now: not held');
+  setNow(8 * MIN);
+  assert.deepEqual(pass(), ['w203']);
+  assert.equal(gatesOf(store.work.get('w203')!)[0].afterHold?.hold, 'w7942.h1');
+  assert.deepEqual(o.ciHoldCatch((ref) => reading[ref]).map(([id]) => id), ['w203'], 'a wait the first hold gave back is held by the second');
+  assert.equal(store.work.get('w203')!.ciHeld?.hold, 'w7942.h2');
+  assert.match(heldNote(store.work.get('w7942')!.ciHolds![1]), /on purpose: lothsahn holds PR CI on Final-Factory\/ffu until #1606 merge .*Do not re-run/);
+  assert.equal(o.activeCiHold('final-factory/FFU')?.id, 'w7942.h2');
+});
+
+test('w7945 review: a held request that goes to a question and back keeps its hold; a stand-in with nothing kept behind it goes', async (t) => {
+  const { store, o, chat, item, onCi, setNow } = await setup(t);
+  const person = chat({ orchestratorRole: 'personal', requestedBy: LOTH });
+  store.putWork(item('w7942'));
+  onCi('w100', 's1', `${FFU}#1500`);
+  onCi('w101', 's2', `${FFU}#1501`);
+  o.ciHold(person, { repo: FFU, prs: [1605], request: 'w7942', why: 'queue-jump' });
+  const w100 = store.work.get('w100')!;
+  w100.status = 'question';
+  store.putWork(w100);
+  o.ciHoldsPass(() => undefined);
+  assert.equal(store.work.get('w100')!.ciHeld?.hold, 'w7942.h1', 'a question keeps its gates, and what they stand for');
+  // w101 is reopened without what was held (its record lost): its stand-in goes, and it resumes.
+  const w101 = store.work.get('w101')!;
+  w101.ciHeld = undefined;
+  store.putWork(w101);
+  setNow(MIN);
+  const did = o.ciHoldsPass(() => undefined);
+  assert.deepEqual(did.map(([id]) => id), ['w101']);
+  assert.notEqual(store.work.get('w101')!.status, 'blocked');
+  // The hold clears while w100 is a question: its wait comes back once it is Blocked again.
+  setNow(2 * MIN);
+  o.ciHold(person, { lift: 'w7942.h1' });
+  assert.deepEqual(o.ciHoldsPass(() => undefined), []);
+  const q = store.work.get('w100')!;
+  q.status = 'blocked';
+  store.putWork(q);
+  assert.deepEqual(o.ciHoldsPass(() => undefined).map(([id]) => id), ['w100']);
+  assert.equal(gatesOf(store.work.get('w100')!)[0].afterHold?.hold, 'w7942.h1');
 });

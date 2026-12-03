@@ -1618,7 +1618,10 @@ workers re-ran their CI, which undid the cancel. Two things now stop that:
 
 While a hold is in place:
 
-- Every request Blocked on CI on a pull request in that repo when the hold is set waits for the hold's PRs instead.
+- Every request whose whole wait is CI on pull requests in that repo when the hold is set waits for the hold's PRs
+  instead. A request that also waits on something else keeps its gates: a stand-in beside another gate of the same
+  worker would keep that gate's failure from waking it. If its CI then reads cancelled, its worker is woken as ever, and
+  told that the cancel is the hold's and to block on its CI again (which the hold then catches).
   CI on the hold's own PRs runs as usual, and so does the CI of the request the hold serves.
 - A CI wait set in that repo later runs as usual: green or failed, it wakes its worker as ever. Only when its runs end
   cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it. A wait
@@ -1628,7 +1631,9 @@ While a hold is in place:
 - Its CI gates are set aside (`WorkItem.ciHeld`), and one `pr` gate marked `ciHold` stands in for each worker whose
   waits were set aside, in that worker's name (a pair run's legs keep their own). These never clear by themselves, and a
   request never has more gates than before. A worker whose own `blocked_on` replaces its stand-in has moved on: its set
-  aside waits are dropped, not given back.
+  aside waits are dropped, not given back. A request that goes to a question keeps its stand-ins and what they stand
+  for, and gets its CI wait back once it is Blocked again; a stand-in with nothing kept behind it (a reopened request)
+  is removed, and a request left with no gate resumes.
 - Its workers' pending check-ins are cancelled and kept, and are handed back when it unblocks.
 - A worker that is mid-turn is told once with a `[CI hold]` message: do not re-run, re-push or dispatch its CI, and end
   the turn with its still-open line. A stopped worker is not woken, because waking is what undid the cancel.

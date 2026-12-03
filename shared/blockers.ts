@@ -314,8 +314,9 @@ export function gatesName(gates: readonly WorkBlocker[], now: number = Date.now(
 }
 
 /** Whether two gates are the same wait (the later one replaces the earlier when a request is blocked again, w754). A lock's holder is part of it; a pr gate's holder (w6446) is not. */
-export const sameGate = (a: Pick<WorkBlocker, 'kind' | 'ref' | 'holder'>, b: Pick<WorkBlocker, 'kind' | 'ref' | 'holder'>) =>
-  a.kind === b.kind && (a.ref ?? '').toLowerCase() === (b.ref ?? '').toLowerCase() && (a.kind !== 'lock' || (a.holder ?? '').toLowerCase() === (b.holder ?? '').toLowerCase());
+// A CI hold's stand-in (w7945, `ciHold`) is never the same gate as a real wait on the same pull request.
+export const sameGate = (a: Pick<WorkBlocker, 'kind' | 'ref' | 'holder' | 'ciHold'>, b: Pick<WorkBlocker, 'kind' | 'ref' | 'holder' | 'ciHold'>) =>
+  a.kind === b.kind && (a.ref ?? '').toLowerCase() === (b.ref ?? '').toLowerCase() && (a.kind !== 'lock' || (a.holder ?? '').toLowerCase() === (b.holder ?? '').toLowerCase()) && (a.ciHold ?? '') === (b.ciHold ?? '');
 
 /** The most gates one request may have. */
 export const MAX_GATES = 6;

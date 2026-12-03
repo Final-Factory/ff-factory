@@ -109,6 +109,11 @@ export function cancelledOnly(cleared: string): boolean {
   return /cancelled, not failed/.test(cleared) && !/(runs|checks) failed/.test(cleared);
 }
 
+/** The hint a worker woken for cancelled runs gets while a hold holds its repo (a request that also waited on other things). */
+export function heldNote(h: CiHold): string {
+  return ` Its runs were cancelled, not failed, and on purpose: ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears and then gives it back.`;
+}
+
 /** The hint a worker gets when its CI's runs were all cancelled, none failed, with no hold to explain it (w7945). */
 export function cancelledNote(prs: string): string {
   return (

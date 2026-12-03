@@ -72,7 +72,7 @@ import { minPriorityText } from '../shared/capacity.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
-import { afterHoldText, cancelledNote, cancelledOnly, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import { afterHoldText, cancelledNote, heldNote, repoOfRef, cancelledOnly, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -5262,6 +5262,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // A deploy (w890): its worker was released while it waited, and does its check after the deploy now.
     const deploy = gates.some((g) => g.kind === 'deploy');
     const prs = ciGates.map((g) => g.ref).filter(Boolean).join(', ');
+    // w7945: a hold holding the repo of its cancelled CI tells it not to re-run (one that waited on more was not held).
+    const holdOn = cancelled ? this.activeCiHold(ciGates.map((g) => repoOfRef(g.ref)).find(Boolean)) : undefined;
     // w2057: a pair run's result travels with the resume (d558ba14 was told nothing of w1936's pass), and the run is marked
     // told, so its close (pairFinished) does not send it again.
     const pairs = gates.filter((g) => g.kind === 'request' && g.on === 'report' && g.ref).map((g) => this.store.work.get(g.ref!.toLowerCase())).filter((p): p is WorkItem => !!p?.pair);
@@ -5304,7 +5306,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const files = this.gatePublished(gates);
     // w5328: a deploy gate on another computer than the worker's own names where its check runs: the resume goes there.
     const on = deployResumeOn(gates, this.store.sessions.get(sid)?.machineId, [...this.store.machines.keys()]);
-    const note = `${lead}${back}${results}${legs}${reported}${siblings}${files}${yours}${ci ? ` Run ff-pr merge now${prs ? ` (${prs})` : ''}: it merges on green, or names the red run to read (gh run view <run> --log-failed) and fix.` : ''}${cancelled && !/re-run its cancelled runs once/.test(cleared) ? cancelledNote(prs) : ''}${deploy ? ' The deploy you waited for has happened: do the check that comes after it now (the live read, the health check), then report.' : ''}${on ? deployResumeNote(on) : ''} Carry on from where you left it.${held ? ` Your own check-in, which the block cancelled, is folded into this message; its note was: ${held.note}` : ''}`;
+    const note = `${lead}${back}${results}${legs}${reported}${siblings}${files}${yours}${ci ? ` Run ff-pr merge now${prs ? ` (${prs})` : ''}: it merges on green, or names the red run to read (gh run view <run> --log-failed) and fix.` : ''}${cancelled && !/re-run its cancelled runs once/.test(cleared) ? (holdOn ? heldNote(holdOn) : cancelledNote(prs)) : ''}${deploy ? ' The deploy you waited for has happened: do the check that comes after it now (the live read, the health check), then report.' : ''}${on ? deployResumeNote(on) : ''} Carry on from where you left it.${held ? ` Your own check-in, which the block cancelled, is folded into this message; its note was: ${held.note}` : ''}`;
     w.resumeOn = on ? { machines: on, session: sid, why: `its blocked_on waited for ${on.join(', ')}'s daemon update`, at: this.now().toISOString() } : undefined;
     if (!this.wakeNow(sid, note, w.id)) {
       w.resumeOn = undefined;
@@ -5616,7 +5618,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (gatesOf(w).some((g) => g.failedBeside) || !may(w)) continue;
       const gates = gatesOf(w);
       const aside = gates.filter((g) => heldBy(g, h) && only(g));
-      if (!aside.length) continue;
+      // Only a request whose whole wait is CI in the repo: a stand-in beside a gate of the same worker would keep that gate's
+      // clearing (a failure) from waking it. One that waits on more is woken as ever, and told of the hold (heldNote).
+      if (!aside.length || aside.length !== gates.length) continue;
       const left = gates.filter((g) => !aside.includes(g));
       // One stand-in for each worker whose waits are set aside, in its name: a pair run's legs keep their own (a leg's
       // blocked_on replaces only its own gates), and a request never has more gates than before.
@@ -5644,6 +5648,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (held.length) console.log(`ledger: CI hold ${h.id}: held ${held.join(', ')}${told.length ? `; told ${told.join(', ')} (in a turn)` : ''}`);
     return { held, told };
+  }
+
+  /** w7945: the hold still holding PR CI on `repo`, if any. */
+  activeCiHold(repo: string | undefined): CiHold | undefined {
+    if (!repo) return undefined;
+    for (const w of this.store.work.values()) for (const h of w.ciHolds ?? []) if (!h.cleared && h.repo.toLowerCase() === repo.toLowerCase()) return h;
+    return undefined;
   }
 
   /** w7945: the pull requests of the holds still holding, each with a request to read it for (the hold's own), for the blocker watch. */
@@ -5700,13 +5711,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const holder = holds.get(c.hold);
       const h = holder?.h;
       const mine = gatesOf(w).filter((g) => g.ciHold === c.hold);
-      if (w.status !== 'blocked' || !mine.length) {
-        // Its gates were replaced (a blocked_on, a start, a close): nothing to give back.
+      if (!GATE_STATUSES.has(w.status) || !mine.length) {
+        // Its gates were replaced (a blocked_on, a start, a close): nothing to give back. A question keeps them (and this).
         w.ciHeld = undefined;
         this.store.putWork(w);
         continue;
       }
-      if (h && !h.cleared) continue;
+      if ((h && !h.cleared) || w.status !== 'blocked') continue;
       // One request a CI_HOLD_STAGGER_MS, however often the watch looks and however long it did not (a restart).
       if (h?.releasedAt && now.getTime() - Date.parse(h.releasedAt) < CI_HOLD_STAGGER_MS) continue;
       if (h && holder) {
@@ -5730,6 +5741,26 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(w, `CI hold ${c.hold} cleared (${h?.cleared?.why ?? 'gone'}): its wait on CI on ${back.map((g) => g.ref).join(', ')} is back; it waits up to ${CI_RERUN_WAIT_MS / 60_000} min for its cancelled runs to be re-run, then wakes its worker to re-run them once`);
       this.store.putWork(w);
       did.push([w.id, `CI hold ${c.hold} cleared: its CI wait is back`]);
+    }
+    // A stand-in with nothing kept behind it (a request reopened with its old gates, a hold record lost) would never clear:
+    // it goes, and a request left with no gate resumes to look at its CI itself.
+    for (const w of [...this.store.work.values()]) {
+      if (w.status !== 'blocked' || !w.blocked) continue;
+      const gates = gatesOf(w);
+      const orphans = gates.filter((g) => g.ciHold && w.ciHeld?.hold !== g.ciHold);
+      if (!orphans.length) continue;
+      const why = `the CI hold ${orphans[0].ciHold} stood in for a CI wait it no longer keeps: look at its CI yourself`;
+      const left = gates.filter((g) => !orphans.includes(g));
+      if (!left.length) {
+        this.unblock(w.id, why);
+        did.push([w.id, why]);
+        continue;
+      }
+      w.blocked = left[0];
+      w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;
+      this.stamp(w, why);
+      this.store.putWork(w);
+      did.push([w.id, why]);
     }
     return did;
   }
@@ -10216,7 +10247,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const now = this.now().getTime();
     const gone = gatesOf(w).filter((g) => !left.includes(g));
     // w7945: a CI failure whose worker still waits on more CI: a repo-wide CI hold must not set that CI aside (failedBeside).
-    if (/(runs|checks) failed/.test(why)) for (const g of left) if (g.kind === 'ci') g.failedBeside = true;
+    if (/(runs|checks) failed/.test(why)) {
+      const failedBy = new Set(gatesOf(w).filter((g) => !left.includes(g)).map(gateSetter));
+      for (const g of left) if (g.kind === 'ci' && failedBy.has(gateSetter(g))) g.failedBeside = true;
+    }
     w.blocked = left[0];
     w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;
     // w2153: a worker whose own gates have all cleared is resumed now, while the request stays Blocked on another worker's
