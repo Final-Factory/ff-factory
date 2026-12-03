@@ -15,6 +15,7 @@ import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, 
 import { checkTiming } from './timingGuard.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
+import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
 import { heldSlots, readSlotState, slotDir } from '../machine/ffuSlots.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
 import { checkDetachedBench } from './benchDetachGuard.ts';
@@ -133,6 +134,12 @@ export function sandboxGuard(opts: {
    * hook in server/sessions.ts still warns). Set from the tmpWriteFence config key, whose "warn" is the recovery switch.
    */
   tmpWriteEnforce?: boolean;
+  /**
+   * w5920: a worker that holds no ffu slot is refused a cargo build of ffu outside `<root>/ffu-sandboxes`, whatever its
+   * target (server/ffuSlotBuildGuard.ts). False or absent: not refused (the PostToolUse note of w5885 still warns).
+   * Set from the ffuSlotFence config key, whose "warn" is the recovery switch.
+   */
+  ffuSlotEnforce?: boolean;
   /** w7771: where Git Bash's /tmp is mounted (tmpWriteFence.ts bashTmp). Default: gitBashTmpSync (cygpath -w /tmp, Windows only). */
   gitBashTmp?: () => string | undefined;
   /**
@@ -351,6 +358,8 @@ export function sandboxGuard(opts: {
         checkGameRepoClone(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, gameRepos: opts.gameRepos ?? [], sandboxPath: opts.sandboxPath }) ??
         // w4258: a worker holding an ffu slot builds in its warm target, not a private one in $TMPDIR (server/ffuTargetGuard.ts).
         checkPrivateFfuTarget(withoutTextArgs(cmd), { env: opts.env, root: opts.workerRoot, session: opts.session }) ??
+        // w5920: and a worker holding none waits for one instead of building ffu elsewhere (server/ffuSlotBuildGuard.ts).
+        (opts.ffuSlotEnforce ? checkFfuBuildOutsideSlot(withoutTextArgs(cmd), input.cwd || opts.sandboxPath, { env: opts.env, root: opts.workerRoot, session: opts.session }) : undefined) ??
         timing(tool, args, input.cwd || opts.sandboxPath) ??
         (opts.timedAsk ? checkTimedAsk(cmd, opts.timedAsk()) : undefined) ??
         // w3731: no bench ticket under nohup, setsid, disown or & (server/benchDetachGuard.ts): run_in_background instead.
@@ -533,7 +542,7 @@ const joinContinuations = (cmd: string) => cmd.replace(/\\\r?\n/g, ' ');
  * apostrophe in `echo don't; ./finalfactory`) is split as before, quotes ignored, so it hides no launch.
  */
 const RAW_SEPARATORS = /&&|\|\||[;|]|&(?=\s|$)/;
-function splitCommands(cmd: string): string[] {
+export function splitCommands(cmd: string): string[] {
   const out: string[] = [];
   for (const line of joinContinuations(cmd).split('\n')) {
     const segs: string[] = [];
