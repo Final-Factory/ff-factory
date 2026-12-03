@@ -16,7 +16,7 @@ import { carryExclude, claudeSlug, plan, rehome, sameVolume, stopOldScript, type
 import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
-import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
+import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
 import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
@@ -406,7 +406,12 @@ test('worker install: the portal\'s key comes from GET /machine/ssh with this ma
       return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
     }) as typeof fetch;
   const k = await fetchPortalKey('https://portal.example', TOKEN, fake(200, { publicKey: PORTAL_PUB, from: '100.124.172.97', authorizedKey: PORTAL_LINE }));
-  assert.deepEqual(k, { ok: true, key: { publicKey: PORTAL_PUB, authorizedKey: PORTAL_LINE, from: '100.124.172.97' } });
+  // An older portal sends no mode: warn (w7957).
+  assert.deepEqual(k, { ok: true, key: { publicKey: PORTAL_PUB, authorizedKey: PORTAL_LINE, from: '100.124.172.97', mode: 'warn' } });
+  const e = await fetchPortalKey('https://portal.example', TOKEN, fake(200, { publicKey: PORTAL_PUB, from: null, authorizedKey: PORTAL_LINE, mode: 'enforce', unused: true }));
+  assert.deepEqual(e, { ok: true, key: { publicKey: PORTAL_PUB, authorizedKey: PORTAL_LINE, from: null, mode: 'enforce', unused: true } });
+  const odd = await fetchPortalKey('https://portal.example', TOKEN, fake(200, { publicKey: PORTAL_PUB, authorizedKey: PORTAL_LINE, mode: 'ENFORCE', unused: 'yes' }));
+  assert.deepEqual(odd.ok && [odd.key.mode, odd.key.unused], ['warn', undefined]);
   assert.deepEqual([seen[0].url, seen[0].auth], ['https://portal.example/machine/ssh', `Bearer ${TOKEN}`]);
   assert.deepEqual(await fetchPortalKey('https://portal.example', TOKEN, fake(401, { error: 'a valid machine token is required' })), { ok: false, error: 'a valid machine token is required' });
   assert.deepEqual(await fetchPortalKey('https://portal.example', TOKEN, fake(200, { authorizedKey: 'rm -rf /' })), { ok: false, error: 'the portal sent no usable key line' });
@@ -1520,4 +1525,25 @@ test('w7343: worker update --worker-isolation writes workerIsolation, off or its
   assert.equal(workerIsolationFlag('off'), 'off');
   assert.equal(workerIsolationFlag('configs+path'), 'configs+path');
   for (const bad of ['on', 'OFF', 'configs,', 'configs home', 'home;path', 'path+configs', 'configs+home', 'configs,path', '']) assert.throws(() => workerIsolationFlag(bad), /--worker-isolation is one of off, configs/, bad);
+});
+
+test('w7957: withStrictKey keeps one strict line for the portal key: replaced in place, duplicates out, from= never dropped', () => {
+  const V6 = 'fd7a:115c:a1e0::7b01:ac61';
+  const strict = PORTAL_LINE.replace('from="100.124.172.97"', `from="100.124.172.97,${V6}"`);
+  assert.equal(fromOf(strict), `100.124.172.97,${V6}`);
+  assert.equal(fromOf(`no-pty,from="1.2.3.4" ssh-ed25519 AAAA`), '1.2.3.4');
+  assert.equal(fromOf(`ssh-ed25519 AAAA from="x"`), undefined);
+  assert.equal(fromOf(`FROM="5.6.7.8" ssh-ed25519 AAAA`), '5.6.7.8', 'sshd reads option names in any case');
+  const bare = PORTAL_LINE.replace(/^from="[^"]*",/, '');
+  // A hand-pasted bare line and a duplicate, around another key and a comment.
+  const before = `# keys\n${bare}\n${OTHER}\n${PORTAL_LINE}\n`;
+  const r = withStrictKey(before, strict);
+  assert.deepEqual(r, { text: `# keys\n${strict}\n${OTHER}\n`, changed: true, existed: true, duplicates: 1 });
+  // A rerun changes nothing.
+  assert.deepEqual(withStrictKey(r.text, strict), { text: r.text, changed: false, existed: true, duplicates: 0 });
+  // The portal could not read its addresses: the line keeps its from=, duplicates still go.
+  const kept = withStrictKey(`${strict}\n${strict}\n`, bare);
+  assert.deepEqual(kept, { text: `${strict}\n`, changed: true, existed: true, duplicates: 1, keptFrom: true });
+  // No line yet: added at the end.
+  assert.deepEqual(withStrictKey(`${OTHER}\n`, strict), { text: `${OTHER}\n${strict}\n`, changed: true, existed: false, duplicates: 0 });
 });

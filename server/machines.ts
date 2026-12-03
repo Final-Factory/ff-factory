@@ -3407,9 +3407,11 @@ export class MachineManager {
         // and at least once a day, so the journal (portal_logs) is the warn-mode evidence for every machine.
         const line = String(msg.line ?? '').replace(/[\r\n]+/g, ' ').slice(0, 2000);
         const last = this.portalSshAudits.get(id);
-        if (!line || (last?.line === line && Date.now() - last.at < 24 * 3600_000)) return;
-        this.portalSshAudits.set(id, { line, at: Date.now() });
-        console.log(`machine ${id}: portal ssh key (w7722, warn only, nothing refused): ${line}`);
+        const key = `${msg.mode === 'enforce' ? 'E' : 'W'}${line}`;
+        if (!line || (last?.line === key && Date.now() - last.at < 24 * 3600_000)) return;
+        this.portalSshAudits.set(id, { line: key, at: Date.now() });
+        // w7957: an enforce machine says so (its installer writes the strict line); an older daemon sends no mode: warn.
+        console.log(`machine ${id}: portal ssh key (w7722, ${msg.mode === 'enforce' ? 'enforce (w7957)' : 'warn only, nothing refused'}): ${line}`);
         return;
       }
       case 'baseline': {
