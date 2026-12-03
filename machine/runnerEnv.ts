@@ -497,7 +497,7 @@ export class RunnerEnv {
       }
       // an idle listener started without it: restarted once; a later mismatch is a heal (w7013)
       if (s.restarting.some((e) => e.name === r.name)) continue;
-      const once = s.done[r.name] === tmp;
+      let once = s.done[r.name] === tmp;
       const t = this.last.get(r.name);
       if (t !== undefined && this.d.now() - t < COOLDOWN_MS) continue;
       const l = this.idle(r, census);
@@ -517,6 +517,15 @@ export class RunnerEnv {
       if (cur !== false) {
         if (cur === undefined) this.sayOnce(`${r.name}/current`, `${r.name}: could not tell whether listener pid ${l.pid} has its temp folder: not restarted for it`);
         continue;
+      }
+      // w7864: the one restart for the temp folder is for the temp folder's names; a listener that has them and lacks only the
+      // names added since (the compile cache's FF_*) is a heal, which runnerEnvHeal "warn" (the default) does not restart
+      if (!once && (this.d.extraEnv?.(r).length ?? 0) > 0) {
+        try {
+          once = (await this.d.current(r, l.pid, wantedEnv(tmp, this.d.platform))) === true;
+        } catch {
+          // not told: the first restart's rule, as before
+        }
       }
       if (this.d.opsRunner(r.root)) {
         this.sayOnce(`${r.name}/ops`, `${r.name} (${r.root}) is an operations runner: not restarted, it takes TMPDIR=${tmp} at its next start`);

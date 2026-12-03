@@ -705,7 +705,7 @@ reachable. Workers off that LAN build as they did before.
   it: `MEDIUM_TOOLS`, `SHARED_LOCK_TOOLS`), the installed copy is never run by the installer, and a stamp over the whole
   folder says it is the pinned one. A failed install says `WARNING: sccache: ...` and blocks nothing: the machine builds
   without the cache.
-- **The local level** is `<root>/cache/sccache`, one folder for the machine, always under the root (never C:). **Only the CI
+- **The local level** is `<root>/cache/sccache`, one folder for each instance's worker root (BEAST runs three, so three folders, each filled by that instance's runners and read by that instance's slots; they share ports, not entries), always under the root (never C:). **Only the CI
   runners write it** (the builds of merged main, whose `rust-cache` action runs sccache read-write): the folder is locked like
   the cache seeds (`machine/sharedLockPaths.ts` `SHARED_LOCK_CACHE_DIRS`, so no worker child of `cache`): with `sharedLock` on,
   a sandbox worker cannot write it on Windows (Medium label, the whole folder), macOS (Seatbelt `deny file-write*`) or Linux
@@ -748,9 +748,17 @@ reachable. Workers off that LAN build as they did before.
   Windows service, a held machine or a busy listener). So until a runner restarts, its builds run without the cache and write
   nothing; `enforce` (or a restart of the runner) is how a machine's runners are brought across at once.
 - **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `take` starts the slot's sccache
-  server itself, with the slot's environment, and prints the lines below only when a server is up on the slot's port. The
-  start has a hard cap (4 s, and a request to a server that is already there 2 s, then the program is killed): a port held by
-  a listener that never answers cannot hang a take, which prints no sccache line and one warning on stderr, and the build is a
+  server itself, with the slot's environment, and prints the lines below only when the server on the slot's port is this
+  slot's. It first stops the server a holder before left on the port (`take` only, never `where`, which a build may be running
+  under; `release` and a sweep stop it too, best effort), starts one (the start has a hard cap of 4 s, then the program is
+  killed), and asks it `--show-stats --stats-format=json` (2 s): the answer must show a live server (`effective_cache_mode`
+  "ReadOnly"; the program prints empty stats with exit 0, mode null, when no server is there, so the exit status says
+  nothing), the pinned version 0.20.1 and `cache_location` the slot's `SCCACHE_DIR`. Anything else is no server: a READ_WRITE
+  one on the port (a runner's, which a local process pointed at) is refused. The server gets its own temp folder,
+  `<root>/ffu-sandboxes/slot<N>/sccache-tmp` (`TMPDIR`, `TMP` and `TEMP` of the server alone, not exported to the build): it
+  outlives the session that started it, and the agent's session folder it would inherit is deleted when the session ends, so
+  the next holder's builds failed "Failed to create temp dir". A port held by a listener that never answers cannot hang a take
+  (the three caps add up to 9 s at most), which prints no sccache line and one warning on stderr, and the build is a
   plain build. The lines: `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=1000000G`, `SCCACHE_LOCAL_RW_MODE=READ_ONLY`,
   `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME, joined with `;` on Windows and `:` elsewhere),
   `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600` and `SCCACHE_ALLOW_INCREMENTAL=1`. A slot never
@@ -767,6 +775,11 @@ reachable. Workers off that LAN build as they did before.
   leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
   not there, or the slot has no port, `take` adds none of it (a wrapper that cannot open its cache or reach its server fails
   the build) and prints one warning. The server ends by itself after 10 idle minutes.
+- **Known limit: the loopback route.** The servers listen on 127.0.0.1, and a process of the same user on the machine can point
+  `SCCACHE_SERVER_PORT` at another's port. A slot's check above refuses a server that is not its own READ_ONLY one, but a
+  process that sets the variable by hand is not stopped from using a runner's server. The runners' servers are READ_WRITE only
+  for a push to main, and then write only into the job's own folder (ci-actions#2), which the runner publishes after the job;
+  that, not the port, is what keeps a worker's process from filling the shared folder.
 - **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME
   shared by the two checkouts gave hits across them with or without `SCCACHE_BASEDIRS`; with a CARGO_HOME of its own for
   each checkout there were no hits even with both listed, so `BASEDIRS` had no effect that could be seen. Slots share one

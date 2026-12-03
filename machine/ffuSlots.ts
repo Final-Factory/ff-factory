@@ -53,7 +53,7 @@ import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { type SlotCacheEnv, compileCacheLines, slotCacheEnv } from './compileCache.ts';
+import { type SlotCacheEnv, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { shimNode } from '../server/agentNode.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
@@ -209,7 +209,7 @@ export interface FfuSlotDeps {
    * w7864: the compile cache this agent's environment names (FF_SCCACHE, FF_COMPILE_CACHE_*, put there by the daemon;
    * machine/compileCache.ts): `take` starts the slot's sccache server and adds its RUSTC_WRAPPER lines once it is up. The rest is for tests: another health probe, folder and program check, server start, platform.
    */
-  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; start?: (exe: string, env: Record<string, string>) => boolean; platform?: NodeJS.Platform };
+  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; start?: (exe: string, env: Record<string, string>) => boolean; stop?: (exe: string, port: number) => void; mkdir?: (dir: string) => void; platform?: NodeJS.Platform };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
   hooks?: string;
   /** Read cleanup-facts.json again (`take --wait` polls with it); absent: the facts stay as given. */
@@ -320,7 +320,7 @@ export const nativeSlotHooksBase = (root: string) => path.join(slotsBase(root), 
  * why, and the computer's Rust stays. Nothing is refused.
  */
 /** w7864: the lines that put slot `id`'s cargo builds through the compile cache (compileCacheLines), none without one in the environment. */
-export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string): string[] {
+export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh = false): string[] {
   if (!d.cache) return [];
   const c = d.cache;
   return compileCacheLines({
@@ -333,8 +333,19 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string): stri
     ...(c.dirOk ? { dirOk: c.dirOk } : {}),
     ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}),
     ...(c.start ? { start: c.start } : {}),
+    ...(c.stop ? { stop: c.stop } : {}),
+    ...(c.mkdir ? { mkdir: c.mkdir } : {}),
+    tmp: path.join(slotDir(d.root, id), 'sccache-tmp'),
+    fresh,
     say: d.say,
   });
+}
+
+/** w7864: stops the compile cache servers of slots given back or freed (best effort; the next take stops one it finds anyway). */
+export function stopCacheServers(d: FfuSlotDeps, ids: readonly string[]): void {
+  if (!d.cache) return;
+  const c = d.cache;
+  for (const slot of ids) stopSlotServer({ slot, env: c.env, ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}), ...(c.stop ? { stop: c.stop } : {}) });
 }
 
 export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {
@@ -1643,7 +1654,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       const wait = opt('--wait');
       if (wait !== undefined && !(Number(wait) >= 0)) throw new Error(`not a number of minutes: ${wait}`);
       const id = wait ? takeSlotWaiting(d, { branch, base: opt('--base') }, Number(wait)) : takeSlot(d, { branch, base: opt('--base') });
-      d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say), cacheLines(d, id, cargoHomeFor(d, id))));
+      d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say), cacheLines(d, id, cargoHomeFor(d, id), true)));
       d.say(`ffu-slot: ${id}: ${fwd(slotCheckout(d.root, id))} (target ${fwd(slotTarget(d.root, id))})\n`);
       return 0;
     }
@@ -1665,6 +1676,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     if (cmd === 'release') {
       const which = { branch: opt('--branch'), slot: opt('--slot') };
       const ids = releaseSlot(d, which);
+      stopCacheServers(d, ids);
       // w6977: a plain release gives back every slot you hold; it says so when that was more than one.
       const all = !which.branch && !which.slot && ids.length > 1 ? ' (every slot you held; --slot <id> gives back one)' : '';
       d.say(ids.length ? `ffu-slot: released ${ids.join(', ')}${all}; ${ids.length > 1 ? 'their targets stay' : 'its target stays'} warm for the next worker\n` : 'ffu-slot: you hold no slot\n');
@@ -1691,6 +1703,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     }
     if (cmd === 'sweep') {
       const ids = sweepSlots(d);
+      stopCacheServers(d, ids);
       d.say(ids.length ? `ffu-slot: freed ${ids.join(', ')}; their targets stay warm\n` : 'ffu-slot: no slot to free\n');
       return 0;
     }
@@ -2114,8 +2127,9 @@ export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: Brok
       d.say('ffu-slot: the daemon took a slot but did not say which: run ffu-slot where\n');
       return 3;
     }
-    d.write(envLines(d.root, a.slot, cargoHomeFor(d, a.slot), pinnedRustLines(d.rust, slotCheckout(d.root, a.slot), d.say), cacheLines(d, a.slot, cargoHomeFor(d, a.slot))));
+    d.write(envLines(d.root, a.slot, cargoHomeFor(d, a.slot), pinnedRustLines(d.rust, slotCheckout(d.root, a.slot), d.say), cacheLines(d, a.slot, cargoHomeFor(d, a.slot), true)));
   }
+  if (a.code === 0 && cmd === 'release') stopCacheServers(d, [...a.say.matchAll(/\bslot\d+\b/g)].map((m) => m[0]));
   return a.code;
 }
 

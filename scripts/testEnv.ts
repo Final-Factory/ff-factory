@@ -84,6 +84,8 @@ export const KEPT_FF_ENV = new Set([
   'FF_KEEP_AWAKE',
   'FF_REAL_PROCS',
   'FF_TIMING_TESTS',
+  // w7864: the real sccache the compile cache's real-binary tests run (server/w7864CompileCache.test.ts); unset, they skip
+  'FF_TEST_SCCACHE',
   'FF_NETWORK_TESTS',
   'FF_TEST_FILE_TIMES',
   'FF_TEST_INFLIGHT',

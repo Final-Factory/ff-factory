@@ -6,12 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { COMPILE_CACHE_ENV, SLOT_CACHE_SIZE, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, startSccacheServer, withRunnerPort, type CompileCacheLinesInput } from '../machine/compileCache.ts';
+import { COMPILE_CACHE_ENV, SLOT_CACHE_SIZE, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
-import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { COMPILE_CACHE_DROPIN_NAME, DROPIN, DROPIN_NAME, RunnerUnits, TMPDIR_DROPIN_NAME, compileCacheDropin, type RunnerUnitsDeps } from '../machine/runnerUnits.ts';
-import { RunnerEnv, hasEnv, seenText, wantedEnv, withEnv, type EnvRunner, type RunnerEnvDeps } from '../machine/runnerEnv.ts';
+import { RunnerEnv, hasEnv, seenText, wantedEnv, withEnv, type EnvRunner, type RunnerEnvDeps, type RunnerEnvState } from '../machine/runnerEnv.ts';
 import { DAEMON_CHOICE_KEYS } from '../shared/machineConfig.ts';
 import { FEATURE_KEYS, NON_FEATURE_KEYS } from '../shared/machineBaseline.ts';
 import { sccacheLayout } from './agentSccache.ts';
@@ -206,8 +206,12 @@ test('take on Windows: the base dirs are joined with ; and every path is written
 
 /**
  * A stand-in for the sccache program that behaves as 0.20.1 does where it matters here (measured): `--start-server` on a port
- * something already listens on exits 2 ("Address in use"), on a free one exits 0 and leaves a server; `--show-stats` asks the
- * server on the port and waits for its answer, however long that takes. FAKE_MODE `hang`: `--start-server` never returns.
+ * something already listens on exits 2 ("Address in use"), on a free one exits 0 and leaves a server (here a child process that
+ * answers and ends itself after 20 s); `--show-stats` asks the server on the port, waits for its answer however long that takes,
+ * and with nothing listening prints empty stats, effective_cache_mode null, and exits 0 (commands.rs:810-820); `--stop-server`
+ * stops it (exit 2 with none). The server answers with its mode (FAKE_CACHE_MODE, default ReadOnly), version (FAKE_VERSION),
+ * cache_location (SCCACHE_DIR, or FAKE_LOCATION as the program spells it) and the TMPDIR it started with, as `tmpdir`.
+ * FAKE_MODE `hang`: `--start-server` never returns.
  */
 function fakeSccache(dir: string): string {
   const exe = path.join(dir, 'sccache');
@@ -215,24 +219,64 @@ function fakeSccache(dir: string): string {
     exe,
     `#!${process.execPath}
 const net = require('node:net');
+const { spawn } = require('node:child_process');
 const port = Number(process.env.SCCACHE_SERVER_PORT);
-if (process.argv[2] === '--start-server') {
+const ask = (word, then) => {
+  const c = net.connect(port, '127.0.0.1', () => c.write(word + '\\n'));
+  let got = '';
+  c.on('data', (d) => { got += d; });
+  c.on('end', () => then(got));
+  c.on('error', () => then(undefined));
+};
+const arg = process.argv[2];
+if (arg === '--server') {
+  const body = JSON.stringify({ version: process.env.FAKE_VERSION || '0.20.1', effective_cache_mode: process.env.FAKE_CACHE_MODE || 'ReadOnly', cache_location: 'Local disk: "' + (process.env.FAKE_LOCATION || process.env.SCCACHE_DIR) + '"', tmpdir: process.env.TMPDIR || null });
+  net.createServer((c) => {
+    c.on('error', () => {});
+    c.on('data', (d) => { if (String(d).startsWith('stop')) { c.end('stopped\\n'); process.exit(0); } c.end(body + '\\n'); });
+  }).listen(port, '127.0.0.1');
+  setTimeout(() => process.exit(0), 20000);
+} else if (arg === '--start-server') {
   if (process.env.FAKE_MODE === 'hang') setInterval(() => {}, 1000);
   else {
-    const s = net.createServer();
-    s.on('error', () => process.exit(2));
-    s.listen(port, '127.0.0.1', () => { s.close(); process.exit(0); });
+    const probe = net.createServer();
+    probe.on('error', () => process.exit(2));
+    probe.listen(port, '127.0.0.1', () => probe.close(() => {
+      spawn(process.execPath, [__filename, '--server'], { detached: true, stdio: 'ignore' }).unref();
+      const wait = () => ask('ping', (r) => (r === undefined ? setTimeout(wait, 20) : process.exit(0)));
+      wait();
+    }));
   }
-} else if (process.argv[2] === '--show-stats') {
-  const c = net.connect(port, '127.0.0.1', () => c.write('stats\\n'));
-  c.on('data', () => process.exit(0));
-  c.on('error', () => process.exit(1));
-} else process.exit(3);
+} else if (arg === '--show-stats') {
+  ask('stats', (r) => {
+    console.log(r === undefined ? JSON.stringify({ stats: {}, cache_location: '', version: '0.20.1', effective_cache_mode: null }) : r.trim());
+    process.exit(0);
+  });
+} else if (arg === '--stop-server') ask('stop', (r) => process.exit(r === undefined ? 2 : 0));
+else process.exit(3);
 `,
     { mode: 0o755 },
   );
   return exe;
 }
+
+/** What the stand-in server on `port` says of itself (its mode, tmpdir, ...), or undefined with none. */
+function fakeStats(exe: string, port: number): { effective_cache_mode: string | null; tmpdir?: string | null } | undefined {
+  const r = spawnSync(exe, ['--show-stats', '--stats-format=json'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port) }, encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 ? JSON.parse(r.stdout) : undefined;
+}
+
+/** A stand-in server of its own on a free port (env: FAKE_CACHE_MODE, TMPDIR, SCCACHE_DIR ...), stopped when the test ends. */
+async function fakeServer(t: { after: (f: () => void) => void }, exe: string, env: Record<string, string>): Promise<number> {
+  const port = await freePort();
+  const r = spawnSync(exe, ['--start-server'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port), ...env }, timeout: 5000 });
+  assert.equal(r.status, 0, 'the stand-in server starts');
+  stopAtEnd(t, exe, port);
+  return port;
+}
+
+const stopAtEnd = (t: { after: (f: () => void) => void }, exe: string, port: number) =>
+  t.after(() => void spawnSync(exe, ['--stop-server'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port) }, timeout: 5000 }));
 
 /** A listener that accepts connections and never answers (the kernel completes the handshake whatever this process is doing). */
 async function muteListener(t: { after: (f: () => void) => void }): Promise<number> {
@@ -260,11 +304,56 @@ async function freePort(): Promise<number> {
   return p;
 }
 
-test('startSccacheServer: a free port starts (exit 0); a port that answers is a server already up', { ...posixOnly }, async (t) => {
-  const exe = fakeSccache(tmpDir('w7864-fake-', t));
-  assert.equal(startSccacheServer(exe, { SCCACHE_SERVER_PORT: String(await freePort()) }, 3000), true, 'a free port: the start');
-  assert.equal(startSccacheServer(exe, { SCCACHE_SERVER_PORT: String(await answeringListener(t)) }, 3000), true, 'taken by a server that answers: usable');
-  assert.equal(startSccacheServer(exe, { SCCACHE_SERVER_PORT: String(await freePort()), FAKE_MODE: 'hang' }, 400), false, 'a start that does not return in time, nothing on the port');
+const slotEnv = (dir: string, port: number, extra: Record<string, string> = {}) => ({ SCCACHE_SERVER_PORT: String(port), SCCACHE_DIR: dir, SCCACHE_LOCAL_RW_MODE: 'READ_ONLY', ...extra });
+
+test('startSccacheServer: a free port starts and is this slot\'s; a server of its own already up is usable', { ...posixOnly }, async (t) => {
+  const dir = tmpDir('w7864-fake-', t);
+  const exe = fakeSccache(dir);
+  const port = await freePort();
+  stopAtEnd(t, exe, port);
+  assert.equal(startSccacheServer(exe, slotEnv(dir, port), 3000), true, 'a free port: the start, then the check');
+  assert.equal(startSccacheServer(exe, slotEnv(dir, port), 3000), true, 'again: the start exits 2, the server there is this slot\'s');
+  const hang = await freePort();
+  assert.equal(startSccacheServer(exe, slotEnv(dir, hang, { FAKE_MODE: 'hang' }), 400), false, 'a start that does not return in time, nothing on the port');
+});
+
+test('startSccacheServer: a start that gets no server, exit 0 with empty stats (effective_cache_mode null), is no server', { ...posixOnly }, async (t) => {
+  const dir = tmpDir('w7864-nosrv-', t);
+  const exe = fakeSccache(dir);
+  const port = await freePort();
+  const r = spawnSync(exe, ['--show-stats'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port) }, encoding: 'utf8' });
+  assert.equal(r.status, 0, 'the program itself says nothing is wrong with nothing listening');
+  assert.equal(JSON.parse(r.stdout).effective_cache_mode, null);
+  assert.equal(slotServerOk(exe, slotEnv(dir, port)), false);
+  assert.equal(startSccacheServer(path.join(dir, 'start-fails-and-stats-ok'), slotEnv(dir, port), 300), false, 'no program');
+  // a start that times out (hang) and the stats that then exit 0 with nothing: no lines, no RUSTC_WRAPPER
+  const said: string[] = [];
+  const cache = path.join(dir, 'cache');
+  fs.mkdirSync(cache);
+  const out = compileCacheLines({ slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports: { '1': port } }, tmp: path.join(dir, 'tmp'), say: (m) => void said.push(m), start: (e, env) => startSccacheServer(e, { ...env, FAKE_MODE: 'hang' }, 300) });
+  assert.deepEqual(out, []);
+  assert.match(said.join(''), /WARNING: no sccache server could be had on port/);
+});
+
+test('slotServerOk: only a live ReadOnly server of the pinned version on the slot\'s folder; a ReadWrite one (a runner\'s, pointed at) is refused', { ...posixOnly }, async (t) => {
+  const dir = tmpDir('w7864-ident-', t);
+  const exe = fakeSccache(dir);
+  const ok = await fakeServer(t, exe, { SCCACHE_DIR: dir });
+  assert.equal(slotServerOk(exe, slotEnv(dir, ok)), true);
+  const rw = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite' });
+  assert.equal(slotServerOk(exe, slotEnv(dir, rw)), false, 'READ_WRITE on the slot port');
+  assert.equal(startSccacheServer(exe, slotEnv(dir, rw), 1000), false, 'the start exits 2, and what is there is refused');
+  const old = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_VERSION: '0.19.0' });
+  assert.equal(slotServerOk(exe, slotEnv(dir, old)), false, 'another version');
+  const other = await fakeServer(t, exe, { SCCACHE_DIR: path.join(dir, 'elsewhere') });
+  assert.equal(slotServerOk(exe, slotEnv(dir, other)), false, 'another folder');
+  const none = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: '' });
+  assert.equal(slotServerOk(exe, slotEnv(dir, none)), true, 'an unset FAKE_CACHE_MODE is the default, ReadOnly');
+  // the program spells a Windows folder with its backslashes doubled, and a drive in either case
+  const win = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_LOCATION: 'D:\\\\ffw\\\\cache\\\\sccache' });
+  assert.equal(slotServerOk(exe, slotEnv('d:/ffw/cache/sccache', win), 2000, 'win32'), true);
+  assert.equal(slotServerOk(exe, slotEnv('d:/ffw/cache/sccache', win), 2000, 'linux'), false, 'a path\'s case counts off Windows');
+  assert.equal(slotServerOk(exe, { SCCACHE_SERVER_PORT: String(ok) }), false, 'no SCCACHE_DIR to compare with');
 });
 
 test('startSccacheServer: a listener that never answers does not hang the take: false within the cap, with the program killed', { ...posixOnly }, async (t) => {
@@ -272,13 +361,13 @@ test('startSccacheServer: a listener that never answers does not hang the take: 
   const exe = fakeSccache(dir);
   const port = await muteListener(t);
   const t0 = Date.now();
-  assert.equal(startSccacheServer(exe, { SCCACHE_SERVER_PORT: String(port) }, 500), false);
+  assert.equal(startSccacheServer(exe, slotEnv(dir, port), 500), false);
   const took = Date.now() - t0;
   assert.ok(took < 5000, `took ${took} ms: the start 500 ms and the stats request at most 500 ms more`);
   const t1 = Date.now();
-  assert.equal(startSccacheServer(exe, { SCCACHE_SERVER_PORT: String(port), FAKE_MODE: 'hang' }, 500), false, 'a start that never returns');
+  assert.equal(startSccacheServer(exe, slotEnv(dir, port, { FAKE_MODE: 'hang' }), 500), false, 'a start that never returns');
   assert.ok(Date.now() - t1 < 5000);
-  assert.equal(startSccacheServer(path.join(dir, 'missing'), { SCCACHE_SERVER_PORT: '1' }, 500), false, 'no program: false, never a throw');
+  assert.equal(startSccacheServer(path.join(dir, 'missing'), slotEnv(dir, 1), 500), false, 'no program: false, never a throw');
 });
 
 test('take with a port held by a listener that never answers: no sccache lines, one warning, and the take is quick', { ...posixOnly }, async (t) => {
@@ -289,12 +378,107 @@ test('take with a port held by a listener that never answers: no sccache lines, 
   const port = await muteListener(t);
   const said: string[] = [];
   const t0 = Date.now();
-  const out = compileCacheLines({ slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports: { '1': port } }, say: (s) => void said.push(s) });
+  const out = compileCacheLines({ slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports: { '1': port } }, tmp: path.join(dir, 'tmp'), fresh: true, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
   assert.deepEqual(out, []);
   assert.equal(said.length, 1);
   assert.match(said[0]!, new RegExp(`WARNING: no sccache server could be had on port ${port} within 4 s`));
-  assert.ok(took < 8000, `took ${took} ms: the caps are 4 s and 2 s`);
+  assert.ok(took < 12000, `took ${took} ms: the caps are 3 s (stop), 4 s and 2 s`);
+});
+
+test('take: the server gets the slot\'s own temp folder, not the taker\'s (an agent session folder is deleted when the session ends)', { ...posixOnly }, async (t) => {
+  const dir = tmpDir('w7864-tmp-', t);
+  const exe = fakeSccache(dir);
+  const cache = path.join(dir, 'cache');
+  fs.mkdirSync(cache);
+  const port = await freePort();
+  stopAtEnd(t, exe, port);
+  const slotTmp = path.join(dir, 'slots', 'slot1', 'sccache-tmp');
+  const env: SlotCacheEnv = { sccache: exe, dir: cache, gb: 10, ports: { '1': port } };
+  const take = (o: Partial<CompileCacheLinesInput>) => {
+    const said: string[] = [];
+    const out = compileCacheLines({ slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env, tmp: slotTmp, say: (m) => void said.push(m), ...o });
+    return { out, said };
+  };
+  // holder A's session folder is the TMPDIR its take ran with, and it is gone when its session ends
+  const sessionA = path.join(dir, 'session-A');
+  fs.mkdirSync(sessionA);
+  const prev = process.env.TMPDIR;
+  process.env.TMPDIR = sessionA;
+  try {
+    assert.ok(take({ fresh: true }).out.length > 0);
+  } finally {
+    if (prev === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prev;
+  }
+  assert.equal(fakeStats(exe, port)?.tmpdir, slotTmp, 'the server runs in the slot\'s folder whatever the taker\'s TMPDIR was');
+  assert.ok(fs.statSync(slotTmp).isDirectory(), 'made');
+  fs.rmSync(sessionA, { recursive: true });
+  assert.ok(fs.existsSync(slotTmp), 'it outlives the session');
+  // a server that an older version of take left behind with the deleted session's TMPDIR: the next take replaces it
+  spawnSync(exe, ['--stop-server'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port) } });
+  const gone = path.join(dir, 'session-gone');
+  assert.equal(spawnSync(exe, ['--start-server'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port), SCCACHE_DIR: cache, TMPDIR: gone }, timeout: 5000 }).status, 0);
+  assert.equal(fakeStats(exe, port)?.tmpdir, gone);
+  assert.ok(take({ fresh: true }).out.length > 0);
+  assert.equal(fakeStats(exe, port)?.tmpdir, slotTmp, 'a take stops the server of the holder before it and starts its own');
+  // where does not stop a server a build may be running under
+  fs.rmSync(slotTmp, { recursive: true });
+  spawnSync(exe, ['--stop-server'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port) } });
+  assert.equal(spawnSync(exe, ['--start-server'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port), SCCACHE_DIR: cache, TMPDIR: gone }, timeout: 5000 }).status, 0);
+  assert.ok(take({}).out.length > 0);
+  assert.equal(fakeStats(exe, port)?.tmpdir, gone, 'where leaves the running server');
+  assert.ok(fs.existsSync(slotTmp), 'and still makes the folder');
+});
+
+test('take: a temp folder that cannot be made is no cache, warned; the folder is not exported to the build', () => {
+  const said: string[] = [];
+  const out = compileCacheLines({ slot: 'slot3', checkout: '/w/ffu-sandboxes/slot3/ffu', platform: 'linux', env: ENV, dirOk: () => true, sccacheOk: () => true, start: () => true, tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => { throw new Error('EACCES'); }, say: (m) => void said.push(m) });
+  assert.deepEqual(out, []);
+  assert.match(said[0]!, /WARNING: the slot's compile cache temp folder \/w\/ffu-sandboxes\/slot3\/sccache-tmp cannot be made/);
+  const l = lines({ tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => {} });
+  assert.equal(l.started[0]!.env.TMPDIR, '/w/ffu-sandboxes/slot3/sccache-tmp');
+  assert.equal(l.started[0]!.env.TMP, '/w/ffu-sandboxes/slot3/sccache-tmp');
+  assert.equal(l.started[0]!.env.TEMP, '/w/ffu-sandboxes/slot3/sccache-tmp');
+  assert.ok(!l.out.some((x) => /TMP|TEMP/.test(x)), 'the build keeps its own temp folder');
+});
+
+test('take stops the slot\'s server first, where does not; release and sweep stop it, with no port or no program nothing', () => {
+  const stops: [string, number][] = [];
+  const stop = (exe: string, port: number) => void stops.push([exe, port]);
+  const a = lines({ fresh: true, stop });
+  assert.deepEqual(stops, [['/w/tools/sccache-0.20.1/sccache', 4703]]);
+  assert.ok(a.out.length > 0);
+  stops.length = 0;
+  lines({ stop });
+  assert.deepEqual(stops, [], 'where');
+  stopSlotServer({ slot: 'slot3', env: ENV, sccacheOk: () => true, stop });
+  assert.deepEqual(stops, [['/w/tools/sccache-0.20.1/sccache', 4703]]);
+  stops.length = 0;
+  stopSlotServer({ slot: 'slot9', env: ENV, sccacheOk: () => true, stop });
+  stopSlotServer({ slot: 'slot3', env: { dir: '/d' }, sccacheOk: () => true, stop });
+  stopSlotServer({ slot: 'slot3', env: ENV, sccacheOk: () => false, stop });
+  stopSlotServer({ slot: 'x', env: ENV, sccacheOk: () => true, stop });
+  assert.deepEqual(stops, []);
+});
+
+test('release and sweep stop the slots\' servers (stopCacheServers), through the deps', () => {
+  const stops: number[] = [];
+  const d = { cache: { env: ENV, sccacheOk: () => true, stop: (_e: string, port: number) => void stops.push(port) } } as unknown as FfuSlotDeps;
+  stopCacheServers(d, ['slot2', 'slot3', 'slot9']);
+  assert.deepEqual(stops, [4702, 4703], 'slot9 has no port');
+  stopCacheServers({} as FfuSlotDeps, ['slot2']);
+});
+
+test('stopSccacheServer stops a stand-in server and is quiet with none', { ...posixOnly }, async (t) => {
+  const dir = tmpDir('w7864-stop-', t);
+  const exe = fakeSccache(dir);
+  const port = await fakeServer(t, exe, { SCCACHE_DIR: dir });
+  assert.ok(fakeStats(exe, port)?.effective_cache_mode);
+  stopSccacheServer(exe, port);
+  assert.equal(fakeStats(exe, port)?.effective_cache_mode, null, 'gone');
+  stopSccacheServer(exe, port);
+  stopSccacheServer(path.join(dir, 'missing'), port);
 });
 
 test('probeCacheServer fails fast: a closed port, and a port that accepts and never answers, within the one second asked', async (t) => {
@@ -635,6 +819,52 @@ test('port registry: a lock that is held answers no port in the wait it is given
   assert.ok(!fs.existsSync(lock));
 });
 
+test('port registry: a stale lock is moved aside before it is removed, and a lock another process made meanwhile is not deleted', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, '');
+  // the stale look sees an old lock, but what is there by the time it is moved is a fresh one (another process took the
+  // stale one over and made its own): it is put back, and the wait gives up
+  const real = fs.statSync;
+  let first = true;
+  t.mock.method(fs, 'statSync', ((f: fs.PathLike, ...a: unknown[]) => {
+    if (first && String(f) === lock) {
+      first = false;
+      return { mtimeMs: 0 } as fs.Stats;
+    }
+    return (real as (...x: unknown[]) => unknown)(f, ...a);
+  }) as typeof fs.statSync);
+  let now = Date.now();
+  const raced = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 });
+  assert.equal(raced.port('new'), undefined, 'the fresh lock is another\'s');
+  assert.ok(fs.existsSync(lock), 'and still there');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), [], 'nothing left aside');
+  t.mock.restoreAll();
+  // a truly stale one is gone with nothing left aside
+  const old = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(lock, old, old);
+  assert.equal(portRegistry(file).port('new'), POOL_BASE + 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['sccache-ports.json']);
+});
+
+test('port registry: a file that cannot be read at all gives no port and is not renamed or replaced; the new file is on disk before its rename', (t) => {
+  const { r, file } = reg(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(file); // reading a directory fails with EISDIR, not ENOENT, and not a parse failure
+  assert.equal(r.port('k'), undefined);
+  assert.ok(fs.statSync(file).isDirectory(), 'left as it was');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.bad-')), [], 'nothing put aside');
+  fs.rmdirSync(file);
+  const order: string[] = [];
+  const sync = fs.fsyncSync;
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'fsyncSync', ((fd: number) => (order.push('fsync'), sync(fd))) as typeof fs.fsyncSync);
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => (order.push('rename'), rename(a, b))) as typeof fs.renameSync);
+  assert.equal(r.port('k'), POOL_BASE);
+  assert.deepEqual(order, ['fsync', 'rename']);
+});
+
 test('port registry: an unwritable place answers no port and does not throw', (t) => {
   const dir = tmpDir('w7864-ports-', t);
   fs.writeFileSync(path.join(dir, 'file'), 'x');
@@ -747,6 +977,55 @@ test('RunnerEnv: each runner is written its own FF_SCCACHE_PORT from the machine
   assert.ok(port('ffu-d') && port('ffu-d') !== b && port('ffu-d') !== c, 'ffu-d has its own, not the gone runner\'s');
 });
 
+for (const platform of ['darwin', 'win32'] as const) {
+  test(`RunnerEnv (${platform}): an idle listener that has its temp folder and lacks only the compile cache's names is not restarted under runnerEnvHeal "warn"; "enforce" restarts it once`, async (t) => {
+    const { r } = reg(t);
+    const root = platform === 'win32' ? 'V:\\ffw\\ffu-runners\\ffu-x' : '/Users/b/ffu-x';
+    const tmp = platform === 'win32' ? `${root}\\_tmp` : `${root}/_tmp`;
+    for (const [mode, baseHas, restarts] of [['warn', true, 0], ['enforce', true, 1], ['warn', false, 1]] as const) {
+      const did: string[] = [];
+      let census: RunnerCensus = { listeners: [{ pid: 7, root: platform === 'win32' ? root.replace(/\\/g, '/') : root, busy: false }], workers: [], leftovers: [] };
+      let state: RunnerEnvState | undefined;
+      let now = 1_000_000;
+      const extra = withRunnerPort(PAIRS, root, r, platform);
+      const d: RunnerEnvDeps = {
+        platform,
+        runners: async () => [{ name: 'ffu-x', root, ...(platform === 'darwin' ? { plist: '/p.plist' } : {}) }],
+        tempDir: () => tmp,
+        // the configuration already holds everything wanted: the configure pass was before
+        configured: async () => new Map(wantedEnv(tmp, platform, extra)),
+        configure: async () => void did.push('configure'),
+        // the listener has the temp folder's names (or not, the control) and never the FF_* names
+        current: async (_r, _pid, want) => (want.some(([k]) => k.startsWith('FF_')) ? false : baseHas),
+        seen: async () => 'no FF_SCCACHE',
+        healMode: () => mode,
+        restart: async (_r, pid) => {
+          did.push(`restart ${pid}`);
+          census = { listeners: [], workers: [], leftovers: [] };
+        },
+        alive: async () => true,
+        start: async () => 'x',
+        census: async () => census,
+        diag: () => undefined,
+        paused: () => new Set(),
+        held: () => false,
+        opsRunner: () => false,
+        readState: () => (state ? JSON.parse(JSON.stringify(state)) : undefined),
+        writeState: (x) => void (state = JSON.parse(JSON.stringify(x))),
+        log: () => {},
+        now: () => now,
+        extraEnv: () => extra,
+      };
+      const env = new RunnerEnv(d);
+      for (let i = 0; i < 4; i++) {
+        await env.tick();
+        now += 60_000;
+      }
+      assert.deepEqual(did.filter((x) => x.startsWith('restart')).length, restarts, `${mode}, temp folder ${baseHas ? 'present' : 'missing'}: ${did.join()}`);
+    }
+  });
+}
+
 const REAL = process.env.FF_TEST_SCCACHE;
 const realOnly = { skip: !REAL || spawnSync('rustc', ['--version']).status !== 0 ? 'set FF_TEST_SCCACHE to a real sccache 0.20.1 (and have rustc) to run this' : false };
 
@@ -776,9 +1055,10 @@ test('real sccache: the slot\'s server starts READ_ONLY on a folder it cannot wr
   // and nothing can write or delete there
   chmodTree(cache, 0o555, 0o444);
   const env: Record<string, string> = { RUSTC_WRAPPER: REAL! };
+  const slotPort = await freePort();
   try {
     const said: string[] = [];
-    const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports: { '1': await freePort() } }, say: (s) => void said.push(s) });
+    const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports: { '1': slotPort } }, tmp: path.join(dir, 'slot-tmp'), fresh: true, say: (s) => void said.push(s) });
     assert.deepEqual(said, []);
     assert.equal(out[0], `export RUSTC_WRAPPER='${REAL!.replace(/\\/g, '/')}'`, 'the server came up, so the wrapper is printed');
     for (const l of out.slice(1)) {
@@ -799,7 +1079,7 @@ test('real sccache: the slot\'s server starts READ_ONLY on a folder it cannot wr
     assert.notEqual(refused.status, 0);
     assert.match(refused.stderr, /incremental compilation is prohibited/);
   } finally {
-    if (env.SCCACHE_SERVER_PORT) run(REAL!, ['--stop-server'], env); // never the default port's server, which is not ours
+    run(REAL!, ['--stop-server'], { SCCACHE_SERVER_PORT: String(slotPort) }); // always the slot's own port, never the default one's server, which is not ours
     chmodTree(cache, 0o755, 0o644);
   }
 });
@@ -816,4 +1096,45 @@ test('real sccache: a port held by a listener that never answers: take prints no
   assert.deepEqual(out, []);
   assert.equal(said.length, 1);
   assert.ok(took < 8000, `took ${took} ms`);
+});
+
+test('real sccache: a server left with a deleted TMPDIR is replaced by the next take and builds; a READ_WRITE server on the slot port is refused', { ...realOnly }, async (t) => {
+  const dir = tmpDir('w7864-real-ident-', t);
+  const cache = path.join(dir, 'cache');
+  const crate = path.join(dir, 'crate');
+  fs.mkdirSync(cache);
+  fs.mkdirSync(path.join(crate, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(crate, 'Cargo.toml'), '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n');
+  fs.writeFileSync(path.join(crate, 'src', 'lib.rs'), 'pub fn f() -> u32 { 7 }\n');
+  const port = await freePort();
+  const stop = () => run(REAL!, ['--stop-server'], { SCCACHE_SERVER_PORT: String(port) });
+  t.after(stop);
+  const base = { SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(port), SCCACHE_CACHE_SIZE: '1000000G', SCCACHE_BASEDIRS: dir, CARGO_INCREMENTAL: '0' };
+  const take = (fresh: boolean) => {
+    const said: string[] = [];
+    const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports: { '1': port } }, tmp: path.join(dir, 'slot-tmp'), fresh, say: (m) => void said.push(m) });
+    return { out, said };
+  };
+  // a READ_WRITE server (a runner's, or one a process started) is on the slot's port
+  assert.equal(run(REAL!, ['--start-server'], { ...base, SCCACHE_LOCAL_RW_MODE: 'READ_WRITE' }).status, 0);
+  const rw = take(false);
+  assert.deepEqual(rw.out, [], 'not printed: the build would write');
+  assert.equal(rw.said.length, 1);
+  // a take stops it and starts the slot's own
+  const fresh = take(true);
+  assert.equal(fresh.said.length, 0, fresh.said.join());
+  assert.ok(fresh.out.length > 0);
+  // a server whose TMPDIR is gone (the session folder of an earlier holder), which the next take replaces
+  stop();
+  const gone = path.join(dir, 'session');
+  fs.mkdirSync(gone);
+  assert.equal(run(REAL!, ['--start-server'], { ...base, SCCACHE_LOCAL_RW_MODE: 'READ_ONLY', TMPDIR: gone }).status, 0);
+  fs.rmSync(gone, { recursive: true });
+  const env: Record<string, string> = { RUSTC_WRAPPER: REAL! };
+  for (const l of take(true).out.slice(1)) {
+    const m = /^export (\w+)=(.*)$/.exec(l)!;
+    env[m[1]!] = m[2]!.replace(/^'(.*)'$/, '$1');
+  }
+  const b = spawnSync('cargo', ['build', '--target-dir', path.join(dir, 'tgt')], { cwd: crate, env: { ...process.env, ...env, CARGO_INCREMENTAL: '0' }, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(b.status, 0, b.stderr);
 });

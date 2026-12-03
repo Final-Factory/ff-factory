@@ -171,6 +171,16 @@ export interface CompileCacheLinesInput {
   dirOk?: (dir: string) => boolean;
   sccacheOk?: (exe: string) => boolean;
   start?: (exe: string, env: Record<string, string>) => boolean;
+  stop?: (exe: string, port: number) => void;
+  mkdir?: (dir: string) => void;
+  /**
+   * The slot's own temp folder for its server (the server's TMPDIR, TMP and TEMP): inside the worker root, so it outlives the
+   * session. The server outlives the session that started it, and the temp folder it inherited from that session (the agent's
+   * own, deleted when it ends) is gone for the next holder's builds ("Failed to create temp dir").
+   */
+  tmp?: string;
+  /** A `take`: a server of an earlier holder is stopped first and a fresh one started (not `where`, which a build may be running under). */
+  fresh?: boolean;
   say: (s: string) => void;
 }
 
@@ -190,14 +200,69 @@ function runCapped(exe: string, args: string[], env: Record<string, string>, ms:
   }
 }
 
+/** One run of the sccache program, capped as runCapped, with what it printed on stdout (undefined: it failed, timed out or could not run). */
+function runCaptured(exe: string, args: string[], env: Record<string, string>, ms: number): string | undefined {
+  try {
+    const r = spawnSync(exe, args, { env: { ...process.env, ...env }, timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', maxBuffer: 1 << 20 });
+    return r.status === 0 && typeof r.stdout === 'string' ? r.stdout : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The pinned program's version, which a server must be to be this slot's (server/sccachePin.ts). */
+const SERVER_VERSION = '0.20.1';
+
+/** A folder as sccache's `cache_location` spells it (`Local disk: "<dir>"`, a Windows path with its backslashes doubled) and as SCCACHE_DIR does, to compare. */
+const sameDir = (a: string, b: string, platform: NodeJS.Platform) => {
+  const n = (x: string) => {
+    const k = x.replace(/\\+/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
+    return platform === 'win32' ? k.toLowerCase() : k;
+  };
+  return n(a) === n(b);
+};
+
+/**
+ * Whether the server on the port in `env` is this slot's: `--show-stats --stats-format=json` answered with a live server
+ * (effective_cache_mode "ReadOnly": it is null when the program found no server and printed empty stats with exit 0), the
+ * pinned version, and cache_location the slot's SCCACHE_DIR. A server of another mode (a runner's READ_WRITE one that a process
+ * pointed the port at) or another folder is refused. `ms` caps it. Never throws.
+ */
+export function slotServerOk(exe: string, env: Record<string, string>, ms = 2000, platform: NodeJS.Platform = process.platform): boolean {
+  const out = runCaptured(exe, ['--show-stats', '--stats-format=json'], env, ms);
+  if (!out || !env.SCCACHE_DIR) return false;
+  try {
+    const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; version?: unknown; cache_location?: unknown };
+    const at = typeof j.cache_location === 'string' ? /"(.*)"/s.exec(j.cache_location)?.[1] : undefined;
+    return j.effective_cache_mode === 'ReadOnly' && j.version === SERVER_VERSION && at !== undefined && sameDir(at, env.SCCACHE_DIR, platform);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether an sccache server this slot can use is up on its port, starting it with the slot's environment when none is: the
- * start (exit 0), else, when the port is taken ("Address in use": the slot's own server from an earlier take, or something
- * else), a stats request that the server there answers. The start within COMPILE_CACHE_START_MS, the request within 2 s; a
- * listener that never answers is waited on for that long, then killed and said no to. Never throws.
+ * start (its exit is not the answer: 2 when the port is taken, by the slot's own server of an earlier take or by something
+ * else), then slotServerOk's check of whatever answers there. The start within COMPILE_CACHE_START_MS, the check within 2 s; a
+ * listener that never answers costs the two caps and is said no to. Never throws.
  */
 export function startSccacheServer(exe: string, env: Record<string, string>, ms = COMPILE_CACHE_START_MS): boolean {
-  return runCapped(exe, ['--start-server'], env, ms) || runCapped(exe, ['--show-stats'], env, Math.min(ms, 2000));
+  runCapped(exe, ['--start-server'], env, ms);
+  return slotServerOk(exe, env, Math.min(ms, 2000));
+}
+
+/** Stops the server on `port` (capped; best effort: nothing runs there, or it does not stop, is no error). */
+export function stopSccacheServer(exe: string, port: number, ms = 3000): void {
+  runCapped(exe, ['--stop-server'], { SCCACHE_SERVER_PORT: String(port) }, ms);
+}
+
+/** Stops slot `slot`'s server, when the environment says where it is: `release`, a sweep and a fresh `take` (the next holder starts its own). */
+export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; sccacheOk?: (exe: string) => boolean; stop?: (exe: string, port: number) => void }): void {
+  const n = /^slot(\d+)$/.exec(i.slot)?.[1];
+  const port = n === undefined ? undefined : i.env.ports?.[String(Number(n))];
+  const { sccache } = i.env;
+  if (port === undefined || !sccache || !(i.sccacheOk ?? ((p: string) => fs.existsSync(p)))(sccache)) return;
+  (i.stop ?? stopSccacheServer)(sccache, port);
 }
 
 /**
@@ -206,7 +271,8 @@ export function startSccacheServer(exe: string, env: Record<string, string>, ms 
  * is off (the environment says neither), and nothing, with one warning line, when the local folder is missing or unreadable, the
  * slot has no port, or no server can be had on it (a wrapper that cannot reach its server or open its cache would fail or hang
  * the build: a build with no RUSTC_WRAPPER is just a plain build). The server is started here, with the lines' environment, so
- * RUSTC_WRAPPER is printed only when one is up. The remote level is added only when its server answers its health check, one
+ * RUSTC_WRAPPER is printed only when one is up and it is this slot's (startSccacheServer: ReadOnly, the pinned version, the
+ * slot's folder; a take stops the server of an earlier holder first). The remote level is added only when its server answers its health check, one
  * try within a second; a server that is not there leaves the slot on the local level alone, as before.
  *
  * SCCACHE_ALLOW_INCREMENTAL=1: the slot's lines set CARGO_INCREMENTAL=0, but the docs tell a worker to export 1 for a quick
@@ -252,7 +318,18 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
       );
     } else i.say(`ffu-slot: the compile cache server ${url} did not answer: this build uses the local compile cache only\n`);
   }
-  if (!(i.start ?? startSccacheServer)(sccache, Object.fromEntries(pairs))) {
+  const env: Record<string, string> = Object.fromEntries(pairs);
+  if (i.tmp) {
+    try {
+      (i.mkdir ?? ((d: string) => void fs.mkdirSync(d, { recursive: true })))(i.tmp);
+    } catch {
+      i.say(`ffu-slot: WARNING: the slot's compile cache temp folder ${fwd(i.tmp)} cannot be made: this build runs without the compile cache\n`);
+      return [];
+    }
+    env.TMPDIR = env.TMP = env.TEMP = i.tmp;
+  }
+  if (i.fresh) stopSlotServer({ slot: i.slot, env: i.env, ...(i.sccacheOk ? { sccacheOk: i.sccacheOk } : {}), ...(i.stop ? { stop: i.stop } : {}) });
+  if (!(i.start ?? startSccacheServer)(sccache, env)) {
     i.say(`ffu-slot: WARNING: no sccache server could be had on port ${port} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);
     return [];
   }

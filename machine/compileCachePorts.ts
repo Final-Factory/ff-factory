@@ -79,28 +79,32 @@ const sleepSync = (ms: number) => {
   }
 };
 
-/** What a file holds: `{ ports: { key: port } }`, only entries that are a whole port of the pool, the first holder of a port keeping it. */
-function readPorts(file: string): { ports: Map<string, number>; bad: boolean } {
+/**
+ * What a file holds: `{ ports: { key: port } }`, only entries that are a whole port of the pool, the first holder of a port
+ * keeping it. `bad`: it reads but is not a registry (put aside, a new one begun); `unreadable`: it could not be read at all
+ * (a permission, a sharing violation: no word on what it holds, so nothing is changed and no port given).
+ */
+function readPorts(file: string): { ports: Map<string, number>; bad: boolean; unreadable: boolean } {
   const ports = new Map<string, number>();
   let text: string;
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (e) {
-    return { ports, bad: (e as NodeJS.ErrnoException).code !== 'ENOENT' };
+    return { ports, bad: false, unreadable: (e as NodeJS.ErrnoException).code !== 'ENOENT' };
   }
   try {
-    const j = JSON.parse(text.replace(/^﻿/, '')) as { ports?: unknown };
+    const j = JSON.parse(text.replace(/^\uFEFF/, '')) as { ports?: unknown };
     const o = j && typeof j === 'object' && j.ports && typeof j.ports === 'object' && !Array.isArray(j.ports) ? (j.ports as Record<string, unknown>) : undefined;
-    if (!o) return { ports, bad: true };
+    if (!o) return { ports, bad: true, unreadable: false };
     const held = new Set<number>();
     for (const [k, v] of Object.entries(o)) {
       if (typeof v !== 'number' || !Number.isInteger(v) || v < POOL_BASE || v >= POOL_BASE + POOL_SPAN || held.has(v)) continue;
       held.add(v);
       ports.set(k, v);
     }
-    return { ports, bad: false };
+    return { ports, bad: false, unreadable: false };
   } catch {
-    return { ports, bad: true };
+    return { ports, bad: true, unreadable: false };
   }
 }
 
@@ -115,6 +119,28 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
   const sleep = d.sleep ?? sleepSync;
   const lock = `${file}.lock`;
 
+  /**
+   * A lock older than lockStaleMs is a dead process's. It is moved aside under a name of its own before it is removed, never
+   * removed by its own name: between the look and the removal another process may have taken the stale one over and made a
+   * lock of its own, and that one must not be deleted. A moved lock that proves fresh is put back, if nobody has made one since.
+   */
+  const takeOverStale = () => {
+    const staleMs = d.lockStaleMs ?? LOCK_STALE_MS;
+    const dead = `${lock}.stale-${process.pid}-${now()}`;
+    try {
+      if (now() - fs.statSync(lock).mtimeMs <= staleMs) return;
+      fs.renameSync(lock, dead);
+    } catch {
+      return; // gone already: the next try makes it
+    }
+    try {
+      if (now() - fs.statSync(dead).mtimeMs <= staleMs) fs.linkSync(dead, lock); // fails with EEXIST when one was made since
+    } catch {
+      // not put back: that one's maker finds its lock gone and the next look at the file is under its own lock again
+    }
+    fs.rmSync(dead, { force: true });
+  };
+
   const locked = <T>(f: () => T): T | undefined => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
@@ -124,11 +150,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         break;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
-        try {
-          if (now() - fs.statSync(lock).mtimeMs > (d.lockStaleMs ?? LOCK_STALE_MS)) fs.rmSync(lock, { force: true });
-        } catch {
-          // gone already: the next try makes it
-        }
+        takeOverStale();
         if (now() >= until) return undefined;
         sleep(15);
       }
@@ -153,6 +175,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
           const cur = readPorts(file);
           const again = cur.ports.get(key);
           if (again !== undefined) return again;
+          if (cur.unreadable) return undefined;
           if (cur.bad) {
             try {
               fs.renameSync(file, `${file}.bad-${now()}`);
@@ -172,7 +195,14 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
           cur.ports.set(key, port);
           const tmp = `${file}.tmp-${process.pid}-${now()}`;
           try {
-            fs.writeFileSync(tmp, `${JSON.stringify({ ports: Object.fromEntries(cur.ports) }, null, 1)}\n`, { flag: 'wx' });
+            // on disk before the rename: a power cut must not leave the new name over an empty file
+            const fd = fs.openSync(tmp, 'wx');
+            try {
+              fs.writeSync(fd, `${JSON.stringify({ ports: Object.fromEntries(cur.ports) }, null, 1)}\n`);
+              fs.fsyncSync(fd);
+            } finally {
+              fs.closeSync(fd);
+            }
             fs.renameSync(tmp, file);
           } catch (e) {
             fs.rmSync(tmp, { force: true });
