@@ -418,19 +418,30 @@ test('w7745 (w7800 review 3): a reinstall whose carried daemon.json is warn, wit
   });
 });
 
-test('w7745 (w7800 review 1): a fresh install reads no way back from a file whose owner or writers are not trusted', async () => {
+test('w7745 (w7800 review 1, w7826 review 1): a fresh install reads its way back from exactly the files the rebuild acts on', async () => {
   await withFile(async (file) => {
     writeMachineConfigFile(file, fileOf({ machineStandard: 'warn', machineStandardKeep: ['machineConfig', 'workerSsh'] }));
-    const untrusted = (check: 'ownerCheck' | 'writersCheck') =>
-      machineStandardBefore({ writeLock: true }, {}, {}, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted, [check]: async () => 'planted by another account' }, fresh: true, install: { mode: undefined } });
-    const owner = await untrusted('ownerCheck');
+    const install = (before: Record<string, unknown>, config: Record<string, unknown> = {}) =>
+      machineStandardBefore({ writeLock: true, ...config }, {}, {}, 'm9', { testInstall: false, platform: P, worktrees: () => 0, before: { file, ...trusted, repair: async () => [], ...before }, fresh: true, install: { mode: undefined } });
+    const planted = async () => 'planted by another account';
+    // Its owner not trusted: nothing read, and the heal's turn-on is held by the same check.
+    const owner = await install({ ownerCheck: planted });
     assert.equal(owner.mc.converge.daemon.machineStandard, undefined, 'the planted warn is not taken into daemon.json');
     assert.equal(owner.mc.converge.daemon.machineStandardKeep, undefined, 'nor the planted keep list');
-    assert.match(owner.mc.converge.held ?? '', /planted/, 'the heal tries to turn enforce on, and the untrusted file holds it');
-    const writers = await untrusted('writersCheck');
-    // A file others may write is not read for the way back either, so the heal turns enforce on; under machineConfigWriters
-    // warn the rebuild then acts on the file as every enforce run does (w7076: said, not held), unchanged by this.
-    assert.equal(writers.turnedOn, true, 'the way back of a file others may write does not keep the install on warn');
+    assert.match(owner.mc.converge.held ?? '', /planted/);
+    // Others may write it, machineConfigWriters enforce: not read either, and the rebuild is held for the writers.
+    const enforced = await install({ writersCheck: planted }, { machineConfigWriters: 'enforce' });
+    assert.equal(enforced.mc.converge.daemon.machineStandard, undefined);
+    assert.equal(enforced.mc.converge.daemon.machineStandardKeep, undefined);
+    assert.ok(enforced.mc.converge.held, 'held for its writers');
+    assert.equal(enforced.mcFlags.machineConfig, undefined, 'and no enforce written');
+    // Others may write it, machineConfigWriters warn (the default): the converge acts on such a file (w7076: said, not
+    // held), so its way back is read as well, and a recorded warn keeps the install on warn instead of being overridden.
+    const warned = await install({ writersCheck: planted });
+    assert.equal(warned.turnedOn, false, 'the recorded warn is kept');
+    assert.equal(warned.mc.converge.mode, 'warn');
+    assert.equal(warned.mc.converge.daemon.machineStandard, 'warn');
+    assert.deepEqual((JSON.parse(textOf(file)) as MachineConfig).portal, {}, 'the file is left as it is');
     assert.equal((await fresh(file)).turnedOn, false, 'the same file, trusted, keeps the install on warn');
   });
 });

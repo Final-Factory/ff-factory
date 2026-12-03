@@ -5,3 +5,4 @@
 - A fresh install that turns enforce on empties a stale file's portal section first too, and a run that ends on warn records its way back (`machineStandard`, `machineStandardKeep`) in the file, so a `--machine-config warn` lowering survives a later fresh install (w7788 review).
 - The way back is recorded only in a machine config file whose owner and writers are trusted, and a fresh install's own `--machine-config enforce` empties a stale portal section too (w7795 review).
 - A fresh install reads the way back only from a trusted machine config file, and a reinstall's own `--machine-config enforce` over a warn daemon.json empties a stale portal section too (w7800 review).
+- A fresh install reads the way back from exactly the machine config files its rebuild acts on, so under the default writers warn a recorded warn is kept (w7826 review).

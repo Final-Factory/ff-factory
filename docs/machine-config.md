@@ -516,8 +516,11 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   turn-on: a file this machine already has is taken, with its own choices and remembered lowerings, and is not
   overwritten; a file whose `machineStandard` is `warn`, or that remembers `machineConfig`, keeps the install on warn and
   untouched (w7785 review 1), and the daemon.json it writes carries that way back, so the next plain update keeps it too.
-  That way back is read only from a file this machine trusts (its owner and who else may write it, checked in warn too):
-  an untrusted file's `machineStandard` or keep list could switch the heal off for good, so it is not read (w7800 review 1).
+  That way back is read only from a file the rebuild would act on: its owner trusted (checked in warn too), and under
+  `machineConfigWriters` enforce no one else able to write it. An untrusted file's `machineStandard` or keep list could
+  switch the heal off for good, so it is not read (w7800 review 1). Under `machineConfigWriters` warn (the default) a file
+  others may write is still acted on (w7076: said, not held), so its way back is read too and a recorded warn is kept
+  (w7826 review 1). The way back is written (above) only into a file that passes both checks, whatever the mode.
   No file: one is seeded. The rebuild takes the file's daemon section, but its portal section is emptied first as above,
   since a file warn left behind is stale there (w7788 review 1). A fresh install's own `--machine-config enforce` takes
   the file the same way and empties its portal section the same way; not emptied, it is held, takes nothing from the file

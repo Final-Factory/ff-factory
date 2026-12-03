@@ -3880,7 +3880,7 @@ export async function machineStandardBefore(
   // (machineStandard warn, a remembered machineConfig), so it never turns enforce on over a file that said no.
   // w7788 review 2: and the daemon.json it writes carries that way back, so the next plain update keeps it too.
   // w7800 review 1: only from a file this machine trusts (freshFileStandard runs the owner and writers checks).
-  const config = o.fresh ? { ...(await freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id, { platform: o.platform, ...(o.before ?? {}) })), ...given0 } : given0;
+  const config = o.fresh ? { ...(await freshFileStandard(o.before?.file ?? machineConfigPath(o.platform, process.env, os.homedir()), id, { platform: o.platform, ...(o.before ?? {}), writers: machineConfigWritersMode({ ...given0, ...mcFlags }.machineConfigWriters) === 'enforce' })), ...given0 } : given0;
   const keepBefore = healKeep(config, flags);
   const healPre = machineStandardMode(flag ?? config.machineStandard) === 'heal' && !o.testInstall;
   const turnsOn = healTurnsConfigOn(withKeep(config, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
@@ -3985,17 +3985,24 @@ export async function recordWayBack(
   return `Machine standard (w7745): ${file} records the way back (${said}), so a later fresh install keeps it${gave.length ? `; WARNING: ${gave.join('; ')}` : ''}.`;
 }
 
-/** w7795 review 1, w7800 review 1: why a machine config file is not trusted (its owner, who else may write it), checked in warn too; nothing when it is. */
-async function machineConfigUntrusted(file: string, o: { platform: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; writersCheck?: (file: string) => Promise<string | undefined> }): Promise<string | undefined> {
+/**
+ * w7795 review 1, w7800 review 1: why a machine config file is not trusted (its owner, who else may write it), checked in
+ * warn too; nothing when it is. `writers: false` leaves the writers check out (w7826 review 1: freshFileStandard under
+ * machineConfigWriters warn, where the converge acts on such a file too).
+ */
+async function machineConfigUntrusted(file: string, o: { platform: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; writersCheck?: (file: string) => Promise<string | undefined>; writers?: boolean }): Promise<string | undefined> {
   const owner = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
-  return owner ?? (await (o.writersCheck ?? ((f: string) => machineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file));
+  if (owner || o.writers === false) return owner;
+  return await (o.writersCheck ?? ((f: string) => machineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
 }
 
 /**
  * w7785 review 1: the way back a machine config file for this machine holds (machineStandard, machineStandardKeep), for a
  * fresh install; nothing when there is no such file. Only these two keys are read. They decide whether the heal turns
- * enforce on and which switches it raises, and they go into daemon.json, so a file this machine does not trust (its
- * owner, who else may write it) is not read at all (w7800 review 1).
+ * enforce on and which switches it raises, and they go into daemon.json, so a file this machine does not trust is not read
+ * at all (w7800 review 1). Trusted means what the converge acts on (w7826 review 1): its owner always, who else may write
+ * it only under machineConfigWriters enforce. Under warn the rebuild takes such a file whole (w7076: said, not held), so
+ * refusing only its way back would drop a recorded warn and still take the same keys from it.
  */
 async function freshFileStandard(file: string, id: string, o: Parameters<typeof machineConfigUntrusted>[1]): Promise<Record<string, unknown>> {
   const r = readMachineConfigFile(file);
