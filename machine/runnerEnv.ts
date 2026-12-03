@@ -254,6 +254,7 @@ export class RunnerEnv {
   private said = new Set<string>();
   private last = new Map<string, number>();
   private waited = new Map<string, number>();
+  private stampsStale = false;
   /** Listeners (pids) known to have the temp folder's lines: not asked again for them. */
   private tempKnown = new Set<number>();
   /** Listeners whose environment differs only by a heal that runnerEnvHeal "warn" does not act on: not asked again while it stays "warn". */
@@ -270,6 +271,9 @@ export class RunnerEnv {
   /** w7315: another stage changed a runner's .env (the ci-park hook install): every listener is asked again. */
   recheck(): void {
     this.ok.clear();
+    this.warned.clear();
+    this.tempKnown.clear();
+    this.stampsStale = true; // the stamps (state.tempAt) are of before this change of .env
   }
 
   async tick(): Promise<void> {
@@ -494,6 +498,15 @@ export class RunnerEnv {
     const census = await this.d.census();
     const s = this.state();
     let changed = await this.recover(s, census);
+    // another stage changed a .env (recheck): what a stamp says of when the temp lines changed no longer holds, and the mtime is
+    // asked again, as on main (a listener older than that .env has its first restart, whatever the compile cache wrote before)
+    if (this.stampsStale) {
+      this.stampsStale = false;
+      if (s.tempAt) {
+        delete s.tempAt;
+        changed = true;
+      }
+    }
     const all = await this.d.runners(census);
     // a runner that is gone keeps no stamp (a transient empty list prunes nothing)
     if (s.tempAt && all.length > 0) {
@@ -567,8 +580,7 @@ export class RunnerEnv {
             known = true; // nobody to ask: a listener that starts later started after the stamp
           }
           if (v === true) {
-            s.done[r.name] = tmp;
-            changed = mine = true;
+            this.tempKnown.add(l!.pid); // `done` stays as it is: it means this daemon restarted the runner
           } else if (v === undefined && !(known && !l) && this.d.startedAfter) {
             const t = this.waited.get(r.name);
             if (t === undefined || this.d.now() - t >= 3_600_000) {
@@ -586,9 +598,12 @@ export class RunnerEnv {
         }
         try {
           await this.d.configure(r, want);
-          if (this.d.platform === 'win32' && !hasEnv(have, tempWant, this.d.platform)) {
-            (s.tempAt ??= {})[r.name] = this.d.now(); // the temp lines changed now, and only they count
-            changed = true;
+          if (!hasEnv(have, tempWant, this.d.platform)) {
+            this.tempKnown.clear(); // what a listener was known to have of the temp lines is no longer what is written
+            if (this.d.platform === 'win32') {
+              (s.tempAt ??= {})[r.name] = this.d.now(); // the temp lines changed now, and only they count
+              changed = true;
+            }
           }
           this.said.delete(`${r.name}/write`);
           this.ok.clear(); // a listener seen with the old values is asked again (w7013)
@@ -641,9 +656,7 @@ export class RunnerEnv {
           }
           if (v) {
             once = true;
-            this.tempKnown.add(l.pid);
-            s.done[r.name] = tmp; // it has them: what is left is a heal, whatever is lost of the state
-            changed = true;
+            this.tempKnown.add(l.pid); // `done` stays as it is: it means this daemon restarted the runner
           }
         }
       }

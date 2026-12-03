@@ -1246,7 +1246,7 @@ test('RunnerEnv (win32, current() by mtime): a runner whose .env held the temp f
       now += 60_000;
     }
     assert.equal(did.filter((x) => x.startsWith('restart')).length, restarts, `${mode}, .env ${hadBase ? 'held' : 'lacked'} the temp folder: ${did.join()}`);
-    if (hadBase) assert.equal(state?.done['ffu-x'], tmp, 'the first restart counts as done: what is left is a heal');
+    if (hadBase) assert.equal(state?.done['ffu-x'], undefined, '`done` is only for a restart RunnerEnv made for the temp folder: a listener known to have it is not marked');
   }
 });
 
@@ -1786,9 +1786,10 @@ test('RunnerEnv (win32), warn, five passes, .env with the temp lines written at 
  * saved): its .env/plist holds the temp folder's lines, the listener has them and lacks the compile cache's FF_* names (the idle
  * Mac runner the daemon never restarted, or the Windows runner whose listener started after the temp lines were written at 400k).
  * `fail`: the listener's environment/start-time reads (current(), startedAfter()) that fail, by call index (a throw on even
- * indices, nothing on odd), `lose`: the saves that do not happen (writeState throws), by call index.
+ * indices, nothing on odd), `lose`: the saves that do not happen (writeState throws), by call index, `hookAt`: the pass before which
+ * the ci-park hook install (w7315) writes the runner's .env and calls recheck() (win32: the mtime moves past the listener's start).
  */
-async function nineWarnPasses(t: import('node:test').TestContext, o: { platform: 'win32' | 'darwin'; older?: boolean; fail?: (n: number) => boolean; lose?: (n: number) => boolean }): Promise<{ restarts: number; wrote: number }> {
+async function nineWarnPasses(t: import('node:test').TestContext, o: { platform: 'win32' | 'darwin'; older?: boolean; fail?: (n: number) => boolean; lose?: (n: number) => boolean; hookAt?: number }): Promise<{ restarts: number; wrote: number }> {
   const { r } = reg(t);
   const root = o.platform === 'win32' ? 'V:\\ffw\\ffu-runners\\ffu-x' : '/Users/b/ffu-x';
   const tmp = o.platform === 'win32' ? `${root}\\_tmp` : `${root}/_tmp`;
@@ -1851,11 +1852,25 @@ async function nineWarnPasses(t: import('node:test').TestContext, o: { platform:
   let env = new RunnerEnv(d);
   for (let i = 0; i < 9; i++) {
     if (i === 4) env = new RunnerEnv(d); // the daemon restarts: only what was saved is left
+    if (i === o.hookAt) {
+      envMtime = now;
+      env.recheck();
+    }
     await env.tick();
     now += 60_000;
   }
   return { restarts, wrote };
 }
+
+test('RunnerEnv (win32), warn: the ci-park hook install writes .env after the compile cache did, and recheck() makes it the first restart, once, as on main', async (t) => {
+  // temp lines at 400k, listener started at 500k, no FF_*, nothing done, no stamp: quiet until the hook writes .env at the third pass
+  const hook = await nineWarnPasses(t, { platform: 'win32', hookAt: 2 });
+  assert.equal(hook.restarts, 1, 'the .env change after recheck() is the first restart, which warn does too');
+  // the hook install coming after the daemon restarted, or with the saves lost, is the same
+  assert.equal((await nineWarnPasses(t, { platform: 'win32', hookAt: 5 })).restarts, 1, 'after the daemon restart');
+  assert.equal((await nineWarnPasses(t, { platform: 'win32', hookAt: 2, lose: (n) => n === 0 })).restarts, 1, 'the first save lost');
+  assert.equal((await nineWarnPasses(t, { platform: 'win32', hookAt: 2, older: true })).restarts, 1, 'a listener older than the temp lines');
+});
 
 for (const platform of ['win32', 'darwin'] as const) {
   test(`RunnerEnv (${platform}), warn, nine passes with a daemon restart in the middle: a listener that has the temp folder's lines and lacks only the compile cache's names is never restarted, whichever read fails or save is lost; one older than the temp lines is restarted once, as on main`, async (t) => {
