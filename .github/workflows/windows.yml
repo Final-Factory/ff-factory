@@ -195,8 +195,8 @@ jobs:
         # A quarter of the listed files took 1.1-3.6 min on its first run (w7156, run 46329899559: 65, 82, 145 and 213 s), so
         # its watchdog was 6 min. w8238: over 436 green shard jobs (2026-12-04, about 12 h of pull requests) this step took
         # p50 198 s, p99 285 s, max 337 s, only 23 s under that deadline, and a stalled runner (run 47368668319: daemon tests
-        # there logged their event loop blocked 6.6-11.1 s, which no green shard-1 log of the 41 read shows) passed it about
-        # 13-40 s before its last test file would have ended (server/supervisorWin.test.ts, 48 s in; 61-88 s green). So 8 min:
+        # there logged their event loop blocked 6.6-11.1 s, which none of 40 green shard-1 logs shows) passed it about
+        # 12-18 s before its last test file would have ended (server/supervisorWin.test.ts, 48 s in; 60-66 s green). So 8 min:
         # 1.4x the slowest green and 1.7x the p99, still 9 min under the step's own limit for a real hang. A quarter of the
         # whole suite about 4 of its 15 (w5810). node --test-shard deals the files
         # out in turn, in path order. scripts/testEnv.ts first, as
