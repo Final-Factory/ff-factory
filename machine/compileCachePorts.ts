@@ -4,6 +4,10 @@ import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
 import { isLink, readRegularFile } from '../server/fsLink.ts';
 
+/** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose' lstat and fstat checks stand alone). */
+const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
+
 /**
  * The sccache server ports of the compile cache (w7864, machine/compileCache.ts): one server per CI runner and one per ffu slot,
  * and a computer may run several FF Factory instances (BEAST runs three, each with its own daemon, worker root and slots), so a
@@ -207,8 +211,9 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       const st = fs.lstatSync(lock);
       // w8216: lstat alone judges a fresh lock. isLink's realpath fails while the holder deletes its lock (ENOENT, and EPERM or
       // EBADF on Windows), which took a live lock for a link and moved it: two holders at once, measured giving two keys one port
-      // on BEAST (4 of 400 runs of 16 processes on main). A link or a junction is a link to lstat, so it is still junk here.
-      if (st.isFile() && !st.isSymbolicLink() && !stale(st.mtimeMs)) return;
+      // on BEAST (4 of 400 runs of 16 processes on main). Only a regular file is a holder's: a symbolic link is not a file to
+      // lstat, and a junction is a folder to it (Node 24 on Windows), so either is still junk here.
+      if (st.isFile() && !stale(st.mtimeMs)) return;
       fs.renameSync(lock, dead);
     } catch {
       return; // gone already: the next try makes it
@@ -241,29 +246,53 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
     const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
     for (;;) {
+      let fd: number;
       try {
-        const fd = fs.openSync(lock, 'wx');
-        try {
-          fs.writeSync(fd, token);
-        } finally {
-          fs.closeSync(fd);
-        }
-        break;
+        fd = fs.openSync(lock, 'wx');
       } catch (e) {
         const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
         if (!held && !transientOnWindows(e, platform)) return undefined;
         if (held) takeOverStale();
         if (now() >= until) return undefined;
         sleep(15);
+        continue;
       }
-    }
-    // whose the lock is: true or false, or undefined when it cannot be read just now (a sharing violation on Windows)
-    const whose = (): boolean | undefined => {
       try {
-        const r = readRegularFile(lock);
-        return 'text' in r ? r.text === token : false;
+        try {
+          fs.writeSync(fd, token);
+        } finally {
+          fs.closeSync(fd);
+        }
       } catch {
+        // a full disk or an I/O error: the lock was made by this call a moment ago, so it is removed, never left for lockStaleMs
+        try {
+          fs.rmSync(lock, { force: true });
+        } catch {
+          // a stale lock is taken over after lockStaleMs
+        }
         return undefined;
+      }
+      break;
+    }
+    // Whose the lock is: true or false, or undefined when it cannot be read just now (a sharing violation on Windows). Judged by
+    // lstat, an open that follows no link and fstat of the same file, never by realpath: on Windows readRegularFile's isLink
+    // calls a lock whose realpath fails a link, which made a holder's own lock someone else's (w8216 review).
+    const whose = (): boolean | undefined => {
+      let fd: number | undefined;
+      try {
+        const look = fs.lstatSync(lock);
+        if (!look.isFile()) return false; // a link or a folder is never this call's lock
+        fd = fs.openSync(lock, fs.constants.O_RDONLY | NONBLOCK | NOFOLLOW);
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.ino !== look.ino || st.dev !== look.dev) return false; // replaced: another's
+        const b = Buffer.alloc(token.length + 1);
+        const n = fs.readSync(fd, b, 0, b.length, 0);
+        return b.subarray(0, n).toString('utf8') === token;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        return code === 'ENOENT' || code === 'ELOOP' || code === 'EMLINK' ? false : undefined;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
       }
     };
     const ours = () => whose() === true;
@@ -303,6 +332,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
           if (again !== undefined) return again;
           if (cur.unreadable) return undefined;
           if (cur.bad) {
+            if (!ours()) return undefined; // a holder whose lock was taken over never moves a good registry aside
             try {
               fs.renameSync(file, `${file}.bad-${now()}`);
             } catch {
@@ -329,8 +359,9 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
             } finally {
               fs.closeSync(fd);
             }
-            // a reader's open handle on Windows refuses the rename for a moment (w8216): tried again until the lock's wait is spent;
-            // never written under a lock that is no longer ours (a missed port this time, never a port given twice)
+            // a reader's open handle on Windows refuses the rename for a moment (w8216): tried again until the lock's wait is spent.
+            // Not written under a lock found taken over at the check (a missed port this time). A takeover can still land between
+            // the check and the rename; that needs this holder stalled past lockStaleMs, or two waiters racing over a dead lock.
             for (;;) {
               if (!ours()) throw new Error(`${lock} was taken over`);
               try {
