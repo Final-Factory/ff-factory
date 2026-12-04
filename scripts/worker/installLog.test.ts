@@ -12,7 +12,7 @@ import { powershell } from '../../server/testPowershell.ts';
 
 const PS1 = path.join(import.meta.dirname, 'install.ps1');
 const SH = path.join(import.meta.dirname, 'install.sh');
-const SECRET = 'ffm_abcdefSECRET123';
+const SECRET = `ffm_abcdef${'S'.repeat(16)}`; // built at run time: gitleaks reads a literal as a key (w8038)
 
 /** A fake root (an install's record only) and a source holding a stand-in worker.ts (and tools.sh for install.sh). */
 function fixture() {
