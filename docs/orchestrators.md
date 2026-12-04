@@ -317,6 +317,23 @@ urgent release (beast, if offline, LothDesktop)"). Both orchestrators and the di
   FFBox builds nothing for that version. The build clears the computer as below; the release's Unity runs take **exclusive**
   bench tickets at the request's priority (a release is filed at `frantic`, above urgent, w4620; the priority was named `release` before w4710), so they wait only for the timed leg running now and anything queued at the same or a higher rank.
 
+**An FFU release or a new play build is neither lane** (w8133; lothsahn, 2026-12-04: "Let's only create zips when we
+ask for releases. Make a process similar to FF1 where we can request releases", "it should be possible for ben or I to
+ask for a new play build and trigger that run"). When the words name FFU (Final-Factory/ffu, the Rust engine), the
+procedure is ffu's `docs/releases.md`, and `read_rules release` carries the brief (`server/releaseLanes.ts`, its last
+paragraph): no FF1 version bump, FFBox, card, `build_plan`, Steam or #dev-patch-notes, no `frantic` priority, an agent
+slot only.
+
+- **"A new play build"** (Ben or lothsahn): the worker runs `gh workflow run play.yml -R Final-Factory/ffu` (`-f
+  force=true` when the person says force or rebuild) and reports the run link. The run builds main's newest commit
+  whose own main CI run finished green into the `play` release that ffu's `tools/play/play.ps1` and `play.sh`
+  download, or skips when `play` already holds it. The same run happens nightly at 08:07 UTC.
+- **"An FFU release"**: brief the person's words, the commit if they named one (else the newest green), and any notes.
+  The worker runs `gh workflow run play.yml -R Final-Factory/ffu -f release=true [-f commit=<sha>] [-f notes=...]`,
+  waits for it (30 to 60 minutes), attaches the macOS zip from an Apple Silicon Mac when one is free, and reports the
+  version (`ffu-0.1.0.N`), the commit and why it was chosen, the run link and the download links. A commit without a
+  green main CI run of its own is refused, and there is no override.
+
 **Builds clear BEAST** (w1606; Ben, 2026-10-20: "when you know builds are coming up, we also prioritize using beast for
 builds because its faster. so when it's coming time, move work off beast, or when apropriate, pause work and finish the
 build, then resume. make this a rule of FFF"). **Release builds only** (w1628; lothsahn, 2026-10-20: "Ben's guidance was
