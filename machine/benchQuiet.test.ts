@@ -606,6 +606,20 @@ test("on Linux a real other session's cargo is stopped during the turn and runs 
     assert.equal((await sig([{ pid: child.pid!, image: 'rustc', before: Date.now() }], false))[0].status, 'gone');
     assert.equal((await sig([{ pid: child.pid!, image: 'cargo', before: Date.now() - 60_000 }], false))[0].status, 'gone');
     assert.notEqual(state(), 'T');
+    // its start is boot time (whole seconds, from the wall clock) plus ticks: on a CI VM whose clock was stepped it can read
+    // seconds later than it was, and a process that looks newer than the listing is rightly left alone (CI runs 47312387034,
+    // 47314537554). Wait until the check takes it for the listed one, then give it back.
+    for (let i = 0; ; i++) {
+      const r = (await sig([{ pid: child.pid!, image: 'cargo', before: Date.now() }], false))[0];
+      if (r.status === 'done') {
+        assert.equal((await sig([{ pid: child.pid!, image: 'cargo', before: Date.now(), id: r.id }], true))[0].status, 'done');
+        break;
+      }
+      assert.ok(i < 60, `the stand-in was never taken for the listed one: ${JSON.stringify(r)}`);
+      await new Promise((res) => setTimeout(res, 250));
+    }
+    assert.notEqual(state(), 'T');
+    const lines: string[] = [];
     let holder: QuietHolder | undefined = {
       ticket: 't-real',
       session: 'holder-real',
@@ -616,11 +630,11 @@ test("on Linux a real other session's cargo is stopped during the turn and runs 
       procs,
       freshProcs: procs,
       envOf: (pids) => readEnvs('linux', pids, { ci: true }),
-      log: () => undefined,
+      log: (l) => lines.push(l),
       signal: sig,
     });
     await q.tick();
-    assert.equal(state(), 'T', "the other session's cargo is stopped during the turn");
+    assert.equal(state(), 'T', `the other session's cargo is stopped during the turn; the log: ${lines.join(' | ')}`);
     assert.match(q.pausedNow()[0].id ?? '', /^\d+$/);
     holder = undefined;
     await q.tick();
