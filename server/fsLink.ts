@@ -97,3 +97,172 @@ export function linkTarget(p: string): string {
     return fs.realpathSync.native(p);
   }
 }
+
+/**
+ * w8106 (reviews 13, 15 of ff-factory #1907): what the unfenced daemon reads and writes in folders a worker or a CI job can
+ * write (a slot's `sccache-tmp`, a runner's `_work` and `.runner`, the port registry, the sccache copy and its stamp on macOS and
+ * Linux). A worker may plant a link, a junction or a FIFO at any of those names; the daemon must neither follow one out of its
+ * root nor stop its event loop on one.
+ */
+
+/** O_NOFOLLOW and O_NONBLOCK where the platform has them (Node on Windows has neither: 0, and the lstat and fstat checks stand alone). */
+const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
+
+/** The cap of a whole-file read through readRegularFile: every file it reads is a few hundred bytes. */
+export const REGULAR_READ_CAP = 1024 * 1024;
+
+/** What `openRegular` and `readRegularFile` answer: open (or read), not there, or refused with why. */
+export type OpenRegular = { fd: number; size: number } | { missing: true } | { refused: string };
+export type ReadRegular = { text: string } | { missing: true } | { refused: string };
+
+/**
+ * Opens `file` for reading only when it is a regular file: an lstat first (a link, a junction, a FIFO, a device, a socket or a
+ * folder is refused), an `O_RDONLY | O_NONBLOCK | O_NOFOLLOW` open (a FIFO swapped in after the look opens without waiting for a
+ * writer, a link swapped in fails), then an fstat of the descriptor: still a regular file, the same file the look saw. `maxSize`
+ * refuses a bigger file before anything is read. A system error other than a missing file (EACCES, EBUSY) is thrown. The caller
+ * closes `fd`.
+ */
+export function openRegular(file: string, maxSize?: number): OpenRegular {
+  let look: fs.Stats;
+  try {
+    look = fs.lstatSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT' || (e as NodeJS.ErrnoException).code === 'ENOTDIR') return { missing: true };
+    throw e;
+  }
+  if (!look.isFile()) return { refused: `${file} is ${kindOf(look)}, not a regular file` };
+  if (process.platform === 'win32' && isLink(file)) return { refused: `${file} is a link, not a regular file` };
+  if (maxSize !== undefined && look.size > maxSize) return { refused: `${file} holds ${look.size} bytes, more than the ${maxSize} it is read up to` };
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | NONBLOCK | NOFOLLOW);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { missing: true };
+    // O_NOFOLLOW on a link: ELOOP (Linux, macOS), EMLINK (FreeBSD)
+    if (code === 'ELOOP' || code === 'EMLINK') return { refused: `${file} became a link` };
+    throw e;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${file} became ${kindOf(st)}`);
+    if (st.ino !== look.ino || st.dev !== look.dev) throw new Error(`${file} was replaced while it was opened`);
+    if (maxSize !== undefined && st.size > maxSize) throw new Error(`${file} holds ${st.size} bytes, more than the ${maxSize} it is read up to`);
+    return { fd, size: st.size };
+  } catch (e) {
+    fs.closeSync(fd);
+    return { refused: (e as Error).message };
+  }
+}
+
+/** The whole text of regular file `file`, at most `cap` bytes (openRegular's checks); a system error other than a missing file is thrown. */
+export function readRegularFile(file: string, cap: number = REGULAR_READ_CAP): ReadRegular {
+  const o = openRegular(file, cap);
+  if (!('fd' in o)) return o;
+  try {
+    const b = Buffer.allocUnsafe(o.size);
+    let got = 0;
+    while (got < o.size) {
+      const n = fs.readSync(o.fd, b, got, o.size - got, null);
+      if (n === 0) break;
+      got += n;
+    }
+    return { text: b.subarray(0, got).toString('utf8') };
+  } finally {
+    fs.closeSync(o.fd);
+  }
+}
+
+/** readRegularFile's text, or undefined for a missing file, a refused one or any error: for the reads that had `readFileSync` in a try. */
+export function readRegularText(file: string, cap?: number): string | undefined {
+  try {
+    const r = readRegularFile(file, cap);
+    return 'text' in r ? r.text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function kindOf(st: fs.Stats): string {
+  if (st.isSymbolicLink()) return 'a link';
+  if (st.isDirectory()) return 'a folder';
+  if (st.isFIFO()) return 'a FIFO';
+  if (st.isSocket()) return 'a socket';
+  if (st.isCharacterDevice() || st.isBlockDevice()) return 'a device';
+  return 'not a regular file';
+}
+
+/**
+ * Checks that `folder` is a real folder inside `root`, reached from it through real folders only, and throws why not: `folder`
+ * must be `root` or under it as spelled (no `..`), each part from `root` down is lstat-ed (a link or a junction, a file or
+ * anything else is refused; on Windows isLink also catches the junctions lstat calls folders), and its real path must be the
+ * root's real path plus the same parts (a link anywhere in between, swapped in after a look, shows there). `make`: a missing part
+ * is made (one level, never recursive through a link) and then looked at like the rest. Links above `root` are the root's own
+ * and allowed (macOS /var is /private/var).
+ */
+export function ownFolderUnder(root: string, folder: string, opts: { make?: boolean } = {}): void {
+  const win = process.platform === 'win32';
+  const fold = (s: string) => (win ? s.toLowerCase() : s);
+  const absRoot = path.resolve(root);
+  const absFolder = path.resolve(folder);
+  const rel = path.relative(absRoot, absFolder);
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) throw new Error(`${folder} is not inside ${root}`);
+  const parts = rel === '' ? [] : rel.split(path.sep);
+  let at = absRoot;
+  for (const part of ['', ...parts]) {
+    at = part ? path.join(at, part) : at;
+    // the root is the daemon's own (a worker writes under it, never its entry): it may be reached through a link of the machine's
+    let st = part ? fs.lstatSync(at, { throwIfNoEntry: false }) : fs.statSync(at, { throwIfNoEntry: false });
+    if (!st && part && opts.make) {
+      try {
+        fs.mkdirSync(at);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      }
+      st = fs.lstatSync(at, { throwIfNoEntry: false });
+    }
+    if (!st) throw Object.assign(new Error(`${at} is not there`), { code: 'ENOENT' });
+    if (part && (st.isSymbolicLink() || isLink(at))) throw new Error(`${at} is a link or a junction, not a folder of its own`);
+    if (!st.isDirectory()) throw new Error(`${at} is not a folder`);
+  }
+  const realRoot = fs.realpathSync.native(absRoot);
+  const real = fs.realpathSync.native(absFolder);
+  const want = parts.length ? path.join(realRoot, ...parts) : realRoot;
+  if (fold(real) !== fold(want)) throw new Error(`${folder} is really ${real}, not under ${realRoot}`);
+}
+
+/**
+ * Writes `text` to a new file at `file`, never through what is there: a link, a FIFO or a file planted at the name is removed
+ * (unlink takes a link away, never what it leads to) and the file made with `wx` (O_CREAT | O_EXCL: refuses any name that is
+ * there again, a dangling link included). `rename`: written whole in a temp beside it (`wx` too, a stale temp unlinked first),
+ * then renamed over the name (a rename replaces a link itself), so a reader sees the old file or the new, never half. The folder
+ * must have been checked with ownFolderUnder.
+ */
+export function writeFresh(file: string, text: string, rename = false): void {
+  const unlink = (p: string) => {
+    try {
+      fs.unlinkSync(p);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+  };
+  if (!rename) {
+    unlink(file);
+    fs.writeFileSync(file, text, { flag: 'wx' });
+    return;
+  }
+  const tmp = `${file}.${process.pid}.tmp`;
+  unlink(tmp);
+  try {
+    fs.writeFileSync(tmp, text, { flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // gone or never made
+    }
+    throw e;
+  }
+}

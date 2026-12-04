@@ -25,6 +25,7 @@ import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { JobRunning, checkFolder, type MoveOps } from './runnerMove.ts';
 import { busySince } from './runnerUnits.ts';
+import { readRegularFile } from '../server/fsLink.ts';
 
 export type PlacePlatform = 'linux' | 'darwin' | 'win32';
 
@@ -43,8 +44,18 @@ export interface RunnerRegistration {
   gitHubUrl?: string;
 }
 
+/**
+ * `.runner` as a regular file (w8106, review 16): a job can write the runner's folder, and the daemon reads `.runner` on its
+ * event loop, so a FIFO or a link planted there is refused (thrown: no registration) and never waited on (readRegularFile).
+ */
+function readRunnerFile(p: string): string {
+  const r = readRegularFile(p);
+  if ('text' in r) return r.text;
+  throw new Error('missing' in r ? `${p} is not there` : r.refused);
+}
+
 /** The registration in <root>/.runner (UTF-8, often with a byte order mark), undefined when it cannot be read. */
-export function readRegistration(root: string, read: (p: string) => string = (p) => fs.readFileSync(p, 'utf8')): RunnerRegistration | undefined {
+export function readRegistration(root: string, read: (p: string) => string = readRunnerFile): RunnerRegistration | undefined {
   try {
     const j = JSON.parse(read(path.join(root, '.runner')).replace(/^\uFEFF/, '')) as Record<string, unknown>;
     const s = (k: string) => (typeof j[k] === 'string' ? (j[k] as string) : undefined);

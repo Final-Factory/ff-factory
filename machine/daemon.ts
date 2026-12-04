@@ -1616,6 +1616,7 @@ export class Daemon {
       const root = cfg.root;
       const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
       this.compileBreaker = new CacheBreaker(realBreakerDeps({
+        root,
         sccache: () => env('FF_SCCACHE'),
         dir: () => env('FF_COMPILE_CACHE_DIR'),
         url: () => env('FF_COMPILE_CACHE_URL'),

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
+import { readRegularFile } from '../server/fsLink.ts';
 
 /**
  * The sccache server ports of the compile cache (w7864, machine/compileCache.ts): one server per CI runner and one per ffu slot,
@@ -113,7 +114,13 @@ function readPorts(file: string): { ports: Map<string, number>; bad: boolean; un
   const ports = new Map<string, number>();
   let text: string;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    // w8106 (review 15): a worker may plant a FIFO or a link here (the folder is worker-writable with sharedLock off): it is
+    // refused without waiting for a writer, and put aside like a file that is not a registry
+    const r = readRegularFile(file);
+    if ('missing' in r) return { ports, bad: false, unreadable: false };
+    // a folder there reads as before (EISDIR): no word on what it holds, nothing changed
+    if ('refused' in r) return fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ? { ports, bad: false, unreadable: true } : { ports, bad: true, unreadable: false };
+    text = r.text;
   } catch (e) {
     return { ports, bad: false, unreadable: (e as NodeJS.ErrnoException).code !== 'ENOENT' };
   }

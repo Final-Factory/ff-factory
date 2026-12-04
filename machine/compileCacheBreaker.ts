@@ -1,8 +1,8 @@
-import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { ownFolderUnder, writeFresh } from '../server/fsLink.ts';
 import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, stopSccacheServerAsync } from './compileCache.ts';
 
 /**
@@ -20,7 +20,8 @@ import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CO
  * comes back only at the next `take` after the cache server answers again (compileCacheLines finds the marker and writes the
  * remote conf). One log line per trip.
  *
- * Everything on this path is asynchronous (execFile/spawn with timeouts, fs.promises): the daemon's event loop is never held.
+ * Everything on this path that waits is asynchronous (execFile/spawn with timeouts): the daemon's event loop is never held. The
+ * slot's files are written with a few synchronous calls on a folder checked to be its own (ownFolderUnder, writeFresh: w8106).
  *
  * Nothing here decides a build's result: a server stopped loses its in-memory state and the compiles in flight on it fail
  * their request, which the client (SCCACHE_IGNORE_SERVER_IO_ERROR) runs plainly.
@@ -185,6 +186,8 @@ const trim = (p: string) => p.replace(/(?<=.)[\\/]+$/, '');
  * remote level from a conf file and a `--stop-server`. The only arguments the daemon gives the program are those two stats and stop ones: it never starts a server (test: w7864CompileCache).
  */
 export function realBreakerDeps(i: {
+  /** The worker root: each slot's temp folder must be a real folder under it (ownFolderUnder). */
+  root: string;
   sccache: () => string | undefined;
   dir: () => string | undefined;
   url: () => string | undefined;
@@ -193,6 +196,12 @@ export function realBreakerDeps(i: {
   log: (line: string) => void;
 }): BreakerDeps {
   const platform = i.platform ?? process.platform;
+  const said = new Set<string>();
+  const sayOnce = (id: string, line: string) => {
+    if (said.has(id)) return;
+    said.add(id);
+    i.log(line);
+  };
   const same = (a: string, b: string) => (platform === 'win32' ? a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase() : a === b);
   return {
     url: () => (i.sccache() && i.dir() ? i.url() : undefined),
@@ -218,22 +227,23 @@ export function realBreakerDeps(i: {
       const exe = i.sccache();
       if (!exe) return false;
       try {
-        await fs.promises.mkdir(s.tmp, { recursive: true });
-        // the file first: a client that starts a server after this reads the local level alone
-        const conf = path.join(s.tmp, SLOT_CONF_FILE);
-        const tmp = `${conf}.${process.pid}.tmp`;
+        // w8106 (review 13): the daemon runs outside every fence and a worker can write <slot>/sccache-tmp (its take writes the
+        // conf there): nothing is written through a link or a junction a worker planted there, and nothing outside the root.
         try {
-          await fs.promises.writeFile(tmp, LOCAL_ONLY_CONF);
-          await fs.promises.rename(tmp, conf);
+          ownFolderUnder(i.root, s.tmp, { make: true });
         } catch (e) {
-          await fs.promises.rm(tmp, { force: true });
-          throw e;
+          sayOnce(s.id, `compile cache: the breaker leaves ${s.id} alone: ${(e as Error).message} (w8106)`);
+          return false;
         }
+        // the file first: a client that starts a server after this reads the local level alone
+        writeFresh(path.join(s.tmp, SLOT_CONF_FILE), LOCAL_ONLY_CONF, true);
         await stopSccacheServerAsync(exe, s.port);
         // the stop answers before the server's socket is gone
         for (let n = 0; n < 10 && (await listening(s.port)); n++) await new Promise((r) => setTimeout(r, 100));
         if (await listening(s.port)) return false;
-        await fs.promises.writeFile(path.join(s.tmp, REMOTE_TRIPPED_FILE), new Date().toISOString());
+        // look again: the folder may have been swapped for a link while the server stopped
+        ownFolderUnder(i.root, s.tmp);
+        writeFresh(path.join(s.tmp, REMOTE_TRIPPED_FILE), new Date().toISOString());
         return true;
       } catch {
         return false;

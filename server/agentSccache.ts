@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes } from './agentGit.ts';
-import { labelsProblem, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
+import { inventory, labelsProblem, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult, type StampLimits } from './agentUvGh.ts';
+import { writeFresh } from './fsLink.ts';
 import { PINNED_SCCACHE, SCCACHE_FOLDER } from './sccachePin.ts';
 import type { PinnedTarget } from './uvGhPin.ts';
 
@@ -64,7 +65,7 @@ export async function ensureAgentSccache(root: string, d: AgentSccacheDeps): Pro
     // The local level first, so a machine whose download fails still has the folder the next run finds.
     fs.mkdirSync(sccacheCacheDir(root), { recursive: true });
     tidyLeftovers(tools, 'sccache', run);
-    let st = stamped(spec, dir, stampFile, want);
+    let st = stamped(spec, dir, stampFile, want, SCCACHE_LIMITS);
     // Its bytes are the pinned ones, but who could write them is in its labels, which only a fresh copy resets (Windows).
     if (st.ok && d.platform === 'win32') {
       const bad = await labelsProblem(dir, d);
@@ -106,7 +107,9 @@ export async function ensureAgentSccache(root: string, d: AgentSccacheDeps): Pro
       }
     }
     fs.renameSync(unpacked, dir);
-    fs.writeFileSync(stampFile, `${JSON.stringify({ version: PINNED_SCCACHE.version, archive: want, tree: true, files: tree(dir).files })}\n`);
+    const placed = tree(dir);
+    // w8106 (review 23): a worker can write tools/ on macOS and Linux; a link planted at the stamp's name is replaced, never followed
+    writeFresh(stampFile, `${JSON.stringify({ version: PINNED_SCCACHE.version, archive: want, tree: true, files: placed.files, sizes: placed.sizes })}\n`, true);
     fs.rmSync(stage, { recursive: true, force: true });
     if (old) fs.rmSync(old, { recursive: true, force: true });
     d.say(`sccache: ${PINNED_SCCACHE.version} placed at ${dir} (the ffu slots use it once their stamp checks, w7864).`);
@@ -137,16 +140,57 @@ export async function ensureAgentSccache(root: string, d: AgentSccacheDeps): Pro
 }
 
 /**
+ * What the sccache copy is checked up to (w8106, review 16): the archive unpacks to 3 files (sccache, LICENSE, README.md), so 64
+ * entries of any kind, 8 folders deep and 256 MiB in all are far past a real copy, and a copy over them is refused without a byte
+ * hashed. A worker can write the folder on macOS and Linux; the daemon looks at it every minute.
+ */
+export const SCCACHE_LIMITS: Required<StampLimits> = { maxEntries: 64, maxDepth: 8, maxBytes: 256 * 1024 * 1024 };
+
+/**
+ * A signature of the copy and its stamp from lstat calls alone: each entry's name, kind, size, mtime, inode and ctime (a program
+ * swapped in with its mtime put back still has another ctime and inode), under the same bounded walk as the check. Undefined
+ * when the walk is over its limits or anything cannot be looked at: then the full check runs (and refuses what is over).
+ */
+function signature(dir: string, stampFile: string): string | undefined {
+  try {
+    const parts: string[] = [];
+    const one = (name: string, st: fs.Stats) => parts.push(`${name}\0${st.mode}\0${st.size}\0${st.mtimeMs}\0${st.ino}\0${st.ctimeMs}\0${st.nlink}`);
+    one('<dir>', fs.lstatSync(dir));
+    const stampSt = fs.lstatSync(stampFile, { throwIfNoEntry: false });
+    parts.push(stampSt ? '' : '<no stamp>');
+    if (stampSt) one('<stamp>', stampSt);
+    const inv = inventory(dir, SCCACHE_LIMITS, (rel, st) => one(rel, st));
+    return inv.over ? undefined : parts.join('\n');
+  } catch {
+    return undefined;
+  }
+}
+
+/** pinnedSccacheReady's answers by root, platform and arch, with the signature each was had at (w8106, review 12). */
+const readyMemo = new Map<string, { sig: string; result: { ok: boolean; why: string } }>();
+
+/**
  * Whether the sccache at `<root>/tools/sccache-0.20.1` is the pinned one right now: the stamp check `ensure` starts from, with
  * the archive digest it would compute (`arch` and `platform` are the process's by default), and no more (never the Windows
- * label check, which runs icacls; `worker.ts tools` replaces a copy a Low worker could write). Hashes the copy's few files.
- * Never throws.
+ * label check, which runs icacls; `worker.ts tools` replaces a copy a Low worker could write). Hashes the copy's few files, only
+ * when their lstat signature changed since the last answer (w8106), and refuses a copy over SCCACHE_LIMITS unhashed. Never throws.
  */
 export function pinnedSccacheReady(root: string, platform: NodeJS.Platform = process.platform, arch: string = process.arch): { ok: boolean; why: string } {
   const asset = PINNED_SCCACHE.assets[`${platform}-${arch}` as PinnedTarget];
   if (!asset) return { ok: false, why: `no pinned sccache ${PINNED_SCCACHE.version} build for ${platform}-${arch}` };
+  const dir = agentSccacheDir(root);
+  const stampFile = agentSccacheStamp(root);
+  const key = `${root}\0${platform}\0${arch}`;
   try {
-    return stamped(specFor(platform), agentSccacheDir(root), agentSccacheStamp(root), asset.sha256);
+    // The daemon asks every minute: the program is hashed again only when a name, size, mtime, inode or ctime under it changed.
+    const sig = signature(dir, stampFile);
+    const had = readyMemo.get(key);
+    if (sig !== undefined && had?.sig === sig) return had.result;
+    const result = stamped(specFor(platform), dir, stampFile, asset.sha256, SCCACHE_LIMITS);
+    // the signature again after the check: a change while it ran is not remembered as checked
+    if (sig !== undefined && signature(dir, stampFile) === sig) readyMemo.set(key, { sig, result });
+    else readyMemo.delete(key);
+    return result;
   } catch (e) {
     return { ok: false, why: `its stamp could not be checked (${(e as Error).message})` };
   }
