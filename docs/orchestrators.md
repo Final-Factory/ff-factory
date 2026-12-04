@@ -764,7 +764,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      compares its expected files (`ffuFiles`, and the paths its title, brief and start prompt name, hubs left out) with the
      other FFU requests in flight and the open ffu pull requests updated in the last 72 h. On a match it starts all the same:
      its start prompt carries `sharedFilesNote` ("[ffu files shared with work in flight (w5197)] ... merge origin/main into
-     your branch before every push ..."), the start_agent reply names the files and with whom, its log gets "ffu files shared
+     your branch only when it conflicts ...", w7947), the start_agent reply names the files and with whom, its log gets "ffu files shared
      with work in flight (w5197), started anyway: ...", and each other open request it shares files with has its worker told
      once (`Agents.tellFfuShared` through `tellPrConflict`, mark "ffu files shared with wNNN (w5197)"; a request whose worker
      is stopped keeps the line in its log for its next turn). Nothing gates, queues or blocks on it, and override_duplicate

@@ -410,7 +410,9 @@ test('w907: a ci gate on a pull request that conflicts with its base, or whose h
   const mine = [item('w1', { prs: [{ repo: 'Final-Factory/ff-factory', number: 283, state: 'open' }] })];
   assert.deepEqual(blockerVerdict(pr, facts(mine, { pr: open.prs, ...health({ conflict: { base: 'develop' } }) }), 'w1'), { state: 'clear', why: "PR #283 conflicts with develop (CI can't run): merge develop in, resolve, push, and wait again" });
   assert.equal(blockerVerdict({ ...pr, by: 'dispatcher' }, facts(mine, { pr: open.prs, ...health({ conflict: { base: 'develop' } }) }), 'w1').state, 'open');
-  assert.equal(blockerVerdict(pr, facts(mine, { pr: open.prs, ...health({}) }), 'w1').state, 'open');
+  // w8060: without a conflict, a merge wait on its own PR waits on nothing but its worker: it clears (it was 'open' before).
+  assert.match(blockerVerdict(pr, facts(mine, { pr: open.prs, ...health({}) }), 'w1').why, /is w1's own pull request, which nothing merges but its worker \(w8060\)/);
+  assert.equal(blockerVerdict(pr, facts([item('w1')], { pr: open.prs, ...health({}) }), 'w1').state, 'open', "another request's PR merging holds");
 });
 
 test("w3572: a pr gate on another request's PR stays open while that PR conflicts; only the PR's owner is woken", () => {

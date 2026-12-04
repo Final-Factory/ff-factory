@@ -50,6 +50,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
 | Path (under `app_dir`) | For | Created by | Scope | Secret | Code |
 |---|---|---|---|---|---|
 | `app/`, `app.new/`, `app.old/` | the daemon's code (a `git archive` of the portal) and the swap on redeploy | deploy | M | no | `server/machineDeploy.ts:334`, `machineDeployWin.ts` (deploy step 3, docs/machines.md) |
+| `app.old-<stamp>/`, `app.failed/`, `app.broken*/` | retired code: Windows' swap sets `app.old` aside as `app.old-<stamp>` when a file in it is still open; `app.failed` is a rolled-back update's code. The installer's ownership step never walks them, and each update prunes `app.old-*` and `app.broken*` past the newest 2 (w8045) | deploy | M | no | `scripts/worker/worker.ts` (`RETIRED_APP`, `pruneRetiredApps`) |
 | `daemon.json` | portal URL, machine id, **machine token**, repo path, folder options, pool settings | deploy; the daemon patches it on relocate | M | **yes** (token) | `machine/daemon.ts:113` (written 0600), `:1229`; `server/machineDeploy.ts:416` |
 | `run-daemon.ps1`, `daemon-task.xml` | Windows supervisor; task XML when registration needs an admin | deploy | M | no | `server/machineDeployWin.ts:436,470,476` |
 | `logs/` (`daemon.log`, `daemon.err.log`, `supervisor.log`, their `.<UTC stamp>[.gz]` archives) | daemon output: 14 days, at least 20 archives, at most 200 MB (docs/machines.md "The daemon's logs") | daemon, supervisor | M | redacted | `machine/logRetention.ts`, `server/machineDeployWin.ts` `supervisorScript` |

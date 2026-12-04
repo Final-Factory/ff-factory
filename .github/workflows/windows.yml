@@ -19,6 +19,7 @@ on:
       - '**/*.ps1'
       - 'machine/**'
       - 'scripts/worker/worker.ts'
+      - 'scripts/worker/giveList.test.ts'
       - 'shared/machineConfig.ts'
       - 'package-lock.json'
       - 'package.json'
