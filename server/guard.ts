@@ -8,7 +8,7 @@ import { daemonShell, daemonToolProblem, type DaemonReads } from './daemonReads.
 import { readTargets } from './secretGuard.ts';
 import { checkOffDriveScan, checkOutsideRootDelete } from './rootFence.ts';
 import { checkSystemTempWrite, gitBashTmpSync } from './tmpWriteFence.ts';
-import { junctionRmLogLine, junctionRmMessage, junctionRmScan } from './junctionRmWarn.ts';
+import { junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmUnfinishedNote } from './junctionRmWarn.ts';
 import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
 import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, type MainCloneGrant } from './mainCloneGuard.ts';
@@ -147,6 +147,11 @@ export function sandboxGuard(opts: {
    * and the agent warned; the command still runs (server/junctionRmWarn.ts). Absent: the platform decides (on for win32).
    */
   junctionRmWarn?: boolean;
+  /**
+   * w8067: such a command is REFUSED, naming the `rd` command (config junctionRmFence "on"); false or absent (an older portal,
+   * or "warn", the recovery switch) only warns. A walk that runs out of budget warns either way.
+   */
+  junctionRmEnforce?: boolean;
   /** w6815: reads the sha a remote branch points at for the delete's audit line. Default: branchSha (git ls-remote). */
   branchSha?: (url: string, branch: string, env?: Record<string, string | undefined>) => Promise<string | undefined>;
   /** w6815: reads which of some refs a remote has (a plain-name push delete must be a branch, not a tag). Default: lsRemoteRefs. */
@@ -251,7 +256,8 @@ export function sandboxGuard(opts: {
 
   const junctionWarn = opts.junctionRmWarn ?? (opts.platform ?? process.platform) === 'win32';
   const log = opts.log ?? ((line: string) => console.log(`${new Date().toISOString()} ${line}`));
-  // w6266: the warning rides on a command every other check let through, never on a refusal, and never refuses itself.
+  // w6266: the warning rides on a command every other check let through, never on a refusal of theirs; w8067: with
+  // junctionRmEnforce it refuses a command whose rm -r target holds a link.
   // w6815: the remote branch deletes each allowed shell command makes, keyed by the tool use, for the audit line.
   const pendingDeletes = new Map<string, BranchDelete[]>();
   const audit: HookCallback = async (input, toolUseID, o) => {
@@ -303,9 +309,13 @@ export function sandboxGuard(opts: {
     if (!junctionWarn || input.hook_event_name !== 'PreToolUse' || input.tool_name !== 'Bash' || Object.keys(r).length) return r;
     const args = (input.tool_input ?? {}) as Record<string, unknown>;
     const scan = junctionRmScan(String(args.command ?? ''), { cwd: input.cwd || opts.sandboxPath, env: opts.env });
-    const line = junctionRmLogLine(opts.session ?? opts.env?.FF_SESSION_ID, scan);
+    const refuse = !!opts.junctionRmEnforce && scan.found.length > 0;
+    const line = junctionRmLogLine(opts.session ?? opts.env?.FF_SESSION_ID, scan, refuse);
     if (line) log(line);
-    return scan.found.length ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, additionalContext: junctionRmMessage(scan.found) } } : r;
+    // w8067: refused with the rd route when the fence is on; else warned. An unfinished walk only adds a note.
+    if (refuse) return deny(junctionRmRefusal(scan.found));
+    const note = scan.found.length ? junctionRmMessage(scan.found) : scan.unfinished.length ? junctionRmUnfinishedNote(scan.unfinished) : undefined;
+    return note ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, additionalContext: note } } : r;
   };
 
   const check: HookCallback = async (input, toolUseID) => {
