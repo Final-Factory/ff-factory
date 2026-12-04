@@ -312,6 +312,6 @@ export function uvWarmRuns(server: StdioServer): { offline: string[]; online: st
   const a = server.args;
   const from = a.indexOf('--from');
   if (from < 0 || !a[from + 1] || a[from + 1].startsWith('-')) return undefined;
-  const online = ['--from', a[from + 1], 'python', '-c', 'pass'];
+  const online = ['--from', a[from + 1], 'python', '-I', '-S', '-c', 'pass'];
   return { offline: ['--offline', ...online], online };
 }

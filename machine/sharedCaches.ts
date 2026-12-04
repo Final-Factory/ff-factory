@@ -524,7 +524,7 @@ export function runQuiet(bin: string, args: string[], timeoutMs: number): Promis
  * (lowIntegrity.ts lowEnv), so uv finds no managed Python there, picks another one from PATH and needs other packages, and
  * a cache warmed under the daemon's own APPDATA still had no Unity MCP bridge for them (BEAST, w5402).
  */
-export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }): Promise<string> {
+export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }, guard: UvWarmGuard = 'warn'): Promise<string> {
   if (!runs) return `unity mcp: not warming the uv cache${forWhom === 'agents' ? '' : ` for ${forWhom}`}: the server (${command}) is not uvx --from <pkg>, so ${cacheDir} is filled only when an agent first starts it`;
   // w5542: the entry may come from <root>/claude/.claude.json, which workers can write, and this runs at the daemon's level:
   // never a uvx or a --from package inside the worker root (outside the daemon's folder). w7004 step 3b: except the pinned
@@ -537,10 +537,66 @@ export async function warmUvCache(command: string, runs: { offline: string[]; on
   // A Low agent's APPDATA is inside the root: its uv.toml is a worker's file, so the daemon's run reads no uv config.
   if (trust && Object.values(agentEnv).some((v) => workerWritable(v, trust.root, trust.appDir))) env.UV_NO_CONFIG = '1';
   const tag = forWhom === 'agents' ? '' : ` for ${forWhom}`;
-  if (!(await run(command, runs.offline, env)).error) return `unity mcp: its package is in ${cacheDir}${tag}`;
-  const online = await run(command, runs.online, env);
-  return online.error ? `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: ${online.error.slice(0, 300)}` : `unity mcp: filled ${cacheDir} with its package${tag}`;
+  // w8023: the two gaps w8009's review of #1911 found. `warn` logs what `enforce` would refuse and warms as before.
+  const warns: string[] = [];
+  const would = (what: string) => warns.push(`unity mcp: uv warm guard (warn only, w8023) would refuse the warm${tag}: ${what}`);
+  const out = (line: string) => [...warns, line].join('\n');
+  const source = uvWarmSourceProblem(runs.online);
+  if (source && guard === 'enforce') return `unity mcp: did not warm the uv cache${tag}: ${source} (w8023)`;
+  if (source) would(source);
+  const guarded = (args: string[]) => [...UV_WARM_GUARD_ARGS, ...args];
+  // uv's errors span lines; the log and its readers take one line per event.
+  const oneLine = (e: string) => e.replace(/\s+/g, ' ').trim().slice(0, 300);
+  const why = (e: string) => `it ran only without ${UV_WARM_GUARD_ARGS.join(' ')} (a source build, or a Python uv would download outside ${cacheDir}): ${oneLine(e)}`;
+  const off = await run(command, guarded(runs.offline), env);
+  if (!off.error) return out(`unity mcp: its package is in ${cacheDir}${tag}`);
+  if (guard === 'warn' && !(await run(command, runs.offline, env)).error) {
+    would(`the offline check ${why(off.error)}`);
+    return out(`unity mcp: its package is in ${cacheDir}${tag}`);
+  }
+  const fail = (e: string) => out(`unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: ${oneLine(e)}`);
+  const online = await run(command, guarded(runs.online), env);
+  if (!online.error) return out(`unity mcp: filled ${cacheDir} with its package${tag}`);
+  if (guard === 'enforce') return fail(online.error);
+  const plain = await run(command, runs.online, env);
+  if (plain.error) return fail(plain.error);
+  would(`the online fill ${why(online.error)}`);
+  return out(`unity mcp: filled ${cacheDir} with its package${tag}`);
 }
+
+/**
+ * w8023, from w8009's review of #1911: the warm runs at the daemon's level, and its `--from` may come from
+ * `<root>/claude/.claude.json`, which workers can write. `warn` (the default until every machine's log shows no false hit)
+ * logs `unity mcp: uv warm guard (warn only, w8023) would refuse ...` and warms as before; `enforce` refuses.
+ */
+export type UvWarmGuard = 'warn' | 'enforce';
+
+/**
+ * Gap 2: with no usable Python uv downloads one into its Python folder (the daemon's APPDATA, or a Low agent's under the
+ * root), outside the cache it was given. Gap 1: a package with no wheel is built from source, and its build code runs as the
+ * daemon. Both refused by uv itself (measured with uv 0.13.10 on LothDesktop: mcpforunityserver==10.0.0 fills with them).
+ */
+export const UV_WARM_GUARD_ARGS = ['--no-build', '--no-python-downloads'];
+
+/**
+ * Gap 1's other half: the package must be a registry package pinned to one version (`name==1.2.3`, extras allowed, or
+ * uvx's `name@1.2.3`). A URL, a `git+` source, a path, a direct reference (`name @ ...`) or an unpinned name is what
+ * workers could point the daemon's warm at; the reason, or undefined when it is one.
+ */
+export function uvWarmSourceProblem(online: string[]): string | undefined {
+  const i = online.indexOf('--from');
+  const pkg = i < 0 ? undefined : online[i + 1];
+  if (!pkg) return 'no --from package';
+  const m = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[[A-Za-z0-9._,-]+\])?(?:==|@)([A-Za-z0-9][A-Za-z0-9.!+_-]*)$/.exec(pkg);
+  if (!m || /^latest$/i.test(m[2])) return `--from ${pkg} is not a registry package pinned to one version (name==version)`;
+  // PEP 503 normalised name: `MCP_For.Unity-Server` is `mcp-for-unity-server`.
+  const norm = m[1].toLowerCase().replace(/[-_.]+/g, '-');
+  if (!UV_WARM_PACKAGES.includes(norm)) return `--from ${pkg} is not a package the daemon warms (${UV_WARM_PACKAGES.join(', ')})`;
+  return undefined;
+}
+
+/** The packages the daemon warms (PEP 503 names): MCP for Unity's server, what every machine registers (w5377, w8006). */
+export const UV_WARM_PACKAGES = ['mcpforunityserver'];
 
 /**
  * The path of a `file://` or `git+file://` argument, else the argument. A Windows file URL keeps its drive and loses the
