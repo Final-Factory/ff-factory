@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
@@ -144,7 +144,7 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, slotPortsText, slotServerAddr, stampedHolder, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -1618,8 +1618,10 @@ export class Daemon {
         dir: () => env('FF_COMPILE_CACHE_DIR'),
         url: () => env('FF_COMPILE_CACHE_URL'),
         slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
-          const port = compilePorts.port(slotPortKey(root, id));
-          return port === undefined ? [] : [{ id, port, checkout: slotCheckout(root, id), tmp: path.join(slotDir(root, id), 'sccache-tmp') }];
+          // w8066: the port on Windows; elsewhere the socket of the holder the slot's stamp names (the daemon is not fenced: it reaches any)
+          const tmp = path.join(slotDir(root, id), 'sccache-tmp');
+          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: compilePorts.port(slotPortKey(root, id)) } : { tmp, holder: stampedHolder(tmp) }) });
+          return at === undefined ? [] : [{ id, at, checkout: slotCheckout(root, id), tmp }];
         }),
         log,
       }));
@@ -1721,7 +1723,8 @@ export class Daemon {
         root: cfg.root,
         serves: (root) => isFfuRunner(readRegistration(root)),
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
-        env: (root) => withRunnerPort(compileEnv(), root, compilePorts, process.platform),
+        // w8066: none where a fenced worker could still reach a runner's server (runnerCacheSafe): the file is then removed
+        env: (root) => (this.runnerCacheSafe() ? withRunnerPort(compileEnv(), root, compilePorts, process.platform) : []),
         log,
       });
     }
@@ -4180,13 +4183,16 @@ export class Daemon {
     if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;
     else if (this.cfg.root) env.FF_PINNED_RUST_WHY = this.pinnedRustWhy;
     // w7864: and where the compile cache is (FF_SCCACHE, FF_COMPILE_CACHE_DIR, _GB, _URL), which `ffu-slot take` reads to add
-    // its RUSTC_WRAPPER lines. Nothing while the sccache is not placed or the cache is off.
-    const cc = this.compileEnv().filter(([, v]) => v);
+    // its RUSTC_WRAPPER lines. Nothing while the sccache is not placed or the cache is off. w8066: and nothing for an agent outside
+    // the fence on a machine that fences its workers: a slot server it started would run, unfenced, whatever compiler a fenced
+    // worker that reached it named (compileCacheReach).
+    const cc = compileCacheReach({ fences: this.fencesWorkers, sandbox: !!spec.sandbox }) ? this.compileEnv().filter(([, v]) => v) : [];
     for (const [k, v] of cc) env[k] = v;
     // and CI's CARGO_* variables (compileCache.cargoEnv), which the cache keys on, so a slot's build exports them with the cache on
     if (cc.some(([k]) => k === 'FF_SCCACHE')) env[COMPILE_CACHE_CARGO_ENV_VAR] = JSON.stringify(this.compileCargoEnv());
-    // and the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot read it
-    if (this.cfg.root && cc.some(([k]) => k === 'FF_SCCACHE')) {
+    // and on Windows the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot
+    // read it. w8066: elsewhere a slot server listens on its holder's own UNIX socket (compileCache.ts slotServerAddr), no port.
+    if (this.cfg.root && process.platform === 'win32' && cc.some(([k]) => k === 'FF_SCCACHE')) {
       const ports = slotPortsText(this.cfg.root, Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => i + 1), this.compilePorts);
       if (ports) env.FF_SCCACHE_SLOT_PORTS = ports;
     }
@@ -6491,6 +6497,27 @@ export class Daemon {
       await this.applyReadLabelsInTurn(exec, (l) => log(l));
     }
     void this.probeReadFence();
+  }
+
+  /** w8066: whether daemon.json fences this machine's sandbox workers (its setting, whether or not the fence could be set up: an unset-up one holds them). */
+  private get fencesWorkers(): boolean {
+    return fencesWorkers(process.platform, this.cfg);
+  }
+
+  private landlockAbiMemo?: number;
+  /** w8066: the kernel's Landlock ABI (ff-landlock.py --abi), once; 0 when there is none or it cannot be asked. */
+  private landlockAbi(): number {
+    if (this.landlockAbiMemo === undefined) {
+      const r = spawnSync('python3', [FF_LANDLOCK, '--abi'], { encoding: 'utf8', timeout: 10_000 });
+      const n = Number(r.stdout?.trim());
+      this.landlockAbiMemo = r.status === 0 && Number.isInteger(n) ? n : 0;
+    }
+    return this.landlockAbiMemo;
+  }
+
+  /** w8066: whether the CI runners may have their compile cache file (runnerCacheSafe, with this machine's fence and kernel). */
+  private runnerCacheSafe(): boolean {
+    return runnerCacheSafe({ platform: process.platform, cfg: this.cfg, landlockAbi: () => this.landlockAbi() });
   }
 
   private lockMemo?: { args?: string[]; why?: string; transcripts?: string; transcriptsWait?: boolean };

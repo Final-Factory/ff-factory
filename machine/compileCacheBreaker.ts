@@ -3,13 +3,13 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, stopSccacheServerAsync } from './compileCache.ts';
+import { addrPairs, COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, stopSccacheServerAsync, type SlotServerAddr } from './compileCache.ts';
 
 /**
  * The compile cache's breaker (w7864; ci-actions' rust-cache.sh has one for the runners). A slot's sccache server with the remote
  * level (the slot's conf file, SCCACHE_CONF, ffu-slot take) reads the LAN cache server on every miss, and a cache server that accepts and
  * never answers holds each of those reads for its timeout (measured: a 5-crate chain 25.6 s against 0.76 s healthy and 0.22 s with
- * no cache), whatever the take found when it started. The daemon owns the slots' servers' ports, so it watches: every 5 s, while
+ * no cache), whatever the take found when it started. The daemon knows where the slots' servers listen (their ports on Windows, their holders' sockets elsewhere, w8066), so it watches: every 5 s, while
  * any slot's server has the remote level, it asks `<url>/v1/health` and then the store, `<url>/cache/<prefix>/.sccache_check` (each: connect 1 s, total 2 s; any HTTP code from the store answers); after two failures in a row it
  * takes the remote level from each such slot: it rewrites the slot's conf file with the local level alone, stops the slot's server and
  * leaves the marker file REMOTE_TRIPPED_FILE in the slot's temp folder. It never starts a server: the daemon is not inside the
@@ -33,7 +33,8 @@ export const BREAKER_TOTAL_MS = 2000;
 
 export interface BreakerSlot {
   id: string;
-  port: number;
+  /** Where its server listens (compileCache.ts slotServerAddr): the port on Windows, its holder's socket elsewhere (w8066). */
+  at: SlotServerAddr;
   /** The slot's checkout: the server is the slot's when its base dirs hold it. */
   checkout: string;
   /** The slot's own temp folder for its server (`<slot>/sccache-tmp`). */
@@ -161,10 +162,14 @@ export async function healthAnswers(url: string, connectMs = BREAKER_CONNECT_MS,
   return (await httpStatus(`${base}/cache/${COMPILE_CACHE_KEY_PREFIX}/.sccache_check`, connectMs, totalMs)) !== undefined;
 }
 
-/** Whether something listens on 127.0.0.1:`port` (the program asked for stats with no server there prints empty stats; this saves the spawn). */
-export function listening(port: number, ms = 300): Promise<boolean> {
+/**
+ * Whether something listens at `at`, 127.0.0.1:<port> or the socket (an abstract one's `\x00` prefix is node's leading NUL), as
+ * sccache would reach it (the program asked for stats with no server there prints empty stats; this saves the spawn).
+ */
+export function listening(at: SlotServerAddr | number, ms = 300): Promise<boolean> {
   return new Promise((resolve) => {
-    const s = net.connect({ port, host: '127.0.0.1' });
+    const a = typeof at === 'number' ? { port: at } : at;
+    const s = 'port' in a ? net.connect({ port: a.port, host: '127.0.0.1' }) : net.connect({ path: a.uds.startsWith('\\x00') ? `\0${a.uds.slice(4)}` : a.uds });
     const end = (ok: boolean) => {
       clearTimeout(t);
       s.destroy();
@@ -199,9 +204,9 @@ export function realBreakerDeps(i: {
     slots: i.slots,
     inspect: async (s) => {
       const exe = i.sccache();
-      if (!exe || !(await listening(s.port))) return undefined;
+      if (!exe || !(await listening(s.at))) return undefined;
       const out = await new Promise<string | undefined>((resolve) => {
-        execFile(exe, ['--show-stats', '--stats-format=json'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(s.port) }, timeout: 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
+        execFile(exe, ['--show-stats', '--stats-format=json'], { env: { ...process.env, SCCACHE_SERVER_PORT: undefined, SCCACHE_SERVER_UDS: undefined, ...Object.fromEntries(addrPairs(s.at)) }, timeout: 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
       });
       if (!out) return undefined;
       try {
@@ -229,10 +234,10 @@ export function realBreakerDeps(i: {
           await fs.promises.rm(tmp, { force: true });
           throw e;
         }
-        await stopSccacheServerAsync(exe, s.port);
+        await stopSccacheServerAsync(exe, s.at);
         // the stop answers before the server's socket is gone
-        for (let n = 0; n < 10 && (await listening(s.port)); n++) await new Promise((r) => setTimeout(r, 100));
-        if (await listening(s.port)) return false;
+        for (let n = 0; n < 10 && (await listening(s.at)); n++) await new Promise((r) => setTimeout(r, 100));
+        if (await listening(s.at)) return false;
         await fs.promises.writeFile(path.join(s.tmp, REMOTE_TRIPPED_FILE), new Date().toISOString());
         return true;
       } catch {

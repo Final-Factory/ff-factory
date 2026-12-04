@@ -15,6 +15,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { openChildren } from './lowIntegrity.ts';
 import { sharedLockParents } from './sharedLockPaths.ts';
 import { STORE_CHILD } from './storeLock.ts';
+import { fencedDenyTcpText } from './compileCachePorts.ts';
 import { sessionIdOf } from '../server/workerFence.ts';
 import { TRANSCRIPTS, finishNewTranscripts, linkTranscripts, ownTranscriptArgs } from './transcriptLock.ts';
 
@@ -129,6 +130,10 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
   // w7025: the read log's root helper's socket folder. Its peer check (no no_new_privs) refuses a worker already; this keeps
   // workers from even connecting once Landlock can (ABI 9).
   if (p.runtimeDir) args.push('--deny-unix', '/run/ffw-readlog');
+  // w8066: no TCP connect to sccache's default port or the compile cache's pool, where the CI runners' sccache servers listen
+  // (outside the lock, running whatever compiler a client names). ABI 4+ (Linux 6.7); a no-op before it, and the daemon then
+  // writes no runner its cache file (machine/daemon.ts runnerCacheSafe).
+  args.push('--deny-tcp', fencedDenyTcpText());
   if (p.home) args.push('--rw', path.join(p.home, '.config', 'unity3d'), '--rw', path.join(p.home, '.local', 'share', 'unity3d'));
   // Unity ignores TMPDIR for its sockets (/tmp/Unity-Upm-<pid>.sock, Unity-ShaderCompilerIPC-*.sock, ilpp.sock-<hash>)
   // and its shader compiler's lock (/tmp/Unity-ShaderCompilerIPC-*.lock, opened O_RDONLY|O_CREAT and flock'd), and its
@@ -154,9 +159,24 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
  * /tmp/.dotnet/shm (mode 1777, as the runtime makes it) are made here first. The Max
  * events file is no longer granted (w5552): it is the daemon's, read-only for workers like the rest of its folder.
  */
+/**
+ * w8066: a fenced agent's DISPLAY in the path form (`:0` is `unix:/tmp/.X11-unix/X0`). Under --scope-abstract-unix the X
+ * server's abstract socket is refused, and libxcb does not fall back to its path socket by itself (w5601, measured on biscuit).
+ * Any other form (a host, a screen other than 0, a path already) is left as it is.
+ */
+export const pathDisplay = (d: string | undefined) => (d && /^:\d+(?:\.0)?$/.test(d) ? `unix:/tmp/.X11-unix/X${/^:(\d+)/.exec(d)![1]}` : d);
+
+/**
+ * w8066: the abstract-socket scope (ABI 6+) on every fenced agent: its slot's sccache server listens on an abstract socket
+ * (compileCache.ts slotServerAddr), which only processes of the agent's own Landlock domain may then reach, never another
+ * worker's or one started outside the lock.
+ */
+export const AGENT_SCOPE_ARGS = ['--scope-abstract-unix'];
+
 export function writeLockSpawner(args: string[], o: { python?: string; script?: string; transcripts?: string; log?: (line: string) => void } = {}) {
   const log = o.log ?? ((l: string) => console.warn(l));
   return (s: SpawnOptions): SpawnedProcess => {
+    const display = pathDisplay(s.env.DISPLAY);
     const own = o.transcripts ? transcriptRules(o.transcripts, s, log) : undefined;
     for (let i = 0; i < args.length - 1; i++) {
       try {
@@ -166,9 +186,9 @@ export function writeLockSpawner(args: string[], o: { python?: string; script?: 
         /* the rule is skipped and the write refused: the agent says so */
       }
     }
-    const child = spawn(o.python ?? 'python3', [o.script ?? FF_LANDLOCK, ...args, ...(own?.args ?? []), '--', s.command, ...s.args], {
+    const child = spawn(o.python ?? 'python3', [o.script ?? FF_LANDLOCK, ...args, ...AGENT_SCOPE_ARGS, ...(own?.args ?? []), '--', s.command, ...s.args], {
       cwd: s.cwd,
-      env: s.env,
+      env: display === s.env.DISPLAY ? s.env : { ...s.env, DISPLAY: display },
       signal: s.signal,
       stdio: ['pipe', 'pipe', 'ignore'],
     });

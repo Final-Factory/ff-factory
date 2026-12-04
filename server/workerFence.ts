@@ -21,6 +21,7 @@ import { projectSlug, SLOT_HOMES_CHILD, slotProjectsLinked } from './claudeHome.
 import { STORE_CHILD } from '../machine/storeLock.ts';
 import { MAC_READ_LOG_DIR } from '../machine/readLogNames.ts';
 import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
+import { fencedDenyTcpPorts, SLOT_SERVER_SOCKET_RE, slotServerTag } from '../machine/compileCachePorts.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 
@@ -47,6 +48,11 @@ export interface WorkerFence {
   ownerSecrets?: { mach: string[] };
   /** The read fence is switched off on this machine (daemon_control read-fence-off, w5546): no read rules, writes as before. */
   readOff?: boolean;
+  /**
+   * w8066: the session (FF_SESSION_ID) this fenced process takes ffu slots as: its own slot servers' sockets
+   * (`<slot>/sccache-tmp/srv-<tag>.sock`, slotServerTag) stay reachable, every other holder's are refused.
+   */
+  sccacheHolder?: string;
   /** Secrets folders outside `<root>/secrets` (a Dev Drive install's host folder, readFence.ts secretsDirs): read-denied too. */
   secretsDirs?: string[];
   /** The root children workers write (lowIntegrity.ts openChildren, w5569); absent: openChildren(root). */
@@ -156,6 +162,26 @@ export const PREF_RULES = [";; preferences through cfprefsd are refused too (w56
  */
 export const READ_LOG_SOCKET_RULES = [';; the read log helpers\' sockets are the daemons\' alone (w7024, w7367)', `(deny network-outbound (remote unix-socket (subpath ${lit(`${MAC_READ_LOG_DIR}/run`)})))`];
 
+/**
+ * w8066: the loopback route to sccache servers outside the fence. sccache 0.20.1 runs whatever compiler path a client names,
+ * with the server's own rights, so a fenced process must not reach one that runs outside its fence: the CI runners' (TCP, on
+ * a pool port: compileCachePorts.ts fencedDenyTcpPorts, any address) and any other holder's slot server (a UNIX socket named
+ * `srv-<tag>.sock` in a slot's `sccache-tmp`, compileCache.ts slotServerAddr). Its own holder's sockets stay open. Seatbelt
+ * matches the socket's resolved path, so a link to another holder's socket is refused too (server/w8066SccacheFence.test.ts).
+ */
+export function sccacheRules(holder?: string): string[] {
+  const tag = holder ? slotServerTag(holder) : undefined;
+  return [
+    ";; no sccache server outside this fence: the runners' ports and other holders' slot sockets (w8066)",
+    `(deny network-outbound ${fencedDenyTcpPorts().map((p) => `(remote tcp "*:${p}")`).join(' ')})`,
+    `(deny network-outbound (remote unix-socket (regex ${rxRaw(SLOT_SERVER_SOCKET_RE)})))`,
+    ...(tag ? [`(allow network-outbound (remote unix-socket (regex ${rxRaw(SLOT_SERVER_SOCKET_RE.replace('[0-9a-f]+', tag))})))`] : []),
+  ];
+}
+
+/** An SBPL regex literal of a regex source already written for it (no escaping of its own). */
+const rxRaw = (src: string) => `#"${src}"`;
+
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
   const extra = (f.extraWritable ?? []).filter((p) => mac.isAbsolute(p));
@@ -202,6 +228,7 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     ...(f.readOff ? [";; reads: the read fence is switched off on this machine (daemon_control read-fence-off, w5546)"] : readRules(f)),
     ...SIGNAL_RULES,
     ...READ_LOG_SOCKET_RULES,
+    ...sccacheRules(f.sccacheHolder),
     // One preference rule for both switches: w5659's workerPrefFence, or the owner-secret rules under the read fence (w5560).
     ...(f.prefDeny || (f.ownerSecrets && !f.readOff) ? PREF_RULES : []),
   ].join('\n');
@@ -336,7 +363,8 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
   return (o: SpawnOptions): SpawnedProcess => {
     fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
-    const [cmd, ...args] = fencedArgv(f, o.command, o.args, ownTranscriptOf(f, o));
+    const holder = o.env.FF_SESSION_ID;
+    const [cmd, ...args] = fencedArgv(holder ? { ...f, sccacheHolder: holder } : f, o.command, o.args, ownTranscriptOf(f, o));
     const child: ChildProcess = run(cmd, args, { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, signal: o.signal, stdio: ['pipe', 'pipe', 'pipe'] });
     let tail = '';
     child.stderr?.on('data', (c: Buffer) => (tail = (tail + c.toString()).slice(-2000)));

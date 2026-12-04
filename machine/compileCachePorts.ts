@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
@@ -26,6 +27,33 @@ export const POOL_BASE = 4300;
 export const POOL_SPAN = 700;
 /** Ports of the pool never given: 4369 is Erlang's epmd (RabbitMQ, CouchDB and the like), which a machine here may run. */
 const RESERVED_PORTS = new Set([4369]);
+/** sccache's own default server port, which a server started with no SCCACHE_SERVER_PORT listens on. */
+export const SCCACHE_DEFAULT_PORT = 4226;
+
+/**
+ * w8066: the TCP ports a fenced process may not connect to, on any address: sccache's default and the pool, where the CI
+ * runners' sccache servers listen (a runner's port is in its work folder's .ff-compile-cache.env, which a worker reads; ci-actions'
+ * own fallback, 4300 + cksum % 500, is inside the pool too). The fenced slot servers use UNIX sockets on macOS and Linux, so
+ * nothing fenced needs these. epmd's 4369 stays open, as the pool never gives it.
+ */
+export function fencedDenyTcpPorts(): number[] {
+  const out = [SCCACHE_DEFAULT_PORT];
+  for (let p = POOL_BASE; p < POOL_BASE + POOL_SPAN; p++) if (!RESERVED_PORTS.has(p)) out.push(p);
+  return out;
+}
+
+/** fencedDenyTcpPorts as ff-landlock.py's --deny-tcp reads it: `4226,4300-4368,4370-4999`. */
+export function fencedDenyTcpText(): string {
+  const runs: string[] = [];
+  const ports = fencedDenyTcpPorts();
+  for (let k = 0; k < ports.length; ) {
+    let e = k;
+    while (e + 1 < ports.length && ports[e + 1] === ports[e]! + 1) e++;
+    runs.push(e === k ? String(ports[k]) : `${ports[k]}-${ports[e]}`);
+    k = e + 1;
+  }
+  return runs.join(',');
+}
 const LOCK_WAIT_MS = 3000;
 /**
  * The wait for the lock on the daemon's path: the registry is synchronous (a wait is an Atomics.wait that holds the daemon's event
@@ -254,3 +282,12 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     },
   };
 }
+
+/**
+ * w8066: a slot server's socket name in its slot's `sccache-tmp` on macOS (`srv-<tag>.sock`), as a regex source the Seatbelt
+ * fence denies (server/workerFence.ts sccacheRules) and, with the tag in place of `[0-9a-f]+`, gives back to its own holder.
+ */
+export const SLOT_SERVER_SOCKET_RE = '/sccache-tmp/srv-[0-9a-f]+\\.sock$';
+
+/** The holder's tag in its slot servers' socket names: 12 hex characters of the SHA-256 of its session id (FF_SESSION_ID). */
+export const slotServerTag = (holder: string) => createHash('sha256').update(holder).digest('hex').slice(0, 12);
