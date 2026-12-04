@@ -616,6 +616,6 @@ test('adoptSurvivors: an empty exit file says the keeper was ended from outside;
   up = false;
   await new Promise((r) => setTimeout(r, 30));
   stop();
-  assert.match(lines[2], /lr-killed \(nightly\) of sb1 ended: keeper pid 7 gone, exit code unknown: its exit file is empty, so its keeper most likely was ended from outside/);
+  assert.match(lines[2], /lr-killed \(nightly\) of sb1 ended: keeper pid 7 gone, exit code unknown: its exit file holds no code, so its keeper most likely was ended from outside/);
   assert.deepEqual(fs.readdirSync(w.d.dir), []);
 });

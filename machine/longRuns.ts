@@ -175,7 +175,7 @@ function exitSaid(file: string): string {
   const code = readExitCode(file);
   if (code === undefined) {
     return fs.existsSync(file)
-      ? 'exit code unknown: its exit file is empty, so its keeper most likely was ended from outside (a kill), not by its run\'s end'
+      ? 'exit code unknown: its exit file holds no code, so its keeper most likely was ended from outside (a kill), not by its run\'s end'
       : 'exit code unknown (an earlier daemon started it, before keepers wrote their code)';
   }
   return `exit ${code}${code === 124 ? ' (its time limit)' : code === 143 ? ' (runs/stop)' : ''}, as its exit file says (its keeper writes it; a process of the same user could too, review w8198)`;
