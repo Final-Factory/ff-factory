@@ -115,6 +115,45 @@ export function rmTargetPath(raw: string, ctx: JunctionRmContext): string | unde
   return path.win32.normalize(p.replace(/^[a-z]:/, (d) => d.toUpperCase()));
 }
 
+/**
+ * The subshell brackets of one pipeline stage (w8083, review w8093): each `(` that starts a word outside quotes opens one,
+ * each `)` outside quotes closes one, after the word's quotes too (`git commit -m "msg")`). A `$( … )`, `$(( … ))` or a
+ * function's `()` is no subshell of this shell and is skipped whole.
+ */
+export function subshellParens(stage: string): { opens: number; closes: number } {
+  let opens = 0;
+  let closes = 0;
+  let q = '';
+  for (let i = 0; i < stage.length; i++) {
+    const c = stage[i];
+    if (q) {
+      if (c === q) q = '';
+      else if (q === '"' && c === '\\') i++;
+      continue;
+    }
+    if (c === '\\') i++;
+    else if (c === '"' || c === "'") q = c;
+    else if (c === '$' && stage[i + 1] === '(') {
+      // Skip to the bracket that closes it, quotes inside included.
+      let depth = 0;
+      let iq = '';
+      for (i++; i < stage.length; i++) {
+        const d = stage[i];
+        if (iq) {
+          if (d === iq) iq = '';
+          else if (iq === '"' && d === '\\') i++;
+        } else if (d === '\\') i++;
+        else if (d === '"' || d === "'") iq = d;
+        else if (d === '(') depth++;
+        else if (d === ')' && --depth === 0) break;
+      }
+    } else if (c === '(' && stage[i + 1] === ')') i++; // `f()`: a function's header
+    else if (c === '(' && (i === 0 || /[\s(;&|!]/.test(stage[i - 1]))) opens++;
+    else if (c === ')') closes++;
+  }
+  return { opens, closes };
+}
+
 /** The folders each `rm -r` / `rm -rf` of a command names (Git Bash's rm only: rd and Remove-Item keep a junction's target). */
 export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 0): string[] {
   const out: string[] = [];
@@ -125,10 +164,12 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
     // Each stage of a pipeline runs in its own subshell: a `cd` there does not carry on.
     const before = cwd;
     for (let stage of stages) {
+      // Each stage starts in the folder the pipeline started in (review w8093: `cd sub | rm -rf x` runs rm in `.`).
+      if (stages.length > 1) cwd = before;
+      const { opens, closes } = subshellParens(stage);
+      for (let k = opens; k > 0; k--) saved.push(cwd);
       for (let n = 0; n < 5 && stage.search(SUBSTITUTION) >= 0; n++) stage = stage.replace(SUBSTITUTION, '$$SUB');
       const ws = words(stage);
-      for (const x of ws) for (let k = /^\(+/.exec(x)?.[0].length ?? 0; k > 0; k--) saved.push(cwd);
-      const closes = ws.reduce((n, x) => n + (/\)+$/.exec(unquote(x) === x ? x : '')?.[0].length ?? 0), 0);
       // w8074: a subshell's or group's brackets are no words of the command (`(rm -rf a)`, `{ rm -rf a; }`).
       const w = ws.map((x) => x.replace(/^\(+/, '').replace(/\)+$/, '')).filter((x) => x && x !== '{' && x !== '}');
       judge: {
@@ -154,7 +195,7 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
           const inner = args.map(shellString).join(' ');
           out.push(...rmRecursiveTargets(inner, { ...ctx, cwd }, depth + 1));
           // w8083: a `cd` in eval's string changes this shell's folder; where to is not followed, so it is forgotten.
-          if (/(?:^|[\s;&|(])(?:cd|pushd|popd)(?:$|\s)/.test(inner)) cwd = undefined;
+          if (/(?:^|[;&|(\n{]|\b(?:then|do|else)\s)\s*(?:cd|pushd|popd)(?:$|\s)/.test(inner)) cwd = undefined;
           break judge;
         }
         if (verb === 'cd' || verb === 'pushd') {
@@ -319,7 +360,7 @@ export function junctionRmUnfinishedNote(unfinished: string[]): string {
   return (
     `Note (the command still runs): ${t} is too big to check for a junction before \`rm -r\` runs. On Windows, Git Bash's \`rm -rf\` ` +
     `goes through a junction and deletes the folder it points at. If it may hold one (a node_modules a tool linked, a folder you ran ` +
-    `mklink /J in), delete it with ${DRIVE_ROOT.test(t) ? 'the folders on it you made, each with `cmd //c rd //s //q "<folder>"`' : `\`cmd //c rd //s //q "${t}"\``} next time.`
+    `mklink /J in), delete ${DRIVE_ROOT.test(t) ? 'only the folders on it you made, each with `cmd //c rd //s //q "<folder>"`,' : `it with \`cmd //c rd //s //q "${t}"\``} next time.`
   );
 }
 

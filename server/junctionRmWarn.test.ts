@@ -217,6 +217,20 @@ test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, an
     // A cd in eval's string changes this shell's folder: forgotten, not guessed.
     ['eval "cd X"; rm -rf j', []],
     ['eval "rm -rf a"; rm -rf j', [sb('a'), sb('j')]],
+    ['eval "echo cd"; rm -rf j', [sb('j')]],
+    // Review w8093 medium 1: a ) after a quoted last word closes the subshell too.
+    ['(cd repo && git commit -m "msg"); rm -rf build', [sb('build')]],
+    ["(cd 'sub'); (cd x); rm -rf y", [sb('y')]],
+    ['(cd "a b"); rm -rf y', [sb('y')]],
+    ['(echo ")"; cd x); rm -rf y', [sb('y')]],
+    // Review w8093 medium 2: $(( … )), $( … ) and a function's () are no subshell brackets.
+    ['for i in 1 2; do n=$((n+1)); done; rm -rf build', [sb('build')]],
+    ['x=$((1+2)); cd sub; rm -rf y', [sb('sub\\y')]],
+    ['cd sub; f() { :; }; rm -rf y', [sb('sub\\y')]],
+    ['x="$(basename "$(pwd)")"; cd sub; rm -rf y', [sb('sub\\y')]],
+    ['(( n++ )); cd sub; rm -rf y', [sb('sub\\y')]],
+    // Review w8093 low: a cd in one pipeline stage does not reach the next stage.
+    ['cd sub | rm -rf x', [sb('x')]],
   ] as [string, string[]][])
     assert.deepEqual(rmRecursiveTargets(c, ctx), want, c);
 });
