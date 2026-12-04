@@ -583,10 +583,11 @@ function otherSessionEnv(): NodeJS.ProcessEnv {
 test("on Linux a real other session's cargo is stopped during the turn and runs again after it (w7737)", { skip: process.platform !== 'linux' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-'));
   const cargo = path.join(dir, 'cargo');
-  // node itself under cargo's name: on Ubuntu 26.04 /bin/sleep is uutils' multicall binary, which exits when named cargo
-  fs.copyFileSync(process.execPath, cargo);
+  // a script named cargo: the kernel sets its comm from the script's file name. A copied /bin/sleep is uutils' multicall
+  // binary on Ubuntu 26.04 and exits when named cargo; a copied node's comm did not read cargo there (CI run 47303546621).
+  fs.writeFileSync(cargo, '#!/bin/sh\nwhile :; do sleep 5; done\n');
   fs.chmodSync(cargo, 0o755);
-  const child = spawn(cargo, ['-e', 'setTimeout(() => {}, 900000)'], {
+  const child = spawn(cargo, [], {
     env: otherSessionEnv(),
     stdio: 'ignore',
   });
