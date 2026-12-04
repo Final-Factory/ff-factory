@@ -1,7 +1,7 @@
 // w643: what a Blocked request waits on, and when each kind of blocker clears, stays open, gets stuck or needs a person.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BLOCKER_STUCK_MS, CI_NO_RUN_MS, CI_UNREADABLE_MS, conflictText, ownsPr, cycleBreak, reviewsPr, waitCycles, blockerName, blockerProblem, blockerVerdict, gatesName, gatesOf, isWith, latestWorker, newestFirst, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { ranLongNote, BLOCKER_STUCK_MS, CI_NO_RUN_MS, CI_UNREADABLE_MS, conflictText, ownsPr, cycleBreak, reviewsPr, waitCycles, blockerName, blockerProblem, blockerVerdict, gatesName, gatesOf, isWith, latestWorker, newestFirst, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
 import type { WorkBlocker, WorkItem } from '../shared/types.ts';
 import { requestWaitOf } from '../shared/workState.ts';
 import { checksState, ghChecks, ghPr, ghPrHealth, prHealthOf, queuedRunsState, runsState } from './blockerWatch.ts';
@@ -198,9 +198,9 @@ test('w829: the checks of #1338 (w814) and #1335 (w818) as they finished read as
   for (const ref of ['Final-Factory/FinalFactory#1338', 'Final-Factory/FinalFactory#1335']) {
     assert.deepEqual(checksState({ state: 'OPEN', statusCheckRollup: ROLLUP_1338 }, ref), { done: true, green: true, text: `CI on ${ref} finished: all 9 checks passed or skipped` });
   }
-  // #1328 (w808): its editmode job hung and was cancelled after 90 minutes: done, and named as failed.
+  // #1328 (w808): its editmode job hung and was cancelled after 90 minutes: done, and named as cancelled, not failed (w7945). No times here: ranLong, so a CI hold never holds it.
   const cancelled = checksState({ state: 'OPEN', statusCheckRollup: [{ name: 'Test in editmode', status: 'COMPLETED', conclusion: 'CANCELLED' }, { name: 'Release', status: 'COMPLETED', conclusion: 'SKIPPED' }] }, 'Final-Factory/FinalFactory#1328');
-  assert.deepEqual(cancelled, { done: true, text: 'CI on Final-Factory/FinalFactory#1328 finished: 1 of 2 checks failed (Test in editmode)' });
+  assert.deepEqual(cancelled, { done: true, cancelled: true, ranLong: true, cancelId: 'checks:', text: 'CI on Final-Factory/FinalFactory#1328 finished: 1 of 2 checks cancelled, not failed (Test in editmode)' + ranLongNote('Final-Factory/FinalFactory#1328') });
 });
 
 test('w829: Actions runs, the reading without Checks permission: running, green, red, cancelled (#1328), none yet', () => {
@@ -213,7 +213,7 @@ test('w829: Actions runs, the reading without Checks permission: running, green,
   assert.deepEqual(runsState({ workflow_runs: [{ name: 'Lessons index freshness', status: 'completed', conclusion: 'success' }, { name: 'Test Runner', status: 'completed', conclusion: 'success' }, { name: 'Release', status: 'completed', conclusion: 'skipped' }] }, ref), { done: true, green: true, text: `CI on ${ref} finished: all 3 workflow runs passed or skipped` });
   // Red: a failure, and #1328's first attempt, cancelled at its 90-minute limit (run 37997522857, 23:38Z): both done, both named.
   assert.deepEqual(runsState({ workflow_runs: [{ name: 'Test Runner', status: 'completed', conclusion: 'failure' }] }, ref), { done: true, failed: 'Test Runner: failure', text: `CI on ${ref} finished: 1 of 1 workflow runs failed (Test Runner: failure)` });
-  assert.deepEqual(runsState({ workflow_runs: [{ name: 'Lessons index freshness', status: 'completed', conclusion: 'success' }, { name: 'Test Runner', status: 'completed', conclusion: 'cancelled' }] }, ref), { done: true, failed: 'Test Runner: cancelled', text: `CI on ${ref} finished: 1 of 2 workflow runs failed (Test Runner: cancelled)` });
+  assert.deepEqual(runsState({ workflow_runs: [{ name: 'Lessons index freshness', status: 'completed', conclusion: 'success' }, { name: 'Test Runner', status: 'completed', conclusion: 'cancelled' }] }, ref), { done: true, cancelled: true, failed: 'Test Runner: cancelled', text: `CI on ${ref} finished: 1 of 2 workflow runs cancelled, not failed (Test Runner)` });
   for (const conclusion of ['timed_out', 'startup_failure', 'action_required']) assert.match(runsState({ workflow_runs: [{ name: 'T', status: 'completed', conclusion }] }, ref).text, /1 of 1 workflow runs failed/, conclusion);
 });
 
@@ -335,7 +335,7 @@ test("w829: ghChecks reads the rollup; where GitHub refuses it, the PR state and
     assert.equal(running.calls.length, 3);
     assert.equal(warned.length, 1);
     assert.match(warned[0], /^blocker watch: gh cannot read pull requests' checks \(GraphQL: Resource not accessible by personal access token .*\); CI blocks read their GitHub Actions runs instead$/);
-    assert.equal((await ghChecks(ref, fg([{ name: 'Test Runner', status: 'completed', conclusion: 'cancelled' }]).run)).text, `CI on ${ref} finished: 1 of 1 workflow runs failed (Test Runner: cancelled)`);
+    assert.equal((await ghChecks(ref, fg([{ name: 'Test Runner', status: 'completed', conclusion: 'cancelled' }]).run)).text, `CI on ${ref} finished: 1 of 1 workflow runs cancelled, not failed (Test Runner)${ranLongNote(ref)}`);
     assert.equal((await ghChecks(ref, fg([{ name: 'Test Runner', status: 'completed', conclusion: 'success' }]).run)).done, true);
     assert.equal(warned.length, 1, 'said once per server, not per read');
     // Merged (w818: #1335 merged while its block held): done from the PR state alone, no runs read.
@@ -410,7 +410,9 @@ test('w907: a ci gate on a pull request that conflicts with its base, or whose h
   const mine = [item('w1', { prs: [{ repo: 'Final-Factory/ff-factory', number: 283, state: 'open' }] })];
   assert.deepEqual(blockerVerdict(pr, facts(mine, { pr: open.prs, ...health({ conflict: { base: 'develop' } }) }), 'w1'), { state: 'clear', why: "PR #283 conflicts with develop (CI can't run): merge develop in, resolve, push, and wait again" });
   assert.equal(blockerVerdict({ ...pr, by: 'dispatcher' }, facts(mine, { pr: open.prs, ...health({ conflict: { base: 'develop' } }) }), 'w1').state, 'open');
-  assert.equal(blockerVerdict(pr, facts(mine, { pr: open.prs, ...health({}) }), 'w1').state, 'open');
+  // w8060: without a conflict, a merge wait on its own PR waits on nothing but its worker: it clears (it was 'open' before).
+  assert.match(blockerVerdict(pr, facts(mine, { pr: open.prs, ...health({}) }), 'w1').why, /is w1's own pull request, which nothing merges but its worker \(w8060\)/);
+  assert.equal(blockerVerdict(pr, facts([item('w1')], { pr: open.prs, ...health({}) }), 'w1').state, 'open', "another request's PR merging holds");
 });
 
 test("w3572: a pr gate on another request's PR stays open while that PR conflicts; only the PR's owner is woken", () => {

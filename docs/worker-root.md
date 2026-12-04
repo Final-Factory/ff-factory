@@ -50,6 +50,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
 | Path (under `app_dir`) | For | Created by | Scope | Secret | Code |
 |---|---|---|---|---|---|
 | `app/`, `app.new/`, `app.old/` | the daemon's code (a `git archive` of the portal) and the swap on redeploy | deploy | M | no | `server/machineDeploy.ts:334`, `machineDeployWin.ts` (deploy step 3, docs/machines.md) |
+| `app.old-<stamp>/`, `app.failed/`, `app.broken*/` | retired code: Windows' swap sets `app.old` aside as `app.old-<stamp>` when a file in it is still open; `app.failed` is a rolled-back update's code. The installer's ownership step never walks them, and each update prunes `app.old-*` and `app.broken*` past the newest 2 (w8045) | deploy | M | no | `scripts/worker/worker.ts` (`RETIRED_APP`, `pruneRetiredApps`) |
 | `daemon.json` | portal URL, machine id, **machine token**, repo path, folder options, pool settings | deploy; the daemon patches it on relocate | M | **yes** (token) | `machine/daemon.ts:113` (written 0600), `:1229`; `server/machineDeploy.ts:416` |
 | `run-daemon.ps1`, `daemon-task.xml` | Windows supervisor; task XML when registration needs an admin | deploy | M | no | `server/machineDeployWin.ts:436,470,476` |
 | `logs/` (`daemon.log`, `daemon.err.log`, `supervisor.log`, their `.<UTC stamp>[.gz]` archives) | daemon output: 14 days, at least 20 archives, at most 200 MB (docs/machines.md "The daemon's logs") | daemon, supervisor | M | redacted | `machine/logRetention.ts`, `server/machineDeployWin.ts` `supervisorScript` |
@@ -1330,6 +1331,17 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   the first one on PATH and resolves the server again. On BEAST that was Python 3.10, which needs packages (tomli)
   the daemon's own warm never fetched, and Low agents still had no bridge (`CONNECTION_CLOSED`). The daemon now fills
   the cache once more under the Low APPDATA when the fence comes on ("its package is in ... for Low agents"; w5402).
+- **A server without `--offline` is warmed too, and a skip is logged** (w8006). m3 reads its Unity MCP server from
+  `~/.claude.json` as `uvx --from mcpforunityserver==10.0.0 mcp-for-unity`, with no `--offline`; the daemon warmed only
+  `--offline` servers and said nothing, so m3's `cache-medium/uv` never existed. Any `uvx --from <pkg>` server is warmed now,
+  and a server that cannot be warmed logs `unity mcp: not warming the uv cache ...` once per cache at start.
+- **The warm's guard, warn only for now** (w8023, from w8009's review of #1911). The warm runs at the daemon's level, and
+  its `--from` may come from `<root>/claude/.claude.json`, which workers can write: a source package's build code would run
+  as the daemon, and with no usable Python uv would download one outside the named cache (for Low agents, under the root's
+  APPDATA). Each run now goes first with `--no-build --no-python-downloads` (`UV_WARM_GUARD_ARGS`), its Python with
+  `-I -S`, and the package must be `mcpforunityserver` pinned to one version (`uvWarmSourceProblem`). In `warn` mode a
+  run only the plain form passes, or another package, logs `unity mcp: uv warm guard (warn only, w8023) would refuse the
+  warm ...` and is warmed as before; a failure of both runs (no network) logs no such line. `enforce` refuses them.
 - **uv's Python and the missing Low folders** (w5403 on LothLaptop, fixed by w6947). With no managed Python under the Low APPDATA, uv fell back to the Microsoft Store `python.exe` alias, which fails under the moved home of the scoped Unity MCP server (`Broken Python trampoline`, exit 2): no bridge. The server now gets `UV_PYTHON` set to the daemon's pinned Python. And `lowTargets` labelled only the `WORKER_CHILDREN` that already existed, so on LothLaptop `gamedata` and `player-cache` were missing and a Low worker could not create them under the Medium root (the player's data folder and `build_player.sh`'s cache were refused); the daemon now creates them and labels them Low.
 - **`AppData\LocalLow` is writable at Low by Windows' design**, so the fence does not stop a player writing there. The
   game's own data goes to `FF_GAME_DATA_DIR` (w5297), but Unity's native writes are not checked.

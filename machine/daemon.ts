@@ -149,7 +149,7 @@ import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheB
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
-import { moveOps, placeStateStore } from './runnerMove.ts';
+import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
@@ -191,8 +191,8 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
-import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
@@ -1233,12 +1233,14 @@ export class Daemon {
 
   constructor(cfg: DaemonConfig, makeSession?: SessionFactory, probes: Probes = REAL_PROBES, poolDeps?: PoolDeps, guardEffects?: MachineGuardEffects, voiceDeps?: Partial<ConstructorParameters<typeof DaemonVoice>[2]>, reaperDeps?: ReaperDeps, leftoverDeps?: Partial<LeftoverDeps>, liveDeps?: (sandbox: string) => LiveDeps) {
     this.cfg = cfg;
-    // w5576: the portal hosts it follows. Stage 1 warns only: what pinning would refuse is logged, kept and reported.
+    // w5576/w5715: the portal hosts it follows. Its own portalUrl and previousPortalUrl are always dialled (an unpinned
+    // one is logged, kept and reported); a relocate, or a review or attachment fetch's redirect, to an unpinned host is refused
+    // (enforce mode); an update bundle's redirect is only reported (portalPin.ts portalFetch).
     this.pin = new PortalPin(pinnedHosts(cfg.pinnedPortalHosts), PortalPin.fileFor(cfg.configFile), (line) => log(line));
     for (const [url, what] of [[cfg.portalUrl, 'the portal URL in daemon.json'], [cfg.previousPortalUrl, 'the portal URL before a relocate, in daemon.json']] as const) {
       if (url) this.pin.check('dial', url, what);
     }
-    onPortalRedirect((from, to) => void this.pin.check('redirect', to, `the portal redirected ${hostOf(from) ?? from} to ${to}`));
+    onPortalRedirect((from, to, refusable) => this.pin.redirect(from, to, refusable));
     this.liveDeps = liveDeps;
     this.guardEffects = guardEffects;
     this.fence = new FenceGate({ wanted: fenceWanted(cfg, process.platform), kind: fenceKindFor(process.platform), machine: cfg.id, changed: (r) => this.send({ type: 'worker_fence', fence: r }) });
@@ -1692,6 +1694,20 @@ export class Daemon {
         opsRunner: (root) => isOpsRunner(root),
         owns: (root) => owners.mine(root, 'runner env'),
         healMode: () => runnerEnvHealMode(cfg),
+        // w8040: Windows starts a registered runner found with no listener again (macOS: launchd's KeepAlive does)
+        ...(envPlatform === 'win32'
+          ? {
+              reviveMode: () => runnerEnvHealMode(cfg),
+              agentName: (root: string) => readRegistration(root)?.agentName,
+              moving: (root: string) => {
+                if (!cfg.root) return false;
+                const st = readJsonFile<PlaceState>(placeStateFileOf(cfg.root));
+                return (Array.isArray(st?.moves) ? st.moves : []).some(
+                  (m) => m.phase !== 'done' && m.phase !== 'failed' && (sameRoot(m.from, root, 'win32') || sameRoot(m.to, root, 'win32')),
+                );
+              },
+            }
+          : {}),
         // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
         hookRestartMode: () => ciHookRestartMode(cfg, real),
         hookEnv: (root) => readHookEnv(root),
@@ -3141,7 +3157,7 @@ export class Daemon {
       void (async () => {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
           const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
-          if (m) log(m);
+          if (m) for (const l of m.split('\n')) log(l);
         }
       })();
     }
@@ -3370,7 +3386,8 @@ export class Daemon {
     if (bad) return this.send({ type: 'relocate_result', id, ok: false, error: bad });
     const before = this.cfg.portalUrl.replace(/\/+$/, '');
     if (url === before) return this.send({ type: 'relocate_result', id, ok: true });
-    // w5576: a portal moves only to a pinned host (warn mode: an unpinned one is logged, kept and reported, and followed).
+    // w5576/w5715: a portal moves only to a pinned host. Refused here, the daemon stays on the portal it has (nothing is
+    // written, the link is not closed), and the portal's relocateAll takes the ok:false like any other refusal.
     if (!this.pin.check('relocate', url, `a relocate from ${before} to ${url}`)) {
       return this.send({ type: 'relocate_result', id, ok: false, error: `${hostOf(url) ?? url} is not a portal host this machine follows (w5576, docs/portal-pin.md): add it to PINNED_PORTAL_HOSTS and roll that out first` });
     }
@@ -4170,6 +4187,9 @@ export class Daemon {
     // w7004 step 4: and the pinned gh's folder (tools\gh\bin, the daemon's gh-<version>/bin), the one the gh-app shim's
     // findRealGh, ff-pr and agents' shells then find first. With none placed yet, the computer's gh on PATH, as before.
     const ghExe = this.pinnedGhDecision();
+    // w8014: and Google's pinned Antigravity CLI's folder (tools\agy\bin, the daemon's agy-<version>/bin), so `agy` runs the
+    // pinned one; nothing routes an agent to it.
+    const agyExe = this.pinnedAgyDecision();
     // w7004 step 6: and the agents' python's folder, so `python` (and on Mac and Linux `python3`) and uv's own interpreter
     // search find it first. With none placed yet, the python on PATH, as before.
     // w7183: and the pinned Rust's toolchain bin (rustc, cargo, clippy, rustfmt 1.94.0 themselves, no rustup proxy), named in
@@ -4195,7 +4215,7 @@ export class Daemon {
     // w7462: and the pinned claude's folder (pinnedClaudeDir), so a plain `claude` in their shells (plugin scripts, `claude
     // -p`) is the one they run, not the profile's self-updating copy that PATH's npm or ~/.local/bin folder holds. With none,
     // or a folder that holds anything else, PATH stays as it was and the daemon's log says why (warn-only: nothing removed).
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -5296,6 +5316,7 @@ export class Daemon {
   }
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
+  private pinnedAgyMemo?: string | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
   private pinnedRustWhy = 'not looked for yet';
@@ -5384,6 +5405,19 @@ export class Daemon {
       log(found ? `gh: the pinned gh ${PINNED_GH.version} at ${found} (w7004)` : `gh: the pinned gh is not placed here yet (${why}); keeping the gh on PATH`);
     }
     return this.pinnedGhMemo ?? undefined;
+  }
+  /**
+   * w8014: Google's pinned Antigravity CLI (agy), decided once (sharedCaches.ts pinnedAgy) and logged: its folder goes on
+   * agents' PATH once it is placed; else none, and a plain `agy` finds whatever PATH holds, as before. The daemon never runs it.
+   */
+  private pinnedAgyDecision(): string | undefined {
+    if (this.pinnedAgyMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedAgy(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedAgyMemo = found ?? null;
+      log(found ? `agy: the pinned Antigravity CLI ${PINNED_AGY.version} at ${found} (w8014)` : `agy: the pinned Antigravity CLI is not placed here yet (${why})`);
+    }
+    return this.pinnedAgyMemo ?? undefined;
   }
   /**
    * w7004: the rustc and cargo the baseline probe runs (sharedCaches.ts pinnedRust), decided once and logged: the pinned
@@ -6004,7 +6038,7 @@ export class Daemon {
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
         const server = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
-        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
+        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).then((m) => { for (const l of m.split('\n')) log(l); }).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.

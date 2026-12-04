@@ -336,6 +336,18 @@ Set it with `ops_worker machine_update runner_env_heal off|warn|enforce` (instal
 The daemon says the mode at start, on every OS: `runner env heal: enforce (w7013)` (or `off`, `warn`; an unset or unknown
 value is named and counts as `warn`), beside `runner ownership:`. The heal still reads daemon.json at every look.
 
+**A dead runner is started again on Windows (w8040).** The same setting also covers a runner registered in
+`<root>/ffu-runners/<dir>` (its `.runner` there) that has no listener for two looks in a row (a minute apart): the daemon
+starts it with its scheduled task, else its `run.cmd` (hostGuard.ts `runnerRestartScript`, which refuses if a listener or
+job already runs from it), at most every 10 minutes and 4 times in 24 hours (kept as `revived` in
+`<root>/tmp/runner-env.json`, so a daemon restart does not reset it), then it says `left for a person`. Never under a
+load-gate hold, while a runner move names the folder, while a job still runs from it, for a Windows service, for one whose
+restart for its temp folder is under way (that one is the recovery's above), or when its `.runner` name has a listener in
+another folder. `"warn"` logs `would start it again` once; `"off"` does nothing. Lines end `(w8040)`. Before it, recovery
+started only runners the daemon had restarted itself, so ffu-beast-2, whose listener and job were ended together at 19:36Z
+on 2026-12-03 after GitHub cancelled a job parked by its ci-park hook, stayed offline 5.6 hours through two daemon
+restarts. macOS has launchd's `KeepAlive` and Linux `runnerUnits.ts` for this. Tests: `server/w8040RunnerRevive.test.ts`.
+
 ### The runners' ci-park hook copies stay fresh (w6847)
 
 The game repo's job-started hook (`scripts/bench/install_ci_runner_hook.sh`) runs copies of `bench_queue.py` and

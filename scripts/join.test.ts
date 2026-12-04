@@ -239,7 +239,9 @@ test('install.ps1 (w57): -NoUnity asks nothing about Unity editors and installs 
   const owner = /owner=(.+)/.exec(who.out)?.[1]?.trim();
   if (owner) common.push('-Owner', owner);
   const install = path.join(ROOT, 'scripts', 'worker', 'install.ps1');
-  const r = await run('powershell.exe', psArgs(install, ...common, '-MaxUnity', '0', '-NoUnity', '-RepoUrl', LENS.repoUrl), {});
+  // No install is made here (no root.json), so the run's log (w8016) stays in the temp folder: this test's own.
+  const tempEnv = { TEMP: tmp, TMP: tmp };
+  const r = await run('powershell.exe', psArgs(install, ...common, '-MaxUnity', '0', '-NoUnity', '-RepoUrl', LENS.repoUrl), tempEnv);
   assert.equal(r.code, 0, r.out);
   const a: string[] = JSON.parse(fs.readFileSync(argv, 'utf8'));
   assert.equal(a[a.indexOf('--max-unity') + 1], '0');
@@ -247,7 +249,7 @@ test('install.ps1 (w57): -NoUnity asks nothing about Unity editors and installs 
   assert.ok(a.includes('--no-unity'));
   fs.rmSync(argv);
   // Final Factory's: a 0 is asked for (and a window with no console to answer in stops there), as before w57.
-  const ff = await run('powershell.exe', psArgs(install, ...common, '-MaxUnity', '0'), {});
+  const ff = await run('powershell.exe', psArgs(install, ...common, '-MaxUnity', '0'), tempEnv);
   assert.notEqual(ff.code, 0);
   assert.ok(!fs.existsSync(argv), 'it stopped at the question');
 });

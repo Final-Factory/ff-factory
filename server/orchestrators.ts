@@ -9,9 +9,9 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { blockerName, blockerProblem, blockerVerdict, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
-import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
+import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
 import {
   subjectKeys,
@@ -72,6 +72,8 @@ import { minPriorityText } from '../shared/capacity.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
+import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, numOfRef, ownHoldNote, repoOfRef, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
 import { aboutProblem, answersProblem } from '../shared/cardContext.ts';
@@ -95,7 +97,7 @@ import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOw
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import type { AttachmentRef, PairPlayer, BenchGrant, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -4724,7 +4726,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined> }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -5001,6 +5003,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       for (const b of asked) {
         const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w);
         if (problem) throw new Error(problem);
+        // w8060: a pull request linked to the request itself merges by its own worker's hand, never by waiting for it.
+        const own = b.kind === 'pr' && b.ref ? prRefOf(b.ref) : undefined;
+        // A CI wait on it already kept (a merge-on-green gate, keepMergeOnGreen) is the wait that resumes or merges: let it be.
+        // w8065: by the pull request as GitHub reads it (decide_work's prHeads), so a parent may wait on a child's PR
+        // ("Request: <child>", "Part of: <parent>"); unread, by the ledger's links.
+        if (own && ownPrMergeBy(w, own, input.prHeads?.get(own), undefined) && !kept.some((k) => k.kind === 'ci' && k.ref && prRefOf(k.ref)?.toLowerCase() === own.toLowerCase()))
+          throw new Error(`${own} is ${w.id}'s own pull request, so a wait for it to merge never clears (w8060): resume ${w.id}'s worker to merge it on green CI (it waits on ci:${own} itself), or ask the person who must approve or merge it. Nothing was recorded.`);
       }
       // w4925: a pair run that has not started waits for no named computer or hour while computers it may run on have room
       // now (a pair run takes any OS; its mark's own constraints are in roomForWork). w4622 was blocked on "lothlaptop coming
@@ -5253,10 +5262,24 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const ciGates = gates.filter((g) => g.kind === 'ci');
     // Not the "read its checks" hint when CI could not start (w907: the PR conflicts, or its head never got a run): the worker pushes first.
     // w3906: nor when GitHub refused the merge on green as not mergeable: the job is to merge main in, push and block again.
+    // w7945: nor when its runs were cancelled, not failed: there is nothing red to read, and the cancel may be on purpose.
+    // Its hint is added to the usual one, never instead of it: a job cancelled at its time limit reads cancelled too.
+    // w7945: a CI wait that failed earlier while this worker still waited on more (failedBeside) makes it a failure.
+    const earlier = ciGates.map((g) => g.failedBeside).find(Boolean);
+    // Told per pull request whose CI was read cancelled, now or earlier while it still waited on more (cancelledBeside), and
+    // only when nothing failed: a failure beside a cancel is a failure.
+    const cancelRefs = [...new Set([...cancelledRefs(cleared), ...gates.flatMap((g) => g.cancelledBeside ?? [])])];
+    const cancelled = cancelRefs.length > 0 && !/(runs|checks) failed/.test(cleared) && !earlier;
     const ci = ciGates.length > 0 && !/CI can't run|no CI run exists|not mergeable as it stands/.test(cleared);
     // A deploy (w890): its worker was released while it waited, and does its check after the deploy now.
     const deploy = gates.some((g) => g.kind === 'deploy');
     const prs = ciGates.map((g) => g.ref).filter(Boolean).join(', ');
+    // w7945: per pull request: a hold holding its repo tells it not to re-run (one that waited on more was not held), but the
+    // hold's own PRs and request (their CI goes first: ownHoldNote); with no hold, or another hold keeping this request, the
+    // plain cancelled note.
+    // A wait given back after a hold whose re-run never came is told to re-run in its own words (afterHold); the others are not.
+    const toldAfterHold = new Set(gates.filter((g) => g.afterHold && g.ref && cleared.includes(`${g.afterHold.text}. CI on ${g.ref} finished`)).map((g) => g.ref!));
+    const cancelNote = cancelled ? this.cancelNotes(w, cancelRefs.filter((r) => !toldAfterHold.has(r))) : '';
     // w2057: a pair run's result travels with the resume (d558ba14 was told nothing of w1936's pass), and the run is marked
     // told, so its close (pairFinished) does not send it again.
     const pairs = gates.filter((g) => g.kind === 'request' && g.on === 'report' && g.ref).map((g) => this.store.work.get(g.ref!.toLowerCase())).filter((p): p is WorkItem => !!p?.pair);
@@ -5299,7 +5322,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const files = this.gatePublished(gates);
     // w5328: a deploy gate on another computer than the worker's own names where its check runs: the resume goes there.
     const on = deployResumeOn(gates, this.store.sessions.get(sid)?.machineId, [...this.store.machines.keys()]);
-    const note = `${lead}${back}${results}${legs}${reported}${siblings}${files}${yours}${ci ? ` Run ff-pr merge now${prs ? ` (${prs})` : ''}: it merges on green, or names the red run to read (gh run view <run> --log-failed) and fix.` : ''}${deploy ? ' The deploy you waited for has happened: do the check that comes after it now (the live read, the health check), then report.' : ''}${on ? deployResumeNote(on) : ''} Carry on from where you left it.${held ? ` Your own check-in, which the block cancelled, is folded into this message; its note was: ${held.note}` : ''}`;
+    const note = `${lead}${back}${results}${legs}${reported}${siblings}${files}${yours}${ci ? ` Run ff-pr merge now${prs ? ` (${prs})` : ''}: it merges on green, or names the red run to read (gh run view <run> --log-failed) and fix.` : ''}${cancelNote}${earlier ? ` Before that, another of its CI waits failed: ${earlier}.` : ''}${deploy ? ' The deploy you waited for has happened: do the check that comes after it now (the live read, the health check), then report.' : ''}${on ? deployResumeNote(on) : ''} Carry on from where you left it.${held ? ` Your own check-in, which the block cancelled, is folded into this message; its note was: ${held.note}` : ''}`;
     w.resumeOn = on ? { machines: on, session: sid, why: `its blocked_on waited for ${on.join(', ')}'s daemon update`, at: this.now().toISOString() } : undefined;
     if (!this.wakeNow(sid, note, w.id)) {
       w.resumeOn = undefined;
@@ -5529,6 +5552,306 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const w of newly) this.toPeople(w.requesters, dispatchNotice(w, `${h.text}. It is blocked on ${gatesName(gatesOf(w), this.now().getTime())}, which cannot clear while the portal's automatic deploy waits on that CI${how}`));
     console.log(`ledger: ${h.text}: told ${waiting}${how}`);
     return { told: newly.map((w) => w.id), resumed };
+  }
+
+  /**
+   * w7945: a repo-wide CI hold (server/ciHold.ts, docs/orchestrators.md "A repo-wide CI hold"), the ci_hold tool. With
+   * repo, prs, request and why: set one ("PR CI on Final-Factory/ffu waits for PRs #1605, #1606 and #1607 merging"), on the
+   * request whose work it serves, and set aside at once the CI wait of every request Blocked on CI in that repo. With lift
+   * (a hold id): lift it; the blocker watch gives the waits back, staggered. With neither: list the holds.
+   * An owner's own orchestrator sets it as that owner; the dispatcher only for an owner its conversation shows asking (`for`).
+   */
+  ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string; words?: string }): string {
+    const owner = this.ownerOf(chat.info);
+    const all = [...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ w, h })));
+    // A hold parks every person's CI waits in the repo: only an owner sets or lifts one, through their own orchestrator or
+    // the dispatcher acting for them (`for`, a person of this portal).
+    // The dispatcher acts only in a turn that person started by writing to it, with no relayed text joined
+    // (dispatcherHeardPerson, as conditional_decisions does), so a worker's report, a notice naming an owner, or another
+    // person's message cannot set or lift one in an owner's name. An owner's own orchestrator likewise acts in a turn its owner
+    // started, or on their own earlier words quoted in `words` (turnOwnWords), never on a check-in or a worker's update alone.
+    const whoFor = (doing: string): string => {
+      let person = owner;
+      if (person) {
+        const m = this.turnOwnWords(chat, input.words);
+        if (!m.own) throw new Error(`words: an owner's orchestrator can ${doing} a CI hold only on ${person.displayName}'s own word${m.hint}`);
+      } else {
+        const f = input.for?.trim().toLowerCase();
+        const h = this.dispatcherId ? this.sessions.sessions.get(this.dispatcherId) : undefined;
+        const asking = h && this.dispatcherHeardPerson() ? h.info.lastRequestedBy : undefined;
+        person = f && asking && (asking.userId.toLowerCase() === f || asking.displayName.toLowerCase() === f) ? asking : undefined;
+        if (!person) throw new Error(`for: the owner whose decision this is: the dispatcher can ${doing} a CI hold only in a turn that owner started by writing to it, with no relayed message joined${f ? `, and this turn is not "${input.for}"'s` : ''}`);
+      }
+      if (!this.isOwnerRole(person.userId)) throw new Error(`a repo-wide CI hold parks every person's CI waits in the repo: only an owner can ${doing} one, and ${person.displayName} is not one`);
+      return owner ? owner.displayName : `the dispatcher, for ${person.displayName}`;
+    };
+    if (input.lift?.trim()) {
+      const who = whoFor('lift');
+      const id = input.lift.trim().toLowerCase();
+      const hit = all.find(({ h }) => h.id === id);
+      if (!hit) throw new Error(`no CI hold "${input.lift}"${all.length ? `; there are ${all.map(({ h }) => h.id).join(', ')}` : ''}`);
+      if (hit.h.cleared) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
+      hit.h.cleared = { at: this.now().toISOString(), why: `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}` };
+      this.stamp(hit.w, `CI hold ${hit.h.id} lifted by ${who}`);
+      this.store.putWork(hit.w);
+      const held = [...this.store.work.values()].filter((w) => w.ciHeld?.hold === hit.h.id).length;
+      return `Lifted ${hit.h.id}. ${held} held request${held === 1 ? '' : 's'} get${held === 1 ? 's' : ''} its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s.`;
+    }
+    if (!input.repo && !input.prs?.length) {
+      const live = all.filter(({ h }) => !h.cleared || this.now().getTime() - Date.parse(h.cleared.at) < 86_400_000);
+      return live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (on ${w.id}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
+    }
+    const who = whoFor('set');
+    const problem = ciHoldProblem(input);
+    if (problem) throw new Error(problem);
+    const w = input.request ? this.store.work.get(input.request.trim().toLowerCase()) : undefined;
+    if (!w) throw new Error(`request: the open request this hold serves (the one whose PRs go first, or that cancelled the runs)${input.request ? `; ${input.request} is not in the ledger` : ''}`);
+    if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a hold is kept on an open request, and lifts when it closes`);
+    const repo = input.repo!.trim();
+    const same = all.find(({ h }) => !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
+    if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${prList(same.h.prs)}): lift it first (lift "${same.h.id}"), then set the new one`);
+    const prs = [...new Set(input.prs!)];
+    const seq = Math.max(0, ...(w.ciHolds ?? []).map((h) => Number(/\.h(\d+)$/.exec(h.id)?.[1] ?? 0))) + 1;
+    const h: CiHold = { id: `${w.id}.h${seq}`, repo, prs, by: who, why: clip(input.why!.trim(), 400), at: this.now().toISOString() };
+    w.ciHolds = [...(w.ciHolds ?? []).filter((x) => !x.cleared || this.now().getTime() - Date.parse(x.cleared.at) < 7 * 86_400_000), h];
+    this.stamp(w, `CI hold ${h.id} set by ${who}: PR CI on ${repo} waits for ${prList(prs)} merging ("${clip(h.why, 160)}")`);
+    this.store.putWork(w);
+    console.log(`ledger: ${ciHoldLine(h)}`);
+    const { held, told } = this.applyCiHold(h);
+    return `Set ${h.id}: PR CI on ${repo} waits for ${prList(prs)} merging. ${held.length ? `Held now: ${held.join(', ')}` : 'No request is Blocked on CI there now'}${told.length ? `; told now (in a turn): ${told.join(', ')}` : ''}. A stopped worker is not woken: it hears of the hold in its one wake after it clears. A CI wait there that later reads only cancelled runs is held too, instead of waking its worker; one that passes or fails wakes it as ever. It clears when ${prList(prs)} have all merged (or closed), when lifted, when ${w.id} closes, or after ${CI_HOLD_MAX_MS / 3600_000} h; then each held request gets its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s, and waits up to ${CI_RERUN_WAIT_MS / 60_000} min for its cancelled runs to be re-run before its worker is woken to re-run them once.`;
+  }
+
+  /**
+   * w7945: set aside the CI wait of every request Blocked on CI in `h`'s repo (not on the hold's own PRs): its CI gates are kept
+   * in `ciHeld` and pr gates on the hold's PRs, marked `ciHold`, stand in. Its workers' pending check-ins are cancelled (kept,
+   * handed back when it is unblocked), and a worker in a turn is told once now; a stopped one is not woken (a wake is what
+   * re-ran the cancelled CI on 2026-12-03): it hears of the hold in its one wake after the hold clears (afterHold).
+   */
+  applyCiHold(h: CiHold, only: (g: WorkBlocker) => boolean = () => true, readCancelled = false): { held: string[]; told: string[] } {
+    const now = this.now().toISOString();
+    const held: string[] = [];
+    const told: string[] = [];
+    for (const w of this.store.work.values()) {
+      if (w.status !== 'blocked' || !w.blocked) continue;
+      // The request the hold serves runs its own CI (its PRs are the ones going first; a stand-in gate on them would park it).
+      if (w.id === holderOf(h)) continue;
+      // One kept by another hold (one still giving its waits back, or of another repo) is left to it: one record a request.
+      if (w.ciHeld && w.ciHeld.hold !== h.id) continue;
+      const gates = gatesOf(w);
+      // A worker's waits are set aside only when its whole wait is CI in the repo, every one caught (`only`): a stand-in beside
+      // another gate of the same worker would keep that gate's clearing (a failure) from waking it. One that waits on more is
+      // woken as ever, and told of the hold (heldNote); so is one whose CI already failed on another gate (failedBeside).
+      // Another worker's gates (a pair run's other leg) do not matter: each worker has its own stand-in.
+      const whole = (by: string) => gates.filter((g) => g.by === by).every((g) => heldBy(g, h) && only(g) && !g.failedBeside && !g.resultBeside);
+      const aside = gates.filter((g) => heldBy(g, h) && whole(g.by));
+      if (!aside.length) continue;
+      const left = gates.filter((g) => !aside.includes(g));
+      // One stand-in for each worker whose waits are set aside, in its name: a pair run's legs keep their own (a leg's
+      // blocked_on replaces only its own gates), and a request never has more gates than before.
+      const stand = [...new Set(aside.map((g) => g.by))]
+        .filter((by) => !left.some((g) => g.ciHold === h.id && g.by === by))
+        .map((by): WorkBlocker => ({ kind: 'pr', ref: holdRefs(h)[0], what: clip(`PR CI on ${h.repo} is held for ${prList(h.prs)} merging (${h.id}, ${h.by})`, 200), at: now, by, ciHold: h.id }));
+      const next = [...left, ...stand];
+      w.blocked = next[0];
+      w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
+      const kept = (w.ciHeld?.hold === h.id ? w.ciHeld.gates : []).filter((g) => !aside.some((a) => sameGate(a, g)));
+      w.ciHeld = { hold: h.id, at: w.ciHeld?.hold === h.id ? w.ciHeld.at : now, gates: [...kept, ...aside.map(({ read: _read, ...g }): WorkBlocker => (readCancelled ? { ...g, heldCancelled: true } : g))] };
+      const refs = aside.map((g) => g.ref!);
+      const setters = [...new Set(aside.map(gateSetter).filter((x): x is string => !!x))];
+      const cancelled = setters.map((sid) => this.cancelCheckIns(w, sid)).join('');
+      for (const sid of setters) {
+        const s = this.store.sessions.get(sid);
+        if (!s || !BUSY.includes(s.status) || w.ciHoldTold?.includes(`${h.id} ${sid}`)) continue;
+        this.tellWorker(s, ciHoldTold(h, w.id, refs));
+        w.ciHoldTold = [...(w.ciHoldTold ?? []), `${h.id} ${sid}`].slice(-20);
+        told.push(sid);
+      }
+      this.stamp(w, `CI hold ${h.id} (${h.by}): its wait on CI on ${refs.join(', ')} now waits for ${prList(h.prs)} merging; its worker is not woken, and gets the CI wait back when the hold clears${cancelled}`);
+      this.store.putWork(w);
+      held.push(w.id);
+    }
+    if (held.length) console.log(`ledger: CI hold ${h.id}: held ${held.join(', ')}${told.length ? `; told ${told.join(', ')} (in a turn)` : ''}`);
+    return { held, told };
+  }
+
+  /**
+   * w7945, each look of the blocker watch, before ciHoldCatch: a CI wait a hold set aside whose own verdict would wake its
+   * worker for anything but runs read cancelled (`wouldWake`: passed, failed, conflicts, merged or closed, no run, hung,
+   * unreadable) is given back at once with its worker's other set-aside waits, without afterHold: the verdicts of this look
+   * then wake its worker as if it had never been held. A hold never delays a real result. Returns request id to what was done.
+   */
+  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | undefined = () => undefined, at?: number): [string, string][] {
+    const did: [string, string][] = [];
+    const nowIso = new Date(at ?? this.now().getTime()).toISOString();
+    for (const w of [...this.store.work.values()]) {
+      const c = w.ciHeld;
+      if (!c || w.status !== 'blocked' || !w.blocked) continue;
+      // Runs read cancelled while held (heldCancelled): their wait's clocks start again at their re-run, seen running here
+      // (the hung-run clock then counts from it, held or given back), or, with none seen, when the hold gives the wait back.
+      let changed = false;
+      for (const g of c.gates) {
+        if (g.kind !== 'ci' || !g.ref) continue;
+        const r = readNow(g);
+        if (!g.heldCancelled && r === 'cancelled') {
+          g.heldCancelled = true;
+          changed = true;
+        } else if (g.heldCancelled && r === 'running') {
+          delete g.heldCancelled;
+          g.at = nowIso;
+          changed = true;
+        }
+      }
+      if (changed) this.store.putWork(w);
+      const ready = (g: WorkBlocker) => g.kind === 'ci' && !!g.ref && wouldWake(w, g);
+      const gates = gatesOf(w);
+      const setters = [...new Set(c.gates.filter(ready).map((g) => g.by))].filter((by) => gates.some((g) => g.ciHold === c.hold && g.by === by));
+      if (!setters.length) continue;
+      // An earlier hold's afterHold goes: this wait was held again since, and its re-run window is that hold's no more.
+      const back = c.gates.filter((g) => setters.includes(g.by) && !gates.some((x) => sameGate(x, g))).map(({ heldCancelled, afterHold: _ah, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? nowIso : g.at }));
+      const next = [...gates.filter((g) => !(g.ciHold === c.hold && setters.includes(g.by))), ...back];
+      const rest = c.gates.filter((g) => !setters.includes(g.by));
+      w.ciHeld = rest.length ? { ...c, gates: rest } : undefined;
+      w.blocked = next[0];
+      w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
+      const why = `CI hold ${c.hold}: its CI on ${back.map((g) => g.ref).join(', ')} finished or changed while held (not only cancelled): its wait is back now, as without a hold`;
+      this.stamp(w, why);
+      this.store.putWork(w);
+      did.push([w.id, why]);
+    }
+    return did;
+  }
+
+  /** w7945: the hold still holding PR CI on `repo`, if any. */
+  activeCiHold(repo: string | undefined): CiHold | undefined {
+    if (!repo) return undefined;
+    for (const w of this.store.work.values()) for (const h of w.ciHolds ?? []) if (!h.cleared && h.repo.toLowerCase() === repo.toLowerCase()) return h;
+    return undefined;
+  }
+
+  /**
+   * w7945: what a worker whose CI on `refs` was read only cancelled is told, per pull request: under a hold of its repo not
+   * to re-run (heldNote), but on the hold's own PRs and request to re-run now (ownHoldNote); else the plain cancelledNote.
+   */
+  cancelNotes(w: WorkItem, refs: readonly string[]): string {
+    const plain: string[] = [];
+    const by = new Map<string, { note: string; refs: string[] }>();
+    for (const ref of refs) {
+      const h = this.activeCiHold(repoOfRef(ref));
+      const n = numOfRef(ref);
+      // Review 13: cancels in two repos cannot be held by one hold's record: "block on its CI again" would wake it again.
+      const cross = new Set(refs.map(repoOfRef)).size > 1; // repoOfRef lower-cases (review 14)
+      const note = !h ? undefined : w.id === holderOf(h) || (n !== undefined && h.prs.includes(n)) ? ownHoldNote(h) : cross ? crossHoldNote(h) : !w.ciHeld || w.ciHeld.hold === h.id ? heldNote(h) : undefined;
+      if (!note) {
+        plain.push(ref);
+        continue;
+      }
+      const e = by.get(note) ?? { note, refs: [] };
+      e.refs.push(ref);
+      by.set(note, e);
+    }
+    const parts = [...by.values()];
+    if (plain.length) parts.push({ note: cancelledNote(plain.join(', ')), refs: plain });
+    return parts.map((p) => `${parts.length > 1 ? ` For CI on ${p.refs.join(', ')}:` : ''}${p.note}`).join('');
+  }
+
+  /** w7945: the pull requests of the holds still holding, each with a request to read it for (the hold's own), for the blocker watch. */
+  ciHoldPrs(): { ref: string; w: WorkItem }[] {
+    return [...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).filter((h) => !h.cleared).flatMap((h) => holdRefs(h).map((ref) => ({ ref, w }))));
+  }
+
+  /**
+   * w7945, each look of the blocker watch, after CI is read and before any gate clears: a CI wait in a held repo whose runs
+   * finished only cancelled waits for the hold's PRs instead of waking its worker. One that passed or failed wakes it as ever.
+   */
+  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true } | undefined): [string, string][] {
+    const did: [string, string][] = [];
+    for (const w of [...this.store.work.values()]) {
+      for (const h of w.ciHolds ?? []) {
+        if (h.cleared) continue;
+        // A wait an earlier hold gave back is caught by this one too (its cancelled runs must not be re-run while this holds).
+        // Every CI gate of the worker must read cancelled (applyCiHold): one that failed or runs on keeps all of them.
+        const caught = (g: WorkBlocker) => g.afterHold?.hold !== h.id && !!g.ref && !!ci(g.ref, g.head, g)?.done && !!ci(g.ref, g.head, g)?.cancelled;
+        for (const id of this.applyCiHold(h, caught, true).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled; it waits for ${prList(h.prs)} merging instead of waking its worker`]);
+      }
+    }
+    return did;
+  }
+
+  /**
+   * w7945, each look of the blocker watch: a hold whose PRs have all merged or closed, whose request closed, or that lapsed,
+   * clears (a CI wait set while one holds is set aside by ciHoldCatch, once it reads cancelled). The requests of a cleared hold get their CI wait back
+   * (with afterHold), oldest held first, one every CI_HOLD_STAGGER_MS from its clearing. Returns request id to what was done.
+   */
+  ciHoldsPass(pr: (ref: string) => PrState | undefined): [string, string][] {
+    const did: [string, string][] = [];
+    const now = this.now();
+    const holds = new Map<string, { h: CiHold; w: WorkItem }>();
+    for (const w of [...this.store.work.values()]) {
+      for (const h of w.ciHolds ?? []) {
+        holds.set(h.id, { h, w });
+        if (h.cleared) continue;
+        const why = ciHoldClears(h, { now: now.getTime(), holderOpen: !workClosed(w), pr });
+        if (!why) continue;
+        h.cleared = { at: now.toISOString(), why };
+        this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
+        this.store.putWork(w);
+        console.log(`ledger: CI hold ${h.id} cleared: ${why}`);
+      }
+    }
+    const waiting = [...this.store.work.values()].filter((w) => w.ciHeld).sort((a, b) => Date.parse(a.ciHeld!.at) - Date.parse(b.ciHeld!.at) || a.id.localeCompare(b.id));
+    for (const w of waiting) {
+      const c = w.ciHeld!;
+      const holder = holds.get(c.hold);
+      const h = holder?.h;
+      const mine = gatesOf(w).filter((g) => g.ciHold === c.hold);
+      // A question keeps its gates, and a close keeps them to give back on a reopen (gatesAtClose): so does this, until the
+      // hold clears for a closed one. Gates replaced (a blocked_on, a start, a stall): nothing to give back.
+      const keep = mine.length > 0 ? GATE_STATUSES.has(w.status) : !!w.gatesAtClose?.some((g) => g.ciHold === c.hold) && !!h && !h.cleared;
+      if (!keep) {
+        w.ciHeld = undefined;
+        this.store.putWork(w);
+        continue;
+      }
+      if ((h && !h.cleared) || w.status !== 'blocked') continue;
+      // One request a CI_HOLD_STAGGER_MS, however often the watch looks and however long it did not (a restart).
+      if (h?.releasedAt && now.getTime() - Date.parse(h.releasedAt) < CI_HOLD_STAGGER_MS) continue;
+      if (h && holder) {
+        h.releasedAt = now.toISOString();
+        this.store.putWork(holder.w);
+      }
+      const text = h ? afterHoldText(h) : `the CI hold ${c.hold} that held it is gone`;
+      const left = gatesOf(w).filter((g) => g.ciHold !== c.hold);
+      // Only the waits of a worker whose stand-in is still there: one whose own blocked_on replaced it moved on.
+      const back = c.gates.filter((g) => mine.some((m) => m.by === g.by) && !left.some((x) => sameGate(x, g))).map(({ heldCancelled, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? now.toISOString() : g.at, afterHold: { at: now.toISOString(), hold: c.hold, text: clip(text, 400) } }));
+      const next = [...left, ...back];
+      w.ciHeld = undefined;
+      if (!next.length) {
+        this.store.putWork(w);
+        this.unblock(w.id, text);
+        did.push([w.id, `CI hold ${c.hold} cleared: unblocked`]);
+        continue;
+      }
+      w.blocked = next[0];
+      w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
+      this.stamp(w, `CI hold ${c.hold} cleared (${h?.cleared?.why ?? 'gone'}): its wait on CI on ${back.map((g) => g.ref).join(', ')} is back; it waits up to ${CI_RERUN_WAIT_MS / 60_000} min for its cancelled runs to be re-run, then wakes its worker to re-run them once`);
+      this.store.putWork(w);
+      did.push([w.id, `CI hold ${c.hold} cleared: its CI wait is back`]);
+    }
+    // A stand-in with nothing kept behind it (a request reopened with its old gates, a hold record lost) would never clear:
+    // it goes, and a request left with no gate resumes to look at its CI itself.
+    for (const w of [...this.store.work.values()]) {
+      if (w.status !== 'blocked' || !w.blocked) continue;
+      const gates = gatesOf(w);
+      const orphans = gates.filter((g) => g.ciHold && w.ciHeld?.hold !== g.ciHold);
+      if (!orphans.length) continue;
+      const why = `the CI hold ${orphans[0].ciHold} stood in for a CI wait it no longer keeps: look at its CI yourself`;
+      const left = gates.filter((g) => !orphans.includes(g));
+      // All gone: the request resumes. Some left (another leg's wait): the orphan's own worker resumes, as when its gates clear.
+      if (!left.length) this.unblock(w.id, why);
+      else this.gatesCleared(w.id, orphans, why);
+      did.push([w.id, why]);
+    }
+    return did;
   }
 
   /**
@@ -6623,6 +6946,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w, this.store.sessions.get(sessionId));
       if (problem) throw new Error(problem);
     }
+    // w8060: never a wait on the worker's own pull request merging: nothing merges it but that worker. Its own by the
+    // ledger's link, its Request line or a branch named for the request (ownPrMerge). w8065: not when another leg of the
+    // request has it open (prLeg: leg B waits on leg A's PR), and never by the sandbox's branch alone (a reviewer's sandbox
+    // on the PR's branch, its PR with no Request line, is no owner).
+    for (const b of asked) {
+      if (b.kind !== 'pr' || !b.ref) continue;
+      const h = a.prHeads?.get(b.ref);
+      if (ownPrMergeBy(w, b.ref, h, this.prLeg(w, sessionId, b.ref, h))) throw new Error(ownPrMergeRefusal(b.ref, w.id));
+    }
     const gates = asked.map((b) => this.makeGate(b, now.toISOString(), `worker ${sessionId}`)).filter((g, i, all) => all.findIndex((x) => sameGate(x, g)) === i);
     const before = gatesOf(w);
     if (gates.length > MAX_GATES) throw new Error(`at most ${MAX_GATES} things at once`);
@@ -7080,6 +7412,27 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return { merge: true, ...(kept ? { rearmed: true as const } : {}) };
   }
 
+  /**
+   * w8065: whose leg of `w` pull request `ref` is, for a wait by its worker `waiter` (shared/blockers.ts PrLeg): `mine` when its
+   * head is the waiter's sandbox branch; `other` when another worker on `w` with its part not done has it (its head is that
+   * worker's sandbox branch, or that worker waits on its CI), or is mid-turn on `w` (a live leg; the head is not the waiter's).
+   */
+  prLeg(w: WorkItem, waiter: string, ref: string, h: Pick<PrHealth, 'headRef'> | undefined): PrLeg {
+    const key = prRefOf(ref)?.toLowerCase() ?? ref.toLowerCase();
+    const game = repoSlug(this.d.cfg.repo.url)?.toLowerCase();
+    const onBranch = (sid: string) => !!h?.headRef && game === key.split('#')[0] && this.mergeOwnerOf(w, sid).sandboxBranches.includes(h.headRef);
+    if (onBranch(waiter)) return 'mine';
+    const done = doneOf(w);
+    const gates = gatesOf(w);
+    for (const x of w.sessionIds) {
+      if (x === waiter || !onRequest(w, x) || done[x]) continue;
+      const i = this.store.sessions.get(x);
+      if (i?.kind !== 'worker') continue;
+      if (onBranch(x) || isMidTurn(i) || gates.some((g) => g.kind === 'ci' && gateSetter(g) === x && !!g.ref && prRefOf(g.ref)?.toLowerCase() === key)) return 'other';
+    }
+    return undefined;
+  }
+
   /** w5549: what FF Factory's own records say is the worker's: its sandbox's branch, the request's own branch, the game repo. */
   private mergeOwnerOf(w: WorkItem, sessionId: string): MergeOwner {
     const i = this.store.sessions.get(sessionId);
@@ -7259,6 +7612,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // 172ab5ee started on m3 but was refused here as "gated on w2437", so it ran unlinked and the request showed Queued.
     if (opts.moved) {
       for (const g of gatesOf(w)) {
+        const by = gateSetter(g);
+        if (by && by !== s.id && offSince(w, by)) g.by = `worker ${s.id}`;
+      }
+      // w7945: the waits a CI hold set aside move with it, so they stay matched to its stand-in.
+      for (const g of w.ciHeld?.gates ?? []) {
         const by = gateSetter(g);
         if (by && by !== s.id && offSince(w, by)) g.by = `worker ${s.id}`;
       }
@@ -10012,6 +10370,33 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!left.length || left.length === gatesOf(w).length) return;
     const now = this.now().getTime();
     const gone = gatesOf(w).filter((g) => !left.includes(g));
+    // w7945: a CI failure whose worker still waits on more CI: a repo-wide CI hold must not set that CI aside (failedBeside).
+    // Each worker is judged on its own gates' reasons: `why` joins every gate that cleared in one look, a pair run's other
+    // leg's too. A failure the text does not tie to a pull request counts for every worker whose gates cleared, as before.
+    const failedRe = /CI on (\S+#\d+) finished: \d+ of \d+ (?:workflow runs|checks) failed/g;
+    const failRefs = [...why.matchAll(failedRe)].map((m) => m[1]);
+    const anyFailed = /(runs|checks) failed/.test(why);
+    const cRefs = cancelledRefs(why);
+    const goneBy = new Map<string | undefined, string[]>();
+    for (const g of gone) goneBy.set(gateSetter(g), [...(goneBy.get(gateSetter(g)) ?? []), ...(g.ref ? [g.ref] : [])]);
+    // Review 12: a setter's CI wait that cleared with anything but a plain cancel (a pass, a 6 h hang, a conflict, no run, an
+    // unreadable CI, a cancel that may be a time-limit hang): a hold must not set this setter's other CI waits aside.
+    const ranLongRefs = [...why.matchAll(RAN_LONG_RE)].map((m) => m[1]);
+    const resultBy = new Set(gone.filter((g) => g.kind === 'ci' && (!g.ref || !cRefs.includes(g.ref) || ranLongRefs.includes(g.ref))).map(gateSetter));
+    const failedFor = (refs: readonly string[]) => anyFailed && (!failRefs.length || failRefs.some((r) => refs.includes(r)));
+    for (const g of left) {
+      const refs = goneBy.get(gateSetter(g));
+      if (!refs) continue;
+      if (failedFor(refs)) {
+        if (g.kind === 'ci') g.failedBeside = clip(why, 300);
+        g.cancelledBeside = undefined;
+        continue;
+      }
+      // w7945: a CI wait that cleared only cancelled while its worker still waits on more: its wake says so (cancelledBeside).
+      const mine = cRefs.filter((r) => refs.includes(r));
+      if (mine.length) g.cancelledBeside = [...new Set([...(g.cancelledBeside ?? []), ...mine])];
+      if (g.kind === 'ci' && resultBy.has(gateSetter(g))) g.resultBeside = true;
+    }
     w.blocked = left[0];
     w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;
     // w2153: a worker whose own gates have all cleared is resumed now, while the request stays Blocked on another worker's

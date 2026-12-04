@@ -160,8 +160,11 @@ builds stay warm in the one target, and the sweep below keeps both while either 
 Two FFU requests may edit the same file at once (w5197, lothsahn: "Let FFU look requests run at once; each merges main
 before pushing, and the later PR fixes conflicts"). When yours shares files with other FFU work in flight, your start
 prompt says which and with whom, and a request started after yours on your files is announced to you in a message headed
-"[ffu files shared with work in flight (w5197)]". Merge `origin/main` into your branch before every push (`ff-pr push`
-does), and if the other pull request merged first, resolve the conflicts in yours. The dispatcher's side:
+"[ffu files shared with work in flight (w5197)]". Merge `origin/main` into your branch only when it conflicts (`ff-pr push`
+checks and does; w7947), and if the other pull request merged first, resolve the conflicts in yours. Never merge main in
+just to refresh CI or before merging: a pull request's run already tests the branch merged with main, and main's batch
+catches the rest (w7947, lothsahn, 2026-12-03: "merge main only on conflict, no up-to-date rule, the main batch catches
+the rest"). The dispatcher's side:
 docs/orchestrators.md, "FFU rows on the same files run at once".
 
 Your branch is checked out from `origin/<branch>`, or from a new branch made from `origin/main`. A local branch that

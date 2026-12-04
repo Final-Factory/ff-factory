@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView } from '../../../shared/types';
+import type { GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView } from '../../../shared/types';
 import { ApiError, api } from '../api';
 import { toast, toastError } from '../store';
 
@@ -45,7 +45,7 @@ export function VaultSettings() {
       {view.entries.length ? (
         <ul className="vault-list">
           {view.entries.map((e) => (
-            <VaultRow key={e.id} e={e} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} onChange={act} />
+            <VaultRow key={e.id} e={e} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} onChange={act} />
           ))}
         </ul>
       ) : (
@@ -90,7 +90,7 @@ export function VaultSettings() {
 type Act = (p: Promise<VaultView>, done: string) => Promise<boolean>;
 const list = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
-function VaultRow({ e, people, github, app, onChange }: { e: VaultEntryMeta; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; onChange: Act }) {
+function VaultRow({ e, people, github, app, gemini, onChange }: { e: VaultEntryMeta; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; onChange: Act }) {
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
@@ -123,6 +123,7 @@ function VaultRow({ e, people, github, app, onChange }: { e: VaultEntryMeta; peo
         {e.disabled ? '; disabled' : ''}; {e.rotatedAt ? `rotated ${e.rotatedAt.slice(0, 10)}` : `added ${e.createdAt.slice(0, 10)}`}
       </div>
       {e.kind === 'github' && <GithubHealth h={github} name={e.name} />}
+      {e.kind === 'gemini' && <GeminiHealth h={gemini} />}
       {e.kind === 'github-app' && <GithubAppLine h={app} e={e} />}
       {rotating && (
         <div className="field-row">
@@ -145,7 +146,7 @@ function VaultRow({ e, people, github, app, onChange }: { e: VaultEntryMeta; peo
         <div className="field-row">
           <input className="input" aria-label="machines" placeholder="machines: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
           <input className="input" aria-label="roles" placeholder="roles: workers, standing" value={roles} onChange={(x) => setRoles(x.target.value)} />
-          {e.kind === 'claude' && <input className="input" type="email" aria-label="account email" placeholder="Claude account email (optional)" value={email} onChange={(x) => setEmail(x.target.value)} />}
+          {(e.kind === 'claude' || e.kind === 'gemini') && <input className="input" type="email" aria-label="account email" placeholder={e.kind === 'gemini' ? 'Google account email (optional)' : 'Claude account email (optional)'} value={email} onChange={(x) => setEmail(x.target.value)} />}
           {e.kind === 'github-app' && (
             <>
               <input className="input" aria-label="app id" placeholder="App ID" value={appId} onChange={(x) => setAppId(x.target.value)} />
@@ -157,7 +158,7 @@ function VaultRow({ e, people, github, app, onChange }: { e: VaultEntryMeta; peo
             className="btn btn-primary"
             onClick={async () => {
               const app = e.kind === 'github-app' ? { appId: appId.trim(), appOwners: list(appOwners), uninstallOthers } : {};
-              await onChange(api.vaultUpdate(e.name, { machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`);
+              await onChange(api.vaultUpdate(e.name, { machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' || e.kind === 'gemini' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`);
               setEditing(false);
             }}
           >
@@ -210,7 +211,7 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
         <select className="input" aria-label="kind" value={kind} onChange={(x) => setKind(x.target.value as VaultKind)}>
           {view.kinds.map((k) => (
             <option key={k} value={k}>
-              {k === 'claude' ? 'Claude token (setup-token)' : k === 'github' ? 'GitHub token' : k === 'github-app' ? 'GitHub App (private key)' : 'another secret (env)'}
+              {k === 'claude' ? 'Claude token (setup-token)' : k === 'github' ? 'GitHub token' : k === 'github-app' ? 'GitHub App (private key)' : k === 'gemini' ? 'Gemini API key (Google account)' : 'another secret (env)'}
             </option>
           ))}
         </select>
@@ -241,9 +242,9 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
           <UninstallOthers checked={uninstallOthers} onChange={setUninstallOthers} />
         </div>
       )}
-      {kind === 'claude' && (
+      {(kind === 'claude' || kind === 'gemini') && (
         <div className="field-row">
-          <input className="input" type="email" aria-label="account email" placeholder="the Claude account's email (optional; shown on the accounts list)" value={email} onChange={(x) => setEmail(x.target.value)} />
+          <input className="input" type="email" aria-label="account email" placeholder={kind === 'gemini' ? "the Google account's email (optional)" : "the Claude account's email (optional; shown on the accounts list)"} value={email} onChange={(x) => setEmail(x.target.value)} />
         </div>
       )}
       <div className="field-row">
@@ -254,7 +255,7 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
           disabled={!name.trim() || !value.trim()}
           onClick={async () => {
             const ok = await onChange(
-              api.vaultAdd({ name: name.trim(), kind, env: env.trim() || undefined, owner: owner || undefined, email: kind === 'claude' ? email.trim() || undefined : undefined, share, roles: list(roles) as VaultRole[], machines: list(machines), value: value.trim(), ...(kind === 'github-app' ? { appId: appId.trim(), appOwners: list(appOwners), ...(uninstallOthers ? { uninstallOthers } : {}) } : {}) }),
+              api.vaultAdd({ name: name.trim(), kind, env: env.trim() || undefined, owner: owner || undefined, email: kind === 'claude' || kind === 'gemini' ? email.trim() || undefined : undefined, share, roles: list(roles) as VaultRole[], machines: list(machines), value: value.trim(), ...(kind === 'github-app' ? { appId: appId.trim(), appOwners: list(appOwners), ...(uninstallOthers ? { uninstallOthers } : {}) } : {}) }),
               `added ${name.trim()}`,
             );
             if (!ok) return;
@@ -362,6 +363,17 @@ function GithubHealth({ h, name }: { h?: GithubTokenHealth; name: string }) {
       ; probed {minute(h.checkedAt)}
       {h.portal ? '' : h.lastUse ? `; last used ${minute(h.lastUse.at)} (${h.lastUse.what})` : '; not used since the portal started'}
       {h.lastError ? `; last error ${minute(h.lastError.at)}: ${h.lastError.what}` : ''}
+    </div>
+  );
+}
+
+/** A Gemini credential's last check (w8013, server/geminiAccounts.ts): the model that answered, or why not. Never a value. */
+function GeminiHealth({ h }: { h?: GeminiAccountHealth }) {
+  if (!h?.checkedAt) return <div className="small dim">Gemini: not checked yet. No run uses it yet.</div>;
+  if (!h.ok) return <div className="small">Gemini check failed ({h.checkedAt}): {h.error}{h.quota?.length ? `; quota hit: ${h.quota.join(', ')}` : ''}</div>;
+  return (
+    <div className="small dim">
+      Gemini: {h.answeredBy} answered ({h.checkedAt}){h.serviceTier ? `, tier ${h.serviceTier}` : ''}; {h.models ?? 0} models visible. Google shows no remaining quota for a key. No run uses it yet.
     </div>
   );
 }
