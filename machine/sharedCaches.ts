@@ -632,7 +632,7 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   }
   if (inFolderLoose(cacheDir, py)) return refuse(`the Python ${py} is inside the cache it fills`);
   const install = async (offline: boolean) => {
-    const parent = trust ? path.join(trust.appDir, 'uv-warm') : os.tmpdir();
+    const parent = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
     fs.mkdirSync(parent, { recursive: true });
     const target = fs.mkdtempSync(path.join(parent, 't-'));
     try {
