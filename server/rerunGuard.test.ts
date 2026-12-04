@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkFlakyRerun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
+import { checkFlakyRerun, newerRun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
 import { sandboxGuard } from './guard.ts';
 
 // w3784: both fixtures are the `test (ffu-windows)` job of ffu PR #510's CI run 42538461342, read with
@@ -346,4 +346,20 @@ test('w6409: the rerun of that job passes at attempt 1 and is refused at attempt
   assert.equal(await checkFlakyRerun(cmd, { reader: reader([OK, WIN_TEST], undefined, { [WIN_TEST.id]: ALLOC_LOG }).r }), undefined);
   const second = await checkFlakyRerun(cmd, { reader: reader([{ ...WIN_TEST, run_attempt: 2 }], undefined, { [WIN_TEST.id]: ALLOC_LOG }).r });
   assert.match(second!, /Refused \(w3836\).*attempt 2/);
+});
+
+// w7298: ffu PR #1650's run 47212471198 (head ef00d8eb2) was rerun after 47242988306 (head 7f8992d4f) had started on the same
+// branch; the rerun cancelled the newer run through ffu's `ci-<ref>` concurrency group.
+test('a rerun of a run superseded by a newer head commit is refused', async () => {
+  const runs = [{ id: 47242988306, head_sha: '7f8992d4f1fecc80b3442c2472b29cdcf015c296' }, { id: 47212471198, head_sha: 'ef00d8eb2aaaa' }];
+  assert.equal(newerRun(47212471198, 'ef00d8eb2aaaa', runs), 'run 47242988306 at 7f8992d4f');
+  assert.equal(newerRun(47242988306, '7f8992d4f1fecc80b3442c2472b29cdcf015c296', runs), undefined);
+  assert.equal(newerRun(47212471198, 'ef00d8eb2aaaa', [{ id: 47212471199, head_sha: 'ef00d8eb2aaaa' }]), undefined, 'a later run at the same head is no supersession');
+  const { r } = reader([OK]);
+  r.newer = () => 'run 47242988306 at 7f8992d4f';
+  assert.match((await checkFlakyRerun('gh run rerun 47212471198 -R Final-Factory/ffu', { reader: r }))!, /Refused \(w7298\): run 47212471198 in Final-Factory\/ffu is for an older head commit; run 47242988306 at 7f8992d4f is newer/);
+  r.newer = () => undefined;
+  assert.equal(await checkFlakyRerun('gh run rerun 47242988306 -R Final-Factory/ffu', { reader: r }), undefined);
+  r.newer = () => ({ error: 'HTTP 502' });
+  assert.equal(await checkFlakyRerun('gh run rerun 47242988306 -R Final-Factory/ffu', { reader: r }), undefined, 'an unreadable history lets the rerun through');
 });

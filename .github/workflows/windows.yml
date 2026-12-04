@@ -32,6 +32,7 @@ on:
       - 'scripts/updatePath.test.ts'
       - 'server/agentTools.test.ts'
       - 'scripts/worker/join.cmd'
+      - 'scripts/worker/installLog.test.ts'
       - 'scripts/worker/elevate.test.ts'
       - 'scripts/worker/elevate.ts'
       - 'scripts/worker/elevate-bootstrap.ps1'

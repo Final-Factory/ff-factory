@@ -16,7 +16,7 @@ function run(args: string[]) {
   fs.writeFileSync(path.join(root, 'root.json'), '{}');
   try {
     const r = spawnSync('bash', [INSTALL, '--update', '--root', root, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-    return { code: r.status, out: `${r.stdout}\n${r.stderr}`, left: fs.readdirSync(root).filter((n) => n !== 'root.json') };
+    return { code: r.status, out: `${r.stdout}\n${r.stderr}`, left: fs.readdirSync(root).filter((n) => n !== 'root.json' && n !== 'logs'), logs: fs.existsSync(path.join(root, 'logs')) ? fs.readdirSync(path.join(root, 'logs')) : [] };
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -27,6 +27,8 @@ test('w5516: install.sh refuses a short commit id, and a checkout that is not at
   assert.equal(short.code, 2, short.out);
   assert.match(short.out, /looks like a short commit id: pass the full 40-character id .* Nothing was changed/);
   assert.deepEqual(short.left, [], 'nothing written in the root');
+  // Only the run's own log (w8016): <root>/logs/install-*.log, so a refusal can be read after its window is gone.
+  assert.equal(short.logs.filter((n) => /^install-.*\.log$/.test(n)).length, 1, short.out);
 
   const other = 'f'.repeat(40);
   const wrong = run(['--source', CHECKOUT, '--ref', other]);

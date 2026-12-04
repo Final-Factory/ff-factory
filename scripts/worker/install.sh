@@ -7,6 +7,9 @@
 # again. One command, from anywhere:
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.sh)"
 # or from a clone of ff-factory: bash scripts/worker/install.sh
+# Every run past the questions writes its whole output, with no credential in it, to <root>/logs/install-<time>-<random>.log
+# (the newest 30 are kept; a run refused before the root holds an install writes it to $TMPDIR as ff-worker-install-*.log)
+# and prints that path last (w8016).
 #
 # Options (each is asked for when missing): --root DIR --portal-url URL --max-sandboxes N --max-agents-per-sandbox N
 # --max-unity N --slots N --service LABEL --source CHECKOUT --ref BRANCH|COMMIT --credential-file FILE (unattended tests)
@@ -158,6 +161,65 @@ if [ -n "$CREDFILE" ]; then CRED=$(head -n1 "$CREDFILE"); else read -r -s -p "Ma
 [ -n "$ROOT" ] && [ -n "$PORTAL" ] && [ -n "$CRED" ] || { echo "The root, the portal URL and the credential are all needed." >&2; exit 2; }
 fi
 
+# w8016 (docs/worker-install.md "The installer's log"): from here every line this run prints, node's worker.ts output
+# included, also goes to a log under <root>/logs (the temp folder until the root holds an install, and for --reinstall,
+# which remakes the root while it runs), and the end says where. An exit here ends only this bash, never the person's
+# terminal (install.ps1 had to learn that, w8016). The credential is never printed, so never logged.
+# SRCTMP: the download folder this script makes, and the only one its EXIT trap deletes. Set before the trap: an
+# exit before the download must find it empty, never a caller's own folder (the w8026 review: $TEMP from the
+# environment was deleted).
+LOG="" LOGTEMP=0 TEEPID="" SRCTMP=""
+ff_log_new() { # $1 dir, $2 prefix: a new file of its own (noclobber), the oldest beyond 30 trimmed
+  local f
+  mkdir -p "$1" 2>/dev/null || return 1
+  f="$1/$2-$(date +%Y%m%d-%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' 
+').log"
+  ( set -C; : >"$f" ) 2>/dev/null || return 1
+  # shellcheck disable=SC2012 # the names are this script's own (no newlines)
+  ls -1t "$1/$2"-*.log 2>/dev/null | tail -n +31 | while IFS= read -r old; do rm -f "$old"; done
+  printf '%s
+' "$f"
+}
+ff_log_start() {
+  local fifo
+  if [ "$REINSTALL" != 1 ] && [ -f "$ROOT/root.json" ]; then LOG=$(ff_log_new "$ROOT/logs" install) || LOG=""; fi
+  if [ -z "$LOG" ]; then LOG=$(ff_log_new "${TMPDIR:-/tmp}" ff-worker-install) || LOG=""; LOGTEMP=1; fi
+  [ -n "$LOG" ] || { echo "(This run's output is not logged: no log file could be made.)" >&2; return 0; }
+  fifo=$(mktemp -u "${TMPDIR:-/tmp}/ff-install-log.XXXXXX")
+  mkfifo -m 600 "$fifo" || { LOG=""; return 0; }
+  local mode=install
+  if [ "$REINSTALL" = 1 ]; then mode=--reinstall; elif [ "$TOOLS" = 1 ]; then mode=--tools; elif [ "$UPDATE" = 1 ]; then mode=--update; fi
+  printf '%s install.sh %s (as %s on %s): root %s
+' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$(id -un)" "$(hostname)" "$ROOT" >>"$LOG"
+  tee -a "$LOG" <"$fifo" &
+  TEEPID=$!
+  exec 3>&1 4>&2 >"$fifo" 2>&1
+  rm -f "$fifo"
+}
+ff_end() {
+  local rc=$? to
+  [ -z "$SRCTMP" ] || rm -rf "$SRCTMP"
+  if [ -n "$LOG" ]; then
+    to=$LOG
+    if [ "$LOGTEMP" = 1 ] && [ -f "$ROOT/root.json" ]; then to=$(ff_log_new "$ROOT/logs" install) || to=$LOG; fi
+    echo "This run's full output (no secrets in it): $to"
+    exec 1>&3 2>&4 3>&- 4>&-
+    # tee ends once the last writer is gone; a few seconds at most, so a program that kept the pipe never holds the end.
+    local i=0
+    while [ -n "$TEEPID" ] && [ "$i" -lt 50 ] && kill -0 "$TEEPID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    # A credential-looking token never stays in the file, whatever printed it (as install.ps1 does line by line).
+    local masked
+    if masked=$(mktemp "${TMPDIR:-/tmp}/ff-install-log.XXXXXX"); then
+      sed 's/ffm_[A-Za-z0-9_-]*/ffm_(hidden)/g' "$LOG" >"$masked" && cat "$masked" >"$to" || true
+      rm -f "$masked"
+    fi
+    [ "$to" = "$LOG" ] || rm -f "$LOG"
+  fi
+  exit "$rc"
+}
+trap ff_end EXIT
+ff_log_start
+
 # git 2.48+ first: it fetches the installer's own code. The rest (node above all) is the tools step below, once the code is here.
 offer() { echo "$1 is needed. Install it with: $2   then run this installer again." >&2; exit 2; }
 GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
@@ -173,28 +235,27 @@ PINNED=0
 if [[ $REF =~ ^[0-9a-fA-F]{40}$ ]]; then PINNED=1; REF=$(printf '%s' "$REF" | tr 'A-F' 'a-f')
 elif [[ $REF =~ ^[0-9a-fA-F]{7,39}$ ]]; then echo "--ref $REF looks like a short commit id: pass the full 40-character id (or a branch name). Nothing was changed." >&2; exit 2; fi
 
-TEMP=""
 if [ -z "$SOURCE" ]; then
   HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
   if [ -n "$HERE" ] && [ -f "$HERE/../../machine/daemon.ts" ]; then SOURCE=$(cd "$HERE/../.." && pwd); fi
 fi
 if [ -z "$SOURCE" ]; then
   # A template with X's: GNU mktemp (Linux) refuses -t without them.
-  TEMP=$(mktemp -d "${TMPDIR:-/tmp}/ff-worker-src.XXXXXX")
+  SRCTMP=$(mktemp -d "${TMPDIR:-/tmp}/ff-worker-src.XXXXXX")
   # ff-factory is public: no credential helper and no prompt, so a keychain out of reach over ssh is never asked (w613).
   if [ "$PINNED" = 1 ]; then
     # A commit (w5516): exactly that commit, fetched by its id, or nothing.
-    { git init --quiet "$TEMP/src" &&
-      GIT_TERMINAL_PROMPT=0 git -C "$TEMP/src" -c credential.helper= -c credential.interactive=never fetch --quiet --depth 1 --no-tags https://github.com/Final-Factory/ff-factory.git "$REF" &&
-      git -C "$TEMP/src" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; } ||
-      { rm -rf "$TEMP"; echo "Could not download ff-factory at commit $REF (an anonymous git fetch of that commit failed): nothing was changed." >&2; exit 2; }
+    { git init --quiet "$SRCTMP/src" &&
+      GIT_TERMINAL_PROMPT=0 git -C "$SRCTMP/src" -c credential.helper= -c credential.interactive=never fetch --quiet --depth 1 --no-tags https://github.com/Final-Factory/ff-factory.git "$REF" &&
+      git -C "$SRCTMP/src" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; } ||
+      { rm -rf "$SRCTMP"; echo "Could not download ff-factory at commit $REF (an anonymous git fetch of that commit failed): nothing was changed." >&2; exit 2; }
   else
-    GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.interactive=never clone --quiet --depth 1 --branch "$REF" https://github.com/Final-Factory/ff-factory.git "$TEMP/src" ||
-      { rm -rf "$TEMP"; echo "Could not download the installer (an anonymous git clone of ff-factory failed): check the network, or run it from a local ff-factory checkout with --source DIR." >&2; exit 2; }
+    GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.interactive=never clone --quiet --depth 1 --branch "$REF" https://github.com/Final-Factory/ff-factory.git "$SRCTMP/src" ||
+      { rm -rf "$SRCTMP"; echo "Could not download the installer (an anonymous git clone of ff-factory failed): check the network, or run it from a local ff-factory checkout with --source DIR." >&2; exit 2; }
   fi
-  SOURCE="$TEMP/src"
+  SOURCE="$SRCTMP/src"
 fi
-trap '[ -n "$TEMP" ] && rm -rf "$TEMP"' EXIT
+# The EXIT trap (ff_end, above) removes it.
 if [ "$PINNED" = 1 ]; then
   # The code that runs must be the commit asked for, to the id, wherever it came from; else nothing is changed.
   HEADC=$(git -C "$SOURCE" rev-parse HEAD 2>/dev/null | tr 'A-F' 'a-f' || true)
@@ -292,7 +353,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${MFOLDERS:-}" ] || UARGS+=(--medium-agent-folders "$MFOLDERS")
   [ -z "${DTMP:-}" ] || UARGS+=(--daemon-tmpdir "$DTMP")
   # A local checkout given with --source is the daemon code too: no download at all.
-  [ -z "$SOURCE" ] || [ -n "$TEMP" ] || UARGS+=(--source "$SOURCE")
+  [ -z "$SOURCE" ] || [ -n "$SRCTMP" ] || UARGS+=(--source "$SOURCE")
   "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" "${UARGS[@]}" </dev/null
   exit $?
 fi
