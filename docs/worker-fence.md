@@ -32,9 +32,9 @@ LothDesktop):
 
 | | Covers | Does not cover |
 |---|---|---|
-| Windows Low integrity | writes outside the root, registry under HKCU\Software, scheduled tasks, shutdown (measured on BEAST); writes to `daemon`, `secrets`, `ffu-runners`, `tools\node`, `tools` itself (w5717; its other folders stay Low) | reads of anything, including `secrets\`; writes to every other sandbox, instance portals, `claude\` and players inside the root; signalling or injecting into other Low workers' processes; the network; code that runs above the fence (the instances updater task, a Medium editor, the daemon's `git status`) |
-| macOS Seatbelt | file writes outside the root; other conversations' transcripts in the root's Claude home (w5563, docs/transcript-seal.md); with the read fence `on`: reads of `~/.ssh`, browsers, `~/.config/gh` and the Keychain, Keychain services and preference writes (w5553, w5560, "Owner secrets" below); preference writes also with `workerPrefFence` (w5659) | with the read fence off: those reads; preference writes through cfprefsd unless `workerPrefFence`; signals to other processes of the user; other sandboxes inside the root; the network |
-| Linux Landlock | file writes outside the root; with `transcriptLock` on, other conversations' transcripts (w5702, docs/transcript-seal.md) | reads; signals; other sandboxes inside the root; the network; the systemd user bus (`systemd-run --user`, guess) |
+| Windows Low integrity | writes outside the root, registry under HKCU\Software, scheduled tasks, shutdown (measured on BEAST); writes to `daemon`, `secrets`, `ffu-runners`, `tools\node`, `tools` itself (w5717; its other folders stay Low) | reads of anything, including `secrets\`; sccache servers outside the fence, so a fencing machine gives no runner cache file and no Medium agent the cache (w8066); writes to every other sandbox, instance portals, `claude\` and players inside the root; signalling or injecting into other Low workers' processes; the network; code that runs above the fence (the instances updater task, a Medium editor, the daemon's `git status`) |
+| macOS Seatbelt | file writes outside the root; other conversations' transcripts in the root's Claude home (w5563, docs/transcript-seal.md); with the read fence `on`: reads of `~/.ssh`, browsers, `~/.config/gh` and the Keychain, Keychain services and preference writes (w5553, w5560, "Owner secrets" below); preference writes also with `workerPrefFence` (w5659) | with the read fence off: those reads; preference writes through cfprefsd unless `workerPrefFence`; signals to other processes of the user; other sandboxes inside the root; the network, except sccache servers outside the fence (w8066: their ports 4226 and 4300-4999 but 4369, and other holders' slot sockets, are refused) |
+| Linux Landlock | file writes outside the root; with `transcriptLock` on, other conversations' transcripts (w5702, docs/transcript-seal.md) | reads; signals; other sandboxes inside the root; the network, except sccache servers outside the fence (w8066: ports 4226 and 4300-4999 but 4369 at Landlock ABI 4+, abstract sockets made outside an agent's domain at ABI 6+); the systemd user bus (`systemd-run --user`, guess) |
 | Any OS | | a worker is not walled off from other workers' sandboxes inside the root (w5451 items 7 and 8) |
 
 **Resource caps** are not a fence, but they bound what one worker can use: memory, processes and temp disk per worker
@@ -1457,8 +1457,9 @@ session id under `/Users/<name>/ffw/tmp` it is about 90 (`server/w5616SessionTem
 **Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
 each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
 `kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py
---scope-abstract-unix` adds `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`. This change does not pass the option yet. Measured on
-biscuit:
+--scope-abstract-unix` adds `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`. Every fenced Claude agent runs with it (w8066,
+`writeLock.ts` `AGENT_SCOPE_ARGS`), so its slot's sccache server, on an abstract socket, is its own; its `DISPLAY` is
+rewritten to the path form (`pathDisplay`). Measured on biscuit:
 
 - Without it, an abstract socket made outside the domain is reachable, and so is `@/tmp/.X11-unix/X0` (the X server).
 - With it, both are refused (errno 1).

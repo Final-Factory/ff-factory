@@ -166,8 +166,8 @@ export const READ_LOG_SOCKET_RULES = [';; the read log helpers\' sockets are the
  * w8066: the loopback route to sccache servers outside the fence. sccache 0.20.1 runs whatever compiler path a client names,
  * with the server's own rights, so a fenced process must not reach one that runs outside its fence: the CI runners' (TCP, on
  * a pool port: compileCachePorts.ts fencedDenyTcpPorts, any address) and any other holder's slot server (a UNIX socket named
- * `srv-<tag>.sock` in a slot's `sccache-tmp`, compileCache.ts slotServerAddr). Its own holder's sockets stay open. Seatbelt
- * matches the socket's resolved path, so a link to another holder's socket is refused too (server/w8066SccacheFence.test.ts).
+ * `srv-<tag>.sock` in a slot's `sccache-tmp`, compileCache.ts slotServerAddr). Its own holder's sockets stay open. The live
+ * test (server/w8066SccacheFence.test.ts, CI's macOS runner) also connects through a link to another holder's socket.
  */
 export function sccacheRules(holder?: string): string[] {
   const tag = holder ? slotServerTag(holder) : undefined;

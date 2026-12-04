@@ -18,6 +18,8 @@ on:
       - 'machine/**'
       - 'shared/machineConfig.ts'
       - 'server/leftovers.test.ts'
+      - 'server/w8066SccacheFence.test.ts'
+      - 'server/workerFence.ts'
       - 'server/agentTools.ts'
       - 'server/safeGit.ts'
       - 'scripts/updatePath.test.ts'
@@ -96,6 +98,11 @@ jobs:
         env:
           CI: 'true'
         run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 machine/machineConfigEnforce.test.ts
+      # w8066: a fenced process on a real Mac reaches no sccache server outside its fence (a pool port, another holder's slot
+      # socket or a link to it) and keeps its own; a fenced worker cannot nest sandbox-exec, so this runs here (Linux in ci.yml).
+      - name: Fenced workers reach no sccache server outside the fence on a real Mac (w8066)
+        if: runner.os == 'macOS'
+        run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 server/w8066SccacheFence.test.ts
       # w5597: the agent tools publish on a real Mac, against real GitHub: an old-layout machine moves to FF Factory's checkout
       # in <root>/tools-medium, and no hook or script planted where workers write runs (Linux in ci.yml, Windows in windows.yml).
       # w5776: and a broken checkout of it moved aside and cloned again on APFS (server/agentTools.test.ts).

@@ -839,11 +839,30 @@ reachable. Workers off that LAN build as they did before.
   that came up with the remote level again (a conf file rewritten by a `take` that found the cache server up, then the server
   stalling again) is taken from again at the next look. A server with no remote level, one that is not the slot's (a runner's, READ_WRITE) and a slot with no
   server are not looked at, and no health check is made while none has the remote level.
-- **Known limit: the loopback route.** The servers listen on 127.0.0.1, and a process of the same user on the machine can point
-  `SCCACHE_SERVER_PORT` at another's port. A slot's check above refuses a server that is not its own READ_ONLY one, but a
-  process that sets the variable by hand is not stopped from using a runner's server. The runners' servers are READ_WRITE only
-  for a push to main, and then write only into the job's own folder (ci-actions#2), which the runner publishes after the job;
-  that, not the port, is what keeps a worker's process from filling the shared folder.
+- **The loopback route, closed (w8066).** sccache 0.20.1 runs whatever compiler path a client names, with the server's
+  own rights, so a fenced worker must reach no server that runs outside its fence. Before w8066 it could: the fences left
+  loopback open (measured on m3: a fenced shell connected to a listener on pool port 4555), a CI runner's server sat on a
+  pool port named in `<runner work>/.ff-compile-cache.env`, and every agent, fenced or not, had the slots' ports.
+  - **Slot servers listen on their holder's own UNIX socket on macOS and Linux**, not a port (`compileCache.ts`
+    `slotServerAddr`, `SCCACHE_SERVER_UDS`): on macOS the path `<slot>/sccache-tmp/srv-<tag>.sock`, on Linux the abstract
+    name `ffw-sccache-<hash of the slot's temp folder>-<tag>`; `<tag>` is the first 12 hex digits of the SHA-256 of the
+    holder's `FF_SESSION_ID`. Seatbelt refuses every `srv-*.sock` in an `sccache-tmp` but the holder's own tag
+    (`workerFence.ts` `sccacheRules`); Landlock gives fenced agents `--scope-abstract-unix` (ABI 6+), so an abstract
+    socket made outside the agent's own domain is refused, and their `DISPLAY` is rewritten to its path form for X.
+    A new holder does not stop a previous holder's server; it ends at its 600 s idle timeout. Windows keeps a port per slot
+    (`FF_SCCACHE_SLOT_PORTS`).
+  - **On a machine that fences its workers, only fenced agents get the compile cache** (`compileCacheReach`): a standing
+    agent outside the fence gets no `FF_SCCACHE` and no ports, so no slot server runs unfenced.
+  - **The runners' ports are denied to fenced processes**: 4226 (sccache's default) and 4300-4999 but 4369 (epmd), by
+    Seatbelt rules on macOS and `ff-landlock.py --deny-tcp` (Landlock ABI 4+) in every write-lock rule on Linux. Where a
+    fence cannot deny them the daemon writes no runner cache file, so runners build uncached (`runnerCacheSafe`):
+    Windows with `workerIntegrity: "low"` (Low integrity has no port rule) and Linux with `writeLock` on a kernel below
+    Landlock ABI 4.
+  - **Tests**: `server/w8066SccacheFence.test.ts`. The whole macOS profile is compiled by libsandbox on every Mac run (inside
+    a fenced worker too; m3, 2026-12-03); the kernel's refusals run on CI's macOS runner (worker-update.yml), since a fenced
+    worker cannot nest `sandbox-exec`, and on Linux where the kernel has ABI 4.
+  The runners' servers are READ_WRITE only for a push to main, and then write only into the job's own folder (ci-actions#2),
+  which the runner publishes after the job.
 - **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME
   shared by the two checkouts gave hits across them with or without `SCCACHE_BASEDIRS`; with a CARGO_HOME of its own for
   each checkout there were no hits even with both listed, so `BASEDIRS` had no effect that could be seen. Slots share one
