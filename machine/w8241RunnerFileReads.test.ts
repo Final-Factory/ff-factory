@@ -11,9 +11,26 @@ import { pathToFileURL } from 'node:url';
 import { readText } from './hookRefresh.ts';
 import { runsAs } from './runnerAdopt.ts';
 
-const posix = { skip: process.platform === 'win32' ? 'FIFOs and symlinks made without a privilege are POSIX only (Windows has neither flag; its lstat and fstat checks stand)' : false };
+const posix = { skip: process.platform === 'win32' ? 'Windows has no FIFOs' : false };
+
+/** Whether this process may make a file symlink: always on POSIX; on Windows with Developer Mode or admin (the CI job can). */
+function canSymlink(): boolean {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8241-probe-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a'), '');
+    fs.symlinkSync(path.join(dir, 'a'), path.join(dir, 'b'), 'file');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+const links = { skip: canSymlink() ? false : 'no file symlinks here (Windows without Developer Mode or admin)' };
 const NAME = 'ffu-w8241-1';
 const registration = `﻿${JSON.stringify({ agentId: 7, agentName: NAME, workFolder: '_work' })}`;
+/** A valid registration padded past 64 KB with whitespace JSON.parse accepts: only the size cap refuses it. */
+const padded = registration + ' '.repeat(65 * 1024);
 
 function mkfifo(p: string): void {
   const r = spawnSync('mkfifo', [p]);
@@ -51,13 +68,13 @@ test('hookRefresh readText: a FIFO at .runner is refused without waiting on it',
   }
 });
 
-test('hookRefresh readText: a link at .runner to another file is refused, a regular one read, a missing one undefined', posix, () => {
+test('hookRefresh readText: a link at .runner to another file is refused, a regular one read, a missing one undefined', links, () => {
   const t = planted();
   try {
     const file = path.join(t.root, '.runner');
     assert.equal(readText(file), undefined);
-    fs.symlinkSync(t.target, file);
-    assert.throws(() => readText(file));
+    fs.symlinkSync(t.target, file, 'file');
+    assert.throws(() => readText(file), /link/);
     fs.rmSync(file);
     fs.writeFileSync(file, registration);
     assert.equal(readText(file), registration);
@@ -77,24 +94,23 @@ test('runnerAdopt runsAs: a FIFO at .runner answers false without waiting on it'
   }
 });
 
-test('runnerAdopt runsAs: a link at .runner to a registration naming <name> is not followed; the same file in place is', posix, () => {
+test('runnerAdopt runsAs: a link at .runner to a registration naming <name> is not followed; the same file in place is', links, () => {
   const t = planted();
   try {
     const file = path.join(t.root, '.runner');
-    fs.symlinkSync(t.target, file);
+    fs.symlinkSync(t.target, file, 'file');
     assert.equal(runsAs(t.root, NAME), false);
     fs.rmSync(file);
     fs.writeFileSync(file, registration);
     assert.equal(runsAs(t.root, NAME), true);
-    fs.writeFileSync(file, ' '.repeat(65 * 1024));
-    assert.equal(runsAs(t.root, NAME), false, 'over 64 KB is no registration');
   } finally {
     t.done();
   }
 });
 
-// Runs on every OS (listed in .github/windows-tests.txt): the readers' ordinary path through readRegularFile on Windows, where
-// open has neither O_NONBLOCK nor O_NOFOLLOW and the lstat and fstat checks stand alone, and a junction planted at .runner.
+// Runs on every OS (listed in .github/windows-tests.txt, with the link tests above): the readers' ordinary path through
+// readRegularFile on Windows, where open has neither O_NONBLOCK nor O_NOFOLLOW and the lstat and fstat checks stand alone, a
+// registration past the 64 KB cap, and a junction planted at .runner.
 test('both readers on every OS: a registration with a BOM reads, a missing one is none, a junction (a folder link) at .runner is refused', () => {
   const t = planted();
   try {
@@ -104,7 +120,8 @@ test('both readers on every OS: a registration with a BOM reads, a missing one i
     fs.writeFileSync(file, registration);
     assert.equal(readText(file), registration);
     assert.equal(runsAs(t.root, NAME), true);
-    fs.writeFileSync(file, ' '.repeat(65 * 1024));
+    assert.equal(JSON.parse(padded.slice(1)).agentName, NAME, 'the padded registration is valid JSON');
+    fs.writeFileSync(file, padded);
     assert.equal(runsAs(t.root, NAME), false, 'over 64 KB is no registration');
     fs.rmSync(file);
     const folder = path.join(path.dirname(t.root), 'folder');
