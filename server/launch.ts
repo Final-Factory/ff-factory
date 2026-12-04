@@ -47,6 +47,7 @@ export const TEST_HISTORY_ARGS = {
   limit: z.number().int().min(1).max(200).optional().describe('At most this many rows; default 20 (sql: 200).'),
   sources: z.array(z.enum(TEST_HISTORY_SOURCES)).max(5).optional().describe('Only runs of these sources; default all.'),
   test: z.string().max(300).optional().describe("A part of the test's full name (query test needs it)."),
+  repo: z.string().max(140).optional().describe('w7904: only this repository\'s tests: "ffu" (Final-Factory/ffu, the Rust engine) or "FinalFactory" (the game), or owner/name; default both.'),
   byRate: z.boolean().optional().describe('false_positives: rank by fp / runs instead of count.'),
   minRuns: z.number().int().min(1).max(100000).optional().describe('false_positives with byRate: at least this many runs; default 5.'),
   performance: z.boolean().optional().describe('Include Performance-tagged tests (left out by default).'),
@@ -165,6 +166,10 @@ export interface LaunchSpec {
     workerRoot?: string;
     /** w6050: "on" refuses a shell write into a system temp folder (server/tmpWriteFence.ts); "warn" or absent (an older portal) only notes it. */
     tmpWriteFence?: 'warn' | 'on';
+    /** w5920: "on" refuses a slotless worker's cargo build of ffu outside ffu-sandboxes (server/ffuSlotBuildGuard.ts); "warn" or absent (an older portal) only notes it. */
+    ffuSlotFence?: 'warn' | 'on';
+    /** w8067: "on" refuses a Windows worker's `rm -r` of a folder holding a junction (server/junctionRmWarn.ts); "warn" or absent (an older portal) only warns. */
+    junctionRmFence?: 'warn' | 'on';
     /**
      * w936: the machine's main clone, when a request this worker serves was granted work there (mainCloneAccess): the guard
      * then judges commands naming it one by one (server/mainCloneGuard.ts). An older daemon ignores it and refuses them all.
@@ -224,7 +229,7 @@ export const CATALOG = {
   blocked_on: {
     requests: z.array(z.string().max(16)).max(6).optional().describe('Requests ("w727") that must close as done first. A request often closes later than its pull request merges: to wait for a merge, name the pull request in prs.'),
     reports: z.array(z.string().max(16)).max(6).optional().describe('Requests ("w1761") whose worker must report first: files, stills or results it makes for you (w1841). Clears when its report carries them (its worker is told to mark that report "For <your request>:"; a still-open progress report does not, w1869), or when the request closes.'),
-    prs: z.array(z.string().max(200)).max(6).optional().describe('Pull requests that must MERGE first: "owner/repo#123" or the github.com link.'),
+    prs: z.array(z.string().max(200)).max(6).optional().describe('Pull requests that must MERGE first: "owner/repo#123" or the github.com link. Never your own pull request (refused, w8060: nothing merges it but you): wait on its CI with "ci:owner/repo#123" and merge it yourself on green.'),
     head: z.string().max(64).optional().describe('With a ci: pull request (w907): the commit you just pushed (git rev-parse HEAD). FF Factory refuses the wait when the pull request\'s head is another commit (your push did not land) or the pull request conflicts with its base (CI cannot run).'),
     disk: z.boolean().optional().describe('true when you stop because the disk of your machine is low: resumed once it is back above its warning line (w3338).'),
     deploys: z.array(z.string().max(40)).max(2).optional().describe('Deploys that must happen first (w890): "portal" for a portal deploy, or a machine id for that machine\'s daemon update. It clears when a different commit runs there; you are resumed then, in any free sandbox, for the check that comes after it.'),
@@ -739,6 +744,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       publicIdentity: g.publicIdentity,
       workerRoot: g.workerRoot,
       tmpWriteEnforce: g.tmpWriteFence === 'on',
+      ffuSlotEnforce: g.ffuSlotFence === 'on',
+      junctionRmEnforce: g.junctionRmFence === 'on',
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),

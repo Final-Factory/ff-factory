@@ -8,13 +8,14 @@ import { daemonShell, daemonToolProblem, type DaemonReads } from './daemonReads.
 import { readTargets } from './secretGuard.ts';
 import { checkOffDriveScan, checkOutsideRootDelete } from './rootFence.ts';
 import { checkSystemTempWrite, gitBashTmpSync } from './tmpWriteFence.ts';
-import { junctionRmLogLine, junctionRmMessage, junctionRmScan } from './junctionRmWarn.ts';
+import { junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmUnfinishedNote } from './junctionRmWarn.ts';
 import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
 import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, type MainCloneGrant } from './mainCloneGuard.ts';
 import { checkTiming } from './timingGuard.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
+import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
 import { heldSlots, readSlotState, slotDir } from '../machine/ffuSlots.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
 import { checkDetachedBench } from './benchDetachGuard.ts';
@@ -133,6 +134,12 @@ export function sandboxGuard(opts: {
    * hook in server/sessions.ts still warns). Set from the tmpWriteFence config key, whose "warn" is the recovery switch.
    */
   tmpWriteEnforce?: boolean;
+  /**
+   * w5920: a worker that holds no ffu slot is refused a cargo build of ffu outside `<root>/ffu-sandboxes`, whatever its
+   * target (server/ffuSlotBuildGuard.ts). False or absent: not refused (the PostToolUse note of w5885 still warns).
+   * Set from the ffuSlotFence config key, whose "warn" is the recovery switch.
+   */
+  ffuSlotEnforce?: boolean;
   /** w7771: where Git Bash's /tmp is mounted (tmpWriteFence.ts bashTmp). Default: gitBashTmpSync (cygpath -w /tmp, Windows only). */
   gitBashTmp?: () => string | undefined;
   /**
@@ -140,6 +147,11 @@ export function sandboxGuard(opts: {
    * and the agent warned; the command still runs (server/junctionRmWarn.ts). Absent: the platform decides (on for win32).
    */
   junctionRmWarn?: boolean;
+  /**
+   * w8067: such a command is REFUSED, naming the `rd` command (config junctionRmFence "on"); false or absent (an older portal,
+   * or "warn", the recovery switch) only warns. A walk that runs out of budget warns either way.
+   */
+  junctionRmEnforce?: boolean;
   /** w6815: reads the sha a remote branch points at for the delete's audit line. Default: branchSha (git ls-remote). */
   branchSha?: (url: string, branch: string, env?: Record<string, string | undefined>) => Promise<string | undefined>;
   /** w6815: reads which of some refs a remote has (a plain-name push delete must be a branch, not a tag). Default: lsRemoteRefs. */
@@ -244,7 +256,8 @@ export function sandboxGuard(opts: {
 
   const junctionWarn = opts.junctionRmWarn ?? (opts.platform ?? process.platform) === 'win32';
   const log = opts.log ?? ((line: string) => console.log(`${new Date().toISOString()} ${line}`));
-  // w6266: the warning rides on a command every other check let through, never on a refusal, and never refuses itself.
+  // w6266: the warning rides on a command every other check let through, never on a refusal of theirs; w8067: with
+  // junctionRmEnforce it refuses a command whose rm -r target holds a link.
   // w6815: the remote branch deletes each allowed shell command makes, keyed by the tool use, for the audit line.
   const pendingDeletes = new Map<string, BranchDelete[]>();
   const audit: HookCallback = async (input, toolUseID, o) => {
@@ -296,9 +309,13 @@ export function sandboxGuard(opts: {
     if (!junctionWarn || input.hook_event_name !== 'PreToolUse' || input.tool_name !== 'Bash' || Object.keys(r).length) return r;
     const args = (input.tool_input ?? {}) as Record<string, unknown>;
     const scan = junctionRmScan(String(args.command ?? ''), { cwd: input.cwd || opts.sandboxPath, env: opts.env });
-    const line = junctionRmLogLine(opts.session ?? opts.env?.FF_SESSION_ID, scan);
+    const refuse = !!opts.junctionRmEnforce && scan.found.length > 0;
+    const line = junctionRmLogLine(opts.session ?? opts.env?.FF_SESSION_ID, scan, refuse);
     if (line) log(line);
-    return scan.found.length ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, additionalContext: junctionRmMessage(scan.found) } } : r;
+    // w8067: refused with the rd route when the fence is on; else warned. An unfinished walk only adds a note.
+    if (refuse) return deny(junctionRmRefusal(scan.found));
+    const note = scan.found.length ? junctionRmMessage(scan.found) : scan.unfinished.length ? junctionRmUnfinishedNote(scan.unfinished) : undefined;
+    return note ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, additionalContext: note } } : r;
   };
 
   const check: HookCallback = async (input, toolUseID) => {
@@ -351,6 +368,8 @@ export function sandboxGuard(opts: {
         checkGameRepoClone(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, gameRepos: opts.gameRepos ?? [], sandboxPath: opts.sandboxPath }) ??
         // w4258: a worker holding an ffu slot builds in its warm target, not a private one in $TMPDIR (server/ffuTargetGuard.ts).
         checkPrivateFfuTarget(withoutTextArgs(cmd), { env: opts.env, root: opts.workerRoot, session: opts.session }) ??
+        // w5920: and a worker holding none waits for one instead of building ffu elsewhere (server/ffuSlotBuildGuard.ts).
+        (opts.ffuSlotEnforce ? checkFfuBuildOutsideSlot(withoutTextArgs(cmd), input.cwd || opts.sandboxPath, { env: opts.env, root: opts.workerRoot, session: opts.session }) : undefined) ??
         timing(tool, args, input.cwd || opts.sandboxPath) ??
         (opts.timedAsk ? checkTimedAsk(cmd, opts.timedAsk()) : undefined) ??
         // w3731: no bench ticket under nohup, setsid, disown or & (server/benchDetachGuard.ts): run_in_background instead.
@@ -533,7 +552,7 @@ const joinContinuations = (cmd: string) => cmd.replace(/\\\r?\n/g, ' ');
  * apostrophe in `echo don't; ./finalfactory`) is split as before, quotes ignored, so it hides no launch.
  */
 const RAW_SEPARATORS = /&&|\|\||[;|]|&(?=\s|$)/;
-function splitCommands(cmd: string): string[] {
+export function splitCommands(cmd: string): string[] {
   const out: string[] = [];
   for (const line of joinContinuations(cmd).split('\n')) {
     const segs: string[] = [];

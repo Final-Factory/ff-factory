@@ -40,6 +40,7 @@ export const FEATURE_KEYS = [
   'writeLockExtra',
   'transcriptLock',
   'editorTmpdir',
+  'uvWarmGuard',
   'daemonTmpdir',
   'toolsDiskLock',
   'winCiFirst',
@@ -66,6 +67,7 @@ export const FEATURE_KEYS = [
   'slotFence',
   'slotClaudeHome',
   'ffuSlotLease',
+  'machineStandard',
   'helperHeal',
   'machineConfig',
   'machineConfigWriters',
@@ -83,20 +85,20 @@ export const FEATURE_KEYS = [
  * tokenFile, root, repoPath, claude, appDir, unityEditorRoot, unityPath, tempDir, maxEventsFile, unityMcpServer,
  * previousPortalUrl, relocatedAt, configFile, unitySlotsDir, slotQueueDir. Sizing and timing: maxSessions, sandboxes,
  * sandboxIdleStopMinutes, sessionSweep, cleanup. One machine's own: hostGuard (the portal host's guard), voice (a GPU
- * machine's), ownRunners (its own CI runner folders, w6853), updateOrigin (tests only).
+ * machine's), ownRunners (its own CI runner folders, w6853), compileCache (its LAN cache server and disk size, w7864), updateOrigin (tests only).
  */
 export const NON_FEATURE_KEYS = [
   'env', 'extraRoots', 'portalUrl', 'id', 'token', 'tokenFile', 'root', 'repoPath', 'claude', 'appDir', 'unityEditorRoot',
   'unityPath', 'tempDir', 'maxEventsFile', 'unityMcpServer', 'previousPortalUrl', 'relocatedAt', 'configFile',
-  'unitySlotsDir', 'slotQueueDir', 'maxSessions', 'sandboxes', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
-  'hostGuard', 'voice', 'ownRunners', 'updateOrigin',
+  'unitySlotsDir', 'machineStandardKeep', 'slotQueueDir', 'maxSessions', 'sandboxes', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
+  'hostGuard', 'voice', 'ownRunners', 'compileCache', 'updateOrigin',
 ] as const;
 
 /** Feature keys whose value is sizing (sandboxCacheTrim's kept builds and GB): compared only as on, off or unset. */
 const ON_OFF_KEYS: ReadonlySet<string> = new Set(['sandboxCacheTrim']);
 
 /** The tools a daemon reports, in the order list_machines shows them. */
-export const BASELINE_TOOLS = ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'] as const;
+export const BASELINE_TOOLS = ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'agy', 'python', 'agentPython', 'uv', 'rustc', 'cargo'] as const;
 
 const MAX_VALUE = 160;
 
@@ -187,12 +189,12 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
  * scripts/worker/tools.sh), the daemon's python (`DAEMON_PYTHON`, server/daemonPythonPin.ts; FF_PYTHON_VERSION) and the agents' (`agentPython`, the same
  * version, server/agentPython.ts, w7004 step 6), the
  * agents' git on Windows (`AGENT_GIT`, server/agentGit.ts) and claude, the Agent SDK's own binary that package-lock.json
- * fixes, gh and uv (`PINNED_GH`, `PINNED_UV`, server/uvGhPin.ts, which the installer and the daemon place), and rustc and cargo
+ * fixes, gh, uv and the Antigravity CLI agy (`PINNED_GH`, `PINNED_UV`, `PINNED_AGY` (w8014), server/uvGhPin.ts, which the installer and the daemon place), and rustc and cargo
  * (the toolchain `PINNED_RUST`, server/rustPin.ts, which the installer's pinned rustup installs). Tests keep
  * each equal to its source. A tool with no pin here (git and bash on a Mac or Linux) is compared with its peers only
  * (`baselineDrift`).
  */
-const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', uv: '0.13.10', rustc: '1.94.0', cargo: '1.94.0' };
+const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', agy: '1.5.23', uv: '0.13.10', rustc: '1.94.0', cargo: '1.94.0' };
 export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
   win32: { ...UNIX_PINS, git: '2.56.1.windows.1' },
   darwin: UNIX_PINS,
@@ -205,9 +207,9 @@ export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
  * the system.
  */
 export const ROOT_TOOLS: Record<MachinePlatform, readonly string[]> = {
-  win32: ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
-  darwin: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
-  linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
+  win32: ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'agy', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
+  darwin: ['daemonNode', 'agentNode', 'claude', 'gh', 'agy', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
+  linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'agy', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
 };
 
 /**

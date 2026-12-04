@@ -64,6 +64,8 @@ export const TOOL_MANIFEST = {
   conditional_decisions: { group: 'ledger', kinds: [P] },
   grant_bench_turn: { group: 'ledger', kinds: [P] },
   clear_crash_hold: { group: 'ledger', kinds: [P] },
+  // w7945: a repo-wide CI hold, set by a person's orchestrator or by the dispatcher for a person it names.
+  ci_hold: { group: 'ledger', kinds: [D, P] },
   // w3730: a person stops a worker's bench ticket, as the dashboard's Stop button does.
   stop_bench_ticket: { group: 'machines', kinds: [P] },
   read_work: { group: 'ledger', kinds: [W] },

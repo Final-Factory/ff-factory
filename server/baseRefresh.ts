@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { run, type RunResult } from './proc.ts';
 import { withBaseRepoLock } from './sandboxes.ts';
+import { fetchBaseClone } from './baseFetch.ts';
 
 /**
  * Keep the base clone the orchestrators read on origin's newest code (w467, change 11 of docs/portal-on-ffbox-host.md).
@@ -17,10 +18,11 @@ export const DEFAULT_REFRESH_MINUTES = 15;
 type Git = (args: string[]) => Promise<RunResult>;
 
 /** One refresh; returns what happened, in a line. */
-export async function refreshBaseClone(basePath: string, ref: string, git: Git = (args) => run('git', ['-C', basePath, ...args], { timeoutMs: 10 * 60_000 })): Promise<string> {
+export async function refreshBaseClone(basePath: string, ref: string, dataDir: string, git: Git = (args) => run('git', ['-C', basePath, ...args], { timeoutMs: 10 * 60_000 })): Promise<string> {
   if (!fs.existsSync(path.join(basePath, '.git'))) return `no base clone at ${basePath}`;
   return withBaseRepoLock(async () => {
-    const fetched = await git(['fetch', '--prune', '--quiet', 'origin']);
+    // w7790: origin checked, and its approved URL fetched in the portal's own git folder (server/baseFetch.ts).
+    const fetched = await fetchBaseClone({ basePath, dataDir, what: 'the base refresh', timeoutMs: 10 * 60_000 });
     if (fetched.code !== 0) return `fetch failed: ${(fetched.stderr || fetched.stdout).trim().slice(0, 300)}`;
     const status = await git(['status', '--porcelain', '--untracked-files=no']);
     if (status.code !== 0) return `git status failed: ${status.stderr.trim().slice(0, 300)}`;
@@ -34,7 +36,7 @@ export async function refreshBaseClone(basePath: string, ref: string, git: Git =
 }
 
 /** Start the timer (server startup); returns a stop function. A failed refresh is logged and tried again next time. */
-export function startBaseRefresh(cfg: { repo: { basePath: string; refreshMinutes?: number }; defaultBase: string }, log: (line: string) => void = console.log): () => void {
+export function startBaseRefresh(cfg: { repo: { basePath: string; refreshMinutes?: number }; defaultBase: string; dataDir: string }, log: (line: string) => void = console.log): () => void {
   const minutes = cfg.repo.refreshMinutes ?? DEFAULT_REFRESH_MINUTES;
   if (!(minutes > 0)) return () => undefined;
   let busy = false;
@@ -42,7 +44,7 @@ export function startBaseRefresh(cfg: { repo: { basePath: string; refreshMinutes
     if (busy) return;
     busy = true;
     try {
-      const line = await refreshBaseClone(cfg.repo.basePath, cfg.defaultBase);
+      const line = await refreshBaseClone(cfg.repo.basePath, cfg.defaultBase, cfg.dataDir);
       if (!/^already at /.test(line)) log(`base clone: ${line}`);
     } catch (e) {
       log(`base clone: refresh failed: ${(e as Error).message}`);

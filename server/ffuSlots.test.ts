@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -94,6 +94,13 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   assert.match(cfg, /^\[build\]$/m);
   assert.match(cfg, /^incremental = false$/m, 'w5499: a slot builds with incremental off, as ffu CI does');
   assert.ok(cfg.includes(`target-dir = ${JSON.stringify(slotTarget(root, id).split(path.sep).join('/'))}`), cfg);
+  // w7904: binaries run through the slot's own copy of FF Factory's test runner, on the node FF Factory runs.
+  const runner = path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'ffu-test-runner.ts');
+  assert.ok(fs.readFileSync(runner, 'utf8').includes('FF_TEST_HISTORY_DIR'), 'the runner is copied into the slot');
+  // w7946: on the workers' node (slotRunnerNode): this temp root has no tools/node, so on Windows the slot has no runner.
+  const want = slotRunnerNode(root);
+  if (want) assert.ok(cfg.includes(`runner = [${JSON.stringify(want.split(path.sep).join('/'))}, ${JSON.stringify(runner.split(path.sep).join('/'))}]`), cfg);
+  else assert.doesNotMatch(cfg, /^runner/m, cfg);
   fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
   fs.writeFileSync(path.join(slotTarget(root, id), 'debug', 'warm.rlib'), 'x');
 
@@ -1542,4 +1549,68 @@ test('review w7568: take --wait rides out 5 lock-file errors in a row, then name
   assert.throws(() => takeSlotWaiting(a, { remote }, 9), /failed 6 times in a row: EACCES.*permissions/s);
   assert.equal(slept, 5);
   assert.equal(a.said.filter((s) => /a file error on the slots' lock/.test(s)).length, 5);
+});
+
+test('w5616 (review w7766 2): a lock held past its wait answers 5 to the daemon\'s one-try run, so it looks again, and 3 elsewhere', (t) => {
+  const { root } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, 'owner'), `live5678 ${new Date().toISOString()}\n`);
+  const before = process.env.FF_FFU_SLOT_LEASE;
+  t.after(() => (before === undefined ? delete process.env.FF_FFU_SLOT_LEASE : (process.env.FF_FFU_SLOT_LEASE = before)));
+  for (const [lease, code] of [[undefined, 3], ['run', 5]] as const) {
+    if (lease === undefined) delete process.env.FF_FFU_SLOT_LEASE;
+    else process.env.FF_FFU_SLOT_LEASE = lease;
+    let clock = Date.now();
+    const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'], max: 2 });
+    b.now = () => clock;
+    b.sleep = (ms) => void (clock += ms);
+    assert.equal(ffuSlotMain(['take'], b), code, `${lease ?? 'no lease'}: ${b.said.join('')}`);
+  }
+});
+
+
+test("w7946: a slot's cargo runner starts the workers' node, never the daemon's, and a runner node that is gone is caught and rewritten", (t) => {
+  // LothDesktop, 2026-12-03: the daemon's slot report wrote its own node (V:/ffw/daemon/node-v24.22.1, closed to Low workers)
+  // into every slot, and `cargo test` there failed with "Access is denied".
+  const R = 'V:\\ffw';
+  const agent = path.win32.join(R, 'tools', 'node', 'node.exe');
+  const daemonNode = path.win32.join(R, 'daemon', 'node-v24.22.1', 'node.exe');
+  const has = (...files: string[]) => (p: string) => files.includes(p);
+  assert.equal(slotRunnerNode(R, 'win32', has(agent, daemonNode), daemonNode), agent, "the daemon's report names the agent node");
+  assert.equal(slotRunnerNode(R, 'win32', has(agent), agent), agent, "a worker's take names the same node");
+  assert.equal(slotRunnerNode(R, 'win32', has(daemonNode), daemonNode), undefined, 'no agent node yet: no runner, never the daemon node');
+  const posixNode = '/srv/ffw/daemon/node-v24/bin/node';
+  assert.equal(slotRunnerNode('/srv/ffw', 'linux', has(posixNode), posixNode), posixNode, 'macOS and Linux: the node the shims run');
+  assert.equal(slotRunnerNode('/srv/ffw', 'darwin', has(), '/gone/node'), undefined, 'a node that is gone is never named');
+
+  assert.equal(cargoConfigRunnerNode('[build]\nincremental = false\n'), undefined);
+  assert.equal(cargoConfigRunnerNode(`[target.'cfg(all())']\nrunner = ["V:/ffw/daemon/node-v24.22.1/node.exe", "--experimental-strip-types", "V:/ffw/ffu-sandboxes/slot2/.cargo/ffu-test-runner.ts"]\n`), 'V:/ffw/daemon/node-v24.22.1/node.exe');
+
+  const { root } = world(t);
+  const cfgFile = path.join(root, 'ffu-sandboxes', 'slot2', '.cargo', 'config.toml');
+  fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+  const gone = path.join(root, 'daemon', 'node-v0.0.0', 'node.exe').split(path.sep).join('/');
+  fs.writeFileSync(cfgFile, `[build]\nincremental = false\n[target.'cfg(all())']\nrunner = [${JSON.stringify(gone)}, "runner.ts"]\n`);
+  assert.match(slotRunnerProblem(root, 'slot2') ?? '', /slot2's cargo runner names .*node-v0\.0\.0/, 'the check catches a runner node that is not there');
+  // the same code path the take and the daemon's slot report (refreshSlotCargoConfigs) run, so an update repairs every slot
+  writeSlotCargoConfig(root, 'slot2');
+  assert.equal(slotRunnerProblem(root, 'slot2'), undefined, 'the rewrite names a node that is there, or none');
+  assert.doesNotMatch(fs.readFileSync(cfgFile, 'utf8'), /node-v0\.0\.0/);
+  assert.equal(slotRunnerProblem(root, 'slot9'), undefined, 'a slot with no config has no problem');
+
+  // the parser reads what the writer writes, node flags included
+  const fake = path.join(root, 'fake-node', 'node');
+  fs.mkdirSync(path.dirname(fake), { recursive: true });
+  fs.writeFileSync(fake, '');
+  writeSlotCargoConfig(root, 'slot2', fake, undefined, ['--experimental-strip-types']);
+  assert.equal(cargoConfigRunnerNode(fs.readFileSync(cfgFile, 'utf8')), fake.split(path.sep).join('/'));
+  assert.equal(slotRunnerProblem(root, 'slot2'), undefined);
+  // a Windows runner in the daemon's folder is caught even where a Low worker's existence check answers true
+  const inDaemon = path.join(root, 'daemon', 'node-v24.22.1', 'node.exe');
+  fs.mkdirSync(path.dirname(inDaemon), { recursive: true });
+  fs.writeFileSync(inDaemon, '');
+  writeSlotCargoConfig(root, 'slot2', inDaemon);
+  assert.match(slotRunnerProblem(root, 'slot2', fs.existsSync, 'win32') ?? '', /in the daemon's folder/);
+  assert.equal(slotRunnerProblem(root, 'slot2', fs.existsSync, 'linux'), undefined, "off Windows the daemon's node is the shims' node");
 });

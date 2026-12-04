@@ -20,7 +20,7 @@ import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { autoApproveProblem, capProblem, cleanLine, intakeSettings } from './intakeRules.ts';
 import { testHistorySettings } from './testHistoryCi.ts';
-import type { Row, TestHistory } from './testHistory.ts';
+import { FFU_REPO, type Row, type TestHistory } from './testHistory.ts';
 import type { WorkSource, WorkTriage } from '../shared/types.ts';
 
 type Runner = (cmd: string, args: string[], opts?: { timeoutMs?: number }) => Promise<RunResult>;
@@ -120,7 +120,8 @@ const apart = (h: TestHistory): HistoryRead => (sql, ...args) => h.allApart(sql,
 export async function findMisses(h: TestHistory, repo: string, prHead: PrHead, baselineId: number, read: HistoryRead = apart(h)): Promise<Miss[]> {
   const rows = await read(
     `SELECT f.id, t.class, f.reason, r.ci_run, r.finished FROM failures f JOIN tests t ON t.id = f.test_id JOIN runs r ON r.id = f.run_id
-     WHERE f.label = 'detect' AND r.source = 'master-batch' AND t.performance = 0 ORDER BY f.id`,
+     WHERE f.label = 'detect' AND r.source = 'master-batch' AND t.performance = 0 AND t.repo IS NOT ? ORDER BY f.id`,
+    FFU_REPO,
   );
   const byKey = new Map<string, Miss>();
   for (const r of rows) {
@@ -143,9 +144,9 @@ export async function findMisses(h: TestHistory, repo: string, prHead: PrHead, b
     const head = heads.get(miss.pr);
     // The culprit's last gate run before the batch caught it, that kept its results (60 days).
     const gate = (await read(
-      `SELECT r.id FROM runs r WHERE r.source = 'pr-gate' AND r.finished <= ? AND (r.pr = ? OR r.sha = ? OR r.branch = ?)
+      `SELECT r.id FROM runs r WHERE r.source = 'pr-gate' AND coalesce(r.repo, '') IS NOT ? AND r.finished <= ? AND (r.pr = ? OR r.sha = ? OR r.branch = ?)
          AND EXISTS (SELECT 1 FROM results x WHERE x.run_id = r.id) ORDER BY r.finished DESC LIMIT 1`,
-      miss.caught, miss.pr, head?.sha ?? '-', head?.ref ?? '-',
+      FFU_REPO, miss.caught, miss.pr, head?.sha ?? '-', head?.ref ?? '-',
     ))[0];
     if (!gate) continue;
     miss.gateRun = Number(gate.id);
@@ -158,7 +159,8 @@ export async function findMisses(h: TestHistory, repo: string, prHead: PrHead, b
 /** The always-run gate checks that never failed there and caught nothing anywhere (OUT_RULE), most gate time first. */
 export async function findProposals(h: TestHistory, now: number, read: HistoryRead = apart(h)): Promise<{ gateRuns: number; days: number; proposals: Proposal[] }> {
   const since = new Date(now - OUT_RULE.windowDays * DAY).toISOString();
-  const g = (await read(`SELECT count(*) AS n, min(finished) AS first FROM runs WHERE source = 'pr-gate' AND finished >= ?`, since))[0]!;
+  // The game repo's gate only (w7904: ffu's tests and gate runs share the database).
+  const g = (await read(`SELECT count(*) AS n, min(finished) AS first FROM runs WHERE source = 'pr-gate' AND finished >= ? AND repo IS NOT ?`, since, FFU_REPO))[0]!;
   const gateRuns = Number(g.n ?? 0);
   const days = g.first ? Math.max(1, (now - Date.parse(String(g.first))) / DAY) : 1;
   if (!gateRuns) return { gateRuns, days, proposals: [] };
@@ -167,7 +169,7 @@ export async function findProposals(h: TestHistory, now: number, read: HistoryRe
     // Runs are the distinct gate runs that ran the class (results has one row per run and test): test_days counts a
     // parameterized case once per repeat of its name, which made a class run in 105 of 873 gate runs read 3224 (w4928).
     `WITH r AS (SELECT t.class, count(DISTINCT x.run_id) AS runs FROM results x JOIN tests t ON t.id = x.test_id
-                JOIN runs u ON u.id = x.run_id WHERE u.source = 'pr-gate' AND u.finished >= ? GROUP BY t.class),
+                JOIN runs u ON u.id = x.run_id WHERE u.source = 'pr-gate' AND u.finished >= ? AND t.repo IS NOT ? GROUP BY t.class),
           c AS (SELECT t.class, sum(d.fails) AS fails, sum(d.total_ms) AS ms, min(d.day) AS first_day
                 FROM test_days d JOIN tests t ON t.id = d.test_id WHERE d.source = 'pr-gate' AND d.day >= ? GROUP BY t.class),
           k AS (SELECT c.class, r.runs, c.fails, c.ms, c.first_day FROM c JOIN r ON r.class = c.class)
@@ -177,7 +179,7 @@ export async function findProposals(h: TestHistory, now: number, read: HistoryRe
        AND NOT EXISTS (SELECT 1 FROM failures f JOIN tests t ON t.id = f.test_id JOIN runs r ON r.id = f.run_id
                        WHERE t.class = k.class AND (r.source = 'pr-gate' OR (f.label = 'detect' AND r.finished >= ?)))
      ORDER BY k.ms DESC`,
-    since, since.slice(0, 10), OUT_RULE.minRuns, OUT_RULE.minShare, gateRuns, detectSince,
+    since, FFU_REPO, since.slice(0, 10), OUT_RULE.minRuns, OUT_RULE.minShare, gateRuns, detectSince,
   );
   const proposals: Proposal[] = [];
   for (const r of rows) {

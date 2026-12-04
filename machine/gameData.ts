@@ -136,7 +136,10 @@ export const workerPlayerHomeDir = (root: string) => path.join(root, 'gamedata-h
 /**
  * The variables that move a player's PlayerPrefs into FF_PLAYER_HOME, the same rule as the game's player_home_env: Linux
  * XDG_CONFIG_HOME=<it>/config (Unity's Linux prefs: $XDG_CONFIG_HOME/unity3d/<company>/<product>/prefs; HOME stays, Steam's
- * client lib is found under ~/.steam), macOS CFFIXED_USER_HOME=<it> (CFPreferences follows it; HOME stays). None on Windows
+ * client lib is found under ~/.steam), macOS CFFIXED_USER_HOME=<it> (Foundation's home follows it; HOME stays).
+ * PlayerPrefs on macOS do NOT follow it: cfprefsd writes them to the person's real ~/Library/Preferences plist (w8111,
+ * measured in w5605 on m3), so a daemon-started Mac player is kept out of it by the player fence's preference-write deny
+ * (machine/playerFence.ts playerSeatbeltProfile), and a worker-started one by the worker fence's when it is on (workerPrefFence, w5659). None on Windows
  * (nothing moves HKCU), without FF_PLAYER_HOME or FF_GAME_DATA_DIR, when the environment already sets that variable, or for a
  * build that does not read FF_GAME_DATA_DIR (`reads` false or unknown): an older build keeps its data root under the home,
  * where savesDirsFor and the live view look for it.
@@ -147,6 +150,34 @@ export function playerHomeEnv(env: NodeJS.ProcessEnv, reads: boolean | undefined
   const v = platform === 'darwin' ? 'CFFIXED_USER_HOME' : 'XDG_CONFIG_HOME';
   if (env[v]?.trim()) return {};
   return platform === 'darwin' ? { [v]: home } : { [v]: path.posix.join(home, 'config') };
+}
+
+/**
+ * w7894: on Windows a player the daemon starts runs at Low integrity and cannot write the daemon user's own
+ * C:\Users\<user>\AppData\Local\Temp, so Unity's "temporary cursor file" write failed twice a launch and the development
+ * build opened its red Development Console in every still (and it was a write outside ffw, which lothsahn ruled out).
+ * TEMP and TMP name `<FF_PLAYER_HOME>/temp` instead: the player home is a Low-labelled worker child (lowIntegrity.ts
+ * WORKER_CHILDREN `gamedata-home`, (OI)(CI) so the folder made in it is Low too) and playerWritable opens it. Nothing on
+ * Linux or macOS (their fences keep the temp they had), nor without an absolute FF_PLAYER_HOME.
+ */
+export const PLAYER_TEMP_FOLDER = 'temp';
+
+export function playerTempEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const home = env[PLAYER_HOME_VARIABLE]?.trim();
+  if (platform !== 'win32' || !home || !path.win32.isAbsolute(home)) return {};
+  const dir = path.win32.join(home, PLAYER_TEMP_FOLDER);
+  return { TEMP: dir, TMP: dir };
+}
+
+/** Makes the folder playerTempEnv names (a player that cannot have it still starts, as it did before w7894). */
+export function preparePlayerTemp(moved: Record<string, string>, mkdir: (p: string) => void = (p) => void fs.mkdirSync(p, { recursive: true })): void {
+  // A path of another OS (a Windows env in a test on Linux or macOS) is never made here as a relative folder.
+  if (!moved.TEMP || !path.isAbsolute(moved.TEMP)) return;
+  try {
+    mkdir(moved.TEMP);
+  } catch {
+    // the root's label or a full disk: Unity logs its warning as before
+  }
 }
 
 /**

@@ -49,11 +49,12 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data, ed
     '/w/test-history/slot2',
     '/w/home/workers/slot2',
     '/w/home/editors/slot2',
+    '/w/ffu-sandboxes/build-gate/claims/slot2',
   ].map((p) => path.resolve(p)));
   // Folders elsewhere than the root's defaults follow the config.
   assert.deepEqual(
     slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }),
-    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1', '/w/home/workers/s1', '/w/home/editors/s1'].map((p) => path.resolve(p)),
+    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1', '/w/home/workers/s1', '/w/home/editors/s1', '/w/ffu-sandboxes/build-gate/claims/s1'].map((p) => path.resolve(p)),
   );
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });
@@ -76,6 +77,24 @@ test("slotWriteSet: the slot's own test-history spool folder (w5616), never the 
   assert.ok(slotWriteSet({ root, sandbox: 'slot2', slotsDir: '/w/unity-slots' }).includes(path.resolve('/w/test-history/slot2')));
   // A name that is no sandbox id would give the shared top folder (or a path outside it): never one slot's.
   for (const bad of ['../x', '', 'a/b', '.hidden']) assert.ok(!slotWriteSet({ root, sandbox: bad }).some((p) => p.includes('test-history')), bad);
+});
+
+test("slotWriteSet: a name that is no sandbox id, or `agent-work` itself, gets nothing (w5616, review w7708 of #1844)", () => {
+  const root = '/w';
+  for (const bad of ['', '..', '../x', 'a/b', '.hidden', 'Slot1', 'SLOT1', 'agent-work', 'Agent-Work', 'AGENT-WORK', '-x', 'x'.repeat(41)]) {
+    assert.deepEqual(slotWriteSet({ root, sandbox: bad, sessions: ['abc'], slotsDir: '/w/unity-slots' }), [], JSON.stringify(bad));
+  }
+  // A light agent folder's own folder, and a 40-character id, still get theirs.
+  assert.equal(slotWriteSet({ root, sandbox: 'agent3' })[0], path.resolve('/w/sandboxes/agent-work/agent3'));
+  assert.equal(slotWriteSet({ root, sandbox: 'a'.repeat(40) })[0], path.resolve(`/w/sandboxes/${'a'.repeat(40)}`));
+});
+
+test("slotWriteSet: nightly-history only for a slot whose session works a nightly-run request (w5616)", () => {
+  const root = '/w';
+  const hist = path.resolve('/w/nightly-history');
+  assert.ok(!slotWriteSet({ root, sandbox: 'slot2' }).includes(hist), 'no night: not in the set');
+  assert.ok(slotWriteSet({ root, sandbox: 'slot2', nightly: true }).includes(hist), 'the night\'s slot writes its history and lab lock');
+  assert.deepEqual(slotWriteSet({ root, sandbox: '../x', nightly: true }), [], 'a bad id still gets nothing');
 });
 
 test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {

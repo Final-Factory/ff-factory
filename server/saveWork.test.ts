@@ -248,3 +248,15 @@ test('w7017 save: a sandbox whose git names nobody commits as the fixed FF Facto
   await saveWork({ dir: named.work, branch: 'w1-feature', message: MSG });
   assert.equal(named.git(named.work, 'log', '-1', '--format=%an <%ae>'), 't <t@t>', "the sandbox's own identity stays");
 });
+
+test('w7790 save: the push runs under the daemon\'s protocol list, which a local origin swapped in after the check cannot pass', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  // As in switchBranch.test.ts: the list a daemon uses stands for an origin a worker changed after the guard's check.
+  (globalThis as { ffTestAllowProtocol?: string }).ffTestAllowProtocol = 'https:ssh';
+  t.after(() => delete (globalThis as { ffTestAllowProtocol?: string }).ffTestAllowProtocol);
+  fs.writeFileSync(path.join(r.work, 'a.cs'), 'changed');
+  const res = await saveWork({ dir: r.work, branch: 'w1-feature', message: MSG });
+  assert.equal(res.pushed, false);
+  assert.throws(() => r.git(r.origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/w1-feature'), 'nothing was pushed');
+});

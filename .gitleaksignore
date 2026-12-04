@@ -18,3 +18,5 @@ fc18f2d37ad0b8bf5d4d5f8b6b9e1e127d9b294f:server/githubApps.test.ts:generic-api-k
 # A fake timed-run id ('tr_' and digits) passed to linkInto in the w1996 test; a plain word in the next commit.
 6f515dba68dc556e1cb3ffd01b1f7b64b459370c:server/w1996SmallTiming.test.ts:generic-api-key:126
 6f515dba68dc556e1cb3ffd01b1f7b64b459370c:server/w1996SmallTiming.test.ts:generic-api-key:132
+# A made-up machine credential in the w8016 installer log test; built at run time from the next commit (w8038).
+d9995a7faa647691eee18713c60afba88dac6aa7:scripts/worker/installLog.test.ts:generic-api-key:15

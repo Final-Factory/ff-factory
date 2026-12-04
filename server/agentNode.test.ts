@@ -122,8 +122,8 @@ test('the agent node goes to <root>/tools/node with its record, is verified on t
     const rec = JSON.parse(fs.readFileSync(agentNodeStamp(root), 'utf8')) as { version: string; files: Record<string, string> };
     assert.equal(rec.version, AGENT_NODE.version);
     assert.deepEqual(Object.keys(rec.files).sort(), ['node.exe', 'node_modules/npm/index.js', 'npm.cmd']);
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
-    assert.match(f.said.at(-1)!, /^Agent node: node reinstalled [(]verified: .*3 files match the record.*swapped anyway/);
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
+    assert.match(f.said.at(-1)!, /^Agent node: node verified, not swapped: .*3 files match the record/);
     // An older node there, its record of the older one: replaced in place, the same folder.
     fs.writeFileSync(agentNodeExe(root), 'v22.0.0');
     fs.writeFileSync(agentNodeStamp(root), JSON.stringify({ version: 'v22.0.0', files: { ...rec.files, 'node.exe': shaOf('v22.0.0') } }));
@@ -134,7 +134,32 @@ test('the agent node goes to <root>/tools/node with its record, is verified on t
   });
 });
 
-test("w5839: every run swaps in a fresh copy, from the zip kept in the record's folder; a kept zip that is not the pinned one is downloaded again (w5964's review)", async () => {
+test("w7898: a node that verifies is not swapped: nothing is unpacked, renamed or read for holders after the check, and no holder is warned of", async () => {
+  const root = tmp();
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    // A Low agent running npm holds the folder open (bash keeps the npm script open while node runs), which refuses a
+    // rename: with the node verified there is no rename, so no read of what holds it open and no WARNING naming the agent
+    // (w5952: the swap on every rollout warned of live agents' npm and npx on every rollout they overlapped).
+    const f = fake(zip);
+    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(f.tarInto.length, 1);
+    const id = fs.statSync(agentNodeExe(root)).ino;
+    const said = f.said.length;
+    const reads = f.modes.length;
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
+    assert.equal(f.tarInto.length, 1, 'nothing was unpacked');
+    assert.equal(fs.statSync(agentNodeExe(root)).ino, id, 'node.exe is the same file: the folder was not swapped');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['node'], 'no node.old-* beside it');
+    assert.deepEqual(f.modes.slice(reads), [true], 'only the read before trust (write access) ran, never the rename retry\'s');
+    assert.equal(f.said.length, said + 1);
+    assert.match(f.said.at(-1)!, /^Agent node: node verified, not swapped: v[\d.]+ at .*; Low agents run it\.$/);
+    assert.ok(!f.said.some((l) => /WARNING/.test(l)), f.said.join('\n'));
+    assert.deepEqual(fs.readdirSync(agentNodeHome(root)).filter((n) => n.endsWith('.part')), [], 'the Low run\'s folder is gone');
+  });
+});
+
+test("w7898: a node that fails its check is swapped, from the zip kept in the record's folder; a kept zip that is not the pinned one is downloaded again", async () => {
   const root = tmp();
   const zip = Buffer.from('a zip');
   await pinned(zip, async () => {
@@ -142,19 +167,47 @@ test("w5839: every run swaps in a fresh copy, from the zip kept in the record's 
     let downloads = 0;
     f.d.download = async () => (downloads++, zip);
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
-    // A handle a Low process could have hidden from the holder read stays on the old file once it is swapped: node.exe is
-    // a new file after the run (another file id), even though it passed every check.
     assert.equal(f.tarInto.length, 1);
+    const id = fs.statSync(agentNodeExe(root)).ino;
+    fs.appendFileSync(path.join(agentNodeDir(root), 'npm.cmd'), ' planted');
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
-    assert.match(f.said.at(-1)!, /^Agent node: node reinstalled [(]verified: .*swapped anyway/);
+    assert.match(f.said.at(-1)!, /^Agent node: node reinstalled \(its files are not the recorded ones: 1 differ \(npm\.cmd\)\)/);
     assert.equal(f.tarInto.length, 2, 'a fresh copy was unpacked and put there');
+    assert.notEqual(fs.statSync(agentNodeExe(root)).ino, id, 'node.exe is a new file');
+    assert.equal(fs.readFileSync(path.join(agentNodeDir(root), 'npm.cmd'), 'utf8'), '@echo npm');
     assert.equal(downloads, 1, 'the kept zip was used');
     const kept = path.join(agentNodeHome(root), AGENT_NODE.zip);
     fs.writeFileSync(kept, 'a planted zip');
+    fs.writeFileSync(agentNodeExe(root), 'a planted node');
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
     assert.equal(downloads, 2, 'a kept zip that is not the pinned one is not unpacked');
     assert.deepEqual(fs.readFileSync(kept), zip);
     assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), AGENT_NODE.version);
+  });
+});
+
+test('w7898: a node that verifies against the old pin is swapped once the pin changes, then verified and kept', async () => {
+  const root = tmp();
+  const zip = Buffer.from('a zip');
+  const pin = AGENT_NODE as { version: string; exeSha256: string; treeSha256: string };
+  const real = { version: pin.version, exeSha256: pin.exeSha256, treeSha256: pin.treeSha256 };
+  await pinned(zip, async () => {
+    const f = fake(zip);
+    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current', 'the old pin verifies');
+    // A new daemon pins another node: the same folder, record and labels, which verified a moment ago.
+    try {
+      Object.assign(pin, { version: 'v99.1.0' }, pinOf('v99.1.0'));
+      f.d.pin = pinOf('v99.1.0');
+      assert.equal(await ensureAgentNode(root, f.d), 'installed');
+      assert.match(f.said.at(-1)!, /^Agent node: node reinstalled \(its record is not of the pinned v99\.1\.0\): v99\.1\.0 at /);
+      assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'v99.1.0');
+      assert.equal(f.tarInto.length, 2);
+      assert.equal(await ensureAgentNode(root, f.d), 'current', 'the new pin verifies');
+      assert.equal(f.tarInto.length, 2);
+    } finally {
+      Object.assign(pin, real);
+    }
   });
 });
 
@@ -175,7 +228,7 @@ test('w5839: a node.exe replaced, a file added beside it or a file removed is re
     fs.rmSync(path.join(agentNodeDir(root), 'npm.cmd'));
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
     assert.match(f.said.at(-1)!, /1 missing \(npm\.cmd\)/);
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
     assert.ok(!f.ran.includes(agentNodeExe(root)), `ran the installed node: ${f.ran.join(', ')}`);
   });
 });
@@ -212,7 +265,7 @@ test('w5839: a node from before the record is always swapped, even one whose fil
     assert.match(f.said.at(-1)!, /its record is not of the pinned/);
     assert.ok(!fs.existsSync(path.join(agentNodeDir(root), 'version.dll')));
     assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), AGENT_NODE.version);
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
     assert.ok(!f.ran.includes(agentNodeExe(root)));
   });
 });
@@ -233,7 +286,7 @@ test("w5839: a junction at tools\\node is refused and a real folder put there; t
     const st = fs.lstatSync(agentNodeDir(root));
     assert.ok(st.isDirectory() && !st.isSymbolicLink());
     assert.ok(fs.existsSync(path.join(elsewhere, 'node.exe')), 'nothing was deleted through the junction');
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
   });
 });
 
@@ -250,7 +303,7 @@ test('w5839: a staging folder a run left behind is swept, and never stops the ne
     fs.mkdirSync(path.join(root, 'tools', theirs));
     assert.equal(await ensureAgentNode(root, { ...f.d, now: () => now }), 'installed');
     assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['node', theirs].sort());
-    assert.equal(await ensureAgentNode(root, { ...f.d, now: () => now + 2 * 60 * 60_000 }), 'installed');
+    assert.equal(await ensureAgentNode(root, { ...f.d, now: () => now + 2 * 60 * 60_000 }), 'current', 'a node that verifies is not swapped, and the stages go all the same');
     assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['node']);
   });
 });
@@ -349,7 +402,7 @@ test('w5839: an old node folder a swap could not delete (a node still ran from i
     const f = fake(zip);
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
     fs.mkdirSync(path.join(root, 'tools', 'node.old-1795650065661'));
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current', 'swept on a run that swaps nothing too');
     assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['node']);
   });
 });
@@ -382,8 +435,8 @@ test("w5839: a pinned copy whose files carry a Low label or an access entry of t
       assert.equal(await ensureAgentNode(root, f.d), 'installed', JSON.stringify(own));
       assert.ok(f.said.at(-1)!.startsWith('Agent node: node reinstalled (its labels let a Low worker write it: '), f.said.at(-1)!);
       assert.ok(f.said.at(-1)!.includes(Object.values(own)[0]!), f.said.at(-1)!);
-      assert.equal(await ensureAgentNode(root, f.d), 'installed');
-      assert.match(f.said.at(-1)!, /^Agent node: node reinstalled [(]verified: .*no Low label/);
+      assert.equal(await ensureAgentNode(root, f.d), 'current');
+      assert.match(f.said.at(-1)!, /^Agent node: node verified, not swapped: .*no Low label/);
     }
   });
 });
@@ -449,11 +502,11 @@ test("w5839: another folder with the pinned bytes, inherited Medium labels and a
     fs.renameSync(copy, agentNodeDir(root));
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
     assert.match(f.said.at(-1)!, /^Agent node: node reinstalled \(its record is of another folder /);
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
     // Ours, moved aside and back, is still ours.
     fs.renameSync(agentNodeDir(root), path.join(root, 'tools', 'away'));
     fs.renameSync(path.join(root, 'tools', 'away'), agentNodeDir(root));
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
   });
 });
 
@@ -493,7 +546,7 @@ test("w5839: a record in a folder a Low worker could write is not read: the fold
       assert.match(f.said.at(-1)!, /^Agent node: node reinstalled \(its record's folder has labels that let a Low worker write it: /, what);
       assert.ok(!fs.existsSync(mark), `${what}: the folder was put aside, not reused`);
       assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')), ['agent-node'], what);
-      assert.equal(await ensureAgentNode(root, f.d), 'installed', what);
+      assert.equal(await ensureAgentNode(root, f.d), 'current', what);
     }
   });
 });
@@ -527,7 +580,7 @@ test("w5839: a Low process with write access to the recorded node, with labels a
       const root = tmp();
       const f = fake(zip);
       assert.equal(await ensureAgentNode(root, f.d), 'installed');
-      assert.equal(await ensureAgentNode(root, f.d), 'installed');
+      assert.equal(await ensureAgentNode(root, f.d), 'current');
       assert.deepEqual(f.reads.at(-1), [agentNodeDir(root), agentNodeHome(root)], 'both folders are read');
       assert.equal(f.modes.at(-1), true, 'only write access counts before the node is trusted');
       // Two rollbacks gave it a write handle on the real folder; the relabel since left labels, hashes and identity right.
@@ -536,7 +589,7 @@ test("w5839: a Low process with write access to the recorded node, with labels a
       assert.equal(await ensureAgentNode(root, f.d), 'installed', where);
       assert.match(f.said.at(-2)!, new RegExp(`^WARNING: Agent node: processes below Medium integrity hold write access to the node's folders.*powershell \\(4242\\) ${at.replaceAll('\\', '\\\\')}; the node is not trusted, and they are not ended\\.$`));
       assert.match(f.said.at(-1)!, /^Agent node: node reinstalled \(Low processes held write access to it: powershell \(4242\)\)/);
-      assert.equal(await ensureAgentNode(root, f.d), 'installed');
+      assert.equal(await ensureAgentNode(root, f.d), 'current');
     }
   });
 });
@@ -550,7 +603,7 @@ test('w5839: when the processes holding the node cannot be read, the node is not
     f.o.held = [new Error('the read of the processes holding them failed (1: Add-Type refused)')];
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
     assert.match(f.said.at(-1)!, /^Agent node: node reinstalled \(could not tell which processes hold it open: .*Add-Type refused/);
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
   });
 });
 
@@ -695,14 +748,14 @@ test("w5839: a file of the node with another hard link is never trusted: a handl
     const root = tmp();
     const f = fake(zip);
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
     const other = path.join(root, 'elsewhere');
     fs.mkdirSync(other);
     fs.linkSync(agentNodeExe(root), path.join(other, 'n.exe'));
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
     assert.match(f.said.at(-1)!, /^Agent node: node reinstalled \(1 of its files has another hard link \(node\.exe\)\)/);
     assert.equal(fs.statSync(agentNodeExe(root)).nlink, 1, 'the fresh copy has one name');
-    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.equal(await ensureAgentNode(root, f.d), 'current');
   });
 });
 
@@ -930,9 +983,14 @@ test("w6865: a node the daemon's walk left No-Read-Up on (BEAST, 2026-11-28) is 
     assert.equal(await ensureAgentNode(root, f.d), 'installed');
     assert.match(f.said.at(-1)!, /^Agent node: node reinstalled .*; Low agents could not read it \(a label keeps Low agents from reading or running it: .*\(NW,NR\)\; labelled plain Medium again\), and now run it/);
     const healthy = fake(zip);
-    assert.equal(await ensureAgentNode(root, healthy.d), 'installed');
+    assert.equal(await ensureAgentNode(root, healthy.d), 'current');
     assert.match(healthy.said.at(-1)!, /; Low agents run it/);
     assert.doesNotMatch(healthy.said.at(-1)!, /WARNING/);
+    // w7898: a verified node the walk left No-Read-Up on again is not swapped, and still labelled plain Medium again.
+    const walked = fake(zip, { nr: 2 });   // read by the check before trust, then by the Low-run check
+    assert.equal(await ensureAgentNode(root, walked.d), 'current');
+    assert.equal(walked.tarInto.length, 0);
+    assert.match(walked.said.at(-1)!, /^Agent node: node verified, not swapped: .*; Low agents could not read it \(.*\(NW,NR\)\; labelled plain Medium again\), and now run it\.$/);
   });
 });
 

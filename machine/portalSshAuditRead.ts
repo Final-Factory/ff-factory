@@ -19,7 +19,7 @@ export const AUDIT_WINDOW_MINUTES = 65;
 export interface PortalSshConfig {
   blob?: string;
   addrs: string[];
-  mode: 'warn';
+  mode: 'warn' | 'enforce';
   unused?: boolean;
 }
 

@@ -10,7 +10,7 @@ import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP } from '../../server/rustPin.ts';
-import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_GH, PINNED_UV } from '../../server/uvGhPin.ts';
+import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_UV } from '../../server/uvGhPin.ts';
 import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
 import { tmpDir } from '../../server/testTmp.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -735,4 +735,52 @@ test('tools.sh ff_pinned_prune: a grace or mark with a leading 0 or too many dig
   assert.ok(fs.existsSync(other), 'a leading-0 mark a day old is read in base 10 and stays');
   prune('09', '08');
   assert.ok(!fs.existsSync(other), 'grace 09 s, mark 08 (1970): read in base 10, removed');
+});
+
+// w8014: Google's Antigravity CLI (agy), pinned the same way, its one program renamed to bin/agy as Google's own installer does.
+test('w8014: tools.sh pins agy by the same version, archive and SHA-256 as server/uvGhPin.ts, and workers can read it', () => {
+  const sh = fs.readFileSync(TOOLS, 'utf8');
+  assert.equal(/^FF_AGY_VERSION=(\S+)$/m.exec(sh)?.[1], PINNED_AGY.version, 'tools.sh FF_AGY_VERSION follows server/uvGhPin.ts');
+  assert.equal(DAEMON_AGY_FOLDER, `agy-${PINNED_AGY.version}`);
+  assert.ok(FENCE_READ_ALLOW.includes(DAEMON_AGY_FOLDER), 'workers can read and run it (daemonReads.ts)');
+  for (const t of ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'] as const) {
+    const a = PINNED_AGY.assets[t];
+    assert.match(a.sha256, /^[0-9a-f]{64}$/);
+    assert.ok(sh.includes(`"${a.file} ${a.sha256}"`), `${a.file} ${a.sha256} (${t}) is pinned in tools.sh`);
+    assert.equal(a.inner, '', 'the program sits at the top of the archive');
+    assert.ok(a.file.endsWith('.tar.gz'));
+  }
+  assert.equal(sh.match(/^ {4}(Darwin|Linux)\/[A-Za-z0-9_ |/]+\) echo "agy_cli_/gm)?.length, 4, 'tools.sh pins exactly those four archives');
+  assert.ok(!sh.includes(PINNED_AGY.assets['win32-x64'].sha256), "the Windows digest is server/agentUvGh.ts's alone");
+  assert.match(sh, /ff_place_gh "\$1" \|\| true\n {2}ff_place_agy "\$1" \|\| true/, 'ff_place_pinned places it');
+  assert.match(sh, /\n {2}ff_place_agy "\$root" \|\| true\n/, 'ff_tools places it');
+});
+
+test('w8014: ff_place_agy puts the archive\'s antigravity at <root>/daemon/agy-<v>/bin/agy, keeps it on the next run, and refuses a wrong digest', { skip: process.platform === 'win32' }, () => {
+  const t = tmpDir('ff-agy-');
+  const src = path.join(t, 'src');
+  fs.mkdirSync(src);
+  fs.writeFileSync(path.join(src, 'antigravity'), `#!/bin/sh\necho ${PINNED_AGY.version}\n`, { mode: 0o755 });
+  const archive = 'agy_cli_test.tar.gz';
+  spawnSync('tar', ['-czf', path.join(t, archive), '-C', src, 'antigravity']);
+  const sha = crypto.createHash('sha256').update(fs.readFileSync(path.join(t, archive))).digest('hex');
+  const root = path.join(t, 'root');
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const place = (asset: string) =>
+    spawnSync('bash', ['-c', `source "${TOOLS}"; ff_place_agy "${root}"`], { encoding: 'utf8', env: { ...process.env, FF_TOOLS_AGY_BASE: t, FF_TOOLS_AGY_ASSET: asset } });
+  const first = place(`${archive} ${sha}`);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const agy = path.join(root, 'daemon', DAEMON_AGY_FOLDER, 'bin', 'agy');
+  assert.equal(spawnSync(agy, ['--version'], { encoding: 'utf8' }).stdout.trim(), PINNED_AGY.version);
+  assert.ok(!fs.existsSync(path.join(root, 'daemon', DAEMON_AGY_FOLDER, 'antigravity')), 'renamed, not copied');
+  const again = place(`${archive} ${sha}`);
+  assert.equal(again.status, 0);
+  assert.match(again.stdout + again.stderr, /\(kept\)/);
+  fs.rmSync(path.join(root, 'daemon', DAEMON_AGY_FOLDER), { recursive: true });
+  fs.rmSync(path.join(root, 'daemon', 'agy-package'), { recursive: true });
+  const bad = place(`${archive} ${'0'.repeat(64)}`);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout + bad.stderr, /not the pinned/);
+  assert.ok(!fs.existsSync(agy));
+  fs.rmSync(t, { recursive: true, force: true });
 });

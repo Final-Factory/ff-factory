@@ -395,6 +395,20 @@ export interface Config {
    */
   tmpWriteFence?: 'warn' | 'on';
   /**
+   * w5920 (server/ffuSlotBuildGuard.ts): a worker that holds no ffu slot runs cargo build, test, check, clippy, run, bench or
+   * nextest on ffu outside `<root>/ffu-sandboxes`, or points an ffu target into its temp folder. "on" (unset) refuses it in
+   * the PreToolUse guard and tells it to wait for a slot; "warn" only notes it after it ran (the w5885 stage: the recovery
+   * switch). Read when a worker's process starts, so a change reaches each worker at its next turn.
+   */
+  ffuSlotFence?: 'warn' | 'on';
+  /**
+   * w8067 (server/junctionRmWarn.ts): a Windows worker's Bash `rm -r` of a folder that holds a junction or other link (Git Bash's
+   * rm deletes through a junction into its target). "on" (unset) refuses it in the PreToolUse guard and names
+   * `cmd //c "rd /s /q ..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's
+   * process starts, so a change reaches each worker at its next turn.
+   */
+  junctionRmFence?: 'warn' | 'on';
+  /**
    * The address machines (docs/machines.md) reach this portal at, e.g. the Tailscale Funnel URL
    * "https://<host>.<tailnet>.ts.net". Optional: add_machine can be given it instead.
    */
@@ -442,9 +456,10 @@ export interface Config {
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string };
   /**
    * The per-test history (w4922, server/testHistory.ts, docs/test-history.md): CI's test artifacts of repo
-   * (Final-Factory/FinalFactory) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
+   * (Final-Factory/FinalFactory) and, since w7904, ffu's `ffu-test-results-*` artifacts of Final-Factory/ffu (ffuRepo '' reads
+   * none; any other value reads Final-Factory/ffu) are read every 5 minutes, back to backfillDays (21, at most 90). On unless enabled is false.
    */
-  testHistory?: { enabled?: boolean; repo?: string; backfillDays?: number };
+  testHistory?: { enabled?: boolean; repo?: string; ffuRepo?: string; backfillDays?: number };
   /**
    * The daily merge-gate tuning (w4928, server/gateTuning.ts, docs/gate-tuning.md), from the per-test history: on unless
    * enabled is false, due from hourUtc (9) each day; its one request a day for the tests the gate missed is auto-approved
@@ -782,6 +797,11 @@ export interface Config {
      * with the rest since they last wrote; a person not named has filingsPerMessage there too. Each 1 to 100.
      */
     timerFilingsPerMessage?: Record<string, number>;
+    /**
+     * w7859: per person (user id, lower case), quiet chat: true hides the routine harness turns from their own orchestrator
+     * chat (shared/quietTurns.ts); the page only, the transcript keeps them. A person not named sees every turn.
+     */
+    quietChat?: Record<string, boolean>;
     /** Follow-ups (message_agent) to one worker between two of the person's messages, default 3. */
     followUpsPerMessage?: number;
     /** message_person messages to one person until the sender or the recipient writes to their own orchestrator, default 10. Not between the owners (w627, server/orchestrators.ts ownersPair). */

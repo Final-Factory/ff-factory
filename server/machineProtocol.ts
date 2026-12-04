@@ -147,6 +147,10 @@ export interface LinkUpdateFlags {
   updateLock?: 'warn' | 'enforce';
   /** The editor temp folder on or off (w5833), macOS and Linux only: daemon.json `editorTmpdir`; unset: carried. A daemon that predates it ignores it. */
   editorTmpdir?: 'on' | 'off';
+  /** The sandbox editors' fence (w6340): daemon.json `editorFence` as 'true' (enforce) or 'false' (off), any OS; unset: carried. A string so that false is named on the wire, never dropped as unset. A daemon that predates it ignores it. */
+  editorFence?: 'true' | 'false';
+  /** macOS fenced workers' and sandbox editors' preference writes refused (w6340, w5659): daemon.json `workerPrefFence` as 'true' or 'false', macOS only; unset: carried. A daemon that predates it ignores it. */
+  workerPrefFence?: 'true' | 'false';
   /** The path fence on, warn or off (w5863, w5899), macOS and Linux only: daemon.json `pathFence`; unset: carried. A daemon that predates it ignores it. */
   pathFence?: 'off' | 'warn' | 'on';
   /** Medium agents' own temp root and cargo home, warn or on (w5862, w5869; docs/worker-root.md), any OS: daemon.json `mediumAgentFolders`; unset: carried. A daemon that predates it ignores it. */
@@ -169,6 +173,12 @@ export interface LinkUpdateFlags {
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w7344: daemon.json `workerSsh` (server/workerSsh.ts), off or refuse, any OS; unset: carried. A daemon that predates it ignores it. */
   workerSsh?: 'off' | 'refuse';
+  /** w7019, w7745: daemon.json `runnerPlace` (machine/runnerPlace.ts), warn, move or off, any OS; unset: carried. A daemon that predates it ignores it. */
+  runnerPlace?: 'warn' | 'move' | 'off';
+  /** w5557, w7745: daemon.json `workerIntegrityLockGameData` (on is true, off is false); Windows only (taken on any OS, read on Windows); unset: carried. A daemon that predates it ignores it. */
+  integrityLockGameData?: 'on' | 'off';
+  /** w5703, w7745: Windows only (accepted and written on every OS, read on Windows): daemon.json workerTranscriptLabels: on labels projects Medium so a Low worker cannot plant a file there; lothsahn's heal (2026-12-03) turns it on, off is the way back (on is true, off is false); unset: carried. A daemon that predates it ignores it. */
+  transcriptLabels?: 'on' | 'off';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
   /** w7343: daemon.json `workerIsolation`: off, configs, home, path, configs+path or home+path (server/workerIsolation.ts); any OS; unset: carried. A daemon that predates it ignores it. */
@@ -185,6 +195,8 @@ export interface LinkUpdateFlags {
   machineConfig?: 'warn' | 'enforce';
   /** w7076: daemon.json `machineConfigWriters`, warn (the default) or enforce: whether others who can write the machine config file hold it under machineConfig enforce (docs/machine-config.md); enforce only with lothsahn's go; unset: carried. */
   machineConfigWriters?: 'warn' | 'enforce';
+  /** w7745: daemon.json and the machine config file `machineStandard`, warn or heal: warn stops the machine standard's heal on this machine (the way back), heal turns it on again; unset: carried. */
+  machineStandard?: 'warn' | 'heal';
   /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, every OS; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start; unset: carried. */
@@ -327,7 +339,7 @@ export type ToDaemon =
    * (machine/portalSshAudit.ts): the key's base64 (public), the portal's tailnet addresses, the mode (only warn: nothing
    * is refused or changed), and whether the portal uses this machine's ssh at all. At connect; an older daemon ignores it.
    */
-  | { type: 'portal_ssh'; blob?: string; addrs: string[]; mode: 'warn'; unused?: boolean }
+  | { type: 'portal_ssh'; blob?: string; addrs: string[]; mode: 'warn' | 'enforce'; unused?: boolean }
   /** This machine's activity pause (w1574, config machines.activityPause): at connect and when it changes. */
   | { type: 'activity_config'; config: { enabled: boolean; idleMinutes: number } }
   /** The ledger's facts for the stale-output rules (w459): which requests are open and closed. At connect and every few minutes. */
@@ -559,7 +571,7 @@ export type FromDaemon =
   /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */
   | { type: 'baseline'; baseline: unknown }
   /** w7722: the portal ssh key audit's one line (machine/portalSshAudit.ts auditLine): read, judged, nothing refused. */
-  | { type: 'portal_ssh_audit'; line: string; warnings: number; at: string }
+  | { type: 'portal_ssh_audit'; line: string; warnings: number; at: string; mode?: 'warn' | 'enforce' }
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }
   | { type: 'event'; sessionId: string; event: TranscriptEvent }

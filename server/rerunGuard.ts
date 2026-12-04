@@ -84,6 +84,11 @@ export interface RerunReader {
   jobs(t: RerunTarget, cwd: string | undefined, env?: Record<string, string | undefined>): Maybe<RerunJob[] | { error: string }>;
   annotations(repo: string | undefined, job: number, cwd: string | undefined, env?: Record<string, string | undefined>): Maybe<string[] | { error: string }>;
   log(repo: string | undefined, job: number, cwd: string | undefined, env?: Record<string, string | undefined>): Maybe<string | { error: string }>;
+  /**
+   * w7298: a newer run of the same workflow on the same branch at another head commit ("run 47242988306 at 7f8992d4f"),
+   * undefined when there is none, `{ error }` when it cannot be read (the check then lets the rerun through).
+   */
+  newer?(t: RerunTarget, cwd: string | undefined, env?: Record<string, string | undefined>): Maybe<string | undefined | { error: string }>;
 }
 
 export const RULE = '"a flaky test gets its cause fixed. Never rerun it to get green, and never lengthen a timeout on its own."';
@@ -243,7 +248,26 @@ export const ghRerunReader: RerunReader = {
   log(repo, job, cwd, env) {
     return readJobLog(repo, job, (args) => gh(args, cwd, env, 30_000, 256 * 1024 * 1024));
   },
+  async newer(t, cwd, env) {
+    const repo = t.repo ?? '{owner}/{repo}';
+    try {
+      const runId = t.run ?? (await gh(['api', `repos/${repo}/actions/jobs/${t.job}`, '--jq', '.run_id'], cwd, env)).trim();
+      const run = JSON.parse(await gh(['api', `repos/${repo}/actions/runs/${runId}`, '--jq', '{head_sha, head_branch, workflow_id}'], cwd, env)) as { head_sha: string; head_branch: string | null; workflow_id: number };
+      if (!run.head_branch) return undefined;
+      const out = await gh(['api', `repos/${repo}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(run.head_branch)}&per_page=10`, '--jq', '.workflow_runs[] | {id, head_sha}'], cwd, env);
+      const runs = out.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l) as { id: number; head_sha: string });
+      return newerRun(Number(runId), run.head_sha, runs);
+    } catch (e) {
+      return { error: why(e) };
+    }
+  },
 };
+
+/** w7298: the newest run after `run` at another head commit among `runs`, as "run <id> at <sha9>", or undefined. Exported for tests. */
+export function newerRun(run: number, head: string, runs: { id: number; head_sha: string }[]): string | undefined {
+  const n = runs.filter((r) => r.id > run && r.head_sha !== head).sort((a, b) => b.id - a.id)[0];
+  return n ? `run ${n.id} at ${n.head_sha.slice(0, 9)}` : undefined;
+}
 
 /**
  * w5271: a job's log through `gh api`. A newer gh (beast's, 2026-11-23) refuses a body with terminal escape sequences, as
@@ -348,6 +372,11 @@ export async function checkFlakyRerun(cmd: string, ctx: { cwd?: string; env?: Re
   for (const t of targets) {
     const what = t.job ? `job ${t.job}` : `run ${t.run}`;
     const where = t.repo ? ` in ${t.repo}` : '';
+    // w7298: a rerun of an older head's run re-enters the branch's concurrency group and cancels the newer run's jobs
+    // (ffu #1650: rerunning 47212471198 cancelled 47242988306). A read that fails lets the rerun through to the checks below.
+    const newer = read.newer ? await read.newer(t, ctx.cwd, ctx.env) : undefined;
+    if (typeof newer === 'string')
+      return `Refused (w7298): ${what}${where} is for an older head commit; ${newer} is newer on the same branch and workflow. Rerunning the old one re-enters the branch's concurrency group and cancels the newer run's jobs. Check the PR's head first (\`gh pr view <n> --json headRefOid\`) and rerun or wait on the newest run only.`;
     const jobs = await read.jobs(t, ctx.cwd, ctx.env);
     if (!Array.isArray(jobs))
       return `Refused (w3784): ${what}${where} could not be read (${jobs.error}), so this rerun cannot be checked against Ben's rule ${RULE} ${ROUTE} Read the jobs with \`gh api repos/<owner>/<repo>/actions/runs/<id>/jobs\` and \`gh run view <id> --log-failed\`.`;

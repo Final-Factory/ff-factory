@@ -1,0 +1,1 @@
+- A start or restart over ssh now tells a live supervisor by the time written in its state file, not the file's own time. Read during the supervisor's swap, the file's time came back as 1601, the supervisor was taken as stale, and the start went the Task Scheduler route (the w6784 ssh-restart test's Windows flake, w7797).

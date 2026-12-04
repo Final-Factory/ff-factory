@@ -70,6 +70,11 @@ anywhere the user could. Now `machine/playerFence.ts` wraps it on Linux and macO
   `/dev` stays writable for the GPU and `/dev/shm` (tmpfs, gone at reboot).
 - **macOS**: `sandbox-exec -p` with `(allow default) (deny file-write*)`, then the device nodes, the user's Darwin temp and
   cache folders (`getconf DARWIN_USER_TEMP_DIR`/`DARWIN_USER_CACHE_DIR`) and each writable folder.
+  It also has `(deny user-preference-write)` (`PREF_RULES`, w8111): Unity's PlayerPrefs are CFPreferences, written by
+  cfprefsd outside the player, so the file deny alone let a fenced player of w5605 on m3 change the person's
+  `~/Library/Preferences/com.Never-Games.finalfactory.plist` (2508 to 2509 bytes), and `CFFIXED_USER_HOME` did not move it
+  (no plist appeared in the run's home). With the file deny the rule refuses those writes; reads stay open (measured for
+  the worker fence on m5, w5659, "Preferences through cfprefsd" below).
 - **Fails closed**: the fence is probed once (a no-op inside it, `fenceProbe.ts`); if the wrapper is missing or the no-op
   fails, every leg is refused with the reason and no player starts. Windows players are unchanged (Low integrity comes
   from the folder labels, w5539). `launch.txt` in each leg's folder names the fence it ran under.
@@ -974,6 +979,11 @@ not caught by the guard; the read log (above) shows it. The PATH barrier (above)
 Before this, a fenced Mac worker read everything in the owner's home outside the root: measured on m5 (2026-11-25), a
 fenced worker's `env -u GH_TOKEN gh auth status` said "Logged in to github.com account bryding (keyring)".
 
+A live check of these paths from a fenced worker names the owner's home in full (`/Users/<owner>/.ssh`), never `~` or
+`$HOME`: a worker's `HOME` is its own `<root>/home/workers/<slot>`, so `~/.config/gh` there is the worker's own gh folder,
+which is open by design (measured on m3, w6347, 2026-12-03: `~/.config/gh` opened, `/Users/benryding/.config/gh` was
+refused with EPERM).
+
 - **What is closed** (machine/ownerSecrets.ts `ownerSecretPaths`, `ownerReadDenied`): the gh login's folder
   (`GH_CONFIG_DIR` or `~/.config/gh`), `~/.ssh`, every browser profile (Chrome, Edge, Brave, Chromium, Firefox, Opera,
   Arc, Vivaldi, Safari and `~/Library/Cookies`), and the login keychain (`~/Library/Keychains`; Linux
@@ -1237,6 +1247,40 @@ deletion up and an orchestrator had to find a machine with a working gh login (w
 Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `server/protectedBranches.ts`. Tests:
 `server/branchDelete.test.ts`.
 
+## rm -r over a folder holding a junction: refused on Windows (w6266 warned, w8067 refuses)
+
+On Windows, Git Bash's `rm -rf` on a folder that holds a junction deletes the folder the junction points at, then fails on
+the junction (w6252, w6264, measured). A junction made in a worker session stores its target as `\??\Global\X:\...`, which
+lstat calls a plain folder; a folder entry's `isSymbolicLink()` calls it a link. The worker prompt says to delete a folder
+with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`) is the backstop:
+- before a Bash command with `rm -r`, `rm -rf` or `rm --recursive` runs, it reads the folders it names (`$TMPDIR`, `$TMP`,
+  `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
+  substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
+  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Not read (the command
+  runs): a `bash -c` nested inside another one's double quotes (`\"`), and a `cd` in a subshell carries on past its `)`;
+- it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000
+  entries or 200 ms), reading each folder entry by entry so a huge flat folder stops at the budget too;
+- a link found: **refused**, naming `` cmd //c rd //s //q "<winpath>" `` and Remove-Item (config `junctionRmFence` "on",
+  unset). The path is quoted outside cmd's own string: w8074's review measured that `cmd //c "rd /s /q <path>"` reads a
+  path with a space as two folders and deleted the wrong one. A tree holding a real symlink (`lstatLink=true`), which
+  Git Bash's `rm` would only unlink, is refused too: rare (0 in the warn week), and `rd` deletes it just as well;
+- a walk that runs out of budget: the command runs, with a note to use `rd` if the folder may hold a junction (a measured
+  full walk of a 7,901-entry node_modules took 124 to 553 ms on LothDesktop, too slow to finish in the hook);
+- one line per command to daemon.log and the portal log (the `junctionRm` signal):
+  `junction rm (w8067, refused|warn): <session> hit target="…" link="…" lstatLink=<bool> unfinished target="…"`.
+
+The w6266 warn week (2026-11-27 to 12-04, LothDesktop and BEAST) logged 0 real hits, 0 likely false positives and 1
+unfinished walk (a node_modules).
+
+**The recovery switch, which needs nobody at the machine:** config `junctionRmFence`, an owner's key (`set_app_config` or
+the portal's settings).
+- `"on"` (unset) refuses.
+- `"warn"` only warns and lets the command run, as in w6266.
+
+The portal sends the mode in each worker's launch spec, so a change reaches a worker at its next turn. A daemon older than
+w8067 ignores the field and only warns. A scan that throws lets the command run, and the refusal names the `rd` command to
+run instead.
+
 ## Per-slot fence (w5616, stage 3 of w5544, macOS and Linux)
 
 Today the fence keeps a sandbox worker inside the worker root, but inside it the worker may write every folder workers
@@ -1259,14 +1303,30 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 
 **One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
 
-- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`; the
-  name `agent-work` itself is no slot
+- its sandbox: `sandboxes/<slot>`, or for a light agent folder (`agentN`, w5924) `sandboxes/agent-work/agentN`. A
+  name that is no sandbox id (`SLOT_WRITE_ID`, the portal's own rule: lower case, digits and `-`; so `..`, `a/b`, an
+  empty name or `SLOT1`) and the name `agent-work` itself are no slot and get an empty set, not one entry of it (review
+  w7708 of #1844). Upper case is refused, not folded, since on a Mac's case-insensitive disk it would name another
+  slot's folder
 - its editor's temp, `tmp/editor-<slot>`
 - its cache clones, `cache/slots/<slot>` (w5615)
 - its game data, `gamedata/sandboxes/<slot>`
 - each of its sessions' temp folders, `tmp/ffa-<id>`
 - its transcripts, under the transcript lock's rules
 - the devices and the named exceptions outside the root, as today
+- `nightly-history`, only while one of its sessions works a nightly-run request (`nightly`: the portal marks that
+  session exempt "nightly", the mark `runs/start` checks). The night keeps its history and the lab lock there. A
+  fetched lab fixture is added to `nightly-history/fixtures` by the daemon (`installFixture`), so no other slot writes
+  the folder (w5616)
+- its claims folder of the ffu build gate, `ffu-sandboxes/build-gate/claims/<slot>` (`buildGateClaimsDir`, w5616).
+  Since ffu #1572 the gate (`tools/ci-runners/build_gate.py` in Final-Factory/ffu) keeps a worker's claims there, by
+  `FF_SANDBOX_ID`, and opens `admit.lock` and `slot-N.lock` read-only when it may not write them: an flock needs no
+  write (measured on m5 under Seatbelt: a read-only fd took and contended the lock; Landlock has no right for locks).
+  The rest of `build-gate` is no slot's. Under enforce the lock files and each slot's claims folder must exist before a
+  fenced worker starts (Landlock rules hold existing paths; a missing lock file runs that step ungated):
+  `ensureBuildGateFiles` (machine/buildGate.ts) makes them as the daemon, never through a link, for the enforce stage
+  to call. A branch of ffu from before #1572 still writes `build-gate/claim-*` and opens the locks to write, so under
+  enforce its gate runs the step ungated and says so until the branch merges main
 
 On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
 
@@ -1303,7 +1363,7 @@ daemon started 13 more times after that and every start logged warn): 342 lines,
 | `claude/` `sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins` | 63 | every Claude Code session | as above |
 | `repo/config` | 14 | git in a worktree sandbox (biscuit's are worktrees of the clone: `git rev-parse --git-common-dir` is `<root>/repo`) | slot repos and `store_lock on` first; until then `repo` stays in the set |
 | `player-cache/` | 20 | player builds and their pins | the player slot pool's own route |
-| `test-history/`, `nightly-history/` | 19 | test and nightly runs | `test-history/`: done, each slot's own subfolder `test-history/<sandbox>` (below); `nightly-history/`: not yet |
+| `test-history/`, `nightly-history/` | 19 | test and nightly runs | `test-history/`: done, each slot's own subfolder `test-history/<sandbox>` (below); `nightly-history/`: the slot of a session the portal marks exempt "nightly" (it works a nightly-run request) gets it (`slotWriteSet` `nightly`), and the daemon adds a fetched lab fixture to `nightly-history/fixtures` itself (`installFixture`, w5616); another slot's ad hoc run keeps its own history (`FF_NIGHTLY_HISTORY`), as the game's scripts/nightly/README-sp.md asks already |
 | `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`); `unity-slots/jobs`: done, a detached run's job files are in its session's own temp folder (below) |
 
 The watch sees two levels, so a worktree's writes deeper in `repo` (objects, refs, `worktrees/<slot>`) are not
@@ -1320,7 +1380,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
-| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); the rest each its own route |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); `ffu-sandboxes/build-gate`: done, each slot's own `claims/<slot>` and read-only locks (ffu #1572, `buildGateClaimsDir`, above); the rest each its own route |
 
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
 is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
@@ -1366,6 +1426,11 @@ the first write. That closes only when the per-slot fence shuts the top folder (
 slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`, `.local`, `.unity-mcp`) stay watched.
 The skip is per top-level name, so a file, or a name that is no sandbox id, written at the top of `home/workers` is not
 logged either (unlike `test-history`); only the agent host writes there, outside every fence (review of #1815, P3-2).
+On Windows each home also holds `AppData\Local`, `AppData\Roaming` and `AppData\LocalLow` (w7805,
+`ensureWindowsProfileDirs`): without `AppData\Local`, .NET Framework's `GetFolderPath(LocalApplicationData)` answers "" and
+MSBuild 18's FileTracker fails a C++ build with MSB4018 GetOutOfDateItems. They are made with the home at each launch, and
+the daemon's start (an update restarts it) heals every existing home in `home/workers` (`healWorkerHomes`), one log line
+per home it changed.
 
 **Cargo home** (w5616). With `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone,
 `cache/slots/<sandbox>/cargo`, made from `cache/cargo` like the other slot caches (`machine/slotCaches.ts` `SLOT_CACHE_TOOLS`),
@@ -1696,6 +1761,9 @@ the worker root, the sandbox and the temp folder stay searchable.
   loud (the editor aborts or a step fails with EPERM), and the fix is one line here.
 - `sandbox-exec` is marked deprecated by Apple but ships in macOS 26.4 and is what Chromium, Bazel and Claude Code's own
   sandbox use.
+- **A fenced worker cannot test a profile with a nested `sandbox-exec`**: it is refused ("sandbox_apply: Operation not
+  permitted", measured on m5, w5616). Probe under the worker's own fence instead, against a path outside the root that
+  it may read (open read-only; never `$HOME`, which is the worker home inside the root, so an append makes a file there).
 - A person's own editor and the daemon are never fenced.
 - **Sandbox editors** the daemon starts on a Mac run under this profile, warn-only unless daemon.json says
   `"editorFence": true` (w5630; docs/worker-root.md 4.1, "macOS: sandbox editors start under the workers' Seatbelt

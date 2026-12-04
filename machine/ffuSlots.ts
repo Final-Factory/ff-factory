@@ -37,7 +37,7 @@
  * the daemon from the machine's, so a slot's target never rebuilds for a taker from another sandbox and a holder writes no
  * cargo home another slot builds with. `where` and `list` still run here (they write nothing). docs/ffu-sandboxes.md.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -53,6 +53,8 @@ import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
+import { type SlotCacheEnv, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
+import { shimNode } from '../server/agentNode.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
@@ -203,6 +205,11 @@ export interface FfuSlotDeps {
   readPinMode?: () => CheckoutPinMode;
   /** w7183: the pinned Rust's toolchain bin the daemon put first on the agent's PATH (FF_PINNED_RUST_BIN), or why it did not (FF_PINNED_RUST_WHY). */
   rust?: { bin?: string; why?: string; home?: string; before?: string };
+  /**
+   * w7864: the compile cache this agent's environment names (FF_SCCACHE, FF_COMPILE_CACHE_*, put there by the daemon;
+   * machine/compileCache.ts): `take` starts the slot's sccache server and adds its RUSTC_WRAPPER lines once it is up. The rest is for tests: another health probe, folder and program check, server start, platform.
+   */
+  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; start?: (exe: string, env: Record<string, string>) => boolean; stop?: (exe: string, port: number) => void; mkdir?: (dir: string) => void; platform?: NodeJS.Platform };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
   hooks?: string;
   /** Read cleanup-facts.json again (`take --wait` polls with it); absent: the facts stay as given. */
@@ -312,6 +319,36 @@ export const nativeSlotHooksBase = (root: string) => path.join(slotsBase(root), 
  * with RUSTUP_HOME unset, so rustup installs it in the worker's own home in the root (w7476). Not placed: it says
  * why, and the computer's Rust stays. Nothing is refused.
  */
+/** w7864: the lines that put slot `id`'s cargo builds through the compile cache (compileCacheLines), none without one in the environment. */
+export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh = false): string[] {
+  if (!d.cache) return [];
+  const c = d.cache;
+  return compileCacheLines({
+    slot: id,
+    checkout: slotCheckout(d.root, id),
+    ...(cargoHome ? { cargoHome } : {}),
+    platform: c.platform ?? process.platform,
+    env: c.env,
+    ...(c.probe ? { probe: c.probe } : {}),
+    ...(c.dirOk ? { dirOk: c.dirOk } : {}),
+    ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}),
+    ...(c.start ? { start: c.start } : {}),
+    ...(c.stop ? { stop: c.stop } : {}),
+    ...(c.mkdir ? { mkdir: c.mkdir } : {}),
+    tmp: path.join(slotDir(d.root, id), 'sccache-tmp'),
+    holder: d.session,
+    fresh,
+    say: d.say,
+  });
+}
+
+/** w7864: stops the compile cache servers of slots given back or freed (best effort; the next take stops one it finds anyway). */
+export function stopCacheServers(d: FfuSlotDeps, ids: readonly string[]): void {
+  if (!d.cache) return;
+  const c = d.cache;
+  for (const slot of ids) stopSlotServer({ slot, env: c.env, ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}), ...(c.stop ? { stop: c.stop } : {}) });
+}
+
 export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {
   const want = PINNED_RUST.toolchain;
   if (!rust?.bin) {
@@ -990,17 +1027,80 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
 }
 
 /**
+ * w7946: the node a slot's cargo runner starts, which is the node the worker's own ffu-slot shim runs (shimNode, w6672), never
+ * the writer's process.execPath. The daemon's slot report (refreshSlotCargoConfigs) runs on the daemon's own node, in
+ * `<root>\daemon\node-<version>`, which the read fence closes to Low workers: written there, every slot's `cargo test` failed
+ * with "Access is denied" (LothDesktop, 2026-12-03, w7618) until the next take wrote the worker's node back. On Windows that is
+ * `<root>\tools\node\node.exe` once it is in place, else undefined (no runner: the slot tests as before, unrecorded, rather
+ * than through a node its workers cannot start). Elsewhere the writer's node, the one the shims run there too.
+ */
+export function slotRunnerNode(root: string, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, execPath: string = process.execPath): string | undefined {
+  if (platform !== 'win32') return exists(execPath) ? execPath : undefined;
+  const node = shimNode(root, platform, exists, execPath);
+  // shimNode falls back to the writer's node before the agent node is in place; for a runner that fallback is the bug itself.
+  return node === path.win32.join(root, 'tools', 'node', 'node.exe') ? node : undefined;
+}
+
+/** w7946: the node a slot's `.cargo/config.toml` names for its runner, or undefined when it names none. */
+export function cargoConfigRunnerNode(text: string): string | undefined {
+  const m = /^runner\s*=\s*\[\s*("(?:[^"\\]|\\.)*")/m.exec(text);
+  return m ? (JSON.parse(m[1]!) as string) : undefined;
+}
+
+/**
+ * w7946: why a slot's runner would not start (its node is gone or unreadable to this process), else undefined. `ffu-slot take`
+ * runs it as the worker, so a config another process wrote with a node the worker cannot run is rewritten and said. On Windows
+ * a node under `<root>\daemon` counts too: a Low worker's existence check still answers true there (measured on LothDesktop,
+ * 2026-12-03), but starting it is "Access is denied".
+ */
+export function slotRunnerProblem(root: string, id: string, exists: (p: string) => boolean = fs.existsSync, platform: NodeJS.Platform = process.platform): string | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(slotDir(root, id), '.cargo', 'config.toml'), 'utf8');
+  } catch {
+    return undefined;
+  }
+  const node = cargoConfigRunnerNode(text);
+  if (node === undefined) return undefined;
+  if (!exists(node)) return `${id}'s cargo runner names ${node}, which this process cannot find or read`;
+  const closed = path.win32.join(root, 'daemon').toLowerCase() + '\\';
+  if (platform === 'win32' && path.win32.normalize(node).toLowerCase().startsWith(closed)) return `${id}'s cargo runner names ${node}, in the daemon's folder, which workers cannot run`;
+  return undefined;
+}
+
+/**
  * `slot<N>/.cargo/config.toml` naming the slot's target (w4258): cargo reads config from every folder above where it runs,
  * so a build in the checkout lands in the slot's target even without CARGO_TARGET_DIR (a new shell, a script that resets
  * its environment), never in a second `ffu/target` beside it. The environment variable still wins when it is set.
  */
-export function writeSlotCargoConfig(root: string, id: string): void {
+export function writeSlotCargoConfig(root: string, id: string, node: string | undefined = slotRunnerNode(root), runnerSource: string = path.join(import.meta.dirname, 'ffuTestRunner.ts'), nodeArgs: readonly string[] = process.execArgv.filter((a) => /strip-types|transform-types/.test(a))): void {
   const file = path.join(slotDir(root, id), '.cargo', 'config.toml');
+  // w7904: every binary cargo runs in the slot starts through FF Factory's runner (machine/ffuTestRunner.ts, its own copy
+  // beside this file, so an update never pulls it from under a running test), which records a worker's libtest results and
+  // times for the test history (docs/test-history.md) and passes everything else through untouched. The take and the
+  // daemon's slot report (refreshSlotCargoConfigs, every few minutes) rewrite it, so an update's new node path reaches a held
+  // slot within minutes. The node flags are this process's own (strip-types on a node older than 23.6), as the shim's.
+  // w7946: the node is the workers' (slotRunnerNode), never the writer's: the daemon's report writes it too.
+  const runner = path.join(path.dirname(file), 'ffu-test-runner.ts');
+  let runs = false;
+  try {
+    const src = fs.readFileSync(runnerSource, 'utf8');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(runner) || fs.readFileSync(runner, 'utf8') !== src) {
+      // this process's own temp name: a take and the daemon's report may write at once
+      fs.writeFileSync(`${runner}.${process.pid}.tmp`, src);
+      fs.renameSync(`${runner}.${process.pid}.tmp`, runner);
+    }
+    runs = node !== undefined && fs.existsSync(node);
+  } catch {
+    // best effort: without the runner the slot builds and tests as before, unrecorded
+  }
+  const runnerLines = runs ? `# w7904: FF Factory's test runner records libtest results for the test history; FF_FFU_TEST_RUNNER=off skips the record.\n[target.'cfg(all())']\nrunner = [${[fwd(node!), ...nodeArgs, fwd(runner)].map((a) => JSON.stringify(a)).join(', ')}]\n` : '';
   // w5499: incremental off, as ffu CI builds (ci.yml, CARGO_INCREMENTAL: 0). debug/incremental was the biggest and fastest
   // growing part of every slot target (BEAST slot2: 38 of 55 GB; a fresh workspace test build 14.2 GB with it, 9.1 GB
   // without) for an edit rebuild about 60 s faster (docs/ffu-sandboxes.md, "Incremental off"). CARGO_INCREMENTAL=1 in a
   // worker's shell turns it back on for a tight edit loop; the clean-up drops an idle incremental cache.
-  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n# w5499: incremental off, as ffu CI builds; CARGO_INCREMENTAL=1 turns it on for one shell.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\nincremental = false\n`;
+  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n# w5499: incremental off, as ffu CI builds; CARGO_INCREMENTAL=1 turns it on for one shell.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\nincremental = false\n${runnerLines}`;
   try {
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1008,6 +1108,11 @@ export function writeSlotCargoConfig(root: string, id: string): void {
   } catch {
     // best effort: CARGO_TARGET_DIR from envLines still points the build there
   }
+}
+
+/** w7904: every made slot's cargo config and runner on the workers' node (slotRunnerNode, w7946; an update moves the node); a no-op when unchanged. */
+export function refreshSlotCargoConfigs(root: string, st: FfuSlotState = readSlotState(root)): void {
+  for (const s of st.slots) if (fs.existsSync(slotDir(root, s.id))) writeSlotCargoConfig(root, s.id);
 }
 
 /** Put a slot's checkout on `branch` (or detached at origin/main), discarding what a stopped holder left only when it held no work. */
@@ -1024,7 +1129,12 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
   const repo = repoDir(d.root);
   const wt = slotCheckout(d.root, id);
   fs.mkdirSync(slotDir(d.root, id), { recursive: true });
+  // w7946: the take runs as the worker, so it sees a runner node the worker cannot start (gone, or in the daemon's closed folder).
+  const stale = slotRunnerProblem(d.root, id);
   writeSlotCargoConfig(d.root, id);
+  const still = slotRunnerProblem(d.root, id);
+  if (still) d.say(`ffu-slot: WARNING: ${still}; cargo test there fails until it is rewritten (w7946)\n`);
+  else if (stale) d.say(`ffu-slot: ${stale}; rewrote it ${slotRunnerNode(d.root) ? "to the workers' node" : "without a runner until the workers' node is in place"} (w7946)\n`);
   if (!fs.existsSync(path.join(wt, '.git'))) {
     fs.rmSync(wt, { recursive: true, force: true });
     must(d.git(['worktree', 'add', '--detach', '--quiet', wt, `origin/${base}`], repo), 'git worktree add');
@@ -1075,9 +1185,9 @@ const fwd = (p: string) => p.replace(/\\/g, '/');
  * The lines `eval "$(ffu-slot take)"` runs: the slot, its checkout and target, the machine's cargo home inside the root
  * (w5501: a fenced worker can fetch a new crate there, which it could not in the person's ~/.cargo), and a cd into the checkout.
  */
-export function envLines(root: string, id: string, cargoHome?: string, rust: string[] = []): string {
+export function envLines(root: string, id: string, cargoHome?: string, rust: string[] = [], cache: string[] = []): string {
   const wt = fwd(slotCheckout(root, id));
-  return [...rust, `export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'export CARGO_INCREMENTAL=0', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
+  return [...rust, ...cache, `export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'export CARGO_INCREMENTAL=0', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
 }
 
 export interface TakeOptions {
@@ -1545,7 +1655,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       const wait = opt('--wait');
       if (wait !== undefined && !(Number(wait) >= 0)) throw new Error(`not a number of minutes: ${wait}`);
       const id = wait ? takeSlotWaiting(d, { branch, base: opt('--base') }, Number(wait)) : takeSlot(d, { branch, base: opt('--base') });
-      d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say)));
+      d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say), cacheLines(d, id, cargoHomeFor(d, id), true)));
       d.say(`ffu-slot: ${id}: ${fwd(slotCheckout(d.root, id))} (target ${fwd(slotTarget(d.root, id))})\n`);
       return 0;
     }
@@ -1561,18 +1671,21 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
         d.say(`ffu-slot: you hold no slot: take one with eval "$(ffu-slot take --branch <your branch>)"\n`);
         return 1;
       }
-      d.write(envLines(d.root, mine.id, whereCargoHome(d, mine), pinnedRustLines(d.rust, slotCheckout(d.root, mine.id), d.say)));
+      d.write(envLines(d.root, mine.id, whereCargoHome(d, mine), pinnedRustLines(d.rust, slotCheckout(d.root, mine.id), d.say), cacheLines(d, mine.id, whereCargoHome(d, mine))));
       return 0;
     }
     if (cmd === 'release') {
       const which = { branch: opt('--branch'), slot: opt('--slot') };
       const ids = releaseSlot(d, which);
+      stopCacheServers(d, ids);
       // w6977: a plain release gives back every slot you hold; it says so when that was more than one.
       const all = !which.branch && !which.slot && ids.length > 1 ? ' (every slot you held; --slot <id> gives back one)' : '';
       d.say(ids.length ? `ffu-slot: released ${ids.join(', ')}${all}; ${ids.length > 1 ? 'their targets stay' : 'its target stays'} warm for the next worker\n` : 'ffu-slot: you hold no slot\n');
       return 0;
     }
     if (cmd === 'list' && opts.has('--json')) {
+      // w7904: the daemon's report runs on the daemon's node every few minutes, so it keeps each slot's cargo runner current.
+      if (!d.session) refreshSlotCargoConfigs(d.root);
       d.write(`${JSON.stringify(slotsReport(d))}\n`);
       return 0;
     }
@@ -1591,6 +1704,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     }
     if (cmd === 'sweep') {
       const ids = sweepSlots(d);
+      stopCacheServers(d, ids);
       d.say(ids.length ? `ffu-slot: freed ${ids.join(', ')}; their targets stay warm\n` : 'ffu-slot: no slot to free\n');
       return 0;
     }
@@ -1598,6 +1712,8 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     return 2;
   } catch (e) {
     d.say(`ffu-slot: ${(e as Error).message}\n`);
+    // w5616 (review w7766 2): the daemon's one-try take, refused only by a busy lock, tries again within the worker's wait.
+    if (e instanceof LockBusy && process.env[FFU_SLOT_LEASE_VAR] === 'run') return FFU_BROKER_LOCK_BUSY;
     return e instanceof NoFreeSlot ? 4 : 3;
   }
 }
@@ -1640,6 +1756,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     readPinMode: () => liveCheckoutPinMode(root, env),
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined, home: env.RUSTUP_HOME || undefined, before: env.FF_RUSTUP_HOME_BEFORE || undefined },
+    cache: { env: slotCacheEnv(env) },
     identity: rescueIdentity(env),
     readFacts,
     now: () => Date.now(),
@@ -1735,6 +1852,55 @@ export function runFfuSlotSweep(o: { root: string; factsFile: string; max: numbe
 export const FFU_BROKER_MAX_WAIT_MIN = 240;
 /** How long past its wait a worker waits for the daemon's answer to a take, release or sweep (a cold slot's fetch and checkout, a rescue's push). */
 export const FFU_BROKER_SLACK_MS = 45 * 60_000;
+
+/**
+ * Review w7796 2: the run's own limit (ms), which the daemon sets a minute past its own (FFU_RUN_LIMIT_MARGIN_MS), so the
+ * daemon's kill comes first and this one only when the daemon is gone. `detached` puts the run in a session of its own, so
+ * a Mac daemon restart (launchd ends the job's process group) leaves it running, and the daemon's timer died with the daemon.
+ */
+export const FFU_RUN_LIMIT_VAR = 'FF_FFU_SLOT_RUN_LIMIT_MS';
+export const FFU_RUN_LIMIT_MARGIN_MS = 60_000;
+
+/**
+ * The watchdog's script ($1 seconds, $2 the run's pid, which leads its group). `kill -KILL "-<pgid>"`, never with `--` or
+ * `-s`: Linux's /bin/sh is dash, whose kill answers "Illegal number" to `kill -KILL -- -<pgid>` and left the group running
+ * (PR #1883's Linux CI), and bash's kill refuses `-s KILL -<pgid>`. This form kills the group in dash, bash, zsh and
+ * macOS's sh; the lease test runs it under each shell present. Review w7801 1: the `sleep` is the shell's own child, so a
+ * TERM (a run that ends sends one) ends it too through the trap, and no `sleep` outlives its run for the whole limit. The
+ * kill fires only when the sleep ran its course (`wait` answers 0). Left: a TERM between the trap and `s=$!` (the shell's
+ * first microseconds, while a run takes milliseconds) leaves that one sleep to its limit, with nothing to kill after it.
+ */
+export const RUN_WATCHDOG_SCRIPT = `trap 'kill "$!" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
+
+/**
+ * Review w7796 2: under FFU_SLOT_LEASE_VAR "run" on a Mac or Linux, a watchdog in the run's own process group: past
+ * FFU_RUN_LIMIT_VAR it kills the whole group (the run, the git it started and itself). A timer in the run could not do it:
+ * ffuSlotMain is synchronous and holds the loop for the whole run. The run leads its group (runFfuSlotBrokered starts it
+ * detached), and the watchdog keeps the group's id from being reused while it waits; a run that ends sends its watchdog
+ * TERM, which ends the watchdog's sleep too (review w7801 1).
+ * Windows has no process group here (the run is not detached there): nothing is armed. Answers the watchdog's pid, or 0.
+ */
+export function armRunWatchdog(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): number {
+  const ms = Number(env[FFU_RUN_LIMIT_VAR]);
+  if (platform === 'win32' || env[FFU_SLOT_LEASE_VAR] !== 'run' || !(ms > 0)) return 0;
+  try {
+    // Not detached: the watchdog stays in the run's group, so the daemon's own kill of the group ends it too.
+    const w = spawn('/bin/sh', ['-c', RUN_WATCHDOG_SCRIPT, 'ffu-slot-watchdog', String(ms / 1000), String(process.pid)], { stdio: 'ignore' });
+    w.on('error', () => undefined);
+    w.unref();
+    process.on('exit', () => {
+      try {
+        // TERM, not KILL: the script's trap ends its own sleep (review w7801 1); a KILL left it orphaned for the limit.
+        w.kill('SIGTERM');
+      } catch {
+        // gone already
+      }
+    });
+    return w.pid ?? 0;
+  } catch {
+    return 0;
+  }
+}
 const BROKER_NAME = /^[A-Za-z0-9._/-]+$/;
 
 /**
@@ -1776,29 +1942,147 @@ export interface BrokeredAnswer {
 export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.exec(out)?.[1];
 
 /**
- * w5616: the daemon runs `argv` (brokeredSlotArgs) for `session`, as its own process like runFfuSlotSweep, with
- * FFU_SLOT_LEASE_VAR "run" so that run never asks the daemon again. Review w7747 A: `signal` (the caller hung up) and
- * `timeoutMs` (brokeredDeadlineMs, the time the worker waits for the answer) kill it, as a worker's own Ctrl-C killed its
- * ffu-slot before the lease: its place in line goes stale and the lock's dead-pid rule (w7548) frees the lock. Nothing of the daemon's own environment that would make it a Medium agent, a pinned Rust's lines or an rpc
- * client goes in. Never rejects.
+ * w5616: the daemon runs `argv` (brokeredSlotArgs, never with --wait: brokeredTake waits) for `session`, as its own process
+ * like runFfuSlotSweep, with FFU_SLOT_LEASE_VAR "run" so that run never asks the daemon again. Nothing of the daemon's own
+ * environment that would make it a Medium agent, a pinned Rust's lines, a compile cache's sccache or an rpc client goes in. Never rejects.
+ * Review w7766 1: past `timeoutMs` its whole tree is killed (`killTree`: a git it runs, whose own timer died with it, goes
+ * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
+ * not kill it (brokeredTake stops asking and gives back what it took).
  */
-export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; script?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<BrokeredAnswer> {
+export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
   const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
+  // Review w7796 2: the run's own limit (armRunWatchdog), a minute past the daemon's, for when the daemon is gone.
+  delete env[FFU_RUN_LIMIT_VAR];
+  const runLimit = o.runLimitMs ?? (o.timeoutMs ? o.timeoutMs + FFU_RUN_LIMIT_MARGIN_MS : 0);
+  if (runLimit > 0) env[FFU_RUN_LIMIT_VAR] = String(runLimit);
   for (const k of [MEDIUM_AGENT_VAR, RPC_ENV, TOKEN_ENV, 'FF_PINNED_RUST_BIN', 'FF_PINNED_RUST_WHY']) delete env[k];
+  // w7864: and none of the compile cache's (FF_SCCACHE, FF_SCCACHE_PORT, FF_SCCACHE_SLOT_PORTS, FF_COMPILE_CACHE_*, whatever daemon.json's
+  // env set): `take` would start an sccache server from them, and the daemon's own are not for a take it runs for an agent.
+  for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, ...o.argv];
   return new Promise((resolve) => {
-    execFileOffThread(process.execPath, args, { env, timeout: o.timeoutMs ?? 0, windowsHide: true, maxBuffer: 1024 * 1024, ...(o.signal ? { signal: o.signal } : {}) }, (err, stdout, stderr) => {
-      const code = !err ? 0 : typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : 3;
-      const ended = o.signal?.aborted
-        ? 'ffu-slot: stopped: the worker that asked hung up (w5616)'
-        : err?.killed
-          ? `ffu-slot: stopped after its ${Math.round((o.timeoutMs ?? 0) / 60_000)} min limit (w5616)`
-          : '';
+    let pid = 0;
+    let killed = false;
+    const limit = o.timeoutMs
+      ? setTimeout(() => {
+          killed = true;
+          if (pid) void (o.killTree ?? killProcessTree)(pid).catch(() => undefined);
+        }, o.timeoutMs)
+      : undefined;
+    // Its own process group on a Mac or Linux, so killProcessTree ends the git it runs with it (review w7766 1).
+    execFileOffThread(process.execPath, args, { env, windowsHide: true, maxBuffer: 1024 * 1024, ...(process.platform === 'win32' ? {} : { detached: true }), onPid: (p) => {
+      pid = p;
+      if (killed) void (o.killTree ?? killProcessTree)(p).catch(() => undefined);
+    } }, (err, stdout, stderr) => {
+      clearTimeout(limit);
+      // A run that ended 0 as its limit fired finished (review w7786 6): its slot is the worker's, not lost to a 3.
+      const stopped = killed && !!err;
+      const code = !err ? 0 : killed ? 3 : typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : 3;
+      const ended = stopped ? `ffu-slot: stopped after its ${Math.round((o.timeoutMs ?? 0) / 60_000)} min limit, with what it started (w5616)` : '';
       const say = [`${stderr ?? ''}`.trim(), ended].filter(Boolean).join('\n') || (err ? `ffu-slot: ${err.message}` : '');
       resolve({ code, ...(code === 0 && o.argv[0] === 'take' ? { slot: slotOfEnvLines(stdout ?? '') } : {}), say: say ? `${say}\n` : '' });
     });
   });
 }
+
+/**
+ * The process and everything it started, killed: `taskkill /T /F` on Windows; elsewhere its process group (runFfuSlotBrokered
+ * starts it detached, so it leads one, and the git it runs is in it), then the process itself. No process listing: hostWatch's
+ * killTree lists through the Unity reaper, which left a run's own child running on macOS, and a fenced worker may not run ps.
+ * Never throws.
+ */
+export async function killProcessTree(pid: number, platform: NodeJS.Platform = process.platform, exec: typeof execFileOffThread = execFileOffThread): Promise<void> {
+  if (platform === 'win32') {
+    // Off the daemon's loop, as every program this file starts (w6639).
+    const tk = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+    await new Promise<void>((ok) => {
+      try {
+        exec(tk, ['/PID', String(pid), '/T', '/F'], { timeout: 30_000, windowsHide: true }, () => ok());
+      } catch {
+        ok();
+      }
+    });
+    return;
+  }
+  for (const target of [-pid, pid]) {
+    try {
+      process.kill(target, 'SIGKILL');
+    } catch {
+      // not a group leader, or gone already
+    }
+  }
+}
+
+/** The one-try take's exit code when only a busy lock refused it (ffuSlotMain under FFU_SLOT_LEASE_VAR "run"); the worker sees 3. */
+export const FFU_BROKER_LOCK_BUSY = 5;
+
+/**
+ * w5616 (review w7766 1, 2): a `take --wait` the daemon runs for a worker. The waiting is here, not in one long run: each
+ * look is a one-try take (`once`, a short run marked as the daemon's only while it runs), every WAIT_POLL_MS, until a slot,
+ * a refusal that waiting cannot change, or the wait's end, as takeSlotWaiting looks. The place in line is the session's
+ * (slots.json waiters, seen at each look), so it is kept between runs. A caller that hangs up (`signal`) ends the waiting at
+ * once; a look already running finishes (never killed inside the lock), and a slot it took is given back (`release` of that
+ * slot alone, and only if the session did not hold it before the look: review w7786 1), so a dropped take holds nothing new.
+ */
+export async function brokeredTake(o: { argv: string[]; waitMin: number; signal?: AbortSignal; once: (argv: string[]) => Promise<BrokeredAnswer>; release: (slot: string) => Promise<BrokeredAnswer>; held?: () => string[]; sleep: (ms: number, signal?: AbortSignal) => Promise<void>; now: () => number; since?: () => string | undefined }): Promise<BrokeredAnswer> {
+  const until = o.now() + o.waitMin * 60_000;
+  const said: string[] = [];
+  // Review w7786 3: what a look says besides its refusal (a rescue notice, which tellRescues then marks told) is said, once.
+  const seen = new Set<string>();
+  const fresh = (lines: string[]) => lines.filter((l) => l.trim() && !seen.has(l) && seen.add(l)).map((l) => `${l}\n`).join('');
+  let toldWait = false;
+  let toldMove = false;
+  for (;;) {
+    // Review w7786 1: the slots the session held before this look; a take may answer one of them ("or keep the one held").
+    const before = o.held?.() ?? [];
+    const a = await o.once(o.argv);
+    const again = (a.code === 4 || a.code === FFU_BROKER_LOCK_BUSY) && o.waitMin > 0 && !o.signal?.aborted && o.now() + WAIT_POLL_MS <= until;
+    const lines = a.say.split('\n');
+    if (!again) {
+      const rest = fresh(lines);
+      if (a.code === 0 && a.slot && o.signal?.aborted) {
+        if (before.includes(a.slot)) return { code: 0, slot: a.slot, say: [...said, rest, `ffu-slot: the worker that asked hung up; ${a.slot} stays its own, as it held it before this take (w5616)\n`].join('') };
+        // Only the slot this look took: a plain release gives back every slot the session holds (review w7786 1).
+        const r = await o.release(a.slot);
+        // Review w7796 1: a release can be refused (a slot a sweep freed from this session comes back with its changes, and
+        // releaseSlot keeps uncommitted work): the slot then stays the worker's, answered 0 and seeded, as one held before.
+        if (r.code) return { code: 0, slot: a.slot, say: [...said, rest, `ffu-slot: the worker that asked hung up; ${a.slot} stays its own, as its release was refused (${r.say.trim().replace(/^ffu-slot: /, '')}) (w5616)\n`].join('') };
+        return { code: 3, say: [...said, rest, `ffu-slot: the worker that asked hung up; ${a.slot} is given back (w5616)\n`].join('') };
+      }
+      const hungUp = o.signal?.aborted && a.code ? 'ffu-slot: stopped waiting: the worker that asked hung up (w5616)\n' : '';
+      return { code: a.code === FFU_BROKER_LOCK_BUSY ? 3 : a.code, ...(a.slot ? { slot: a.slot } : {}), say: [...said, rest, hungUp].join('') };
+    }
+    // A refused look's last line is its refusal (ffuSlotMain's catch); the lines before it are notices.
+    const told = lines.filter((l) => l.trim());
+    const refusal = told.pop() ?? '';
+    if (!toldWait) {
+      toldWait = true;
+      said.push(`ffu-slot: no slot is free; waiting up to ${o.waitMin} min for one (${refusal.trim().replace(/^ffu-slot: /, '').replace(/\. Wait for one:.*$/s, '')})\n`);
+    }
+    said.push(fresh(told));
+    // w7581, as takeSlotWaiting says it: a long waiter can be moved to a computer with a free slot, between turns only.
+    const since = toldMove ? undefined : Date.parse(o.since?.() ?? '');
+    if (since && o.now() - since >= FFU_MOVE_AFTER_MS) {
+      toldMove = true;
+      said.push(`ffu-slot: you have waited ${Math.round((o.now() - since) / 60_000)} min in line here; FF Factory can move you to a computer with a free ffu slot, but only while you are between turns. Commit and push your branch, start this wait again in the background and end your turn (or end your turn with a wake_me check-in instead): your place in line here is kept meanwhile (w7581)\n`);
+    }
+    await o.sleep(WAIT_POLL_MS, o.signal);
+    if (o.signal?.aborted) return { code: a.code === FFU_BROKER_LOCK_BUSY ? 3 : a.code, say: [...said, 'ffu-slot: stopped waiting: the worker that asked hung up (w5616)\n'].join('') };
+  }
+}
+
+/** An abortable sleep for brokeredTake: a caller that hangs up ends it at once. */
+export const abortableSleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal?.addEventListener('abort', done, { once: true });
+  });
 
 /** Whether this run asks the daemon: a sandbox worker's take, release or sweep under the lease ("on"), never a Medium agent's. */
 export function brokerWanted(argv: string[], env: NodeJS.ProcessEnv, d: Pick<FfuSlotDeps, 'medium'>): boolean {
@@ -1847,12 +2131,13 @@ export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: Brok
       d.say('ffu-slot: the daemon took a slot but did not say which: run ffu-slot where\n');
       return 3;
     }
-    d.write(envLines(d.root, a.slot, cargoHomeFor(d, a.slot), pinnedRustLines(d.rust, slotCheckout(d.root, a.slot), d.say)));
+    d.write(envLines(d.root, a.slot, cargoHomeFor(d, a.slot), pinnedRustLines(d.rust, slotCheckout(d.root, a.slot), d.say), cacheLines(d, a.slot, cargoHomeFor(d, a.slot), true)));
   }
+  if (a.code === 0 && cmd === 'release') stopCacheServers(d, [...a.say.matchAll(/\bslot\d+\b/g)].map((m) => m[0]));
   return a.code;
 }
 
-/** How long a brokered call may take: its wait, then FFU_BROKER_SLACK_MS. The worker waits this long; the daemon's run is killed after it (review w7747 A, B). */
+/** How long a brokered call may take: its wait, then FFU_BROKER_SLACK_MS. The worker waits this long; one run of the daemon's is killed, tree and all, after FFU_BROKER_SLACK_MS (review w7747 A, w7766 1). */
 export const brokeredDeadlineMs = (waitMin?: number) => (waitMin ?? 0) * 60_000 + FFU_BROKER_SLACK_MS;
 
 /**
@@ -1875,13 +2160,20 @@ export interface FfuSlotRpcDeps {
   seed: (id: string) => Promise<string>;
   log: (line: string) => void;
   run?: typeof runFfuSlotBrokered;
+  /** Tests: brokeredTake's sleep, clock and the caller's first ask in line (default: slots.json's waiters). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  now?: () => number;
+  waiterSince?: (session: string) => string | undefined;
+  /** Tests: the slots a session holds (default: slots.json). */
+  heldSlots?: (session: string) => string[];
 }
 
 /**
  * w5616: the daemon's `ffu/slot` call (machine/daemon.ts ffuSlotHandlers registers it; review w7747 E: the tests call this
  * one). Registered whatever the setting, so a flip needs no restart: off answers 409 and the worker runs it itself; a token
- * with no sandbox 403; a body brokeredSlotArgs refuses 400. The run is for the token's session, stops when the caller hangs
- * up or past brokeredDeadlineMs, and a take's slot gets its own CARGO_HOME, seeded before the answer.
+ * with no sandbox 403; a body brokeredSlotArgs refuses 400. The runs are for the token's session; a take waits in
+ * brokeredTake (one short run per look, ending when the caller hangs up, a slot it took then given back), each run is killed
+ * with its tree past FFU_BROKER_SLACK_MS, and a take's slot gets its own CARGO_HOME, seeded before the answer.
  */
 export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
   return async (c, b, signal) => {
@@ -1895,9 +2187,26 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
     }
     const checkoutPin = o.checkoutPin();
     const owned = FFU_SLOT_RPC_OWNED.map((n) => path.join(slotsBase(o.root), n));
-    const timeoutMs = brokeredDeadlineMs(typeof b.wait === 'number' ? b.wait : undefined);
     const run = o.run ?? runFfuSlotBrokered;
-    const a = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv, checkoutPin, signal, timeoutMs }), owned);
+    // Review w7766 2: each run is marked as the daemon's while it runs, not the whole wait between runs.
+    const once = (args: string[]) => o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS }), owned);
+    const wait = argv.indexOf('--wait');
+    const a =
+      argv[0] === 'take'
+        ? await brokeredTake({
+            argv: wait < 0 ? argv : argv.filter((_, i) => i !== wait && i !== wait + 1),
+            waitMin: wait < 0 ? 0 : Number(argv[wait + 1]),
+            signal,
+            once,
+            release: (slot) => once(['release', '--slot', slot]),
+            held: () => (o.heldSlots ?? ((s) => heldSlots(readSlotState(o.root), s).map((x) => x.id)))(c.session),
+            sleep: o.sleep ?? abortableSleep,
+            now: o.now ?? Date.now,
+            since: () => (o.waiterSince ?? ((s) => readSlotState(o.root).waiters?.find((w) => w.session === s)?.since))(c.session),
+          })
+        : await once(argv);
+    // Review w7786 2: a busy lock's 5 is the daemon's to read, for every command; the worker sees 3 (5 means "outside the fences").
+    const code = a.code === FFU_BROKER_LOCK_BUSY ? 3 : a.code;
     // Seeded even when the caller left after the take: its `where` then exports this home.
     if (a.code === 0 && a.slot) {
       let line: string;
@@ -1908,8 +2217,8 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
       }
       if (line) o.log(`ffu slots: ${a.slot} for ${c.session} in ${c.sandbox}: ${line}`);
     }
-    o.log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${a.code}${a.slot ? `, ${a.slot}` : ''}${signal?.aborted ? ' (the caller hung up)' : ''}`);
-    return { code: a.code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
+    o.log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${code}${a.slot ? `, ${a.slot}` : ''}${signal?.aborted ? ' (the caller hung up)' : ''}`);
+    return { code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
   };
 }
 
@@ -1921,6 +2230,15 @@ export const rpcBrokerCall =
     return { code: typeof r.code === 'number' ? r.code : 3, ...(typeof r.slot === 'string' ? { slot: r.slot } : {}), say: typeof r.say === 'string' ? r.say : '' };
   };
 
+/**
+ * w7899 (review w7891's P2): what a failed `take` or `where` prints on stdout. `eval "$(ffu-slot take ...)" && cargo test`
+ * evaluated nothing and went on (eval of "" is true), so the build ran outside a slot; `false` stops the `&&` chain. Not for
+ * an agent outside the worker fences (exit 5): it is told to build in its own temp folder, and its fence never refuses that.
+ */
+export function failedSetupStdout(argv: string[], code: number): string {
+  return code !== 0 && code !== EXIT_MEDIUM_REFUSED && (argv[0] === 'take' || argv[0] === 'where') ? 'false\n' : '';
+}
+
 // Run when started directly (the ffu-slot shim).
 if (isMainModule(import.meta.filename)) {
   void (async () => {
@@ -1928,13 +2246,18 @@ if (isMainModule(import.meta.filename)) {
       // w6977: help and a refused flag answer before the deps, so they need no FF_WORKER_ROOT and read no state.
       const argv = process.argv.slice(2);
       const answered = slotArgsAnswer(argv, (s) => void process.stderr.write(s));
-      if (answered !== undefined) process.exit(answered);
+      if (answered !== undefined) process.stdout.write(failedSetupStdout(argv, answered), () => process.exit(answered));
+      if (answered !== undefined) return;
+      armRunWatchdog();
       const d = realFfuSlotDeps();
       const local = (dd: FfuSlotDeps = d) => ffuSlotMain(argv, dd);
-      process.exit(brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local());
+      const code = brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local();
+      const stop = failedSetupStdout(argv, code);
+      if (stop) process.stdout.write(stop, () => process.exit(code));
+      else process.exit(code);
     } catch (e) {
       process.stderr.write(`ffu-slot: ${(e as Error).message}\n`);
-      process.exit(2);
+      process.stdout.write(failedSetupStdout(process.argv.slice(2), 2), () => process.exit(2));
     }
   })();
 }

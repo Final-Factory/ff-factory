@@ -96,7 +96,7 @@ export function installLine(workerRoot: string | undefined, i: Install): string 
 
 /** A worker root: its root.json, or its daemon folder (w6879's review: a second instance whose root.json is missing for a
  * moment, mid-install, still has its daemon folder, so the main install never takes its ffu-runners by the main-install rule). */
-const isRoot = (dir: string) => {
+export const isRoot = (dir: string) => {
   try {
     return fs.existsSync(path.join(dir, 'root.json')) || fs.existsSync(path.join(dir, 'daemon'));
   } catch {

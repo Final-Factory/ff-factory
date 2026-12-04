@@ -1,13 +1,14 @@
-// w6266: the warn-only check for a Git Bash `rm -r` over a folder holding a junction (server/junctionRmWarn.ts). The parse
-// runs everywhere; the walk and the guard run on Windows with a junction made by `cmd /c mklink /J` inside the test's own
-// temp folder, its target there too. Nothing here runs rm: the guard only reads.
+// w6266 and w8067: the check for a Git Bash `rm -r` over a folder holding a junction (server/junctionRmWarn.ts): warned in
+// w6266, refused in w8067 with config junctionRmFence "on". The parse runs everywhere; the walk and the guard run on Windows
+// with a junction made by `cmd /c mklink /J` inside the test's own temp folder, its target there too. Nothing here runs rm:
+// the guard only reads.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmScan, junctionRmSignalLine, rmRecursiveTargets } from './junctionRmWarn.ts';
+import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmSignalLine, junctionRmUnfinishedNote, rmRecursiveTargets, shellString, walkBudget } from './junctionRmWarn.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import { sandboxGuard } from './guard.ts';
@@ -30,13 +31,48 @@ test('w6266: the folders an rm -r names, in Windows form', () => {
   assert.deepEqual(rmRecursiveTargets('cmd //c "rd /s /q V:\\ffw\\tmp\\x"; git rm -r docs; echo rm -rf x', ctx), []);
 });
 
+test('w8067: an rm -r inside bash -c or sh -c is read too, in the same folder', () => {
+  assert.deepEqual(rmRecursiveTargets('bash -c "rm -rf \\"$TMPDIR/a\\""', ctx), ['V:\\ffw\\tmp\\ffa-1\\a']);
+  assert.deepEqual(rmRecursiveTargets("sh -c 'cd \"$TMPDIR\" && rm -r b'", ctx), ['V:\\ffw\\tmp\\ffa-1\\b']);
+  assert.deepEqual(rmRecursiveTargets('cd "$TMPDIR" && /usr/bin/bash -lc "rm -fr c"', ctx), ['V:\\ffw\\tmp\\ffa-1\\c']);
+  assert.deepEqual(rmRecursiveTargets(`bash -c "bash -c 'rm -rf d'"`, ctx), ['V:\\ffw\\sandboxes\\sb1\\d']);
+  // A script run, or a -c string with no recursive rm: nothing.
+  assert.deepEqual(rmRecursiveTargets('bash "$TMPDIR/leg.sh" rm -rf x', ctx), []);
+  assert.deepEqual(rmRecursiveTargets('bash -c "rm -f a.log"', ctx), []);
+  assert.equal(shellString(`"a \\"b\\" \\$c"`), 'a "b" $c');
+  assert.equal(shellString(`'a "b" \\c'`), 'a "b" \\c');
+});
+
+test('w8074: an rm -r after a keyword, in brackets, behind a runner or in eval is read too', () => {
+  const sb = (x: string) => 'V:\\ffw\\sandboxes\\sb1\\' + x;
+  for (const [c, want] of [
+    ['if true; then rm -rf a; fi', [sb('a')]],
+    ['for x in 1; do rm -rf a; done', [sb('a')]],
+    ['! rm -rf a', [sb('a')]],
+    ['(rm -rf a)', [sb('a')]],
+    ['{ rm -rf a; }', [sb('a')]],
+    ['( cd sub && rm -rf a )', [sb('sub\\a')]],
+    ['timeout 10 rm -rf a', [sb('a')]],
+    ['nice -n 5 rm -rf a', [sb('a')]],
+    ['env -i rm -rf a', [sb('a')]],
+    ['sudo -u x rm -rf a', [sb('a')]],
+    ['eval "rm -rf a"', [sb('a')]],
+    ['timeout 10 rm -f a', []],
+  ] as [string, string[]][])
+    assert.deepEqual(rmRecursiveTargets(c, ctx), want, c);
+});
+
 test('w6266: the scan never throws and finds nothing where nothing is', () => {
   assert.deepEqual(junctionRmScan('rm -rf "$TMPDIR/does-not-exist-w6266"', ctx), { found: [], unfinished: [] });
   assert.deepEqual(junctionRmScan('git status', ctx), { found: [], unfinished: [] });
   assert.equal(junctionRmLogLine('s1', { found: [], unfinished: [] }), undefined);
   const line = junctionRmLogLine('s1', { found: [{ target: 'V:\\t', link: 'V:\\t\\j', lstatLink: false }], unfinished: ['V:\\u'] });
-  assert.match(line!, /^junction rm warn \(w6266, warn\): s1 hit target="V:\\\\t" link="V:\\\\t\\\\j" lstatLink=false unfinished target="V:\\\\u"$/);
-  assert.match(junctionRmMessage([{ target: 'V:\\t', link: 'V:\\t\\j', lstatLink: false }]), /the command still runs\).*cmd \/\/c "rd \/s \/q V:\\t"/);
+  assert.match(line!, /^junction rm \(w8067, warn\): s1 hit target="V:\\\\t" link="V:\\\\t\\\\j" lstatLink=false unfinished target="V:\\\\u"$/);
+  const f = [{ target: 'V:\\t', link: 'V:\\t\\j', lstatLink: false }];
+  assert.match(junctionRmLogLine('s1', { found: f, unfinished: [] }, true)!, /^junction rm \(w8067, refused\): s1 hit /);
+  assert.match(junctionRmMessage(f), /the command still runs\).*cmd \/\/c rd \/\/s \/\/q "V:\\t"/);
+  assert.match(junctionRmRefusal(f), /^Refused \(w8067\).*cmd \/\/c rd \/\/s \/\/q "V:\\t".*without this rm/);
+  assert.match(junctionRmUnfinishedNote(['V:\\u']), /the command still runs\).*too big to check.*rd \/\/s \/\/q "V:\\u"/);
 });
 
 /** `root/target/keep.txt`, and `root/tree/` with `sub/x.txt` and a junction `tree/sub/j` -> `target`. */
@@ -71,6 +107,26 @@ test('w6266: the walk finds a mklink /J junction by its folder entry, and stops 
   }
 });
 
+test('w8067: the budget is per command, and a flat folder is read entry by entry within it', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    const flat = path.join(t.root, 'flat');
+    fs.mkdirSync(flat);
+    for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(flat, `f${i}`), '');
+    // One flat folder of 200 files stops at the entry budget, not after reading all 200.
+    const b = walkBudget({ maxEntries: 50 });
+    assert.deepEqual(firstLink(flat, {}, b), { done: false });
+    assert.ok(b.entries <= 52, `read ${b.entries} entries`);
+    // Two targets share one budget: the flat folder spends it, so the tree after it is unfinished, not walked afresh.
+    const scan = junctionRmScan(`rm -rf "${flat}" "${t.tree}"`, { maxEntries: 150 });
+    assert.deepEqual(scan, { found: [], unfinished: [flat, t.tree] });
+    // The same tree first finds its junction within that budget.
+    assert.equal(junctionRmScan(`rm -rf "${t.tree}" "${flat}"`, { maxEntries: 150 }).found[0]?.link, t.junction);
+  } finally {
+    t.done();
+  }
+});
+
 const pre = (command: string, cwd: string) => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, tool_use_id: 'x', session_id: 's', transcript_path: '', cwd });
 type Out = { hookSpecificOutput?: { permissionDecision?: string; additionalContext?: string } };
 
@@ -82,13 +138,64 @@ test('w6266: the guard lets an rm -r over a junction run, warns the agent and lo
     const run = async (c: string) => (await g(pre(c, t.root) as never, 'x', { signal: new AbortController().signal })) as Out;
     const r = await run('rm -rf tree');
     assert.equal(r.hookSpecificOutput?.permissionDecision, undefined, 'warn-only: no decision, the command runs');
-    assert.match(r.hookSpecificOutput?.additionalContext ?? '', /holds a link.*rd \/s \/q/);
+    assert.match(r.hookSpecificOutput?.additionalContext ?? '', /holds a link.*rd \/\/s \/\/q "/);
     assert.equal(lines.length, 1);
-    assert.match(lines[0], /^junction rm warn \(w6266, warn\): sess-1 hit target=.*lstatLink=(true|false)$/);
+    assert.match(lines[0], /^junction rm \(w8067, warn\): sess-1 hit target=.*lstatLink=(true|false)$/);
     // rd, rm of files and an rm -r of a folder with no link: no warning, no line.
     for (const c of [`cmd //c "rd /s /q ${t.tree}"`, 'rm -f tree/sub/x.txt', 'rm -rf target']) assert.deepEqual(await run(c), {}, c);
     assert.equal(lines.length, 1);
     assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')));
+  } finally {
+    t.done();
+  }
+});
+
+test('w8067: with the fence on, the guard refuses an rm -r over a junction, names rd and logs it refused', { skip: !win && 'mklink /J is Windows only' }, async () => {
+  const t = junctionTree();
+  const lines: string[] = [];
+  try {
+    const g = sandboxGuard({ sandboxId: 'sb1', sandboxPath: t.root, protectedPaths: [], prBase: () => undefined, evidence: () => undefined, session: 'sess-1', junctionRmWarn: true, junctionRmEnforce: true, log: (l) => lines.push(l) });
+    const run = async (c: string) => (await g(pre(c, t.root) as never, 'x', { signal: new AbortController().signal })) as Out & { hookSpecificOutput?: { permissionDecisionReason?: string } };
+    for (const c of ['rm -rf tree', `bash -c "rm -rf '${t.tree}'"`]) {
+      const r = await run(c);
+      assert.equal(r.hookSpecificOutput?.permissionDecision, 'deny', c);
+      assert.match(r.hookSpecificOutput?.permissionDecisionReason ?? '', /^Refused \(w8067\).*rd \/\/s \/\/q "/, c);
+    }
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /^junction rm \(w8067, refused\): sess-1 hit target=/);
+    // rd, rm of files and an rm -r of a folder with no link still run, with nothing said.
+    for (const c of [`cmd //c "rd /s /q ${t.tree}"`, 'rm -f tree/sub/x.txt', 'rm -rf target']) assert.deepEqual(await run(c), {}, c);
+    assert.equal(lines.length, 2);
+    assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')));
+  } finally {
+    t.done();
+  }
+});
+
+/**
+ * Git for Windows' bash, where it is installed (not System32's WSL bash) and starts: under a worker's job it may not
+ * (0xC0000142, measured on LothDesktop), and then the test skips.
+ */
+const gitBash = [process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe'), process.env.EXEPATH && path.join(process.env.EXEPATH, 'bash.exe')].find(
+  (b) => b && win && fs.existsSync(b) && spawnSync(b, ['-c', 'echo ok'], { encoding: 'utf8', timeout: 20_000 }).stdout?.trim() === 'ok',
+);
+
+test('w8074: the rd command a refusal names, run in Git Bash, deletes only the folder with a space in its name and keeps the target', { skip: !gitBash && 'needs Git Bash that starts, on Windows' }, () => {
+  const t = junctionTree();
+  try {
+    const spaced = path.join(t.root, 'a b');
+    const sibling = path.join(t.root, 'a');
+    fs.mkdirSync(sibling);
+    fs.writeFileSync(path.join(sibling, 'keep.txt'), 'keep');
+    fs.mkdirSync(spaced);
+    execFileSync('cmd.exe', ['/c', 'mklink', '/J', path.join(spaced, 'j'), t.target], { stdio: 'ignore' });
+    const scan = junctionRmScan(`rm -rf "${spaced}"`, { cwd: t.root });
+    assert.equal(scan.found[0]?.target, spaced);
+    const rd = /`(cmd \/\/c rd [^`]+)`/.exec(junctionRmRefusal(scan.found))![1];
+    execFileSync(gitBash!, ['-c', rd], { stdio: 'ignore', cwd: t.root });
+    assert.ok(!fs.existsSync(spaced), 'the named folder is gone');
+    assert.ok(fs.existsSync(path.join(sibling, 'keep.txt')), 'the sibling without the space is kept');
+    assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), "the junction's target is kept");
   } finally {
     t.done();
   }
@@ -112,6 +219,8 @@ test('w6266: the warning line crosses as a junctionRm signal only when it is one
   assert.equal(junctionRmSignalLine({ line: `${line}${'x'.repeat(5000)}` })!.length, 4000);
   for (const bad of [undefined, null, 'x', { line: 7 }, { line: 'something else' }]) assert.equal(junctionRmSignalLine(bad), undefined);
   // w6815: the remote branch delete audit line goes the same way (it was dropped here before, so it reached no log).
+  // w8067: both outcomes of the enforce step's line cross too.
+  for (const o of ['refused', 'warn']) assert.ok(junctionRmSignalLine({ line: `junction rm (w8067, ${o}): s1 hit target="V:\\t"` }));
   const audit = 'w6815 remote branch delete allowed: session=s1 sandbox=sb1 route=git-push repo=o/r branch=w1-a sha=' + 'a'.repeat(40);
   assert.equal(junctionRmSignalLine({ line: audit }), audit);
 });
@@ -154,9 +263,14 @@ test('w6266: the options a worker runs with send the guard\'s line to the sink t
     const o = buildOptions(spec, {}, process.env, undefined, (l) => lines.push(l));
     const hook = o.hooks!.PreToolUse![0].hooks[0];
     const r = (await hook(pre('rm -rf tree', t.root) as never, 'x', { signal: new AbortController().signal })) as Out;
-    assert.match(r.hookSpecificOutput?.additionalContext ?? '', /rd \/s \/q/);
+    assert.match(r.hookSpecificOutput?.additionalContext ?? '', /rd \/\/s \/\/q "/);
     assert.equal(lines.length, 1);
-    assert.match(lines[0], /^junction rm warn \(w6266, warn\): .* hit target=/);
+    assert.match(lines[0], /^junction rm \(w8067, warn\): .* hit target=/);
+    // w8067: the portal's junctionRmFence "on" in the spec's guard refuses it; "warn" (above, and an older portal) warns.
+    const on = buildOptions({ ...spec, guard: { ...spec.guard, junctionRmFence: 'on' } } as LaunchSpec, {}, process.env, undefined, (l) => lines.push(l));
+    const r2 = (await on.hooks!.PreToolUse![0].hooks[0](pre('rm -rf tree', t.root) as never, 'x', { signal: new AbortController().signal })) as Out;
+    assert.equal(r2.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(lines[1], /^junction rm \(w8067, refused\): /);
   } finally {
     t.done();
   }

@@ -50,6 +50,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
 | Path (under `app_dir`) | For | Created by | Scope | Secret | Code |
 |---|---|---|---|---|---|
 | `app/`, `app.new/`, `app.old/` | the daemon's code (a `git archive` of the portal) and the swap on redeploy | deploy | M | no | `server/machineDeploy.ts:334`, `machineDeployWin.ts` (deploy step 3, docs/machines.md) |
+| `app.old-<stamp>/`, `app.failed/`, `app.broken*/` | retired code: Windows' swap sets `app.old` aside as `app.old-<stamp>` when a file in it is still open; `app.failed` is a rolled-back update's code. The installer's ownership step never walks them, and each update prunes `app.old-*` and `app.broken*` past the newest 2 (w8045) | deploy | M | no | `scripts/worker/worker.ts` (`RETIRED_APP`, `pruneRetiredApps`) |
 | `daemon.json` | portal URL, machine id, **machine token**, repo path, folder options, pool settings | deploy; the daemon patches it on relocate | M | **yes** (token) | `machine/daemon.ts:113` (written 0600), `:1229`; `server/machineDeploy.ts:416` |
 | `run-daemon.ps1`, `daemon-task.xml` | Windows supervisor; task XML when registration needs an admin | deploy | M | no | `server/machineDeployWin.ts:436,470,476` |
 | `logs/` (`daemon.log`, `daemon.err.log`, `supervisor.log`, their `.<UTC stamp>[.gz]` archives) | daemon output: 14 days, at least 20 archives, at most 200 MB (docs/machines.md "The daemon's logs") | daemon, supervisor | M | redacted | `machine/logRetention.ts`, `server/machineDeployWin.ts` `supervisorScript` |
@@ -183,6 +184,8 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   cache-medium/<tool>/           Medium agents' pip, npm, upm, asset-store, nuget, dotnet, ms-playwright (and xdg) caches with "mediumAgentCaches": "on" (w5870)
   cache/uv-tools/                sandbox agents' and editors' UV_TOOL_DIR (uvx's temp files, w5693, w5745)
   cache/uv-bin/                  sandbox agents' and editors' UV_TOOL_BIN_DIR (`uv tool install`'s commands, w5745)
+  cache/sccache/                 the ffu builds' compile cache, disk level (w7864): written by the CI runners alone, read by the slots' sccache; locked only with sharedLock on (off by default)
+  cache/sccache-ports/           the compile cache's server-port registry (ports.json and its lock, w7864): the daemons' alone; locked only with sharedLock on (off by default); only in the outermost root of the machine's nested instances
   steam/                         steamcmd, its config and cached login, FFBox's release scripts: the daemon's alone (w5551, steam-upload.md)
   tools-medium/final-factory-agents/  FF Factory's own checkout of final-factory-agents, taken forward by the agent tools
                                  publish (w1476), which runs registerAgents.sh from a fresh clone beside it (w5573): read-only
@@ -314,7 +317,7 @@ the daemon's `process.env`). The editors the daemon starts inherit it too. So th
 | `FFDISCORD_HOME` | `secrets/ffdiscord` | the Max bot config, where scripts honour it | measured: `nightly.sh:43`; whether the `ffdiscord` CLI itself does is unverified |
 | `FF_MAX_EVENTS`, `FF_UNITY_SLOTS` | `daemon/…` | already set by the daemon from `app_dir`. The Unity slots mailbox stays at its standard place in the home folder (not under the root), where scripts outside the daemon (the nightly harness, a build by hand) find it with no config (w469) | measured: `machine/daemon.ts:713,882`; `machine/unitySlots.ts` `slotsDir` |
 | `CFFIXED_USER_HOME` (Mac only, for players) | `home/` | a Mac player's `persistentDataPath` | measured: in use by `lab.py:28-34` |
-| `FF_PLAYER_HOME` | `gamedata-home/` | a worker player's own home for Unity's PlayerPrefs: the game's `player_slots.player_home_env` and the timed runs (`machine/gameData.ts` `playerHomeEnv`) turn it into the player's `XDG_CONFIG_HOME=<it>/config` (Linux) or `CFFIXED_USER_HOME=<it>` (macOS), never the worker's own; nothing on Windows | **in use** (w5344): `rootEnv` |
+| `FF_PLAYER_HOME` | `gamedata-home/` | a worker player's own home for Unity's PlayerPrefs: the game's `player_slots.player_home_env` and the timed runs (`machine/gameData.ts` `playerHomeEnv`) turn it into the player's `XDG_CONFIG_HOME=<it>/config` (Linux) or `CFFIXED_USER_HOME=<it>` (macOS), never the worker's own; on Windows the daemon's own players (players broker, timed runs) get `TEMP` and `TMP` = `<it>/temp` (w7894: a Low player cannot write the user's `AppData\Local\Temp`; `gameData.ts` `playerTempEnv`) | **in use** (w5344): `rootEnv` |
 
 **Not `HOME` or `USERPROFILE`.** Overriding the profile variables for every worker is tempting and wrong. On Windows,
 Unity, the game and the licence find AppData through the profile's known folders. Win32-OpenSSH resolves `~` from
@@ -987,16 +990,20 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     there (w5951's review, N2: the warn-only stage never leaves a machine without node) (measured on BEAST: a Low
     writer on npm's `index.js` gave `busy` and kept running, and the run after it exited swapped the node). A node.exe that runs does not block the rename (measured). Each run stages in
     `daemon\agent-node\node-<version>-<ms>.part` and sweeps the ones an earlier run left once they are an hour old (a younger one
-    may be another rollout's, still unpacking). **Every rollout swaps the node, even one that passes every check**
-    (w5964's review, B1): a Low process can hide a write handle from the holder read by moving it to a new handle value
+    may be another rollout's, still unpacking). **A node that passes every check is kept, not swapped** (w7898,
+    lothsahn: "Skip the node swap when the installed node already verifies"): the swap on every rollout that w5964's
+    review (B1) asked for met npm and npx bash processes of the agents (Low) holding the folder on nearly every
+    rollout (w5952: 15 on LothDesktop and 8 on BEAST, none a writer), so a node is swapped only when a check below
+    fails or the pin changed (its record no longer names the pinned version and hashes). The cost lothsahn accepted:
+    a Low process can hide a write handle from the holder read by moving it to a new handle value
     in a loop while the read copies them one at a time (measured from a Low sandbox: about 10 million moves in 150 s, the
-    writer named in 0 of 12 reads, then `PLANTED` written into the file), and can pass it between two Low processes. The
-    fresh copy is Medium from birth and a handle to the old one stays on the old files (`tools\node.old-<ms>`), so the
-    checks no longer decide whether to swap, only what the line says and which writers it names. The swap unpacks the zip
+    writer named in 0 of 12 reads, then `PLANTED` written into the file), and can pass it between two Low processes. Such a
+    hidden write handle stays on a node that verifies until a check fails or the pin changes; when a swap does run, the
+    fresh copy is Medium from birth and a handle to the old one stays on the old files (`tools\node.old-<ms>`). The swap unpacks the zip
     kept in `daemon\agent-node\<zip>` when its SHA-256 is the pinned one (hashed in memory and those same bytes unpacked),
     else downloads it and keeps it (`pinnedZip`), so a rollout needs no network once a machine has it. A Low process that
-    puts an empty access list on itself is never listed as Low by the read (w5964's review, N1): the swap does not rest on
-    the read. What the swap costs (w5986, measured on LothDesktop in test folders): `tools\node` is missing between its
+    puts an empty access list on itself is never listed as Low by the read (w5964's review, N1), so with the skip the
+    read before trust is a best effort, not a guarantee. What the swap costs (w5986, measured on LothDesktop in test folders): `tools\node` is missing between its
     two renames for 151 µs at the median and 607 µs at most (127 swaps), and 249 node starts while 4 processes started
     node in a loop all ran; a start that lands in that gap gets ENOENT by full path, or by `PATH` the next node on it (here
     `C:\Program Files\nodejs`, which Low cannot write). A node still starting holds node.exe open and refuses the
@@ -1007,7 +1014,8 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     handle was refused with 0xC0000022). The label read (`icacls /T`, 5.6 s on LothDesktop's 2459 entries) stays: it
     is the only check that sees a label any Low process could use, and the holder read now runs after it even when it
     fails, so the writers of such a node are named for w5952's stage. The rollout log says
-    `Agent node: node reinstalled (verified: ...; swapped anyway, ...): ...` for a node that passed every check,
+    `Agent node: node verified, not swapped: <version> at ...; Low agents run it.` for a node that passed every check
+    (nothing renamed, unpacked or read for holders after the check, so no holder WARNING),
     `Agent node: node reinstalled (<why>): ...` for one that did not, or
     `WARNING: Agent node: node not reinstalled (<why>): ...; the node there stays` when the download, unpack, label or
     swap failed: the machine is never left without node (if even moving the old folder back fails, the line says
@@ -1323,6 +1331,33 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   the first one on PATH and resolves the server again. On BEAST that was Python 3.10, which needs packages (tomli)
   the daemon's own warm never fetched, and Low agents still had no bridge (`CONNECTION_CLOSED`). The daemon now fills
   the cache once more under the Low APPDATA when the fence comes on ("its package is in ... for Low agents"; w5402).
+- **A server without `--offline` is warmed too, and a skip is logged** (w8006). m3 reads its Unity MCP server from
+  `~/.claude.json` as `uvx --from mcpforunityserver==10.0.0 mcp-for-unity`, with no `--offline`; the daemon warmed only
+  `--offline` servers and said nothing, so m3's `cache-medium/uv` never existed. Any `uvx --from <pkg>` server is warmed now,
+  and a server that cannot be warmed logs `unity mcp: not warming the uv cache ...` once per cache at start.
+- **The warm's guard** (w8023, from w8009's review of #1911 and w8033's of #1917). The warm runs at the daemon's level,
+  and its `--from` may come from `<root>/claude/.claude.json`, which workers can write: a source package's build code would
+  run as the daemon, and with no usable Python uv would download one outside the named cache (for Low agents, under the
+  root's APPDATA). Enforced since the second step (daemon.json `uvWarmGuard`, unset or `"enforce"`): the package must be
+  `mcpforunityserver` pinned to one version with no `+local` label (`uvWarmRequirement`), or the warm logs
+  `unity mcp: did not warm the uv cache ...: <why> (w8023)` and runs nothing. The cache is filled with the uv beside the
+  uvx, `uv pip install --no-build --no-python-downloads --default-index https://pypi.org/simple --python <py> --target
+  <daemon>/uv-warm/t-*` (`enforcedUvFill`), offline first: uvx would run the env's `python` from inside the cache it fills
+  (`archive-v0/<id>`), which Medium agents can write (w8033 finding 4, measured), and `uv pip install --target` does not
+  run it; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). It is not free
+  of the cache, though: uv probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, and a worker
+  who can write the cache (`cache-medium/uv` for Medium agents) can race its own code into it while the daemon warms
+  (w8085 finding 1, measured in a scratch cache; the old uvx warm had the same race). Its
+  Python is the agents' UV_PYTHON pin, else `uv python find --system --no-project` (uvx's own pick, measured), never one
+  inside the cache or in a folder workers can write; the Low warm with no pin also takes no uv-managed Python (`UV_NO_MANAGED_PYTHON`), since those sit
+  under the root's APPDATA. It drops the daemon's `UV_*` variables but TLS and timeouts (`enforcedUvEnv`: indexes,
+  find-links, a Python request), and every warm sets `UV_NO_CONFIG=1`. The way back is daemon.json `"uvWarmGuard": "warn"`
+  and a daemon restart (ops_worker `machine_update` has no setting for it: edit daemon.json by hand, and `machine.json`
+  too where the machine config is enforced, since `uvWarmGuard` is a feature key it resets; w8085 finding 2): the old uvx warm, each run first with `--no-build --no-python-downloads`, its Python with `-I -S`
+  (which stops a package's `.pth` and site code, not a planted interpreter), logging
+  `unity mcp: uv warm guard (warn only, w8023) would refuse the warm ...` and warming as before. The guard governs only
+  the Unity MCP cache warm: a refused warm leaves agents without a bridge until they fill the cache themselves, and
+  touches no daemon update, login or other agent work.
 - **uv's Python and the missing Low folders** (w5403 on LothLaptop, fixed by w6947). With no managed Python under the Low APPDATA, uv fell back to the Microsoft Store `python.exe` alias, which fails under the moved home of the scoped Unity MCP server (`Broken Python trampoline`, exit 2): no bridge. The server now gets `UV_PYTHON` set to the daemon's pinned Python. And `lowTargets` labelled only the `WORKER_CHILDREN` that already existed, so on LothLaptop `gamedata` and `player-cache` were missing and a Low worker could not create them under the Medium root (the player's data folder and `build_player.sh`'s cache were refused); the daemon now creates them and labels them Low.
 - **`AppData\LocalLow` is writable at Low by Windows' design**, so the fence does not stop a player writing there. The
   game's own data goes to `FF_GAME_DATA_DIR` (w5297), but Unity's native writes are not checked.
@@ -1525,6 +1560,38 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   LothDesktop the start's first tick ran before them and slot1's uv, npm, upm and dotnet copies failed with "no Low node
   copy". The `With "on" it would stay off` list names each sandbox's missing caches too (`sandbox slot1 lacks 4 of its 7
   cache clones (...)`), so "on" holds off until every cache of every sandbox is cloned.
+- **Upkeep: the caches stay bounded** (w8088, lothsahn: "keep usage reasonable on all OSes"). Before w8088 nothing removed
+  a clone: on 2026-12-04 LothDesktop's `cache/slots` held 55 folders, 298 GB by file sizes in 5.9M files, 29 of them (135
+  GB) for light agent folders long gone. The 10-minute tick now also does the following, on every OS (`SlotCaches.tick`):
+  - *Gone sandboxes* (`pruneGone`): a folder under `cache/slots` goes when all of these hold:
+    - the pool no longer lists its name, in a list read just before (names compared without case);
+    - no sandbox of that id is on disk (its light folder, its pool record's path, or `<sandbox root>/<id>`; review w8126:
+      `light.list()` answers `[]` when it cannot read, and a damaged `sandboxes.json` lists nothing);
+    - nothing in it two levels down changed for 24 h (`GONE_MS`).
+
+    Right after those checks it is renamed to `.ff-gone-<id>-<t>`, so a sandbox of that id made later never gets it. Its
+    new entries are then merged back into the seeds from there, and it is removed. Nothing goes when the pool's answer is
+    empty or failed, when a folder is a link or junction, or when `cache/slots` is one. A tick spends at most 5 minutes on
+    this and stops as soon as a new light folder's clone waits for it. A failed remove is tried again in an hour. This also runs with `sharedLock` off, where it is all the tick does, so a machine that used warn or on is still
+    cleaned up.
+  - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
+    (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
+    - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or
+      build), the daemon runs `uv --no-config cache prune` on it, one slot at a time and in the background.
+    - uv waits while another uv process uses that cache. It removes entries that no wheel pointer names, and its cached
+      environments (uvx, `uv run --with`, scripts).
+    - The next run rebuilds those environments from the kept wheels, with no download. A project's own `.venv` is not in
+      the cache and stays.
+    - Measured on agent18's clone: 98,766 files (3.1 GiB) of 4.0 GB went in 24 s.
+    - A failed prune is tried again in an hour.
+  - *The seeds* (`boundSeeds`, daily): pip, npm, nuget and upm (`bound: "entries"`) stay under 5 GB each
+    (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by the time they reached the seed, down to 80%
+    of the cap. An entry younger than 30 days never goes, and a missing entry is only downloaded again. Playwright's browsers
+    (`"warn"`) are only reported over the cap, because a missing browser needs `playwright install` rather than a download.
+    uv's seed has its own daily `uv cache prune` (`UvCachePruner`). cargo's seed never grows (w5616). Measured on
+    2026-12-04: uv 2.4 GB, ms-playwright 0.9, npm 0.8, cargo 0.8, upm 0.05.
+  - A live slot's other clones are bounded by the daily refresh above, which replaces them with the seed's when the
+    sandbox is idle.
 - **Every copy runs with a worker's rights, never the daemon's** (machine/workerCopy.ts, review w6212 B1): a worker can
   plant a link or junction in its build or its cache clone, and `cp -R`, `cp -a` and Copy-Item would follow or keep it with
   the daemon's reads (Copy-Item follows a junction: measured on BEAST by the reviewer). So the copy runs inside the workers'
@@ -1615,7 +1682,8 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
 - **What `warn` watches**: the seeds, `players`, `seed` and `tools` (`sharedLockedFolders`), each folder and its first level
   (not recursive), one daemon log line per entry an hour: `shared lock (warn): <path> changed and the daemon did not write it`.
 - **What `on` adds** (the enforce PR, w5615): the seeds `cache/uv`, `pip`, `npm`, `nuget/packages`, `upm`, `dotnet`,
-  `ms-playwright`, then `players`, `seed` and `tools/node`, `low` and `unity-low` become read-only to sandbox workers
+  `ms-playwright`, then `players`, `seed` and `tools/node`, `low` and `unity-low` (and, w7864, `cache/sccache`, the compile
+  cache's disk level, which is no seed: only the CI runners write it, `cache/sccache-ports`, the port registry the daemons write, and `tools/sccache-0.20.1`) become read-only to sandbox workers
   (machine/sharedLockPaths.ts `sharedLockRel`, one list for the three fences). `on` with a sandbox that lacks a clone holds
   to `warn` for that daemon run and logs why (`sharedLockBlockers`); every check below reads the effective mode.
   - **Windows** (machine/lowIntegrity.ts `lowTargets`, `sharedLockLabels`): each locked folder gets a Medium No-Write-Up

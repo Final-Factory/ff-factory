@@ -12,6 +12,7 @@
 
 import path from 'node:path';
 import { FEATURE_KEYS, flagValue, type Drift } from './machineBaseline.ts';
+import { PORTAL_HEAL } from './machineStandard.ts';
 import type { Machine } from './types.ts';
 
 export const MACHINE_CONFIG_VERSION = 1;
@@ -34,7 +35,7 @@ export function machineConfigPath(platform: NodeJS.Platform, env: NodeJS.Process
 
 /**
  * The daemon.json keys outside FEATURE_KEYS that are a choice made for one machine, so the config holds them too:
- * timing, the sweeps, the portal host's guard, a GPU machine's voice, a machine's own CI runner folders, and what the
+ * timing, the sweeps, the portal host's guard, a GPU machine's voice, a machine's own CI runner folders, the compile cache's server and size (w7864), and what the
  * installer takes as options or a person set by hand (the daemon's extra environment, the Unity editor folder and
  * executable, the Unity MCP server, the Unity slots mailbox; w6950 review F4). Sizing (`sandboxes`) is the config's
  * portal section (PORTAL_SIZING_KEYS), which daemon.json's copy must match.
@@ -46,11 +47,14 @@ export const DAEMON_CHOICE_KEYS = [
   'hostGuard',
   'voice',
   'ownRunners',
+  'compileCache',
   'env',
   'unityEditorRoot',
   'unityPath',
   'unityMcpServer',
   'unitySlotsDir',
+  // w7745 (w7780 review F1): the switches an explicit flag holds below the machine standard, kept by the file too.
+  'machineStandardKeep',
 ] as const;
 
 /**
@@ -402,7 +406,8 @@ const secretHeld = (v: unknown) => !!secretKeyIn(v);
  * only, and the fence keys, which the file never moves (FENCE_DAEMON_KEYS). No file yet: the update seeds it from today's values, so nothing changes. A file it cannot trust (the fence off, not
  * read, refused, another machine's, an owner that is not the daemon's account or an administrator) is held: nothing is
  * changed from it and the update goes on, so a bad file never stops an update (the recovery: docs/machine-config.md).
- * `turnedOn` (w7003): the update that turns enforce on keeps daemon.json and has the file take it, as a seed does.
+ * `turnedOn` (w7003): the update that turns enforce on keeps daemon.json and has the file take it, as a seed does; its
+ * portal section starts empty, so the portal's values of today fill it (w7745).
  */
 export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: string; platform: NodeJS.Platform; read: MachineConfigRead; ownerProblem?: string; writersProblem?: string; turnedOn?: boolean }): MachineConfigConverge {
   const mode = machineConfigMode(o.daemon.machineConfig);
@@ -422,7 +427,10 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
   const shown = (v: unknown) => (v === undefined ? 'unset' : secretHeld(v) ? 'a value with a secret-looking key, not shown' : short(flagValue(v)));
   if (o.turnedOn) {
     const adopted = CONFIG_DAEMON_KEYS.filter((k) => !secretHeld(o.daemon[k]) && flagValue(p.config.daemon[k]) !== flagValue(o.daemon[k])).map((k) => `${k}: the file ${shown(p.config.daemon[k])} -> ${shown(o.daemon[k])}`);
-    return { mode, daemon: o.daemon, changed: [], adopted, base: p.config };
+    // w7745 (lothsahn: "LothDesktop first after its stale file is refreshed"): the file's portal section is dropped too, so
+    // the portal's values of today fill it (portalConfigSync's toFile: a key the file leaves out takes the portal's), as a
+    // seed's empty portal section does, and a file written long ago never brings back an old disk guard.
+    return { mode, daemon: o.daemon, changed: [], adopted, base: { ...p.config, portal: {} } };
   }
   const next = { ...o.daemon };
   const changed: string[] = [];
@@ -892,7 +900,12 @@ export function portalConfigSync(file: Record<string, unknown>, portal: Record<s
     // No agreement on the key yet is the file's: it is the system of record.
     // A key the portal wrote and the daemon is not done with yet (`pending`): the file may still show an older write of the
     // portal's own, never the file's change, so the portal's value stands (w7002 review 4).
-    const portalMoved = o.pending?.includes(k) || (base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]));
+    // w7745 review 11 (P2): the installer's heal writes its standard into a file section where the key was unset
+    // (healPortalToStandard), which can be before the portal's own value reached the file (a turn-on emptied it). So a file
+    // value that is the heal's and not the agreed one never overwrites a value the portal holds: a person's
+    // add_machine slot_repos off or unity_below_normal false stands, and goes into the file.
+    const healed = k in PORTAL_HEAL && portal[k] !== undefined && samePortalValue(k, file[k], PORTAL_HEAL[k].to) && !(base !== undefined && k in base && samePortalValue(k, file[k], base[k]));
+    const portalMoved = healed || o.pending?.includes(k) || (base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]));
     if (!o.installOwned?.includes(k) && !portalMoved) continue;
     changed.push(k);
     delete view[k];

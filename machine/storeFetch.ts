@@ -1,5 +1,7 @@
 import type { RunResult } from '../server/proc.ts';
-import { guardRemote } from '../server/remoteGuard.ts';
+import { approvedRemote, guardRemote } from '../server/remoteGuard.ts';
+import { gitFolderOf, isolatedFetch, type RawGit } from '../server/isolatedFetch.ts';
+import { scratchFor } from '../server/baseFetch.ts';
 
 /**
  * w7744: the machine's shared store (the main clone, `repoPath`) fetches origin by itself on a timer.
@@ -24,8 +26,6 @@ type Git = (args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal })
 
 /** A fetch that moves under 1 KB/s for a minute gives up, so a stalled server does not hold the main clone's lock. */
 const SLOW = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=60'];
-/** Named on the command line, so a store cloned bare (no remote.origin.fetch) still moves refs/remotes/origin. */
-const REFSPEC = '+refs/heads/*:refs/remotes/origin/*';
 
 /**
  * w7773 (w7748's review of #1861): the w6099 check before the daemon fetches the store. While the store lock is off or warn
@@ -54,16 +54,49 @@ export interface StoreFetchResult {
 }
 
 /**
+ * How the daemon fetches into the store (w7790): `raw` is the daemon's git with no repository bound, `gitDir` the store's
+ * git folder and `scratch` the fetch's own git folder in the daemon's app folder, which no worker writes.
+ */
+export interface StoreNet {
+  raw: RawGit;
+  gitDir: string;
+  scratch: string;
+}
+
+/** The store's net: its git folder, and the fetch's own git folder under `appDir` (the daemon's app folder). */
+export function storeNet(raw: RawGit, repoPath: string, appDir: string): StoreNet | undefined {
+  const gitDir = gitFolderOf(repoPath);
+  return gitDir ? { raw, gitDir, scratch: scratchFor(appDir, gitDir) } : undefined;
+}
+
+/**
+ * w7790 (w7778's review of #1876): check the store's origin, then fetch the very URL that was checked, every branch into
+ * refs/remotes/origin, pruned, in a git folder of the daemon's own (server/isolatedFetch.ts). Before, `git fetch origin`
+ * read the store's config again after the check: a URL changed in between, a `[remote "<the URL>"] url = <a path>`
+ * section, or a key that runs a program (core.sshCommand, credential.helper "!...", core.gitProxy, uploadpack) took part.
+ * Returns the refusal or failure, or undefined when the store's tracking refs are up to date.
+ */
+export async function fetchStoreOrigin(git: Git, net: StoreNet, what: string, signal?: AbortSignal): Promise<string | undefined> {
+  let why: string | undefined;
+  const ok = await approvedRemote(async (args) => {
+    const r = await git(args, { signal, timeoutMs: 60_000 });
+    if (r.code !== 0) why ??= short(r);
+    return r.code === 0 ? r.stdout : undefined;
+  }, what);
+  if (ok.refused !== undefined) return why ? `${ok.refused} (git said: ${why})` : ok.refused;
+  const res = await isolatedFetch({ raw: net.raw, gitDir: net.gitDir, scratch: net.scratch, url: ok.url, prune: true, pre: SLOW, timeoutMs: 15 * 60_000, signal, message: `ff-factory: ${what} (w7790)` });
+  return res.ok ? undefined : (res.line ?? 'the fetch failed');
+}
+
+/**
  * One fetch of the store. In a bare store whose HEAD names a branch it lacks (git prints "no commits yet" there), that
  * branch is made at origin's copy; a bare store's branch that only lags origin's is moved up to it. A branch that has
  * commits origin lacks (one keepSlotBranches kept) is never moved.
  */
-export async function fetchStore(git: Git, signal?: AbortSignal): Promise<StoreFetchResult> {
-  const refused = await guardStoreOrigin(git, "the main clone's own fetch of origin", signal);
-  if (refused) return { ok: false, line: `no fetch: ${refused}` };
+export async function fetchStore(git: Git, net: StoreNet, signal?: AbortSignal): Promise<StoreFetchResult> {
   const before = (await git(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD'], { signal })).stdout.trim();
-  const fetched = await git([...SLOW, 'fetch', '--prune', '--quiet', '--no-tags', 'origin', REFSPEC], { timeoutMs: 10 * 60_000, signal });
-  if (fetched.code !== 0) return { ok: false, line: `git fetch origin failed (${fetched.code}): ${short(fetched)}` };
+  const failed = await fetchStoreOrigin(git, net, "the main clone's own fetch of origin", signal);
+  if (failed) return { ok: false, line: /^refused by FF Factory/.test(failed) ? `no fetch: ${failed}` : failed };
   const notes: string[] = [];
   const head = await git(['symbolic-ref', '--quiet', 'HEAD'], { signal });
   const bare = (await git(['rev-parse', '--is-bare-repository'], { signal })).stdout.trim() === 'true';
@@ -89,6 +122,8 @@ export async function fetchStore(git: Git, signal?: AbortSignal): Promise<StoreF
 
 export interface StoreFetcherOptions {
   git: Git;
+  /** The daemon's own fetch (w7790): undefined when the store has no git folder (no fetch then). */
+  net: () => StoreNet | undefined;
   /** The main clone's lock (server/sandboxes.ts withBaseRepoLock): one git at a time writes its refs. */
   lock: <T>(fn: () => Promise<T>) => Promise<T>;
   now: () => number;
@@ -124,7 +159,10 @@ export class StoreFetcher {
     if (this.running || now < this.next) return undefined;
     this.next = now + (this.o.everyMs ?? STORE_FETCH_MS);
     const p = this.o
-      .lock(() => fetchStore(this.o.git))
+      .lock(async () => {
+        const net = this.o.net();
+        return net ? fetchStore(this.o.git, net) : { ok: false, line: 'no git folder in the main clone' };
+      })
       .catch((e: Error): StoreFetchResult => ({ ok: false, line: `the fetch threw: ${e.message}` }))
       .then((res) => {
         // A log or portal warning that throws must not reject this promise (nothing awaits it: an unhandled rejection can

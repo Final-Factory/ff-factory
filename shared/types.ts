@@ -2863,6 +2863,16 @@ export interface WorkItem {
    */
   heldCheckIns?: HeldCheckIn[];
   /**
+   * w7945: repo-wide CI holds this request set (ci_hold): while one holds, every request Blocked on CI in its repo (but CI on
+   * the hold's own pull requests) waits for those pull requests to merge instead. Kept on the request whose work the hold
+   * serves; its close lifts it. docs/orchestrators.md "A repo-wide CI hold".
+   */
+  ciHolds?: CiHold[];
+  /** w7945: this request's CI waits a repo-wide CI hold set aside, given back when the hold clears (Orchestrators.ciHoldsPass). */
+  ciHeld?: CiHeld;
+  /** w7945: the workers told of a hold ("<hold id> <session>"), so each is told once per hold, whatever re-blocks between. */
+  ciHoldTold?: string[];
+  /**
    * w3906: the report a worker left with merge_on_green, kept when GitHub refused the merge on green CI as not mergeable (main
    * moved under the pull request: a conflict). The worker is resumed to merge main in and push; its next blocked_on on the same
    * pull request with no merge_on_green re-arms the merge with this report (Orchestrators.mergeOnGreenAsk). Ffu #588, #593 (three
@@ -3292,6 +3302,68 @@ export interface WorkBlocker {
    * Blocked"): when the dispatcher was told the machine had been offline past ledger.offlineNoticeMinutes. Once per gate.
    */
   noticedAt?: string;
+  /**
+   * pr (w7945): set by a repo-wide CI hold (its id, "w7942.h1"), one for each worker whose CI waits it set aside (`by`): it
+   * never clears by itself; the hold's clearing gives back that worker's CI wait.
+   */
+  ciHold?: string;
+  /**
+   * ci (w7945): another gate of this request already cleared with a CI failure, its worker not woken yet (it still waits on
+   * this one): that gate's reason. A repo-wide CI hold never sets this worker's CI aside, and its wake names the failure.
+   */
+  failedBeside?: string;
+  /**
+   * w7945: CI waits of the same worker that already cleared with their runs only cancelled while it still waited on this
+   * one (their pull request refs): its wake, when this gate clears, says they were cancelled, and whether a hold holds them.
+   */
+  cancelledBeside?: string[];
+  /**
+   * w7945 (reviews 10, 12): a CI wait of the same worker already cleared with anything but a plain cancel (it passed, hung
+   * for 6 h, conflicts, had no run, could not be read, or was cancelled after a job may have hit its time limit) while it
+   * still waited on this one: a repo-wide CI hold never sets this worker's CI aside, as with failedBeside.
+   */
+  resultBeside?: true;
+  /** w7945, a CI wait a hold set aside: its runs were read cancelled while held, so its given-back wait starts its clocks anew. */
+  heldCancelled?: true;
+  /**
+   * ci (w7945): a CI wait given back after a repo-wide CI hold cleared. A reading whose runs were all cancelled (the hold's own
+   * cancel) holds it for CI_RERUN_WAIT_MS from `at`, waiting for the re-run; then it wakes its worker to re-run it once.
+   * `text` says what the hold was, and travels with the wake.
+   */
+  afterHold?: { at: string; hold: string; text: string };
+}
+
+/**
+ * w7945: a repo-wide CI hold (docs/orchestrators.md "A repo-wide CI hold"): "PR CI on Final-Factory/ffu waits for PRs
+ * #1605, #1606 and #1607 merging". lothsahn on 2026-12-03 had about 30 queued ffu PR runs cancelled so those three went
+ * first, and the workers blocked on the cancelled runs woke and re-ran them.
+ */
+export interface CiHold {
+  /** "<request>.h<n>", e.g. "w7942.h1". */
+  id: string;
+  /** "owner/repo". */
+  repo: string;
+  /** The pull requests (numbers in `repo`) the held CI waits for. */
+  prs: number[];
+  /** Who set it: a person's name, or "the dispatcher, for <name>". */
+  by: string;
+  /** Why, in their words. */
+  why: string;
+  at: string;
+  /** Set once it cleared: every PR merged or closed, it was lifted, it lapsed, or its request closed. */
+  cleared?: { at: string; why: string };
+  /** When it last gave a held request its CI wait back (the next waits CI_HOLD_STAGGER_MS from it). */
+  releasedAt?: string;
+}
+
+/** w7945: the CI waits of a request that a repo-wide CI hold set aside. */
+export interface CiHeld {
+  /** The hold's id. */
+  hold: string;
+  /** When it was held (ISO): the order its release is staggered in. */
+  at: string;
+  /** Its CI gates as they were, given back (with afterHold) when the hold clears. */
+  gates: WorkBlocker[];
 }
 
 /**
@@ -3841,7 +3913,7 @@ export interface AppState {
   intake?: IntakeSummary;
   /** The ledger cleanup (docs/orchestrators.md, "Ledger cleanup"): its switches and its last run. */
   ledger?: LedgerCleanupState;
-  config: { defaultModel: string; models: string[]; defaultBase: string; attachments: AttachmentSettings; live?: { enabled: boolean }; project?: ProjectView };
+  config: { defaultModel: string; models: string[]; defaultBase: string; attachments: AttachmentSettings; live?: { enabled: boolean }; project?: ProjectView; quietChat?: boolean };
   settings: AppSettings;
   /** The people the Settings pool menu offers (w1717); absent from a server older than the field. */
   poolPeople?: PoolPerson[];
@@ -4060,7 +4132,11 @@ export interface PermissionDecisionRequest {
 
 // ---------------------------------------------------------------- the token vault (docs/vault.md, w512)
 
-export type VaultKind = 'claude' | 'github' | 'env' | 'github-app';
+/**
+ * `gemini` (w8013): a Google Gemini credential, an AI Studio API key on a person's Google account, held for a later Gemini
+ * runtime. No run is given it yet (vault.ts `eligible`); server/geminiAccounts.ts checks it with one tiny call a day.
+ */
+export type VaultKind = 'claude' | 'github' | 'env' | 'github-app' | 'gemini';
 /**
  * The roles a machine run has (config claudeAccounts' names): sandbox workers, standing agents. `releases` (w5551) is no
  * run's: an entry granted to it reaches no agent and is read by the portal only for the daemon's own release jobs
@@ -4080,7 +4156,7 @@ export interface VaultEntryMeta {
   /** A portal user id: whose account or secret it is. */
   owner?: string;
   /**
-   * kind claude: the email of the Claude account the token belongs to, as recorded by whoever added it (w785). Not a secret and
+   * kind claude (or gemini, w8013: the Google account): the email of the account the token belongs to, as recorded by whoever added it (w785). Not a secret and
    * not read from the token: a `claude setup-token` token reveals no account, so it is only ever what a person typed. Shown on the
    * accounts list; absent when nobody recorded one.
    */
@@ -4125,6 +4201,37 @@ export type GithubAccess = 'read' | 'denied' | 'not-selected' | 'error';
  * its expiry, which reads it has per repository (write permissions cannot be read without writing), its last use and last
  * error. Never its value.
  */
+/**
+ * A vault Gemini credential's last check (w8013, server/geminiAccounts.ts): one tiny generateContent call on the probe model,
+ * which model answered, its tokens and service tier, and what Google says about quota. Google's API exposes no plan, remaining
+ * quota or reset time for an API key (measured 2026-12-04: no rate-limit headers on a 200); a 429's QuotaFailure names the
+ * limit that was hit, and that is all there is. Never its value.
+ */
+export interface GeminiAccountHealth {
+  name: string;
+  fingerprint: string;
+  last4: string;
+  owner?: string;
+  email?: string;
+  /** When it was last checked (ISO), and whether the call answered. */
+  checkedAt?: string;
+  ok?: boolean;
+  /** The model asked, and the model that answered (the response's modelVersion). */
+  model?: string;
+  answeredBy?: string;
+  /** usageMetadata.serviceTier (or the x-gemini-service-tier header), e.g. "standard". */
+  serviceTier?: string;
+  /** The probe's tokens: prompt, output, thinking. */
+  tokens?: { prompt: number; output: number; thoughts: number };
+  latencyMs?: number;
+  /** How many models the key lists, and whether the Gemini 4 models are among them. */
+  models?: number;
+  gemini4?: string[];
+  /** A refusal or a 429's quota names ("GenerateRequestsPerMinutePerProjectPerModel: 25"), never a value. */
+  error?: string;
+  quota?: string[];
+}
+
 export interface GithubTokenHealth {
   fingerprint: string;
   name: string;
@@ -4225,4 +4332,6 @@ export interface VaultView {
   githubPortal?: boolean;
   /** The GitHub Apps' health (w1519). */
   githubApps?: GithubAppHealth[];
+  /** The Gemini credentials' last checks (w8013). */
+  gemini?: GeminiAccountHealth[];
 }

@@ -55,6 +55,8 @@ case "$cmd" in
     [ -z "${FAKE_NO_EXPORT:-}" ] || exit 2
     name=${cmd##* }
     [ -f "$FAKE/values/$name" ] || exit 1
+    # an entry the VM lists whose value it will not give (a portal error on that one entry)
+    [ "$name" != "${FAKE_EXPORT_FAIL:-}" ] || exit 1
     echo "export $name" >>"$FAKE/calls"
     if [ -n "${FAKE_EXPORT_WRONG:-}" ]; then printf 'sk-ant-oat01-%s\n' "$(head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c 44)"; else cat "$FAKE/values/$name"; fi ;;
   'sudo fffctl vault put '*)
@@ -80,7 +82,11 @@ case "$cmd" in
       echo "added: $name"
     fi
     echo "put $name" >>"$FAKE/calls" ;;
-  'sudo fffctl vault remove '*) name=${cmd##* }; rm -f "$V/$name" "$FAKE/values/$name" "$FAKE/meta/$name"; echo "removed $name" >>"$FAKE/calls"; echo "removed $name" ;;
+  'sudo fffctl vault remove '*)
+    name=${cmd##* }
+    # a remove the VM's portal refuses (w8145)
+    [ "$name" != "${FAKE_REMOVE_FAIL:-}" ] || { echo "vault: could not remove $name (fake)" >&2; exit 1; }
+    rm -f "$V/$name" "$FAKE/values/$name" "$FAKE/meta/$name"; echo "removed $name" >>"$FAKE/calls"; echo "removed $name" ;;
   'sudo sha256sum /etc/fff/vault.key'*) echo "$(sha256sum <"$FAKE/vault.key" | cut -d' ' -f1)  /etc/fff/vault.key" ;;
   'sudo cat /etc/fff/vault.key') cat "$FAKE/vault.key" ;;
   *) echo "fake ssh: $cmd is not faked" >&2; exit 1 ;;
@@ -438,11 +444,183 @@ evil=$(printf 'vault-../../x\tclaude\t-\tben\towner\tworkers\t*\t%s\tabcd\t0\n' 
 evil+=$(printf '\nvault-ben-2\tclaude\t-\t../../etc\towner\tworkers\t*\t%s\tabcd\t0' "$fp12")
 evil+=$(printf '\nvault-ben-3\tclaude\t-\tben\towner\tworkers; touch /tmp/pwned\t*\t%s\tabcd\t0' "$fp12")
 evil+=$(printf '\nvault-ben-4\tclaude\t-\tben\towner\tworkers\t*; id\t%s\tabcd\t0' "$fp12")
+evil+=$(printf '\nvault-ben-5\tclaude\t-\tben\towner\treleases;id\t*\t%s\tabcd\t0' "$fp12")
+evil+=$(printf '\nvault-ben-6\tgemini\t-\tben\towner\tworkers\t../x\t%s\tabcd\t0' "$fp12")
 out=$(FAKE_MANIFEST_EXTRA=$evil pull); secret=$out; noleak "$good"
 [ "$(find "$T/etc/secrets" -type f | sort | sed "s|$T/etc/secrets/||" | paste -sd' ' -)" = "people/ben/claude-tokens/1 vault.key" ] || fail "hostile manifest: files exist that should not: $(find "$T/etc/secrets" -type f | sort | paste -sd' ' -)"
 [ ! -e "$T/etc/secrets/x" ] && [ ! -e /tmp/pwned ] || fail "hostile manifest: something outside the secrets folder was written"
-[ "$(printf '%s' "$out" | grep -c 'is not shaped like a vault entry')" = 4 ] || fail "hostile manifest: the four bad lines are not each said: $out"
+[ "$(printf '%s' "$out" | grep -c 'is not shaped like a vault entry')" = 6 ] || fail "hostile manifest: the six bad lines are not each said: $out"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-5: its roles field does not match)' || fail "hostile manifest: the field that failed is not named: $out"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-6: its machines field does not match)' || fail "hostile manifest: ../ in the machines is not refused by name: $out"
 ok "a listing from the VM is checked before any of it becomes a path or a command: a path in a name or an owner, a command in the grants are skipped"
+
+# ---------------------------------------------------------------- w8078: a Steam build-account entry (role releases) and a gemini key
+# lothsahn's case on Loth2400, 2026-12-04: vault-ben-2's file was deleted on purpose, and the VM also holds lothsahn-steam (kind env,
+# FFSTEAM_PASSWORD, role releases since w5551), which the host's shape check refused, so the copy "failed" and nothing was removed.
+fresh
+b1=$(tok); b2=$(tok); steam=$(rnd 24); gem="AIza$(rnd 35)"
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add lothsahn-steam env lothsahn "$steam" FFSTEAM_PASSWORD anyone releases beast,lothdesktop
+vm_add vault-ben-gemini gemini ben "$gem" "" owner workers,standing '*'
+out=$(standalone); secret=$out; noleak "$b1" "$b2" "$steam" "$gem"
+printf '%s' "$out" | matches 'not shaped like a vault entry' && fail "releases/gemini: still refused: $out"
+[ "$(names)" = "lothsahn-steam vault-ben-1 vault-ben-gemini" ] || fail "releases/gemini: the vault holds $(names), not the steam and gemini entries without vault-ben-2: $out"
+[ "$(cat "$X/lothsahn-steam/value")" = "$steam" ] && [ "$(cat "$X/vault-ben-gemini/value")" = "$gem" ] || fail "releases/gemini: not copied to vault-extra"
+[ "$(cat "$X/lothsahn-steam/meta")" = "$(printf 'kind=env\nenv=FFSTEAM_PASSWORD\nowner=lothsahn\nshare=anyone\nroles=releases\nmachines=beast,lothdesktop')" ] || fail "releases: meta: $(cat "$X/lothsahn-steam/meta")"
+printf '%s' "$out" | matches -F 'removed vault-ben-2' || fail "releases/gemini: the deleted entry was not removed: $out"
+# recovery: a rebuilt VM gets both back, the role and the kind kept
+rm -f "$FAKE/vault/lothsahn-steam" "$FAKE/values/lothsahn-steam" "$FAKE/meta/lothsahn-steam" "$FAKE/vault/vault-ben-gemini" "$FAKE/values/vault-ben-gemini" "$FAKE/meta/vault-ben-gemini"
+out=$(standalone); secret=$out; noleak "$b1" "$steam" "$gem"
+[ "$(names)" = "lothsahn-steam vault-ben-1 vault-ben-gemini" ] || fail "rebuild: the vault holds $(names): $out"
+[ "$(vm_value lothsahn-steam)" = "$steam" ] && [ "$(cat "$FAKE/meta/lothsahn-steam")" = "env|FFSTEAM_PASSWORD|lothsahn|anyone|releases|beast,lothdesktop" ] || fail "rebuild: lothsahn-steam came back as: $(cat "$FAKE/meta/lothsahn-steam")"
+[ "$(vm_value vault-ben-gemini)" = "$gem" ] && [ "$(cut -d'|' -f1 "$FAKE/meta/vault-ben-gemini")" = gemini ] || fail "rebuild: vault-ben-gemini came back as: $(cat "$FAKE/meta/vault-ben-gemini")"
+ok "an entry with role releases (the Steam build account) and a gemini key are copied as extras, do not block a deliberate removal, and come back into a rebuilt VM"
+
+# One entry still malformed (w8097, enforcing w8078's warn-only rule): the field is named, and the entry deleted here on purpose is
+# removed all the same; the VM-only one is copied and kept, and nothing else goes.
+fresh
+b1=$(tok); b2=$(tok); b3=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-3 claude ben "$b3"
+fp12=$(printf %s "$b3" | sha256sum | cut -c1-12)
+bad=$(printf 'vault-ben-9\tclaude\t-\tben\towner\twizards\t*\t%s\tabcd\t0' "$fp12")
+out=$(FAKE_MANIFEST_EXTRA=$bad standalone); secret=$out; noleak "$b1" "$b2" "$b3"
+[ "$(calls removed)" = 1 ] && [ "$(names)" = "vault-ben-1 vault-ben-3" ] || fail "a skipped entry: the vault holds $(names), not vault-ben-1 and vault-ben-3: $out"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-9: its roles field does not match)' || fail "a skipped entry: the field is not named: $out"
+printf '%s' "$out" | matches -F 'removed vault-ben-2 (its file is gone from' || fail "a skipped entry: the removal is not logged: $out"
+printf '%s' "$out" | matches -F 'only entries deleted here on purpose were removed; kept: none' || fail "a skipped entry: no warning that only deletions went: $out"
+printf '%s' "$out" | matches 'nothing was removed from the VM|warn-only' && fail "a skipped entry: the old blocking or warn-only line is still said: $out"
+[ -f "$(people_file ben/claude-tokens/3)" ] || fail "a skipped entry: the VM-only entry was not copied"
+ok "one entry still not shaped like an entry: its failing field named, the entry deleted here on purpose removed, nothing else"
+
+# w8097 (the gap w8081's review of #1924 found): entries the VM's `vault list --names` does list, with no host file, that the copy
+# skipped (a role the host does not know) or could not fetch. Only the copy's own "deleted here on purpose" list keeps them out of
+# the removal: without it they look exactly like vault-ben-2.
+fresh
+b1=$(tok); b2=$(tok); b4=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+vm_add vault-ben-4 claude ben "$b4"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone); secret=$out; noleak "$b1" "$b2" "$b4" "$b9"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-9: its roles field does not match)' || fail "listed but skipped: the field is not named: $out"
+printf '%s' "$out" | matches -F 'would not export vault-ben-4' || fail "listed but not fetched: not said: $out"
+[ ! -e "$(people_file ben/claude-tokens/4)" ] && [ ! -e "$(people_file ben/claude-tokens/9)" ] || fail "listed but skipped or not fetched: copied anyway"
+[ -f "$FAKE/vault/vault-ben-9" ] && [ -f "$FAKE/vault/vault-ben-4" ] || fail "listed but skipped or not fetched: removed from the VM: $out"
+[ "$(calls removed)" = 1 ] && [ "$(names)" = "vault-ben-1 vault-ben-4 vault-ben-9" ] || fail "listed but skipped or not fetched: the vault holds $(names), not all but vault-ben-2: $out"
+printf '%s' "$out" | matches -F 'only entries deleted here on purpose were removed; kept: vault-ben-4 vault-ben-9' || fail "listed but skipped or not fetched: the kept ones are not named: $out"
+if grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced" || ! grep -qxF vault-ben-1 "$T/etc/secrets/vault-synced"; then fail "the removed name is still in vault-synced (or the rest of it was lost): $(cat "$T/etc/secrets/vault-synced")"; fi
+ok "an entry the VM lists that the copy skipped or could not fetch is never removed; only the one deleted here on purpose goes"
+# The same name added in the VM again afterwards (a new token for ben's slot 2): copied here as new, never taken for a deletion.
+b2b=$(tok)
+vm_add vault-ben-2 claude ben "$b2b"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone); secret=$out; noleak "$b1" "$b2b" "$b4" "$b9"
+[ "$(cat "$(people_file ben/claude-tokens/2)" 2>/dev/null)" = "$b2b" ] && [ -f "$FAKE/vault/vault-ben-2" ] || fail "re-added in the VM after the removal: not copied, or removed again: $out"
+ok "a name removed that way and added in the VM again is copied here, not removed again"
+# The list cannot be read at all: nothing is removed, whatever was deleted here.
+rm "$(people_file ben/claude-tokens/2)"
+out=$(FAKE_NO_EXPORT=1 standalone); secret=$out
+[ "$(calls removed)" = 1 ] && [ -f "$FAKE/vault/vault-ben-2" ] || fail "an unreadable list: something was removed: $out"
+printf '%s' "$out" | matches 'nothing was removed from the VM' || fail "an unreadable list: no warning that nothing was removed: $out"
+ok "when the VM's list cannot be read at all, nothing is removed"
+# A scan that finds no token file at all while the copy also failed: nothing is removed (w744); --prune removes only the entries
+# the copy found deleted here on purpose, never the skipped or unfetched ones.
+fresh
+b1=$(tok); b4=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+standalone >/dev/null
+rm -rf "$(people_file ben)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+vm_add vault-ben-4 claude ben "$b4"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone); secret=$out; noleak "$b1" "$b4" "$b9"
+[ "$(calls removed)" = 0 ] || fail "no token file and a failed copy: something was removed: $out"
+printf '%s' "$out" | matches -F 'found no token file' || fail "no token file and a failed copy: not said: $out"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone --prune); secret=$out; noleak "$b1" "$b4" "$b9"
+[ "$(names)" = "vault-ben-4 vault-ben-9" ] || fail "--prune with a failed copy: the vault holds $(names), not the skipped and unfetched ones alone: $out"
+ok "no token file at all and a failed copy: nothing removed; --prune then removes only the entries deleted here on purpose"
+
+# ---------------------------------------------------------------- w8145: a remove the VM refuses, and a vault-synced that cannot be rewritten
+# A whole copy, a remove that fails: said, the exit is 1, the entry stays, and its name stays in vault-synced, so the next copy
+# takes it for a deletion (not for an entry to copy back) and the next sync removes it.
+fresh
+b1=$(tok); b2=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+rc=0; out=$(FAKE_REMOVE_FAIL=vault-ben-2 bash "$H/fff-vm" vault-sync 2>&1) || rc=$?; secret=$out; noleak "$b1" "$b2"
+[ "$rc" != 0 ] || fail "a failed remove: the sync exited 0: $out"
+printf '%s' "$out" | matches -F 'could not remove vault-ben-2 from the VM' || fail "a failed remove: not said: $out"
+if ! { [ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced"; }; then fail "a failed remove: the entry or its vault-synced line is gone: $(cat "$T/etc/secrets/vault-synced")"; fi
+out=$(standalone); secret=$out; noleak "$b1" "$b2"
+[ ! -e "$(people_file ben/claude-tokens/2)" ] && [ "$(names)" = vault-ben-1 ] || fail "after a failed remove: the next sync copied it back or left it: $(names): $out"
+ok "a remove the VM refuses is said (exit 1), the entry kept, and the next sync removes it instead of copying it back"
+
+# The same after a copy that skipped an entry: the failed one is named among the kept, and stays in vault-synced.
+fresh
+b1=$(tok); b2=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+out=$(FAKE_REMOVE_FAIL=vault-ben-2 standalone); secret=$out; noleak "$b1" "$b2" "$b9"
+printf '%s' "$out" | matches -F 'could not remove vault-ben-2 from the VM' || fail "a failed remove after a skipped entry: not said: $out"
+printf '%s' "$out" | matches -F 'kept: vault-ben-2 vault-ben-9' || fail "a failed remove after a skipped entry: not named among the kept: $out"
+if ! { [ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced"; }; then fail "a failed remove after a skipped entry: the entry or its vault-synced line is gone"; fi
+out=$(standalone); secret=$out; noleak "$b1" "$b2" "$b9"
+[ "$(names)" = "vault-ben-1 vault-ben-9" ] || fail "after a failed remove and a skipped entry: the next sync left $(names): $out"
+ok "after a copy that skipped an entry, a refused remove is said and kept, and the next sync removes it"
+
+# vault-synced cannot be rewritten (grep errors, exit 2): it is kept as it was, never emptied, and that is said.
+real_grep=$(command -v grep)
+cat >"$T/bin/grep" <<EOF
+#!/usr/bin/env bash
+# fails like a read error on the vault-synced rewrite only, when asked to
+if [ -n "\${FAKE_GREP_FAIL:-}" ] && [ "\$1" = -vxF ]; then echo "grep: read error (fake)" >&2; exit 2; fi
+exec "$real_grep" "\$@"
+EOF
+chmod +x "$T/bin/grep"
+fresh
+b1=$(tok); b2=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+seen0=$(cat "$T/etc/secrets/vault-synced")
+out=$(FAKE_GREP_FAIL=1 standalone); secret=$out; noleak "$b1" "$b2" "$b9"
+rm -f "$T/bin/grep"
+printf '%s' "$out" | matches -F 'vault-synced; it is kept as it was' || fail "a grep error: not said: $out"
+[ "$(cat "$T/etc/secrets/vault-synced")" = "$seen0" ] && [ ! -e "$T/etc/secrets/vault-synced.tmp" ] || fail "a grep error: vault-synced changed or a .tmp was left: $(cat "$T/etc/secrets/vault-synced")"
+printf '%s' "$out" | matches -F 'removed vault-ben-2' || fail "a grep error: the removal itself did not happen: $out"
+ok "when vault-synced cannot be rewritten it is kept as it was (never emptied), and that is said"
+
+# vault_restore_extras with an extra whose meta is not a vault entry's grants: that one is not put into the VM (said, by field),
+# the host copy stays as it was, and a good extra beside it is still restored.
+fresh
+b1=$(tok); disc=$(rnd 40); junk=$(rnd 40)
+put ben claude-tokens/1 "$b1"
+mkdir -p "$X/max-discord" "$X/odd-extra"
+printf '%s\n' "$disc" >"$X/max-discord/value"
+printf 'kind=env\nenv=DISCORD_TOKEN\nowner=-\nshare=anyone\nroles=standing\nmachines=*\n' >"$X/max-discord/meta"
+printf '%s\n' "$junk" >"$X/odd-extra/value"
+printf 'kind=env\nenv=ODD\nowner=-\nshare=anyone\nroles=wizards; id\nmachines=*\n' >"$X/odd-extra/meta"
+meta0=$(cat "$X/odd-extra/meta")
+out=$(standalone); secret=$out; noleak "$b1" "$disc" "$junk"
+[ "$(names)" = "max-discord vault-ben-1" ] || fail "malformed extra: the vault holds $(names): $out"
+printf '%s' "$out" | matches -F "odd-extra/meta is not a vault entry's grants (roles); odd-extra not restored" || fail "malformed extra: not said by field: $out"
+printf '%s' "$out" | matches -F 'restored max-discord' || fail "malformed extra: the good extra beside it was not restored: $out"
+[ "$(cat "$X/odd-extra/value")" = "$junk" ] && [ "$(cat "$X/odd-extra/meta")" = "$meta0" ] || fail "malformed extra: the host copy was changed"
+ok "an extra whose meta is not a vault entry's grants is not restored (the field said), its host copy is kept, and the others are restored"
 
 # ---------------------------------------------------------------- w749: the nightly's copy is in fff-vm, before the VM stops
 awk '/^cmd_nightly\(\) \{/ {n = 1} n && /nightly_vault_copy$/ {c = NR} n && /prepare-shutdown/ {p = NR} END {exit !(c && p && c < p)}' "$H/fff-vm" || fail "fff-vm nightly does not copy the vault entries before it drains and stops the VM"

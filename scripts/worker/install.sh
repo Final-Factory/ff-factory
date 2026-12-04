@@ -7,6 +7,9 @@
 # again. One command, from anywhere:
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.sh)"
 # or from a clone of ff-factory: bash scripts/worker/install.sh
+# Every run past the questions writes its whole output, with no credential in it, to <root>/logs/install-<time>-<random>.log
+# (the newest 30 are kept; a run refused before the root holds an install writes it to $TMPDIR as ff-worker-install-*.log)
+# and prints that path last (w8016).
 #
 # Options (each is asked for when missing): --root DIR --portal-url URL --max-sandboxes N --max-agents-per-sandbox N
 # --max-unity N --slots N --service LABEL --source CHECKOUT --ref BRANCH|COMMIT --credential-file FILE (unattended tests)
@@ -23,6 +26,11 @@
 # machine config file's chosen keys, on an update and on a fresh install, only with --worker-fence on;
 # --machine-config-writers warn|enforce (w7076) sets daemon.json's machineConfigWriters: enforce, under --machine-config
 # enforce, repairs the file's permissions first and holds the file if others can still write it; warn is the way back;
+# --machine-standard warn|heal (w7745) sets machineStandard in daemon.json and the machine config file: warn stops the machine
+# standard's heal on this machine (the way back), heal turns it on again;
+# --runner-place warn|move|off (w7019, w7745) sets daemon.json's runnerPlace: move re-makes an idle ffu runner found outside <root>/ffu-runners there; warn (the default) only says it; off neither; a value below move is remembered against the machine standard's heal;
+# --integrity-lock-game-data on|off (w5557, w7745; Windows only: accepted here and written, in effect on Windows) sets daemon.json's workerIntegrityLockGameData; off (the default) is the way back, remembered against the machine standard's heal;
+# --transcript-labels on|off (w5703, w7745; Windows only: accepted here and written, in effect on Windows) sets daemon.json's workerTranscriptLabels; on labels projects Medium so a Low worker cannot plant a file there; off is the way back, remembered against the machine standard's heal;
 # --transcript-lock on|off (Linux, w5702) lets each locked worker write only its own conversation's transcript;
 # --store-lock off|warn|on (w5614) makes the main clone read-only to fenced workers once every sandbox is a slot repo;
 # --update-lock warn|enforce (w7121) sets the update lock's mode: enforce refuses an update while another live updater holds the daemon's lock; takes effect from the next update;
@@ -42,6 +50,8 @@
 # --machine-config warn|enforce (w6949, w7007) sets daemon.json machineConfig: whether every update takes this machine's config file over daemon.json (docs/machine-config.md);
 # --slot-fence off|warn|on (w5616) sets the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"): warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing, on is the enforcing fence (not built yet: the daemon runs it as warn), off (the default) stops the watch;
 # --editor-tmpdir on|off (macOS and Linux, w5833) gives each sandbox's Unity editor its own temp folder under the root;
+# --editor-fence true|false (w6340) sets daemon.json editorFence, every OS: true enforces the sandbox editors' fence (macOS Seatbelt, Linux Landlock), false turns it off; left out: daemon.json's own, else the OS's default; turning it on needs lothsahn's go;
+# --worker-pref-fence true|false (macOS only, w6340, w5659) sets daemon.json workerPrefFence: true refuses fenced workers' and sandbox editors' preference writes (cfprefsd), false is the recovery;
 # --path-fence on|off|warn (macOS and Linux, w5863) sets the watch of the unity-slot shims folder on every agent's PATH (off stops it);
 # --medium-agent-folders warn|on (w5862, w5869) moves Medium agents' temp root and cargo home to <root>/tmp-medium and <root>/cache-medium/cargo (on) or only logs the exposure (warn);
 # --daemon-tmpdir on|off (w6000) points the daemon's own TMPDIR at <root>/tmp-daemon (on, the default) or keeps the system temp (off, the recovery);
@@ -96,6 +106,10 @@ while [ $# -gt 0 ]; do
     --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-standard) case "${2:-}" in warn|heal) MSTANDARD=$2 ;; *) echo "--machine-standard is warn or heal, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-place) case "${2:-}" in warn|move|off) RUNNERPLACE=$2 ;; *) echo "--runner-place is warn, move or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --integrity-lock-game-data) case "${2:-}" in on|off) ILGD=$2 ;; *) echo "--integrity-lock-game-data is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --transcript-labels) case "${2:-}" in on|off) TLABELS=$2 ;; *) echo "--transcript-labels is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config-writers) case "${2:-}" in warn|enforce) MCWRITERS=$2 ;; *) echo "--machine-config-writers is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -104,6 +118,8 @@ while [ $# -gt 0 ]; do
     --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --editor-fence) case "${2:-}" in true|false) EFENCE=$2 ;; *) echo "--editor-fence is true or false, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --worker-pref-fence) case "${2:-}" in true|false) WPFENCE=$2 ;; *) echo "--worker-pref-fence is true or false, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --path-fence) case "${2:-}" in on|off|warn) PFENCE=$2 ;; *) echo "--path-fence is on, warn or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --daemon-tmpdir) case "${2:-}" in on|off) DTMP=$2 ;; *) echo "--daemon-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --medium-agent-folders) case "${2:-}" in warn|on) MFOLDERS=$2 ;; *) echo "--medium-agent-folders is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -145,6 +161,65 @@ if [ -n "$CREDFILE" ]; then CRED=$(head -n1 "$CREDFILE"); else read -r -s -p "Ma
 [ -n "$ROOT" ] && [ -n "$PORTAL" ] && [ -n "$CRED" ] || { echo "The root, the portal URL and the credential are all needed." >&2; exit 2; }
 fi
 
+# w8016 (docs/worker-install.md "The installer's log"): from here every line this run prints, node's worker.ts output
+# included, also goes to a log under <root>/logs (the temp folder until the root holds an install, and for --reinstall,
+# which remakes the root while it runs), and the end says where. An exit here ends only this bash, never the person's
+# terminal (install.ps1 had to learn that, w8016). The credential is never printed, so never logged.
+# SRCTMP: the download folder this script makes, and the only one its EXIT trap deletes. Set before the trap: an
+# exit before the download must find it empty, never a caller's own folder (the w8026 review: $TEMP from the
+# environment was deleted).
+LOG="" LOGTEMP=0 TEEPID="" SRCTMP=""
+ff_log_new() { # $1 dir, $2 prefix: a new file of its own (noclobber), the oldest beyond 30 trimmed
+  local f
+  mkdir -p "$1" 2>/dev/null || return 1
+  f="$1/$2-$(date +%Y%m%d-%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' 
+').log"
+  ( set -C; : >"$f" ) 2>/dev/null || return 1
+  # shellcheck disable=SC2012 # the names are this script's own (no newlines)
+  ls -1t "$1/$2"-*.log 2>/dev/null | tail -n +31 | while IFS= read -r old; do rm -f "$old"; done
+  printf '%s
+' "$f"
+}
+ff_log_start() {
+  local fifo
+  if [ "$REINSTALL" != 1 ] && [ -f "$ROOT/root.json" ]; then LOG=$(ff_log_new "$ROOT/logs" install) || LOG=""; fi
+  if [ -z "$LOG" ]; then LOG=$(ff_log_new "${TMPDIR:-/tmp}" ff-worker-install) || LOG=""; LOGTEMP=1; fi
+  [ -n "$LOG" ] || { echo "(This run's output is not logged: no log file could be made.)" >&2; return 0; }
+  fifo=$(mktemp -u "${TMPDIR:-/tmp}/ff-install-log.XXXXXX")
+  mkfifo -m 600 "$fifo" || { LOG=""; return 0; }
+  local mode=install
+  if [ "$REINSTALL" = 1 ]; then mode=--reinstall; elif [ "$TOOLS" = 1 ]; then mode=--tools; elif [ "$UPDATE" = 1 ]; then mode=--update; fi
+  printf '%s install.sh %s (as %s on %s): root %s
+' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$(id -un)" "$(hostname)" "$ROOT" >>"$LOG"
+  tee -a "$LOG" <"$fifo" &
+  TEEPID=$!
+  exec 3>&1 4>&2 >"$fifo" 2>&1
+  rm -f "$fifo"
+}
+ff_end() {
+  local rc=$? to
+  [ -z "$SRCTMP" ] || rm -rf "$SRCTMP"
+  if [ -n "$LOG" ]; then
+    to=$LOG
+    if [ "$LOGTEMP" = 1 ] && [ -f "$ROOT/root.json" ]; then to=$(ff_log_new "$ROOT/logs" install) || to=$LOG; fi
+    echo "This run's full output (no secrets in it): $to"
+    exec 1>&3 2>&4 3>&- 4>&-
+    # tee ends once the last writer is gone; a few seconds at most, so a program that kept the pipe never holds the end.
+    local i=0
+    while [ -n "$TEEPID" ] && [ "$i" -lt 50 ] && kill -0 "$TEEPID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    # A credential-looking token never stays in the file, whatever printed it (as install.ps1 does line by line).
+    local masked
+    if masked=$(mktemp "${TMPDIR:-/tmp}/ff-install-log.XXXXXX"); then
+      sed 's/ffm_[A-Za-z0-9_-]*/ffm_(hidden)/g' "$LOG" >"$masked" && cat "$masked" >"$to" || true
+      rm -f "$masked"
+    fi
+    [ "$to" = "$LOG" ] || rm -f "$LOG"
+  fi
+  exit "$rc"
+}
+trap ff_end EXIT
+ff_log_start
+
 # git 2.48+ first: it fetches the installer's own code. The rest (node above all) is the tools step below, once the code is here.
 offer() { echo "$1 is needed. Install it with: $2   then run this installer again." >&2; exit 2; }
 GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
@@ -160,28 +235,27 @@ PINNED=0
 if [[ $REF =~ ^[0-9a-fA-F]{40}$ ]]; then PINNED=1; REF=$(printf '%s' "$REF" | tr 'A-F' 'a-f')
 elif [[ $REF =~ ^[0-9a-fA-F]{7,39}$ ]]; then echo "--ref $REF looks like a short commit id: pass the full 40-character id (or a branch name). Nothing was changed." >&2; exit 2; fi
 
-TEMP=""
 if [ -z "$SOURCE" ]; then
   HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
   if [ -n "$HERE" ] && [ -f "$HERE/../../machine/daemon.ts" ]; then SOURCE=$(cd "$HERE/../.." && pwd); fi
 fi
 if [ -z "$SOURCE" ]; then
   # A template with X's: GNU mktemp (Linux) refuses -t without them.
-  TEMP=$(mktemp -d "${TMPDIR:-/tmp}/ff-worker-src.XXXXXX")
+  SRCTMP=$(mktemp -d "${TMPDIR:-/tmp}/ff-worker-src.XXXXXX")
   # ff-factory is public: no credential helper and no prompt, so a keychain out of reach over ssh is never asked (w613).
   if [ "$PINNED" = 1 ]; then
     # A commit (w5516): exactly that commit, fetched by its id, or nothing.
-    { git init --quiet "$TEMP/src" &&
-      GIT_TERMINAL_PROMPT=0 git -C "$TEMP/src" -c credential.helper= -c credential.interactive=never fetch --quiet --depth 1 --no-tags https://github.com/Final-Factory/ff-factory.git "$REF" &&
-      git -C "$TEMP/src" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; } ||
-      { rm -rf "$TEMP"; echo "Could not download ff-factory at commit $REF (an anonymous git fetch of that commit failed): nothing was changed." >&2; exit 2; }
+    { git init --quiet "$SRCTMP/src" &&
+      GIT_TERMINAL_PROMPT=0 git -C "$SRCTMP/src" -c credential.helper= -c credential.interactive=never fetch --quiet --depth 1 --no-tags https://github.com/Final-Factory/ff-factory.git "$REF" &&
+      git -C "$SRCTMP/src" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; } ||
+      { rm -rf "$SRCTMP"; echo "Could not download ff-factory at commit $REF (an anonymous git fetch of that commit failed): nothing was changed." >&2; exit 2; }
   else
-    GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.interactive=never clone --quiet --depth 1 --branch "$REF" https://github.com/Final-Factory/ff-factory.git "$TEMP/src" ||
-      { rm -rf "$TEMP"; echo "Could not download the installer (an anonymous git clone of ff-factory failed): check the network, or run it from a local ff-factory checkout with --source DIR." >&2; exit 2; }
+    GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.interactive=never clone --quiet --depth 1 --branch "$REF" https://github.com/Final-Factory/ff-factory.git "$SRCTMP/src" ||
+      { rm -rf "$SRCTMP"; echo "Could not download the installer (an anonymous git clone of ff-factory failed): check the network, or run it from a local ff-factory checkout with --source DIR." >&2; exit 2; }
   fi
-  SOURCE="$TEMP/src"
+  SOURCE="$SRCTMP/src"
 fi
-trap '[ -n "$TEMP" ] && rm -rf "$TEMP"' EXIT
+# The EXIT trap (ff_end, above) removes it.
 if [ "$PINNED" = 1 ]; then
   # The code that runs must be the commit asked for, to the id, wherever it came from; else nothing is changed.
   HEADC=$(git -C "$SOURCE" rev-parse HEAD 2>/dev/null | tr 'A-F' 'a-f' || true)
@@ -266,14 +340,20 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${FFULEASE:-}" ] || UARGS+=(--ffu-slot-lease "$FFULEASE")
   [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${MCWRITERS:-}" ] || UARGS+=(--machine-config-writers "$MCWRITERS")
+  [ -z "${MSTANDARD:-}" ] || UARGS+=(--machine-standard "$MSTANDARD")
+  [ -z "${RUNNERPLACE:-}" ] || UARGS+=(--runner-place "$RUNNERPLACE")
+  [ -z "${ILGD:-}" ] || UARGS+=(--integrity-lock-game-data "$ILGD")
+  [ -z "${TLABELS:-}" ] || UARGS+=(--transcript-labels "$TLABELS")
   [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
   [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
   [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")
+  [ -z "${EFENCE:-}" ] || UARGS+=(--editor-fence "$EFENCE")
+  [ -z "${WPFENCE:-}" ] || UARGS+=(--worker-pref-fence "$WPFENCE")
   [ -z "${PFENCE:-}" ] || UARGS+=(--path-fence "$PFENCE")
   [ -z "${MFOLDERS:-}" ] || UARGS+=(--medium-agent-folders "$MFOLDERS")
   [ -z "${DTMP:-}" ] || UARGS+=(--daemon-tmpdir "$DTMP")
   # A local checkout given with --source is the daemon code too: no download at all.
-  [ -z "$SOURCE" ] || [ -n "$TEMP" ] || UARGS+=(--source "$SOURCE")
+  [ -z "$SOURCE" ] || [ -n "$SRCTMP" ] || UARGS+=(--source "$SOURCE")
   "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" "${UARGS[@]}" </dev/null
   exit $?
 fi
@@ -285,6 +365,7 @@ if [ -n "$SERVICE" ]; then SVC=(--service "$SERVICE"); elif [ -z "$INSTANCE" ]; 
 [ -z "${WFENCE:-}" ] || SVC+=(--worker-fence "$WFENCE")
 [ -z "${MCONFIG:-}" ] || SVC+=(--machine-config "$MCONFIG")
 [ -z "${MCWRITERS:-}" ] || SVC+=(--machine-config-writers "$MCWRITERS")
+[ -z "${MSTANDARD:-}" ] || SVC+=(--machine-standard "$MSTANDARD")
 [ -z "${MCFILE:-}" ] || SVC+=(--machine-config-file "$MCFILE")
 printf '%s\n' "$CRED" | "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" install --root "$ROOT" --portal-url "$PORTAL" \
   --max-sandboxes "$MAXSB" --max-agents-per-sandbox "$MAXAG" --max-unity "$MAXU" --slots "$SLOTS" ${SVC[@]+"${SVC[@]}"} --repo-url "$REPO" --credential-stdin $EXTRA

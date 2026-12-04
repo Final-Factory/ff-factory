@@ -764,7 +764,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      compares its expected files (`ffuFiles`, and the paths its title, brief and start prompt name, hubs left out) with the
      other FFU requests in flight and the open ffu pull requests updated in the last 72 h. On a match it starts all the same:
      its start prompt carries `sharedFilesNote` ("[ffu files shared with work in flight (w5197)] ... merge origin/main into
-     your branch before every push ..."), the start_agent reply names the files and with whom, its log gets "ffu files shared
+     your branch only when it conflicts ...", w7947), the start_agent reply names the files and with whom, its log gets "ffu files shared
      with work in flight (w5197), started anyway: ...", and each other open request it shares files with has its worker told
      once (`Agents.tellFfuShared` through `tellPrConflict`, mark "ffu files shared with wNNN (w5197)"; a request whose worker
      is stopped keeps the line in its log for its next turn). Nothing gates, queues or blocks on it, and override_duplicate
@@ -860,7 +860,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
 | `usage` | the vault token ("vault-lothsahn-1" or "vault-lothsahn-1 …EAAA") or the person whose Claude pool it is ("lothsahn", "lothsahn's pool"); another account by its email or label. Kept as the token's label; a ref nothing answers to is refused (w1126). `until`: the hold's end, filled in from the pool's first reset | that pool can serve a worker again (looked at each minute and on each usage reading), or `until` passes, whichever comes first; the request's worker is resumed then (w1126); another account when its meters are under 90% | 8 days |
 | `lock` | its name ("lab.lock"); `holder`: the request holding it; `until`: when to look again | the holder closes or reports, the nightly lab posts its next results (its run let go of the lock), or `until` passes | 1 day |
 | `time` | none; `until` | `until` passes | never |
-| `ci` | the pull request, "owner/repo#123" | none of its checks is still running (it says which failed: a failed, timed-out or cancelled run is finished too), or it merged or closed (`gh pr view`, at most every 2 minutes, w846; where GitHub refuses the checks, its head commit's Actions runs, w829). Checks it cannot read for 15 minutes clear it too, and its worker looks itself | 6 hours: it clears, and its worker looks at the hung run (w1094) |
+| `ci` | the pull request, "owner/repo#123" | none of its checks is still running (it says which failed: a failed, timed-out or cancelled run is finished too; runs that were only cancelled are told "cancelled, not failed", and a repo-wide CI hold parks the wait, w7945, "A repo-wide CI hold"), or it merged or closed (`gh pr view`, at most every 2 minutes, w846; where GitHub refuses the checks, its head commit's Actions runs, w829). Checks it cannot read for 15 minutes clear it too, and its worker looks itself | 6 hours: it clears, and its worker looks at the hung run (w1094) |
 | `pr` (w754) | the pull request, "owner/repo#123" | it MERGED (`gh pr view`, at most every 2 minutes). Closed without merging: it asks its requester. For "wait for #1291 to merge"; `ci` also clears when the checks finish unmerged, and a request closes later than its PR merges | 7 days |
 | `steam` (w2459) | none | the fleet has as many pool computers signed in to different Steam accounts as the pair run has legs (busy and offline ones count), or the request is no pair run that needs Steam (`steamPairShort`, [machines.md](machines.md) "Pair runs"). Set by FF Factory itself, never asked for: a Steam pair run is Blocked on it, not Queued, when the fleet lacks the computers; the gate names each computer and what it lacks | 7 days |
 
@@ -1595,6 +1595,135 @@ state with its count above the list: any number can be on at once, and the list 
 "All" or "Clear" turns them off. Each list's choice is kept in the browser (localStorage) across reloads (Lothsahn: "I'd
 like to be able to select multiple types"). Each row's state and reason follow its workers live.
 A Working row names the machine its working workers run on, after its id and before its people (w1104, lothsahn: "show which machine working runs are running on after the work item number and before the user"): `WorkLive.machines`, each machine once, the machine part of "<machine>/<slot>"; no other state shows one. An FFBox dev request reads "<operator> (FFBox)" in the row (w1105), and its detail names the operator once (no "reported by", no "for" when it is the same person) with a short "untrusted" marking (`shared/workLabels.ts`).
+
+### A repo-wide CI hold (w7945)
+
+On 2026-12-03 about 30 queued Final-Factory/ffu PR runs were cancelled so that ffu #1605, #1606 and #1607 would go
+first. Each cancel read as a finished CI ("1 of 1 workflow runs failed (ci: cancelled)") and woke its worker, and the
+workers re-ran their CI, which undid the cancel. Two things now stop that:
+
+- **A cancel is told as a cancel.** A CI wait whose runs or checks all ended cancelled, with none failed, reads
+  "N of M workflow runs cancelled, not failed (…)", and the worker it wakes is told that nothing in its change failed.
+  It is told to look for a message asking it to wait, and with none, to re-run the cancelled runs once
+  (`gh run rerun`) and block again. A mix of cancelled and failed runs is still a failure, read and told as before,
+  and so is one gate's failure next to another's cancel. GitHub also reports a job that hit its time limit as
+  cancelled, so the worker keeps the usual failure hints and is told to read the log first: a hang is its own to fix.
+  ffu's fail-fast (w3272) still ends the wait when a leg failed while others run, and when a cancelled leg ran on a
+  runner for 5 minutes or more (it may have hit its time limit). An owner's cancel of a whole run, whose cancelled legs
+  never ran that long, is settled cancelled instead (`ownerCancel` in server/blockerWatch.ts, review 15): an ffu batch
+  run stays in progress after a cancel while its `always()` crosscompare and culprit jobs wait for a runner (1 to 64
+  minutes in the clear-outs of 2026-12-03, one run 2 h 28 min), and was read "failed" in that window. When crosscompare
+  then runs, it fails (its hashcheck artifacts never arrived), and that job failure still wakes the worker as failed: 8
+  of the 36 cancelled batch runs of 2026-12-03 ended so (review 16). Only ffu's own `ci.yml` (`!cancelled()` on those
+  jobs) removes that; FF Factory reads a failed job as a failure. Every re-run note says to wait for a run still in
+  progress to end first (`gh run watch`). The rollup path's fail-fast and ff-pr's are unchanged. Auto-deploy still treats a cancelled run as not green.
+- **`ci_hold`**, an orchestrator tool, for owners only: a personal orchestrator of an owner sets one for its owner in
+  a turn that owner started (or with `words`, the owner's earlier message quoted verbatim; `turnOwnWords`), never on a
+  check-in or a worker's update alone, and the dispatcher only in a turn that owner started by writing to it, with no relayed message joined (`for`, checked
+  with `dispatcherHeardPerson` and the turn's `lastRequestedBy`; a notice or report naming an owner, another person's
+  turn, or the system payer does not count); a member's is refused. Set the hold before the runs are cancelled: a worker
+  woken by a cancel before it exists gets only the plain "cancelled, not failed" note. It records "PR CI on `<repo>` waits for PRs X, Y, Z merging" with who set it and why (the person's
+  words). The hold is kept on the open request it serves (`request`), with an id such as `w7942.h1`. One hold per
+  repo. Without arguments the tool lists the holds; `lift` with an id lifts one.
+
+While a hold is in place:
+
+- Every worker whose whole wait is CI on pull requests in that repo when the hold is set waits for the hold's PRs
+  instead. This is judged per worker: in a pair run one leg can be held while the other leg's wait on something else
+  stays. A worker that also waits on something else keeps its gates: a stand-in beside another gate of the same
+  worker would keep that gate's failure from waking it. If its CI then reads cancelled, that gate clears as ever while
+  the worker still waits on the rest (`cancelledBeside` keeps the fact), and when the worker is woken it is told that the
+  cancel is the hold's and to block on its CI again (which the hold then catches).
+  CI on the hold's own PRs runs as usual, and so does the CI of the request the hold serves; their workers, if their
+  runs were cancelled, are told to re-run them at once (their PRs are the ones going first).
+- **A hold never delays a real result.** The blocker watch keeps reading the CI it set aside and asks the ordinary `ci`
+  verdict of each held wait: one that would wake its worker without a hold (its runs passed or failed, its pull request
+  conflicts, merged or closed, no run exists for its head after 10 minutes, or its run has hung for 6 hours) is given
+  back at once (`ciHoldRelease`), without `afterHold`, and its worker is woken in that same look, at the same minute as
+  if it had never been held. So is one whose reading finished other than cancelled 5 minutes ago (as the sweep wakes a
+  live wait: a pull request merged at a head someone else moved), and one whose cancel may be a time-limit hang
+  (`ranLong`, below). Only a plain cancel stays held. A cancelled run on a pull request that conflicts with its
+  base is told as the conflict ("merge main in"), with or without a hold, since a re-run cannot help it, and the hold
+  never catches a conflicting, merged or closed pull request's CI (`ciHoldCatch`).
+- A CI wait set in that repo later runs as usual: green or failed, it wakes its worker as ever. Only when its runs end
+  cancelled, none failed, does the blocker watch (each minute) hold it like the others instead of waking it. A wait
+  that an earlier hold gave back is caught the same way by a new one.
+- A worker whose CI failed on another gate (in the same look, or earlier while it still waited on this one) is never
+  held: the failure wakes it as ever. So is one whose other CI wait cleared earlier with any other real result (passed,
+  hung, conflicts, no run: `resultBeside`, below). An earlier failure is kept on its remaining CI gates (`failedBeside`, the
+  failure's reason), so a later cancel wakes it as a failure that names the earlier one, never as "cancelled, do not
+  re-run".
+- Its CI gates are set aside (`WorkItem.ciHeld`), and one `pr` gate marked `ciHold` stands in for each worker whose
+  waits were set aside, in that worker's name (a pair run's legs keep their own). These never clear by themselves, and a
+  request never has more gates than before. A worker whose own `blocked_on` replaces its stand-in has moved on: its set
+  aside waits are dropped, not given back. A request holds one hold's record at a time: a second hold leaves it alone
+  until the first has given its waits back. A request that goes to a question keeps its stand-ins and what they stand
+  for, and gets its CI wait back once it is Blocked again. A closed request keeps them too while the hold holds
+  (`gatesAtClose`), and a reopen gives them back. A stall drops them. A stand-in with nothing kept behind it is removed,
+  and its worker resumes to look at its CI itself (the request too, if no other gate is left).
+- Its workers' pending check-ins are cancelled and kept, and are handed back when it unblocks.
+- A worker that is mid-turn is told once per hold (`WorkItem.ciHoldTold`, whatever re-blocks in between) with a
+  `[CI hold]` message: do not re-run, re-push or dispatch its CI, and end
+  the turn with its still-open line. A stopped worker is not woken, because waking is what undid the cancel.
+
+The hold clears when all its PRs have merged (or closed), when it is lifted, when its request closes, or after 24 hours.
+Then:
+
+- Each held request gets its CI wait back, oldest first, at most one a minute (the first at once). It stays Blocked on
+  CI. A wait keeps its own start time, so a run that hung before or during the hold still wakes its worker 6 hours after
+  it was set. One whose runs were read cancelled while held (`heldCancelled`) starts its clocks again at its re-run, when
+  the blocker watch sees it running (held or not), or, with no re-run seen, when the hold gives it back: an owner's
+  re-run hours into a hold is not "hung", and a re-run that does hang wakes its worker 6 hours after it started.
+- A held request moved to another computer takes its set-aside waits with it, in its new worker's name.
+- Its worker is woken once. If the owner's re-run finishes, green or red, the worker is woken then and told about the
+  hold. If its runs are still only cancelled 15 minutes after the hold gave this wait back (the first at the clear, the
+  rest a minute apart), the worker is woken to re-run them once itself and block on its CI again. A cancel in that window
+  that may be a time-limit hang (`ranLong`, below) wakes it at once, even one its worker was woken for during the hold
+  and blocked on again: that worker skips the 15 minutes.
+- A request whose worker moved on to another wait meanwhile just drops what was held.
+
+A worker is told "cancelled, not failed" per pull request whose CI was read cancelled, now or earlier while it still
+waited on more, and only when none of its waits failed: under a hold of that repo not to re-run (the hold's own PRs and
+request: re-run now), and with no hold the plain note (`cancelNotes`). A failure beside a cancel is told as a failure,
+and so is a run GitHub reports cancelled in which a job failed first (lint failed, then a clear-out cancelled the queued
+rest: 14 of 60 cancelled ffu PR runs read on 2026-12-03 in review 9): `ranLongOf` reads the jobs of a cancelled reading's
+runs and makes it a failure, worded "failed (ci: lint failure, then cancelled)".
+
+Known limits: a request whose gates are cleared by hand with only a stamp (no gate reason in the text) loses the fact
+that its CI was cancelled or held, and its worker is woken with the usual CI hints. A job cancelled at its time limit
+reads cancelled too (ffu#1328's first attempt, at its 90-minute limit). A hold tells it apart by its jobs (`ranLong`,
+`ranLongOf` in server/blockerWatch.ts): a cancelled job that ran on a runner for 5 minutes or more may be a time-limit
+hang, so its wait is not held and wakes its worker as without a hold, told of the hold and to read the log for a hang
+first. That wake comes once per cancel and setter: a CI wait on the same cancel (its runs and attempts, `cancelId`) set
+by the same setter after the watch first read it on one of theirs (the worker found no hang and blocked again, as its
+note says) is held like any cancel (`ranLongSeen` in BlockerWatch; reviews 8 and 9). A re-run is a new cancel: if it
+hangs again, its worker is woken again. `ranLongSeen` is in memory, so after a portal restart such a re-blocked wait
+wakes its worker once more (then it is held). A worker with several CI waits, one of which cleared with anything but a
+plain cancel while it still waited on the others (it passed, hung for 6 hours, conflicts, had no run, could not be read,
+or was cancelled after a job may have hit its time limit, told by the note the reading ends with, which names its pull
+request: `ranLongNote`), is never set aside by a hold, as with a failure beside (`resultBeside`, reviews 10 and 12): its
+later cancel wakes it at the same minute as without a hold. That is read from the reasons' text alone, so a time-limit
+cancel its worker was already woken for, then blocked on again beside another wait, still keeps the hold off that
+worker: one extra wake, never a later one (review 11). A queued job that an owner cancelled has no runner (measured 2026-12-03 on Final-Factory/ffu: the jobs of the
+15:53Z clear-out have no `runner_name`, and their `started_at` is when they were queued, up to 80 minutes before the
+cancel). Jobs that cannot be read, more than ten cancelled runs, and a check read with no times count as `ranLong` too, and so
+does a check on the per-PR check list (`checksState`) that took 5 minutes or more from its start to its cancel: that list
+shows no runner, so if its start is when it was queued, an owner's clear-out of a long-queued check wakes its worker once:
+the hold errs to waking. A job with a time limit under 5 minutes is held like an owner's cancel. A request holds one hold's record at a time, and a hold takes a worker's CI waits only when all of them are in its
+repo. A pair run whose legs wait in two held repos is held by the first only: a cancel in the other repo wakes its
+worker with the plain "cancelled, not failed" note. One worker whose cancelled CI is in two repos is held by neither:
+it is woken, told of the hold, and told to block on the hold's pull requests merging instead of its CI, then re-run once
+(`crossHoldNote`; told to block on its CI again, it would be woken at every cancel: review 13). Such a worker then
+waits on the hold's pull requests themselves, so if the hold is lifted or lapses before they merge, it waits on until
+they merge or close (review 14). Which repos count is read from its own cancelled pull requests, in lower case; a pair
+run's legs' reasons are joined, so a leg in another repo can give a one-repo worker this note too.
+Two held requests waiting on the same pull request's CI are given back a minute apart, so if no re-run starts, both
+workers are woken to re-run it (without a hold only one is, w5845): one extra wake and a duplicate re-run (review 13).
+
+The code is in server/ciHold.ts; `Orchestrators.ciHold`, `applyCiHold`, `ciHoldsPass` (run at the start of each
+blocker-watch look), `ciHoldRelease` (a held wait whose own verdict would wake its worker) and `ciHoldCatch` (a cancel in
+a held repo); and the `afterHold` and cancelled-on-a-conflict branches of the `ci` verdict in shared/blockers.ts. Tests:
+server/w7945CiHold.test.ts and server/w7945CiHoldWatch.test.ts (through the whole blocker-watch look).
 
 ### Capacity is never a question (w2147)
 
@@ -2637,6 +2766,49 @@ clear?"
 - **ask_person cards are not listed twice**: they stay on the Waiting on input tab (w1868), and the bubble's foot links
   there when the chat has open questions.
 - Each person's list is their own chat's, so Ben's and lothsahn's are separate.
+
+### Quiet chat: routine harness turns hidden (w7859)
+
+lothsahn, 2026-12-03: "You provide status updates on all jobs. I don't really need all of these. I really only care when you
+have a question for me or when you answer a question of mine. Is there some way to silence a lot of this noise without
+breaking the site?", and: "Make that setting a toggle in case I want to debug, but leave it to hide the noise by default."
+
+- **The setting**: `orchestrator.quietChat`, per person (`{ "lothsahn": true }`; set_app_config, from Ben's or Lothsahn's own orchestrator in
+  a turn they started, or the dispatcher through a request; not owner-only), off for anyone not named. Each write is merged into the map in effect, so setting one person's keeps
+  everyone else's; `{ "lothsahn": null }` drops that person (a plain `null` still clears the whole map). A person whose
+  setting changed gets a `[settings] Quiet chat is now on/off` line in their orchestrator at once (none is made for it; a
+  stopped one wakes for that one turn), since the brief line below is built only when an orchestrator starts. It is read live: the page state carries
+  `config.quietChat` for the signed-in person (`server/index.ts` appStateIn), so a page shows the change at its next load.
+- **What it hides**: in that person's own chat only, a turn no person started that has nothing for them
+  (`quietSeqs`, `shared/quietTurns.ts`). Each message in is a turn of its own, closed by the result that answers it (the
+  result's `answers` uuids: a message queued while a turn ran gets a result of its own, w2007; a result without `answers`
+  closes them all, as one). Where the record is not clean it fails open: a turn left with no result (a restart or a stop
+  cut it off) shows with the stretch that follows it, and a result naming no open turn hides nothing. A turn is hidden, whole (the harness line, the tool calls, the reply), unless it
+  holds any of:
+  - a message of a person (theirs, or one that came in mid-turn), or a reaction of theirs;
+  - a harness line that needs them (`parseNotice(...).attention`: `[needs you]`, a `[person message]`, a worker's
+    permission wait, a dispatcher's question, a blocked editor, a standing agent's delegation), a `[heartbeat]`, a
+    `[from another owner]` or `[from another person]` note, the `[app restarted]` line that picks their cut-off turn
+    up again, or a `[dispatch]` that says stalled, may wait forever or hands them a request;
+  - an ask_person call, a permission wait, an error or a failed turn;
+  - a reply that says anything: only an empty reply, marks and punctuation ("-", "—", "…") or a bare "ok", "noted",
+    "ack", "nothing for you here" or "no action needed" counts as nothing (`isTrivialReply`). A `[for you]`
+    message is never trivial.
+  A turn still running is judged on what it holds so far, so it appears the moment it says something.
+- **No quiet mark** (the design question in w7859): the empty or "-" reply is the mark. An explicit mark (a tool or a tag
+  the orchestrator sets) would hide whatever it was set on, so one slip hides a turn that does say something; the rule here
+  fails open, since any word, question or card shows the turn. The person's brief gets one line while the setting is on
+  (`personalBrief`, "quiet chat on (w7859)"): reply "-" to a routine harness turn with nothing they need, and put what
+  they must see in words, a `[for you]` message or ask_person. Nothing else the orchestrator does changes: it runs every
+  harness turn and manages work as before.
+- **Nothing is lost**: only the page leaves the turns out (`Transcript`'s `hideRoutine`). The transcript, the logs,
+  search_transcripts, agent_transcript and the cost records keep every turn.
+- **The toggle**: with quiet chat on, the chat's menu (Conversation options) has "Show routine turns", which brings the
+  hidden turns back in this tab (kept across a reload for up to 6 hours, `useKeptState`), for debugging. A search hit or
+  a quote that points into a hidden turn shows them all again until the box is flipped. A routine reply still streaming
+  ("-") is not drawn. Someone else's chat, read only, always shows every turn.
+- **Not changed**: the turn-end push and in-page notice (`server/notify.ts`) still fire for a hidden turn (a follow-up
+  of w7859 may quiet them too).
 
 ## Evidence and labels
 
@@ -4098,6 +4270,13 @@ alone (`personMessageView`, w3297). The orchestrator prompt's "How to work" says
   8-character prefix two sessions share, an id in code, a link or a path stays text. Matcher: `shared/idLinks.ts`
   (tests `server/idLinks.test.ts`); rendering: `web/src/components/IdLink.tsx`, switched on by `OrchestratorView.tsx`
   for the orchestrators' chats only (e2e `e2e/idLinks.spec.ts`).
+- A request's link (`w7814`, here or in a notice) opens the Requests tab scrolled to that request, its row open and
+  highlighted for a moment (w7954); clicked again while the tab is on it, it scrolls and highlights again. When your
+  filters would hide it (a live-state chip it is not in, or a stalled or closed request with that list folded), it is
+  shown anyway above the list, marked "shown from link", for this visit only: your saved filters do not change, and
+  once you leave the tab (another page, another tab) and come back through the sidebar or the Requests tab, the list
+  is as your filters say and the request is gone. Back to the link's own address (`#/dispatcher/w7814`) is the link
+  again. Logic: `shared/ledgerLink.ts` (tests `server/ledgerLink.test.ts`); e2e `e2e/requestLink.spec.ts`.
 - Decisions arrive in your chat as one-line notices ("Merged into w15: “Belts drop items…”") that open the request.
 - A message from another person arrives in your chat as an amber notice, open, with their name and text ("Lothsahn:
   Could you run the firewall script on BEAST?"); Open goes to their chat. Until you open your chat, the sidebar's

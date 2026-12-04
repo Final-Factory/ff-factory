@@ -78,7 +78,7 @@ import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
-import { ISOLATION_VALUES, ISOLATION_VAR, isolationSetting } from '../server/workerIsolation.ts';
+import { ISOLATION_VALUES, ISOLATION_VAR, healWorkerHomes, isolationSetting } from '../server/workerIsolation.ts';
 import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
@@ -125,7 +125,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -144,9 +144,12 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
+import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheBreaker.ts';
+import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
-import { moveOps, placeStateStore } from './runnerMove.ts';
+import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
@@ -155,6 +158,7 @@ import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, r
 import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
+import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
@@ -170,7 +174,7 @@ import { ensureOwnDir } from './ownDir.ts';
 import { ensureEditorHome, existingEditorStatusDirs, editorStatusDir } from './editorHome.ts';
 import { TimedRunner, timedRunEnv } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
-import { findFixtures, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
+import { findFixtures, fixturesDir, installFixture, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
 import { timedRunFromMachine } from './timedRunPack.ts';
 import { readBenchState } from './benchState.ts';
 import { attachmentLine, fetchingDetail, playerAttachmentOf } from '../shared/attachments.ts';
@@ -187,8 +191,8 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
-import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
@@ -356,6 +360,12 @@ export interface DaemonConfig {
    */
   editorTmpdir?: 'on' | 'off';
   /**
+   * w8023: the Unity MCP uv cache warm's guard (machine/sharedCaches.ts warmUvCache). Unset or "enforce": only the pinned
+   * mcpforunityserver from PyPI, wheels only, no Python download, filled with `uv pip install --target` (nothing of the cache
+   * runs as the daemon). "warn" is the way back: the old uvx warm, logging what enforce would refuse. Read at the daemon's start.
+   */
+  uvWarmGuard?: 'warn' | 'enforce';
+  /**
    * w6000: "on" (the default when unset) points the daemon's own TMPDIR, TEMP and TMP at `<root>/tmp-daemon`
    * (machine/daemonTemp.ts), so its os.tmpdir() and what it starts write inside the worker root. Set remotely by `ops_worker
    * machine_update daemon_tmpdir`, read at the daemon's start; "off" is the recovery.
@@ -435,6 +445,14 @@ export interface DaemonConfig {
    * w6861: a runner not owned is left alone. Read at the daemon's start.
    */
   ownRunners?: string[];
+  /**
+   * w7864: the shared Rust compile cache of the ffu builds (docs/ffu-sandboxes.md "The compile cache", machine/compileCache.ts):
+   * `url` the LAN cache server (`http://host:port`; none: no remote level), `gb` the local disk cap (default 10), `off` no cache
+   * at all, `cargoEnv` the CARGO_* the slots export with the cache on (default: CI's check job env on every platform, compileCache.ts ciCargoEnv).
+   * The local folder is always `<root>/cache/sccache`. The same on every OS; read live (at most once a minute), so an
+   * edit reaches the runners and the next `ffu-slot take` without a daemon restart.
+   */
+  compileCache?: { url?: string; gb?: number; off?: boolean; cargoEnv?: Record<string, string> };
   /**
    * w6861: "enforce" (the default when unset) leaves another instance's runners alone; "warn" manages every runner as before and
    * only says once which it would leave (stage 1, #1591): the switch back if enforcing leaves a runner of this instance's
@@ -524,6 +542,10 @@ export interface DaemonConfig {
    * itself; set remotely by `ops_worker machine_update machine_config_writers`; off on every machine until lothsahn's go.
    */
   machineConfigWriters?: 'warn' | 'enforce';
+  /** w7745: "heal" (unset) has every install and update raise this machine to the switches lothsahn approved (shared/machineStandard.ts HEAL); "warn" only reports. */
+  machineStandard?: 'warn' | 'heal';
+  /** w7745 (w7780 review F1): switches an explicit flag lowered below the standard; the heal leaves them (shared/machineStandard.ts healKeep). */
+  machineStandardKeep?: string[];
   /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
@@ -936,6 +958,16 @@ export class Daemon {
   readonly benchQuiet: BenchQuiet;
   readonly loadGate: LoadGate;
   readonly runnerUnits: RunnerUnits;
+  /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
+  private compileEnv: () => [string, string][] = () => [];
+  /** w7864: daemon.json compileCache.cargoEnv now (CI's CARGO_* variables the slots' builds export with the cache on). */
+  private compileCargoEnv: () => Record<string, string> = () => ({});
+  /** w7864: watches the cache server for the slots' servers that have the remote level (machine/compileCacheBreaker.ts); none in a test daemon. */
+  private compileBreaker?: CacheBreaker;
+  /** w7864: each CI runner's `<work folder>/.ff-compile-cache.env`, which ci-actions' rust-cache.sh reads at a job's start (machine/runnerCacheFile.ts); nothing restarts for it. */
+  private runnerCache?: RunnerCacheFiles;
+  /** w7864: the machine-wide registry of the compile cache's sccache server ports (machine/compileCachePorts.ts); a daemon of a test has none. */
+  private compilePorts: PortRegistry = { port: () => undefined };
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
   /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
@@ -1207,12 +1239,14 @@ export class Daemon {
 
   constructor(cfg: DaemonConfig, makeSession?: SessionFactory, probes: Probes = REAL_PROBES, poolDeps?: PoolDeps, guardEffects?: MachineGuardEffects, voiceDeps?: Partial<ConstructorParameters<typeof DaemonVoice>[2]>, reaperDeps?: ReaperDeps, leftoverDeps?: Partial<LeftoverDeps>, liveDeps?: (sandbox: string) => LiveDeps) {
     this.cfg = cfg;
-    // w5576: the portal hosts it follows. Stage 1 warns only: what pinning would refuse is logged, kept and reported.
+    // w5576/w5715: the portal hosts it follows. Its own portalUrl and previousPortalUrl are always dialled (an unpinned
+    // one is logged, kept and reported); a relocate, or a review or attachment fetch's redirect, to an unpinned host is refused
+    // (enforce mode); an update bundle's redirect is only reported (portalPin.ts portalFetch).
     this.pin = new PortalPin(pinnedHosts(cfg.pinnedPortalHosts), PortalPin.fileFor(cfg.configFile), (line) => log(line));
     for (const [url, what] of [[cfg.portalUrl, 'the portal URL in daemon.json'], [cfg.previousPortalUrl, 'the portal URL before a relocate, in daemon.json']] as const) {
       if (url) this.pin.check('dial', url, what);
     }
-    onPortalRedirect((from, to) => void this.pin.check('redirect', to, `the portal redirected ${hostOf(from) ?? from} to ${to}`));
+    onPortalRedirect((from, to, refusable) => this.pin.redirect(from, to, refusable));
     this.liveDeps = liveDeps;
     this.guardEffects = guardEffects;
     this.fence = new FenceGate({ wanted: fenceWanted(cfg, process.platform), kind: fenceKindFor(process.platform), machine: cfg.id, changed: (r) => this.send({ type: 'worker_fence', fence: r }) });
@@ -1576,6 +1610,28 @@ export class Daemon {
     // w5263, w5264: a Linux machine's CI runner units start again after a full disk, a listener stuck busy after its job's
     // worker died is restarted, and each unit outlives one job's OOM kill (machine/runnerUnits.ts)
     const userUnits = path.join(os.homedir(), '.config', 'systemd', 'user');
+    // w7864: the compile cache's FF_* pairs, daemon.json's compileCache read live (machine/compileCache.ts); empty until sccache is placed
+    const compileEnv = compileCacheEnvSource(cfg, real, log);
+    this.compileEnv = compileEnv;
+    this.compileCargoEnv = compileCacheCargoEnvSource(cfg, real);
+    const portsFile = real ? portRegistryFile(cfg.root) : undefined;
+    if (portsFile) this.compilePorts = portRegistry(portsFile, { lockWaitMs: DAEMON_LOCK_WAIT_MS });
+    else if (real && process.env.FF_SCCACHE_PORTS_FILE) log(`compile cache: FF_SCCACHE_PORTS_FILE=${process.env.FF_SCCACHE_PORTS_FILE} is not inside the worker root: refused, so no compile cache port is given (w7864)`);
+    const compilePorts = this.compilePorts;
+    if (real && cfg.root) {
+      const root = cfg.root;
+      const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
+      this.compileBreaker = new CacheBreaker(realBreakerDeps({
+        sccache: () => env('FF_SCCACHE'),
+        dir: () => env('FF_COMPILE_CACHE_DIR'),
+        url: () => env('FF_COMPILE_CACHE_URL'),
+        slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
+          const port = compilePorts.port(slotPortKey(root, id));
+          return port === undefined ? [] : [{ id, port, checkout: slotCheckout(root, id), tmp: path.join(slotDir(root, id), 'sccache-tmp') }];
+        }),
+        log,
+      }));
+    }
     this.runnerUnits = new RunnerUnits({
       units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
@@ -1644,6 +1700,20 @@ export class Daemon {
         opsRunner: (root) => isOpsRunner(root),
         owns: (root) => owners.mine(root, 'runner env'),
         healMode: () => runnerEnvHealMode(cfg),
+        // w8040: Windows starts a registered runner found with no listener again (macOS: launchd's KeepAlive does)
+        ...(envPlatform === 'win32'
+          ? {
+              reviveMode: () => runnerEnvHealMode(cfg),
+              agentName: (root: string) => readRegistration(root)?.agentName,
+              moving: (root: string) => {
+                if (!cfg.root) return false;
+                const st = readJsonFile<PlaceState>(placeStateFileOf(cfg.root));
+                return (Array.isArray(st?.moves) ? st.moves : []).some(
+                  (m) => m.phase !== 'done' && m.phase !== 'failed' && (sameRoot(m.from, root, 'win32') || sameRoot(m.to, root, 'win32')),
+                );
+              },
+            }
+          : {}),
         // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
         hookRestartMode: () => ciHookRestartMode(cfg, real),
         hookEnv: (root) => readHookEnv(root),
@@ -1667,6 +1737,16 @@ export class Daemon {
       if (!real || process.platform !== 'linux') return [];
       return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
     };
+    if (real && cfg.root) {
+      this.runnerCache = new RunnerCacheFiles({
+        platform: process.platform,
+        root: cfg.root,
+        serves: (root) => isFfuRunner(readRegistration(root)),
+        runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
+        env: (root) => withRunnerPort(compileEnv(), root, compilePorts, process.platform),
+        log,
+      });
+    }
     this.runnerPlace = new RunnerPlace({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
@@ -2975,6 +3055,8 @@ export class Daemon {
       log(`github apps: could not write the gh shim: ${(e as Error).message}`);
     }
     this.timers.push(setInterval(loopLabel('timer slotTick', () => void this.slotTick()), 5_000));
+    if (this.runnerCache) this.timers.push(setInterval(loopLabel('timer runnerCache.tick', () => void this.runnerCache?.tick()), 60_000));
+    if (this.compileBreaker) this.timers.push(setInterval(loopLabel('timer compileBreaker.tick', () => void this.compileBreaker?.tick()), BREAKER_EVERY_MS));
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
     this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
@@ -3080,8 +3162,8 @@ export class Daemon {
       const root = this.cfg.root;
       void (async () => {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
-          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
-          if (m) log(m);
+          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx }, uvWarmGuardOf(this.cfg.uvWarmGuard))).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
+          if (m) for (const l of m.split('\n')) log(l);
         }
       })();
     }
@@ -3310,7 +3392,8 @@ export class Daemon {
     if (bad) return this.send({ type: 'relocate_result', id, ok: false, error: bad });
     const before = this.cfg.portalUrl.replace(/\/+$/, '');
     if (url === before) return this.send({ type: 'relocate_result', id, ok: true });
-    // w5576: a portal moves only to a pinned host (warn mode: an unpinned one is logged, kept and reported, and followed).
+    // w5576/w5715: a portal moves only to a pinned host. Refused here, the daemon stays on the portal it has (nothing is
+    // written, the link is not closed), and the portal's relocateAll takes the ok:false like any other refusal.
     if (!this.pin.check('relocate', url, `a relocate from ${before} to ${url}`)) {
       return this.send({ type: 'relocate_result', id, ok: false, error: `${hostOf(url) ?? url} is not a portal host this machine follows (w5576, docs/portal-pin.md): add it to PINNED_PORTAL_HOSTS and roll that out first` });
     }
@@ -3590,8 +3673,9 @@ export class Daemon {
       const r = await readPortalSshAudit({ cfg, root: this.cfg.root, run });
       if (!r) return;
       const line = auditLine(r.audit, { ...(r.admin !== undefined ? { admin: r.admin } : {}), ...(cfg.unused ? { unused: true } : {}) });
-      log(`portal ssh key (w7722, warn only, nothing refused): ${line}`);
-      this.send({ type: 'portal_ssh_audit', line, warnings: r.audit.warnings.length, at: new Date().toISOString() });
+      // w7957: in enforce the installer and updater write the strict line; the audit still only reads and reports.
+      log(`portal ssh key (w7722, ${cfg.mode === 'enforce' ? 'enforce (w7957)' : 'warn only, nothing refused'}): ${line}`);
+      this.send({ type: 'portal_ssh_audit', line, warnings: r.audit.warnings.length, at: new Date().toISOString(), mode: cfg.mode });
     } catch (e) {
       log(`portal ssh key audit (w7722): ${(e as Error).message}`);
     } finally {
@@ -4109,6 +4193,9 @@ export class Daemon {
     // w7004 step 4: and the pinned gh's folder (tools\gh\bin, the daemon's gh-<version>/bin), the one the gh-app shim's
     // findRealGh, ff-pr and agents' shells then find first. With none placed yet, the computer's gh on PATH, as before.
     const ghExe = this.pinnedGhDecision();
+    // w8014: and Google's pinned Antigravity CLI's folder (tools\agy\bin, the daemon's agy-<version>/bin), so `agy` runs the
+    // pinned one; nothing routes an agent to it.
+    const agyExe = this.pinnedAgyDecision();
     // w7004 step 6: and the agents' python's folder, so `python` (and on Mac and Linux `python3`) and uv's own interpreter
     // search find it first. With none placed yet, the python on PATH, as before.
     // w7183: and the pinned Rust's toolchain bin (rustc, cargo, clippy, rustfmt 1.94.0 themselves, no rustup proxy), named in
@@ -4118,12 +4205,23 @@ export class Daemon {
     const rustBin = rust && path.dirname(rust.rustc);
     if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;
     else if (this.cfg.root) env.FF_PINNED_RUST_WHY = this.pinnedRustWhy;
+    // w7864: and where the compile cache is (FF_SCCACHE, FF_COMPILE_CACHE_DIR, _GB, _URL), which `ffu-slot take` reads to add
+    // its RUSTC_WRAPPER lines. Nothing while the sccache is not placed or the cache is off.
+    const cc = this.compileEnv().filter(([, v]) => v);
+    for (const [k, v] of cc) env[k] = v;
+    // and CI's CARGO_* variables (compileCache.cargoEnv), which the cache keys on, so a slot's build exports them with the cache on
+    if (cc.some(([k]) => k === 'FF_SCCACHE')) env[COMPILE_CACHE_CARGO_ENV_VAR] = JSON.stringify(this.compileCargoEnv());
+    // and the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot read it
+    if (this.cfg.root && cc.some(([k]) => k === 'FF_SCCACHE')) {
+      const ports = slotPortsText(this.cfg.root, Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => i + 1), this.compilePorts);
+      if (ports) env.FF_SCCACHE_SLOT_PORTS = ports;
+    }
     // w7004: on Mac and Linux, the installer's pinned node's bin (pinnedNodeDecision), so `node` and `npm` are 24.22.1 there too.
     const posixNode = this.pinnedNodeDecision();
     // w7462: and the pinned claude's folder (pinnedClaudeDir), so a plain `claude` in their shells (plugin scripts, `claude
     // -p`) is the one they run, not the profile's self-updating copy that PATH's npm or ~/.local/bin folder holds. With none,
     // or a folder that holds anything else, PATH stays as it was and the daemon's log says why (warn-only: nothing removed).
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -4757,17 +4855,28 @@ export class Daemon {
     };
     // fetch_lab_fixture (docs/intake.md, "Nightly e2e regressions", w3939): the portal has the lab's fixture from its store, or
     // from the computer that holds them (up to 15 min for a big save), then it comes here like an attachment.
+    // w5616: and the daemon adds it to <root>/nightly-history/fixtures itself (installFixture), which under the per-slot
+    // fence only the night's own slot may write; the agent copies it only when that was skipped, as the text then says.
     all.fetch_lab_fixture = async (args) => {
-      const r = JSON.parse(await call('fetch_lab_fixture', 1_200_000)(args)) as { text: string; refs: AttachmentRef[] };
+      const r = JSON.parse(await call('fetch_lab_fixture', 1_200_000)(args)) as { text: string; refs: AttachmentRef[]; install?: { name?: unknown; line?: unknown } };
       const folder = this.entries.get(sessionId)?.spec?.cwd;
       if (!folder) throw new Error('this session has no working folder on this machine yet');
       const lines: string[] = [];
+      let text = r.text;
       for (const ref of r.refs) {
         const dest = await prepareInbox(folder, ref);
         await fetchAttachment(this.cfg.portalUrl, this.cfg.token, ref, dest);
         lines.push(attachmentLine({ ...ref, path: dest }));
+        const inst = r.install;
+        if (r.refs.length === 1 && inst && typeof inst.name === 'string' && typeof inst.line === 'string' && text.includes(inst.line)) {
+          const dir = fixturesDir(this.cfg.root ?? '');
+          const got = await this.sharedWrite(() => installFixture(this.cfg.root, dest, inst.name as string, ref.sha256), [dir]);
+          if (got.state === 'skipped') log(`fetch_lab_fixture: ${inst.name} not added to the fixtures folder: ${got.why}`);
+          else text = text.replace(inst.line, `${got.state === 'installed' ? 'Added' : 'Already'} at ${got.file} by this computer's FF Factory, so scripts/nightly/ffnightly.py finds it as lab:${inst.name}; no copy needed.`);
+          if (got.state === 'skipped') text = text.replace(inst.line, `${inst.line} (FF Factory could not add it: ${got.why}.)`);
+        }
       }
-      return [r.text, ...(lines.length ? ['In your Inbox (a lab fixture):', ...lines] : [])].join('\n');
+      return [text, ...(lines.length ? ['In your Inbox (a lab fixture):', ...lines] : [])].join('\n');
     };
     // fetch_review (w4926, docs/review.md "Getting review files back"): review files from the portal's computer, the same way.
     all.fetch_review = async (args) => {
@@ -5171,6 +5280,14 @@ export class Daemon {
     else delete process.env[ISOLATION_VAR];
     if (asked !== undefined && setting === undefined) log(`WARNING worker isolation: daemon.json workerIsolation ${JSON.stringify(asked)} is not one of ${ISOLATION_VALUES.join(', ')}: off (w7343)`);
     else if (setting && setting !== 'off') log(this.cfg.root ? `worker isolation: ${setting}: each sandbox agent's own home and configs in ${path.join(this.cfg.root, 'home', 'workers')} (w7343)` : `worker isolation: ${setting} asked, but no worker root: off (w7343)`);
+    // w7805: homes made before AppData was part of one get it now, not at their next launch
+    if (this.cfg.root) {
+      try {
+        for (const line of healWorkerHomes(this.cfg.root)) log(line);
+      } catch (e) {
+        log(`WARNING worker isolation: the worker homes' AppData folders were not checked (${(e as Error).message}) (w7805)`);
+      }
+    }
   }
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);
@@ -5205,6 +5322,7 @@ export class Daemon {
   }
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
+  private pinnedAgyMemo?: string | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
   private pinnedRustWhy = 'not looked for yet';
@@ -5295,6 +5413,19 @@ export class Daemon {
     return this.pinnedGhMemo ?? undefined;
   }
   /**
+   * w8014: Google's pinned Antigravity CLI (agy), decided once (sharedCaches.ts pinnedAgy) and logged: its folder goes on
+   * agents' PATH once it is placed; else none, and a plain `agy` finds whatever PATH holds, as before. The daemon never runs it.
+   */
+  private pinnedAgyDecision(): string | undefined {
+    if (this.pinnedAgyMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedAgy(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedAgyMemo = found ?? null;
+      log(found ? `agy: the pinned Antigravity CLI ${PINNED_AGY.version} at ${found} (w8014)` : `agy: the pinned Antigravity CLI is not placed here yet (${why})`);
+    }
+    return this.pinnedAgyMemo ?? undefined;
+  }
+  /**
    * w7004: the rustc and cargo the baseline probe runs (sharedCaches.ts pinnedRust), decided once and logged: the pinned
    * toolchain once it is placed, else undefined and the probe asks the PATH. Warn-only: nothing else runs them. The Windows
    * stamp check hashes the whole copy (about 600 MB), so it is not done per probe. A miss is looked at again a minute later
@@ -5341,12 +5472,15 @@ export class Daemon {
   }
 
   private slotCachesMemo?: SlotCaches | null;
-  /** w5615: the clone keeper, with the shared lock on or warn and a worker root. */
+  /**
+   * w5615: the clone keeper, with a worker root. w8088: under off too, where it only removes the folders of gone sandboxes
+   * (SlotCaches.tick): a machine that had warn or on keeps its clones otherwise.
+   */
   private get slotCaches(): SlotCaches | undefined {
     if (this.slotCachesMemo === undefined) {
       const root = this.cfg.root;
       this.slotCachesMemo =
-        root && this.sharedLock !== 'off'
+        root
           ? new SlotCaches({
               root,
               setting: this.sharedLock,
@@ -5365,6 +5499,18 @@ export class Daemon {
                 await removeTree(dir);
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
+              // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
+              stillThere: (id) => {
+                const sb = this.sandboxRoot();
+                return [this.light.pathOf(id), this.pool.pathOf(id), sb ? path.join(sb, id) : undefined].some((p) => !!p && fs.existsSync(p));
+              },
+              // w8088: each idle listed slot's uv clone, daily (--no-config: no uv.toml a worker left there is read).
+              pruneUv: async (dir) => {
+                const uv = this.pinnedUvDecision()?.uv ?? findUv();
+                if (!uv) return { error: 'no uv found' };
+                const { out, error } = await runQuiet(uv, ['--no-config', 'cache', 'prune', '--cache-dir', dir], UV_PRUNE_TIMEOUT_MS);
+                return error ? { error } : { bytes: prunedBytes(out) };
+              },
               log: (l) => log(l),
             })
           : null;
@@ -5913,7 +6059,7 @@ export class Daemon {
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
         const server = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
-        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
+        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx }, uvWarmGuardOf(this.cfg.uvWarmGuard))).then((m) => { for (const l of m.split('\n')) log(l); }).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.
@@ -6857,7 +7003,7 @@ export class Daemon {
       case 'portal_ssh': {
         // w7722, warn only: the portal's key and addresses; the audit runs 3 minutes on (after the connect's own work),
         // then hourly. A reconnect replaces the settings; the hourly timer is set once.
-        this.portalSshCfg = { addrs: Array.isArray(msg.addrs) ? msg.addrs.filter((x) => typeof x === 'string') : [], mode: 'warn', ...(typeof msg.blob === 'string' && msg.blob ? { blob: msg.blob } : {}), ...(msg.unused ? { unused: true } : {}) };
+        this.portalSshCfg = { addrs: Array.isArray(msg.addrs) ? msg.addrs.filter((x) => typeof x === 'string') : [], mode: msg.mode === 'enforce' ? 'enforce' : 'warn', ...(typeof msg.blob === 'string' && msg.blob ? { blob: msg.blob } : {}), ...(msg.unused ? { unused: true } : {}) };
         // One pending first audit: a reconnect replaces it rather than adding another timer (w7729).
         if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
         this.portalSshFirst = setTimeout(loopLabel('timer portalSshAudit.first', () => void this.auditPortalSshKey()), 3 * 60_000).unref();
@@ -7477,6 +7623,46 @@ async function runnerPowerShell(script: string): Promise<string> {
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs: 60_000 });
   if (r.code !== 0) throw new Error(`powershell exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
   return r.stdout;
+}
+
+/**
+ * w7864: the compile cache's FF_* pairs (compileCacheEnv) from daemon.json's compileCache read now, kept 60 s so the runner
+ * loops do not hash the sccache folder at every look; what daemon.json's compileCache holds that makes no sense is said once.
+ * daemon.json unreadable: the startup config's. Empty (nothing to change) while no root is set or the sccache is not placed.
+ */
+export function compileCacheEnvSource(cfg: DaemonConfig, real: boolean, log: (line: string) => void, now: () => number = Date.now): () => [string, string][] {
+  let at = -Infinity;
+  let last: [string, string][] = [];
+  const said = new Set<string>();
+  return () => {
+    if (!real || !cfg.root) return [];
+    if (now() - at < 60_000) return last;
+    const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+    const raw = file ? file.compileCache : cfg.compileCache;
+    last = compileCacheEnv(cfg.root, raw, process.platform, {
+      why: (w) => {
+        if (said.has(w)) return;
+        said.add(w);
+        log(`compile cache: ${w} (w7864)`);
+      },
+    });
+    at = now();
+    return last;
+  };
+}
+
+/** w7864: daemon.json compileCache.cargoEnv (compileCacheCargoEnv: its default when absent or bad), read live and kept 60 s. */
+export function compileCacheCargoEnvSource(cfg: DaemonConfig, real: boolean, now: () => number = Date.now): () => Record<string, string> {
+  let at = -Infinity;
+  let last: Record<string, string> = compileCacheCargoEnv(undefined).env;
+  return () => {
+    if (!real || !cfg.root) return last;
+    if (now() - at < 60_000) return last;
+    const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+    last = compileCacheCargoEnv(file ? file.compileCache : cfg.compileCache).env;
+    at = now();
+    return last;
+  };
 }
 
 /** w5834, w7013: one variable of a Linux process's environment as it started (null unset); undefined when unreadable. */

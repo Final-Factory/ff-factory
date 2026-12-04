@@ -15,7 +15,8 @@
 //    the official zip, checked by its SHA-256 in the script, supplies. No registration token is used;
 // 3. runs ffu's own tools/ci-runners/install-ffu-runner.ps1, fetched at a pinned commit and checked against its pinned
 //    SHA-256 (ffu is private and ff-factory public, so it is fetched, never copied here), with FFU_RUNNER_SKIP_CONFIG=1,
-//    FFU_RUNNER_NO_START=1 and FFU_RUNNER_LOGON_TASK=1 (ffu#1492): the runner zip, rust 1.94.0 in <root>/ffu-runners/cargo
+//    FFU_RUNNER_NO_START=1, FFU_RUNNER_LOGON_TASK=1 (ffu#1492) and FFU_RUNNER_NO_REPLACE_TASK=1 (ffu#1548: the task is
+//    created without /f, and the install stops on a task of that name that is there already): the runner zip, rust 1.94.0 in <root>/ffu-runners/cargo
 //    and rustup, .path, .env and the scheduled task at the machine's priority with no time limit, started by its own logon
 //    trigger (2 minutes after this user's logon). No Startup file: lothsahn's rules are "never touch C:" and "Anything
 //    outside ffw on a worker machine shouldn't be written by our tooling";
@@ -24,7 +25,7 @@
 // 5. starts the task, waits for the listener in the new folder, and only then deletes the registration files in the worker's
 //    folder (a Low worker reads its folder; the runner's private key then lives only in the Medium copy).
 // A failure before the listener starts removes the folder this run made (the registration stays in the worker's folder,
-// so the operation can be asked again). One adoption at a time.
+// so the operation can be asked again once no task of that name is there). One adoption at a time.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -45,8 +46,8 @@ import { csHelperAsync, type CscRun } from './csHelper.ts';
 export const ADOPT_SCRIPT = {
   repo: 'Final-Factory/ffu',
   path: 'tools/ci-runners/install-ffu-runner.ps1',
-  commit: '97e5e21068691920aeb83093784d63a685bbc3e8',
-  sha256: '029964c08099b05cd0566e89e66575014c68caaed2fcc832e703fe6f3fe4598c',
+  commit: '525cda6c8a0322f3491038ebc927e11c0b1ac022',
+  sha256: '4f60ebacd755dd74d215e136b18191dd8acdb661a1988c88d84c4551203e31e9',
 } as const;
 
 export interface AdoptProfile {
@@ -67,7 +68,9 @@ export interface AdoptProfile {
  */
 export const ADOPT_PROFILES: Readonly<Record<string, AdoptProfile>> = {
   lothlaptop: {
-    labels: 'ffu-windows,ffu-gpu',
+    // w7959: ffu (its non-GPU jobs) and ffu-gpu (its GPU jobs); config.cmd adds self-hosted, Windows and X64 itself, and a
+    // job names its OS by that built-in label, so no ffu-windows (ffu docs/ci-runners.md, "Runner labels").
+    labels: 'ffu,ffu-gpu',
     priority: 7,
     env: [
       ['WGPU_ADAPTER_NAME', 'NVIDIA'],
@@ -517,6 +520,41 @@ export interface RunnerAdoptDeps {
 }
 
 /**
+ * The installer's last words for an answer (w7772, reviews of #1890): Windows PowerShell 5.1 prints an uncaught throw as
+ * its message, then a position record from "At <script>:<line> char:<n>" to a blank line ("+ <code>", "+ ~~~",
+ * "+ CategoryInfo", "+ FullyQualifiedErrorId" and its continuation lines), all wrapped at the host's width (120 on
+ * GitHub's runner; measured, Windows tests runs 47033630596 and 47035263896). Each position record is dropped whole, its
+ * "At" line found also when it wraps over up to four lines (then the next line must start with "+"), and the answer keeps
+ * the last 600 characters of what is left, so the message is what it carries (checked at widths 120, 80 and 60).
+ */
+export function installerTail(out: string): string {
+  const keep: string[] = [];
+  const lines = out.split(/\r?\n/).map((l) => l.trim());
+  const at = /^At .*:\d+\s*char:\d+$/;
+  let record = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!record && l.startsWith('At ')) {
+      // the "At" line, or the "At" line wrapped: joined with up to three next lines, followed by a "+ " line
+      let s = l;
+      for (let j = i; j < i + 4 && j < lines.length; j++) {
+        if (j > i) s += lines[j];
+        if (at.test(s) && (j === i || (lines[j + 1] ?? '').startsWith('+'))) {
+          record = true;
+          i = j;
+          break;
+        }
+      }
+      if (record) continue;
+    }
+    if (record) record = l !== '';
+    else if (l) keep.push(l);
+  }
+  const s = keep.join(' | ');
+  return s.length > 600 ? `...${s.slice(-597)}` : s;
+}
+
+/**
  * schtasks' output as text (w7725): execFile decodes it as UTF-8, so output that came as UTF-16LE arrives with a NUL after
  * each ASCII character and its BOM as U+FFFD pairs, and a UTF-8 BOM as U+FEFF. Both are dropped; a task name or a folder
  * that is not ASCII would still read wrong, and then matches nothing (a folder not named answers "not this install's").
@@ -534,11 +572,40 @@ export function taskListed(out: string, name: string): { listed: boolean; there:
   return { listed: rows.length > 0, there: rows.some((l) => l.startsWith(`"\\${name.toLowerCase()}",`)) };
 }
 
-/** Whether a task's XML definition names `dir` (the installer's action is `cmd.exe /c cd /d "<dir>" && run.cmd`). */
+/**
+ * Whether a worker root is a plain path (w7876):
+ * - absolute, and on Windows on a drive letter ("V:\..."): a relative root names a different folder for the daemon, the
+ *   installer (run from its stage folder) and the task (run from wherever it starts); "\ffw" may name another drive's
+ *   folder for the task; and a share or device path ("\\srv\share", "\\?\V:\") is one cmd's `cd /d` may not enter, and
+ *   a runner there is one this adopt's listener check cannot place (it takes drive roots only), which stops every
+ *   later adopt. No worker root is on a share;
+ * - with no "." or ".." part and no doubled separator inside it: the installer builds its folder with Join-Path, which
+ *   keeps those parts, and the task's action names that folder, while the daemon's target is normalised, so this
+ *   install's own task would not read as its own.
+ * Trailing separators, one or more, are allowed: the installer trims them all before Join-Path (install-ffu-runner.ps1
+ * line 44, TrimEnd('\', '/')), and so does this check. `p` is the path module the root is read with (path.win32 on the
+ * machines that adopt).
+ */
+export function plainRoot(root: string, p: { normalize(x: string): string; isAbsolute(x: string): boolean; sep: string } = path): boolean {
+  const plain = (x: string) => x.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  const anchored = p.sep !== '\\' || /^[a-z]:[\\/]/i.test(root);
+  return p.isAbsolute(root) && anchored && plain(p.normalize(root)) === plain(root);
+}
+
+/**
+ * Whether a task's XML definition holds the installer's action for `dir`: `cd /d "<dir>" && run.cmd`, its quotes kept or
+ * dropped (Windows PowerShell 5.1 drops them, w7772), any case and slash, at the end of an <Arguments> element. Only that
+ * action: a folder that merely starts with `dir` ("<dir> - Copy", "<dir> old", "<dir>-old"), the same text in a
+ * <Description>, or an action that goes on after run.cmd ("run.cmd.bak") is not this install's (reviews of #1890).
+ */
 export function namesFolder(xml: string, dir: string): boolean {
   const norm = (x: string) => x.replace(/\//g, '\\').toLowerCase();
   const d = norm(dir).replace(/\\$/, '');
-  return d.length > 3 && new RegExp(`${d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\\\)?(&quot;|"|\\s|$)`).test(norm(xml));
+  const esc = d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const q = '(&quot;|")?';
+  const act = new RegExp(`(^|\\s)cd\\s+\\\\d\\s+${q}${esc}(\\\\)?${q}\\s+(&amp;&amp;|&&)\\s*run\\.cmd\\s*$`);
+  // norm turned "</arguments>" into "<\arguments>"; an element's text holds no "<" (XML escapes it)
+  return d.length > 3 && [...norm(xml).matchAll(/<arguments>([^<]*)<\\arguments>/g)].some((m) => act.test(m[1]));
 }
 
 /** Whether `p` is `dir` or inside it, compared as Windows paths (either slash, any case). */
@@ -682,6 +749,8 @@ export class RunnerAdopt {
     if (!ADOPT_NAME.test(name)) return refuse(`${name} is not an ffu runner's name`);
     const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
     if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
+    if (!plainRoot(d.root))
+      return refuse(`the worker root ${d.root} is not a plain path on a drive letter, so it is refused: a relative root names another folder for the scheduled task than for the daemon; \\ffw may name another drive's folder; a share or a \\\\?\\ device path is one the task's cd /d may not enter, and a runner there is one the listener check cannot place, which stops every later adopt; and a "." or ".." part or a doubled separator stays in the task's action, so this install's own task would read as another's. Set the root as a plain path on a drive letter (V:\\ffw) first`);
     const home = path.join(d.root, 'ffu-runners');
     const target = path.join(home, name);
     const sandboxes = path.join(d.root, 'sandboxes');
@@ -713,8 +782,9 @@ export class RunnerAdopt {
     const runs = roots.find((r) => runsAs(r, name));
     if (runs && isInside(runs, sandboxes)) return refuse(`a runner ${name} listens in ${runs}: end it first (it would take jobs beside the copy); nothing was changed`);
     if (runs) return { ok: false, state: 'already', text: `a runner ${name} listens from ${runs} already: refused, nothing was changed` };
-    // A task of that name starts some runner already (installed by hand, from another folder): the installer's schtasks
-    // /create /f would replace it, and a failed run's undo would delete it (review of #1839). Only a listing that came back
+    // A task of that name starts some runner already (installed by hand, from another folder): it is refused here, before
+    // anything is written; the installer would stop on it too (FFU_RUNNER_NO_REPLACE_TASK), but only after its toolchain
+    // download (review of #1839, w7772). Only a listing that came back
     // with tasks in it says there is none; anything else is refused, nothing changed.
     const listed = await d.task('list', name);
     const t = taskListed(listed.out, name);
@@ -792,26 +862,53 @@ export class RunnerAdopt {
     let started = false;
     // The task goes first, so nothing starts the folder while it is removed; each step answers for itself, and what one
     // could not remove is named, since a second ask is refused while either is there (review of #1839).
-    const undo = async (text: string): Promise<AdoptResult> => {
+    // task: 'stays' when a task of that name was there before the installer ran and is left as it is, so a new ask is
+    // refused while it is there (review of #1890); 'unknown' when the tasks could not be listed, so whether one is there
+    // is not known (w7876)
+    const undo = async (text: string, task?: 'stays' | 'unknown'): Promise<AdoptResult> => {
       const left: string[] = [];
+      let unsure = false; // a task in left that may be a person's
+      // A task of this name that is not this install's (a person's, w7772) is kept and named apart from what the
+      // clean-up left, so the answer never tells anyone to remove it (review of #1890).
+      let kept = '';
       let deleted = false;
       if (taskMade) {
         // The installer makes the task late (after the toolchain), so a failed one often made none; and a task of this name
         // that is not this install's (made by hand meanwhile) is never deleted: only one whose action names the target.
         try {
-          const t = taskListed((await d.task('list', name)).out, name);
-          if (!t.listed) left.push(`perhaps a task ${name} (the tasks could not be listed)`);
-          else if (t.there) {
+          // a listing answers only with exit 0 and task rows in it (w7876)
+          const l = await d.task('list', name);
+          const t = taskListed(l.out, name);
+          if (l.code !== 0 || !t.listed) {
+            left.push(`perhaps a task ${name} (the tasks could not be listed, schtasks exit ${l.code})`);
+            unsure = true;
+          } else if (t.there) {
             const xml = await d.task('xml', name);
-            if (xml.code !== 0 || !namesFolder(xml.out, target)) left.push(`a task ${name} that does not name ${target} (not this install's, so not deleted)`);
+            if (xml.code !== 0) {
+              left.push(`a task ${name} whose action could not be read (schtasks exit ${xml.code}), so it was not deleted`);
+              unsure = true;
+            }
+            else if (!namesFolder(xml.out, target))
+              kept = `; a task ${name} that does not name ${target} was kept (not this install's, so not deleted: leave it to whoever made it; a new ask is refused while it is there)`;
             else {
               const del = await d.task('delete', name);
-              if (del.code !== 0 && taskListed((await d.task('list', name)).out, name).there !== false) left.push(`its task ${name} (schtasks /delete exit ${del.code})`);
-              else deleted = true;
+              if (del.code === 0) deleted = true;
+              else {
+                // deleted only if a listing that answered (exit 0, with task rows) shows it gone (w7876)
+                const l3 = await d.task('list', name);
+                const t3 = taskListed(l3.out, name);
+                const answered = l3.code === 0 && t3.listed;
+                if (answered && !t3.there) deleted = true;
+                else {
+                  left.push(`its task ${name} (schtasks /delete exit ${del.code}${answered ? '' : ', and the tasks could not be listed again'})`);
+                  unsure = true;
+                }
+              }
             }
           }
         } catch (e) {
-          left.push(`perhaps its task ${name} (${(e as Error).message.slice(0, 200)})`);
+          left.push(`perhaps a task ${name} (${(e as Error).message.slice(0, 200)})`);
+          unsure = true;
         }
       }
       try {
@@ -819,8 +916,17 @@ export class RunnerAdopt {
       } catch (e) {
         left.push(`${target} (${(e as Error).message.slice(0, 200)})`);
       }
-      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again; the registration stays in ${source}` };
-      return { ok: false, state: 'failed', text: `${text}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}, so it can be asked again` };
+      // a task that may be a person's: removed only if it is this install's, and a new ask is refused while it is there (w7876)
+      const care = unsure ? ` (a task only if its action names ${target}, since it may be a person's; a new ask is refused while a task ${name} is there)` : '';
+      const stays =
+        task === 'stays'
+          ? `; a new ask is refused while the task ${name} is there`
+          : task === 'unknown'
+            ? `; whether a task ${name} is there is not known, and a new ask is refused while one is`
+            : '';
+      if (left.length > 0) return { ok: false, state: 'failed', text: `${text}${kept}; the clean-up left ${left.join(' and ')}: remove it by hand before asking again${care}${stays}; the registration stays in ${source}` };
+      const again = kept ? '' : task ? stays : ', so it can be asked again';
+      return { ok: false, state: 'failed', text: `${text}${kept}; ${target} was removed${deleted ? ` and its task deleted` : ''}, and the registration stays in ${source}${again}` };
     };
     try {
       for (const [file, bytes] of reg.files) fs.writeFileSync(path.join(target, file), bytes, { flag: 'wx' });
@@ -830,30 +936,34 @@ export class RunnerAdopt {
         FFU_RUNNER_SKIP_CONFIG: '1',
         FFU_RUNNER_NO_START: '1',
         FFU_RUNNER_LOGON_TASK: '1',
+        // w7772 (ffu#1548): schtasks /create without /f; a task of that name made since the listing below is kept, and
+        // the installer stops on it (non-zero exit), so the undo runs and deletes only a task whose action names the target
+        FFU_RUNNER_NO_REPLACE_TASK: '1',
         FFU_RUNNER_TASK_PRIORITY: String(profile.priority),
         CARGO_HOME: path.join(home, 'cargo'),
         RUSTUP_HOME: path.join(home, 'rustup'),
         TEMP: tmp,
         TMP: tmp,
       };
-      // Listed again just before the installer, whose schtasks /create /f would replace a task made since the first look (a
-      // person installing by hand meanwhile; w7705): one there now, or a listing that is no answer, stops it here.
+      // Listed again just before the installer (w7705): a task made since the first look (a person installing by hand
+      // meanwhile), or a listing that is no answer, stops it here, before the toolchain download. One made after this
+      // listing is kept by the installer, which creates its task without /f and stops on one that is there (w7772).
       const again = await d.task('list', name);
       const t2 = taskListed(again.out, name);
-      if (again.code !== 0 || !t2.listed) return { result: await undo(`the scheduled tasks could not be listed again before the installer (schtasks exit ${again.code})`) };
-      if (t2.there) return { result: await undo(`a scheduled task ${name} appeared while the registration was copied; it was left as it is`) };
+      if (again.code !== 0 || !t2.listed) return { result: await undo(`the scheduled tasks could not be listed again before the installer (schtasks exit ${again.code})`, 'unknown') };
+      if (t2.there) return { result: await undo(`a scheduled task ${name} appeared while the registration was copied; it was left as it is`, 'stays') };
       taskMade = true; // from here the installer may make the task; the undo deletes it only if its action names the target
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
-      const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
+      const tail = installerTail(ran.out);
       if (ran.timedOut && !ran.ended)
-        // something of the install may still run and write (New-Item, schtasks /create /f), so nothing is removed under it,
+        // something of the install may still run and write (New-Item, schtasks /create), so nothing is removed under it,
         // its stage included (its TEMP)
         return {
           keepStage: true,
           result: {
             ok: false,
             state: 'failed',
-            text: `the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}; it may still be running, so ${target}, its stage ${stage} and any task ${name} were kept: end it and remove them by hand before asking again; the registration stays in ${source}`,
+            text: `the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}; it may still be running, so ${target}, its stage ${stage} and any task ${name} were kept: end it and remove the folder and the stage by hand, and the task only if its action names ${target} (it may be a person's), before asking again; the registration stays in ${source}`,
           },
         };
       if (ran.timedOut) return { result: await undo(`the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}`) };

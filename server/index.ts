@@ -70,6 +70,7 @@ import { ReportError, ReportStore, backfillAudienceOf, isReportKind } from './re
 import { HostHealthMonitor } from './hostHealth.ts';
 import { PATH_HEALTH_FILE, PathHealthMonitor, filePathHealth } from './pathHealth.ts';
 import { withDismissed } from '../shared/dismissals.ts';
+import { quietChatOn } from '../shared/quietTurns.ts';
 import { diskCriticalNotice } from '../shared/blockers.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
@@ -89,6 +90,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { GeminiAccounts } from './geminiAccounts.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -109,7 +111,7 @@ import { appVersion, formatVersion, portalCommit } from './version.ts';
 import { VoiceService } from './voice.ts';
 import { startBaseRefresh } from './baseRefresh.ts';
 import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
-import { portalPublicKey, portalSshMessage, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
+import { portalAddresses, portalPublicKey, portalSshMessage, portalSshMode, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
 import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
 import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
@@ -286,6 +288,8 @@ const githubApps = new GithubApps({ vault: () => vault, log: (line) => console.w
 const github = new GithubTokens({ vault: () => vault, cfg, repos: () => cfg.vault?.githubRepos ?? GITHUB_REQUIRED_REPOS, payer: () => identity.systemPayer().userId, apps: githubApps, log: (line) => console.warn(line), report: (title, body) => hostNotice(title, body) });
 setGithubTokens(github);
 github.start();
+// w8013: the vault's Gemini credentials, checked once a day with one tiny call; no run is given one yet.
+const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
 // w3758: the portal's gh calls by caller, with the token's budget beside them, every 15 minutes (server/ghBudget.ts).
 startGhCallLog(ghRunner(undefined, 'the rate limit read'));
 // w5888: what a start can put off waits until the coordinators resumed after a restart have answered (their first turns waited
@@ -459,8 +463,11 @@ machines.runnerHoldFor = (id) => {
 };
 // w7100: each daemon's checkout pin mode (server/checkoutPin.ts) rides with its clean-up config.
 machines.cleanupFor = (id) => ({ ...(store.machines.get(id)?.local ? { everyMinutes: 0, softFreeGB: 0 } : machineCleanupSettings(cfg, id)), checkoutPin: checkoutPinMode(cfg.checkoutPin, id) });
-// w7722, warn only: what each daemon audits the portal's ssh key against (its key, its tailnet addresses, unused or not)
-machines.portalSshFor = async (id) => portalSshMessage(portalPublicKey(), await tailnetAddresses(runProc), portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh));
+// w7722: what each daemon audits the portal's ssh key against (its key, its tailnet addresses, unused or not); w7957 its
+// mode, and the last good addresses when `tailscale ip` cannot say now.
+const portalSshAddrsFile = path.join(cfg.dataDir, 'portal-ssh-addrs.json');
+const portalSshAddrs = () => portalAddresses(() => tailnetAddresses(runProc), portalSshAddrsFile);
+machines.portalSshFor = async (id) => portalSshMessage(portalPublicKey(), await portalSshAddrs(), portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh), portalSshMode(cfg.portalSsh, id));
 // The activity pause (w1574, docs/machines.md "Pausing a machine"): config machines.activityPause, per machine, off by default.
 machines.activityFor = (id) => machineActivityPause(cfg, id);
 // A person playing Final Factory on a machine (w1894): config machines.personPlay, on at LothDesktop by default.
@@ -721,7 +728,8 @@ machines.testHistory = (id, sandbox, file, record) => {
   // In the writer thread (w6415: 13.2 s on the loop on 2026-11-27); the daemon is answered once the run is committed, and
   // sends the file again later when it is not.
   return testHistory
-    .addRunApart({ ...r.info, source: 'local', key, repo: testHistorySettings(cfg).repo, machine: id, sandbox: sandbox || undefined, ...tags }, r.tests)
+    // w7904: an ffu record names its repository (Final-Factory/ffu); the game's recorder names none.
+    .addRunApart({ ...r.info, source: 'local', key, repo: r.info.repo ?? testHistorySettings(cfg).repo, machine: id, sandbox: sandbox || undefined, ...tags }, r.tests)
     .then(() => ({ ok: true }));
 };
 // A run's workers as it starts: the daemon sends its finished file later, maybe after the worker has left the sandbox.
@@ -1246,7 +1254,11 @@ const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: 
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
 // ffu's post-merge revert verdicts to the reverted PR's request (w4930).
-const ffuPostMerge = new FfuPostMergeWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
+const ffuPostMerge = new FfuPostMergeWatch({
+  cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts,
+  // w7904: the culprit job's verdict labels the red main run's failures in the per-test history.
+  onVerdict: (repo, v) => void testHistory.idle().then(() => testHistory.noteMainVerdict(repo, v)).catch((e: Error) => console.warn(`test history: ffu verdict: ${e.message}`)),
+}).start();
 const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) }).start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) }).start();
 
@@ -1378,7 +1390,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     ...roomExtras,
     intake: intakeSummary,
     ledger,
-    config: { defaultModel: cfg.defaultModel, models: cfg.models, defaultBase: cfg.defaultBase, attachments: attachments.settings, live: { enabled: cfg.live?.enabled === true }, project: projectView(cfg) },
+    config: { defaultModel: cfg.defaultModel, models: cfg.models, defaultBase: cfg.defaultBase, attachments: attachments.settings, live: { enabled: cfg.live?.enabled === true }, project: projectView(cfg), ...(quietChatOn(cfg.orchestrator?.quietChat, me.userId) ? { quietChat: true } : {}) },
     settings: store.settings,
     poolPeople: people,
     live,
@@ -1589,6 +1601,7 @@ const vaultView = () => ({
   github: github.list(),
   githubPortal: githubFromVault(cfg, PORTAL_MACHINE),
   githubApps: githubApps.list(),
+  gemini: gemini.list(),
 });
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean) : undefined);
 const vaultChanged = () => {
@@ -1598,6 +1611,7 @@ const vaultChanged = () => {
   refreshTokenWarnings();
   // A grant may have changed which machines get an app: they get the new set either way.
   void Promise.allSettled([github.tick(), githubApps.tick().then(() => machines.pushGhAppTokens())]).then(() => refreshTokenWarnings());
+  void gemini.tick();
 };
 // Probe every GitHub token and the portal's login now (w904, the banner's and the vault page's "Re-check now"): anyone
 // signed in, as the banner is shown to a token's own person; GitHub reads only, at most every 30 seconds, never a value.
@@ -2716,6 +2730,7 @@ const server = http.createServer(async (req, res) => {
           },
           publicKey: () => portalPublicKey(),
           tailnetAddress: () => tailnetAddress(run),
+          strict: async (id) => ({ mode: portalSshMode(cfg.portalSsh, id), unused: portalSshUnused(cfg.portalSsh, id, store.machines.get(id)?.noSsh), addrs: await portalSshAddrs() }),
           register: (id, ssh) => machines.registerSsh(id, ssh),
           check: (id) => machines.checkSsh(id),
           refused: () => (dryRun() ? DRY_RUN_WHY : undefined),
@@ -3075,10 +3090,13 @@ function agentsAtWork(m: Machine): { sandboxes: string[][]; machine: string[] } 
     return !!s && (s.kind === 'standing' || agents.agentAtWork(s, false));
   };
   // w7668: one placement pass for every sandbox of the machine (each agentIdsAtWork alone is a pass of its own).
-  const sandboxes = agents.withPlacesOnce(() => (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb)));
-  const placed = new Set(sandboxes.flat());
-  const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
-  return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  // w7787: and for the machine's own list too (atWork > agentAtWork read places once per session outside it).
+  return agents.withPlacesOnce(() => {
+    const sandboxes = (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb));
+    const placed = new Set(sandboxes.flat());
+    const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
+    return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  });
 }
 const atWorkKey = (a: { sandboxes: string[][]; machine: string[] }) => `${a.sandboxes.map((x) => x.join('+')).join(',')};${a.machine.join('+')}`;
 /** w6993: the agents at work each machine was last sent with (broadcast), so a session's change re-sends only a moved one. */
@@ -3116,10 +3134,23 @@ function broadcast(e: ServerEvent) {
 bus.on('event', broadcast);
 // w6993: a session's change can move its machine's agents at work (a new worker's first turn starts, a turn ends with its
 // work over): its machine goes again at once when it moved, not on the next 5 s pass.
+// w7787: once per machine for the session changes of the last AT_WORK_COALESCE_MS, in one placement pass: a daemon's
+// reconnect saves every session it runs, and each save worked out the machine's agents at work again (atWork, live,
+// holdsItsPlace for each of its agents), a 4.5 s block at 20:35:34Z on 2026-12-02 (onMessage > emit > this listener).
+const AT_WORK_COALESCE_MS = 100;
+const atWorkDue = new Set<string>();
+const sendAtWorkMoved = () => {
+  const due = [...atWorkDue];
+  atWorkDue.clear();
+  const moved = agents.withPlacesOnce(() =>
+    agents.placeAgain.withClaimsMemo(() => due.flatMap((id) => store.machines.get(id) ?? []).filter((m) => atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m)))),
+  );
+  for (const m of moved) emit({ type: 'machine', machine: m });
+};
 bus.on('event', (e: ServerEvent) => {
   if (e.type !== 'session' || !e.session.machineId) return;
-  const m = store.machines.get(e.session.machineId);
-  if (m && atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m))) emit({ type: 'machine', machine: m });
+  if (!atWorkDue.size) setTimeout(sendAtWorkMoved, AT_WORK_COALESCE_MS).unref();
+  atWorkDue.add(e.session.machineId);
 });
 // A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {
@@ -3428,7 +3459,7 @@ agents.extraStatusLines = () => {
 const vaultLines = () => {
   const line = vaultStatusLine(vault, machines.list().map((m) => m.id));
   const recent = vaultProblems.filter((p) => Date.now() - Date.parse(p.at) < 24 * 3_600_000);
-  return [...(line ? [line] : []), ...github.statusLines(), ...(recent.length ? [`WARNING: the vault fell short ${recent.length} time(s) in 24 h; latest (${recent.at(-1)!.at}): ${recent.at(-1)!.line}`] : [])];
+  return [...(line ? [line] : []), ...github.statusLines(), ...gemini.statusLines(), ...(recent.length ? [`WARNING: the vault fell short ${recent.length} time(s) in 24 h; latest (${recent.at(-1)!.at}): ${recent.at(-1)!.line}`] : [])];
 };
 /**
  * Each person's Claude token pool as the rules read it now, and the dispatcher's reserve on its pinned token (w739,

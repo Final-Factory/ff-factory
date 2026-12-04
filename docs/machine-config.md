@@ -341,7 +341,10 @@ its value. The machine's credential stays in `<root>\secrets`, and the vault sta
 
 - `daemon`: daemon.json's chosen keys (`CONFIG_DAEMON_KEYS`). These are the feature switches (`FEATURE_KEYS`, which the
   baseline already compares) and the per-machine choices `sandboxIdleStopMinutes`, `sessionSweep`, `cleanup`,
-  `hostGuard`, `voice` and `ownRunners`. A key left out is unset in daemon.json.
+  `hostGuard`, `voice`, `ownRunners` and `compileCache` (w7864: `{ "url": "http://host:port", "gb": 10, "off": true, "cargoEnv": { "CARGO_PROFILE_DEV_DEBUG": "line-tables-only" } }`,
+  all four optional: the machine's LAN compile cache server, its local disk cap, a switch for no compile cache at all and the CARGO_* the slots export
+  with the cache on, which must equal CI's (the default is ffu's `ci.yml` check job's, the same on every platform: `CARGO_PROFILE_DEV_DEBUG` and `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`; sccache also hashes CI's `CARGO_TERM_COLOR`, so parity needs ffu #1639, which drops it); see
+  `docs/ffu-sandboxes.md` "The compile cache"). A key left out is unset in daemon.json.
   `leftovers: false` here is that machine's choice (no leftover reaper) and is carried as it is. It does not make the
   install a test install: root.json's `testInstall: false`, which an install without `--no-cleanup` writes and its updates
   keep, rules that out (`isTestInstall`, w7042). A root from before the marker goes by daemon.json's `leftovers` alone, and
@@ -463,12 +466,118 @@ The rule for each switch:
   named: slot repos on every machine, and the machine config enforced.
 - A switch that no machine turned on stays at its default (`FLAG_DEFAULTS`).
 - Moving a machine to a stronger stage it never ran needs lothsahn's go under his lockout rule. A stronger stage is on,
-  enforce, move, refuse, a fence or an isolation. The line marks it `needs a go`, and an update never makes that move.
+  enforce, move, refuse, a fence or an isolation. The line marks it `needs a go`, and an update never makes that move
+  unless the switch is in the heal list below (lothsahn gave his go for those on 2026-12-02).
 - `portal.slotRepos all` needs no go. The brief asked for it. The conversion (machines.md, "Slot repos (w5614)") takes an
   idle sandbox only, keeps its branch, index, stash and uncommitted files, and leaves Library warm.
+
+### The heal (w7745)
+
+lothsahn's answers on 2026-12-02 (via the w7745 question card):
+
+- "Yes, enforce it on every machine, LothDesktop first after its stale file is refreshed." (the machine config)
+- "Yes, turn the shared-folders lock on at BEAST and LothLaptop."
+- "Yes, turn both on at each machine once its sandboxes are converted." (storeLock, runnerPlace)
+- "Yes, bring LothLaptop up to the other Windows machines on all of them."
+- "When you bring LothLaptop up to the other machine protections make sure it's done via the installer. We need the
+  installer to handle all of this so that we can just install and every machine updates. No manual or ops worker
+  changes for standard upgrade paths. The ops worker should only be used to resolve problems"
+
+So every install and update now heals daemon.json to the standard (`HEAL` in `shared/machineStandard.ts`,
+`healToStandard`), after the machine config's converge, and the file is then written from the healed values:
+
+| Switch | Healed to | Raised from | Waits for |
+|---|---|---|---|
+| sharedLock | on | unset, off, warn | |
+| storeLock | on | unset, off, warn | no worktrees of the main clone left (slot repos) |
+| runnerPlace | move | unset, off, warn | no worktrees of the main clone left (slot repos) |
+| updateLock | enforce | unset, warn | |
+| runnerEnvHeal | enforce | unset, off, warn | |
+| workerIsolation | home+path | unset, off, configs, home, path, configs+path | |
+| slotClaudeHome | on | unset, off, warn | |
+| workerSsh | refuse | unset, off | |
+| workerIntegrityLockGameData (Windows) | true | unset, false | |
+| machineConfig | enforce | anything but enforce (unless `--machine-config` is given) | |
+
+- The heal only raises a value from the list. A value it does not know is left alone and stays on the warning line.
+- A switch passed on the command line for that run (`--shared-lock off`, ...) wins, as before, and the heal remembers a
+  lowering (w7780 review F1). A flag that sets a healed switch to anything but its standard puts the switch in
+  daemon.json's `machineStandardKeep`, which the file carries too, so later plain updates leave it where the flag put it
+  and say so (`left below the standard by an earlier flag`). The same switch's flag at its standard value gives it back
+  to the heal. `--machine-config warn` keeps the machine config off enforce the same way.
+- A machine with no machine config enforced is turned on through the w7003 turn-on path: the file takes daemon.json, and
+  its `portal` section is refilled from the portal, so a stale file (LothDesktop's 15/10 GB disk guard) moves nothing.
+  The file's old portal section is emptied on disk before the daemon restarts in enforce (`refillTurnOnPortal`), since
+  that daemon reports the file to the portal, which takes a key it has no agreement on from the file (w7783 review 1).
+  This holds for every turn-on the heal or a flag makes: the w7003 turn-on (the heal's or an update's
+  `--machine-config enforce`) and a fresh install's rebuild below, the heal's or its own `--machine-config enforce`
+  (w7788 review 1, w7795 review 2). On a Windows elevated run the
+  emptied file goes back to the daemon's user at once (`giveMachineConfigFile`, as the final write does), so a turn-on
+  that is not seen through never leaves a file its daemon cannot write. A file that cannot be emptied or given back holds
+  the turn-on.
+- A fresh install (no daemon.json carried) has nothing of its own to keep, so its enforce is the w7001 rebuild, never the
+  turn-on: a file this machine already has is taken, with its own choices and remembered lowerings, and is not
+  overwritten; a file whose `machineStandard` is `warn`, or that remembers `machineConfig`, keeps the install on warn and
+  untouched (w7785 review 1), and the daemon.json it writes carries that way back, so the next plain update keeps it too.
+  That way back is read only from a file the rebuild would act on: its owner trusted (checked in warn too), and under
+  `machineConfigWriters` enforce no one else able to write it after the repair (the rebuild repairs its writers and checks
+  again before it holds, so this read does too, w7841 review 1). An untrusted file's `machineStandard` or keep list could
+  switch the heal off for good, so it is not read (w7800 review 1). Under `machineConfigWriters` warn (the default) a file
+  others may write is still acted on (w7076: said, not held), so its way back is read too and a recorded warn is kept
+  (w7826 review 1). The way back is written (above) only into a file that passes both checks, whatever the mode.
+  No file: one is seeded. The rebuild takes the file's daemon section, but its portal section is emptied first as above,
+  since a file warn left behind is stale there (w7788 review 1). A fresh install's own `--machine-config enforce` takes
+  the file the same way and empties its portal section the same way; not emptied, it is held, takes nothing from the file
+  and writes no enforce (w7795 review 2). So does a reinstall's `--machine-config enforce` over a carried daemon.json
+  that is off enforce (w7800 review 3); a reinstall already on enforce leaves the file's portal section as it is, since it
+  is live there, not stale.
+- A run that ends off enforce (warn) writes nothing else to the file, so it records the way back there: daemon.json's
+  `machineStandard` and `machineStandardKeep` go into the file's daemon section when they differ, the rest left as it
+  is (`records the way back`). A `--machine-config warn` lowering or a `--machine-standard warn` is so read by a later
+  fresh install, which stays warn instead of turning enforce on again (w7788 review 2). A held file is not written, and
+  neither is one whose owner or writers are not trusted: warn checks neither, so the way back runs both checks first and
+  only says a WARNING, since writing it (and giving it to the daemon's user) would make a file another account planted
+  look trusted to the next enforce run (w7795 review 1).
+- A turn-on the file holds (its owner, its writers, a Low label, the fence off, a file that is not a config) writes no
+  enforce: daemon.json keeps its mode and the run says `the turn-on to enforce is held (...)`. The next update, once the
+  hold is gone, is the turn-on again, with the same refill (w7780 review F3). Without this, the held update would have
+  written enforce, and the next one would have applied the stale file as it stood.
+- storeLock and runnerPlace wait while the main clone still has worktrees (a sandbox not yet a slot repo); the run says
+  `waiting: storeLock (N worktree(s) of the main clone left)` and the next update after the conversion turns them on.
+- A test install (`isTestInstall`, `--no-cleanup`) never heals.
+- **hostRestage, transcript labels and below-normal priority** (lothsahn, 2026-12-03: "Yes, turn hostRestage on
+  everywhere through the installer." and "Yes, turn both on everywhere through the installer."): `hostRestage` is raised
+  from unset or warn to on on every OS, and Windows' `workerTranscriptLabels` from unset or false to true, as the other
+  switches. Below-normal editor priority is a portal setting (`unityBelowNormal`, list_machines `portal.belowNormal`), so
+  the final write of an install or update under enforce (`machineConfigWrite`) puts `unityBelowNormal: true` into a
+  Windows file's portal section where it is unset, and the portal takes it from the file (`portalConfigSync`: no
+  agreement, or the portal has not moved since). A value the portal wrote there (a person's `unity_below_normal` false
+  on `add_machine`) is never raised again. The run says `raised N portal setting(s) in the file`.
+- **Slot repos** (the brief's "slot repos everywhere", no go needed): the same final write puts `slotRepos: "all"` into
+  the file's portal section where it is unset, on every OS, and the portal takes it. The daemon then converts each
+  worktree sandbox only while it is idle or at a placement, keeping its branch, index, stash, uncommitted files and warm
+  Library (machines.md, "Slot repos (w5614)"); storeLock and runnerPlace are raised by a later update once the main clone
+  has no worktree left at all (`mainCloneWorktrees`: a person's own worktree of it holds them back too, since the daemon
+  never converts one). A person's `new` or `off` (and below-normal `false`) stays: the portal never takes a file value
+  that is the heal's and not the agreed one over a value it holds (`portalConfigSync`, w7745 review 11), and writes its
+  own into the file instead.
+- **Not healed, only reported:** the fences and sizing.
+- **The way back:** `machine_standard warn` on the ops worker's `machine_update` (by ssh or over the daemon's link), or
+  `-MachineStandard warn` (install.ps1) / `--machine-standard warn` (install.sh, worker.ts) on an install or update. It is
+  kept in daemon.json (`machineStandard`) and the file, so later updates only warn. `heal` turns it back on. One healed
+  switch is turned off with its own flag, and stays off as above. Every healed switch has one, on every route:
+  `shared_lock`, `store_lock`, `runner_place`, `update_lock`, `runner_env_heal`, `worker_isolation`, `slot_claude_home`,
+  `worker_ssh`, `host_restage`, `integrity_lock_game_data` and `transcript_labels` (both Windows) on the ops worker;
+  install.ps1, install.sh and worker.ts take the same (docs/ops-worker.md). Below-normal priority's way back is the
+  portal's own: `add_machine` with `unity_below_normal` false, which the portal writes into the file; slot repos' is
+  `slot_repos off` (or `new`) the same way, and a slot-repo sandbox goes back to a worktree by deleting and recreating it.
+- The code: `machineStandardBefore` in `scripts/worker/worker.ts` (both the install and the update call it), and
+  `HEAL`, `healKeep` and `healToStandard` in `shared/machineStandard.ts`. Its tests: `machine/machineStandardHeal.test.ts`.
 
 ## How a person changes it (enforce stage)
 
 Through `ops_worker machine_update`, the same as today's settings: with `machine_config enforce` set, the update takes
 the file's keys, applies the flags, writes daemon.json and then the file from it. A hand edit on one machine is the difference the config exists to remove. Holds change only in code, approved by
 the person who set them.
+
+`editorFence` and `workerPrefFence` (turning either on needs a go) are moved with `machine_update editor_fence true` / `worker_pref_fence true` (w6340); both are file keys, so under enforce the flag wins over the file's value and the file is written back from daemon.json afterwards.

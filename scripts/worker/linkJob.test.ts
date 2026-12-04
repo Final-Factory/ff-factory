@@ -123,6 +123,16 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w6163: runner priority, off, warn or enforce from the wire; anything else is dropped.
   for (const m of ['off', 'warn', 'enforce'] as const) assert.deepEqual(updateFlagsOf('/src', { runnerPriority: m }), { source: '/src', runnerPriority: m });
   assert.deepEqual(updateFlagsOf('/src', { runnerPriority: 'on' as never }), { source: '/src' });
+  // w7745: runner place, warn, move or off from the wire; anything else is dropped.
+  for (const m of ['warn', 'move', 'off'] as const) assert.deepEqual(updateFlagsOf('/src', { runnerPlace: m }), { source: '/src', runnerPlace: m });
+  assert.deepEqual(updateFlagsOf('/src', { runnerPlace: 'on' as never }), { source: '/src' });
+  // w7745: the integrity lock's on and off from the wire become daemon.json's boolean, off as false (a lowering, not an unset flag); anything else is dropped.
+  assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'on' }), { source: '/src', workerIntegrityLockGameData: true });
+  assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'off' }), { source: '/src', workerIntegrityLockGameData: false });
+  assert.deepEqual(updateFlagsOf('/src', { integrityLockGameData: 'warn' as never }), { source: '/src' });
+  assert.deepEqual(updateFlagsOf('/src', { transcriptLabels: 'on' }), { source: '/src', workerTranscriptLabels: true });
+  assert.deepEqual(updateFlagsOf('/src', { transcriptLabels: 'off' }), { source: '/src', workerTranscriptLabels: false });
+  assert.deepEqual(updateFlagsOf('/src', { transcriptLabels: 'warn' as never }), { source: '/src' });
   // w6305: host restage, warn or on from the wire; anything else is dropped.
   for (const m of ['warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { hostRestage: m }), { source: '/src', hostRestage: m });
   assert.deepEqual(updateFlagsOf('/src', { hostRestage: 'off' as never }), { source: '/src' });
@@ -198,6 +208,13 @@ test('w5833: the editor temp folder goes through to the installer update as name
   assert.deepEqual(updateFlagsOf('/src', { workerFence: 'on', editorTmpdir: 'on' }), { source: '/src', workerFence: 'on', editorTmpdir: 'on' });
   assert.deepEqual(updateFlagsOf('/src', {}), { source: '/src' }, 'unset: carried');
   assert.deepEqual(updateFlagsOf('/src', { editorTmpdir: 'warn' as never }), { source: '/src' });
+});
+
+test('w6340: the editor fence and the worker pref fence go through to the installer update as booleans, false included; an unnamed one and a value off the wire are not passed', () => {
+  for (const [k, v] of [['editorFence', 'true'], ['editorFence', 'false'], ['workerPrefFence', 'true'], ['workerPrefFence', 'false']] as const) assert.deepEqual(updateFlagsOf('/src', { [k]: v }), { source: '/src', [k]: v === 'true' }, `${k} ${v}`);
+  assert.deepEqual(updateFlagsOf('/src', { editorFence: 'false', workerPrefFence: 'true' }), { source: '/src', editorFence: false, workerPrefFence: true });
+  assert.deepEqual(updateFlagsOf('/src', {}), { source: '/src' }, 'unset: carried');
+  assert.deepEqual(updateFlagsOf('/src', { editorFence: 'on' as never, workerPrefFence: true as never }), { source: '/src' });
 });
 
 test('w5863: the path fence goes through to the installer update as named; an unnamed one and a value off the wire are not passed', () => {

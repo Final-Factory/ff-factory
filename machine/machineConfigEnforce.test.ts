@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
+import { CONFIG_DAEMON_KEYS, FENCE_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, portalConfigSync, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 import { DAEMON_JSON_BEFORE, dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, restoreDaemonJsonBefore, windowsOwnerProblem, writeMachineConfigFile } from './machineConfig.ts';
 import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigKeepsBefore, machineConfigTurnsOn, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
 import { runJob, updateFlagsOf, type JobDeps } from '../scripts/worker/linkJob.ts';
@@ -499,9 +499,33 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
       const mc = await installMachineConfig(o, id, { l });
       return { mc, j: daemonJson(o, l, id, undefined) };
     };
-    const warn = await run({ workerFence: 'on' });
+    // A fenced Windows worker's own Low-labelled temp folder holds the file (lowHere): it is not trusted, so the way back is
+    // not recorded in it (w7795 review 1), and a turn-on writes no enforce (w7780 review F3); the next update tries again.
+    const low = P === 'win32' && !process.env.CI && /Low or Untrusted/.test((await machineConfigOwnerProblem(file, { platform: P })) ?? '');
+    const warn = await run({ workerFence: 'on', machineStandard: 'warn' });
     assert.equal(warn.mc.converge.mode, 'warn');
     assert.equal(warn.j.sandboxIdleStopMinutes, undefined, 'warn only reports');
+    if (low) {
+      assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { daemon: Record<string, unknown> }).daemon.machineStandard, undefined, 'an untrusted file is not written');
+    } else {
+      // w7788 review 2: a run that ends on warn records its way back in the file, so a plain fresh install after it stays warn.
+      assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { daemon: Record<string, unknown> }).daemon.machineStandard, 'warn');
+      const plainAfterWarn = await run({ workerFence: 'on' });
+      assert.equal(plainAfterWarn.mc.converge.mode, 'warn');
+      assert.equal(plainAfterWarn.j.machineStandard, 'warn', 'the new daemon.json carries the way back');
+    }
+    // w7745: a plain install heals, so it turns enforce on; a fresh install has nothing of its own to keep, so that is the
+    // w7001 rebuild from the file this machine has, never the w7003 turn-on that overwrote it (w7785 review 1).
+    const healed = await run({ workerFence: 'on', machineStandard: 'heal' });
+    if (low) {
+      assert.match(healed.mc.converge.held ?? '', /Low or Untrusted/);
+      assert.equal(healed.j.machineConfig, undefined, 'a held turn-on writes no enforce');
+    } else {
+      assert.equal(healed.mc.converge.mode, 'enforce');
+      assert.equal(healed.j.machineConfig, 'enforce');
+      assert.equal(healed.mc.converge.adopted, undefined, 'not the turn-on: the file is not overwritten');
+      assert.equal(healed.j.sandboxIdleStopMinutes, 7, 'the fresh install is rebuilt from the file');
+    }
     const unfenced = await run({ machineConfig: 'enforce' });
     assert.match(unfenced.mc.converge.held ?? '', /fence is off/);
     assert.equal(unfenced.j.sandboxIdleStopMinutes, undefined);
@@ -577,6 +601,31 @@ test('w7042 (CI test install): with leftovers false in the machine config, an up
     assert.equal(after.daemon.cleanup, undefined);
     assert.equal(after.daemon.tray, undefined);
     assert.equal(after.daemon.leftovers, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w6340: editorFence and workerPrefFence are the file\'s keys: under enforce an update\'s own flag wins over the file\'s value, and the file is written back from the result', () => {
+  assert.ok(CONFIG_DAEMON_KEYS.includes('editorFence') && CONFIG_DAEMON_KEYS.includes('workerPrefFence'));
+  assert.ok(!FENCE_DAEMON_KEYS.includes('editorFence') && !FENCE_DAEMON_KEYS.includes('workerPrefFence'));
+  const dir = tmp('w6340');
+  try {
+    const root = path.join(dir, 'root');
+    const l = layoutOf(root);
+    const file = config({ editorFence: true, workerPrefFence: true });
+    const o = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', service: 'ffw-w6340', repoUrl: 'https://example.invalid/game.git', token: 'ffm_x' });
+    const m = manifestFor(undefined, o, 'm5', root, '2026-12-03T00:00:00.000Z', P);
+    const c = convergeDaemonConfig({ daemon: { ...fenced, editorFence: false, workerPrefFence: false }, id: 'm5', platform: 'linux', read: read(file) });
+    assert.deepEqual([c.daemon.editorFence, c.daemon.workerPrefFence], [true, true], 'the file\'s values come first');
+    const carried = daemonJson(planUpdate(root, m, c.daemon, 'ffm_x', {}, 'darwin'), l, 'm5', undefined);
+    assert.deepEqual([carried.editorFence, carried.workerPrefFence], [true, true], 'no flag: the file\'s values stay');
+    const flagged = daemonJson(planUpdate(root, m, c.daemon, 'ffm_x', { editorFence: false, workerPrefFence: false }, 'darwin'), l, 'm5', undefined);
+    assert.deepEqual([flagged.editorFence, flagged.workerPrefFence], [false, false], 'the flags win over the file, false included');
+    const after = machineConfigAfter(c.base!, flagged).config;
+    assert.deepEqual([after.daemon.editorFence, after.daemon.workerPrefFence], [false, false], 'the file takes them');
+    const next = convergeDaemonConfig({ daemon: flagged, id: 'm5', platform: 'linux', read: read(after) });
+    assert.deepEqual([next.changed, next.held], [[], undefined], 'the next update changes nothing');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -700,3 +749,83 @@ $f.Close()
 $f = [IO.File]::Open($File, 'Open', 'Read', 'ReadWrite'); $after = [CT]::Get($f); $f.Close()
 "fs $([IO.DriveInfo]::new([IO.Path]::GetPathRoot($File)).DriveFormat) reset $($after.Change -eq $before.Change -and $after.LastWrite -eq $before.LastWrite)"
 `;
+
+test('w7745 (w7795 review 2, w7800 review 3): an install\'s own --machine-config enforce over no enforce before empties a stale portal section, fresh or reinstalled', async () => {
+  const dir = tmp('install-refill');
+  try {
+    const file = installOpts(dir).machineConfigFile!;
+    const l = layoutOf(path.join(dir, 'root'));
+    const portalOf = () => (JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig).portal;
+    for (const carry of [undefined, { machineConfig: 'warn' }]) {
+      ownFile(file, { ...config({ sandboxIdleStopMinutes: 7 }), portal: { diskWarnGB: 15, diskCriticalGB: 10 } });
+      const low = P === 'win32' && !process.env.CI && /Low or Untrusted/.test((await machineConfigOwnerProblem(file, { platform: P })) ?? '');
+      const mc = await installMachineConfig(installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', ...(carry ? { carry } : {}) }), 'm5', { l });
+      if (low) assert.match(mc.converge.held ?? '', /Low or Untrusted/);
+      else {
+        assert.equal(mc.converge.mode, 'enforce', JSON.stringify(carry));
+        assert.deepEqual(portalOf(), {}, `emptied before the daemon restarts (${carry ? 'reinstall' : 'fresh'})`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7745 (lothsahn, 2026-12-03): the final write raises below-normal priority in a Windows file\'s portal section, which the portal takes from it', async () => {
+  const dir = tmp('belownormal');
+  try {
+    const file = path.join(dir, 'machine.json');
+    const live = { ...fenced, sandboxIdleStopMinutes: 5 };
+    const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    await machineConfigWrite(file, first, live, { repair: async () => [] });
+    const plain = readMachineConfigFile(file);
+    assert.ok(plain.state === 'read' && !/unityBelowNormal/.test(plain.text), 'no heal asked: nothing raised');
+    const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    const out = await machineConfigWrite(file, again, live, { platform: 'win32', repair: async () => [], heal: true });
+    assert.match(out.join('\n'), /raised 2 portal setting\(s\) in the file .*unityBelowNormal: unset -> true; slotRepos: unset -> "all"/);
+    const now = readMachineConfigFile(file);
+    assert.ok(now.state === 'read');
+    const portal = (JSON.parse(now.text) as { portal: Record<string, unknown> }).portal;
+    assert.equal(portal.unityBelowNormal, true);
+    assert.equal(portal.slotRepos, 'all');
+    // The portal takes it: no agreement on the key and the portal unset, so the file's value is the record's.
+    const sync = portalConfigSync(portal, { maxSandboxes: 4 }, undefined);
+    assert.deepEqual(sync.plan.take.find((t) => t.key === 'unityBelowNormal')?.to, true);
+    assert.deepEqual(sync.plan.take.find((t) => t.key === 'slotRepos')?.to, 'all');
+    // The next update finds it there and raises nothing again.
+    const third = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    assert.doesNotMatch((await machineConfigWrite(file, third, live, { platform: 'win32', repair: async () => [], heal: true })).join('\n'), /raised/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7745 review 11 (P2): a value the heal wrote never overwrites one the portal holds; the portal\'s goes into the file', async () => {
+  const dir = tmp('healkeep');
+  try {
+    const file = path.join(dir, 'machine.json');
+    const live = { ...fenced, sandboxIdleStopMinutes: 5 };
+    const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    await machineConfigWrite(file, first, live, { repair: async () => [] });
+    const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    await machineConfigWrite(file, again, live, { platform: 'win32', repair: async () => [], heal: true });
+    const now = readMachineConfigFile(file);
+    assert.ok(now.state === 'read');
+    const portal = (JSON.parse(now.text) as { portal: Record<string, unknown> }).portal;
+    assert.equal(portal.slotRepos, 'all');
+    // A person's choices on the portal, with no agreement yet (a first turn-on) and with an older agreement.
+    for (const base of [undefined, { slotRepos: 'off', unityBelowNormal: false }]) {
+      const sync = portalConfigSync(portal, { slotRepos: 'off', unityBelowNormal: false }, base);
+      assert.equal(sync.plan.take.find((t) => t.key === 'slotRepos'), undefined, `slot repos off stands (base ${JSON.stringify(base)})`);
+      assert.equal(sync.plan.take.find((t) => t.key === 'unityBelowNormal'), undefined, `below-normal false stands (base ${JSON.stringify(base)})`);
+      assert.equal(sync.write.slotRepos, 'off');
+      assert.equal(sync.write.unityBelowNormal, false);
+    }
+    assert.equal(portalConfigSync(portal, { slotRepos: 'new' }, undefined).write.slotRepos, 'new', "a person's new stands too");
+    // Unset on the portal (biscuit, LothLaptop): it takes the heal's value; once agreed, a file change is taken as before.
+    assert.deepEqual(portalConfigSync(portal, {}, undefined).plan.take.find((t) => t.key === 'slotRepos')?.to, 'all');
+    assert.deepEqual(portalConfigSync({ slotRepos: 'all' }, { slotRepos: 'new' }, { slotRepos: 'all' }).write.slotRepos, 'new', 'the portal moved since: its value');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

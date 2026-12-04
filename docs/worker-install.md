@@ -62,6 +62,8 @@ gates for CI runners, Linux only) and w5616's per-slot Claude Code home (ff-fact
   root.json             the install's id, layout version, machine, service name, and every thing outside the root it made
   daemon/               app/ (the daemon's code), src/ (the ff-factory checkout it was installed from), daemon.json (no
                         token), run-daemon.ps1, logs/, agents/ (standing agents), unity-mcp/, state files
+  logs/                 install-<time>-<random>.log: each install, update, reinstall and tools run's whole output, no
+                        credential in it, the newest 30 kept (w8016, "The installer's log" below)
   secrets/              machine-token: the machine's credential, owner-only (Windows ACL: the user and SYSTEM; macOS 0700)
   repo/                 the install's own bare clone of the game repo; every sandbox is a worktree of it
   sandboxes/<name>/     the sandboxes
@@ -710,6 +712,18 @@ bash scripts/worker/install.sh --update --root /Users/Shared/ffw --machine-confi
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw -MachineConfig warn
 ```
 
+**The installer's log and its window** (w8016). Every run of `install.ps1` and `install.sh` (an install, `-Update`,
+`-Reinstall`, `-Tools`) writes its whole output, the daemon code's lines included, to
+`<root>\logs\install-<yyyyMMdd-HHmmss>-<random>.log` (`<root>/logs/...` on a Mac or Linux PC), keeps the newest 30 there,
+and prints that path as its last line: "This run's full output (no secrets in it): <path>". A run refused before the root
+holds an install (no `root.json` yet) writes it to the temp folder as `ff-worker-install-*.log`, and moves it into
+`<root>\logs` if the install got that far. The credential is never written: the installer hands it to the daemon code on
+its stdin, and any `ffm_...` token a line carries is written `ffm_(hidden)`. Run the documented way at a person's
+PowerShell prompt (the `& ([scriptblock]::Create((irm ...)))` line above), the installer no longer closes the window when
+it ends: it returns to the prompt with its exit code in `$LASTEXITCODE`. Run with `-File`, `-Command`, `-EncodedCommand`,
+`-NonInteractive` or from a pipe (the portal's rollout, the ops worker, CI, join.ps1), it still exits with that code, so
+the caller sees it as before. Before w8016 the window closed at the end, and with it the only copy of the output.
+
 Every update typed by hand carries `--machine-config warn` / `-MachineConfig warn` (w7030): only an update over the
 daemon's link puts daemon.json back if it fails, so any other update only reports the machine config
 ([machine-config.md](machine-config.md), "The recovery"). Enforce is set over the link, with ops_worker machine_update.
@@ -760,6 +774,11 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   portal's ssh deploy does). It refuses when the task runs as another user than the session's. The install's guard
   against elevated runs stays: its purpose is that files an elevated shell makes belong to Administrators and the
   daemon's non-elevated git then refuses the clone. Giving them back to the task's user is what removes that risk.
+  What it walks (w8015, w8045, w8082): a loose file is given without `/T`, a link never, the daemon's retired app copies
+  never; `cache` and `cache-medium`, which only the daemon's LeastPrivilege task and its workers write (as that user),
+  are not walked: the update reads the owner of their folders (each child, and each `cache/slots/<sandbox>` and its tool
+  folders) by SID in one PowerShell, and gives a folder whole only where it is not the user's. On LothDesktop the walk
+  of `V:\ffw\cache` had covered 7.2 million entries, all owned right.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
   (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
@@ -869,6 +888,7 @@ same steps, so a re-run of either updates what is there.
 | git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
 | uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), given back to reads by the read fence (`daemonReads.ts` `FENCE_READ_ALLOW`, w7004 step 3a) so the agents can run it, stamped the same way, its archive kept in `<root>/daemon/uv-package`. **The daemon runs it, and its folder is first on agents' PATH after the node** (w7004 step 3b: the Unity MCP's uvx, the cache warm-up, the prune and the agents' own `uv`, once both programs are files; see step 8a). |
 | gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), given back to reads the same way, kept in `<root>/daemon/gh-package`. **The daemon runs it, and its folder is on agents' PATH after the uv's** (w7004 step 4: the gh-app shim, `ff-pr`, agents' shells and the daemon's own gh, once `bin/gh` is a file; see step 8a). |
+| Antigravity CLI, `agy` (w8014) | Google's release build of `PINNED_AGY.version` (`server/uvGhPin.ts`, 1.5.23 today; github.com/google-antigravity/antigravity-cli), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each, digests from GitHub's own asset digests), unpacked at `<root>/daemon/agy-<version>` with the archive's one program, `antigravity`, moved to `bin/agy` (the name Google's own install.sh gives it), given back to reads by the read fence, kept in `<root>/daemon/agy-package`. **Its folder is on agents' PATH after the gh's** (`pinnedAgy`, logged `agy: the pinned Antigravity CLI 1.5.23 at <path> (w8014)` once per daemon start); the daemon never runs it and no agent is routed to it. Windows: `<root>\tools\agy\bin\agy.exe`, placed and stamped as the gh (step 8a). The CLI updates itself in the background where it can write its own file; each install and update puts the pinned one back. Its sign-in and settings live in the user's `~/.gemini` (`antigravity-cli/`), not in the root. |
 | rustup and Rust (w7004) | rustup 1.29.3 (`server/rustPin.ts`) and the one toolchain 1.94.0 (minimal profile, clippy and rustfmt), on every machine whether it has a rust slot or not. rustup-init is checked against the SHA-256 pinned in tools.sh for each of the four, put at `<root>/daemon/rust-1.94.0/bin/rustup` (never run in its installer mode, which would write the user's `~/.profile`, `~/.cargo` and `~/.rustup`), and run from there with `RUSTUP_HOME` and `CARGO_HOME` inside the stage and `RUSTUP_TOOLCHAIN` unset: `toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update`, then `default 1.94.0`; the stage's `cargo`, `rustup/downloads` and `rustup/tmp` are removed, and its `rustc` and `cargo` must say 1.94.0 before the swap. Stamped `.ff-pinned` with the rustup's SHA. Since w7183 its toolchain `bin` is first on every agent's PATH (see 8c); the baseline's `rustc` and `cargo` lines probe its toolchain `bin` once it is placed, so the drift check covers them. A failure prints `WARNING: Pinned Rust:` and changes nothing else. `FF_TOOLS_RUSTUP_BASE` overrides the download folder in tests. |
 | The agents' python (w7004 step 6) | A copy of its own of `DAEMON_PYTHON.version` (3.13.17 today), installed by the pinned uv (`uv python install <version> --no-bin`), which checks the build against the SHA-256 uv 0.13.10 carries for it (`HashMismatch` otherwise), in a stage of this run's own with uv's install, cache and temp folders inside it, `UV_NO_CONFIG=1`, `UV_PYTHON_DOWNLOADS=manual` and no other `UV_` or `PYTHON` setting of the computer; then `bin/python3 -I` must import ssl and sqlite3 and say that version, and the copy is marked `.ff-pinned` (after a re-pin the older copy is marked `.ff-retired` and removed by an update `FF_AGENT_PYTHON_GRACE`, 7 days, later, since agents run it from their own PATH, which `ps` does not show; a grace that is not a number counts as 7 days, a mark in the future as now, and the current copy's own mark is cleared, w7119 review) and moved to `<root>/daemon/agent-python-<version>` (`AGENT_PYTHON_FOLDER`, given back to reads by the read fence). Apart from the daemon's own python above, so nothing an agent does to it reaches the daemon. **Its `bin` goes on agents' PATH after the gh's, and the python shim looks there first** (once `bin/python3` is a file). Warn-only: `WARNING: Agents' python:` and nothing changes. |
 | Claude Code | **Agents run the Agent SDK's own claude** (w7004 step 5, every OS): `@anthropic-ai/claude-agent-sdk-<os>-<arch>`, which package-lock.json fixes by version and hash and the install's and every update's `npm ci` place in the daemon's code folder (`PINNED_TOOLS` claude, 2.1.323 today, kept equal to the SDK's `claudeCodeVersion` by a test). The daemon decides once per start and logs `claude: agents run the pinned claude <version> at <path> (w7004)`; the Low copy, the usage probe and the baseline's `claude` are the same one, and every agent gets `DISABLE_AUTOUPDATER=1`. The computer's own (`daemon.json` `claude`, probed at install; offered from `claude.ai/install.sh`, else named as missing) is used only when that binary is missing or `pinnedClaude` is `off`, and for the logins and the plugin install. w7462: that binary's folder also goes on the agents' PATH front, ahead of the profile's npm and `~/.local/bin` folders (which stay), so a plain `claude` in an agent's shell is the pinned one; only when the folder holds claude and its package's README.md, LICENSE.md and package.json, else PATH stays as it was. Logged `claude: a plain \`claude\` in agents' shells is the pinned one, <folder> ...` or `claude: agents' PATH left as it was for claude: <why> (w7462)`. |
@@ -1054,7 +1074,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    `WARNING: worker integrity: unity-slot status at Low fails (exit N: ...)`. Its environment is the daemon's bare one,
    so on a machine whose agents reach the slots through the daemon's calls the answer can be "no slot arbiter ... missing
    or stale": that still exits 0 and proves node runs.
-8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv` and gh 2.106.0 at `<root>\tools\gh`
+8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv`, gh 2.106.0 at `<root>\tools\gh` and Google's Antigravity CLI 1.5.23 at `<root>\tools\agy` (`bin\agy.exe`, the zip's `antigravity.exe` renamed, stamp `tools\agy.json`; w8014)
    (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
    publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
    own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version) and swapped in, with a stamp
@@ -1116,6 +1136,17 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    hashing the copy is about 600 MB), else the ones on PATH, so the drift check covers them. A failure prints
    `WARNING: Agent Rust:`, leaves what was there and changes nothing else. Mac and Linux: tools.sh `ff_place_rust` (the table
    above).
+8c. Every OS: puts the pinned sccache 0.20.1 at `<root>/tools/sccache-0.20.1` (`sccache.exe` on Windows) and makes the local compile
+   cache folder `<root>/cache/sccache` (w7864, `server/agentSccache.ts`, pins in `server/sccachePin.ts`). Placed as step 8a places the
+   uv and gh (a stage of this run's own, the pinned SHA-256, run once from the stage, a whole-folder stamp, a Windows label check,
+   Medium: `sccache-0.20.1` is in `MEDIUM_TOOLS` and `SHARED_LOCK_TOOLS`), but on Mac and Linux too (musl builds on Linux). A failure prints
+   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. Once the stamp checks the daemon writes
+   `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
+   `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
+   default `_work`; only for ffu runners inside the worker root, whose work folder is inside it too), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
+   touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
+   server and adds its lines, read-only. `cache/sccache` is locked like the seeds: only the CI runners write it. daemon.json
+   `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

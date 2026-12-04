@@ -70,6 +70,8 @@ export interface RunnerEnvState {
   done: Record<string, string>;
   /** w7013: the heals of each runner (machine/runnerHeal.ts): never twice for one key, at most HEALS_PER_DAY in 24 h. */
   healed?: Record<string, HealMark[]>;
+  /** w8040: when each runner with no listener was started again by revive(), ms: at most REVIVES_PER_DAY in 24 h. */
+  revived?: Record<string, number[]>;
 }
 
 /** Wait this long after a restart before a runner that is not there counts as gone (run-helper.cmd waits 5 s). */
@@ -80,6 +82,11 @@ export const RESTART_SETTLE_MS = 6 * 60_000;
 export const START_EVERY_MS = 10 * 60_000;
 /** After this the daemon stops starting a runner it restarted, and says so. */
 export const GIVE_UP_MS = 24 * 3_600_000;
+/**
+ * w8040: a registered runner found with no listener (that this daemon did not stop) is started again at most this many
+ * times in 24 h: one that dies at every start (a removed registration, a broken folder) is left for a person after that.
+ */
+export const REVIVES_PER_DAY = 4;
 
 const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
 export const sameRoot = (a: string, b: string, platform: EnvPlatform) =>
@@ -223,6 +230,16 @@ export interface RunnerEnvDeps {
   opsRunner(root: string): boolean;
   /** w6853: whether this instance owns the runner (machine/runnerOwner.ts; true for every runner under daemon.json runnerOwnership "warn"); one it does not is neither configured nor restarted (a restart it made is still recovered). */
   owns?(root: string): boolean;
+  /**
+   * w8040: whether a registered runner with no listener is started again (revive()): "enforce" starts it, "warn" says it
+   * would, "off" or absent does nothing (Windows wires daemon.json runnerEnvHeal; macOS has launchd's KeepAlive, Linux
+   * runnerUnits.ts).
+   */
+  reviveMode?(): RunnerHealMode;
+  /** w8040: the GitHub runner name in the folder's .runner (runnerPlace.ts readRegistration); undefined when unreadable. */
+  agentName?(root: string): string | undefined;
+  /** w8040: whether a runner move (runnerPlace.ts, runnerMove.ts) under way names this folder: revive() leaves it to the move. */
+  moving?(root: string): boolean;
   census(): Promise<RunnerCensus>;
   diag(root: string): string | undefined;
   paused(): Set<number>;
@@ -277,7 +294,13 @@ export class RunnerEnv {
   private state(): RunnerEnvState {
     const s = this.d.readState();
     const healed = s?.healed && typeof s.healed === 'object' ? s.healed : undefined;
-    return { restarting: Array.isArray(s?.restarting) ? s.restarting : [], done: s?.done && typeof s.done === 'object' ? s.done : {}, ...(healed ? { healed } : {}) };
+    const revived = s?.revived && typeof s.revived === 'object' ? s.revived : undefined;
+    return {
+      restarting: Array.isArray(s?.restarting) ? s.restarting : [],
+      done: s?.done && typeof s.done === 'object' ? s.done : {},
+      ...(healed ? { healed } : {}),
+      ...(revived ? { revived } : {}),
+    };
   }
 
   private save(s: RunnerEnvState) {
@@ -331,6 +354,70 @@ export class RunnerEnv {
         this.d.log(`runner env: ${e.name} (${e.root}) was not running after its restart for its temp folder: ${startedText(how)} (w5999)`);
       } catch (err) {
         this.d.log(`runner env: ${e.name} (${e.root}) was not running after its restart for its temp folder; starting it failed: ${(err as Error).message} (w5999)`);
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * w8040: a runner registered in a folder this daemon looks after (runners(): on Windows every <root>/ffu-runners/<dir>
+   * with .runner) that has no listener for two looks in a row is started again with its scheduled task or run.cmd
+   * (hostGuard.ts runnerRestartScript, which refuses when a listener or job already runs from it), every START_EVERY_MS,
+   * at most REVIVES_PER_DAY in 24 h. On 2026-12-03 ffu-beast-2's listener and job were ended together at 19:36Z after a
+   * cancelled job's hook, and the runner stayed offline 5.6 h through two daemon restarts: recover() starts only the runners
+   * this daemon restarted itself, and nothing else on Windows starts a dead one before the next logon. Never a runner a
+   * restart of this daemon's is under way for (recover()'s), one a hold has, a Windows service, one a move names, one whose
+   * job still runs, or one whose registration (its .runner name) has a listener in another folder.
+   */
+  private async revive(s: RunnerEnvState, census: RunnerCensus, runners: EnvRunner[]): Promise<boolean> {
+    const mode = this.d.reviveMode?.() ?? 'off';
+    if (mode === 'off') return false;
+    const p = this.d.platform;
+    const now = this.d.now();
+    let changed = false;
+    for (const r of runners) {
+      const key = `revive:${r.name}`;
+      const miss = () => this.misses.delete(key);
+      if (census.listeners.some((l) => sameRoot(l.root, r.root, p))) {
+        miss();
+        this.said.delete(`${r.name}/revive-capped`);
+        continue;
+      }
+      if (s.restarting.some((e) => sameRoot(e.root, r.root, p))) { miss(); continue; }
+      if (census.workers.some((w) => sameRoot(w.root, r.root, p))) { miss(); continue; }
+      if (this.d.held(r) || this.d.moving?.(r.root)) { miss(); continue; }
+      const name = this.d.agentName?.(r.root);
+      if (name && census.listeners.some((l) => !sameRoot(l.root, r.root, p) && this.d.agentName?.(l.root) === name)) {
+        miss();
+        this.sayOnce(`${r.name}/revive-twin`, `${r.name} (${r.root}) has no listener, but its registration ${name} runs from another folder: not started (w8040)`);
+        continue;
+      }
+      const n = (this.misses.get(key) ?? 0) + 1;
+      this.misses.set(key, n);
+      if (n < 2) continue;
+      const why = await this.d.unrestartable?.(r, 0);
+      if (why) {
+        this.sayOnce(`${r.name}/revive-unrestartable`, `${r.name} (${r.root}) has no listener: ${why}: not started by this (w8040)`);
+        continue;
+      }
+      const marks = (s.revived?.[r.name] ?? []).filter((t) => typeof t === 'number' && now - t < 24 * 3_600_000);
+      if (marks.length && now - Math.max(...marks) < START_EVERY_MS) continue;
+      if (marks.length >= REVIVES_PER_DAY) {
+        this.sayOnce(`${r.name}/revive-capped`, `${r.name} (${r.root}) has no listener, but it was started again ${REVIVES_PER_DAY} times in 24 h: left for a person (w8040)`);
+        continue;
+      }
+      if (mode === 'warn') {
+        this.sayOnce(`${r.name}/revive-warn`, `${r.name} (${r.root}) has no listener for ${n} looks: would start it again (daemon.json runnerEnvHeal "warn") (w8040)`);
+        continue;
+      }
+      (s.revived ??= {})[r.name] = [...marks, now];
+      changed = true;
+      miss();
+      try {
+        const how = await this.d.start(r);
+        this.d.log(`runner env: ${r.name} (${r.root}) had no listener for ${n} looks: ${startedText(how, 'started again')} (w8040)`);
+      } catch (err) {
+        this.d.log(`runner env: ${r.name} (${r.root}) had no listener for ${n} looks; starting it again failed: ${(err as Error).message} (w8040)`);
       }
     }
     return changed;
@@ -458,6 +545,10 @@ export class RunnerEnv {
     const s = this.state();
     let changed = await this.recover(s, census);
     const runners = (await this.d.runners(census)).filter((r) => this.d.owns?.(r.root) ?? true);
+    if (await this.revive(s, census, runners)) {
+      this.save(s);
+      changed = false;
+    }
     for (const r of runners) {
       const tmp = (() => {
         try {

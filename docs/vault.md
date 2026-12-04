@@ -1056,6 +1056,46 @@ have before any of it becomes a path or part of a command (a `../` in a name or 
 said); fetches one value at a time with `fffctl vault export <name>`, straight into a 0600 file; checks its fingerprint
 against the listing and its shape against its kind; and only then links it into place.
 
+*The patterns are the portal's own kinds and roles* (w8078, `vault_shape_problems` in `deploy/vm/host/vault.sh`): kinds
+`claude`, `github`, `env` and `gemini` (the manifest leaves `github-app` out), roles any of `workers`, `standing` and
+`releases`. Until w8078 the host knew only `workers,standing` and `claude|github|env`, so a Steam build-account entry
+(`FFSTEAM_PASSWORD`, role `releases` since w5551) was "not shaped like a vault entry" on every sync. Being skipped, it made
+the copy count as failed, and that blocked every removal (lothsahn's `lothsahn-steam` on Loth2400, 2026-12-04). Each pattern still
+allows only letters, digits and `.` `_` `-` (and `,` `*` in the lists), so a `../`, a `;` or a space is refused as before. The
+warning now names the field that failed, never its value: `skipped (lothsahn-steam: its roles field does not match)`. A
+`gemini` value is checked like the portal checks it (`AIza` and 35 characters) and kept in `vault-extra/`.
+
+*A skipped entry blocks only the removals it could hide* (w8078 warn-only, enforced by w8097 on lothsahn's go of 2026-12-04:
+"Go: enforce it after the test gap is closed and an independent review passes"). When the copy skipped an entry (its shape)
+or could not fetch one, the sync still removes the entries the copy itself classed as deleted here on purpose: the last full
+sync had a file for them (`vault-synced`), the file is gone now, and the VM listed them in a shape the host accepts. It logs
+each as `removed <name> (its file is gone from …; the copy from the VM found it deleted here on purpose)` and then warns
+`the copy from the VM skipped or could not fetch some entries …: only entries deleted here on purpose were removed; kept: <names>`.
+Every other entry stays. This can never take an entry that only the VM has: such an entry is not in `vault-synced`, and a
+skipped or unfetched one never reaches that classification (the copy checks the class before it fetches, and skips a
+malformed line before either). The removed names are also dropped from `vault-synced`, so the same name added in the VM
+again later is copied, not taken for a deletion. Three cases still remove nothing:
+
+- the VM's list could not be read at all (`fffctl vault export --manifest` failed: a portal too old, ssh down): the copy
+  classed nothing, and the sync says `nothing was removed from the VM`;
+- the scan found no token file under `people/` at all while the vault holds `vault-*` entries (w744), with or without a
+  failed copy, unless `--prune` says so; and with a failed copy even `--prune` removes only the deleted-on-purpose ones;
+- an extra (`vault-extra/<name>/`) is never removed, and one whose `meta` is not a vault entry's grants is not restored into
+  a rebuilt VM (`meta is not a vault entry's grants (<field>)`): its host copy is kept as it is.
+
+*A remove the VM refuses is said and retried* (w8145, from w8128's review). On every path the sync warns `could not remove
+<name> from the VM`, exits 1, and keeps the name in `vault-synced`, so the next copy again takes the entry for a deletion
+(not for one to copy back) and the next sync removes it. After a failed copy the name is also listed among the kept. If
+`vault-synced` cannot be rewritten (its `grep` errors), the old file is kept as it was, never emptied, and that is said.
+
+*A limit of `vault-synced`* (existing, not changed): it tells a deletion from a VM-only entry by name alone. When a host file
+is deleted and the same name is created again in the VM before any sync runs, the next copy takes the new entry for that
+deletion and the sync removes it. Put the new token in the host file instead, or sync once between the two steps.
+
+Tests: `deploy/vm/test/fff-vault-sync.test.sh` (an entry the VM lists but the copy skipped, one it could not fetch, a
+malformed extra's `meta`, a name re-added in the VM after its removal, the no-file scan with a failed copy, a remove the VM
+refuses on both paths, and a `vault-synced` rewrite whose `grep` errors).
+
 ### 12.3 Security
 
 - **Root to root, over what is already there.** `fffctl vault export` is the one command that prints a value. It refuses a
@@ -1631,3 +1671,44 @@ the model (the tool result) and Claude Code's own transcript on the worker's mac
 What masking cannot reach: what the model already read (the value was in the tool result it was sent), and the second or so
 between Claude Code writing a line and the scrubber masking it. A run's `GH_TOKEN` is in its environment by design (`gh` and the git credential helper read it), so `env` in a
 worker's shell still shows it to the model; only keeping it out of the environment would change that.
+
+## 15. Gemini credentials (w8013)
+
+ben, 2026-12-04: "as a start to the migration from claude to gemini, can you add my google account to this portal so it can
+eventually be used like the anthropic accounts". A vault entry of kind **`gemini`** holds one AI Studio API key (`AIza…`, 39
+characters) made on a person's Google account, with that account's email beside it. It is stored, sealed and rotated like
+any other entry (sections 2 to 4), and added the same way: Settings → Vault → kind "Gemini API key (Google account)", or
+`fffctl vault add`. Only an owner adds one; a worker never sees or adds the value.
+
+**Why an API key, not a Google sign-in** (w8013's research, 2026-12-04):
+
+- Gemini CLI's "Login with Google" no longer serves free, Google AI Pro or Ultra (Google One) accounts since 2026-06-18; those
+  moved to Antigravity CLI (`agy`), whose sign-in is interactive per machine and has no exportable long-lived token
+  (sourced: https://geminicli.com/docs/resources/quota-and-pricing/). The same page names an API key as the route for
+  headless runs (`GEMINI_API_KEY`). A Google One subscription's quota therefore cannot be handed to a run the way a
+  `claude setup-token` token is.
+- Vertex AI needs a Google Cloud project, a billing account and a service-account key or ADC login: more to hold, no gain
+  for one account (guess, from the Vertex docs; not tried).
+- An AI Studio key bills its Google Cloud project per token. Gemini 4 Neon: $3 input, $15 output, $0.15 cached input per
+  million tokens, batch half (sourced: https://aistudio.google.com/docs/pricing). Neon has no free tier; the paid tiers open
+  at $100 and $1,000 of spend, and the published rate-limit page gives no per-minute figure for Neon (sourced:
+  https://aistudio.google.com/docs/rate-limits).
+
+**What the portal does with it today.** No run is given one: `eligible` in `server/vault.ts` is false for every `gemini`
+entry whatever its roles and machines say, so `forRun` and the Claude pool are unchanged. `server/geminiAccounts.ts` checks
+each enabled key at start, when the vault changes (a new or rotated key at once) and then once a day: it lists the models
+the key sees (`GET /v1beta/models`) and asks `gemini-4-neon` for one word at low thinking (about 70 tokens, under a tenth of
+a cent, measured 2026-12-04: 41 prompt, 2 output, 28 thinking tokens). The key goes in the `x-goog-api-key` header, never a
+URL. The vault page shows the result under the entry, and system_status gives one line per key: the model that answered
+(`modelVersion`), its service tier, the tokens, the Gemini 4 models visible, or a `WARNING:` with Google's error and, after a
+429, the quota ids Google names.
+
+**What Google does not expose** (measured 2026-12-04 on a 200 from gemini-4-neon): no plan, remaining quota, usage or reset
+time for a key; a 200 carries no rate-limit headers. The limits are those of the key's project tier, on the AI Studio
+project page, so the status line says that rather than a number.
+
+**Next step toward running agents on it** (not built): a launch backend that runs one role's agent through Gemini CLI or
+`agy` headless with the key as `GEMINI_API_KEY`. It touches `eligible`/`forRun` (hand a `gemini` entry to that backend's
+runs only), `server/launch.ts` and `machine/agentHost.ts` (start a different CLI), `server/sessions.ts` and the transcript
+store (another event format), the MCP servers (stdio for that CLI), `server/guard.ts`'s hooks, and `server/spend.ts`
+(Gemini prices). w7970 holds the wider map.
