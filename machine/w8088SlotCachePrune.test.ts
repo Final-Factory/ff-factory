@@ -560,3 +560,51 @@ test("w8144 5: a gone folder's merge-back never creates anything through a link 
   assert.ok(isLink(nuget), "the link itself is left");
   assert.ok(!fs.existsSync(gone), "the gone folder still goes");
 });
+
+test("review w8184 1: a leftover .ff-gone- folder whose remove runs out of time stops no gone sandbox, waits an hour and is named", async (t) => {
+  let clock = Date.now() + 30 * GONE_MS;
+  const tries: string[] = [];
+  const p = pool(t, ["slot1"], {
+    now: () => clock,
+    pruneBudgetMs: 5 * 60_000,
+    removeTree: async (d) => {
+      if (path.basename(d).startsWith(`${GONE_PREFIX}agent0-`)) {
+        tries.push(d);
+        clock += 30 * 60_000; // an rd that ran to its limit and left the folder
+        return;
+      }
+      fs.rmSync(d, { recursive: true, force: true });
+    },
+  });
+  await settle(p);
+  put(path.join(slotCachesRoot(p.root), `${GONE_PREFIX}agent0-5`, "uv", "f"));
+  const b = clone(p.root, "agent2");
+  const line = await p.caches.tick();
+  assert.equal(fs.existsSync(b), false, "the gone sandbox goes before the leftover is tried");
+  assert.match(line!, /: agent2 .*; failed, tried again in 60 min: the leftover \.ff-gone-agent0-5 \(still there after removing it\)/);
+  clock += 10 * 60_000;
+  await p.caches.tick();
+  assert.equal(tries.length, 1, "not tried again within the hour");
+  clock += RETRY_MS;
+  await p.caches.tick();
+  assert.equal(tries.length, 2, "tried again after the hour");
+});
+
+test("review w8184 4: a light folder's ensure leaves a slot alone while its uv clone is being pruned", async (t) => {
+  const root = tmp(t);
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
+  const clock = Date.now();
+  const p = uvPool(root, [{ id: "slot1", idle: true }], () => clock);
+  const dir = clone(root, "slot1");
+  await p.c.tick();
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8"));
+  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ ...marker, made: 1 }));
+  const pruning = p.c.pruneUvClones(new Set(["slot1"]))!;
+  assert.ok(pruning);
+  assert.equal(await p.c.ensure("slot1"), undefined);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8")).made, 1, "no refresh while uv prunes the clone");
+  p.release();
+  await pruning;
+  assert.ok(await p.c.ensure("slot1"), "refreshed once the prune ended");
+  assert.notEqual(JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8")).made, 1);
+});

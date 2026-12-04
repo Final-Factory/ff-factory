@@ -878,13 +878,6 @@ export class SlotCaches {
     } catch {
       return undefined;
     }
-    // A remove the daemon did not finish (it stopped or the remove failed): the folder is no sandbox's any more.
-    for (const e of entries) {
-      if (!e.name.startsWith(GONE_PREFIX) || over()) continue;
-      const p = path.join(slots, e.name);
-      if (isLink(p) || !e.isDirectory()) continue;
-      await this.d.removeTree(p).catch(() => undefined);
-    }
     let waiting = 0;
     for (const e of entries) {
       const id = e.name;
@@ -922,6 +915,24 @@ export class SlotCaches {
         failed.push(`${id} (${(err as Error).message.split("\n")[0].slice(0, 200)})`);
       }
     }
+    // A remove the daemon did not finish (it stopped, the remove failed or ran out of time): the folder is no sandbox's any
+    // more. After the gone sandboxes, and each one that fails waits RETRY_MS and is named (review w8184 1): one leftover
+    // whose remove always runs out of time would otherwise spend every tick's budget first and stop the rest, unlogged.
+    for (const e of entries) {
+      if (!e.name.startsWith(GONE_PREFIX)) continue;
+      if ((this.goneRetryAt.get(e.name) ?? -Infinity) > this.now()) continue;
+      if (over()) break;
+      const p = path.join(slots, e.name);
+      if (isLink(p) || !e.isDirectory()) continue;
+      try {
+        await this.d.removeTree(p);
+        if (fs.existsSync(p)) throw new Error(`still there after removing it`);
+        this.goneRetryAt.delete(e.name);
+      } catch (err) {
+        this.goneRetryAt.set(e.name, this.now() + RETRY_MS);
+        failed.push(`the leftover ${e.name} (${(err as Error).message.split("\n")[0].slice(0, 200)})`);
+      }
+    }
     if (!removed.length && !failed.length) return undefined;
     const line = `slot caches: removed the folders of ${removed.length} sandbox${removed.length === 1 ? "" : "es"} the pool no longer lists, each untouched for ${Math.round((this.d.goneMs ?? GONE_MS) / 3600_000)} h${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}${waiting ? `; ${waiting} more wait until they are that old` : ""} (w8088)`;
     this.d.log(line);
@@ -930,6 +941,7 @@ export class SlotCaches {
 
   /** One sandbox at most: the first that lacks a cache, else the first idle one due its refresh. */
   private async pass(): Promise<string | undefined> {
+    this.step = "the pool's sandboxes";
     try {
       const all = (
         await within(Promise.resolve(this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes")
@@ -1053,6 +1065,7 @@ export class SlotCaches {
         // Review w6394: a folder that is there now and was not to be replaced (a first clone: a worker made it while this
         // copied), or that a worker may be writing in (ensure's create answered), is kept: the copy goes, never the folder.
         if (fs.existsSync(own) && (!refresh || (until !== undefined && this.now() > until))) {
+          this.step = `${sandbox}: dropping its fresh ${t.dir} copy (a folder is there it must keep)`;
           await this.d.removeTree(fresh);
           left.push(t.dir);
           tools.push(t.dir);
@@ -1068,6 +1081,7 @@ export class SlotCaches {
         failed.push(
           `${t.dir} (${(e as Error).message.split("\n")[0].slice(0, 200)})`,
         );
+        this.step = `${sandbox}: cleaning up after its failed ${t.dir} clone`;
         if (fs.existsSync(fresh))
           await this.d.removeTree(fresh).catch(() => undefined);
         if (!fs.existsSync(own) && fs.existsSync(gone))

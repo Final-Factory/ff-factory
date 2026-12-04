@@ -5502,7 +5502,8 @@ export class Daemon {
                   (sb, holds) => this.liveIn(sb.id) === 0 && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
                 ),
               copy: this.workerCopy(),
-              // w8088: within a time limit, as the copies are (30 min): an rd or rm that never answered would hold its lane for
+              // w8088: within a time limit, as the copies are (30 min per rd or rm call; on Windows removeTree may run rd twice,
+              // by the plain path then the \\?\\ one, so up to an hour in all): an rd or rm that never answered would hold its lane for
               // good (LothDesktop's clones' lane held past an hour, the step not yet known); one cut off leaves its folder,
               // which pruneGone and make see and try again.
               removeTree: async (dir) => {
