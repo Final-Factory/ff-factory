@@ -75,6 +75,25 @@ vault_fp() { tr -d '[:space:]' <"$1" | sha256sum | cut -c1-12; }
 # vault_last4 FILE: the last four characters of a file's value, the one piece of it a log may carry.
 vault_last4() { tr -d '[:space:]' <"$1" | tail -c 4; }
 
+# vault_shape_problems NAME KIND ENV OWNER SHARE ROLES MACHINES [FP]: the names of the fields of a VM entry (a manifest line, or a
+# vault-extra meta) that do not match what a vault entry can be, space-separated; nothing when every one does. Only field NAMES
+# are printed, never a value. The kinds and roles are the portal's (server/vault.ts VAULT_KINDS less github-app, which the
+# manifest leaves out; VAULT_ROLES): w8078, a Steam build-account entry has role releases (w5551) and was refused here. Each
+# pattern still allows only letters, digits and . _ - (and , * in the lists), so a ../, a ; or a space is refused.
+vault_shape_problems() {
+  local bad=() role
+  [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || bad+=(name)
+  [[ "$2" =~ ^(claude|github|env|gemini)$ ]] || bad+=(kind)
+  [[ "$3" =~ ^(-|[A-Z][A-Z0-9_]{1,63})$ ]] || bad+=(env)
+  [[ "$4" =~ ^(-|[A-Za-z0-9._-]{1,64})$ ]] || bad+=(owner)
+  [[ "$5" =~ ^(owner|anyone)$ ]] || bad+=(share)
+  role='(workers|standing|releases)'
+  [[ "$6" =~ ^$role(,$role)*$ ]] || bad+=(roles)
+  [[ "$7" =~ ^(\*|[a-z0-9][a-z0-9-]*)(,(\*|[a-z0-9][a-z0-9-]*))*$ ]] || bad+=(machines)
+  [ $# -lt 8 ] || [[ "$8" =~ ^[0-9a-f]{12}$ ]] || bad+=(fingerprint)
+  printf '%s' "${bad[*]:-}"
+}
+
 # vault_copy_ok KIND FILE: whether a value that came out of the VM is what its kind takes (read without printing it).
 vault_copy_ok() {
   local v
@@ -83,6 +102,7 @@ vault_copy_ok() {
     claude) [[ "$v" =~ ^sk-ant-oat01-[A-Za-z0-9_-]{40,}$ ]] ;;
     github) [[ "$v" =~ ^(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})$ ]] ;;
     env) [ ${#v} -ge 8 ] && [ ${#v} -le 4096 ] ;;
+    gemini) [[ "$v" =~ ^AIza[0-9A-Za-z_-]{35}$ ]] ;;
     *) return 1 ;;
   esac
 }
@@ -156,8 +176,9 @@ vault_fetch() {
 # one line per conflict or failure, for the nightly's alert.
 vault_pull() {
   local manifest line name kind env owner share roles machines fp last4 disabled target hostfp l4 tmp meta pdir rc=0 listed=0
-  local copied=0 same=0 conflicts=0 skipped=0 gone=0 kept=0 d
+  local copied=0 same=0 conflicts=0 skipped=0 gone=0 kept=0 d bad
   VAULT_PULL_NEWS=""
+  VAULT_PULL_GONE=()
   if [ "${DRY_RUN:-0}" = 1 ]; then log "DRY-RUN would copy the VM's vault entries that are not here into $VAULT_PEOPLE and $VAULT_EXTRA"; return 0; fi
   if [ ! -f "$FFF_VM_ETC/ssh/id_ed25519" ]; then log "vault: no ssh key into the VM yet; nothing copied"; return 0; fi
   if ! manifest=$(vssh 'sudo fffctl vault export --manifest' 2>&1); then
@@ -173,10 +194,9 @@ vault_pull() {
     # shellcheck disable=SC2034 # disabled: the last field is read, not used
     IFS=$'\t' read -r name kind env owner share roles machines fp last4 disabled <<<"$line"
     # The VM is the less trusted side of this copy: nothing it lists is used before it matches what a vault entry can be.
-    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ && "$kind" =~ ^(claude|github|env)$ && "$env" =~ ^(-|[A-Z][A-Z0-9_]{1,63})$ &&
-      "$owner" =~ ^(-|[A-Za-z0-9._-]{1,64})$ && "$share" =~ ^(owner|anyone)$ && "$roles" =~ ^(workers|standing)(,(workers|standing))*$ &&
-      "$machines" =~ ^(\*|[a-z0-9][a-z0-9-]*)(,(\*|[a-z0-9][a-z0-9-]*))*$ && "$fp" =~ ^[0-9a-f]{12}$ ]]; then
-      warn "vault: an entry the VM listed is not shaped like a vault entry; skipped ($(tr -cd 'A-Za-z0-9._-' <<<"${name:0:40}"))"
+    bad=$(vault_shape_problems "$name" "$kind" "$env" "$owner" "$share" "$roles" "$machines" "$fp")
+    if [ -n "$bad" ]; then
+      warn "vault: an entry the VM listed is not shaped like a vault entry; skipped ($(tr -cd 'A-Za-z0-9._-' <<<"${name:0:40}"): its $bad field does not match)"
       skipped=$((skipped + 1))
       rc=1
       continue
@@ -199,6 +219,7 @@ vault_pull() {
       fi
       if [ -f "$VAULT_SEEN" ] && grep -qxF -e "$name" "$VAULT_SEEN"; then
         gone=$((gone + 1))
+        VAULT_PULL_GONE+=("$name")
         log "vault: not copied: $name (…$l4): its file was removed from this host on purpose; the next sync removes the entry from the VM"
         continue
       fi
@@ -254,7 +275,7 @@ vault_pull() {
 # from here. Only ever creates: an entry the VM has is never changed from here (it is the VM's own, vault_pull refreshes this
 # copy). Returns 1 when one could not be put.
 vault_restore_extras() {
-  local d name kind env owner share roles machines args rc=0 have out
+  local d name kind env owner share roles machines args rc=0 have out bad
   [ -d "$VAULT_EXTRA" ] || return 0
   have=$(vssh 'sudo fffctl vault list --names') || return 1
   for d in "$VAULT_EXTRA"/*/; do
@@ -264,9 +285,9 @@ vault_restore_extras() {
     grep -qxF -e "$name" <<<"$have" && continue
     kind=$(sed -n 's/^kind=//p' "${d}meta"); env=$(sed -n 's/^env=//p' "${d}meta"); owner=$(sed -n 's/^owner=//p' "${d}meta")
     share=$(sed -n 's/^share=//p' "${d}meta"); roles=$(sed -n 's/^roles=//p' "${d}meta"); machines=$(sed -n 's/^machines=//p' "${d}meta")
-    if ! [[ "$kind" =~ ^(claude|github|env)$ && "$env" =~ ^(-|[A-Z][A-Z0-9_]{1,63})$ && "$owner" =~ ^(-|[A-Za-z0-9._-]{1,64})$ && "$share" =~ ^(owner|anyone)$ &&
-      "$roles" =~ ^(workers|standing)(,(workers|standing))*$ && "$machines" =~ ^(\*|[a-z0-9][a-z0-9-]*)(,(\*|[a-z0-9][a-z0-9-]*))*$ ]]; then
-      warn "vault: ${d}meta is not a vault entry's grants; $name not restored"
+    bad=$(vault_shape_problems "$name" "$kind" "$env" "$owner" "$share" "$roles" "$machines")
+    if [ -n "$bad" ]; then
+      warn "vault: ${d}meta is not a vault entry's grants ($bad); $name not restored"
       rc=1
       continue
     fi
@@ -358,6 +379,15 @@ vault_sync() {
   if [ "$pulled" = 1 ]; then
     warn "vault: nothing was removed from the VM, because its own entries could not be copied here first (the warning above says why); run the sync again after that is fixed"
     rc=1
+    # Warn-only (w8078): the entries a narrower rule would still remove after a copy that failed for other entries: those the copy
+    # itself found deleted here on purpose (the last sync had a file for them, the file is gone now), so never one only the VM
+    # has, and never one it skipped or could not fetch. Said, not done, until that rule is switched on.
+    local would=()
+    for name in "${held[@]+"${held[@]}"}"; do
+      [[ " ${synced[*]:-} ${extras[*]:-} " == *" $name "* ]] && continue
+      [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]] && would+=("$name")
+    done
+    [ ${#would[@]} -eq 0 ] || log "vault: not removed (warn-only, w8078): ${would[*]}: deleted here on purpose; a sync removes them once the copy from the VM has no skipped entry"
   elif [ ${#held[@]} -gt 0 ] && [ ${#synced[@]} -eq 0 ] && [ "${VAULT_PRUNE:-0}" != 1 ]; then
     warn "vault: found no token file under $VAULT_PEOPLE (claude-token, claude-tokens/<name>, github-token) but the vault holds ${held[*]}: removed none. If every person's files are really gone, run: sudo fff-vm vault-sync --prune"
     rc=1
