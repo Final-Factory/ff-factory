@@ -57,17 +57,21 @@ test('w8101 (w8212, w8213): makeLabelledDir labels at birth, answers the made fo
     assert.ok('id' in h && h.id === made.id, `make's id is the held folder's id: ${JSON.stringify([made, h])}`);
     const again = await holdDir(d);
     assert.ok('id' in again && again.id === h.id, 'the same folder, the same id');
-    again.release();
+    await again.release();
     assert.throws(() => fs.renameSync(d, `${d}-moved`), /EBUSY|EPERM/);
-    h.release();
-    await new Promise((r) => setTimeout(r, 1500));
+    // w8252: release resolves once the holder has exited, so the folder moves at once, with no wait.
+    await h.release();
     fs.renameSync(d, `${d}-moved`);
     fs.mkdirSync(d);
     // Review w8213's swap: the folder made is moved away and another put in its place; the hold sees another id than
     // the one make answered, so the daemon refuses the run (daemon.ts uvRunAs).
     const other = await holdDir(d);
     assert.ok('id' in other && other.id !== made.id, 'another folder, another id');
-    other.release();
+    await other.release();
+    // w8252: and the temp folder is deleted at once (the finally's rmSync threw EPERM on CI while it was still held).
+    fs.rmSync(`${d}-moved`, { recursive: true });
+    fs.rmSync(d, { recursive: true });
+    fs.mkdirSync(`${d}-moved`);
     // A junction put where the folder is to be made is refused, never followed or labelled.
     fs.symlinkSync(`${d}-moved`, path.join(tmp, 'jn0'), 'junction');
     assert.match((await makeLabelledDir(path.join(tmp, 'jn0'), 'S:(ML;OICI;NW;;;LW)') as { refuse: string }).refuse, /NTSTATUS 0xC0000035/);
