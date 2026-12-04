@@ -2898,6 +2898,12 @@ export interface WorkItem {
    */
   waitRecorded?: string;
   /**
+   * w8226: the blocker states (by the waited-on request's id: "<request>:<worker>@<its last report ms>") the blocker watch
+   * flagged as a dead wait (w2457, server/blockerWatch.ts flagDeadWaits), kept so a portal restart does not flag the same
+   * state again; a new report or another worker on the blocker is a new state, flagged once more.
+   */
+  deadWaitFlagged?: Record<string, string>;
+  /**
    * w7433: the waits on a request already closed that a stopped worker's report named ("<session>><request id>"), each of
    * which resumed that worker once with the request's outcome (Orchestrators.resumeClosedWait), so a report that quotes the
    * same closed id again resumes nobody (the w2446 loop).
