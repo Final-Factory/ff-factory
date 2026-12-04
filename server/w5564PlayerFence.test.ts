@@ -65,6 +65,16 @@ test('w5564: the macOS player profile refuses every write but its folders, the d
   assert.ok(!playerSeatbeltProfile({ darwinTemp: '/t', darwinCache: '/c' }, []).includes('(allow file-write*\n'));
 });
 
+test('w8111: the macOS player profile refuses preference writes through cfprefsd, after the file deny', () => {
+  for (const w of [['/Users/u/ffw/timing/runs/tr_1'], []]) {
+    const lines = playerSeatbeltProfile({ darwinTemp: '/t', darwinCache: '/c' }, w).split('\n');
+    const pref = lines.indexOf('(deny user-preference-write)');
+    assert.ok(pref > lines.indexOf('(deny file-write*)'), 'with the file deny (cfprefsd allows a client that may write the plist)');
+    assert.equal(pref, lines.length - 1, 'last, so no later allow reopens it');
+    assert.ok(!lines.some((l) => /allow user-preference/.test(l)), 'never reopened');
+  }
+});
+
 test('w5564: the fence is probed once per kind and missing wrappers or a failed no-op leave it unavailable', () => {
   assert.deepEqual(playerFenceFor({ platform: 'win32' }), { kind: 'none' });
   assert.match(JSON.stringify(playerFenceFor({ platform: 'linux', exists: () => false })), /ff-landlock\.py is missing/);
@@ -107,6 +117,27 @@ test('w5564: a fenced player writes its folders and is refused outside the root,
   const r = spawnSync(l.cmd, l.args, { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.stdout.trim().split('\n'), ['run ok', 'build ok', 'save ok', 'prefs ok', 'outside refused', 'other-slot refused', 'sandbox refused', 'root-tmp refused', 'daemon refused', 'devnull ok']);
+});
+
+const seatbelt = process.platform === 'darwin' && fs.existsSync('/usr/bin/sandbox-exec') && spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']).status === 0;
+
+test('w8111: a fenced Mac player cannot write a preference domain through cfprefsd, and still reads one', { skip: !seatbelt && 'needs macOS outside a sandbox' }, (t) => {
+  const domain = `com.ffw.w8111probe.${process.pid}`;
+  const plist = path.join(os.homedir(), 'Library', 'Preferences', `${domain}.plist`);
+  // A probe domain of its own, never the game's; removed whatever the fence did.
+  t.after(() => {
+    spawnSync('/usr/bin/defaults', ['delete', domain]);
+    fs.rmSync(plist, { force: true });
+  });
+  const f = playerFenceFor();
+  assert.equal(f.kind, 'seatbelt');
+  const l = fencedPlayer(f, { cmd: '/usr/bin/defaults', args: ['write', domain, 'k', '-int', '1'] }, []) as { cmd: string; args: string[] };
+  const w = spawnSync(l.cmd, l.args, { encoding: 'utf8' });
+  assert.notEqual(w.status, 0, 'the write is refused');
+  assert.notEqual(spawnSync('/usr/bin/defaults', ['read', domain, 'k']).status, 0, 'cfprefsd holds no value for it');
+  assert.ok(!fs.existsSync(plist), 'no plist in the real ~/Library/Preferences');
+  const r = fencedPlayer(f, { cmd: '/usr/bin/defaults', args: ['read', 'NSGlobalDomain'] }, []) as { cmd: string; args: string[] };
+  assert.equal(spawnSync(r.cmd, r.args).status, 0, 'reads stay open');
 });
 
 /** A queue ticket granted at once. */

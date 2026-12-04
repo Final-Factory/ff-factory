@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { KEEP_RETIRED_APPS, RETIRED_APP, daemonGiveList, giveArgs, giveList, givePlan, giveRootList, pruneRetiredApps, retiredAppsToPrune } from './worker.ts';
+import { DAEMON_ONLY_TREES, KEEP_RETIRED_APPS, RETIRED_APP, daemonGiveList, daemonOnlySample, giveArgs, giveList, givePlan, giveRootList, isDaemonOnlyTree, notOwnedBy, pruneRetiredApps, retiredAppsToPrune } from './worker.ts';
 import { refsDanglingLstat } from '../../server/testRefs.ts';
 
 const LINK = process.platform === 'win32' ? 'junction' : 'dir';
@@ -182,4 +182,69 @@ test("w8045 review w8048: giveRoot's whole list, daemon in the root or in a Dev 
 
 test('w8045 review w8048: a daemon folder that cannot be listed is never walked (missing: nothing)', () => {
   assert.deepEqual(daemonGiveList(path.join(os.tmpdir(), 'no-such-daemon-w8045')), []);
+});
+
+test("w8082: giveRoot reads the owners of cache's and cache-medium's folders and walks none of them, in both layouts", (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'give-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const fill = (r: string) => {
+    for (const d of ['cache/uv/x', 'cache/cargo/registry', 'cache/slots/agent1/uv/a', 'cache/slots/agent1/npm', 'cache/slots/slot2/pip', 'cache-medium/cargo', 'tmp/run', 'sandboxes']) fs.mkdirSync(path.join(r, d), { recursive: true });
+    fs.writeFileSync(path.join(r, 'cache', 'slots', 'agent1', '.ff-slot-cache.json'), '{}');
+    fs.writeFileSync(path.join(r, 'cache', 'uv', 'x', 'f'), '1');
+    fs.mkdirSync(path.join(base, 'elsewhere'), { recursive: true });
+    fs.symlinkSync(path.join(base, 'elsewhere'), path.join(r, 'cache', 'slots', 'agent1', 'planted'), LINK);
+  };
+  const rel = (r: string, gs: { path: string; recursive: boolean; ifNotOwned?: boolean }[]) =>
+    gs.map((g) => `${path.relative(r, g.path).split(path.sep).join('/')}${g.recursive ? ' /T' : ''}${g.ifNotOwned ? ' ?' : ''}`);
+  const want = [
+    'cache',
+    'cache/cargo /T ?',
+    'cache/slots /T ?',
+    'cache/slots/agent1 /T ?',
+    'cache/slots/agent1/npm /T ?',
+    'cache/slots/agent1/uv /T ?',
+    'cache/slots/slot2 /T ?',
+    'cache/slots/slot2/pip /T ?',
+    'cache/uv /T ?',
+    'cache-medium',
+    'cache-medium/cargo /T ?',
+  ].sort();
+  const daemonOnly = (r: string, gs: ReturnType<typeof giveRootList>) => rel(r, gs).filter((s) => /^cache/.test(s)).sort();
+  // 1. The daemon's folder in the root (D:\work\ffw on LothDesktop before its Dev Drive).
+  const r1 = path.join(base, 'ffw');
+  fill(r1);
+  const l1 = giveRootList({ root: r1, sandboxes: path.join(r1, 'sandboxes'), daemon: path.join(r1, 'daemon'), secrets: path.join(r1, 'secrets') });
+  assert.deepEqual(daemonOnly(r1, l1), want);
+  assert.ok(rel(r1, l1).includes('tmp /T'), 'the rest of the root is walked as before');
+  // Nothing under cache is walked unless asked (ifNotOwned), and the planted link is not even read.
+  assert.ok(l1.every((g) => !isDaemonOnlyTree(r1, g.path) || !g.recursive));
+  assert.ok(!rel(r1, l1).some((s) => s.includes('planted')));
+  // 2. A Dev Drive root (V:\ffw), the daemon and credential in the host folder (D:\work\ffw).
+  const host = path.join(base, 'host');
+  const r2 = path.join(base, 'dd', 'ffw');
+  fill(r2);
+  fs.mkdirSync(path.join(host, 'daemon', 'app'), { recursive: true });
+  const l2 = giveRootList({ root: r2, sandboxes: path.join(r2, 'sandboxes'), daemon: path.join(host, 'daemon'), secrets: path.join(host, 'secrets') });
+  assert.deepEqual(daemonOnly(r2, l2), want);
+  assert.deepEqual(DAEMON_ONLY_TREES, ['cache', 'cache-medium']);
+  assert.deepEqual(daemonOnlySample(path.join(r1, 'nope')), []);
+});
+
+test('w8082: the daemon-only trees by Windows path: the cache on a Dev Drive V:, the root on D:', () => {
+  const p = path.win32;
+  assert.ok(isDaemonOnlyTree(String.raw`V:\ffw`, String.raw`V:\ffw\cache`, p));
+  assert.ok(isDaemonOnlyTree('V:\\ffw\\',String.raw`v:\FFW\Cache-Medium`, p), 'any case, a trailing backslash');
+  assert.ok(isDaemonOnlyTree(String.raw`D:\work\ffw`, String.raw`D:\work\ffw\cache`, p));
+  for (const x of [String.raw`D:\work\ffw\cache\slots`, String.raw`D:\work\ffw\tmp`, String.raw`D:\work\ffw\daemon`, String.raw`D:\work\cache`, String.raw`D:\work\ffw\cache2`]) assert.ok(!isDaemonOnlyTree(String.raw`D:\work\ffw`, x, p), x);
+  assert.ok(!isDaemonOnlyTree(String.raw`V:\ffw`, String.raw`V:\ffw\cache2`, p), 'cache2 on the Dev Drive root');
+  assert.ok(!isDaemonOnlyTree(String.raw`V:\ffw`, String.raw`D:\work\ffw\cache`, p), 'the host folder is not the Dev Drive root');
+});
+
+test('w8082: notOwnedBy reads owners by SID (Windows): this account\'s folder is owned, a missing path is not', { skip: process.platform !== 'win32' }, async (t) => {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'own-')));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const me = process.env.USERNAME ?? os.userInfo().username;
+  const missing = path.join(d, 'gone');
+  assert.deepEqual(await notOwnedBy(me, [d, missing]), [missing]);
+  assert.deepEqual((await notOwnedBy(String.raw`NT AUTHORITY\SYSTEM`, [d])).length, 1, 'another account: not owned');
 });

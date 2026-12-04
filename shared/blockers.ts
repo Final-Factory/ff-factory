@@ -424,7 +424,7 @@ export interface BlockerFacts {
   /** w907: a pull request's head and mergeability; undefined when it cannot be read. */
   prHealth?: (ref: string) => PrHealth | undefined;
   /** w8065: whose leg of the request a pull request is, for a wait set by worker `waiter` (PrLeg); absent: by the request. */
-  prLeg?: (w: WorkItem, waiter: string, ref: string, h: PrHealth) => PrLeg;
+  prLeg?: (w: WorkItem, waiter: string | undefined, ref: string, h: PrHealth) => PrLeg;
   /** w829: since when (ms) a pull request's checks could not be read, and why; undefined while they can be. */
   ciUnreadable?: (ref: string) => { since: number; why: string; rateLimited?: boolean } | undefined;
   /** A pull request's state (w754, the pr blocker): open, merged, or closed without merging; undefined when unknown. */
@@ -662,7 +662,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // w8065: leg B of a fan-out waiting on leg A's pull request is a real wait: by the setter's leg, not the request.
       const ww = waiter ? f.work(waiter) : undefined;
       const setter = gateSetter(b);
-      if (h?.state === 'open' && ownPrMergeBy(ww, b.ref, h, ww && setter && b.ref ? f.prLeg?.(ww, setter, b.ref, h) : undefined))
+      if (h?.state === 'open' && ownPrMergeBy(ww, b.ref, h, ww && b.ref ? f.prLeg?.(ww, setter, b.ref, h) : undefined))
         return { state: 'clear', why: `${b.ref} is ${waiter}'s own pull request, which nothing merges but its worker (w8060): wait on its CI (ci:${b.ref}) and merge it yourself on green` };
       return late(p?.text ?? `PR ${b.ref} is open`);
     }
