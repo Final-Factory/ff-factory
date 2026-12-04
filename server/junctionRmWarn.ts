@@ -265,7 +265,14 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
   // misses a junction main catches; where the structure cannot be read, only main's reading is used. Main's folders come
   // first: the walk budget is shared by the whole command, so they are walked as main walked them (review w8124).
   const flat = flatRmTargets(cmd, ctx, depth);
-  const s = structuredRmTargets(cmd, ctx, depth);
+  // Review w8141: a throw in the structured reading (a RangeError, a bug) must not cost main's folders: it reads as
+  // not readable, and main's reading alone is used.
+  let s: string[] | undefined;
+  try {
+    s = structuredRmTargets(cmd, ctx, depth);
+  } catch {
+    s = undefined;
+  }
   return s ? [...new Set([...flat, ...s])] : flat;
 }
 
@@ -313,7 +320,7 @@ export function structuredRmTargets(cmd: string, ctx: JunctionRmContext, depth =
         // w8074: `eval "rm -rf a"` runs its words as a command.
         if (verb === 'eval' && depth < 3) {
           const inner = args.map(shellString).join(' ');
-          out.push(...rmRecursiveTargets(inner, { ...ctx, cwd }, depth + 1));
+          for (const t of rmRecursiveTargets(inner, { ...ctx, cwd }, depth + 1)) out.push(t); // no spread: 120k+ args throw (review w8141)
           // w8083: a `cd` in eval's string changes this shell's folder; where to is not followed, so it is forgotten.
           if (/(?:^|[;&|(\n{]|\b(?:then|do|else)\s)\s*(?:cd|pushd|popd)(?:$|\s)/.test(inner)) cwd = undefined;
           break judge;
@@ -326,7 +333,7 @@ export function structuredRmTargets(cmd: string, ctx: JunctionRmContext, depth =
         // w8067: `bash -c "rm -rf ..."` runs its string as a command, in the same folder.
         if (SHELLS.has(verb) && depth < 3) {
           const c = args.findIndex((a) => DASH_C.test(unquote(a)));
-          if (c >= 0 && args[c + 1] !== undefined) out.push(...rmRecursiveTargets(shellString(args[c + 1]), { ...ctx, cwd }, depth + 1));
+          if (c >= 0 && args[c + 1] !== undefined) for (const t of rmRecursiveTargets(shellString(args[c + 1]), { ...ctx, cwd }, depth + 1)) out.push(t);
           break judge;
         }
         if (verb !== 'rm') break judge;

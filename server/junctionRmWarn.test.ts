@@ -382,6 +382,25 @@ test('w8083 (review w8132): a long one-line prefix neither spends the walk\'s ti
   }
 });
 
+test('w8083 (review w8141): an eval of 80,000 rm targets still finds main\'s junction (no RangeError from a spread push)', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    // The junction is tree\sub\j: main reads `(cd sub)` as a cd that stays, so it names tree\sub\j (the structured
+    // reading tree\j). Spreading the union (about twice main's list) into push() threw a RangeError, and the scan's catch
+    // lost main's junction with it.
+    const names = Array.from({ length: 80_000 }, (_, k) => (k === 0 ? 'j' : `x${k}`));
+    const cmd = `eval "cd '${t.root.replace(/\\/g, '/')}/tree'; (cd sub); rm -rf ${names.join(' ')}"`;
+    const flat = flatRmTargets(cmd, { cwd: t.root });
+    assert.ok(flat.includes(t.junction), 'main names tree\\sub\\j');
+    const got = rmRecursiveTargets(cmd, { cwd: t.root });
+    assert.ok(got.length >= flat.length, `${got.length} targets`);
+    const scan = junctionRmScan(cmd, { cwd: t.root });
+    assert.equal(scan.found[0]?.link, t.junction, 'main found it, and so must the PR');
+  } finally {
+    t.done();
+  }
+});
+
 test('w8083: the worker prompt\'s rd form, run in Git Bash, deletes only the folder with a space in its name and keeps the target', { skip: !gitBash && 'needs Git Bash that starts, on Windows' }, async () => {
   const { diskHygiene } = await import('./agents.ts');
   const form = /`(cmd \/\/c rd [^`]+)`/.exec(diskHygiene('win32'))![1];
