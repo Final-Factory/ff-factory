@@ -63,6 +63,8 @@ const BRANCH = 'main';
  */
 const RED_NOTICE_MS = 60 * 60_000;
 const KEEP_NOTICED = 100;
+/** w8162 review: how long after a red ci.yml run on main starts culprit.yml is still read: the batch (up to ~5 h), the late plan (1 h), the bisect (6 h) and its queue. */
+const CULPRIT_DUE_MS = 14 * 3_600_000;
 /** A finished run older than this is not acted on (the portal was off, or the switch was). */
 const MAX_AGE_MS = 48 * 3_600_000;
 const READ_FAIL_LOG_MS = 30 * 60_000;
@@ -196,6 +198,10 @@ export class FfuPostMergeWatch {
   private readonly d: FfuPostMergeDeps;
   private readonly gh: MasterBatchGh;
   private readonly failing = new Map<string, { since: number; logged: number }>();
+  /** w8162 review: the updatedAt of each ci.yml run attempt whose jobs were last read; read again only when it moves. */
+  private readonly jobsReadAt = new Map<string, string>();
+  /** w8162 review: culprit.yml's last list held a run still going or finished and not yet routed. Starts true: one read after a start. */
+  private culpritOpen = true;
 
   constructor(d: FfuPostMergeDeps) {
     this.d = d;
@@ -270,17 +276,37 @@ export class FfuPostMergeWatch {
     if (!s.enabled) return;
     // w8162: the batch's runs (ci.yml: the red notice, and the culprit job of a run from before culprit.yml) and the
     // culprit workflow's runs (their culprit job's verdict). A run id is unique across workflows.
+    // w8162 review (w8172): culprit.yml's list is read only while a culprit job may be due (culpritDue), so a green main
+    // costs one runs read a look, as before.
     const runs: BatchRun[] = [];
     let read = 0;
-    for (const wf of [...new Set([s.workflow, s.culpritWorkflow])]) {
+    let ciRuns: BatchRun[] | undefined;
+    try {
+      ciRuns = await this.gh.runs(s.repo, s.workflow);
+      this.readOk(`runs ${s.workflow}`);
+      read++;
+      runs.push(...ciRuns);
+    } catch (e) {
+      this.readFailed(`runs ${s.workflow}`, `the ${s.workflow} runs of ${s.repo}`, e);
+    }
+    // The red notice is sent outside the runs read: a throw in it never drops ci.yml's runs from routing.
+    if (ciRuns) {
       try {
-        const got = await this.gh.runs(s.repo, wf);
-        this.readOk(`runs ${wf}`);
-        read++;
-        if (wf === s.workflow) await this.redNotice(s, got, did);
-        runs.push(...got);
+        await this.redNotice(s, ciRuns, did);
       } catch (e) {
-        this.readFailed(`runs ${wf}`, `the ${wf} runs of ${s.repo}`, e);
+        console.warn(`ffu post-merge: the red notice failed: ${(e as Error).message}`);
+      }
+    }
+    if (s.culpritWorkflow !== s.workflow && this.culpritDue(ciRuns)) {
+      try {
+        const got = await this.gh.runs(s.repo, s.culpritWorkflow);
+        this.readOk(`runs ${s.culpritWorkflow}`);
+        read++;
+        runs.push(...got);
+        const now = this.now();
+        this.culpritOpen = got.some((r) => r.status !== 'completed' || (!this.seen(r) && now - Date.parse(r.updatedAt) <= MAX_AGE_MS));
+      } catch (e) {
+        this.readFailed(`runs ${s.culpritWorkflow}`, `the ${s.culpritWorkflow} runs of ${s.repo}`, e);
       }
     }
     if (!read) return;
@@ -465,10 +491,14 @@ export class FfuPostMergeWatch {
       const key = `${run.id}#${run.attempt}`;
       if (noticed.includes(key) || (run.status !== 'in_progress' && run.status !== 'completed')) continue;
       if (run.status === 'completed' && (run.conclusion === 'success' || run.conclusion === 'skipped' || now - Date.parse(run.updatedAt) > RED_NOTICE_MS)) continue;
+      // w8162 review: one jobs read per change of the run (its updatedAt), not one a look.
+      if (this.jobsReadAt.get(key) === run.updatedAt) continue;
       let jobs: RunJob[];
       try {
         jobs = await this.gh.jobs(s.repo, run.id);
         this.readOk(`jobs ${run.id}`);
+        this.jobsReadAt.set(key, run.updatedAt);
+        if (this.jobsReadAt.size > KEEP_NOTICED) this.jobsReadAt.delete(this.jobsReadAt.keys().next().value as string);
       } catch (e) {
         this.readFailed(`jobs ${run.id}`, `the jobs of run ${run.id}`, e);
         continue;
@@ -490,6 +520,23 @@ export class FfuPostMergeWatch {
       did.push(`run ${run.id}: red notice to ${to.map((r) => r.userId).join(', ')}`);
       this.save();
     }
+  }
+
+  /**
+   * w8162 review (w8172): a culprit.yml job may be due, so its runs are worth a read: ci.yml's runs could not be read,
+   * culprit.yml's last list still had a run going or one not yet routed, or a ci.yml run on main from the last
+   * CULPRIT_DUE_MS was red (its red leg noticed, or it ended failure or timed_out). A culprit.yml run a person starts by
+   * hand while main is green is read once a red makes it due.
+   */
+  private culpritDue(ciRuns: BatchRun[] | undefined) {
+    if (!ciRuns || this.culpritOpen) return true;
+    const now = this.now();
+    const noticed = this.data.noticed ?? [];
+    return ciRuns.some(
+      (r) =>
+        now - Date.parse(r.createdAt) <= CULPRIT_DUE_MS &&
+        (noticed.includes(`${r.id}#${r.attempt}`) || (r.status === 'completed' && (r.conclusion === 'failure' || r.conclusion === 'timed_out'))),
+    );
   }
 
   /** The ops people (OPS_PEOPLE, else the system payer): their orchestrators hear that a person must look. */
