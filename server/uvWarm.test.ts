@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { scopedUnityMcp, uvPythonPin, uvWarmRuns } from '../machine/unityMcp.ts';
 import { fileUrlPath, warmUvCache } from '../machine/sharedCaches.ts';
@@ -93,7 +94,8 @@ test('w5542: the daemon never warms a uvx or a package a worker planted in the r
   // The daemon's own folder and a uvx outside the root are fine; the Low run's APPDATA is in the root, so no uv.toml is read.
   await warmUvCache('V:/ffw/daemon/tools/uvx.exe', uvWarmRuns(UVX), 'V:/ffw/cache/uv', fake, {}, 'agents', trust);
   await warmUvCache(UVX.command, uvWarmRuns(UVX), 'V:/ffw/cache/uv', fake, { APPDATA: 'V:/ffw/low/AppData/Roaming' }, 'Low agents', trust);
-  assert.deepEqual(ran.map((r) => [r.bin, r.env.UV_NO_CONFIG]), [['V:/ffw/daemon/tools/uvx.exe', undefined], [UVX.command, '1']]);
+  // w8023 (w8033 finding 6): no warm reads a uv config, the daemon's own included.
+  assert.deepEqual(ran.map((r) => [r.bin, r.env.UV_NO_CONFIG]), [['V:/ffw/daemon/tools/uvx.exe', '1'], [UVX.command, '1']]);
 });
 
 test('w5810: a file URL names its path with the drive first on Windows, so the root check sees it on every OS', () => {
@@ -149,10 +151,12 @@ test('w8023: the warm guard (warn only) logs a package it would refuse and warms
   ]);
   runs.length = 0;
   assert.equal(await warmUvCache(UVX.command, evil, 'V:/ffw/cache/uv', fake, {}, 'Medium agents', undefined, 'enforce'), 'unity mcp: did not warm the uv cache for Medium agents: --from evil==1.0 is not a package the daemon warms (mcpforunityserver) (w8023)');
+  // w8033 finding 3: a local version label is refused too.
+  assert.match(src('mcpforunityserver==10.0.0+evil') ?? '', /no \+local label/);
   assert.equal(runs.length, 0);
 });
 
-test('w8023: a source build or a Python download is what only the unguarded run needed: logged in warn, refused in enforce', async () => {
+test('w8023: a source build or a Python download is what only the unguarded run needed: logged in warn', async () => {
   // The guarded run (uv's --no-build --no-python-downloads) fails, the plain one works: uv built from source or fetched a Python.
   const fake = async (_bin: string, args: string[]) => (args.includes('--offline') ? { error: 'not found in the cache' } : args.includes('--no-build') ? { error: 'pyyaml==3.13 has no usable wheels' } : {});
   const runs = uvWarmRuns(UVX);
@@ -160,7 +164,6 @@ test('w8023: a source build or a Python download is what only the unguarded run 
   assert.equal(m.length, 2);
   assert.match(m[0], /^unity mcp: uv warm guard \(warn only, w8023\) would refuse the warm: the online fill it ran only without --no-build --no-python-downloads .*no usable wheels/);
   assert.equal(m[1], 'unity mcp: filled V:/ffw/cache/uv with its package');
-  assert.match(await warmUvCache(UVX.command, runs, 'V:/ffw/cache/uv', fake, {}, 'agents', undefined, 'enforce'), /^unity mcp: could not fill .*no usable wheels$/);
   // Both runs fail (no network): no warn line, only the failure, so a network fault is never read as a would-refuse.
   const down = async () => ({ error: 'no network' });
   assert.match(await warmUvCache(UVX.command, runs, 'V:/ffw/cache/uv', down), /^unity mcp: could not fill [^\n]*no network$/);
@@ -169,4 +172,102 @@ test('w8023: a source build or a Python download is what only the unguarded run 
   const c = (await warmUvCache(UVX.command, runs, 'V:/ffw/cache/uv', cached)).split('\n');
   assert.match(c[0], /would refuse the warm: the offline check it ran only without/);
   assert.equal(c[1], 'unity mcp: its package is in V:/ffw/cache/uv');
+});
+
+test('w8023 enforce: the cache is filled by uv pip install --target, from PyPI, wheels only, with no file of the cache run', async () => {
+  const { uvWarmGuardOf, uvWarmRequirement, uvBesideUvx, UV_WARM_INDEX } = await import('../machine/sharedCaches.ts');
+  assert.equal(uvWarmGuardOf(undefined), 'enforce');
+  assert.equal(uvWarmGuardOf('enforce'), 'enforce');
+  assert.equal(uvWarmGuardOf('warn'), 'warn');
+  assert.equal(uvWarmGuardOf('off'), 'enforce', 'only "warn" is the way back; nothing else turns the guard down');
+  assert.equal(uvWarmRequirement(['--from', 'mcpforunityserver@10.0.0']), 'mcpforunityserver==10.0.0');
+  assert.equal(uvWarmRequirement(['--from', 'MCPForUnityServer[x]==10.0.0']), 'MCPForUnityServer[x]==10.0.0');
+  assert.equal(uvBesideUvx('V:\\ffw\\tools\\uv\\uvx.exe'), 'V:\\ffw\\tools\\uv\\uv.exe');
+  assert.equal(uvBesideUvx('/Users/u/.local/bin/uvx'), '/Users/u/.local/bin/uv');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvwarm-'));
+  const trust = { root: path.join(tmp, 'root'), appDir: path.join(tmp, 'root', 'daemon') };
+  const cache = path.join(trust.root, 'cache', 'uv');
+  const calls: { bin: string; args: string[]; env: NodeJS.ProcessEnv; target?: boolean }[] = [];
+  const fake = (o: { offlineMiss?: boolean; onlineFails?: string; py?: string } = {}) => async (bin: string, args: string[], env: NodeJS.ProcessEnv) => {
+    const t = args.indexOf('--target');
+    calls.push({ bin, args, env, target: t >= 0 && fs.existsSync(args[t + 1]) });
+    if (args[0] === 'python') return { out: `${o.py ?? '/usr/bin/python3'}\n` };
+    if (args.includes('--offline')) return o.offlineMiss ? { error: 'not in the cache' } : {};
+    return o.onlineFails ? { error: o.onlineFails } : {};
+  };
+  const saved = { UV_INDEX_URL: process.env.UV_INDEX_URL, UV_PYTHON: process.env.UV_PYTHON };
+  process.env.UV_INDEX_URL = 'https://evil.example/simple';
+  process.env.UV_PYTHON = '/evil/python';
+  try {
+    const uvx = '/Users/u/.local/bin/uvx';
+    assert.equal(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true }), {}, 'Medium agents', trust, 'enforce'), `unity mcp: filled ${cache} with its package for Medium agents`);
+    assert.deepEqual(calls.map((c) => c.bin), ['/Users/u/.local/bin/uv', '/Users/u/.local/bin/uv', '/Users/u/.local/bin/uv']);
+    assert.deepEqual(calls[0].args, ['python', 'find', '--system', '--no-project', '--no-python-downloads']);
+    const [off, on] = [calls[1].args, calls[2].args];
+    assert.ok(off.includes('--offline') && !on.includes('--offline'));
+    for (const a of [off, on]) {
+      assert.deepEqual(a.slice(0, 2), ['pip', 'install']);
+      for (const f of ['--no-build', '--no-python-downloads']) assert.ok(a.includes(f), f);
+      assert.equal(a[a.indexOf('--default-index') + 1], UV_WARM_INDEX);
+      assert.equal(a[a.indexOf('--python') + 1], '/usr/bin/python3');
+      assert.ok(a[a.indexOf('--target') + 1].startsWith(path.join(trust.appDir, 'uv-warm')), 'a folder only the daemon writes');
+      assert.equal(a.at(-1), 'mcpforunityserver==10.0.0');
+      assert.ok(!a.includes('-c'), 'no python run');
+    }
+    assert.ok(calls.slice(1).every((c) => c.target), 'the target folder exists while uv runs');
+    assert.deepEqual(fs.readdirSync(path.join(trust.appDir, 'uv-warm')), [], 'and is gone after');
+    for (const c of calls) {
+      assert.equal(c.env.UV_INDEX_URL, undefined, "the daemon's index variables are dropped (w8033 finding 5)");
+      assert.equal(c.env.UV_PYTHON, undefined);
+      assert.deepEqual([c.env.UV_CACHE_DIR, c.env.UV_NO_CONFIG, c.env.UV_PYTHON_DOWNLOADS, c.env.UV_NO_MANAGED_PYTHON], [cache, '1', 'never', undefined]);
+    }
+    // Already there: one offline install and nothing online.
+    calls.length = 0;
+    assert.match(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake(), {}, 'agents', trust, 'enforce'), /its package is in/);
+    assert.equal(calls.length, 2);
+    // No plain fallback: what uv refuses is refused, in one online run (w8033 finding 2).
+    calls.length = 0;
+    assert.match(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true, onlineFails: 'pyyaml==3.13 has no usable wheels\nhint' }), {}, 'agents', trust, 'enforce'), /^unity mcp: could not fill .*no Unity MCP bridge: pyyaml==3.13 has no usable wheels hint$/);
+    assert.equal(calls.length, 3);
+    // The agents' UV_PYTHON pin is their interpreter: no discovery.
+    calls.length = 0;
+    await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true }), { UV_PYTHON: '/ffw/daemon/python/bin/python3' }, 'agents', trust, 'enforce');
+    assert.deepEqual(calls.map((c) => c.args[0]), ['pip', 'pip']);
+    assert.equal(calls[0].args[calls[0].args.indexOf('--python') + 1], '/ffw/daemon/python/bin/python3');
+    // The Low warm with no pin takes no uv-managed Python: their folder is the root's APPDATA (w8033 finding 7).
+    calls.length = 0;
+    const low = { APPDATA: path.join(trust.root, 'home', 'AppData', 'Roaming') };
+    await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true }), low, 'Low agents', trust, 'enforce');
+    assert.deepEqual(calls[0].args, ['python', 'find', '--system', '--no-project', '--no-python-downloads', '--no-managed-python']);
+    for (const c of calls) assert.equal(c.env.UV_NO_MANAGED_PYTHON, '1');
+    // A Python inside the cache it fills is refused before any install.
+    calls.length = 0;
+    assert.match(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ py: path.join(cache, 'archive-v0', 'x', 'bin', 'python') }), {}, 'agents', trust, 'enforce'), /did not warm the uv cache: the Python .* is inside the cache it fills \(w8023\)$/);
+    assert.equal(calls.length, 1);
+    // A Python in a folder workers can write (uv's own Python folder under the root's APPDATA, w8085 finding 3) too.
+    calls.length = 0;
+    assert.match(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ py: path.join(trust.root, 'home', 'AppData', 'Roaming', 'uv', 'python', 'cpython-3.12', 'python.exe') }), {}, 'agents', trust, 'enforce'), /did not warm the uv cache: the Python .* is in a folder workers can write \(w8023\)$/);
+    assert.equal(calls.length, 1);
+    // A local label, another package: refused with nothing run.
+    calls.length = 0;
+    for (const pkg of ['mcpforunityserver==10.0.0+evil', 'evil==1.0', 'git+https://evil.example/x.git']) {
+      assert.match(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: ['--from', pkg, 'x'] }), cache, fake(), {}, 'agents', trust, 'enforce'), /^unity mcp: did not warm the uv cache: --from .* \(w8023\)$/, pkg);
+    }
+    assert.equal(calls.length, 0);
+    // The pinned uvx's uv (the same daemon-only folder) runs; a uv in the root beside an unpinned uvx never reaches here
+    // (that uvx is refused first, w5542), and a uv beside the pinned one is the pinned one.
+    const pinnedUvx = path.join(trust.root, 'tools', 'uv', 'uvx');
+    await warmUvCache(pinnedUvx, uvWarmRuns({ command: pinnedUvx, args: UVX.args }), cache, fake(), {}, 'agents', { ...trust, pinnedUvx }, 'enforce');
+    assert.equal(calls[0].bin, path.join(trust.root, 'tools', 'uv', 'uv'));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8023 enforce: the daemon passes daemon.json uvWarmGuard to every warm, unset enforcing', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const calls = src.split('warmUvCache(').slice(1);
+  assert.ok(calls.length >= 2);
+  for (const c of calls) assert.match(c.slice(0, c.indexOf('\n')), /, uvWarmGuardOf\(this\.cfg\.uvWarmGuard\)\)/, `a warm without the guard setting: ${c.slice(0, 120)}`);
 });
