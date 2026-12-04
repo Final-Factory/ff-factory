@@ -1529,7 +1529,7 @@ test('port registry (w8233): a registry replaced between the look and the open i
   }
 });
 
-test('port registry (w8233): on Windows a registry whose realpath fails for a moment is unreadable, never bad', { skip: process.platform !== 'win32' }, (t) => {
+test('port registry (w8233): on Windows a registry whose realpath fails for a moment is unreadable, never bad (elsewhere realpath is not asked: a port)', (t) => {
   const { r, file } = reg(t);
   assert.equal(r.port('a'), POOL_BASE);
   const real = fs.realpathSync.native;
@@ -1540,9 +1540,11 @@ test('port registry (w8233): on Windows a registry whose realpath fails for a mo
   let now = Date.now();
   const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new');
   t.mock.restoreAll();
-  assert.equal(got, undefined, 'no port this time');
+  // readRegularFile asks realpath only on win32 (server/fsLink.ts)
+  const win = process.platform === 'win32';
+  assert.equal(got, win ? undefined : POOL_BASE + 1, win ? 'no port this time' : 'a port');
   assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.bad-')), [], 'nothing moved aside');
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, { a: POOL_BASE });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, win ? { a: POOL_BASE } : { a: POOL_BASE, new: POOL_BASE + 1 });
 });
 
 test('port registry (w8232): a junction at the lock whose target became a file (a link elsewhere) is removed, never followed: the registry is not locked for good', (t) => {
