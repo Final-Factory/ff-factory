@@ -1,8 +1,15 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
 import { isLink, readRegularFile } from '../server/fsLink.ts';
+
+/** Times a Windows refusal to make the lock is tried again with no lock name there (a lock being deleted, or a real denial). */
+const REFUSED_UNNAMED_TRIES = 4;
+
+/** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose()'s lstat and fstat checks stand alone). */
+const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
 
 /**
  * The sccache server ports of the compile cache (w7864, machine/compileCache.ts): one server per CI runner and one per ffu slot,
@@ -63,6 +70,15 @@ const LOCK_WAIT_MS = 3000;
  */
 export const DAEMON_LOCK_WAIT_MS = 500;
 const LOCK_STALE_MS = 15_000;
+
+/**
+ * w8216: on Windows a file another process has open cannot be renamed over (the registry's lock-free first read holds `ports.json`
+ * open for a moment), and a lock name being deleted cannot be made again until the last handle closes: both answer EPERM, EACCES
+ * or EBUSY for a few milliseconds. Measured on BEAST: 8 processes allocating at once lost a key's port in 13 of 20 runs that way.
+ * They are waited out like a held lock, within the same wait; on the other systems they are real errors and fail at once.
+ */
+const transientOnWindows = (e: unknown, platform: NodeJS.Platform) =>
+  platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '');
 /** A lock dated this far ahead of now is not a live process's (the allowance covers a coarse file time). */
 const LOCK_FUTURE_MS = 5_000;
 
@@ -118,11 +134,19 @@ export const runnerPortKey = (runnerRoot: string, platform: NodeJS.Platform = pr
 export const slotPortKey = (workerRoot: string, slot: string, platform: NodeJS.Platform = process.platform) => `slot:${spell(workerRoot, platform)}:${slot}`;
 
 export interface PortRegistryDeps {
+  /** The wall clock (lock mtimes, names); Date.now by default. */
   now?: () => number;
+  /**
+   * A monotonic clock in ms for the lock's wait (w8223: a wall clock stepped back stretched a 500 ms wait); performance.now by
+   * default, or `now` when a test gives `now` alone (its `sleep` moves that clock).
+   */
+  clock?: () => number;
   /** Waits (synchronously) this long; tests give a no-op or a counter. */
   sleep?: (ms: number) => void;
   lockWaitMs?: number;
   lockStaleMs?: number;
+  /** The system whose file errors are judged (w8216: Windows' sharing errors are waited out); process.platform by default. */
+  platform?: NodeJS.Platform;
 }
 
 const sleepSync = (ms: number) => {
@@ -176,29 +200,59 @@ function readPorts(file: string): { ports: Map<string, number>; bad: boolean; un
  */
 export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegistry {
   const now = d.now ?? Date.now;
+  const clock = d.clock ?? d.now ?? (() => performance.now());
   const sleep = d.sleep ?? sleepSync;
   const lock = `${file}.lock`;
+  const platform = d.platform ?? process.platform;
 
   /**
    * A lock older than lockStaleMs is a dead process's. It is moved aside under a name of its own before it is removed, never
    * removed by its own name: between the look and the removal another process may have taken the stale one over and made a
-   * lock of its own, and that one must not be deleted. A moved lock that proves fresh is put back, if nobody has made one since.
+   * lock of its own, and that one must not be deleted. A fresh regular file is a live holder's and is not moved on purpose; one
+   * moved by a waiter that judged an older lock at that name is put back (below).
    */
   const takeOverStale = () => {
     const staleMs = d.lockStaleMs ?? LOCK_STALE_MS;
     // older than staleMs is a dead process's; so is one dated ahead of the clock (a lock that is never old would hold the registry for good)
     const stale = (mtimeMs: number) => now() - mtimeMs > staleMs || mtimeMs - now() > LOCK_FUTURE_MS;
-    const dead = `${lock}.stale-${process.pid}-${now()}`;
+    const dead = `${lock}.stale-${process.pid}-${now()}-${randomBytes(4).toString('hex')}`;
     try {
       // lstat, never stat (w8106 review 3): a worker may plant a link at the lock; anything there but a regular file is junk,
-      // moved aside and removed, and nothing is ever linked back (a link of a planted link made a hard link to its target)
-      const st = fs.lstatSync(lock);
-      if (st.isFile() && !isLink(lock) && !stale(st.mtimeMs)) return;
+      // moved aside and removed, and never linked back (a link of a planted link made a hard link to its target); only a fresh
+      // regular file moved aside by a racing waiter is linked back, below
+      const st = fs.lstatSync(lock, { bigint: true });
+      // w8216: lstat alone judges a fresh lock. isLink's realpath fails while the holder deletes its lock (ENOENT, and EPERM or
+      // EBADF on Windows), which took a live lock for a link and moved it: two holders at once, measured giving two keys one port
+      // on BEAST (4 of 400 runs of 16 processes on main). Only a regular file is a holder's: a symbolic link is not a file to
+      // lstat, and a junction is a folder to it (Node 24 on Windows), so either is still junk here.
+      if (st.isFile() && !stale(Number(st.mtimeMs))) return;
       fs.renameSync(lock, dead);
     } catch {
       return; // gone already: the next try makes it
     }
-    // not put back even if it proves fresh: that one's maker finds its lock gone and the next look at the file is under its own lock again
+    // w8216 review 3: two waiters may judge one dead lock. The first moves it and makes its own; the second, stalled between its
+    // look and its rename, then moved the first one's live lock (measured: two keys one port). A fresh regular file is not the
+    // one judged (that was stale or junk), so it is put back by a hard link, which never replaces a lock made meanwhile (rename
+    // would), then checked to be that file. Judged by its date, not its file id: ext4 gives a just-freed inode number to the next
+    // new file, so the live lock can carry the dead one's id (w8216 review 4, Linux CI).
+    try {
+      const moved = fs.lstatSync(dead, { bigint: true });
+      if (moved.isFile() && !stale(Number(moved.mtimeMs))) {
+        try {
+          fs.linkSync(dead, lock);
+          const back = fs.lstatSync(lock, { bigint: true });
+          // a link that is not that file (a swap at the aside name, on a system whose link follows a symbolic link) goes again
+          if (!back.isFile() || back.ino !== moved.ino || back.dev !== moved.dev) fs.rmSync(lock, { force: true });
+        } catch {
+          // a newer lock is there (EEXIST), or no hard links here: its holder finds its token gone and gives no port this time
+        }
+        fs.rmSync(dead, { force: true });
+        return;
+      }
+    } catch {
+      // gone from the aside name: nothing to put back
+    }
+    // the judged one is junk or a dead process's: not put back
     // never removed recursively (a planted folder's contents are a worker's): an empty folder goes, a full one stays as junk
     try {
       if (fs.lstatSync(dead).isDirectory() && !isLink(dead)) fs.rmdirSync(dead);
@@ -208,7 +262,11 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     }
   };
 
-  const locked = <T>(f: () => T): T | undefined => {
+  /**
+   * Runs f under the lock. f gets `ours` (whether the lock is still this call's: its token is in it, so a lock taken over after
+   * lockStaleMs is not written under) and `until`, the one deadline of the whole wait, the rename's retries included.
+   */
+  const locked = <T>(f: (ours: () => boolean, until: number) => T): T | undefined => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     // the registry's folder is a real one (w8106 review 3): a link or a junction there would put the lock and the file elsewhere
     const folder = fs.lstatSync(path.dirname(file));
@@ -219,24 +277,78 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       const st = fs.statSync(path.dirname(file));
       return st.dev === folder.dev && st.ino === folder.ino && fs.realpathSync.native(path.dirname(file)) === real;
     };
-    const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
-    for (;;) {
+    const until = clock() + (d.lockWaitMs ?? LOCK_WAIT_MS);
+    const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
+    const lockNamed = () => {
       try {
-        fs.closeSync(fs.openSync(lock, 'wx'));
-        break;
+        fs.lstatSync(lock);
+        return true;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
-        takeOverStale();
-        if (now() >= until) return undefined;
-        sleep(15);
+        return (e as NodeJS.ErrnoException).code !== 'ENOENT';
       }
+    };
+    let refusedUnnamed = 0;
+    for (;;) {
+      let fd: number;
+      try {
+        fd = fs.openSync(lock, 'wx');
+      } catch (e) {
+        const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
+        // A Windows refusal is waited out while a lock is there. A lock being deleted is neither lstat'd nor listed (measured on
+        // BEAST), so with no name there it is tried only a few times (about 60 ms): a real denial (a folder that refuses new
+        // files) costs that, never the whole wait (w8216 review 3)
+        if (!held && !(transientOnWindows(e, platform) && (lockNamed() || ++refusedUnnamed <= REFUSED_UNNAMED_TRIES))) return undefined;
+        if (held) takeOverStale();
+        if (clock() >= until) return undefined;
+        sleep(15);
+        continue;
+      }
+      try {
+        try {
+          fs.writeSync(fd, token);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // a full disk or an I/O error: the lock was made by this call a moment ago, so it is removed, never left for lockStaleMs
+        try {
+          fs.rmSync(lock, { force: true });
+        } catch {
+          // a stale lock is taken over after lockStaleMs
+        }
+        return undefined;
+      }
+      break;
     }
+    // Whose the lock is: true or false, or undefined when it cannot be read just now (a sharing violation on Windows). Judged by
+    // lstat, an open that follows no link and fstat of the same file, never by realpath: on Windows readRegularFile's isLink
+    // calls a lock whose realpath fails a link, which made a holder's own lock someone else's (w8216 review).
+    const whose = (): boolean | undefined => {
+      let fd: number | undefined;
+      try {
+        const look = fs.lstatSync(lock, { bigint: true });
+        if (!look.isFile()) return false; // a link or a folder is never this call's lock
+        fd = fs.openSync(lock, fs.constants.O_RDONLY | NONBLOCK | NOFOLLOW);
+        const st = fs.fstatSync(fd, { bigint: true }); // bigint: ReFS file ids pass 2^53
+        if (!st.isFile() || st.ino !== look.ino || st.dev !== look.dev) return false; // replaced: another's
+        const b = Buffer.alloc(token.length + 1);
+        const n = fs.readSync(fd, b, 0, b.length, 0);
+        return b.subarray(0, n).toString('utf8') === token;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        return code === 'ENOENT' || code === 'ELOOP' || code === 'EMLINK' ? false : undefined;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    };
+    const ours = () => whose() === true;
     try {
       if (!same()) return undefined;
-      return f();
+      return f(ours, until);
     } finally {
       try {
-        fs.rmSync(lock, { force: true });
+        // only this call's own lock: one taken over meanwhile is another holder's now
+        if (whose() !== false) fs.rmSync(lock, { force: true });
       } catch {
         // a stale lock is taken over after lockStaleMs
       }
@@ -257,13 +369,16 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         const first = readPorts(file);
         const had = first.ports.get(key);
         if (had !== undefined) return remember(key, had);
-        if (first.unreadable) return known.get(key);
-        const made = locked(() => {
+        // unreadable for a moment (a sharing violation while a holder renames the file in, w8216): the last known port, else the
+        // locked path reads it again, where nobody renames it, and still writes nothing over a file it cannot read
+        if (first.unreadable && known.has(key)) return known.get(key);
+        const made = locked((ours, until) => {
           const cur = readPorts(file);
           const again = cur.ports.get(key);
           if (again !== undefined) return again;
           if (cur.unreadable) return undefined;
           if (cur.bad) {
+            if (!ours()) return undefined; // a holder whose lock was taken over never moves a good registry aside
             try {
               fs.renameSync(file, `${file}.bad-${now()}`);
             } catch {
@@ -290,7 +405,19 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
             } finally {
               fs.closeSync(fd);
             }
-            fs.renameSync(tmp, file);
+            // a reader's open handle on Windows refuses the rename for a moment (w8216): tried again until the lock's wait is spent.
+            // Not written under a lock found taken over at the check (a missed port this time). A takeover can still land between
+            // the check and the rename; that needs this holder stalled past lockStaleMs, or two waiters racing over a dead lock.
+            for (;;) {
+              if (!ours()) throw new Error(`${lock} was taken over`);
+              try {
+                fs.renameSync(tmp, file);
+                break;
+              } catch (e) {
+                if (!transientOnWindows(e, platform) || clock() >= until) throw e;
+                sleep(5);
+              }
+            }
           } catch (e) {
             fs.rmSync(tmp, { force: true });
             throw e;

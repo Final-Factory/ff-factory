@@ -36,14 +36,19 @@ const ENV = { sccache: '/w/tools/sccache-0.20.1/sccache', dir: '/w/cache/sccache
 
 /** macOS slot sockets' folder (compileCachePorts.ts slotSocketRoot) for these tests: short, as a socket path holds 103 bytes. */
 const shortTmp = (prefix: string) => {
+  // on Windows /tmp is the current drive's root (C:\tmp): never there, the test's own temp folder
+  if (process.platform === 'win32') return tmpDir(prefix);
   try {
     return fs.mkdtempSync(`/tmp/${prefix}`);
   } catch {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix)); // a fenced worker writes no /tmp: its own temp folder
   }
 };
-const SOCK = process.platform === 'win32' ? 'C:/w/sccache-sock' : fs.realpathSync(shortTmp('w7864s-'));
-if (process.platform !== 'win32') process.on('exit', () => fs.rmSync(SOCK, { recursive: true, force: true }));
+// w8216: on Windows too a folder of the test's own (the macOS takes below make the holder's folder in it), in the forward-slash
+// spelling compileCache.ts gives a socket path (fwd); a made-up C:/w/... path was made on a machine that let it, and warned where
+// it could not. A temp folder past about 58 characters would make the macOS socket path longer than its 103 bytes.
+const SOCK = fs.realpathSync(shortTmp('w7864s-')).replace(/\\/g, '/');
+process.on('exit', () => fs.rmSync(SOCK, { recursive: true, force: true }));
 
 function lines(o: Partial<CompileCacheLinesInput> = {}) {
   // a remote level lives in a conf file in the slot's temp folder, so a take with a url has one (a real take always does)
@@ -191,7 +196,9 @@ test('take: SCCACHE_ALLOW_INCREMENTAL=1 on the local level, the remote one and i
 /** Whether the conf file the server is started with (env.SCCACHE_CONF) has the remote level. */
 const confRemote = (env: Record<string, string>) => /^\[cache\.multilevel\]/m.test(fs.readFileSync(env.SCCACHE_CONF!, 'utf8'));
 
-const CONF_LINE = (tmp: string | undefined) => `export SCCACHE_CONF='${tmp}/${SLOT_CONF_FILE}'`;
+/** The conf path is spelt with forward slashes on every OS (sccache 0.20.1 on Windows reads it so: w8216 measured it on BEAST). */
+const CONF_PATH = (tmp: string | undefined) => `${tmp?.replace(/\\/g, '/')}/${SLOT_CONF_FILE}`;
+const CONF_LINE = (tmp: string | undefined) => `export SCCACHE_CONF='${CONF_PATH(tmp)}'`;
 
 test('take: a server that answers puts the WebDAV level in the slot\'s conf file (READ_ONLY too, writes failing quietly, the endpoint and key prefix of ci-actions\' rust-cache.sh) and exports SCCACHE_CONF, not the WebDAV variables', () => {
   const { out, probed, started, tmp } = lines({ env: { ...ENV, url: 'http://192.168.1.5:8791' } });
@@ -218,7 +225,7 @@ test('take: a server that answers puts the WebDAV level in the slot\'s conf file
   assert.ok(fs.readdirSync(tmp!).every((n) => !n.endsWith('.tmp')), 'written through a temp file and renamed: none is left');
   const slash = lines({ env: { ...ENV, url: 'http://h:1/' } });
   assert.match(fs.readFileSync(path.join(slash.tmp!, SLOT_CONF_FILE), 'utf8'), /^endpoint = "http:\/\/h:1\/cache"$/m, 'no trailing slash: sccache adds its own');
-  assert.equal(started[0]!.env.SCCACHE_CONF, `${tmp}/${SLOT_CONF_FILE}`, 'the server starts from the same file');
+  assert.equal(started[0]!.env.SCCACHE_CONF, CONF_PATH(tmp), 'the server starts from the same file');
   assert.equal(started[0]!.env.SCCACHE_SKIP_CACHE_CHECK, 'true', 'and without its own check of the level, which runs again after every miss with no timeout');
   assert.equal(started[0]!.env.SCCACHE_CACHE_READ_TIMEOUT_SECS, '2');
   for (const o of [lines(), lines({ env: { ...ENV, url: 'http://h:1' } })]) {
@@ -261,7 +268,7 @@ test('take: a server that does not answer leaves the local level alone and says 
   assert.ok(out.includes(CONF_LINE(tmp)));
   assert.ok(!out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'the file says local only, so a server that a build\'s client starts later has no remote level either');
-  assert.equal(started[0]!.env.SCCACHE_CONF, `${tmp}/${SLOT_CONF_FILE}`);
+  assert.equal(started[0]!.env.SCCACHE_CONF, CONF_PATH(tmp));
   assert.equal(said.length, 1);
   assert.match(said[0]!, /compile cache server http:\/\/10\.0\.0\.9:8791 did not answer: this build uses the local compile cache only/);
 });
@@ -1114,18 +1121,22 @@ test('port registry: a stale lock is moved aside before it is removed, and a loc
   fs.writeFileSync(lock, '');
   // the stale look sees an old lock, but what is there by the time it is moved is a fresh one (another process took the
   // stale one over and made its own): it is put back, and the wait gives up
-  const real = fs.statSync;
+  // (w8216 review 5: this mocked statSync, which the code never calls; the lock is read by lstat)
+  const real = fs.lstatSync;
   let first = true;
-  t.mock.method(fs, 'statSync', ((f: fs.PathLike, ...a: unknown[]) => {
+  t.mock.method(fs, 'lstatSync', ((f: fs.PathLike, ...a: unknown[]) => {
+    const st = (real as (...x: unknown[]) => fs.Stats | fs.BigIntStats)(f, ...a);
     if (first && String(f) === lock) {
       first = false;
-      return { mtimeMs: 0 } as fs.Stats;
+      const old = typeof st.mtimeMs === 'bigint' ? 0n : 0;
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { mtimeMs: old });
     }
-    return (real as (...x: unknown[]) => unknown)(f, ...a);
-  }) as typeof fs.statSync);
+    return st;
+  }) as typeof fs.lstatSync);
   let now = Date.now();
   const raced = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 });
   assert.equal(raced.port('new'), undefined, 'the fresh lock is another\'s');
+  assert.ok(!first, 'the stale look ran');
   assert.ok(fs.existsSync(lock), 'and still there');
   assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), [], 'nothing left aside');
   t.mock.restoreAll();
@@ -1134,6 +1145,43 @@ test('port registry: a stale lock is moved aside before it is removed, and a loc
   fs.utimesSync(lock, old, old);
   assert.equal(portRegistry(file).port('new'), POOL_BASE + 1);
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ['ports.json']);
+});
+
+test('port registry (w8216): a lock a fourth process made before the put-back is never replaced by it', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'a dead process');
+  const old = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(lock, old, old);
+  const rename = fs.renameSync;
+  const lstat = fs.lstatSync;
+  let raced = false;
+  let fourth = false;
+  // between the stale look and the move, the dead lock is taken over and a live holder makes its own
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (!raced && String(a) === lock && String(b).includes('.stale-')) {
+      raced = true;
+      fs.rmSync(lock);
+      fs.writeFileSync(lock, 'the live holder');
+    }
+    return rename(a, b);
+  }) as typeof fs.renameSync);
+  // and when the moved lock is looked at, a fourth process makes the lock
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const st = (lstat as (...x: unknown[]) => unknown)(p, ...a);
+    if (raced && !fourth && String(p).includes('.stale-')) {
+      fourth = true;
+      fs.writeFileSync(lock, 'the fourth', { flag: 'wx' });
+    }
+    return st;
+  }) as typeof fs.lstatSync);
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new'), undefined);
+  t.mock.restoreAll();
+  assert.ok(raced && fourth, 'the race ran');
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'the fourth', 'the newer lock is kept');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), [], 'nothing left aside');
 });
 
 test('port registry: a file that cannot be read at all gives no port and is not renamed or replaced; the new file is on disk before its rename', (t) => {
@@ -1159,11 +1207,302 @@ test('port registry: an unwritable place answers no port and does not throw', (t
   assert.equal(portRegistry(path.join(dir, 'file', 'sub', 'p.json')).port('k'), undefined, 'a folder that cannot be made');
 });
 
+test('port registry (w8216): a fresh lock is a live holder\'s even when its realpath fails (its holder is deleting it): never moved aside', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'another holder');
+  const real = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, 'native', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    return (real as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.realpathSync.native);
+  // the put-back would restore a moved lock, so the end state alone cannot tell (w8216 review 5): record every move
+  const rename = fs.renameSync;
+  const moves: string[] = [];
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (String(a) === lock) moves.push(String(b));
+    return rename(a, b);
+  }) as typeof fs.renameSync);
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new'), undefined, 'waited for, not taken');
+  t.mock.restoreAll();
+  assert.deepEqual(moves, [], 'never moved aside');
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'another holder', 'the holder\'s lock is where it was');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), []);
+});
+
+test('port registry (w8216): a lock taken over before the write (a holder past lockStaleMs) writes nothing and leaves the new holder\'s lock', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  const sync = fs.fsyncSync;
+  // between the lock and the rename another process takes it over: the lock now holds its token
+  t.mock.method(fs, 'fsyncSync', ((fd: number) => (sync(fd), fs.writeFileSync(lock, 'the new holder'))) as typeof fs.fsyncSync);
+  assert.equal(r.port('new'), undefined, 'no port this time, never one written under another\'s lock');
+  t.mock.restoreAll();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, { has: POOL_BASE }, 'the file is as it was');
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'the new holder', 'its lock is not deleted');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.tmp-')), [], 'no temp file left');
+});
+
+test('port registry (w8216): a rename Windows refuses for a moment (a reader has the file open) is tried again on win32 within the one wait; elsewhere it is an error', (t) => {
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    const { file } = reg(t);
+    const rename = fs.renameSync;
+    let refused = 0;
+    t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+      if (String(b) === file && refused < 3) {
+        refused++;
+        throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+      }
+      return rename(a, b);
+    }) as typeof fs.renameSync);
+    let now = Date.now();
+    const waits: number[] = [];
+    const got = portRegistry(file, { platform, now: () => now, sleep: (ms) => (waits.push(ms), void (now += ms)), lockWaitMs: 200 }).port('k');
+    t.mock.restoreAll();
+    if (platform === 'win32') {
+      assert.equal(got, POOL_BASE, 'win32: waited out');
+      assert.equal(refused, 3);
+    } else {
+      assert.equal(got, undefined, `${platform}: a real error, at once`);
+      assert.equal(refused, 1);
+      assert.deepEqual(waits, []);
+    }
+    assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.tmp-') || f.endsWith('.lock')), [], `${platform}: nothing left`);
+  }
+  // the rename's retries share the lock's deadline: 150 ms spent waiting for the lock first, then a refusal that lasts gives up
+  // once the one 200 ms wait is spent (a deadline of the rename's own would make it 350)
+  const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  let busy = 0;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx' && busy++ < 10) throw Object.assign(new Error('EEXIST: file already exists, open'), { code: 'EEXIST' });
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  t.mock.method(fs, 'renameSync', ((_a: fs.PathLike, b: fs.PathLike) => {
+    throw Object.assign(new Error(`EPERM ${String(b)}`), { code: 'EPERM' });
+  }) as typeof fs.renameSync);
+  let now = Date.now();
+  const start = now;
+  assert.equal(portRegistry(file, { platform: 'win32', now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('k'), undefined);
+  t.mock.restoreAll();
+  assert.ok(busy > 10, 'the lock was waited for first');
+  assert.ok(now - start <= 200 + 15, `within the one wait (${now - start} ms)`);
+});
+
+test('port registry (w8216 review): a lock whose token cannot be written is removed at once, never left for lockStaleMs', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  const write = fs.writeSync;
+  const lockFds = new Set<number>();
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const fd = (open as (...x: unknown[]) => number)(p, ...a);
+    if (String(p) === lock) lockFds.add(fd);
+    return fd;
+  }) as typeof fs.openSync);
+  t.mock.method(fs, 'writeSync', ((fd: number, ...a: unknown[]) => {
+    if (lockFds.has(fd)) throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    return (write as (...x: unknown[]) => number)(fd, ...a);
+  }) as typeof fs.writeSync);
+  assert.equal(r.port('new'), undefined, 'no port this time');
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(lock), false, 'the lock is gone');
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 500 }).port('next'), POOL_BASE + 1, 'the next caller gets a port');
+});
+
+test('port registry (w8216 review): a holder whose own lock\'s realpath fails still writes and releases it (no realpath judges the token)', (t) => {
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    const { r, file } = reg(t);
+    assert.equal(r.port('has'), POOL_BASE);
+    const lock = `${file}.lock`;
+    const real = fs.realpathSync.native;
+    t.mock.method(fs.realpathSync, 'native', ((p: fs.PathLike, ...a: unknown[]) => {
+      if (String(p) === lock) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      return (real as (...x: unknown[]) => unknown)(p, ...a);
+    }) as typeof fs.realpathSync.native);
+    assert.equal(portRegistry(file, { platform }).port('new'), POOL_BASE + 1, `${platform}: a port`);
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(lock), false, `${platform}: released`);
+  }
+});
+
+test('port registry (w8216): a first read that fails for a moment with no last known port goes on to the locked read', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const open = fs.openSync;
+  let refused = 0;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    // the lock-free read of ports.json only: a sharing violation while another process renames it in
+    if (String(p) === file && refused === 0) {
+      refused++;
+      throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+    }
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  assert.equal(portRegistry(file).port('has'), POOL_BASE, 'read again under the lock: its own port, not a new one');
+  t.mock.restoreAll();
+  assert.equal(refused, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, { has: POOL_BASE });
+});
+
+test('port registry (w8216): making the lock Windows refuses for a moment (a lock still being deleted) is tried again on win32 only', (t) => {
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    const { file } = reg(t);
+    const lock = `${file}.lock`;
+    const open = fs.openSync;
+    let refused = 0;
+    // the name is there while it is refused (a lock being deleted), gone once the refusals end
+    fs.writeFileSync(lock, 'being deleted');
+    t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+      if (String(p) === lock && refused === 2) {
+        refused++;
+        fs.rmSync(lock, { force: true });
+      }
+      if (String(p) === lock && refused < 2) {
+        refused++;
+        throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' });
+      }
+      return (open as (...x: unknown[]) => number)(p, ...a);
+    }) as typeof fs.openSync);
+    let now = Date.now();
+    const got = portRegistry(file, { platform, now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('k');
+    t.mock.restoreAll();
+    assert.equal(got, platform === 'win32' ? POOL_BASE : undefined, platform);
+    assert.equal(refused, platform === 'win32' ? 3 : 1, platform);
+  }
+});
+
+test('port registry (w8216 review): a holder whose lock was taken over never moves a bad registry aside', (t) => {
+  const { file } = reg(t);
+  fs.writeFileSync(file, 'not json');
+  const lock = `${file}.lock`;
+  // another process takes the lock over right after this one made it (it reads the file under the lock next)
+  const write = fs.writeSync;
+  t.mock.method(fs, 'writeSync', ((fd: number, ...a: unknown[]) => {
+    const n = (write as (...x: unknown[]) => number)(fd, ...a);
+    if (fs.existsSync(lock) && fs.fstatSync(fd).ino === fs.statSync(lock).ino) {
+      t.mock.restoreAll();
+      fs.rmSync(lock);
+      fs.writeFileSync(lock, 'the new holder');
+    }
+    return n;
+  }) as typeof fs.writeSync);
+  assert.equal(portRegistry(file).port('k'), undefined);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(file, 'utf8'), 'not json', 'left where it is');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.bad-')), []);
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'the new holder');
+});
+
+test('port registry (w8216 review 3): a live lock moved aside by a waiter that judged an older lock there is put back', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'a dead process');
+  const old = new Date(Date.now() - 3600_000);
+  fs.utimesSync(lock, old, old);
+  const rename = fs.renameSync;
+  let raced = false;
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (!raced && String(a) === lock && String(b).includes('.stale-')) {
+      // stalled after its look: meanwhile another waiter took the dead lock over and made its own
+      raced = true;
+      fs.rmSync(lock);
+      fs.writeFileSync(lock, 'the live holder');
+    }
+    return rename(a, b);
+  }) as typeof fs.renameSync);
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new'), undefined, 'waited for the live holder');
+  t.mock.restoreAll();
+  assert.ok(raced);
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'the live holder', 'its lock is back');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), [], 'nothing left aside');
+});
+
+test('port registry (w8223): the lock wait runs on a monotonic clock: a wall clock stepped back never stretches it', (t) => {
+  const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx') throw Object.assign(new Error('EEXIST: file already exists, open'), { code: 'EEXIST' });
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  // injected: the wall clock goes back an hour at every wait, the monotonic one forward by the wait
+  let wall = Date.now();
+  let mono = 0;
+  let slept = 0;
+  const got = portRegistry(file, { now: () => wall, clock: () => mono, sleep: (ms) => {
+    // a runaway wait (judged by the stepped-back wall clock) is cut off, which the assert below then fails on
+    if ((slept += ms) > 5000) throw new Error('runaway wait');
+    mono += ms;
+    wall -= 3600_000;
+  }, lockWaitMs: 500 }).port('k');
+  assert.equal(got, undefined);
+  assert.ok(slept >= 500 && slept <= 500 + 15, `the wait ended at lockWaitMs (${slept} ms)`);
+  // the default clock is not Date.now: a Date.now that only goes back still ends a real 100 ms wait
+  let back = Date.now();
+  t.mock.method(Date, 'now', () => (back -= 1000));
+  let waits = 0;
+  // real waits; a runaway loop (the wait judged by Date.now) is cut off after 200 of them, which the test then fails on
+  const sleep = (ms: number) => {
+    if (++waits > 200) throw new Error('runaway wait');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  };
+  assert.equal(portRegistry(file, { sleep, lockWaitMs: 100 }).port('k'), undefined);
+  t.mock.restoreAll();
+  assert.ok(waits <= 20, `ended on the monotonic clock (${waits} waits of 15 ms)`);
+});
+
+test('port registry (w8216 review 3): a Windows refusal to make the lock with no lock there is tried only a few times, never the whole wait', (t) => {
+  const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx') throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' });
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  const waits: number[] = [];
+  let now = Date.now();
+  assert.equal(portRegistry(file, { platform: 'win32', now: () => now, sleep: (ms) => (waits.push(ms), void (now += ms)), lockWaitMs: 500 }).port('k'), undefined);
+  t.mock.restoreAll();
+  // a lock being deleted is not seen by lstat (measured on BEAST): 4 tries of 15 ms, not the 500 ms wait
+  assert.deepEqual(waits, [15, 15, 15, 15], 'a few short waits');
+});
+
+test('port registry (w8216 review 3): a lock that cannot be read is not written under, and is still released', (t) => {
+  for (const unreadableAt of [1, 2] as const) {
+    const { r, file } = reg(t);
+    assert.equal(r.port('has'), POOL_BASE);
+    const lock = `${file}.lock`;
+    const open = fs.openSync;
+    let reads = 0;
+    t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+      // the token's reads (a number of flags; the lock is made with 'wx'): the first before the rename, the second at release
+      if (String(p) === lock && typeof a[0] === 'number' && ++reads === unreadableAt) throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+      return (open as (...x: unknown[]) => number)(p, ...a);
+    }) as typeof fs.openSync);
+    const got = portRegistry(file).port('new');
+    t.mock.restoreAll();
+    if (unreadableAt === 1) {
+      assert.equal(got, undefined, 'not written while its token cannot be read');
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, { has: POOL_BASE });
+    } else assert.equal(got, POOL_BASE + 1);
+    assert.equal(fs.existsSync(lock), false, `released (unreadable at read ${unreadableAt})`);
+  }
+});
+
 test('port registry: several processes allocating at once (real lock): every key one port, no port twice, the same answer in each', async (t) => {
   const dir = tmpDir('w7864-ports-mp-', t);
   const file = path.join(dir, 'p.json');
   const script = path.join(dir, 'alloc.mjs');
-  fs.writeFileSync(script, `import { portRegistry } from ${JSON.stringify(pathToFileURL(path.resolve('machine/compileCachePorts.ts')).href)};\nconst r = portRegistry(process.argv[2]);\nconsole.log(JSON.stringify(process.argv.slice(3).map((k) => [k, r.port(k)])));\n`);
+  fs.writeFileSync(script, `import { portRegistry } from ${JSON.stringify(pathToFileURL(path.resolve('machine/compileCachePorts.ts')).href)};\nconst r = portRegistry(process.argv[2], { lockWaitMs: 10000 });\nconsole.log(JSON.stringify(process.argv.slice(3).map((k) => [k, r.port(k)])));\n`);
   const shared = ['runner:/s/a', 'runner:/s/b', 'slot:/s:slot1'];
   const runs = Array.from({ length: 8 }, (_, i) => new Promise<[string, number][]>((res, rej) => {
     const c = spawn(process.execPath, [script, file, ...shared, `runner:/own/${i}`, `slot:/own${i}:slot1`], { stdio: ['ignore', 'pipe', 'inherit'] });
@@ -1175,7 +1514,11 @@ test('port registry: several processes allocating at once (real lock): every key
   const all = (await Promise.all(runs)).flat();
   const byKey = new Map<string, Set<number>>();
   for (const [k, p] of all) byKey.set(k, (byKey.get(k) ?? new Set()).add(p));
-  assert.ok([...byKey.values()].every((s) => s.size === 1 && !s.has(undefined as unknown as number)), 'one port per key in every process');
+  // a long wait (10 s, not the 3 s default, and under lockStaleMs' 15 s): a machine loaded by CI times a lock out, the registry's designed answer, which is
+  // not what this test asks. A key given no port comes back null (JSON has no undefined): w8216 found the old `!s.has(undefined)` let two such keys pass
+  // here and fail below as "one port twice", which they were not
+  const missed = [...byKey].filter(([, s]) => s.size !== 1 || ![...s].every((p) => Number.isInteger(p)));
+  assert.deepEqual(missed.map(([k, s]) => [k, [...s]]), [], 'one port per key in every process, never none');
   const ports = [...byKey.values()].map((s) => [...s][0]!);
   assert.equal(new Set(ports).size, ports.length, 'no two keys one port');
   assert.equal(ports.length, 3 + 16);
