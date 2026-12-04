@@ -65,6 +65,16 @@ const RED_NOTICE_MS = 60 * 60_000;
 const KEEP_NOTICED = 100;
 /** w8162 review: how long after a red ci.yml run on main starts culprit.yml is still read: the batch (up to ~5 h), the late plan (1 h), the bisect (6 h) and its queue. */
 const CULPRIT_DUE_MS = 14 * 3_600_000;
+/** w8176's review: and this long after the red run last moved (its end): the late plan (1 h), its queue and the 6 h bisect. */
+const CULPRIT_LATE_MS = 9 * 3_600_000;
+/** w8176's review: culprit.yml is listed at least this often, due or not (2 reads an hour), for a run started by hand. */
+const CULPRIT_SWEEP_MS = 30 * 60_000;
+/**
+ * w8176's review: runs listed per read. ffu's main makes a ci.yml run per merge batch and many are replaced while pending:
+ * 30 covered only 4 h 26 min on 2026-12-04, less than one batch (run 47261772994 took 4 h 44 min), so a red run left the
+ * list before it ended. 100 is one call, as 30 was.
+ */
+export const RUNS_PER_PAGE = 100;
 /** A finished run older than this is not acted on (the portal was off, or the switch was). */
 const MAX_AGE_MS = 48 * 3_600_000;
 const READ_FAIL_LOG_MS = 30 * 60_000;
@@ -166,6 +176,8 @@ interface Persisted {
   seen: string[];
   /** w8162: run attempts of ci.yml whose red leg the ops people were told ("<id>#<attempt>"), newest last. */
   noticed?: string[];
+  /** w8162 (w8176's review): culprit.yml is listed each look until this time (ms), set by a red ci.yml run on main. */
+  culpritDueUntil?: number;
 }
 
 export interface FfuPostMergeDeps {
@@ -202,11 +214,13 @@ export class FfuPostMergeWatch {
   private readonly jobsReadAt = new Map<string, string>();
   /** w8162 review: culprit.yml's last list held a run still going or finished and not yet routed. Starts true: one read after a start. */
   private culpritOpen = true;
+  /** When culprit.yml was last listed (ms); 0: never since the start. */
+  private culpritListedAt = 0;
 
   constructor(d: FfuPostMergeDeps) {
     this.d = d;
     this.file = path.join(d.cfg.dataDir, 'ffu-postmerge.json');
-    this.gh = d.gh ?? ghMasterBatch((what) => ghRunner(d.identity.systemPayer().userId, what), { branch: BRANCH, job: CULPRIT_JOB, perPage: 30 });
+    this.gh = d.gh ?? ghMasterBatch((what) => ghRunner(d.identity.systemPayer().userId, what), { branch: BRANCH, job: CULPRIT_JOB, perPage: RUNS_PER_PAGE });
     let raw: Partial<Persisted> | undefined;
     try {
       raw = readJsonDurable<Partial<Persisted>>(this.file, { check: checkObject });
@@ -214,7 +228,8 @@ export class FfuPostMergeWatch {
       raw = undefined;
     }
     const strings = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : []);
-    this.data = { v: 1, seen: strings(raw?.seen), noticed: strings(raw?.noticed) };
+    const due = raw?.culpritDueUntil;
+    this.data = { v: 1, seen: strings(raw?.seen), noticed: strings(raw?.noticed), ...(typeof due === 'number' && Number.isFinite(due) ? { culpritDueUntil: due } : {}) };
   }
 
   private now() {
@@ -304,6 +319,7 @@ export class FfuPostMergeWatch {
         read++;
         runs.push(...got);
         const now = this.now();
+        this.culpritListedAt = now;
         this.culpritOpen = got.some((r) => r.status !== 'completed' || (!this.seen(r) && now - Date.parse(r.updatedAt) <= MAX_AGE_MS));
       } catch (e) {
         this.readFailed(`runs ${s.culpritWorkflow}`, `the ${s.culpritWorkflow} runs of ${s.repo}`, e);
@@ -517,26 +533,35 @@ export class FfuPostMergeWatch {
       console.warn(`ffu post-merge: ${text}`);
       this.d.orchestrators.toPeople(to, text);
       noticed.push(key);
+      this.dueFrom(run);
       did.push(`run ${run.id}: red notice to ${to.map((r) => r.userId).join(', ')}`);
       this.save();
     }
   }
 
   /**
-   * w8162 review (w8172): a culprit.yml job may be due, so its runs are worth a read: ci.yml's runs could not be read,
-   * culprit.yml's last list still had a run going or one not yet routed, or a ci.yml run on main from the last
-   * CULPRIT_DUE_MS was red (its red leg noticed, or it ended failure or timed_out). A culprit.yml run a person starts by
-   * hand while main is green is read once a red makes it due.
+   * w8162 reviews (w8172, w8176): a culprit.yml job may be due, so its runs are worth a read. Due when ci.yml's runs could
+   * not be read; culprit.yml's last list still had a run going or one not yet routed; the remembered due window
+   * (data.culpritDueUntil, kept across restarts and after the red run leaves ci.yml's list) is open; or culprit.yml was
+   * last listed CULPRIT_SWEEP_MS ago, so a run a person starts by hand while main is green is read within that.
    */
   private culpritDue(ciRuns: BatchRun[] | undefined) {
-    if (!ciRuns || this.culpritOpen) return true;
     const now = this.now();
-    const noticed = this.data.noticed ?? [];
-    return ciRuns.some(
-      (r) =>
-        now - Date.parse(r.createdAt) <= CULPRIT_DUE_MS &&
-        (noticed.includes(`${r.id}#${r.attempt}`) || (r.status === 'completed' && (r.conclusion === 'failure' || r.conclusion === 'timed_out'))),
-    );
+    if (ciRuns) {
+      const noticed = this.data.noticed ?? [];
+      for (const r of ciRuns) {
+        if (noticed.includes(`${r.id}#${r.attempt}`) || (r.status === 'completed' && (r.conclusion === 'failure' || r.conclusion === 'timed_out'))) this.dueFrom(r);
+      }
+    }
+    return !ciRuns || this.culpritOpen || now < (this.data.culpritDueUntil ?? 0) || now - this.culpritListedAt >= CULPRIT_SWEEP_MS;
+  }
+
+  /** A red ci.yml run keeps culprit.yml due until CULPRIT_DUE_MS after it started, and CULPRIT_LATE_MS after it last moved. */
+  private dueFrom(r: BatchRun) {
+    const until = Math.max(Date.parse(r.createdAt) + CULPRIT_DUE_MS, Date.parse(r.updatedAt) + CULPRIT_LATE_MS);
+    if (!Number.isFinite(until) || until <= (this.data.culpritDueUntil ?? 0)) return;
+    this.data.culpritDueUntil = until;
+    this.save();
   }
 
   /** The ops people (OPS_PEOPLE, else the system payer): their orchestrators hear that a person must look. */

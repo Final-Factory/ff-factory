@@ -12,7 +12,7 @@ import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { useFakeVault } from './testVault.ts';
 import type { Config } from './config.ts';
 import { JOB_SKIPPED, ghMasterBatch, parseJobs, type BatchRun, type MasterBatchGh, type PrFacts, type RunJob } from './masterBatch.ts';
-import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict } from './ffuPostMerge.ts';
+import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict, RUNS_PER_PAGE } from './ffuPostMerge.ts';
 import type { RunResult } from './proc.ts';
 import type { RevertOpened } from './batchRevert.ts';
 import type { Requester, UserInfo, WorkItem } from '../shared/types.ts';
@@ -161,8 +161,9 @@ function setup(t: { after: (fn: () => void) => void }) {
   const known = new Map([BEN, LOTH].map((r) => [r.userId, r]));
   const identity = { systemPayer: () => BEN, requester: (id?: string) => (id ? known.get(id) : undefined) };
   const gh = new FakeGh();
-  const make = (reverts?: FakeReverts) => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, now: () => NOW });
-  return { dir, work, told, people, answer, gh, make };
+  const clock = { t: NOW };
+  const make = (reverts?: FakeReverts) => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, now: () => clock.t });
+  return { dir, work, told, people, answer, gh, make, clock };
 }
 
 const item = (id: string, o: Partial<WorkItem> = {}): WorkItem =>
@@ -502,18 +503,65 @@ test('w8162 review: a jobs read that fails is tried again at the next look; a re
   await w.tick();
   assert.equal(gh.calls.filter((c) => c === 'jobs 110').length, 2);
   assert.equal(people.length, 1);
-  // A fresh watch (a restart) with a failed ci run in the list reads culprit.yml; with only old reds, once after the start.
+});
+
+test('w8176 review: a red ci.yml run keeps culprit.yml due after it leaves the list and across a restart; then a sweep every 30 min', async (t) => {
+  const { people, gh, make, clock } = setup(t);
+  const culpritReads = () => gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length;
+  // 03:47 the batch starts; its first red leg is noticed; the early culprit run is read and routed.
+  gh.list = [run(140, { status: 'in_progress', conclusion: null, createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString() })];
+  gh.jobsOf.set(140, [job('check-oracle', 'failure')]);
+  gh.lists.set('culprit.yml', [run(141, { createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString() })]);
+  gh.logs.set(141, logOf(verdict({ verdict: 'no culprit' })));
+  await make().tick();
+  assert.equal(people.length, 2, people.map((p) => p.text).join('\n'));
+  // 4 h 30 later: run 140 has left ci.yml's list (newer replaced batches only), early run 141 is routed, nothing open.
+  clock.t = NOW + 4.5 * 3_600_000;
+  gh.list = [run(150, { conclusion: 'cancelled', createdAt: new Date(clock.t).toISOString(), updatedAt: new Date(clock.t).toISOString() })];
+  gh.logs.set(150, undefined);
   gh.calls.length = 0;
-  gh.list = [run(111, { createdAt: new Date(NOW - 20 * 3_600_000).toISOString(), updatedAt: new Date(NOW - 19 * 3_600_000).toISOString() })];
-  gh.logs.set(111, undefined);
+  const w = make();
+  await w.tick();
+  await w.tick();
+  assert.equal(culpritReads(), 2, 'due from the remembered window after a restart, with the red run off the list');
+  // Its late culprit run appears and is routed.
+  gh.lists.set('culprit.yml', [run(141, { createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString() }), run(142, { createdAt: new Date(clock.t).toISOString(), updatedAt: new Date(clock.t).toISOString() })]);
+  gh.logs.set(142, logOf(verdict({ verdict: 'no culprit' })));
+  await w.tick();
+  assert.match(people[people.length - 1].text, /run 142 .*found no merge to blame/);
+  // Past the window (14 h from the start): culprit.yml only every 30 minutes, which still finds a run started by hand.
+  clock.t = NOW + 15 * 3_600_000;
   const w2 = make();
   await w2.tick();
-  await w2.tick();
-  assert.equal(gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length, 1);
-  gh.list.push(run(112, { conclusion: 'timed_out' }));
-  gh.logs.set(112, undefined);
-  await w2.tick();
+  gh.calls.length = 0;
+  for (let i = 0; i < 5; i++) {
+    clock.t += 3 * 60_000;
+    await w2.tick();
+  }
+  assert.equal(culpritReads(), 0, 'no read for 15 min while nothing is due');
+  gh.lists.set('culprit.yml', [run(160, { createdAt: new Date(clock.t).toISOString(), updatedAt: new Date(clock.t).toISOString() })]);
+  gh.logs.set(160, logOf(verdict({ verdict: 'no culprit' })));
+  for (let i = 0; i < 5; i++) {
+    clock.t += 3 * 60_000;
+    await w2.tick();
+  }
+  assert.equal(culpritReads(), 1, 'one sweep read in the next 15 min');
+  assert.match(people[people.length - 1].text, /run 160 .*found no merge to blame/);
+});
+
+test('w8176 review: a failed ci.yml read alone (culprit.yml last listed empty) makes culprit.yml due', async (t) => {
+  const { gh, make } = setup(t);
+  const w = make();
+  await w.tick();
+  await w.tick();
+  assert.equal(gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length, 1, 'green main: once after the start');
+  gh.lists.set('ci.yml', new Error('HTTP 502'));
+  await w.tick();
   assert.equal(gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length, 2);
+});
+
+test('w8176 review: the runs are listed 100 a read, one call', async () => {
+  assert.equal(RUNS_PER_PAGE, 100);
 });
 
 test('w8162 review: a failed ci.yml read still routes culprit.yml; a throw in the red notice does not stop routing', async (t) => {

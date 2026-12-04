@@ -865,9 +865,12 @@ master batch, the revert is done already: what is left is landing the fix again.
   into `culprit.yml`, outside ci.yml's concurrency group on `main` (a bisect of up to 6 hours held the next batch), in two
   stages: an early run, dispatched as soon as `check (Linux)`, `check-oracle` and `check-release` are done with one red,
   beside the Windows test leg; and a late run when the ci.yml run finishes, for what is left. The watch reads ci.yml's newest
-  runs each look, and culprit.yml's only while a culprit may be due (once after a start; a red ci.yml run on `main` from
-  the last 14 hours; or culprit.yml's last list still had a run going or one not yet routed), so a green main costs one
-  runs read a look as before. A read of one workflow that fails leaves the other's runs routed. The job named `culprit`
+  runs each look, and culprit.yml's only while a culprit may be due, and at least every 30 minutes besides (a run a person starts by
+  hand). Due means: once after a start; ci.yml's read failed; culprit.yml's last list still had a run going or one not
+  yet routed; or the due window a red ci.yml run on `main` opened is still open, until 14 hours after it started and 9
+  after it last moved. That window is kept in `culpritDueUntil` in the state file, so it survives a restart and the red
+  run leaving the list (w8176's review). A green main costs one runs read a look plus two culprit.yml reads an hour. Both
+  lists are read 100 runs a call: 30 covered only 4 h 26 min of ffu's runs on 2026-12-04, less than one batch. A read of one workflow that fails leaves the other's runs routed. The job named `culprit`
   is read in either. A PR named by both stages opens one revert (once per culprit, above).
 - **Red notice (w8162).** On the first red leg of a ci.yml run on `main` (failure, timed out, or cancelled after it had a
   runner), while the run is in progress or within an hour of its end, the ops people (`OPS_PEOPLE`; else the system payer)
