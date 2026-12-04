@@ -3,5 +3,6 @@
   a link mid-copy got the link's target copied in, a FIFO swapped in held the copy, and on ReFS a junction anywhere in the
   folder was followed. The copy now runs in a short-lived child (`machine/runnerCopy.ts`) that walks the folder as its working
   folder, opens each file with O_NOFOLLOW | O_NONBLOCK and checks it is the file it looked at, keeps links as links, and
-  refuses a FIFO, a socket, a device, a junction or an entry swapped while it is copied. The old move-state file in
+  refuses a FIFO, a socket, a device, a junction or an entry swapped or gone while it is copied. The cross-drive fallback
+  copies the staged copy the same way. The old move-state file in
   `<root>/tmp` is read as a regular file only.

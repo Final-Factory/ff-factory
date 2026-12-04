@@ -76,6 +76,9 @@ test('the walk copies files, folders, modes and times, leaves out only the top-l
   const t = planted();
   try {
     if (!win) fs.chmodSync(path.join(t.from, 'bin', 'Runner.Listener'), 0o755);
+    if (!win) fs.chmodSync(path.join(t.from, 'bin', 'lib'), 0o750);
+    // past the umask: the copy keeps the source's mode exactly
+    if (!win) fs.chmodSync(path.join(t.from, '.runner'), 0o666);
     const old = new Date('2026-01-02T03:04:05Z');
     fs.utimesSync(path.join(t.from, 'bin', 'lib', 'a.txt'), old, old);
     if (symlinks) {
@@ -89,10 +92,15 @@ test('the walk copies files, folders, modes and times, leaves out only the top-l
     assert.equal(fs.readFileSync(path.join(dest, 'bin', 'Runner.Listener'), 'utf8'), 'listener');
     assert.equal(fs.readFileSync(path.join(dest, 'bin', '_work', 'kept'), 'utf8'), 'k', 'a nested _work is copied');
     assert.equal(fs.statSync(path.join(dest, 'bin', 'lib', 'a.txt')).mtimeMs, old.getTime());
-    if (!win) assert.equal(fs.statSync(path.join(dest, 'bin', 'Runner.Listener')).mode & 0o777, 0o755);
+    if (!win) {
+      assert.equal(fs.statSync(path.join(dest, 'bin', 'Runner.Listener')).mode & 0o777, 0o755);
+      assert.equal(fs.statSync(path.join(dest, 'bin', 'lib')).mode & 0o777, 0o750, 'a folder keeps its mode');
+      assert.equal(fs.statSync(path.join(dest, '.runner')).mode & 0o777, 0o666, 'a file keeps its mode past the umask');
+    }
     if (symlinks) {
       for (const n of ['rel-link', 'abs-link', 'dangling']) assert.ok(fs.lstatSync(path.join(dest, 'bin', n)).isSymbolicLink(), n);
-      assert.equal(fs.readlinkSync(path.join(dest, 'bin', 'rel-link')), 'lib/a.txt');
+      // Windows stores a relative link's text with backslashes: the copy's text is the source's, whatever it is
+      for (const n of ['rel-link', 'abs-link', 'dangling']) assert.equal(fs.readlinkSync(path.join(dest, 'bin', n)), fs.readlinkSync(path.join(t.from, 'bin', n)), n);
       assert.deepEqual(secretsIn(dest), [], 'a link is copied as its text, never as what it leads to');
     }
   } finally {
@@ -175,6 +183,39 @@ function moveInChild(wr: string, from: string, to: string, limit = 20_000): stri
   assert.equal(r.status, 0, r.stderr);
   return r.stdout;
 }
+
+// the move's own copy goes through the walk: the old cp failed on a FIFO with its own words (ERR_FS_CP_FIFO_PIPE), the walk
+// with these
+test('the move: a FIFO in the runner folder is refused by the walk, not cp', posix, () => {
+  const t = planted();
+  try {
+    spawnSync('mkfifo', [path.join(t.from, 'bin', 'pipe')]);
+    assert.match(moveInChild(t.wr, t.from, t.to), /^threw: .*bin\/pipe is a FIFO: not moved/);
+    assert.equal(fs.existsSync(t.to), false);
+  } finally {
+    t.done();
+  }
+});
+
+test('a junction that leads nowhere is never dropped from the copy in silence', { skip: win ? false : 'junctions are Windows only' }, async () => {
+  const t = planted();
+  try {
+    const dest = path.join(t.base, 'copy');
+    const gone = path.join(t.base, 'gone-dir');
+    fs.mkdirSync(gone);
+    dirLink(gone, path.join(t.from, 'bin', 'j'));
+    fs.rmdirSync(gone);
+    // NTFS: lstat calls it a link, copied as one; ReFS: lstat finds nothing there, and the copy is refused
+    try {
+      await copyRunnerFolder(t.from, dest, { timeoutMs: 10_000 });
+      assert.ok(fs.lstatSync(path.join(dest, 'bin', 'j')).isSymbolicLink(), 'copied as a link');
+    } catch (e) {
+      assert.match((e as Error).message, /bin\/j (is a junction|went away)/);
+    }
+  } finally {
+    t.done();
+  }
+});
 
 test('the move: a junction in the runner folder is never followed into the copy', { skip: win ? false : 'junctions are Windows only' }, () => {
   const t = planted();

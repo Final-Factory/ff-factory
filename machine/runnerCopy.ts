@@ -21,7 +21,8 @@ import path from 'node:path';
  *   open or the identity check, a FIFO opens without waiting for a writer and is refused;
  * - a link is copied as a link (its text, never what it leads to), as cp's verbatimSymlinks did;
  * - a FIFO, a socket or a device refuses the copy.
- * Files and folders keep their mode and times. Exit 0 copied, 2 refused (why on stderr), 1 any other error.
+ * Files and folders keep their mode (exactly, past the umask) and times; Windows attributes such as hidden are not kept. An entry
+ * that goes away while it is copied refuses the copy, so a move never takes a folder with parts missing. Exit 0 copied, 2 refused (why on stderr), 1 any other error.
  * `a.test` (tests only): after the look at the entry `rel`, swap it for a link to `target` or a FIFO, as a job racing the copy.
  */
 const COPY_CHILD = String.raw`
@@ -35,7 +36,9 @@ const NOFOLLOW = C.O_NOFOLLOW || 0, NONBLOCK = C.O_NONBLOCK || 0;
 const no = (why) => { process.stderr.write('\n' + why); process.exit(2); };
 const same = (x, y) => x.ino === y.ino && x.dev === y.dev;
 const kind = (st) => st.isFIFO() ? 'a FIFO' : st.isSocket() ? 'a socket' : st.isCharacterDevice() || st.isBlockDevice() ? 'a device' : st.isSymbolicLink() ? 'a link' : st.isDirectory() ? 'a folder' : 'not a regular file';
-const junction = (st, name) => win && st.isDirectory() && fold(fs.realpathSync.native(name)) !== fold(path.join(fs.realpathSync.native('.'), name));
+// Windows: whether name, looked at from the folder whose real path is hereReal, leads somewhere else (a junction, or a link lstat
+// does not show as one: on ReFS lstat calls a junction a folder, with its target's inode)
+const elsewhere = (name, hereReal) => win && fold(fs.realpathSync.native(name)) !== fold(path.join(hereReal, name));
 const times = (st) => [new Date(Number(st.atimeMs)), new Date(Number(st.mtimeMs))];
 const buf = Buffer.allocUnsafe(1 << 20);
 const skip = new Set(a.skipTop);
@@ -59,13 +62,16 @@ function copyFile(name, st, to, rel) {
     const now = fs.fstatSync(fd, { bigint: true });
     if (!now.isFile()) no(rel + ' became ' + kind(now) + ' while it was copied: not moved');
     if (!same(now, st)) no(rel + ' was replaced while it was copied: not moved');
-    const out = fs.openSync(to, 'wx', Number(st.mode & 0o7777n));
+    const mode = Number(st.mode & 0o7777n);
+    const out = fs.openSync(to, 'wx', 0o600);
     try {
       let n;
       while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
         let w = 0;
         while (w < n) w += fs.writeSync(out, buf, w, n - w);
       }
+      // the source's mode exactly (open's mode is cut by the umask)
+      fs.fchmodSync(out, mode);
       fs.futimesSync(out, ...times(st));
     } finally {
       fs.closeSync(out);
@@ -82,40 +88,59 @@ function copyLink(name, to, rel) {
     no(rel + ' is a link whose text cannot be read (' + e.code + '): not moved');
   }
   // Windows makes a file and a folder link differently: the kind of what it leads to (a look at its kind only, nothing read)
-  const type = win ? (fs.statSync(name, { throwIfNoEntry: false })?.isDirectory() ? 'dir' : 'file') : undefined;
+  let type;
+  if (win) {
+    try {
+      type = fs.statSync(name).isDirectory() ? 'dir' : 'file';
+    } catch {
+      type = 'file'; // dangling, a loop or not ours to look at: as cp did
+    }
+  }
   fs.symlinkSync(text, to, type);
 }
-function walk(rel, to, top) {
+function walk(rel, to, top, hereReal) {
   const here = fs.statSync('.', { bigint: true });
-  for (const name of fs.readdirSync('.')) {
+  for (const ent of fs.readdirSync('.', { withFileTypes: true })) {
+    const name = ent.name;
     if (top && skip.has(name)) continue;
     const r = rel ? rel + '/' + name : name;
     const st = fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
-    // gone since the listing (a job's file): nothing to copy
-    if (!st) continue;
+    // gone since the listing, or (ReFS) a junction with no target: the copy would lack it, so the move waits for a later try
+    if (!st) no(r + ' went away while it was copied (or is a junction that leads nowhere): not moved');
+    // ReFS: the listing calls a junction a link where lstat calls it a folder
+    if (ent.isSymbolicLink() && !st.isSymbolicLink()) no(r + ' is a junction: not moved');
     const dst = path.join(to, name);
     if (st.isSymbolicLink()) copyLink(name, dst, r);
     else if (st.isDirectory()) {
-      if (junction(st, name)) no(r + ' is a junction: not moved');
+      if (elsewhere(name, hereReal)) no(r + ' is a junction: not moved');
       swapForTest(r, name);
       fs.mkdirSync(dst);
       process.chdir(name);
       const inside = fs.statSync('.', { bigint: true });
-      if (!same(inside, st)) no(r + ' was swapped while it was copied: not moved');
-      walk(r, dst, false);
+      // Windows: checked again once in it, since a junction on ReFS has its target's inode
+      const inReal = win ? fs.realpathSync.native('.') : '';
+      if (!same(inside, st) || (win && fold(inReal) !== fold(path.join(hereReal, name)))) no(r + ' was swapped while it was copied: not moved');
+      walk(r, dst, false, inReal);
       process.chdir('..');
-      if (!same(fs.statSync('.', { bigint: true }), here)) no((rel || 'the runner folder') + ' was moved while it was copied: not moved');
+      if (!same(fs.statSync('.', { bigint: true }), here) || (win && fold(fs.realpathSync.native('.')) !== fold(hereReal))) no((rel || 'the runner folder') + ' was moved while it was copied: not moved');
+      fs.chmodSync(dst, Number(st.mode & 0o7777n));
       fs.utimesSync(dst, ...times(st));
-    } else if (st.isFile()) copyFile(name, st, dst, r);
-    else no(r + ' is ' + kind(st) + ': not moved');
+    } else if (st.isFile()) {
+      // Windows has no O_NOFOLLOW: a link lstat does not show (ReFS) is caught by where it leads
+      if (elsewhere(name, hereReal)) no(r + ' is a link or a junction: not moved');
+      copyFile(name, st, dst, r);
+    } else no(r + ' is ' + kind(st) + ': not moved');
   }
 }
 const root = fs.lstatSync(a.src, { bigint: true });
 if (!root.isDirectory()) no(a.src + ' is ' + kind(root) + ', not a folder: not moved');
+if (win && fold(fs.realpathSync.native(a.src)) !== fold(path.join(fs.realpathSync.native(path.dirname(a.src)), path.basename(a.src)))) no(a.src + ' is a junction: not moved');
 process.chdir(a.src);
 if (!same(fs.statSync('.', { bigint: true }), root)) no(a.src + ' was swapped while it was copied: not moved');
+const rootReal = win ? fs.realpathSync.native('.') : '';
 fs.mkdirSync(a.dest);
-walk('', a.dest, true);
+walk('', a.dest, true, rootReal);
+fs.chmodSync(a.dest, Number(root.mode & 0o7777n));
 fs.utimesSync(a.dest, ...times(root));
 `;
 
@@ -135,7 +160,8 @@ export function copyRunnerFolder(src: string, dest: string, opts: { skipTop?: It
     execFile(process.execPath, ['-e', COPY_CHILD, arg], { timeout: opts.timeoutMs ?? 15 * 60_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
-      reject(new Error(`copying ${src}: ${(err as { killed?: boolean }).killed ? `not done within ${Math.round((opts.timeoutMs ?? 15 * 60_000) / 1000)} s, ended` : why}`));
+      const e = err as { killed?: boolean; code?: unknown };
+      reject(new Error(`copying ${src}: ${e.killed && e.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? `not done within ${Math.round((opts.timeoutMs ?? 15 * 60_000) / 1000)} s, ended` : why}`));
     });
   });
 }

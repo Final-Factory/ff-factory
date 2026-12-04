@@ -401,7 +401,6 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     return k;
   };
   const ps = (script: string) => o.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
-  const cpOpts = { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false } as const;
   const copy = async (r: MoveRunner, to: string) => {
     checkFolder(r.root, o.platform);
     checkFolder(to, o.platform);
@@ -434,7 +433,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
         // another volume: copied whole beside the target, then renamed in
         const part = `${to}.part`;
         await fs.promises.rm(part, { recursive: true, force: true });
-        await fs.promises.cp(tmp, part, cpOpts);
+        await copyRunnerFolder(tmp, part);
         await renameRetry(part, to);
         await fs.promises.rm(tmp, { recursive: true, force: true });
       }
