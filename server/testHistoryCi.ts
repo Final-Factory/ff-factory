@@ -276,8 +276,13 @@ export class TestHistoryCi {
     let tests = 0;
     let labelled = 0;
     try {
-      const deduped = await h.dedupeCiFilesApart();
-      if (deduped) this.d.log?.(`test history: w8158: ${deduped.dropped} runs counted again from ${deduped.files} ffu record files dropped, with ${deduped.failures} failures (${deduped.inexact} whose passes stay in the day counts)`);
+      // w8165 review: a clean-up that throws is logged and tried at the next look; it never holds up the reading.
+      try {
+        const deduped = await h.dedupeCiFilesApart();
+        if (deduped) this.d.log?.(`test history: w8158: ${deduped.dropped} runs counted again from ${deduped.files} ffu record files dropped, with ${deduped.failures} failures (${deduped.inexact} whose passes stay in the day counts)`);
+      } catch (e) {
+        this.d.log?.(`test history: w8158: the ffu record file clean-up failed, tried again next look: ${(e as Error).message}`);
+      }
       const cutoff = new Date(now - s.backfillDays * 86_400_000).toISOString();
       let budget = DOWNLOADS_PER_LOOK;
       // w7904: ffu's artifacts have downloads of their own, so the game's never wait on them.
