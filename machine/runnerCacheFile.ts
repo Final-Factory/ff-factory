@@ -18,7 +18,8 @@ import path from 'node:path';
  * w8107 (w7864 review 12): the daemon remembers, in memory, the files it wrote or found as they should be at the last look. A
  * remembered file that no runner wants at this look is removed: its runner left the list, stopped serving ffu, is no configured
  * runner any more, or names another work folder. A file an earlier daemon process wrote, and one that was never this daemon's (a
- * runner elsewhere, a stale file it never wrote), is not found this way and stays. Nothing is removed when the lister throws; a
+ * runner elsewhere, a stale file it never wrote), is not found this way and stays, unless its runner is listed at this daemon's
+ * first look and the file is as it should be: then it is remembered like one this daemon wrote. Nothing is removed when the lister throws; a
  * lister that answers an empty list for a folder it cannot read (macOS, Linux) has the files removed, and they are written again at
  * the next look that lists the runners. On win32 a path is compared without case (the runner list may spell a folder either way).
  */

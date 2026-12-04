@@ -2131,3 +2131,31 @@ test('real sccache: a cache server that accepts and never answers: the breaker s
   assert.equal(stats().cache_location, 'Multi-level (2 levels)');
   assert.ok(!fs.existsSync(path.join(tmp, REMOTE_TRIPPED_FILE)));
 });
+
+test('RunnerCacheFiles (w8107): a new daemon remembers a file it finds as it should be, so its runner leaving later removes it; one whose runner left before the first look stays', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const b = w.mk(path.join(w.root, 'ffu-runners', 'b'));
+  const file = (r: string) => path.join(r, '_work', RUNNER_CACHE_FILE);
+  w.set([a, b]);
+  await w.files.tick(); // the earlier daemon process writes both
+  const before = [fs.statSync(file(a)).mtimeMs, fs.statSync(file(b)).mtimeMs];
+  let list = [a];
+  const logs: string[] = [];
+  const fresh = new RunnerCacheFiles({
+    platform: process.platform,
+    root: w.root,
+    runners: () => list.map((r) => ({ root: r })),
+    env: () => [['FF_SCCACHE', '/s/sccache'], ['FF_COMPILE_CACHE_DIR', '/c']],
+    log: (l) => void logs.push(l),
+  });
+  await fresh.tick(); // a is listed and its file is already right: nothing written, but remembered
+  assert.equal(fs.statSync(file(a)).mtimeMs, before[0], 'not rewritten');
+  assert.ok(!logs.some((l) => /wrote/.test(l)));
+  assert.ok(fs.existsSync(file(b)), 'b left before this daemon\'s first look: its file is not known and stays');
+  list = [];
+  await fresh.tick();
+  assert.ok(!fs.existsSync(file(a)), 'a leaves the list: the remembered file is removed');
+  assert.ok(fs.existsSync(file(b)));
+  assert.equal(logs.filter((l) => l.includes(file(a)) && /removed/.test(l)).length, 1);
+});

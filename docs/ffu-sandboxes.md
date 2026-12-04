@@ -725,8 +725,10 @@ reachable. Workers off that LAN build as they did before.
   same-machine trust level. A pull request job's code (its `build.rs`, proc-macros and tests) runs on the runner as the same
   OS user, unfenced, so it can write files into `cache/sccache` directly, whatever sccache's own mode is, and a slot then
   reads an entry such a job planted as a hit; so can a fenced worker on any OS while `sharedLock` is not in effect `on`
-  (on Windows the folder is Low again then). The rule that only merged main writes holds for the LAN cache server (it takes only a push to main's uploads, the
-  ci-actions `rust-cache` action), not for the local folder against same-user code on the machine.
+  (on Windows the folder is Low again then). The LAN cache server takes only a push-to-main job's uploads (the ci-actions
+  `rust-cache` action), but what such a job uploads is only as trustworthy as the machine's user: a same-user process,
+  a pull request job's code included, can plant entries in that job's own folder while it runs (the loopback limit and
+  the program limit below). So "only merged main writes" holds for which jobs write, not against same-user code on the machine.
 - **The setting** is daemon.json `compileCache` (machine.json's `daemon` section, [machine-config.md](machine-config.md)):
   `{ "url": "http://<lan address>:<port>", "gb": 10, "off": false, "cargoEnv": { "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
   "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-Wl,--compress-debug-sections=zlib" } }` (`cargoEnv` here is
@@ -770,9 +772,11 @@ reachable. Workers off that LAN build as they did before.
   found as they should be at the last look, and at each look removes a remembered one that no runner wants now: its runner
   left the runner list, stops serving ffu, has no `.runner` any more, or names another work folder (one line each in the
   daemon's log; a removal that fails is said once and tried again at the next look). A look whose runner lister fails
-  (throws) removes nothing; but the macOS and Linux listers answer an empty list when they cannot read their LaunchAgents or
-  units folder, and skip a runner they cannot read, so then its file is removed and written again at the next look that lists
-  it (its jobs meanwhile build without the cache). On Windows a path is compared without case. A file an earlier daemon process wrote, for a runner that left before this daemon's first look, is not
+  (throws) removes nothing; but the listers swallow their own failures: macOS and Linux answer an empty list when they cannot
+  read their LaunchAgents or units folder and skip a runner they cannot read, and Windows lists the running listeners and
+  `<root>/ffu-runners/*` (a folder it cannot read adds none, and a runner outside `ffu-runners` whose listener is down is not
+  listed). Then the runner's file is removed and written again at the next look that lists it (its jobs meanwhile build
+  without the cache). On Windows a path is compared without case. A file an earlier daemon process wrote, for a runner that left before this daemon's first look, is not
   remembered and stays; so does a file this daemon never wrote (a runner outside the root, above).
 - **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `take` starts the slot's sccache
   server itself, with the slot's environment, and prints the lines below only when the server on the slot's port is this
