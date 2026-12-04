@@ -218,7 +218,9 @@ try {
   check(version().startsWith(short(INSTALLED)), `the installed daemon's code is ${short(INSTALLED)}`, version());
   check(await waitFor('the daemon to offer updates over its link', async () => (await linkState()).canLink), 'the daemon offers updates over its link, and the portal sees it');
   const cfgFile = path.join(l.daemon, 'daemon.json');
-  fs.writeFileSync(cfgFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '')), updateOrigin: { url: P, branch: 'main' } }, null, 2));
+  // w8201: testUpdateQuietMs (a test install's only, worker.ts updateWaitFor): the update to C, whose daemon exits at its
+  // start, waits 1 min of quiet, a restart and 1 min more, not 5 + 5, before its job puts B back (7.5 min of each leg's 11).
+  fs.writeFileSync(cfgFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '')), updateOrigin: { url: P, branch: 'main' }, testUpdateQuietMs: 60_000 }, null, 2));
 
   // 2. An update to the portal's commit (B), over the link, while another updater (a hand-run installer, LothDesktop's
   // 2026-11-29 overlap) holds the daemon's update lock (w7121): the job waits for it, changing nothing, and the daemon stays up.
