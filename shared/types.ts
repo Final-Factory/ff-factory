@@ -4132,7 +4132,11 @@ export interface PermissionDecisionRequest {
 
 // ---------------------------------------------------------------- the token vault (docs/vault.md, w512)
 
-export type VaultKind = 'claude' | 'github' | 'env' | 'github-app';
+/**
+ * `gemini` (w8013): a Google Gemini credential, an AI Studio API key on a person's Google account, held for a later Gemini
+ * runtime. No run is given it yet (vault.ts `eligible`); server/geminiAccounts.ts checks it with one tiny call a day.
+ */
+export type VaultKind = 'claude' | 'github' | 'env' | 'github-app' | 'gemini';
 /**
  * The roles a machine run has (config claudeAccounts' names): sandbox workers, standing agents. `releases` (w5551) is no
  * run's: an entry granted to it reaches no agent and is read by the portal only for the daemon's own release jobs
@@ -4152,7 +4156,7 @@ export interface VaultEntryMeta {
   /** A portal user id: whose account or secret it is. */
   owner?: string;
   /**
-   * kind claude: the email of the Claude account the token belongs to, as recorded by whoever added it (w785). Not a secret and
+   * kind claude (or gemini, w8013: the Google account): the email of the account the token belongs to, as recorded by whoever added it (w785). Not a secret and
    * not read from the token: a `claude setup-token` token reveals no account, so it is only ever what a person typed. Shown on the
    * accounts list; absent when nobody recorded one.
    */
@@ -4197,6 +4201,37 @@ export type GithubAccess = 'read' | 'denied' | 'not-selected' | 'error';
  * its expiry, which reads it has per repository (write permissions cannot be read without writing), its last use and last
  * error. Never its value.
  */
+/**
+ * A vault Gemini credential's last check (w8013, server/geminiAccounts.ts): one tiny generateContent call on the probe model,
+ * which model answered, its tokens and service tier, and what Google says about quota. Google's API exposes no plan, remaining
+ * quota or reset time for an API key (measured 2026-12-04: no rate-limit headers on a 200); a 429's QuotaFailure names the
+ * limit that was hit, and that is all there is. Never its value.
+ */
+export interface GeminiAccountHealth {
+  name: string;
+  fingerprint: string;
+  last4: string;
+  owner?: string;
+  email?: string;
+  /** When it was last checked (ISO), and whether the call answered. */
+  checkedAt?: string;
+  ok?: boolean;
+  /** The model asked, and the model that answered (the response's modelVersion). */
+  model?: string;
+  answeredBy?: string;
+  /** usageMetadata.serviceTier (or the x-gemini-service-tier header), e.g. "standard". */
+  serviceTier?: string;
+  /** The probe's tokens: prompt, output, thinking. */
+  tokens?: { prompt: number; output: number; thoughts: number };
+  latencyMs?: number;
+  /** How many models the key lists, and whether the Gemini 4 models are among them. */
+  models?: number;
+  gemini4?: string[];
+  /** A refusal or a 429's quota names ("GenerateRequestsPerMinutePerProjectPerModel: 25"), never a value. */
+  error?: string;
+  quota?: string[];
+}
+
 export interface GithubTokenHealth {
   fingerprint: string;
   name: string;
@@ -4297,4 +4332,6 @@ export interface VaultView {
   githubPortal?: boolean;
   /** The GitHub Apps' health (w1519). */
   githubApps?: GithubAppHealth[];
+  /** The Gemini credentials' last checks (w8013). */
+  gemini?: GeminiAccountHealth[];
 }

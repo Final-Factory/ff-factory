@@ -1631,3 +1631,44 @@ the model (the tool result) and Claude Code's own transcript on the worker's mac
 What masking cannot reach: what the model already read (the value was in the tool result it was sent), and the second or so
 between Claude Code writing a line and the scrubber masking it. A run's `GH_TOKEN` is in its environment by design (`gh` and the git credential helper read it), so `env` in a
 worker's shell still shows it to the model; only keeping it out of the environment would change that.
+
+## 15. Gemini credentials (w8013)
+
+ben, 2026-12-04: "as a start to the migration from claude to gemini, can you add my google account to this portal so it can
+eventually be used like the anthropic accounts". A vault entry of kind **`gemini`** holds one AI Studio API key (`AIza…`, 39
+characters) made on a person's Google account, with that account's email beside it. It is stored, sealed and rotated like
+any other entry (sections 2 to 4), and added the same way: Settings → Vault → kind "Gemini API key (Google account)", or
+`fffctl vault add`. Only an owner adds one; a worker never sees or adds the value.
+
+**Why an API key, not a Google sign-in** (w8013's research, 2026-12-04):
+
+- Gemini CLI's "Login with Google" no longer serves free, Google AI Pro or Ultra (Google One) accounts since 2026-06-18; those
+  moved to Antigravity CLI (`agy`), whose sign-in is interactive per machine and has no exportable long-lived token
+  (sourced: https://geminicli.com/docs/resources/quota-and-pricing/). The same page names an API key as the route for
+  headless runs (`GEMINI_API_KEY`). A Google One subscription's quota therefore cannot be handed to a run the way a
+  `claude setup-token` token is.
+- Vertex AI needs a Google Cloud project, a billing account and a service-account key or ADC login: more to hold, no gain
+  for one account (guess, from the Vertex docs; not tried).
+- An AI Studio key bills its Google Cloud project per token. Gemini 4 Neon: $3 input, $15 output, $0.15 cached input per
+  million tokens, batch half (sourced: https://aistudio.google.com/docs/pricing). Neon has no free tier; the paid tiers open
+  at $100 and $1,000 of spend, and the published rate-limit page gives no per-minute figure for Neon (sourced:
+  https://aistudio.google.com/docs/rate-limits).
+
+**What the portal does with it today.** No run is given one: `eligible` in `server/vault.ts` is false for every `gemini`
+entry whatever its roles and machines say, so `forRun` and the Claude pool are unchanged. `server/geminiAccounts.ts` checks
+each enabled key at start, when the vault changes (a new or rotated key at once) and then once a day: it lists the models
+the key sees (`GET /v1beta/models`) and asks `gemini-4-neon` for one word at low thinking (about 70 tokens, under a tenth of
+a cent, measured 2026-12-04: 41 prompt, 2 output, 28 thinking tokens). The key goes in the `x-goog-api-key` header, never a
+URL. The vault page shows the result under the entry, and system_status gives one line per key: the model that answered
+(`modelVersion`), its service tier, the tokens, the Gemini 4 models visible, or a `WARNING:` with Google's error and, after a
+429, the quota ids Google names.
+
+**What Google does not expose** (measured 2026-12-04 on a 200 from gemini-4-neon): no plan, remaining quota, usage or reset
+time for a key; a 200 carries no rate-limit headers. The limits are those of the key's project tier, on the AI Studio
+project page, so the status line says that rather than a number.
+
+**Next step toward running agents on it** (not built): a launch backend that runs one role's agent through Gemini CLI or
+`agy` headless with the key as `GEMINI_API_KEY`. It touches `eligible`/`forRun` (hand a `gemini` entry to that backend's
+runs only), `server/launch.ts` and `machine/agentHost.ts` (start a different CLI), `server/sessions.ts` and the transcript
+store (another event format), the MCP servers (stdio for that CLI), `server/guard.ts`'s hooks, and `server/spend.ts`
+(Gemini prices). w7970 holds the wider map.

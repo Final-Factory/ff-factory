@@ -297,19 +297,21 @@ export class McpScopes {
 }
 
 /**
- * The uvx runs that fill a uv cache with the server's package, when the server is `uvx --offline --from <pkg> <tool>`
+ * The uvx runs that fill a uv cache with the server's package, when the server is `uvx [--offline] --from <pkg> <tool>`
  * (what MCP for Unity registers): first a check that needs no network (the package already there), then the same run
  * online. Agents run the server against the worker install's own uv cache (UV_CACHE_DIR, w5281), which nothing else
  * fills, and `--offline` cannot fill it, so every sandbox agent had no Unity MCP bridge on LothDesktop (w5377). Since w5565
- * Medium agents have their own cache (sharedCaches.ts mediumUvCacheDir), filled the same way.
- * Undefined for any other server.
+ * Medium agents have their own cache (sharedCaches.ts mediumUvCacheDir), filled the same way. w8006: a server without
+ * `--offline` (m3's ~/.claude.json entry) is warmed the same way too: its agents otherwise download the package at their
+ * first start, and depend on the network for it (1.64 s cold, 0.04 s warm, 145 MB, measured on m3 with uv 0.13.10).
+ * Undefined for any other server (warmUvCache logs that it skipped it).
  */
 export function uvWarmRuns(server: StdioServer): { offline: string[]; online: string[] } | undefined {
   const name = path.win32.basename(server.command).toLowerCase();
   if (name !== 'uvx' && name !== 'uvx.exe') return undefined;
   const a = server.args;
   const from = a.indexOf('--from');
-  if (!a.includes('--offline') || from < 0 || !a[from + 1]) return undefined;
+  if (from < 0 || !a[from + 1] || a[from + 1].startsWith('-')) return undefined;
   const online = ['--from', a[from + 1], 'python', '-c', 'pass'];
   return { offline: ['--offline', ...online], online };
 }

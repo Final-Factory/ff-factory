@@ -7,7 +7,7 @@ import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, to
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
-import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/rustPin.ts';
 import { pinnedRust } from './sharedCaches.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
@@ -181,6 +181,7 @@ test("w7004: every pin is the version the repo places: node, python, git, and th
     assert.equal(pins.claude, sdk.claudeCodeVersion, os);
     assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
     assert.equal(pins.gh, PINNED_GH.version, os);
+    assert.equal(pins.agy, PINNED_AGY.version, os);
     assert.equal(pins.uv, PINNED_UV.version, os);
     assert.equal(pins.rustc, PINNED_RUST.toolchain, os);
     assert.equal(pins.cargo, PINNED_RUST.toolchain, os);
