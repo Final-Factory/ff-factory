@@ -842,11 +842,11 @@ reachable. Workers off that LAN build as they did before.
   values are stripped of the base dirs), so a slot hits CI's entries only when its CARGO_* equal CI's. ffu's `ci.yml` sets
   `CARGO_PROFILE_DEV_DEBUG=line-tables-only` for every job, and
   `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--compress-debug-sections=zlib"` per job: on `check` (the
-  ffu-gpu runners), `culprit`, and since ffu #1735 (w8285) on `test` (Windows, the only main job on BEAST and LothLaptop) and
-  on the pull-request gate on Windows. The flag only acts on a Linux x86_64 target, but sccache hashes the variable wherever
+  ffu-gpu runners), on culprit.yml's job, and since ffu #1735 (w8285) on `test` (Windows: BEAST and LothLaptop, which also take
+  `check`'s Windows leg) and on the pull-request gate on Windows. The flag only acts on a Linux x86_64 target, but sccache hashes the variable wherever
   it is set: before #1735 a Low slot on BEAST got 0 hits of 502 from the entries `test` had just written there, and 2 of 13
-  with the variable unset (w8219, measured). `check-oracle` and the gate on Linux still lack it (FFBox's warm workspaces are
-  built without it), so a Linux slot misses their entries. `ci.yml` has no `CARGO_TERM_COLOR` since ffu #1639; ffu's other
+  with the variable unset (w8219, measured). `check-oracle`, `check-release` and the gate on Linux still lack it (FFBox's warm
+  workspaces are built without it), so a Linux slot misses their entries. `ci.yml` has no `CARGO_TERM_COLOR` since ffu #1639; ffu's other
   workflows (mainhash, fuzz, rebuild-caches and more) still set it, and sccache **does** hash it, so a slot (which does not
   export it: a worker's terminal is its own) misses what those write. `take` exports `cargoEnv` after the cache lines, **only when the cache is on**, and the default is
   exactly the two above on every platform: `ciCargoEnv()` in `machine/compileCache.ts` (`COMPILE_CACHE_CI_CARGO_ENV`).
