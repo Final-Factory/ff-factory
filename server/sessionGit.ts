@@ -100,7 +100,7 @@ export function makeSessionGit(root: string, gitDir: string, session: string, f:
   const dir = sessionGitDir(root, session);
   const part = `${dir}${PART}`;
   try {
-    for (const p of [path.join(root, 'tools'), sessionGitParent(root), dir, part]) if (isLinkPath(p)) throw new Error(`${p} is a link or junction`);
+    for (const p of [path.join(root, 'tools'), sessionGitParent(root), dir, part]) if (isLinkPath(p) || viaLink(root, p)) throw new Error(`${p} is a link or junction`);
     if (f.exists(path.join(dir, DONE))) {
       // Made already. Made from an older shared Git (an update swapped <root>\tools\git: its junctions name the new Git and
       // its links the old programs), it is never rebuilt under a session that may be running it: the session keeps the
@@ -170,11 +170,28 @@ function isLinkPath(p: string): boolean {
   }
   let e: fs.Dirent | undefined;
   try {
-    e = fs.readdirSync(path.dirname(p), { withFileTypes: true }).find((d) => d.name === path.basename(p));
+    // Windows and macOS names are case-insensitive: `Tools` is `tools` (w8269 third review)
+    const want = path.basename(p);
+    const same = process.platform === 'linux' ? (n: string) => n === want : (n: string) => n.toLowerCase() === want.toLowerCase();
+    e = fs.readdirSync(path.dirname(p), { withFileTypes: true }).find((d) => same(d.name));
   } catch {
     /* lstat and readlink still say */
   }
   return isLink(p, e, st);
+}
+
+/**
+ * Whether `p` (below `root`) is reached through a link or junction anywhere under the root: its real path is not the root's
+ * real path joined with the rest, compared without case (w8269 third review: a check by name alone missed `Tools`).
+ */
+function viaLink(root: string, p: string): boolean {
+  try {
+    const real = fs.realpathSync.native(p);
+    const want = path.join(fs.realpathSync.native(root), path.relative(root, p));
+    return real.toLowerCase() !== want.toLowerCase();
+  } catch {
+    return false; // not there (yet): the folders above it were checked
+  }
 }
 function isLink(p: string, e: fs.Dirent | undefined, st: fs.Stats): boolean {
   if (e?.isSymbolicLink() || st.isSymbolicLink()) return true;
@@ -238,7 +255,7 @@ export function removeSessionGit(dir: string): string[] {
  */
 export function sweepSessionGits(root: string, closed: (session: string) => boolean, say: (line: string) => void): void {
   const parent = sessionGitParent(root);
-  if (isLinkPath(path.join(root, 'tools')) || isLinkPath(parent)) return;
+  if ([path.join(root, 'tools'), parent].some((p) => isLinkPath(p) || viaLink(root, p))) return;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(parent, { withFileTypes: true });
@@ -253,7 +270,7 @@ export function sweepSessionGits(root: string, closed: (session: string) => bool
     let real = false;
     try {
       // a half-made <session>.part has no marker yet: a real folder is enough there
-      real = !isLink(d, e, fs.lstatSync(d)) && fs.lstatSync(d).isDirectory() && (n !== id || (!isLinkPath(path.join(d, DONE)) && fs.lstatSync(path.join(d, DONE)).isFile()));
+      real = !isLink(d, e, fs.lstatSync(d)) && !viaLink(root, d) && fs.lstatSync(d).isDirectory() && (n !== id || (!isLinkPath(path.join(d, DONE)) && fs.lstatSync(path.join(d, DONE)).isFile()));
     } catch {
       real = false;
     }

@@ -117,6 +117,38 @@ test('w8269 review: the sweep never follows a link planted for a session Git or 
   }
 });
 
+/** Third review: on a case-insensitive file system `Tools` or `Git-Session` is the same folder, and a link there is caught too. */
+test('w8269 review: a link at Tools or Git-Session in another case is never followed by the sweep or the make', { skip: process.platform === 'linux' ? 'Linux names are case-sensitive' : false }, () => {
+  for (const at of ['Tools', 'Git-Session']) {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8269-'));
+    try {
+      const root = path.join(base, 'root');
+      const git = fakeGit(base);
+      const victim = path.join(base, 'victim');
+      // the victim looks like a git-session folder (or tools holding one) with a made session and a half-made one
+      const sessions = at === 'Tools' ? path.join(victim, 'git-session') : victim;
+      for (const s of ['s1', 'x.part']) fs.mkdirSync(path.join(sessions, s), { recursive: true });
+      fs.writeFileSync(path.join(sessions, 's1', '.ff-session-git.json'), '{}');
+      fs.writeFileSync(path.join(sessions, 's1', 'keep.txt'), 'keep');
+      fs.writeFileSync(path.join(sessions, 'x.part', 'keep.txt'), 'keep');
+      const linkAt = at === 'Tools' ? path.join(root, 'Tools') : path.join(root, 'tools', 'Git-Session');
+      fs.mkdirSync(path.dirname(linkAt), { recursive: true });
+      fs.symlinkSync(victim, linkAt, 'junction');
+      sweepSessionGits(root, () => true, () => {});
+      for (const s of ['s1', 'x.part']) assert.ok(fs.existsSync(path.join(sessions, s, 'keep.txt')), `${at}: ${s} kept`);
+      assert.match(makeSessionGit(root, git, 's2').error ?? '', /link or junction/, at);
+      assert.ok(!fs.existsSync(path.join(sessions, 's2.part')) && !fs.existsSync(path.join(sessions, 's2')), `${at}: nothing made through it`);
+      try {
+        fs.rmdirSync(linkAt);
+      } catch {
+        fs.unlinkSync(linkAt);
+      }
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  }
+});
+
 test('w8269 review: a session Git made from an older shared Git is not rebuilt under its session; a new session gets the new Git', () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8269-'));
   try {
