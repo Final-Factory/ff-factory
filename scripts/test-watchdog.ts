@@ -61,7 +61,12 @@ export function runsFile(cmd: string, f: InflightTest): boolean {
  * counted on one line, after the files that run.
  */
 export function inflightLines(tests: InflightTest[], now: number, live?: (f: InflightTest) => boolean): string[] {
-  if (!tests.length) return ['no test is running (the runner itself, or a test file that never started, holds the run)'];
+  if (!tests.length)
+    return [
+      live
+        ? `no test is running and every test file has ended: node's runner itself is past its last file. ${RUNNER_TAIL}`
+        : 'no test is running (the runner itself, or a test file that never started, holds the run)',
+    ];
   const age = (t: InflightTest) => `running for ${Math.round((now - t.since) / 1000)} s`;
   const files = tests.filter(isFileEntry).sort((a, b) => a.since - b.since);
   const fileOf = (t: InflightTest) => files.find((f) => f.file === t.file);
@@ -74,7 +79,7 @@ export function inflightLines(tests: InflightTest[], now: number, live?: (f: Inf
     out.push(`${f.name}: ${age(f)}${note}${mine.length ? '' : '; its tests are done and its process has not exited (an open handle: a socket, a timer, a child process)'}`);
     for (const t of mine) out.push(`  ${'  '.repeat(t.nesting)}${t.name}: ${age(t)}`);
   }
-  if (live && !out.length) out.push('no test file has a process left (the runner itself holds the run)');
+  if (live && !out.length) out.push(`no test file has a process left: node's runner itself is past its last file. ${RUNNER_TAIL}`);
   if (ended.length) {
     const held = inside.filter((t) => ended.includes(fileOf(t)!)).length;
     out.push(
@@ -84,6 +89,14 @@ export function inflightLines(tests: InflightTest[], now: number, live?: (f: Inf
   for (const t of inside.filter((t) => !fileOf(t))) out.push(`${t.name}${t.file ? ` (${t.file})` : ''}: ${age(t)}`);
   return out;
 }
+
+/**
+ * What node's runner does after its last test file (w8173). Four CI runs (2026-12-02 to 12-04) stopped this way 5-6 s
+ * after their last test line, with no test process left; the run was slow, not hung: with --experimental-test-coverage the
+ * runner merges every file's coverage after the last file ends, 20 s alone on 4 CPUs (measured), against 4 s without.
+ */
+export const RUNNER_TAIL =
+  'It merges every file\'s coverage and prints the results it held back, then exits: a run cut off here was still finishing (too slow for its deadline), not hung (w8173).';
 
 /**
  * How long the process list may take at the deadline (w7716). Windows lists through WMI, which on a loaded runner once did

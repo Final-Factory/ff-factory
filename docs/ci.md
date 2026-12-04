@@ -145,6 +145,13 @@ Known causes, so a future failure can be named at once:
   323 s, then 227 s and 319 s (measured): node deals the
   files out in turn, not by time. The other route, `--test-concurrency=4` on one runner, saved 60-100 s (measured in
   w5619's experiment; 8 failed): not enough for 150 s of headroom. If a shard nears 400 s, go to three.
+  It went to three in w8173: by 2026-12-04 (776 files) the two shards took 7-9.8 min each on 60 jobs (measured), and 8
+  jobs from 12-02 to 12-04 hit the watchdog on either shard. Four of them read "no test file has a process left": the
+  run was not hung but at its end, 5-6 s after its last test line, where node's runner merges every file's coverage
+  (20 s alone on 4 CPUs, against 4 s without coverage, measured locally) before it prints and exits; the job's runner had
+  been about 20% slower than a passing one all the way through. The in-flight list then named 380 files "running": node
+  24 sends a file's own entry no `test:pass`, only `test:complete`, which the reporter now reads too. If a shard nears
+  400 s again, add a fourth.
   A file that alone takes most of a shard is split by topic, since node shards whole files (w5826): orchestrators.test.ts
   (481.7 s on Windows) became nine `server/orchestrators*.test.ts` of 44-110 s and machineSandboxes.test.ts (199.2 s) three
   of 75-91 s (measured, Windows run 45700790046). The helpers go to an exported `*TestKit.ts`, which, as a non-test file,

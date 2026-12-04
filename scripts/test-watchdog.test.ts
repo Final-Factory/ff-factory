@@ -25,6 +25,29 @@ test('in-flight reporter: a test is listed from its dequeue until it passes or f
   assert.equal(running.size, 0);
 });
 
+test("w8173 in-flight reporter: a test file's own entry ends at its test:complete, since node 24 sends it no test:pass", () => {
+  const running = new Map<string, InflightTest>();
+  const file = { file: '/r/server/a.test.ts', line: 1, column: 1, name: 'server/a.test.ts', nesting: 0 };
+  track(running, 'test:dequeue', file, 1000);
+  assert.equal(track(running, 'test:complete', file, 2000), true);
+  assert.equal(running.size, 0, 'listed as running to the end of the run before w8173');
+});
+
+test('w8173 in-flight reporter, a real run: a file that has ended is not listed as running', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8173-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.test.mjs'), "import { test } from 'node:test';\ntest('a', () => {});\n");
+    const inflight = path.join(dir, 'inflight.json');
+    const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: '', FF_TEST_INFLIGHT: inflight, GITHUB_ACTIONS: '' };
+    delete env.NODE_TEST_CONTEXT;
+    const r = spawnSync(process.execPath, ['--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', 'a.test.mjs'], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(inflight, 'utf8')), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('in-flight reporter (w7063): a failed test is an ::error annotation with its file, line and first error line', () => {
   const cwd = path.resolve('/r');
   const at = { file: path.join(cwd, 'server', 'a.test.ts'), line: 12, column: 1, nesting: 1 };
@@ -77,6 +100,7 @@ test('watchdog: the tests still running, by file; a file with none left is a pro
   assert.deepEqual(lines.slice(0, 2), ['/r/a.test.ts: running for 90 s', '  hangs: running for 60 s']);
   assert.match(lines[2], /^\/r\/b\.test\.ts: running for 80 s; its tests are done and its process has not exited/);
   assert.match(inflightLines([], now)[0], /no test is running/);
+  assert.match(inflightLines([], now, () => false)[0], /every test file has ended: node's runner itself is past its last file\. It merges every file's coverage/, 'w8173');
 });
 
 test('watchdog (w7031): a file named by its relative path is a file, and one whose process has ended is counted, not listed as running', () => {
