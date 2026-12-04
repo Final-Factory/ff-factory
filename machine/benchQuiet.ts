@@ -17,36 +17,85 @@
 // - the agent host, claude, node, the daemon, Unity, shells, python or git, whose names are not build tools;
 // - ffu-mcp and ffu-slot, an agent's own tool bridge and slot tool.
 //
-// Stage 1 (this file, daemon.json benchQuiet "warn", the default) only logs what it would suspend, once per change of the
-// set, so a person sees on the busy machines what enforcing would hold (lothsahn's lockout rule: warn-only first, enforce
-// in a separate change after their go).
+// Stage 1 (#1862, daemon.json benchQuiet "warn") only logged what it would suspend, once per change of the set. Stage 2
+// (lothsahn's go on 2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if
+// the…", the default now, "enforce") suspends them (SIGSTOP; NtSuspendProcess on Windows, as benchRunners.ts does to runner
+// listeners) and resumes them when the turn ends, or once one has been paused PAUSE_CAP_MS even while the turn goes on; a
+// process resumed by the cap is not paused again in that turn. What it paused is kept in
+// <root>/daemon/bench.queue/quiet.json, so a daemon restarted mid-turn still resumes it.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { descendsFrom } from './benchTurn.ts';
 import { runnerCensus } from './benchRunners.ts';
 import type { ProcEnv } from './leftovers.ts';
 import type { Proc } from './unity.ts';
 
-export type BenchQuietMode = 'off' | 'warn';
+export type BenchQuietMode = 'off' | 'warn' | 'enforce';
+
+/** lothsahn (w7737): a process paused this long is resumed even while the turn goes on. */
+export const PAUSE_CAP_MS = 15 * 60_000;
 
 /** The build tools an exclusive turn holds back, by image name (no extension, lower case). */
-export const BUILD_TOOL_RE = /^(cargo|cargo-clippy|cargo-fmt|rustc|clippy-driver|rustdoc|rustfmt|link|lld|ld|ld\.lld|ld64\.lld|rust-lld|lld-link|cc|build-script-[\w-]+|ffu[\w-]*)$/;
+export const BUILD_TOOL_RE = /^(cargo|cargo-clippy|cargo-fmt|rustc|clippy-driver|rustdoc|rustfmt|link|lld|ld|ld\.lld|ld64\.lld|rust-lld|lld-link|cc|cargo-nextest|build-script-[\w-]+|ffu[\w-]*)$/;
 /** ffu* binaries that are an agent's own tooling, not a build or a run. */
 export const NEVER_IMAGES = new Set(['ffu-mcp', 'ffu-slot']);
 
-/** The program a process runs, lower case and without .exe: Windows' image name, else the first word of its command line. */
-export function imageOf(p: Pick<Proc, 'cmd' | 'name'>): string {
-  let first = p.name;
-  if (!first) {
-    const cmd = p.cmd.trim();
-    first = cmd.startsWith('"') ? cmd.slice(1, cmd.indexOf('"', 1) > 0 ? cmd.indexOf('"', 1) : undefined) : cmd.split(/\s+/)[0] ?? '';
+/**
+ * The path of the program a process runs, as its command line gives it. w7749 F3: macOS and Linux command lines (ps) leave a
+ * path with spaces unquoted, so an absolute first word that is no file is joined with the next words until the joined path
+ * is one (`exists`, the disk by default); a first word that is a file (/bin/bash) is never extended.
+ */
+export function programOf(cmd: string, exists: (p: string) => boolean = fileExists): string {
+  const c = cmd.trim();
+  if (c.startsWith('"')) {
+    const end = c.indexOf('"', 1);
+    return c.slice(1, end > 0 ? end : undefined);
   }
+  const words = c.split(/\s+/);
+  const first = words[0] ?? '';
+  if (!first.startsWith('/') || words.length < 2 || exists(first)) return first;
+  for (let i = 2; i <= words.length && i <= 12; i++) {
+    if (words[i - 1].startsWith('-')) break;
+    const joined = words.slice(0, i).join(' ');
+    if (exists(joined)) return joined;
+  }
+  return first;
+}
+
+/** Cached: every absolute command line is looked at each tick, and a program's path stays a file or not. */
+const existsCache = new Map<string, boolean>();
+function fileExists(p: string): boolean {
+  let v = existsCache.get(p);
+  if (v === undefined) {
+    try {
+      v = fs.statSync(p).isFile();
+    } catch {
+      v = false;
+    }
+    if (existsCache.size > 5000) existsCache.clear();
+    existsCache.set(p, v);
+  }
+  return v;
+}
+
+/** The program a process runs, lower case and without .exe: Windows' image name, else the last part of programOf. */
+export function imageOf(p: Pick<Proc, 'cmd' | 'name'>, exists?: (p: string) => boolean): string {
+  const first = p.name || programOf(p.cmd, exists);
   return path.basename(first.replace(/\\/g, '/')).toLowerCase().replace(/\.exe$/, '');
 }
 
-export const isBuildTool = (p: Pick<Proc, 'cmd' | 'name'>) => {
-  const img = imageOf(p);
-  return BUILD_TOOL_RE.test(img) && !NEVER_IMAGES.has(img);
+/**
+ * w7749 F2: a test binary cargo built (target/<profile>/deps/<crate>-<hash>, an integration test such as
+ * failover-61b5f9b5559a661a, which no name rule catches), and cargo-nextest (in BUILD_TOOL_RE).
+ */
+export const TARGET_DEPS_RE = /(^|[\\/])target[\\/](?:[^\\/]+[\\/])*deps[\\/][^\\/]+-[0-9a-f]{16}(\.exe)?$/i;
+
+export const isBuildTool = (p: Pick<Proc, 'cmd' | 'name'>, exists?: (p: string) => boolean) => {
+  const prog = programOf(p.cmd, exists);
+  const img = path.basename((p.name || prog).replace(/\\/g, '/')).toLowerCase().replace(/\.exe$/, '');
+  if (NEVER_IMAGES.has(img)) return false;
+  return BUILD_TOOL_RE.test(img) || TARGET_DEPS_RE.test(prog);
 };
 
 export interface QuietHolder {
@@ -82,6 +131,44 @@ export function quietPicks(procs: Proc[], envs: Map<number, ProcEnv>, h: QuietHo
   return out.sort((a, b) => a.pid - b.pid);
 }
 
+/** One process the turn paused: pid and command line (a reused pid with another command line is not it), and when. */
+export interface QuietPaused {
+  pid: number;
+  cmd: string;
+  image: string;
+  session: string;
+  at: number;
+}
+
+/** <root>/daemon/bench.queue/quiet.json: what the turn paused, so a restarted daemon resumes it. */
+export interface QuietState {
+  ticket: string;
+  paused: QuietPaused[];
+}
+
+export const quietFile = (root: string) => path.join(root, 'daemon', 'bench.queue', 'quiet.json');
+
+export function readQuietFile(root: string): QuietState | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(quietFile(root), 'utf8')) as QuietState;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Written whole (rename); errors are logged, never thrown. */
+export function writeQuietFile(root: string, s: QuietState, log: (t: string) => void = () => undefined) {
+  const file = quietFile(root);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(s));
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    log(`bench quiet: could not write ${file}: ${(e as Error).message}`);
+  }
+}
+
 export interface BenchQuietDeps {
   mode: BenchQuietMode;
   /** The granted exclusive timing ticket here, if any (daemon.timedHolderHere: a person's play hold is no timing). */
@@ -90,7 +177,17 @@ export interface BenchQuietDeps {
   /** FF_SESSION_ID and the other FF variables of these pids, with the CI flag (leftovers.ts readEnvs). */
   envOf(pids: number[]): Promise<Map<number, ProcEnv>>;
   log(line: string): void;
+  /** enforce: suspend (resume false) or resume a process; answers why it could not, nothing when done. */
+  suspend?(pid: number, resume: boolean): string | void | Promise<string | void>;
+  /** enforce: quiet.json, read once at the start and written on every change. */
+  read?(): QuietState | undefined;
+  write?(s: QuietState): void;
+  now?(): number;
 }
+
+const keyOf = (p: { pid: number; cmd: string }) => `${p.pid} ${p.cmd}`;
+const listOf = (ps: { pid: number; image: string; session: string }[]) =>
+  ps.map((p) => `${p.image} ${p.pid} (session ${p.session.slice(0, 8)})`).join(', ');
 
 export class BenchQuiet {
   private said = '';
@@ -98,29 +195,84 @@ export class BenchQuiet {
   /** w7749 F1: environments read this ticket, by pid and command line (a process's environment does not change). */
   private envs = new Map<string, ProcEnv | null>();
   private envTicket = '';
+  /** enforce: what this turn paused (by key) and the ticket it paused them for. */
+  private paused = new Map<string, QuietPaused>();
+  private pausedTicket = '';
+  /** enforce: processes the cap resumed this ticket; never paused again in it. */
+  private capped = new Set<string>();
+  private loaded = false;
   private readonly d: BenchQuietDeps;
   constructor(d: BenchQuietDeps) {
     this.d = d;
   }
 
+  private now() {
+    return this.d.now ? this.d.now() : Date.now();
+  }
+
+  /** What is paused now (the dashboard and tests). */
+  pausedNow(): QuietPaused[] {
+    return [...this.paused.values()];
+  }
+
+  private save() {
+    this.d.write?.({ ticket: this.pausedTicket, paused: [...this.paused.values()] });
+  }
+
+  /** Resume these paused processes that still run (procs: the live listing; a gone or reused pid is only forgotten). */
+  private async resume(keys: string[], procs: Proc[] | undefined, why: string): Promise<void> {
+    const live = procs ? new Set(procs.map(keyOf)) : undefined;
+    const done: QuietPaused[] = [];
+    for (const k of keys) {
+      const p = this.paused.get(k);
+      if (!p) continue;
+      if (!live || live.has(k)) {
+        const err = await this.d.suspend?.(p.pid, true);
+        if (err) {
+          this.d.log(`bench quiet: ${this.pausedTicket}: could not resume ${p.image} ${p.pid}: ${err}`);
+          continue;
+        }
+        done.push(p);
+      }
+      this.paused.delete(k);
+    }
+    if (done.length) this.d.log(`bench quiet: ${this.pausedTicket}: resumed ${done.length} process(es) (${why}, w7737): ${listOf(done)}`);
+    if (keys.length) this.save();
+  }
+
   async tick(): Promise<void> {
     if (this.d.mode === 'off' || this.busy) return;
-    const h = this.d.holder();
-    if (!h) {
-      this.said = '';
-      this.envs.clear();
-      this.envTicket = '';
-      return;
-    }
+    const enforce = this.d.mode === 'enforce' && !!this.d.suspend;
     this.busy = true;
     try {
+      if (enforce && !this.loaded) {
+        this.loaded = true;
+        const st = this.d.read?.();
+        if (st?.paused?.length) {
+          this.pausedTicket = st.ticket;
+          for (const p of st.paused) this.paused.set(keyOf(p), p);
+          this.d.log(`bench quiet: ${st.ticket}: ${st.paused.length} process(es) paused before the daemon started: kept to the turn's end or the cap`);
+        }
+      }
+      const h = this.d.holder();
+      if (!h || (this.paused.size && this.pausedTicket !== h.ticket)) {
+        if (this.paused.size) await this.resume([...this.paused.keys()], await this.d.procs(), h ? 'another ticket holds the machine' : 'the turn ended');
+        this.capped.clear();
+        if (!h) {
+          this.said = '';
+          this.envs.clear();
+          this.envTicket = '';
+          return;
+        }
+      }
       const procs = await this.d.procs();
       if (this.envTicket !== h.ticket) {
         this.envTicket = h.ticket;
         this.envs.clear();
+        this.capped.clear();
       }
+      this.pausedTicket = h.ticket;
       const cands = quietCandidates(procs, h);
-      const keyOf = (p: Proc) => `${p.pid} ${p.cmd}`;
       const unread = cands.filter((p) => !this.envs.has(keyOf(p)));
       if (unread.length) {
         const got = await this.d.envOf(unread.map((p) => p.pid));
@@ -134,20 +286,58 @@ export class BenchQuiet {
         if (e) envs.set(p.pid, e);
       }
       const picks = cands.length ? quietPicks(procs, envs, h) : [];
-      const key = `${h.ticket}:${picks.map((p) => p.pid).join(',')}`;
-      if (key === this.said) return;
-      const first = !this.said.startsWith(`${h.ticket}:`);
-      this.said = key;
-      if (!picks.length) {
-        if (!first) this.d.log(`bench quiet: ${h.ticket}: no other session's build tool runs now (warn-only, w7737)`);
+      if (!enforce) {
+        this.warn(h, picks);
         return;
       }
-      const list = picks.map((p) => `${p.image} ${p.pid} (session ${p.session.slice(0, 8)})`).join(', ');
-      this.d.log(`bench quiet: ${h.ticket}: would suspend ${picks.length} build tool process(es) of other sessions (warn-only, w7737): ${list}`);
+      // the cap: one paused PAUSE_CAP_MS runs again, and stays running this turn; a process that ended is forgotten
+      const all = new Set(procs.map(keyOf));
+      const t = this.now();
+      const over = [...this.paused.entries()].filter(([k, p]) => all.has(k) && t - p.at >= PAUSE_CAP_MS).map(([k]) => k);
+      for (const k of over) this.capped.add(k);
+      if (over.length) await this.resume(over, procs, `paused ${PAUSE_CAP_MS / 60_000} min, the cap`);
+      const gone = [...this.paused.keys()].filter((k) => !all.has(k));
+      if (gone.length) {
+        for (const k of gone) this.paused.delete(k);
+        this.save();
+      }
+      const cmdOf = new Map(procs.map((p) => [p.pid, p.cmd]));
+      const fresh = picks.filter((p) => {
+        const k = `${p.pid} ${cmdOf.get(p.pid)}`;
+        return !this.paused.has(k) && !this.capped.has(k);
+      });
+      const done: QuietPaused[] = [];
+      for (const p of fresh) {
+        const err = await this.d.suspend!(p.pid, false);
+        if (err) {
+          this.d.log(`bench quiet: ${h.ticket}: could not pause ${p.image} ${p.pid}: ${err}`);
+          continue;
+        }
+        const q = { pid: p.pid, cmd: cmdOf.get(p.pid) ?? '', image: p.image, session: p.session, at: t };
+        this.paused.set(keyOf(q), q);
+        done.push(q);
+      }
+      if (done.length) {
+        this.save();
+        this.d.log(`bench quiet: ${h.ticket}: paused ${done.length} build tool process(es) of other sessions to the turn's end or ${PAUSE_CAP_MS / 60_000} min (w7737): ${listOf(done)}`);
+      }
     } catch (e) {
-      this.d.log(`bench quiet: ${h.ticket}: reading the processes failed: ${(e as Error).message}`);
+      this.d.log(`bench quiet: ${this.d.holder()?.ticket ?? '-'}: ${(e as Error).message}`);
     } finally {
       this.busy = false;
     }
+  }
+
+  /** Stage 1's log: what it would suspend, once per change of the set. */
+  private warn(h: QuietHolder, picks: QuietPick[]) {
+    const key = `${h.ticket}:${picks.map((p) => p.pid).join(',')}`;
+    if (key === this.said) return;
+    const first = !this.said.startsWith(`${h.ticket}:`);
+    this.said = key;
+    if (!picks.length) {
+      if (!first) this.d.log(`bench quiet: ${h.ticket}: no other session's build tool runs now (warn-only, w7737)`);
+      return;
+    }
+    this.d.log(`bench quiet: ${h.ticket}: would suspend ${picks.length} build tool process(es) of other sessions (warn-only, w7737): ${listOf(picks)}`);
   }
 }

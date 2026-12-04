@@ -141,7 +141,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchQuiet } from './benchQuiet.ts';
+import { BenchQuiet, readQuietFile, writeQuietFile } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -443,10 +443,10 @@ export interface DaemonConfig {
   runnerOwnership?: 'warn' | 'enforce';
   /**
    * w7737: what an exclusive timing turn does with other agent sessions' build tools (cargo, rustc, linkers, ffu*,
-   * machine/benchQuiet.ts): "warn" (the default when unset) logs what it would suspend, "off" looks at nothing. Read at the
-   * daemon's start.
+   * machine/benchQuiet.ts): "enforce" (the default when unset, lothsahn's go on 2026-12-04) pauses them to the turn's end or
+   * 15 minutes, "warn" only logs what it would pause, "off" looks at nothing. Read at the daemon's start.
    */
-  benchQuiet?: 'off' | 'warn';
+  benchQuiet?: 'off' | 'warn' | 'enforce';
   /**
    * w6547: what the low first step of a clean-up does with an idle FFU runner's settled job folders (server/installLeftovers.ts
    * runnerFirstMode): "on" (the default when unset) takes them, "warn" only lists them in the log, "off" leaves them to the
@@ -1540,13 +1540,18 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w7737: other agent sessions' build tools beside a timed run (stage 1: warn-only, lothsahn's lockout rule)
+    // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or 15 minutes (stage 2, lothsahn's
+    // go; daemon.json benchQuiet "warn" switches back to the log only)
     this.benchQuiet = new BenchQuiet({
-      mode: !real || cfg.benchQuiet === 'off' ? 'off' : 'warn',
+      mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
       holder: () => this.timedHolderHere(),
       procs: () => pd.procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       log: (line) => log(line),
+      // as the bench runners' listeners: SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows (w3454)
+      suspend: (pid, resume) => (process.platform === 'win32' ? winSuspend(pid, resume) : sendSignal(pid, resume ? 'SIGCONT' : 'SIGSTOP')),
+      read: () => (cfg.root ? readQuietFile(cfg.root) : undefined),
+      write: (st) => cfg.root && writeQuietFile(cfg.root, st, log),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
