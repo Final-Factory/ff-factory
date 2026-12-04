@@ -20,6 +20,8 @@ on:
       - 'machine/**'
       - 'scripts/worker/worker.ts'
       - 'scripts/worker/giveList.test.ts'
+      - 'scripts/worker/ownerWalk.ts'
+      - 'scripts/worker/ownerWalk.test.ts'
       - 'shared/machineConfig.ts'
       - 'package-lock.json'
       - 'package.json'

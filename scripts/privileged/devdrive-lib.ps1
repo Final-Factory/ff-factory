@@ -317,3 +317,23 @@ function Update-LetterDependents([string]$From, [string]$To) {
   Log "letter $($From): -> $($To): : $($done -join '; ')"
   $done -join '; '
 }
+
+# w8156: whether $Path's own (not inherited) access list already holds the ACE devdrive.ps1 grants its user:
+# `icacls <path> /grant "*<sid>:(OI)(CI)F"`: Allow, full control, inherited by folders and files, propagating down.
+# True only for that exact ACE; anything else (another rights mask, inherit-only, an unreadable ACL) is false, and the
+# caller then grants as before. Granting again when it is there makes Windows re-apply the inherited ACL to every entry
+# of the drive (LothDesktop's V:, 7.2 million in its cache alone) on one thread; skipping it removes nothing.
+function Test-FullControlAce([string]$Path, [string]$Sid) {
+  try {
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $full = [int][Security.AccessControl.FileSystemRights]::FullControl
+    $both = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($r in $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+      if ($r.IdentityReference.Value -ne $Sid -or $r.AccessControlType -ne 'Allow') { continue }
+      if (([int]$r.FileSystemRights -band $full) -ne $full) { continue }
+      if ($r.InheritanceFlags -ne $both -or $r.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) { continue }
+      return $true
+    }
+  } catch { }
+  return $false
+}

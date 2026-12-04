@@ -224,10 +224,17 @@ try {
         Say "reusing $Vhdx at ${Letter}:"
       }
       if ($UserSid -match '^S-1-') {
-        Say "giving $UserSid full control of ${Letter}:\..."
-        icacls "${Letter}:\" /grant "*${UserSid}:(OI)(CI)F" /Q | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls ${Letter}:\ failed ($LASTEXITCODE)" }
-        Say "gave $UserSid full control of ${Letter}:\"
+        # w8156: only when the drive's root lacks that ACE. A grant makes Windows re-apply the inherited ACL to every entry on
+        # the drive, one thread and no progress (LothDesktop: 332 GB, minutes each elevated run). The check only ever skips.
+        if (Test-FullControlAce "${Letter}:\" $UserSid) {
+          Say "$UserSid has full control of ${Letter}:\ already (w8156: not granted again)"
+        } else {
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          Say "giving $UserSid full control of ${Letter}:\ (Windows applies it to every file on the drive: minutes on a full drive, with no progress)..."
+          icacls "${Letter}:\" /grant "*${UserSid}:(OI)(CI)F" /Q | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls ${Letter}:\ failed ($LASTEXITCODE)" }
+          Say "gave $UserSid full control of ${Letter}:\ ($([int]$t.Elapsed.TotalSeconds) s)"
+        }
       }
       # The maximum the VHDX really has, not the one asked for or recorded: a drive grown by hand (Resize-VHD or diskpart
       # expand, LothDesktop 275 -> 300 GiB on 2026-10-12, w1070) keeps its old number otherwise, and the host guard then
