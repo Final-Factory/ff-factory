@@ -36,7 +36,8 @@ export interface DiskRoot {
 export function diskRoots(o: { root?: string; sandboxRoot?: string; appDir?: string; systemDrive?: string; platform?: NodeJS.Platform }, real: (p: string) => string = realOrSelf): DiskRoot[] {
   const win = (o.platform ?? process.platform) === 'win32';
   const sys = (o.systemDrive ?? process.env.SystemDrive ?? 'C:').toLowerCase();
-  const key = (p: string) => (win ? p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase() : p.replace(/\/+$/, ''));
+  // On Windows a root written \\?\C:\..., \\.\C:\... or \??\C:\... is the same drive: the prefix goes before the C: check (w8179).
+  const key = (p: string) => (win ? p.replace(/\//g, '\\').replace(/^(\\\\[?.]\\|\\\?\?\\)(?=[a-z]:)/i, '').replace(/\\+$/, '').toLowerCase() : p.replace(/\/+$/, ''));
   const sep = win ? '\\' : '/';
   const out: DiskRoot[] = [];
   const add = (p: string | undefined, depth: number) => {
@@ -131,6 +132,11 @@ const liveWalks = new Set<{ kill(signal?: NodeJS.Signals | number): boolean }>()
 /** Set by stopWalks: no walker starts after it (a scan still running cannot spawn its next one, review w8131). */
 let walksStopped = false;
 
+/** Lets walkers start again after stopWalks: a new DiskUsage (a new daemon in the same process, as tests make) calls it. */
+export function resumeWalks(): void {
+  walksStopped = false;
+}
+
 /** Ends every walk still running and lets no new one start (the daemon's shutdown). */
 export function stopWalks(): number {
   walksStopped = true;
@@ -218,7 +224,12 @@ export interface DiskUsageDeps {
   /** The scheduled scan's interval (default 24 h) and, while space is short, the shorter one (default 3 h). */
   everyMs?: number;
   lowEveryMs?: number;
+  /** After a scan where a root's shape pass failed (not a shutdown, not the budget): scan again this soon (1 h; w8179). */
+  retryEveryMs?: number;
 }
+
+/** The start of a root's error when its shape pass failed and it kept the last report's folders (w8179). */
+export const SHAPE_FAILED = 'the shape pass failed: ';
 
 /** A refresh within this long of the last scan's end answers the last one instead (the scan is not free). */
 export const REFRESH_FLOOR_MS = 10 * 60_000;
@@ -239,6 +250,9 @@ export class DiskUsage {
   constructor(d: DiskUsageDeps) {
     this.d = d;
     this.now = d.now ?? Date.now;
+    // A stopped DiskUsage before this one (an earlier daemon in this process) left walksStopped set; this one's scans are
+    // guarded by its own stop flag (halt), so the module flag only bridges a stop to a spawn already on its way (w8179).
+    if (!d.stopWalks) resumeWalks();
     try {
       const x = JSON.parse(fs.readFileSync(diskUsageFile(d.appDir), 'utf8'));
       if (isDiskUsageReport(x)) this.last = x;
@@ -258,6 +272,9 @@ export class DiskUsage {
     const low = this.d.low();
     if (age >= (this.d.everyMs ?? 24 * 3600_000)) return this.run(this.last ? 'schedule' : 'start');
     if (low && age >= (this.d.lowEveryMs ?? 3 * 3600_000)) return this.run('low-space');
+    // A root whose shape pass failed kept its earlier numbers, but the report is not a fresh one for it: try again within
+    // the hour, not a day later (review w8136, w8179).
+    if (this.last?.roots.some((r) => r.error?.startsWith(SHAPE_FAILED)) && age >= (this.d.retryEveryMs ?? 3600_000)) return this.run('retry');
     return undefined;
   }
 
@@ -313,6 +330,8 @@ export class DiskUsage {
     let how = '';
     // 1. The shape of each root, its deepest folders (the units) listed and not entered.
     const shapes: WalkResult[] = [];
+    // Roots whose shape pass failed and kept the last report's folders (their units are not walked: the walker just failed).
+    const kept = new Set<WalkResult>();
     for (const r of roots) {
       const room = Math.min(left(), budget * SHAPE_SHARE);
       if (room < 5_000) {
@@ -323,13 +342,26 @@ export class DiskUsage {
       const w = await this.d.walk({ ...base, root: r.path, depth: r.depth, shallow: true, budgetMs: room });
       this.halt();
       how ||= w.how ?? '';
-      shapes.push(w.results[0] ?? { root: r.path, sizeKind: 'apparent', maxDepth: r.depth, complete: false, entries: 0, ms: 0, nodes: [], error: w.error ?? 'no result' });
+      if (w.results[0]) {
+        shapes.push(w.results[0]);
+        continue;
+      }
+      // Failed (the walker did not start, crashed or said nothing): the root keeps its earlier folders, each with the age of
+      // its numbers, rather than an empty line (review w8136, w8179).
+      const error = `${SHAPE_FAILED}${w.error ?? 'no result'}`;
+      const prior = this.last?.roots.find((x) => x.root === r.path);
+      if (prior?.nodes.length) {
+        const copy: WalkResult = { ...structuredClone(prior), complete: false, error: `${error} (its folders' numbers are the last scan's, each with its age)` };
+        delete copy.units;
+        kept.add(copy);
+        shapes.push(copy);
+      } else shapes.push({ root: r.path, sizeKind: 'apparent', maxDepth: r.depth, complete: false, entries: 0, ms: 0, nodes: [], error });
     }
     // 2. The units, never walked first, then the oldest walk first; each keeps its last numbers when not reached.
     const before = new Map<string, WalkNode>();
     for (const w of this.last?.roots ?? []) for (const n of w.nodes) if (n.u) before.set(`${w.root}\0${n.p}`, n);
     const units: { shape: WalkResult; node: WalkNode; abs: string; prior?: WalkNode }[] = [];
-    for (const s of shapes) for (const n of s.nodes) if (n.u) units.push({ shape: s, node: n, abs: joinUnit(s.root, n.p), prior: before.get(`${s.root}\0${n.p}`) });
+    for (const s of shapes) for (const n of s.nodes) if (n.u && !kept.has(s)) units.push({ shape: s, node: n, abs: joinUnit(s.root, n.p), prior: before.get(`${s.root}\0${n.p}`) });
     // Equally stale units take turns across the root's top folders (cache, sandboxes, tmp, ...), so a scan cut short still
     // covers every area a little, not one folder's thousands of units in a row (measured on LothDesktop: in listing order a
     // 5-minute scan under load walked 35 units, all in tools/).
@@ -400,6 +432,12 @@ export class DiskUsage {
       if (r.sizeKind === 'allocated') u.shape.sizeKind = 'allocated';
     }
     for (const s of shapes) {
+      if (kept.has(s)) {
+        const mineK = s.nodes.filter((n) => n.u);
+        const was = mineK.filter((n) => n.at !== undefined).map((n) => n.at!);
+        s.units = { n: mineK.length, now: 0, earlier: was.length, never: mineK.length - was.length, ...(was.length ? { oldest: Math.min(...was) } : {}) };
+        continue;
+      }
       const mine = units.filter((u) => u.shape === s);
       s.complete = s.complete && !s.error && mine.every((u) => !u.node.i && u.node.at === at);
       s.ms = this.now() - t0;

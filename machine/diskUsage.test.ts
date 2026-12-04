@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { walkTree, walkUnits, parseWalkArgs } from './diskUsageWalk.ts';
-import { DiskUsage, DISK_USAGE_SKIP, REFRESH_FLOOR_MS, diskRoots, diskUsageFile, runWalk, stopWalks, walkArgs, walkCommand, type WalkSpec } from './diskUsage.ts';
+import { DiskUsage, DISK_USAGE_SKIP, REFRESH_FLOOR_MS, SHAPE_FAILED, diskRoots, resumeWalks, diskUsageFile, runWalk, stopWalks, walkArgs, walkCommand, type WalkSpec } from './diskUsage.ts';
 import { describeDiskUsage, focusPath, gbText, renderDiskUsage, rollUp, type DiskUsageReport, type WalkResult } from '../shared/diskUsage.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffdu-'));
@@ -315,6 +315,11 @@ test('diskRoots: the install folder 3 deep, outside roots 2 deep, nested roots o
     { path: '/a/ffw2', depth: 2 },
   ], 'a sibling with a shared prefix is its own root');
   assert.deepEqual(diskRoots({ platform: 'linux' }, id), []);
+  // w8179: the long-path and device prefixes do not hide the system drive
+  for (const pre of ['\\\\?\\', '\\\\.\\', '\\??\\', '//?/']) {
+    assert.deepEqual(diskRoots({ root: `${pre}C:\\ffw`, appDir: 'V:\\d', platform: 'win32', systemDrive: 'C:' }, id), [{ path: 'V:\\d', depth: 2 }], pre);
+  }
+  assert.deepEqual(diskRoots({ root: '\\\\?\\V:\\ffw', platform: 'win32', systemDrive: 'C:' }, id), [{ path: '\\\\?\\V:\\ffw', depth: 3 }]);
 });
 
 test('walkCommand: the C# helper on Windows, taskpolicy -b on macOS, nice and ionice idle on Linux', () => {
@@ -587,7 +592,75 @@ test('DiskUsage.stop: the scan spawns no walker after it, keeps nothing, and non
 });
 
 // Last in the file: stopWalks refuses every walker after it in this process.
-test('runWalk: after stopWalks no walker is spawned', async () => {
+test('DiskUsage: a root whose shape pass fails keeps its earlier folders with their ages, and is tried again within the hour (w8179)', async () => {
+  const appDir = tmp();
+  try {
+    let now = Date.UTC(2026, 11, 4, 12);
+    let fail = false;
+    const walks: string[] = [];
+    const shape: WalkResult = {
+      root: '/ffw', sizeKind: 'apparent', maxDepth: 2, complete: true, entries: 5, ms: 1,
+      nodes: [{ p: '', b: 1, f: 1, d: 0, m: 0 }, { p: 'cache', b: 0, f: 0, d: 0, m: 0 }, ...['a', 'b'].map((n) => ({ p: `cache/${n}`, b: 0, f: 0, d: 0, m: 0, u: 1 as const }))],
+    };
+    const d = new DiskUsage({
+      appDir,
+      roots: () => [{ path: '/ffw', depth: 2 }],
+      walk: async (s) => {
+        walks.push(s.units ? 'units' : 'shape');
+        if (fail) return { results: [], error: 'spawn ENOENT' };
+        if (!s.units) return { results: [structuredClone(shape)] };
+        return { results: s.units.map((u) => ({ root: u, sizeKind: 'apparent' as const, maxDepth: 0, complete: true, entries: 3, ms: 1, nodes: [{ p: '', b: 1024 ** 3, f: 3, d: 1, m: now }] })) };
+      },
+      statfs: async () => undefined,
+      low: () => false,
+      log: () => undefined,
+      now: () => now,
+    });
+    const first = await d.run('start');
+    assert.equal(first.roots[0]!.complete, true);
+    const t0 = now;
+    now += 2 * 3600_000;
+    fail = true;
+    walks.length = 0;
+    const second = await d.run('asked');
+    assert.deepEqual(walks, ['shape'], 'the units of a failed root are not walked');
+    const r = second.roots[0]!;
+    assert.equal(r.complete, false);
+    assert.ok(r.error?.startsWith(SHAPE_FAILED) && r.error.includes('spawn ENOENT'), String(r.error));
+    const nodes = Object.fromEntries(r.nodes.filter((n) => n.u).map((n) => [n.p, n]));
+    assert.equal(nodes['cache/a']!.f, 3, 'the earlier count is kept');
+    assert.equal(nodes['cache/a']!.at, t0, 'with its age');
+    assert.deepEqual(r.units, { n: 2, now: 0, earlier: 2, never: 0, oldest: t0 });
+    assert.equal(rollUp(r).files, 7, 'root 1 + 3 + 3');
+    assert.match(renderDiskUsage(second, { now }), /counts from 2 h ago|counts from 120 min ago/);
+    // the kept file holds it, and the schedule tries again within the hour, not a day later
+    assert.ok(JSON.parse(fs.readFileSync(diskUsageFile(appDir), 'utf8')).roots[0].error.startsWith(SHAPE_FAILED));
+    now += 30 * 60_000;
+    assert.equal(d.tick(), undefined, 'not within the hour');
+    now += 31 * 60_000;
+    fail = false;
+    const again = d.tick();
+    assert.ok(again, 'a retry within the hour');
+    const third = await again!;
+    assert.equal(third.why, 'retry');
+    assert.equal(third.roots[0]!.complete, true);
+    assert.equal(third.roots[0]!.error, undefined);
+    // a root with no earlier report still says why it is empty
+    const fresh = tmp();
+    try {
+      const e = new DiskUsage({ appDir: fresh, roots: () => [{ path: '/x', depth: 2 }], walk: async () => ({ results: [], error: 'boom' }), statfs: async () => undefined, low: () => false, log: () => undefined, now: () => now });
+      const rep = await e.run('start');
+      assert.equal(rep.roots[0]!.nodes.length, 0);
+      assert.equal(rep.roots[0]!.error, `${SHAPE_FAILED}boom`);
+    } finally {
+      fs.rmSync(fresh, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+test('runWalk: after stopWalks no walker is spawned; a new DiskUsage lets walkers start again (w8179)', async () => {
   let calls = 0;
   stopWalks();
   const r = await runWalk({ cmd: 'x', args: [], how: 'test' }, { root: '/r', depth: 1, budgetMs: 1000, workMs: 100, restMs: 100, skip: [] }, ((() => {
@@ -596,4 +669,17 @@ test('runWalk: after stopWalks no walker is spawned', async () => {
   }) as unknown) as typeof import('node:child_process').spawn);
   assert.equal(calls, 0);
   assert.match(r.error ?? '', /shutting down/);
+  const appDir = tmp();
+  try {
+    new DiskUsage({ appDir, roots: () => [], walk: async () => ({ results: [] }), statfs: async () => undefined, low: () => false, log: () => undefined });
+    const r2 = await runWalk({ cmd: 'x', args: [], how: 'test' }, { root: '/r', depth: 1, budgetMs: 1000, workMs: 100, restMs: 100, skip: [] }, ((() => {
+      calls++;
+      throw new Error('spawned');
+    }) as unknown) as typeof import('node:child_process').spawn);
+    assert.equal(calls, 1, 'spawned once a new DiskUsage exists');
+    assert.match(r2.error ?? '', /spawned/);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+    resumeWalks();
+  }
 });
