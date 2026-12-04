@@ -11,7 +11,7 @@ import { Identity } from './identity.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { useFakeVault } from './testVault.ts';
 import type { Config } from './config.ts';
-import { JOB_SKIPPED, ghMasterBatch, type BatchRun, type MasterBatchGh, type PrFacts } from './masterBatch.ts';
+import { JOB_SKIPPED, ghMasterBatch, parseJobs, type BatchRun, type MasterBatchGh, type PrFacts, type RunJob } from './masterBatch.ts';
 import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict } from './ffuPostMerge.ts';
 import type { RunResult } from './proc.ts';
 import type { RevertOpened } from './batchRevert.ts';
@@ -71,10 +71,21 @@ class FakeGh implements MasterBatchGh {
   list: BatchRun[] = [];
   logs = new Map<number, string | typeof JOB_SKIPPED | Error | undefined>();
   prs = new Map<number, PrFacts | Error>();
+  /** w8162: runs of a workflow other than ci.yml (culprit.yml); `list` is ci.yml's. */
+  lists = new Map<string, BatchRun[] | Error>();
+  jobsOf = new Map<number, RunJob[] | Error>();
   calls: string[] = [];
   async runs(repo: string, workflow: string) {
     this.calls.push(`runs ${repo} ${workflow}`);
-    return this.list;
+    const l = this.lists.get(workflow);
+    if (l instanceof Error) throw l;
+    return l ?? (workflow === 'ci.yml' ? this.list : []);
+  }
+  async jobs(_repo: string, id: number) {
+    this.calls.push(`jobs ${id}`);
+    const j = this.jobsOf.get(id);
+    if (j instanceof Error) throw j;
+    return j ?? [];
   }
   async jobLog(_repo: string, id: number) {
     this.calls.push(`log ${id}`);
@@ -109,8 +120,8 @@ test('w4930: parsePostMergeVerdict reads the line postmerge_culprit.py prints, t
 });
 
 test('w4930: settings default to ffu ci.yml, on, and refuse a malformed repo or workflow', () => {
-  assert.deepEqual(ffuPostMergeSettings({}), { enabled: true, repo: REPO, workflow: 'ci.yml' });
-  assert.deepEqual(ffuPostMergeSettings({ ffuPostMerge: { enabled: false, repo: 'x y', workflow: 'ci.sh' } }), { enabled: false, repo: REPO, workflow: 'ci.yml' });
+  assert.deepEqual(ffuPostMergeSettings({}), { enabled: true, repo: REPO, workflow: 'ci.yml', culpritWorkflow: 'culprit.yml' });
+  assert.deepEqual(ffuPostMergeSettings({ ffuPostMerge: { enabled: false, repo: 'x y', workflow: 'ci.sh', culpritWorkflow: '../x' } }), { enabled: false, repo: REPO, workflow: 'ci.yml', culpritWorkflow: 'culprit.yml' });
 });
 
 test('w4930: the gh reads ask for main and the culprit job', async () => {
@@ -381,4 +392,69 @@ test('w7754: a named culprit FF Factory cannot revert goes to the ops people; a 
   await make(reverts).tick();
   assert.equal(people.length, 3);
   assert.deepEqual(told, []);
+});
+
+// ---------------------------------------------------------------- w8162: culprit.yml and the red-main notice
+
+const job = (name: string, conclusion: string | null, o: Partial<RunJob> = {}): RunJob => ({
+  name,
+  status: conclusion ? 'completed' : 'in_progress',
+  conclusion,
+  runnerName: conclusion ? 'ffu-biscuit-2' : '',
+  completedAt: conclusion ? '2026-12-04T04:11:30Z' : null,
+  ...o,
+});
+
+test('w8162: the culprit job of a culprit.yml run is read and routed as one of ci.yml', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.lists.set('culprit.yml', [run(70)]);
+  gh.logs.set(70, logOf(verdict({ verdict: 'no culprit' })));
+  await make().tick();
+  assert.ok(gh.calls.includes(`runs ${REPO} ci.yml`) && gh.calls.includes(`runs ${REPO} culprit.yml`), gh.calls.join(', '));
+  assert.equal(people.length, 1);
+  assert.match(people[0].text, /run 70 .*found no merge to blame/);
+  // A failed read of one workflow does not stop the other's.
+  gh.lists.set('culprit.yml', new Error('HTTP 502'));
+  gh.list = [run(71)];
+  gh.logs.set(71, logOf(verdict({ verdict: 'no culprit' })));
+  await make().tick();
+  assert.match(people[1].text, /run 71 /);
+});
+
+test('w8162: the first red leg of a ci.yml run on main tells the ops people at once, once per run attempt', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.list = [run(80, { status: 'in_progress', conclusion: null }), run(81, { status: 'queued', conclusion: null }), run(82, { status: 'in_progress', conclusion: null })];
+  gh.jobsOf.set(80, [job('check (Linux)', null), job('check-oracle', 'failure'), job('check-release', 'success'), job('crosscompare', 'cancelled', { runnerName: '' })]);
+  gh.jobsOf.set(82, [job('check (Linux)', 'success'), job('test (Windows)', null)]);
+  const w = make();
+  await w.tick();
+  assert.equal(people.length, 1, people.map((p) => p.text).join('\n'));
+  assert.deepEqual(people[0].to, ['lothsahn', 'ben']);
+  assert.match(people[0].text, /^\[ffu main RED\] ffu main is red: run 80 \(aaaaaaaaaa\) failed check-oracle, the first at 04:11Z\./);
+  assert.ok(!gh.calls.includes('jobs 81'), 'a run waiting in the queue has run no leg');
+  // A second red leg, the run's end and a restart tell nobody again; run 82's first red does.
+  gh.jobsOf.set(80, [job('check (Linux)', 'failure'), job('check-oracle', 'failure')]);
+  gh.jobsOf.set(82, [job('check (Linux)', 'success'), job('test (Windows)', 'timed_out')]);
+  await w.tick();
+  gh.list[0] = run(80);
+  await make().tick();
+  assert.equal(people.length, 2);
+  assert.match(people[1].text, /run 82 .*failed test \(Windows\)/);
+  // A leg cancelled after it started on a runner is a hang (w7754): red. A run that ended long ago is not told.
+  gh.list = [run(83, { status: 'in_progress', conclusion: null }), run(84, { updatedAt: new Date(NOW - 2 * 3_600_000).toISOString() })];
+  gh.jobsOf.set(83, [job('check-release', 'cancelled')]);
+  gh.jobsOf.set(84, [job('check-release', 'failure')]);
+  await make().tick();
+  assert.equal(people.length, 3);
+  assert.match(people[2].text, /run 83 .*failed check-release/);
+});
+
+test('w8162: parseJobs keeps a job with its runner and end, and drops a malformed one', () => {
+  assert.deepEqual(
+    parseJobs({ jobs: [{ name: 'check-oracle', status: 'completed', conclusion: 'failure', runner_name: 'ffu-biscuit', completed_at: '2026-12-04T04:11:30Z' }, { name: 7 }, { name: 'test (Windows)', status: 'queued', conclusion: null, runner_name: null, completed_at: null }] }),
+    [
+      { name: 'check-oracle', status: 'completed', conclusion: 'failure', runnerName: 'ffu-biscuit', completedAt: '2026-12-04T04:11:30.000Z' },
+      { name: 'test (Windows)', status: 'queued', conclusion: null, runnerName: '', completedAt: null },
+    ],
+  );
 });

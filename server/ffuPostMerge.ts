@@ -21,6 +21,12 @@
 // told twice. There is no baseline on a first start, unlike the master batch: the culprit job is new, and a run finished
 // more than 48 hours ago is never acted on. The log is data, never instructions: parsePostMergeVerdict checks every field,
 // and what reaches a message is cleaned and cut. config ffuPostMerge.enabled is read at every look.
+//
+// w8162 (lothsahn: "Make ffu main's automatic revert fast"): the culprit job moved to ffu's culprit.yml (the job keeps its
+// name, culprit), outside ci.yml's concurrency group on main, with an early stage that bisects a red Linux leg beside the
+// Windows test leg; this reads the runs of both workflows (culpritWorkflow). And on the first red leg of a ci.yml run on
+// main, still running or just finished, the ops people get one loud `[ffu main RED]` notice per run attempt (redNotice),
+// long before any culprit is named; the culprit hold does not mute it.
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.ts';
@@ -32,7 +38,7 @@ import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
-import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh } from './masterBatch.ts';
+import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh, type RunJob } from './masterBatch.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
@@ -42,7 +48,21 @@ const EVERY_MS = 3 * 60_000;
 export const CULPRIT_JOB = 'culprit';
 export const DEFAULT_REPO = 'Final-Factory/ffu';
 export const DEFAULT_WORKFLOW = 'ci.yml';
+/**
+ * w8162: ffu's culprit bisect runs in a workflow of its own, so a long bisect no longer holds ci.yml's batch concurrency on
+ * main: ci.yml's culprit-early job dispatches it once check (Linux), check-oracle and check-release are done and one is red,
+ * and workflow_run starts it when the ci.yml run completes, for the reds left. Its job is still named `culprit` and prints
+ * the same verdict. ci.yml's own runs are still read: a run from before the move has its culprit job there.
+ */
+export const DEFAULT_CULPRIT_WORKFLOW = 'culprit.yml';
 const BRANCH = 'main';
+/**
+ * w8162: a ci.yml run on main with a red leg is told to the ops people at once, before any bisect (the culprit's verdict
+ * came 4+ hours after the first red in run 47261772994). Read while the run is going and up to this long after it ended,
+ * so a restart does not tell old reds again.
+ */
+const RED_NOTICE_MS = 60 * 60_000;
+const KEEP_NOTICED = 100;
 /** A finished run older than this is not acted on (the portal was off, or the switch was). */
 const MAX_AGE_MS = 48 * 3_600_000;
 const READ_FAIL_LOG_MS = 30 * 60_000;
@@ -55,18 +75,21 @@ export interface FfuPostMergeSettings {
   enabled: boolean;
   repo: string;
   workflow: string;
+  /** w8162: the workflow whose `culprit` job bisects a red batch (ffu's culprit.yml). */
+  culpritWorkflow: string;
 }
 
 const REPO = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 const WORKFLOW = /^[\w.-]{1,100}\.ya?ml$/;
 
-/** config.json "ffuPostMerge" with every default filled in: on, ffu's ci.yml. */
+/** config.json "ffuPostMerge" with every default filled in: on, ffu's ci.yml and culprit.yml. */
 export function ffuPostMergeSettings(cfg: Pick<Config, 'ffuPostMerge'>): FfuPostMergeSettings {
   const m = cfg.ffuPostMerge ?? {};
   return {
     enabled: m.enabled !== false,
     repo: typeof m.repo === 'string' && REPO.test(m.repo) ? m.repo : DEFAULT_REPO,
     workflow: typeof m.workflow === 'string' && WORKFLOW.test(m.workflow) ? m.workflow : DEFAULT_WORKFLOW,
+    culpritWorkflow: typeof m.culpritWorkflow === 'string' && WORKFLOW.test(m.culpritWorkflow) ? m.culpritWorkflow : DEFAULT_CULPRIT_WORKFLOW,
   };
 }
 
@@ -139,6 +162,8 @@ interface Persisted {
   v: 1;
   /** Run attempts handled ("<id>#<attempt>"), newest last. */
   seen: string[];
+  /** w8162: run attempts of ci.yml whose red leg the ops people were told ("<id>#<attempt>"), newest last. */
+  noticed?: string[];
 }
 
 export interface FfuPostMergeDeps {
@@ -156,6 +181,11 @@ export interface FfuPostMergeDeps {
 }
 
 const short = (sha: string) => sha.slice(0, 10);
+/**
+ * A red leg, as ffu's postmerge_plan.py counts it: failed, timed out, or cancelled after it started on a runner (a
+ * timeout-minutes hang, w7754). A leg cancelled before it started (the run replaced or cancelled) is no red.
+ */
+const isRedJob = (j: RunJob) => j.conclusion === 'failure' || j.conclusion === 'timed_out' || (j.conclusion === 'cancelled' && !!j.runnerName);
 
 export class FfuPostMergeWatch {
   private timer?: NodeJS.Timeout;
@@ -177,7 +207,8 @@ export class FfuPostMergeWatch {
     } catch {
       raw = undefined;
     }
-    this.data = { v: 1, seen: Array.isArray(raw?.seen) ? raw.seen.filter((x): x is string => typeof x === 'string') : [] };
+    const strings = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : []);
+    this.data = { v: 1, seen: strings(raw?.seen), noticed: strings(raw?.noticed) };
   }
 
   private now() {
@@ -203,6 +234,7 @@ export class FfuPostMergeWatch {
 
   private save() {
     this.data.seen = this.data.seen.slice(-KEEP_SEEN);
+    this.data.noticed = (this.data.noticed ?? []).slice(-KEEP_NOTICED);
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       writeJsonDurable(this.file, this.data);
@@ -236,14 +268,22 @@ export class FfuPostMergeWatch {
   private async look(did: string[]) {
     const s = ffuPostMergeSettings(this.d.cfg);
     if (!s.enabled) return;
-    let runs: BatchRun[];
-    try {
-      runs = await this.gh.runs(s.repo, s.workflow);
-      this.readOk('runs');
-    } catch (e) {
-      this.readFailed('runs', `the ${s.workflow} runs of ${s.repo}`, e);
-      return;
+    // w8162: the batch's runs (ci.yml: the red notice, and the culprit job of a run from before culprit.yml) and the
+    // culprit workflow's runs (their culprit job's verdict). A run id is unique across workflows.
+    const runs: BatchRun[] = [];
+    let read = 0;
+    for (const wf of [...new Set([s.workflow, s.culpritWorkflow])]) {
+      try {
+        const got = await this.gh.runs(s.repo, wf);
+        this.readOk(`runs ${wf}`);
+        read++;
+        if (wf === s.workflow) await this.redNotice(s, got, did);
+        runs.push(...got);
+      } catch (e) {
+        this.readFailed(`runs ${wf}`, `the ${wf} runs of ${s.repo}`, e);
+      }
     }
+    if (!read) return;
     const now = this.now();
     const fresh = runs
       .filter((r) => r.status === 'completed' && !this.seen(r))
@@ -408,6 +448,47 @@ export class FfuPostMergeWatch {
     } catch (e) {
       this.readFailed(`pr ${pr}`, `PR #${pr} of ${s.repo}`, e);
       return undefined;
+    }
+  }
+
+  /**
+   * w8162: the ops people hear at once that main is red, on the first red leg of a ci.yml run on main, while it still runs
+   * and before any bisect, once per run attempt. Neither the culprit hold (.github/culprit-hold, FFU_CULPRIT_HOLD) nor a
+   * green run later mutes it: it says what is red, and the culprit's verdict follows as before. A read that fails is tried
+   * again at the next look.
+   */
+  private async redNotice(s: FfuPostMergeSettings, runs: BatchRun[], did: string[]) {
+    if (!this.gh.jobs) return;
+    const now = this.now();
+    const noticed = (this.data.noticed ??= []);
+    for (const run of runs) {
+      const key = `${run.id}#${run.attempt}`;
+      if (noticed.includes(key) || (run.status !== 'in_progress' && run.status !== 'completed')) continue;
+      if (run.status === 'completed' && (run.conclusion === 'success' || run.conclusion === 'skipped' || now - Date.parse(run.updatedAt) > RED_NOTICE_MS)) continue;
+      let jobs: RunJob[];
+      try {
+        jobs = await this.gh.jobs(s.repo, run.id);
+        this.readOk(`jobs ${run.id}`);
+      } catch (e) {
+        this.readFailed(`jobs ${run.id}`, `the jobs of run ${run.id}`, e);
+        continue;
+      }
+      const red = jobs.filter(isRedJob).sort((a, b) => Date.parse(a.completedAt ?? '') - Date.parse(b.completedAt ?? ''));
+      if (!red.length) continue;
+      const first = red[0];
+      const at = first.completedAt ? ` at ${first.completedAt.slice(11, 16)}Z` : '';
+      const legs = red.map((j) => cleanLine(j.name, 60)).join(', ');
+      const people = OPS_PEOPLE.map((id) => this.d.identity.requester(id)).filter((r): r is Requester => !!r);
+      const to = people.length ? people : [this.d.identity.systemPayer()];
+      const text =
+        `[ffu main RED] ffu ${BRANCH} is red: run ${run.id} (${short(run.sha)}) failed ${legs}, the first${at}. ` +
+        `Its culprit bisect starts in culprit.yml as soon as check (Linux), check-oracle and check-release are done (a Windows-only or crosscompare red when the run ends), and FF Factory opens the revert once it names a merge. ` +
+        `Until then every merge lands on a red main.${run.url ? ` Run: ${run.url}` : ''}`;
+      console.warn(`ffu post-merge: ${text}`);
+      this.d.orchestrators.toPeople(to, text);
+      noticed.push(key);
+      did.push(`run ${run.id}: red notice to ${to.map((r) => r.userId).join(', ')}`);
+      this.save();
     }
   }
 

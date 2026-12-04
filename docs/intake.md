@@ -858,8 +858,20 @@ master batch, the revert is done already: what is left is landing the fix again.
   and that run was routed) and `would revert` (a dry run of the script).
 - **Once.** Each run attempt is handled once, kept in `<dataDir>/ffu-postmerge.json`, and the mark on the request's log
   stops a second tell. No baseline on a first start (the culprit job is new); a run finished more than 48 hours ago is never
-  acted on. `ffuPostMerge.enabled` (default true), `ffuPostMerge.repo` (`Final-Factory/ffu`) and `ffuPostMerge.workflow`
-  (`ci.yml`) in config.json; a dry run polls nothing. The verdict format is ffu's: a change there (w4923) needs one here.
+  acted on. `ffuPostMerge.enabled` (default true), `ffuPostMerge.repo` (`Final-Factory/ffu`), `ffuPostMerge.workflow`
+  (`ci.yml`) and `ffuPostMerge.culpritWorkflow` (`culprit.yml`, w8162) in config.json; a dry run polls nothing. The
+  verdict format is ffu's: a change there (w4923) needs one here.
+- **culprit.yml (w8162).** lothsahn: "Make ffu main's automatic revert fast." ffu's `culprit` job moved out of `ci.yml`
+  into `culprit.yml`, outside ci.yml's concurrency group on `main` (a bisect of up to 6 hours held the next batch), in two
+  stages: an early run, dispatched as soon as `check (Linux)`, `check-oracle` and `check-release` are done with one red,
+  beside the Windows test leg; and a late run when the ci.yml run finishes, for what is left. The watch reads the newest
+  runs of both workflows each look (a read of one that fails leaves the other's runs routed) and the job named `culprit`
+  in either. A PR named by both stages opens one revert (once per culprit, above).
+- **Red notice (w8162).** On the first red leg of a ci.yml run on `main` (failure, timed out, or cancelled after it had a
+  runner), while the run is in progress or within an hour of its end, the ops people (`OPS_PEOPLE`; else the system payer)
+  get one `[ffu main RED] ffu main is red: run … failed <legs>, the first at HH:MMZ …` per run attempt (kept in
+  `noticed`, the last 100), long before a culprit is named: until the revert, every merge lands on a red main. The
+  culprit hold does not mute it; `ffuPostMerge.enabled` false does.
 
 ## The nightly run
 
