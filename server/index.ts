@@ -90,6 +90,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { GeminiAccounts } from './geminiAccounts.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -287,6 +288,8 @@ const githubApps = new GithubApps({ vault: () => vault, log: (line) => console.w
 const github = new GithubTokens({ vault: () => vault, cfg, repos: () => cfg.vault?.githubRepos ?? GITHUB_REQUIRED_REPOS, payer: () => identity.systemPayer().userId, apps: githubApps, log: (line) => console.warn(line), report: (title, body) => hostNotice(title, body) });
 setGithubTokens(github);
 github.start();
+// w8013: the vault's Gemini credentials, checked once a day with one tiny call; no run is given one yet.
+const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
 // w3758: the portal's gh calls by caller, with the token's budget beside them, every 15 minutes (server/ghBudget.ts).
 startGhCallLog(ghRunner(undefined, 'the rate limit read'));
 // w5888: what a start can put off waits until the coordinators resumed after a restart have answered (their first turns waited
@@ -1598,6 +1601,7 @@ const vaultView = () => ({
   github: github.list(),
   githubPortal: githubFromVault(cfg, PORTAL_MACHINE),
   githubApps: githubApps.list(),
+  gemini: gemini.list(),
 });
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean) : undefined);
 const vaultChanged = () => {
@@ -1607,6 +1611,7 @@ const vaultChanged = () => {
   refreshTokenWarnings();
   // A grant may have changed which machines get an app: they get the new set either way.
   void Promise.allSettled([github.tick(), githubApps.tick().then(() => machines.pushGhAppTokens())]).then(() => refreshTokenWarnings());
+  void gemini.tick();
 };
 // Probe every GitHub token and the portal's login now (w904, the banner's and the vault page's "Re-check now"): anyone
 // signed in, as the banner is shown to a token's own person; GitHub reads only, at most every 30 seconds, never a value.
@@ -3454,7 +3459,7 @@ agents.extraStatusLines = () => {
 const vaultLines = () => {
   const line = vaultStatusLine(vault, machines.list().map((m) => m.id));
   const recent = vaultProblems.filter((p) => Date.now() - Date.parse(p.at) < 24 * 3_600_000);
-  return [...(line ? [line] : []), ...github.statusLines(), ...(recent.length ? [`WARNING: the vault fell short ${recent.length} time(s) in 24 h; latest (${recent.at(-1)!.at}): ${recent.at(-1)!.line}`] : [])];
+  return [...(line ? [line] : []), ...github.statusLines(), ...gemini.statusLines(), ...(recent.length ? [`WARNING: the vault fell short ${recent.length} time(s) in 24 h; latest (${recent.at(-1)!.at}): ${recent.at(-1)!.line}`] : [])];
 };
 /**
  * Each person's Claude token pool as the rules read it now, and the dispatcher's reserve on its pinned token (w739,
