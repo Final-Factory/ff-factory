@@ -13,7 +13,12 @@ import path from 'node:path';
  * Only a runner this daemon serves is given one: its folder AND its resolved work folder both inside the worker root, and (when the
  * daemon says so) a runner that serves ffu. A runner elsewhere on the machine (another install's, or a `workFolder` that is an absolute
  * path out of the root) is left untouched: no file written, none removed. A job can write `_work`, so the file may be replaced between
- * two looks; each look reads the file on disk and rewrites it whenever it differs from what it should be (nothing remembered).
+ * two looks; each look reads the file on disk and rewrites it whenever it differs from what it should be.
+ *
+ * w8107 (w7864 review 12): the daemon remembers, in memory, the files it wrote or found as they should be at the last look. A
+ * remembered file that no runner wants at this look is removed: its runner left the list, stopped serving ffu, is no configured
+ * runner any more, or names another work folder. A file an earlier daemon process wrote, and one that was never this daemon's (a
+ * runner elsewhere, a stale file it never wrote), is not found this way and stays. Nothing is removed when the list cannot be had.
  */
 
 export const RUNNER_CACHE_FILE = '.ff-compile-cache.env';
@@ -86,6 +91,8 @@ export function writeAtomic(file: string, text: string): void {
 /** Keeps each runner's `.ff-compile-cache.env` as the daemon's compile cache setting says: written when its content changes, deleted when there is no cache. Never restarts anything. */
 export class RunnerCacheFiles {
   private said = new Set<string>();
+  /** The files written, or found as they should be, at the last look, each with the runner folder it is for (w8107). */
+  private written = new Map<string, string>();
   private busy = false;
   private readonly d: RunnerCacheFilesDeps;
   constructor(d: RunnerCacheFilesDeps) {
@@ -100,7 +107,10 @@ export class RunnerCacheFiles {
       const read = this.d.read ?? readText;
       const write = this.d.write ?? writeAtomic;
       const remove = this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true }));
-      for (const r of await this.d.runners()) {
+      const runners = await this.d.runners();
+      /** The files this look keeps: a remembered file not in here is stale once the look is done. */
+      const kept = new Set<string>();
+      for (const r of runners) {
         const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !this.d.serves(r.root) ? 'it does not serve ffu' : undefined;
         const dir = skip ? undefined : runnerWorkFolder(r.root, this.d.platform, read);
         const out = !skip && dir && !insideRoot(this.d.root, dir, this.d.platform) ? `its work folder ${dir} is outside the worker root` : undefined;
@@ -118,21 +128,29 @@ export class RunnerCacheFiles {
           const want = runnerCacheText(this.d.env(r.root));
           const have = read(file);
           if (want === undefined) {
-            if (have === undefined) continue;
-            remove(file);
-            this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
-          } else if (have !== want) {
-            write(file, want);
-            this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
+            if (have !== undefined) {
+              remove(file);
+              this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
+            }
+            this.written.delete(file);
+          } else {
+            kept.add(file);
+            if (have !== want) {
+              write(file, want);
+              this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
+            }
+            this.written.set(file, r.root);
           }
           this.said.delete(r.root);
         } catch (e) {
+          kept.add(file); // a write that failed this look is tried again at the next, not taken for stale
           if (!this.said.has(r.root)) {
             this.said.add(r.root);
             this.d.log(`compile cache: could not update ${file}: ${(e as Error).message} (w7864)`);
           }
         }
       }
+      this.dropStale(kept, read, remove);
     } catch (e) {
       if (!this.said.has('')) {
         this.said.add('');
@@ -140,6 +158,29 @@ export class RunnerCacheFiles {
       }
     } finally {
       this.busy = false;
+    }
+  }
+
+  /** w8107: removes each remembered file this look did not keep (its runner left the list, no longer serves ffu, or moved its work folder). */
+  private dropStale(kept: Set<string>, read: (file: string) => string | undefined, remove: (file: string) => void): void {
+    for (const [file, runner] of [...this.written]) {
+      if (kept.has(file)) continue;
+      const key = `stale ${file}`;
+      try {
+        // only a path inside the worker root, which every remembered one was when it was written
+        if (insideRoot(this.d.root, file, this.d.platform) && read(file) !== undefined) {
+          remove(file);
+          this.d.log(`compile cache: removed ${file}: ${runner} is no longer a runner of this daemon that serves ffu there (w8107)`);
+        }
+        this.written.delete(file);
+        this.said.delete(key);
+      } catch (e) {
+        // kept in memory: tried again at the next look
+        if (!this.said.has(key)) {
+          this.said.add(key);
+          this.d.log(`compile cache: could not remove the stale ${file}: ${(e as Error).message} (w8107)`);
+        }
+      }
     }
   }
 }

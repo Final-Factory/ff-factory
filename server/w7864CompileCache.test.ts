@@ -1557,7 +1557,7 @@ test('RunnerCacheFiles: the file is deleted when the cache is off or the sccache
   assert.ok(!fs.existsSync(w.file('r1')), 'a file that said the cache is there would send a job to a program that is not');
 });
 
-test('RunnerCacheFiles: the work folder is the runner\'s own (.runner), a folder that is no runner gets nothing, a runner that is gone keeps its file, and a failure is said once and never throws or stops the others', async (t) => {
+test('RunnerCacheFiles: the work folder is the runner\'s own (.runner), a folder that is no runner gets nothing, a runner still listed keeps its file, and a failure is said once and never throws or stops the others', async (t) => {
   const w = runnerFiles(t, { runners: ['r1', 'r2', 'r3'], workFolder: (n) => (n === 'r2' ? 'jobs' : n === 'r3' ? undefined : '_work') });
   fs.rmSync(path.join(w.base, 'r3', '.runner')); // r3: not a configured runner
   fs.writeFileSync(path.join(w.base, 'r1', '_work'), 'a file where the folder goes'); // r1: the folder cannot be made
@@ -1642,6 +1642,95 @@ test('RunnerCacheFiles (w7864 review 11): only a runner that serves ffu is given
   assert.ok(fs.existsSync(path.join(ffu, '_work', RUNNER_CACHE_FILE)));
   assert.ok(!fs.existsSync(path.join(other, '_work')));
   assert.equal(w.logs.filter((l) => l.includes(other) && /does not serve ffu/.test(l)).length, 1);
+});
+
+test('RunnerCacheFiles (w8107): a runner that leaves the list, or stops serving ffu, has its file removed; once, said once', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const b = w.mk(path.join(w.root, 'ffu-runners', 'b'));
+  const c = w.mk(path.join(w.root, 'ffu-runners', 'c'));
+  const file = (r: string) => path.join(r, '_work', RUNNER_CACHE_FILE);
+  let ffu = new Set([a, b, c]);
+  w.setServes((r) => ffu.has(r));
+  w.set([a, b, c]);
+  await w.files.tick();
+  assert.ok([a, b, c].every((r) => fs.existsSync(file(r))));
+  // a leaves the runner list
+  w.set([b, c]);
+  await w.files.tick();
+  assert.ok(!fs.existsSync(file(a)), 'the runner left the list: its file is gone');
+  assert.ok(fs.existsSync(file(b)) && fs.existsSync(file(c)), 'the others keep theirs');
+  // b stays listed and stops serving ffu
+  ffu = new Set([c]);
+  await w.files.tick();
+  assert.ok(!fs.existsSync(file(b)), 'the runner no longer serves ffu: its file is gone');
+  assert.ok(fs.existsSync(file(c)));
+  await w.files.tick();
+  await w.files.tick();
+  const removed = w.logs.filter((l) => /removed .* is no longer a runner of this daemon that serves ffu there \(w8107\)/.test(l));
+  assert.equal(removed.length, 2, 'one line per removal, none on later looks');
+  assert.ok(removed[0]!.includes(file(a)) && removed[1]!.includes(file(b)));
+  // a file planted again where a was is not this daemon's any more: forgotten, left alone
+  fs.writeFileSync(file(a), 'FF_SCCACHE=/planted\n');
+  await w.files.tick();
+  assert.equal(fs.readFileSync(file(a), 'utf8'), 'FF_SCCACHE=/planted\n');
+  // b serves ffu again: it gets its file again
+  ffu = new Set([b, c]);
+  await w.files.tick();
+  assert.ok(fs.existsSync(file(b)));
+});
+
+test('RunnerCacheFiles (w8107): a runner whose work folder moves, or that is no configured runner any more, has its old file removed', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const b = w.mk(path.join(w.root, 'ffu-runners', 'b'));
+  w.set([a, b]);
+  await w.files.tick();
+  assert.ok(fs.existsSync(path.join(a, '_work', RUNNER_CACHE_FILE)) && fs.existsSync(path.join(b, '_work', RUNNER_CACHE_FILE)));
+  fs.writeFileSync(path.join(a, '.runner'), JSON.stringify({ workFolder: 'jobs' }));
+  fs.rmSync(path.join(b, '.runner'));
+  await w.files.tick();
+  assert.ok(!fs.existsSync(path.join(a, '_work', RUNNER_CACHE_FILE)), 'the old work folder\'s file is removed');
+  assert.ok(fs.existsSync(path.join(a, 'jobs', RUNNER_CACHE_FILE)), 'the new one is written');
+  assert.ok(!fs.existsSync(path.join(b, '_work', RUNNER_CACHE_FILE)), 'no .runner: no runner, no file');
+});
+
+test('RunnerCacheFiles (w8107): nothing is removed when the runner list cannot be had, and a removal that fails is said once and tried again', async (t) => {
+  const base = tmpDir('w8107-stale-', t);
+  const r = path.join(base, 'ffu-runners', 'a');
+  fs.mkdirSync(r, { recursive: true });
+  fs.writeFileSync(path.join(r, '.runner'), '{}');
+  const file = path.join(r, '_work', RUNNER_CACHE_FILE);
+  const logs: string[] = [];
+  let list: () => { root: string }[] = () => [{ root: r }];
+  let fail = false;
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: base,
+    runners: () => list(),
+    env: () => [['FF_SCCACHE', '/s/sccache']],
+    remove: (f) => {
+      if (fail) throw new Error('busy');
+      fs.rmSync(f, { force: true });
+    },
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  list = () => {
+    throw new Error('boom');
+  };
+  await files.tick();
+  assert.ok(fs.existsSync(file), 'a list that failed is no runner leaving');
+  list = () => [];
+  fail = true;
+  await files.tick();
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  assert.equal(logs.filter((l) => /could not remove the stale .*: busy \(w8107\)/.test(l)).length, 1, 'said once');
+  fail = false;
+  await files.tick();
+  assert.ok(!fs.existsSync(file), 'tried again at the next look');
 });
 
 test('RunnerCacheFiles (w7864 review 11): a file a job planted or changed is rewritten from disk, every look', async (t) => {
