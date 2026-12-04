@@ -2233,7 +2233,7 @@ export class Daemon {
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
         passOpts.step?.('stray temp', {});
         await this.sweepStrayTemp(opts.dryRun);
-        if (!opts.dryRun && this.cfg.root && this.welcomed && this.owners) sweepSessionGits(this.cfg.root, (id) => this.sessionClosed(id), log);
+        if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) sweepSessionGits(this.cfg.root, (id) => this.sessionClosed(id), log);
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
         const settings = staleOutputSettings(this.cleanupSettings.staleOutput);
@@ -2659,6 +2659,7 @@ export class Daemon {
    * w8269: the Git a Low session runs (server/sessionGit.ts): its own under "on", else the shared `git`. Under "warn" (the
    * default) its own is made and checked here and the line logged says which /tmp it would have had.
    */
+  private readonly sessionGitProbed = new Set<string>();
   private sessionGit(root: string, git: string, id: string): string {
     const mode = this.cfg.sessionGitBash ?? 'warn';
     if (mode === 'off' || process.platform !== 'win32') return git;
@@ -2668,6 +2669,9 @@ export class Daemon {
       return git;
     }
     if (mode === 'on') return made.dir;
+    // once per session: the probe is a synchronous spawn (about 70-100 ms measured by the w8269 review)
+    if (this.sessionGitProbed.has(id)) return git;
+    this.sessionGitProbed.add(id);
     const temp = this.sessionTemp(id);
     const tmp = probeSessionTmp(made.dir, temp);
     const same = !!tmp && path.resolve(tmp).toLowerCase() === path.resolve(temp).toLowerCase();

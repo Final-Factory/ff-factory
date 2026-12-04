@@ -18,13 +18,16 @@ import { spawnSync } from 'node:child_process';
  * So a session's Git is `<root>\tools\git-session\<session>`: real folders holding hard links of the files in `bin`,
  * `cmd` and `usr\bin` (each program's own path is in it, so git.exe's and bash.exe's launchers and msys find this
  * install), and junctions for every other folder (etc, mingw64, usr\lib, usr\share, ...), which msys reads through. Hard
- * links need the Git on the same volume, which `<root>\tools\git` always is. It is made by the daemon at Medium, so a Low
- * worker cannot write it (nor delete through its junctions), and removed junction-safe once the session's temp folder is
- * gone (sweepSessionGits). Nothing on C: is read or written.
+ * links need the Git on the same volume, which `<root>\tools\git` always is. The daemon makes it at Medium and it is
+ * Medium-only (MEDIUM_TOOLS), so a Low worker cannot add, swap or remove its folders and junctions; the linked files are
+ * the shared Git's own files, as writable as they are there. It is removed junction-safe once the session's temp folder is
+ * gone (sweepSessionGits, Windows only: a link planted for the folder or its parent is skipped, never followed), and made
+ * again when the shared Git under it changed (an update swaps `<root>\tools\git`). Nothing on C: is read or written.
  *
- * macOS and Linux: `/tmp` is the system's own folder, one per machine, and a process cannot be given another without a
- * mount namespace; each session's TMPDIR is its own (cleanup.ts sessionTempEnv), and a write or a git command in `/tmp`
- * is refused by server/tmpWriteFence.ts.
+ * macOS and Linux: `/tmp` is the system's own folder, one per machine. macOS has no way to give one process another; Linux
+ * would need a mount namespace around each worker, which the worker fences (Landlock) do not make. Each session's TMPDIR,
+ * TEMP and TMP are its own (cleanup.ts sessionTempEnv), and a write, or a git write command after a cd, in `/tmp` is
+ * refused by server/tmpWriteFence.ts.
  *
  * Shipped warn-first (lothsahn's lockout rule): daemon.json "sessionGitBash" absent or "warn" makes and checks the folder
  * and logs what the session would get, but the session keeps the shared Git; "on" gives it the session's Git (falling
@@ -35,7 +38,7 @@ export type SessionGitMode = 'off' | 'warn' | 'on';
 export const SESSION_GIT_DIR = 'git-session';
 export const sessionGitParent = (root: string) => path.join(root, 'tools', SESSION_GIT_DIR);
 export const sessionGitDir = (root: string, session: string) => path.join(sessionGitParent(root), session);
-/** Written last: a folder without it is half made and is made again. */
+/** Written last: a folder without it, or whose `stamp` is not the shared Git's now, is made again. */
 const DONE = '.ff-session-git.json';
 /** Folders whose files are linked, not junctioned: the programs a launcher or msys finds its install from. */
 const LINKED = new Set(['bin', 'cmd', path.join('usr', 'bin')].map((p) => p.toLowerCase()));
@@ -89,11 +92,19 @@ export function makeSessionGit(root: string, gitDir: string, session: string, f:
   if (!/^[\w-]+$/.test(session)) return { error: `the session id ${JSON.stringify(session)} is not a folder name` };
   const dir = sessionGitDir(root, session);
   try {
-    if (!f.exists(path.join(dir, DONE))) {
+    for (const p of [path.join(root, 'tools'), sessionGitParent(root), dir]) if (isLinkPath(p)) throw new Error(`${p} is a link or junction`);
+    const stamp = gitStamp(gitDir);
+    const done = path.join(dir, DONE);
+    if (f.exists(done) && doneStamp(done) !== stamp) {
+      // the shared Git was updated under it: its junctions name the new one and its links the old programs
+      const left = removeSessionGit(dir);
+      if (left.length) throw new Error(`it was made from an older Git and ${left.length} path(s) of it are in use (first ${left[0]})`);
+    }
+    if (!f.exists(done)) {
       mirror(gitDir, dir, '', f);
       for (const need of [sessionGitBash(dir), path.join(dir, 'usr', 'bin', 'msys-2.0.dll'), path.join(dir, 'cmd', 'git.exe')])
         if (!f.exists(need)) throw new Error(`${need} is missing after making it`);
-      f.write(path.join(dir, DONE), `${JSON.stringify({ source: gitDir, session })}\n`);
+      f.write(done, `${JSON.stringify({ source: gitDir, session, stamp })}\n`);
     }
     return { dir };
   } catch (e) {
@@ -101,9 +112,27 @@ export function makeSessionGit(root: string, gitDir: string, session: string, f:
   }
 }
 
+/** What the shared Git is now: its msys-2.0.dll's size and time, which an update of `<root>\tools\git` changes. */
+function gitStamp(gitDir: string): string {
+  try {
+    const st = fs.statSync(path.join(gitDir, 'usr', 'bin', 'msys-2.0.dll'));
+    return `${st.size}:${Math.round(st.mtimeMs)}`;
+  } catch {
+    return '';
+  }
+}
+function doneStamp(file: string): string | undefined {
+  try {
+    return (JSON.parse(fs.readFileSync(file, 'utf8')) as { stamp?: string }).stamp;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * warn mode's check: what `/tmp` the session Git maps for a process whose TEMP is `temp` (its own cygpath, with only TEMP
- * and TMP set to the session's). Never run in "on" mode: msys made at Medium first would refuse the Low worker (w5333).
+ * and TMP set to the session's), run once per session. Never in "on" mode, where the session's own msys must be the first
+ * of its install (w5333: an msys of another integrity that came first refuses the worker's).
  */
 export function probeSessionTmp(dir: string, temp: string): string | undefined {
   const r = spawnSync(path.join(dir, 'usr', 'bin', 'cygpath.exe'), ['-w', '/tmp'], {
@@ -119,8 +148,24 @@ export function probeSessionTmp(dir: string, temp: string): string | undefined {
  * A junction or symbolic link. Node 24 on Windows says a junction is a directory from lstat (measured in w8269, v24.22.1:
  * isSymbolicLink false, isDirectory true, and readlink EINVAL on V:) while its Dirent says a link, so any of the three counts.
  */
-function isLink(p: string, e: fs.Dirent, st: fs.Stats): boolean {
-  if (e.isSymbolicLink() || st.isSymbolicLink()) return true;
+/** isLink for a path alone: its entry in its parent folder, lstat and readlink. */
+function isLinkPath(p: string): boolean {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return false;
+  }
+  let e: fs.Dirent | undefined;
+  try {
+    e = fs.readdirSync(path.dirname(p), { withFileTypes: true }).find((d) => d.name === path.basename(p));
+  } catch {
+    /* lstat and readlink still say */
+  }
+  return isLink(p, e, st);
+}
+function isLink(p: string, e: fs.Dirent | undefined, st: fs.Stats): boolean {
+  if (e?.isSymbolicLink() || st.isSymbolicLink()) return true;
   try {
     fs.readlinkSync(p);
     return true;
@@ -142,6 +187,7 @@ function unlinkLink(p: string): void {
  * the w8269 hazard Git Bash's `rm -rf` has). Returns the paths it could not remove (a program of the session still running).
  */
 export function removeSessionGit(dir: string): string[] {
+  if (isLinkPath(dir)) return [dir];
   const left: string[] = [];
   const walk = (d: string): void => {
     let es: fs.Dirent[];
@@ -173,18 +219,35 @@ export function removeSessionGit(dir: string): string[] {
   return left;
 }
 
-/** Remove the session Gits whose session is closed (`closed`, the daemon's test for its temp folder). */
+/**
+ * Remove the session Gits whose session is closed (`closed`, the daemon's test for its temp folder). Only a real folder
+ * this code made (its DONE marker a plain file) under a real `<root>\tools\git-session`: a link planted in its place, or
+ * for the parent, is never followed (w8269 review: a sweep through one would empty whatever it names).
+ */
 export function sweepSessionGits(root: string, closed: (session: string) => boolean, say: (line: string) => void): void {
   const parent = sessionGitParent(root);
-  let names: string[];
+  if (isLinkPath(path.join(root, 'tools')) || isLinkPath(parent)) return;
+  let entries: fs.Dirent[];
   try {
-    names = fs.readdirSync(parent);
+    entries = fs.readdirSync(parent, { withFileTypes: true });
   } catch {
     return;
   }
-  for (const n of names) {
+  for (const e of entries) {
+    const n = e.name;
     if (!/^[\w-]+$/.test(n) || !closed(n)) continue;
-    const left = removeSessionGit(path.join(parent, n));
+    const d = path.join(parent, n);
+    let real = false;
+    try {
+      real = !isLink(d, e, fs.lstatSync(d)) && fs.lstatSync(d).isDirectory() && !isLinkPath(path.join(d, DONE)) && fs.lstatSync(path.join(d, DONE)).isFile();
+    } catch {
+      real = false;
+    }
+    if (!real) {
+      say(`session git (w8269): ${d} is not a session Git this daemon made (a link, or no marker); left alone`);
+      continue;
+    }
+    const left = removeSessionGit(d);
     say(left.length ? `session git (w8269): ${n}'s Git kept ${left.length} path(s) in use (first ${left[0]}); tried again next pass` : `session git (w8269): removed ${n}'s Git at ${path.join(parent, n)}`);
   }
 }

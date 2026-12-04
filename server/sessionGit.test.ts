@@ -75,6 +75,67 @@ test('the sweep removes only closed sessions\' Gits', () => {
   }
 });
 
+test('w8269 review: the sweep never follows a link planted for a session Git or for its parent, and leaves an unmarked folder', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8269-'));
+  try {
+    const root = path.join(base, 'root');
+    const git = fakeGit(base);
+    const victim = path.join(base, 'victim');
+    fs.mkdirSync(path.join(victim, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(victim, 'sub', 'keep.txt'), 'keep');
+    fs.writeFileSync(path.join(victim, '.ff-session-git.json'), '{}');
+    assert.ok(makeSessionGit(root, git, 'real1').dir);
+    const parent = path.dirname(sessionGitDir(root, 'real1'));
+    // a junction (a directory link off Windows) named like a session, and a plain folder with no marker
+    fs.symlinkSync(victim, path.join(parent, 'planted'), 'junction');
+    fs.mkdirSync(path.join(parent, 'nomark', 'x'), { recursive: true });
+    const said: string[] = [];
+    sweepSessionGits(root, () => true, (l) => said.push(l));
+    assert.ok(fs.existsSync(path.join(victim, 'sub', 'keep.txt')), "the planted link's target is untouched");
+    assert.ok(fs.existsSync(path.join(parent, 'nomark', 'x')), 'a folder without the marker is left alone');
+    assert.ok(!fs.existsSync(sessionGitDir(root, 'real1')), 'the real one is removed');
+    assert.match(said.join(" "), /planted is not a session Git/);
+    assert.deepEqual(removeSessionGit(path.join(parent, 'planted')), [path.join(parent, 'planted')], 'removeSessionGit refuses a link itself');
+    assert.ok(fs.existsSync(path.join(victim, 'sub', 'keep.txt')));
+
+    // the parent itself swapped for a link: nothing below it is swept, and nothing is made through it
+    const lk = path.join(parent, 'planted');
+    try {
+      fs.rmdirSync(lk); // a junction on Windows
+    } catch {
+      fs.unlinkSync(lk);
+    }
+    fs.rmSync(parent, { recursive: true, force: true });
+    fs.mkdirSync(path.join(victim, 's1'));
+    fs.writeFileSync(path.join(victim, 's1', '.ff-session-git.json'), '{}');
+    fs.symlinkSync(victim, parent, 'junction');
+    sweepSessionGits(root, () => true, () => {});
+    assert.ok(fs.existsSync(path.join(victim, 's1', '.ff-session-git.json')));
+    assert.match(makeSessionGit(root, git, 'real2').error ?? '', /link or junction/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('w8269 review: a session Git made from an older shared Git is made again', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8269-'));
+  try {
+    const root = path.join(base, 'root');
+    const git = fakeGit(base);
+    const d = makeSessionGit(root, git, 'up1').dir!;
+    assert.equal(fs.readFileSync(path.join(d, 'usr/bin/msys-2.0.dll'), 'utf8'), 'usr/bin/msys-2.0.dll');
+    // an update replaces the files (a new file, so the old hard link keeps the old program)
+    const dll = path.join(git, 'usr/bin/msys-2.0.dll');
+    fs.rmSync(dll);
+    fs.writeFileSync(dll, 'a newer msys');
+    fs.utimesSync(dll, new Date(), new Date(Date.now() + 60_000));
+    assert.equal(makeSessionGit(root, git, 'up1').dir, d);
+    assert.equal(fs.readFileSync(path.join(d, 'usr/bin/msys-2.0.dll'), 'utf8'), 'a newer msys');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 /**
  * The bug itself, live (Windows with the worker root's agent Git, as on LothDesktop): two sessions' Gits, each started with
  * its own TEMP, map /tmp to their own folders, while the shared Git maps both to one.
