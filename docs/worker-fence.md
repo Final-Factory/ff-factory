@@ -1227,24 +1227,29 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
   `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
   substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
   `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Since w8083 (reviews
-  w8093, w8109 and w8116) the command is cut into commands and the shell's structure (`shellTokens`), and the folder
-  follows it: a `cd` inside `( … )` ends at its `)` (a `)` after a quoted word too: `(cd x && git commit -m "m"); rm
-  -rf y`); a `cd` in `{ …; }` carries on; a `cd` in a pipeline stage reaches neither the next stage nor the next
-  command (bash runs each stage in a subshell), and that holds at each level, so `(cd x && git log | head); rm -rf y`
-  is judged as `./y` and `ls | (cd a; rm -rf b)` as `a/b`. A function's body (`f() { … }`, `f() ( … )`, `function f
-  { … }`) runs nothing where it is defined, so its `cd` is dropped at its end; a later call of a function whose body
-  ran `cd` forgets the folder. A `$( … )`, `$(( … ))`, backquotes, `$'…'`, `<( … )`, `>( … )` and an array `name=( …
-  )` are one word whole, and a `(` inside a word (an extglob `@(a|b)`) is text to its `)`: their `;`, `|`, `(` and `)`
-  are not this shell's, and a `cd` inside them changes no folder here. A redirection (`2>/dev/null`, `> log`) is no
-  path to rm, and an `eval` whose string runs `cd` forgets the folder after it. **The safe default:** where the
-  brackets cannot be classified (a `case` command, whose patterns end in a bare `)`; a bracket that closes nothing or
-  the other kind; one left open), the whole command is read flat, as main read it before w8083: the folder carries
-  through every bracket and pipe. Not read (the command runs, nothing is refused; w8074's, w8080's, w8093's, w8109's
-  and w8116's reviews): `eval` nested more than 3 deep; an `rm` inside `$( … )`, backquotes, `<( … )`, `>( … )` or
-  `name=( … )`; an `rm` after `xargs`; a `bash -c` nested inside another one's double quotes (`\"`: the word splitter
-  closes the quote there). Read wrongly: a here-document's body is read as commands, so an `rm -rf` line in it may be
-  refused though it only goes to a file; and read flat, a `cd` inside `( … )` of a command with a `case` carries on,
-  as on main;
+  w8093, w8109, w8116 and w8119) **two readings run, and a folder either names is walked**. Main's flat reading
+  (`flatRmTargets`, unchanged from before w8083) cuts the command at `;`, `&&`, `||`, `&`, `|` and newlines and carries
+  the folder of a `cd` through every bracket and pipe. The structured reading (`structuredRmTargets`, from
+  `shellTokens`) follows the shell's structure: a `cd` inside `( … )` ends at its `)` (a `)` after a quoted word too:
+  `(cd x && git commit -m "m"); rm -rf y`); a `cd` in `{ …; }` carries on; a `cd` in a pipeline stage reaches neither
+  the next stage nor the next command (bash runs each stage in a subshell), and that holds at each level, so `ls | (cd
+  a; rm -rf b)` is judged as `a/b`. A function's body (`f() { … }`, `f() ( … )`, `function f { … }`) runs nothing where
+  it is defined, so its `cd` is dropped at its end; a later call of a function whose body ran `cd` forgets the folder.
+  Outside double quotes, `$( … )`, `$(( … ))`, backquotes, `$'…'`, `<( … )`, `>( … )` and an array `name=( … )` are one
+  word whole (inside double quotes only `$( … )` and backquotes are: `"tests fail =("` is text), and a `(` inside a
+  word (an extglob `@(a|b)`) is text to its `)`: their `;`, `|`, `(` and `)` are not this shell's, and a `cd` inside
+  them changes no folder here. A redirection (`2>/dev/null`, `> log`) is no path to rm, and an `eval` whose string runs
+  `cd` forgets the folder after it. The structured reading gives up, leaving main's alone, where the structure cannot be
+  read: the word `case` anywhere (its patterns end in a bare `)`, after `then`, `do` or `else` too); a bracket, quote,
+  backquote, `$'…'` or substitution the line never closes (`${x:-(}`); a bracket that closes nothing or the other
+  kind. So the guard never walks fewer folders than main did (a fuzz test checks it); the structured reading adds the
+  folders bash really deletes in where main guessed wrong, and main's false refusals stay (`(cd x && git log | head);
+  rm -rf y` still walks `x/y`, which bash does not delete, besides `./y`). Not read by either (the command runs,
+  nothing is refused; w8074's, w8080's, w8093's, w8109's, w8116's and w8119's reviews): `eval` nested more than 3
+  deep; an `rm` inside `$( … )`, backquotes, `<( … )`, `>( … )` or `name=( … )`; an `rm` after `xargs`; a `bash -c`
+  nested inside another one's double quotes (`\"`: the word splitter closes the quote there). Read wrongly by both: a
+  here-document's body is read as commands, so an `rm -rf` line in it may be refused though it only goes to a file;
+  and a `cd` in a `case` branch (`case q in q) cd c ;; esac; rm -rf d`) is not seen, as on main;
 - a drive's root as the target (`rm -rf V:/`) gets no `rd` command (its quoted `"V:\"` would read as an escaped quote in
   bash): the refusal says to delete only the folders on it you made;
 - it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000

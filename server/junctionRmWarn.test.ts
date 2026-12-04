@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmSignalLine, junctionRmUnfinishedNote, rmRecursiveTargets, shellString, walkBudget } from './junctionRmWarn.ts';
+import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmSignalLine, junctionRmUnfinishedNote, flatRmTargets, rmRecursiveTargets, shellString, structuredRmTargets, walkBudget } from './junctionRmWarn.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import { sandboxGuard } from './guard.ts';
@@ -258,7 +258,18 @@ test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, an
     // Review w8116 B: a case command's patterns end in a bare ), so the whole command is read flat, as main read it.
     ['cd a; (cd c; case q in q) : ;; esac; rm -rf d)', [sb('a\\c\\d')]],
     ['cd a; { cd c; case q in (q) : ;; esac; rm -rf d; }', [sb('a\\c\\d')]],
-    ['case q in q) cd c ;; esac; rm -rf d', [sb('c\\d')]],
+    // Main reads `case q in q) cd c` as one command whose verb is case: the cd in a branch is not seen (worker-fence.md).
+    ['case q in q) cd c ;; esac; rm -rf d', [sb('d')]],
+    // Review w8119: 3, a case after then, do or else is still a case (read flat).
+    ['cd a; if :; then case q in q) : ;; esac; fi; (cd c); rm -rf y', [sb('a\\c\\y')]],
+    ['cd a; for x in 1; do case q in q) : ;; esac; done; (cd c); rm -rf y', [sb('a\\c\\y')]],
+    // 1, `=(`, `<(` and `>(` inside double quotes are text, so what follows is read;
+    ['cd a; git commit -m "tests fail =("; rm -rf y', [sb('a\\y')]],
+    ['cd a; echo "a <( b"; rm -rf y; echo ">(" ; rm -rf z', [sb('a\\y'), sb('a\\z')]],
+    // 2, a ( that never closes (in a word, a substitution, $'…' or backquotes): read flat.
+    ['cd a; echo ${x:-(}; rm -rf y', [sb('a\\y')]],
+    ['cd a; (cd c); echo $(foo; rm -rf y', [sb('a\\c\\y')]],
+    ['cd a; (cd c); echo `foo; rm -rf y', [sb('a\\c\\y')]],
     // Brackets that close nothing, the wrong kind, or are left open: read flat too.
     ['(cd c; rm -rf d }; rm -rf e', [sb('c\\d'), sb('c\\e')]],
     ['(cd c; rm -rf d', [sb('c\\d')]],
@@ -272,15 +283,17 @@ test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, an
     // Review w8116 D: ANSI-C quoting keeps the quotes in step.
     ["cd a; echo $'it\\'s ('; rm -rf b", [sb('a\\b')]],
   ] as [string, string[]][])
-    assert.deepEqual(rmRecursiveTargets(c, ctx), want, c);
+    // The structured reading alone; where it gives up, main's flat one (review w8119: the guard checks both).
+    assert.deepEqual(structuredRmTargets(c, ctx) ?? flatRmTargets(c, ctx), want, c);
 });
 
-test('w8083 (review w8109): on a real junction, a pipeline inside a subshell gives no false refusal, and a subshell stage still finds it', { skip: !win && 'mklink /J is Windows only' }, () => {
+test('w8083 (review w8109): on a real junction, a subshell stage still finds the junction, and so does what main read (review w8119)', { skip: !win && 'mklink /J is Windows only' }, () => {
   const t = junctionTree();
   try {
     const at = { cwd: t.root };
     // The junction is tree\sub\j: rm -rf j runs in t.root, where there is no j.
-    assert.deepEqual(junctionRmScan('(cd tree/sub && git log | head -5); rm -rf j', at).found, []);
+    // Review w8119: main's flat reading is checked too, so main's refusal here stays (tree\sub\j, which bash does not delete).
+    assert.equal(junctionRmScan('(cd tree/sub && git log | head -5); rm -rf j', at).found[0]?.link, t.junction);
     assert.deepEqual(junctionRmScan('cd tree; x=$(cd sub && pwd); rm -rf j', at).found, []);
     assert.equal(junctionRmScan('ls | (cd tree; rm -rf sub)', at).found[0]?.link, t.junction);
     assert.equal(junctionRmScan('(cd tree/sub && ls | cat); cd tree && rm -rf sub', at).found[0]?.link, t.junction);
@@ -291,9 +304,31 @@ test('w8083 (review w8109): on a real junction, a pipeline inside a subshell giv
     assert.equal(junctionRmScan('cd tree; (cd sub; case q in q) : ;; esac; rm -rf j)', at).found[0]?.link, t.junction);
     // C, a function body's cd has not run.
     assert.equal(junctionRmScan('cd tree/sub; f() { cd ..; }; rm -rf j', at).found[0]?.link, t.junction);
+    // Review w8119: 1 and 2, what follows an unclosed `=(` in quotes or `${x:-(}` is still read, as main read it.
+    assert.equal(junctionRmScan('cd tree/sub; git commit -m "tests fail =("; rm -rf j', at).found[0]?.link, t.junction);
+    assert.equal(junctionRmScan('cd tree/sub; echo ${x:-(}; rm -rf j', at).found[0]?.link, t.junction);
+    assert.equal(junctionRmScan('cd tree; if :; then case q in q) : ;; esac; fi; (cd sub); rm -rf j', at).found[0]?.link, t.junction);
     assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), 'the scan deleted nothing');
   } finally {
     t.done();
+  }
+});
+
+test('w8083 (review w8119): on a fuzz corpus, every folder main\'s reading names is checked, and nothing throws', () => {
+  const pieces = ['cd a', 'cd c', 'cd ..', '(', ')', '{', '}', ';', ' | ', ' && ', ' || ', '\n', 'rm -rf x', 'rm -rf y', 'rm -r "z q"',
+    '"', "'", '`', '=(', '<(', '$(', '$((', "$'", '${x:-(}', '@(q|z)', 'case q in q)', ';;', 'esac', 'f()', 'function g', 'g',
+    'then', 'do', 'else', 'fi', 'done', '#', '\\', '2>&1', '> log', 'eval "cd b; rm -rf w"', 'bash -c "cd d && rm -rf v"', 'x=$(cd e)'];
+  let seed = 8119;
+  const rnd = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % n;
+  };
+  for (let k = 0; k < 3000; k++) {
+    const parts: string[] = [];
+    for (let m = 1 + rnd(12); m > 0; m--) parts.push(pieces[rnd(pieces.length)]);
+    const c = parts.join(rnd(2) ? ' ' : '');
+    const got = new Set(rmRecursiveTargets(c, ctx));
+    for (const p of flatRmTargets(c, ctx)) assert.ok(got.has(p), `${JSON.stringify(c)} misses ${p}, which main checks`);
   }
 });
 
