@@ -404,8 +404,8 @@ export function moveOps(o: MoveOpsInput): MoveOps {
       const top = path.resolve(r.root);
       await fs.promises.cp(r.root, tmp, { ...cpOpts, filter: (src) => !(path.dirname(path.resolve(src)) === top && NOT_COPIED.has(path.basename(src))) });
       // w8255: the copy keeps links as links (verbatimSymlinks), so a job could have planted one at .env: it is read only as a
-      // regular file (a link, a junction or a FIFO refuses the move, never read through or waited on) and written fresh (a
-      // new file, never through what is at the name)
+      // regular file (a link or a FIFO behind one refuses the move, never read through or waited on; a junction refuses it
+      // too, though on ReFS cp has already copied what it leads to) and written fresh (a new file, never through the name)
       const env = path.join(tmp, '.env');
       const read = readRegularFile(env);
       if ('refused' in read) throw new Error(`not moved: the runner's .env is not a regular file (${read.refused})`);

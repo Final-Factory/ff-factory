@@ -134,11 +134,32 @@ test('a FIFO reached through a link at .env refuses the move without waiting on 
   }
 });
 
-test('a FIFO at .env refuses the move without waiting on it', posix, () => {
+// Node's cp refuses a FIFO in the source itself (ERR_FS_CP_FIFO_PIPE), before the .env read: this passes with or without
+// w8255's fix and only guards against Node's cp ever copying one; the FIFO the fix covers is the one behind a link, above.
+test('a FIFO at .env refuses the move without waiting on it (Node cp refuses it; a guard should that change)', posix, () => {
   const t = planted();
   try {
     mkfifo(path.join(t.from, '.env'));
     assert.match(copyInChild(t.wr, t.from, t.to), /^threw: /);
+    assertRefused(t);
+  } finally {
+    t.done();
+  }
+});
+
+// Windows: a junction needs no privilege. On ReFS lstat calls it a folder and cp copies what it leads to; on NTFS it may be a
+// link. Either way the move is refused and nothing is written where it leads.
+test('a junction at .env refuses the move and writes nothing where it leads', { skip: process.platform === 'win32' ? false : 'junctions are Windows only' }, async () => {
+  const t = planted();
+  try {
+    const dir = path.join(t.base, 'elsewhere');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'secret.txt'), t.secret);
+    fs.symlinkSync(dir, path.join(t.from, '.env'), 'junction');
+    const ops = moveOps({ platform: plat, workerRoot: t.wr, uid: 0, exec: async () => '', envFor });
+    await assert.rejects(ops.copy({ name: 'ffu-x', root: t.from }, t.to));
+    assert.deepEqual(fs.readdirSync(dir), ['secret.txt'], 'nothing made where the junction leads');
+    assert.equal(fs.readFileSync(path.join(dir, 'secret.txt'), 'utf8'), t.secret);
     assertRefused(t);
   } finally {
     t.done();
