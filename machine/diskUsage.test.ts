@@ -52,7 +52,8 @@ test('walkTree: secret folders are left out by name, in any case and at any dept
     put(outside, 'big.bin', 5000);
     fs.symlinkSync(outside, path.join(root, 'app', 'link'), process.platform === 'win32' ? 'junction' : 'dir');
     const r = walkTree(opts(root));
-    assert.deepEqual([...(r.skipped ?? [])].sort(), ['app/GH-App', 'secrets']);
+    assert.equal(r.secret, 2, 'secrets and app/GH-App');
+    assert.doesNotMatch(JSON.stringify(r), /secrets|gh-app/i, 'counted, never named');
     assert.ok(!r.nodes.some((n) => /secrets|gh-app/i.test(n.p)), 'no line for a secret folder');
     const t = rollUp(r);
     assert.equal(t.files, 1, 'only app/ok.txt: nothing behind the link, nothing in the secret folders');
@@ -206,6 +207,98 @@ test('DiskUsage: units walked never-walked first then oldest; a unit not reached
   }
 });
 
+test('DiskUsage: a unit cut short goes to the back (no starvation), results match by root, the larger floor is kept', async () => {
+  const appDir = tmp();
+  try {
+    let now = Date.UTC(2026, 11, 4, 12);
+    // How each scan's walker answers: per unit name, its bytes and whether it finished; units it leaves out are not reached.
+    let answer: Record<string, { b: number; complete: boolean }> = {};
+    const asked: string[][] = [];
+    const shape: WalkResult = {
+      root: '/ffw', sizeKind: 'apparent', maxDepth: 2, complete: true, entries: 5, ms: 1,
+      nodes: [{ p: '', b: 0, f: 0, d: 0, m: 0 }, { p: 'cache', b: 0, f: 0, d: 0, m: 0 }, ...['a', 'b', 'c'].map((n) => ({ p: `cache/${n}`, b: 0, f: 0, d: 0, m: 0, u: 1 as const }))],
+    };
+    const d = new DiskUsage({
+      appDir,
+      roots: () => [{ path: '/ffw', depth: 2 }],
+      walk: async (s) => {
+        if (!s.units) return { results: [structuredClone(shape)] };
+        asked.push(s.units.map((u) => path.basename(u)));
+        const results = s.units
+          .filter((u) => answer[path.basename(u)])
+          .map((u) => {
+            const a = answer[path.basename(u)]!;
+            return { root: u, sizeKind: 'apparent' as const, maxDepth: 0, complete: a.complete, entries: 1, ms: 1, nodes: [{ p: '', b: a.b, f: 1, d: 0, m: now }] };
+          })
+          .reverse(); // out of order: results must be matched by their root
+        return { results };
+      },
+      statfs: async () => undefined,
+      low: () => false,
+      log: () => undefined,
+      now: () => now,
+    });
+    const units = (r: Awaited<ReturnType<typeof d.run>>) => Object.fromEntries(r.roots[0]!.nodes.filter((n) => n.u).map((n) => [path.basename(n.p), n]));
+    answer = { a: { b: 100, complete: true }, b: { b: 2, complete: true }, c: { b: 3, complete: true } };
+    const first = units(await d.run('asked'));
+    assert.deepEqual([first.a!.b, first.b!.b, first.c!.b], [100, 2, 3], 'each count on its own folder though the results came reversed');
+    const t0 = now;
+    // The big unit is tried first and cut short; the others are not reached.
+    now += 3600_000;
+    answer = { a: { b: 40, complete: false } };
+    const second = units(await d.run('asked'));
+    assert.deepEqual(asked[1], ['a', 'b', 'c']);
+    assert.equal(second.a!.b, 100, 'the earlier whole count is kept over a floor');
+    assert.equal(second.a!.at, t0);
+    assert.equal(second.a!.t, now, 'but the try is remembered');
+    now += 3600_000;
+    answer = { b: { b: 2, complete: true }, c: { b: 3, complete: true } };
+    await d.run('asked');
+    assert.deepEqual(asked[2], ['b', 'c', 'a'], 'the unit just cut short goes to the back');
+    // A unit that has only floors keeps the larger one: a cut-short walk that got less far does not lower it.
+    now += 3600_000;
+    answer = { a: { b: 30, complete: false } };
+    const fourth = units(await d.run('asked'));
+    assert.equal(fourth.a!.b, 100, 'still the whole count of the first scan');
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+test('DiskUsage: of two floors for a unit, the larger is kept', async () => {
+  const appDir = tmp();
+  try {
+    let now = Date.UTC(2026, 11, 4, 12);
+    let b = 50;
+    const shape: WalkResult = {
+      root: '/ffw', sizeKind: 'apparent', maxDepth: 1, complete: true, entries: 2, ms: 1,
+      nodes: [{ p: '', b: 0, f: 0, d: 0, m: 0 }, { p: 'x', b: 0, f: 0, d: 0, m: 0, u: 1 }],
+    };
+    const d = new DiskUsage({
+      appDir,
+      roots: () => [{ path: '/ffw', depth: 1 }],
+      walk: async (s) => (s.units ? { results: s.units.map((u) => ({ root: u, sizeKind: 'apparent' as const, maxDepth: 0, complete: false, entries: 1, ms: 1, nodes: [{ p: '', b, f: 1, d: 0, m: now }] })) } : { results: [structuredClone(shape)] }),
+      statfs: async () => undefined,
+      low: () => false,
+      log: () => undefined,
+      now: () => now,
+    });
+    const x = async () => (await d.run('asked')).roots[0]!.nodes.find((n) => n.p === 'x')!;
+    const first = await x();
+    assert.deepEqual([first.b, first.i], [50, 1]);
+    now += 3600_000;
+    b = 20;
+    const kept = await x();
+    assert.equal(kept.b, 50, 'the smaller new floor does not replace the larger one');
+    assert.equal(kept.t, now);
+    now += 3600_000;
+    b = 80;
+    assert.equal((await x()).b, 80);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
 test('diskRoots: the install folder 3 deep, outside roots 2 deep, nested roots once, never the Windows system drive', () => {
   const id = (p: string) => p;
   assert.deepEqual(diskRoots({ root: 'V:\\ffw', sandboxRoot: 'V:\\ffw\\sandboxes', appDir: 'D:\\work\\ffw\\daemon\\app', platform: 'win32', systemDrive: 'C:' }, id), [
@@ -258,7 +351,7 @@ const walkOf = (root: string, entries = 10): WalkResult => ({
     { p: 'cache/uv', b: 5 * 1024 ** 3, f: 50_000, d: 900, m: Date.UTC(2026, 11, 1) },
     { p: 'sandboxes', b: 20 * 1024 ** 3, f: 300_000, d: 4000, m: Date.UTC(2026, 11, 4) },
   ],
-  skipped: ['daemon/secrets'],
+  secret: 1,
 });
 
 test('DiskUsage: first scan at the first tick, then daily, every 3 h while short; kept on disk and read back', async () => {
@@ -361,12 +454,13 @@ const report = (): DiskUsageReport => ({
   roots: [walkOf('V:\\ffw', 2_400_000)],
 });
 
-test('renderDiskUsage: df, the tree largest first with sizes, counts and times, secret folders named only', () => {
+test('renderDiskUsage: df, the tree largest first with sizes, counts and times, secret folders counted, never named', () => {
   const text = renderDiskUsage(report(), { now: Date.parse('2026-12-04T13:00:00Z') });
   assert.match(text, /^lothdesktop: disk breakdown scanned 2026-12-04 12:00Z \(60 min ago, asked\), took 10 min, complete; test walker\./);
   assert.match(text, /V:\\ffw: 100 GB free of 1000 GB \(90% used\)/);
   assert.match(text, /^V:\\ffw {2}75\.0 GB, 2\.4M files/m);
-  assert.match(text, /\(left out, secret: daemon\/secrets\)/);
+  assert.match(text, /\(1 secret folder left out: not listed, not counted\)/);
+  assert.doesNotMatch(text, /daemon\/secrets/);
   const lines = text.split('\n');
   const cache = lines.findIndex((l) => l.startsWith('  cache  55.0 GB'));
   const sandboxes = lines.findIndex((l) => l.startsWith('  sandboxes  20.0 GB'));

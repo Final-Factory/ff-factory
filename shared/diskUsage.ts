@@ -26,6 +26,8 @@ export interface WalkNode {
   u?: 1;
   /** When its unit walk ran (ms since the epoch); absent on a unit: never walked yet. */
   at?: number;
+  /** When a unit walk was last tried, finished or cut short (ms since the epoch): units are taken stalest by max(at, t) first. */
+  t?: number;
 }
 
 export interface WalkResult {
@@ -39,8 +41,8 @@ export interface WalkResult {
   entries: number;
   ms: number;
   nodes: WalkNode[];
-  /** Folders left out by name (secret folders): their names only, never what is in them. */
-  skipped?: string[];
+  /** Secret folders left out by name: how many, never their names nor what is in them. */
+  secret?: number;
   /** Why the walk could not start or stopped early. */
   error?: string;
   /**
@@ -256,7 +258,7 @@ export function renderDiskUsage(r: DiskUsageReport, o: RenderOptions = {}): stri
     }
     const head = `${prefix}  ${gbText(tree.bytes)}, ${countText(tree.files)} files, ${countText(tree.dirs)} folders, newest ${timeText(tree.newest)}; walked ${countText(w.entries)} entries in ${agoText(w.ms).replace(/^0 min$/, '<1 min')}${unitsText(w, now)}${w.complete ? '' : '; NOT COMPLETE: the time budget ran out, so some numbers are floors or older'}${w.error ? ` (${w.error})` : ''}`;
     out.push(head);
-    if (w.skipped?.length) out.push(`  (left out, secret: ${w.skipped.join(', ')})`);
+    if (w.secret) out.push(`  (${w.secret} secret folder${w.secret === 1 ? '' : 's'} left out: not listed, not counted)`);
     const root = rollUp(w);
     const per = o.perFolder ?? (o.focus ? 50 : 8);
     const minBytes = (o.minShare ?? 0.02) * root.bytes;

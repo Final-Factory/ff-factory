@@ -96,10 +96,11 @@ static class FfDiskUsage
     static string Walk(string root, int maxDepth, bool shallow, Stopwatch sw, long deadlineMs)
     {
         long t0 = sw.ElapsedMilliseconds;
+        string given = root; // echoed as given: the daemon matches each line to the folder it asked by it
         root = root.TrimEnd('\\', '/');
         if (root.EndsWith(":")) root += "\\";
         var nodes = new List<Node>();
-        var skipped = new List<string>();
+        int secret = 0; // secret folders left out: counted, never named (lothsahn: "leave secret folders out of the output")
         string error = null;
         var rootAttrs = File.Exists(root) ? FileAttributes.Normal : (Directory.Exists(root) ? File.GetAttributes(root) : (FileAttributes)0);
         if (rootAttrs == 0 || (rootAttrs & FileAttributes.Directory) == 0) error = "not a folder";
@@ -137,7 +138,7 @@ static class FfDiskUsage
                     if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
                     {
                         string rel = dir.Rel.Length > 0 ? dir.Rel + "/" + name : name;
-                        if (skip.Contains(name)) { if (skipped.Count < 20) skipped.Add(rel); continue; }
+                        if (skip.Contains(name)) { secret++; continue; }
                         int depth = dir.Depth + 1;
                         if (shallow && depth == maxDepth) { nodes.Add(new Node { P = rel, M = m, U = true }); continue; }
                         int into = dir.Node;
@@ -156,18 +157,13 @@ static class FfDiskUsage
         foreach (Dir left in stack) nodes[left.Node].I = true;
 
         var sb = new StringBuilder(1 << 12);
-        sb.Append("{\"root\":"); Esc(sb, root);
+        sb.Append("{\"root\":"); Esc(sb, given);
         sb.Append(",\"sizeKind\":\"apparent\",\"maxDepth\":").Append(maxDepth);
         sb.Append(",\"complete\":").Append(error == null && !stopped && stack.Count == 0 ? "true" : "false");
         sb.Append(",\"entries\":").Append(entries).Append(",\"ms\":").Append(sw.ElapsedMilliseconds - t0);
         sb.Append(",\"io\":"); Esc(sb, ioShown);
         if (error != null) { sb.Append(",\"error\":"); Esc(sb, error); }
-        if (skipped.Count > 0)
-        {
-            sb.Append(",\"skipped\":[");
-            for (int k = 0; k < skipped.Count; k++) { if (k > 0) sb.Append(','); Esc(sb, skipped[k]); }
-            sb.Append(']');
-        }
+        if (secret > 0) sb.Append(",\"secret\":").Append(secret);
         sb.Append(",\"nodes\":[");
         for (int k = 0; k < nodes.Count; k++)
         {
@@ -226,7 +222,18 @@ static class FfDiskUsage
         foreach (string line in input.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
         {
             if (sw.ElapsedMilliseconds >= budgetMs) break;
-            write(Walk(line, 0, false, sw, budgetMs));
+            // One folder that throws (a path too long, attributes unreadable) gets an error line, and the pass goes on.
+            string result;
+            try { result = Walk(line, 0, false, sw, budgetMs); }
+            catch (Exception e)
+            {
+                var sb = new StringBuilder();
+                sb.Append("{\"root\":"); Esc(sb, line);
+                sb.Append(",\"sizeKind\":\"apparent\",\"maxDepth\":0,\"complete\":false,\"entries\":0,\"ms\":0,\"error\":"); Esc(sb, e.GetType().Name + ": " + e.Message);
+                sb.Append(",\"nodes\":[]}\n");
+                result = sb.ToString();
+            }
+            write(result);
         }
         return 0;
     }

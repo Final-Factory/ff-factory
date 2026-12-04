@@ -255,7 +255,7 @@ export class DiskUsage {
     if (refresh && !this.current) {
       const age = this.last ? this.now() - Date.parse(this.last.finishedAt) : Infinity;
       if (age < REFRESH_FLOOR_MS) note = `not rescanned: the last scan ended ${Math.round(age / 60_000)} min ago (a new one is taken at most every ${REFRESH_FLOOR_MS / 60_000} min)`;
-      else void this.run('asked');
+      else this.run('asked').catch((e) => this.d.log(`disk usage: the scan failed: ${(e as Error).message}`));
     }
     return { ...(this.last ? { report: this.last } : {}), ...(this.current ? { running: { since: this.current.since, why: this.current.why } } : {}), ...(note ? { note } : {}) };
   }
@@ -310,43 +310,61 @@ export class DiskUsage {
       turn.set(top, k + 1);
       rank.set(u, k);
     }
-    units.sort((a, b) => (a.prior?.at ?? -1) - (b.prior?.at ?? -1) || rank.get(a)! - rank.get(b)!);
+    // The stalest first by the last time a unit was tried, not the age of its numbers: a unit whose walk the budget cuts
+    // short keeps its earlier whole count (and that count's age) but goes to the back, so one huge folder cannot take every
+    // scan's budget and leave the rest stale for ever (review w8127).
+    const stale = (u: (typeof units)[number]) => Math.max(u.prior?.at ?? -1, u.prior?.t ?? -1);
+    units.sort((a, b) => stale(a) - stale(b) || rank.get(a)! - rank.get(b)!);
+    // Each result is matched to its folder by the root it echoes, never by its place in the output.
     const walked = new Map<string, WalkResult>();
     let unitError: string | undefined;
     if (units.length && left() >= 5_000) {
       const w = await this.d.walk({ ...base, units: units.map((u) => u.abs), depth: 0, budgetMs: left() });
       how ||= w.how ?? '';
-      w.results.forEach((r, k) => {
-        if (units[k]) walked.set(units[k].abs, r);
-      });
+      for (const r of w.results) walked.set(r.root, r);
       unitError = w.error;
     }
     const at = this.now();
     for (const u of units) {
       const r = walked.get(u.abs);
       const n = u.node;
-      // A walk the budget cut short is a floor: an earlier whole count of the same folder is kept over it.
-      const keepPrior = r && !r.complete && u.prior?.at !== undefined && !u.prior.i;
-      if (r && !r.error && !keepPrior) {
-        let b = 0, f = 0, d = 0, m = n.m, l = 0, e = 0;
-        for (const x of r.nodes) {
-          b += x.b;
-          f += x.f;
-          d += x.d;
-          m = Math.max(m, x.m);
-          l += x.l ?? 0;
-          e += x.e ?? 0;
-        }
-        Object.assign(n, { b, f, d, m, at }, l ? { l } : {}, e ? { e } : {}, r.complete ? {} : { i: 1 as const });
-        u.shape.entries += r.entries;
-        if (r.skipped?.length) u.shape.skipped = [...(u.shape.skipped ?? []), ...r.skipped.map((s) => `${n.p}/${s}`)].slice(0, 20);
-        if (r.sizeKind === 'allocated') u.shape.sizeKind = 'allocated';
-      } else if (u.prior?.at) {
-        const { b, f, d, m, l, e, i, at: was } = u.prior;
+      const prior = u.prior?.at !== undefined ? u.prior : undefined;
+      const keep = () => {
+        const { b, f, d, m, l, e, i, at: was } = prior!;
         Object.assign(n, { b, f, d, m: Math.max(m, n.m), at: was }, l ? { l } : {}, e ? { e } : {}, i ? { i } : {});
-      } else {
-        n.i = 1;
+      };
+      if (!r) {
+        // Not reached in this scan: its last counts, with their age, and when it was last tried.
+        if (prior) keep();
+        else n.i = 1;
+        if (u.prior?.t !== undefined) n.t = u.prior.t;
+        continue;
       }
+      n.t = at;
+      if (r.error) {
+        if (prior) keep();
+        else n.i = 1;
+        n.e = (n.e ?? 0) + 1;
+        continue;
+      }
+      let b = 0, f = 0, d = 0, m = n.m, l = 0, e = 0;
+      for (const x of r.nodes) {
+        b += x.b;
+        f += x.f;
+        d += x.d;
+        m = Math.max(m, x.m);
+        l += x.l ?? 0;
+        e += x.e ?? 0;
+      }
+      // A walk the budget cut short is a floor: an earlier whole count, or a larger earlier floor, is kept over it.
+      if (!r.complete && prior && (!prior.i || prior.b >= b)) {
+        keep();
+        continue;
+      }
+      Object.assign(n, { b, f, d, m, at }, l ? { l } : {}, e ? { e } : {}, r.complete ? {} : { i: 1 as const });
+      u.shape.entries += r.entries;
+      if (r.secret) u.shape.secret = (u.shape.secret ?? 0) + r.secret;
+      if (r.sizeKind === 'allocated') u.shape.sizeKind = 'allocated';
     }
     for (const s of shapes) {
       const mine = units.filter((u) => u.shape === s);

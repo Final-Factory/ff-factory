@@ -34,7 +34,8 @@ What a line's numbers lack is said on it:
   kept from earlier ones (with the oldest's age), and not walked yet.
 - `INCOMPLETE`: a walk cut off by the time budget; its numbers are a floor.
 
-Secret folders are named on a `left out, secret` line, and nothing in them is listed or counted.
+Secret folders are never named: a root's `N secret folders left out` line counts them, and nothing in them is listed
+or counted (lothsahn: "leave secret folders out of the output"; the kept file holds the count only).
 
 ## What it walks
 
@@ -62,9 +63,12 @@ folder of `tools-medium` and every other folder read 0 (measured, below). So a s
 1. **Shape**: each root is listed to its depth (3 for the install folder) without entering the deepest folders, the
    *units* (`cache/slots/<name>`, `sandboxes/<id>/<part>`). This pass gets at most half the budget.
 2. **Units**: one walker reads the units' paths on stdin and walks each whole, one JSON line each: the units never walked
-   first, then the one whose last walk is oldest, until the budget runs out.
-3. **Merge**: a unit walked now gets its counts and the time (`at`). A unit not reached keeps its counts and `at` from the
-   last kept report. A root is complete only when its shape pass finished and all its units were walked in this scan.
+   first, then the one last tried longest ago, taking turns across the top folders, until the budget runs out. "Last
+   tried" is the later of its last whole count (`at`) and its last walk of any kind (`t`), so a huge folder the budget
+   cuts short goes to the back and cannot take every scan's budget (review w8127).
+3. **Merge**: results are matched to their units by the path each echoes. A unit walked now gets its counts and the time
+   (`at`). A walk cut short is a floor: an earlier whole count, or a larger earlier floor, is kept over it. A unit not
+   reached keeps its counts and `at` from the last kept report. A root is complete only when its shape pass finished and all its units were walked in this scan.
 
 So each scan refreshes the stalest folders first, and a few scans fill in the whole tree even on a disk too busy to walk
 it in one.

@@ -43,7 +43,8 @@ export function walkTree(o: WalkOptions): WalkResult {
   const skip = new Set(o.skip.map((s) => s.toLowerCase()));
   const windows = process.platform === 'win32';
   const nodes: WalkNode[] = [];
-  const skipped: string[] = [];
+  // Secret folders left out: counted, never named (lothsahn: "leave secret folders out of the output").
+  let secret = 0;
   const seenLinks = new Set<string>();
   let entries = 0;
   let sizeKind: WalkResult['sizeKind'] = windows ? 'apparent' : 'allocated';
@@ -101,7 +102,7 @@ export function walkTree(o: WalkOptions): WalkResult {
       if (st.isDirectory()) {
         const rel = dir.rel ? `${dir.rel}/${d.name}` : d.name;
         if (skip.has(d.name.toLowerCase())) {
-          if (skipped.length < 20) skipped.push(rel);
+          secret++;
           continue;
         }
         // Another volume mounted inside (du -x): not walked.
@@ -139,7 +140,7 @@ export function walkTree(o: WalkOptions): WalkResult {
   }
   for (const left of stack) nodes[left.node]!.i = 1;
   for (const n of nodes) n.m = Math.round(n.m);
-  return { root: o.root, sizeKind, maxDepth: o.maxDepth, complete: !stopped && !stack.length, entries, ms: now() - t0, nodes, ...(skipped.length ? { skipped } : {}) };
+  return { root: o.root, sizeKind, maxDepth: o.maxDepth, complete: !stopped && !stack.length, entries, ms: now() - t0, nodes, ...(secret ? { secret } : {}) };
 }
 
 /**
