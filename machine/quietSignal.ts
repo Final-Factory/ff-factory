@@ -94,7 +94,7 @@ export function winQuietScript(targets: QuietTarget[], resume: boolean): string 
     `      if (!QueryFullProcessImageNameW(h, 0, s, ref n)) return "failed\\t" + c + "\\tQueryFullProcessImageName error " + Marshal.GetLastWin32Error();`,
     `      string name = System.IO.Path.GetFileName(s.ToString()).ToLowerInvariant();`,
     `      if (name.EndsWith(".exe")) name = name.Substring(0, name.Length - 4);`,
-    `      if (name != image) return "gone\\t" + c + "\\tthe pid runs " + name + " now";`,
+    `      if (id.Length == 0 && name != image) return "gone\\t" + c + "\\tthe pid runs " + name + " now";`,
     `      if (id.Length > 0 ? c.ToString() != id : c >= before) return "gone\\t" + c + "\\tanother process with the same pid, started later";`,
     `      int st = resume ? NtResumeProcess(h) : NtSuspendProcess(h);`,
     `      return (st == 0 ? "done\\t" : "failed\\t") + c + "\\t" + (st == 0 ? "" : "NTSTATUS 0x" + st.ToString("X8"));`,
@@ -154,35 +154,74 @@ async function ticksPerSecond(): Promise<number> {
   return clkTck;
 }
 
+/**
+ * Whether a pid is free: only ESRCH from kill(pid, 0) says no process has it. EPERM, or a kill that works, means one runs.
+ * w8112 finding A: a read that failed or timed out never counts as "no such process".
+ */
+export type PidProbe = (pid: number) => boolean;
+const pidFree: PidProbe = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+};
+
+/** The identity read for a pid: who runs it, or "gone" (no process has it, or it is a zombie), or "unknown" (the read failed). */
+type IdentRead = Ident | 'gone' | 'unknown';
+
 /** Linux: /proc/<pid>/stat's start ticks (field 22) and comm; macOS: ps's lstart (to the second) and comm. */
-async function identities(platform: NodeJS.Platform, pids: number[]): Promise<Map<number, Ident>> {
-  const out = new Map<number, Ident>();
+export async function identities(
+  platform: NodeJS.Platform,
+  pids: number[],
+  deps: { ps?: typeof run; readFile?: (f: string) => string; free?: PidProbe } = {},
+): Promise<Map<number, IdentRead>> {
+  const out = new Map<number, IdentRead>();
   if (!pids.length) return out;
+  const readFile = deps.readFile ?? ((f: string) => fs.readFileSync(f, 'utf8'));
+  const free = deps.free ?? pidFree;
   if (platform === 'linux') {
-    const hz = await ticksPerSecond();
-    const uptime = Number(fs.readFileSync('/proc/uptime', 'utf8').split(' ')[0]);
-    const boot = Date.now() - uptime * 1000;
+    let boot: number | undefined;
+    let hz = 100;
+    try {
+      hz = await ticksPerSecond();
+      boot = Date.now() - Number(readFile('/proc/uptime').split(' ')[0]) * 1000;
+    } catch {
+      // the start in ms is only for an entry with no id; one with an id is checked by its ticks
+    }
     for (const pid of pids) {
       let stat: string;
       try {
-        stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-      } catch {
+        stat = readFile(`/proc/${pid}/stat`);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        out.set(pid, (code === 'ENOENT' || code === 'ESRCH') && free(pid) ? 'gone' : 'unknown');
         continue;
       }
       const close = stat.lastIndexOf(')');
       const comm = stat.slice(stat.indexOf('(') + 1, close).toLowerCase();
       const rest = stat.slice(close + 2).split(' ');
-      if (rest[0] === 'Z' || rest[0] === 'X') continue;
+      if (rest[0] === 'Z' || rest[0] === 'X') {
+        out.set(pid, 'gone');
+        continue;
+      }
       const ticks = Number(rest[19]);
+      if (close < 0 || !Number.isFinite(ticks)) {
+        out.set(pid, 'unknown');
+        continue;
+      }
       out.set(pid, {
         id: rest[19],
-        started: boot + (ticks * 1000) / hz + 20,
+        started: boot === undefined ? Number.NaN : boot + (ticks * 1000) / hz + 20,
         image: comm,
       });
     }
     return out;
   }
-  const r = await run('ps', ['-o', 'pid=,lstart=,comm=', '-p', pids.join(',')], { timeoutMs: 30_000 });
+  const r = await (deps.ps ?? run)('ps', ['-o', 'pid=,lstart=,comm=', '-p', pids.join(',')], { timeoutMs: 30_000 });
+  // ps exits 1 when any pid is missing, so its code says little: a pid it does not list is gone only if kill(pid, 0) says so
+  for (const pid of pids) out.set(pid, free(pid) ? 'gone' : 'unknown');
   for (const line of r.stdout.split('\n')) {
     const m = /^\s*(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(line);
     if (!m) continue;
@@ -200,22 +239,43 @@ async function identities(platform: NodeJS.Platform, pids: number[]): Promise<Ma
 /** Linux's comm is cut at 15 characters. */
 const sameImage = (platform: NodeJS.Platform, want: string, got: string) => (platform === 'linux' ? want.slice(0, 15) === got : want === got);
 
-function check(platform: NodeJS.Platform, t: QuietTarget, i: Ident | undefined): string | undefined {
-  if (!i) return 'no such process';
+/**
+ * Why the process at this pid is not the target, or undefined when it is. With an id (it was suspended) the start alone is the
+ * identity, before and after SIGSTOP alike (w8112 finding B: an exec keeps the pid and the start but changes comm).
+ */
+function check(platform: NodeJS.Platform, t: QuietTarget, i: Ident): string | undefined {
+  if (t.id !== undefined) return i.id === t.id ? undefined : 'another process with the same pid, started later';
   if (!sameImage(platform, t.image, i.image)) return `the pid runs ${i.image} now`;
-  if (t.id !== undefined ? i.id !== t.id : i.started >= t.before - START_MARGIN_MS) return 'another process with the same pid, started later';
+  if (i.started >= t.before - START_MARGIN_MS) return 'another process with the same pid, started later';
   return undefined;
 }
 
-async function unixQuietSignal(platform: NodeJS.Platform, targets: QuietTarget[], resume: boolean): Promise<QuietResult[]> {
+export async function unixQuietSignal(
+  platform: NodeJS.Platform,
+  targets: QuietTarget[],
+  resume: boolean,
+  deps: Parameters<typeof identities>[2] & { kill?: (pid: number, sig: NodeJS.Signals) => void } = {},
+): Promise<QuietResult[]> {
+  const kill = deps.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
   const ids = await identities(
     platform,
     targets.map((t) => t.pid),
+    deps,
   );
   const res = new Map<number, QuietResult>();
   for (const t of targets) {
-    const i = ids.get(t.pid);
-    const bad = check(platform, t, i);
+    const i = ids.get(t.pid) ?? 'unknown';
+    if (i === 'gone') {
+      res.set(t.pid, { pid: t.pid, status: 'gone', err: 'no such process' });
+      continue;
+    }
+    if (i === 'unknown') {
+      res.set(t.pid, { pid: t.pid, status: 'failed', err: 'could not read the process' });
+      continue;
+    }
+    // w8112 finding F: an entry with no id (the daemon stopped between its suspend and its answer) is resumed by image only:
+    // its start in ms rests on the wall clock, and SIGCONT to a running process does nothing
+    const bad = resume && t.id === undefined ? (sameImage(platform, t.image, i.image) ? undefined : `the pid runs ${i.image} now`) : check(platform, t, i);
     if (bad) {
       res.set(t.pid, {
         pid: t.pid,
@@ -226,8 +286,8 @@ async function unixQuietSignal(platform: NodeJS.Platform, targets: QuietTarget[]
       continue;
     }
     try {
-      process.kill(t.pid, resume ? 'SIGCONT' : 'SIGSTOP');
-      res.set(t.pid, { pid: t.pid, status: 'done', id: i!.id });
+      kill(t.pid, resume ? 'SIGCONT' : 'SIGSTOP');
+      res.set(t.pid, { pid: t.pid, status: 'done', id: i.id });
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       res.set(
@@ -237,7 +297,7 @@ async function unixQuietSignal(platform: NodeJS.Platform, targets: QuietTarget[]
           : {
               pid: t.pid,
               status: 'failed',
-              id: i!.id,
+              id: i.id,
               err: (e as Error).message,
             },
       );
@@ -249,13 +309,15 @@ async function unixQuietSignal(platform: NodeJS.Platform, targets: QuietTarget[]
     const again = await identities(
       platform,
       stopped.map((t) => t.pid),
+      deps,
     );
     for (const t of stopped) {
-      const i = again.get(t.pid);
-      if (i?.id === res.get(t.pid)!.id) continue;
-      if (i) {
+      const i = again.get(t.pid) ?? 'unknown';
+      // w8112 finding A: not read again: it stays "done" (listed, resumed with the rest), never dropped while it may be stopped
+      if (i === 'unknown' || (i !== 'gone' && i.id === res.get(t.pid)!.id)) continue;
+      if (i !== 'gone') {
         try {
-          process.kill(t.pid, 'SIGCONT');
+          kill(t.pid, 'SIGCONT');
         } catch {
           // it ended
         }
@@ -263,7 +325,7 @@ async function unixQuietSignal(platform: NodeJS.Platform, targets: QuietTarget[]
       res.set(t.pid, {
         pid: t.pid,
         status: 'gone',
-        err: 'the pid changed owner while it was signalled',
+        err: i === 'gone' ? 'it exited' : 'the pid changed owner while it was signalled',
       });
     }
   }

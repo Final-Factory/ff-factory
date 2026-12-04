@@ -1177,13 +1177,16 @@ export class Daemon {
 
   /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
   exitWhenWritten(): Promise<void> {
-    // w8095: and until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json)
-    const quiet = new Promise<void>((r) => {
-      const t = setTimeout(r, 60_000);
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => undefined);
+  }
+
+  /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
+  quietResumed(capMs = 60_000): Promise<void> {
+    return new Promise<void>((r) => {
+      const t = setTimeout(r, capMs);
       t.unref?.();
       void this.quietReleased.finally(() => (clearTimeout(t), r()));
     });
-    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), quiet]).then(() => undefined);
   }
 
   /**
@@ -1196,7 +1199,8 @@ export class Daemon {
     log(text);
     this.send({ type: 'sandbox_event', text });
     this.shutdown();
-    setTimeout(() => process.exit(DAEMON_YIELD_EXIT), 500);
+    // w8112 finding D: it exits once what the bench turn paused is resumed too (capped), not after a bare 500 ms
+    void Promise.all([new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => process.exit(DAEMON_YIELD_EXIT));
   }
   /** The activity pause as the tray last set it, until the portal's machines.activityPause says the same (w1574). */
   private trayActivity?: { enabled: boolean; idleMinutes: number };
@@ -1559,7 +1563,7 @@ export class Daemon {
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       log: (line) => log(line),
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
-      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => cfg.root && writeQuietFile(cfg.root, st, log) } : {}),
+      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true) } : {}),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.

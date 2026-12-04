@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { BenchQuiet, PAUSE_CAP_MS, imageOf, isBuildTool, programOf, quietPicks, type QuietHolder, type QuietState } from './benchQuiet.ts';
 import { readEnvs } from './leftovers.ts';
-import { quietSignal, type QuietResult, type QuietTarget } from './quietSignal.ts';
+import { quietSignal, unixQuietSignal, type QuietResult, type QuietTarget } from './quietSignal.ts';
 import type { ProcEnv } from './leftovers.ts';
 import type { Proc } from './unity.ts';
 
@@ -214,6 +214,10 @@ function fakeEnforce(
     fresh?: () => Proc[];
     onSignal?: (t: QuietTarget[], resume: boolean) => void;
     fail?: boolean;
+    /** quiet.json cannot be written (w8112 finding C) */
+    writeFails?: boolean;
+    /** every resume answers "failed" (w8112 finding E: OpenProcess access denied) */
+    resumeFails?: () => boolean;
   } = {},
 ) {
   const starts = new Map<string, number>();
@@ -232,10 +236,11 @@ function fakeEnforce(
       signals.push({ pids: targets.map((t) => t.pid), resume });
       opts.onSignal?.(targets, resume);
       const out = targets.map((t): QuietResult => {
+        if (resume && opts.resumeFails?.()) return { pid: t.pid, status: 'failed', err: 'OpenProcess error 5' };
         const p = procs().find((x) => x.pid === t.pid);
         if (!p) return { pid: t.pid, status: 'gone', err: 'no such process' };
         const start = starts.get(keyOf(p)) ?? 0;
-        if (imageOf(p) !== t.image) return { pid: t.pid, status: 'gone', err: 'another image' };
+        if (t.id === undefined && imageOf(p) !== t.image) return { pid: t.pid, status: 'gone', err: 'another image' };
         if (t.id !== undefined ? t.id !== String(start) : start >= t.before) return { pid: t.pid, status: 'gone', err: 'started later' };
         const c = counts.get(keyOf(p)) ?? 0;
         counts.set(keyOf(p), resume ? Math.max(0, c - 1) : c + 1);
@@ -245,7 +250,11 @@ function fakeEnforce(
       return out;
     },
     read: () => file,
-    write: (s) => (file = s),
+    write: (s) => {
+      if (opts.writeFails) return false;
+      file = s;
+      return true;
+    },
     now,
   });
   /** The process at this pid now, and whether it is suspended. */
@@ -677,3 +686,144 @@ test(
     }
   },
 );
+
+// ---- w8112's review: a failed read is never "gone"; one identity before and after SIGSTOP; quiet.json must be written first
+
+/** A fake Unix: /proc stat lines or ps lines per pid, which pids kill(pid, 0) finds free, and the signals sent. */
+function fakeUnix(o: {
+  stat?: (pid: number, read: number) => string | NodeJS.ErrnoException;
+  ps?: (read: number) => { stdout: string; code: number; timedOut?: boolean };
+  free?: (pid: number) => boolean;
+}) {
+  const kills: string[] = [];
+  let reads = 0;
+  let psReads = 0;
+  const deps = {
+    readFile: (f: string) => {
+      if (f === '/proc/uptime') return '1000.00 1000.00';
+      const pid = Number(/\/proc\/(\d+)\/stat/.exec(f)![1]);
+      const r = o.stat!(pid, reads++);
+      if (typeof r !== 'string') throw r;
+      return r;
+    },
+    ps: async () => ({ stderr: '', ...o.ps!(psReads++) }),
+    free: o.free ?? (() => false),
+    kill: (pid: number, sig: NodeJS.Signals) => void kills.push(`${sig} ${pid}`),
+  };
+  return { deps, kills };
+}
+const statLine = (pid: number, comm: string, ticks: number) => `${pid} (${comm}) S ${Array(18).fill('0').join(' ')} ${ticks} 0 0`;
+const errno = (code: string) => Object.assign(new Error(code), { code });
+
+test('a read that fails or times out answers "failed", never "gone", so a paused process is never dropped (w8112 finding A)', async () => {
+  const before = Date.now();
+  // macOS: ps timed out and printed nothing; kill(pid, 0) finds the pid taken
+  const mac = fakeUnix({ ps: () => ({ stdout: '', code: 1, timedOut: true }) });
+  for (const resume of [false, true]) {
+    const [r] = await unixQuietSignal('darwin', [{ pid: 202, image: 'cargo', id: 'Mon Dec  1 10:00:00 2026', before }], resume, mac.deps);
+    assert.equal(r.status, 'failed', `resume=${resume}: ${r.err}`);
+  }
+  assert.deepEqual(mac.kills, []);
+  // ps did not list it and kill(pid, 0) says ESRCH: gone
+  const macGone = fakeUnix({ ps: () => ({ stdout: '', code: 1 }), free: () => true });
+  assert.equal((await unixQuietSignal('darwin', [{ pid: 202, image: 'cargo', id: 'x', before }], true, macGone.deps))[0].status, 'gone');
+  // Linux: EACCES or EIO on /proc/<pid>/stat is unknown; ENOENT with the pid free is gone; ENOENT with the pid taken is unknown
+  for (const [err, free, want] of [
+    ['EACCES', true, 'failed'],
+    ['EIO', false, 'failed'],
+    ['ENOENT', false, 'failed'],
+    ['ENOENT', true, 'gone'],
+  ] as const) {
+    const lin = fakeUnix({ stat: () => errno(err), free: () => free });
+    const [r] = await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', id: '500', before }], true, lin.deps);
+    assert.equal(r.status, want, `${err} free=${free}`);
+    assert.deepEqual(lin.kills, []);
+  }
+  // the read after SIGSTOP fails: it stays "done" (listed, resumed later), and is not continued
+  const after = fakeUnix({ stat: (pid, n) => (n === 0 ? statLine(pid, 'cargo', 500) : errno('EIO')) });
+  const [r] = await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', before: Number.POSITIVE_INFINITY }], false, after.deps);
+  assert.equal(r.status, 'done');
+  assert.equal(r.id, '500');
+  assert.deepEqual(after.kills, ['SIGSTOP 202']);
+  // and the BenchQuiet side: a resume answered "failed" keeps the entry in quiet.json until one is answered "done"
+  let failing = true;
+  let holder: QuietHolder | undefined = H;
+  const m = fakeEnforce(
+    () => holder,
+    () => PROCS,
+    () => 1_000,
+    undefined,
+    { resumeFails: () => failing },
+  );
+  await m.q.tick();
+  holder = undefined;
+  await m.q.tick();
+  await m.q.tick();
+  assert.equal(m.file()?.paused.length, 8);
+  failing = false;
+  await m.q.tick();
+  assert.equal(m.file()?.paused.length, 0);
+  assert.ok(!m.anySuspended());
+});
+
+test('the check after SIGSTOP and the resume use one identity, the start: an exec between them drops nothing (w8112 finding B)', async () => {
+  // cargo execs rustc (same pid, same start ticks, new comm) between the suspend's two reads, and before the resume
+  const u = fakeUnix({ stat: (pid, n) => statLine(pid, n === 0 ? 'cargo' : 'rustc', 500) });
+  const [s] = await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', before: Number.POSITIVE_INFINITY }], false, u.deps);
+  assert.equal(s.status, 'done');
+  const [r] = await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', id: s.id, before: 0 }], true, u.deps);
+  assert.equal(r.status, 'done');
+  assert.deepEqual(u.kills, ['SIGSTOP 202', 'SIGCONT 202']);
+  // a pid that another process took (another start) is still never signalled on resume
+  const o = fakeUnix({ stat: (pid) => statLine(pid, 'cargo', 900) });
+  assert.equal((await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', id: '500', before: 0 }], true, o.deps))[0].status, 'gone');
+  assert.deepEqual(o.kills, []);
+});
+
+test('an entry with no start id is resumed by its image, whatever the wall clock says (w8112 finding F)', async () => {
+  // the daemon stopped between SIGSTOP and its answer: the entry has `before` but no id, and the clock moved since
+  const u = fakeUnix({ stat: (pid) => statLine(pid, 'cargo', 10_000_000) });
+  const [r] = await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', before: 0 }], true, u.deps);
+  assert.equal(r.status, 'done');
+  assert.deepEqual(u.kills, ['SIGCONT 202']);
+  // another program at that pid is not continued
+  const v = fakeUnix({ stat: (pid) => statLine(pid, 'bash', 1) });
+  assert.equal((await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', before: Date.now() }], true, v.deps))[0].status, 'gone');
+  assert.deepEqual(v.kills, []);
+});
+
+test('quiet.json that cannot be written pauses nothing (w8112 finding C)', async () => {
+  const m = fakeEnforce(
+    () => H,
+    () => PROCS,
+    () => 1_000,
+    undefined,
+    { writeFails: true },
+  );
+  await m.q.tick();
+  assert.equal(m.signals.length, 0);
+  assert.ok(!m.anySuspended());
+  assert.deepEqual(m.q.pausedNow(), []);
+  assert.ok(m.lines.some((l) => l.includes('quiet.json could not be written, so nothing is paused')));
+});
+
+test('a process that never resumes is said once a minute, not every tick (w8112 finding E)', async () => {
+  let t = 1_000;
+  let holder: QuietHolder | undefined = H;
+  const m = fakeEnforce(
+    () => holder,
+    () => PROCS,
+    () => t,
+    undefined,
+    { resumeFails: () => true },
+  );
+  await m.q.tick();
+  holder = undefined;
+  for (let i = 0; i < 12; i++, t += 5_000) await m.q.tick();
+  const said = (l: string) => l.includes('could not resume') && l.includes(' 202:');
+  assert.equal(m.lines.filter(said).length, 1);
+  t += 5_000;
+  await m.q.tick();
+  assert.equal(m.lines.filter(said).length, 2);
+  assert.ok(m.anySuspended());
+});

@@ -180,16 +180,18 @@ export function readQuietFile(root: string): QuietState | undefined {
   }
 }
 
-/** Written whole (rename); errors are logged, never thrown. */
-export function writeQuietFile(root: string, s: QuietState, log: (t: string) => void = () => undefined) {
+/** Written whole (rename); errors are logged, never thrown. False when it could not be written (w8112 finding C). */
+export function writeQuietFile(root: string, s: QuietState, log: (t: string) => void = () => undefined): boolean {
   const file = quietFile(root);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(s));
     fs.renameSync(tmp, file);
+    return true;
   } catch (e) {
     log(`bench quiet: could not write ${file}: ${(e as Error).message}`);
+    return false;
   }
 }
 
@@ -207,7 +209,8 @@ export interface BenchQuietDeps {
   signal?: QuietSignal;
   /** quiet.json, read once at the start in every mode and written on every change. */
   read?(): QuietState | undefined;
-  write?(s: QuietState): void;
+  /** False when quiet.json could not be written: then nothing new is paused (w8112 finding C). */
+  write?(s: QuietState): boolean;
   now?(): number;
 }
 
@@ -226,6 +229,8 @@ export class BenchQuiet {
   private pausedTicket = '';
   /** When this ticket first paused each process (by key): one paused PAUSE_CAP_MS since is never paused again in it. */
   private first = new Map<string, number>();
+  /** When "could not resume" was last said for each entry (w8112 finding E). */
+  private resumeSaid = new Map<string, number>();
   private loaded = false;
   private readonly d: BenchQuietDeps;
   constructor(d: BenchQuietDeps) {
@@ -241,12 +246,14 @@ export class BenchQuiet {
     return [...this.paused.values()];
   }
 
-  private save() {
-    this.d.write?.({
-      ticket: this.pausedTicket,
-      paused: [...this.paused.values()],
-      first: Object.fromEntries(this.first),
-    });
+  private save(): boolean {
+    return (
+      this.d.write?.({
+        ticket: this.pausedTicket,
+        paused: [...this.paused.values()],
+        first: Object.fromEntries(this.first),
+      }) ?? true
+    );
   }
 
   /** w8095 finding 2: quiet.json is read in every mode, so a switch to "warn" or "off" still resumes what it lists. */
@@ -297,8 +304,19 @@ export class BenchQuiet {
       if (r?.status === 'done' || r?.status === 'gone') {
         (r.status === 'done' ? done : gone).push(p);
         this.paused.delete(keyOf(p));
-      } else this.d.log(`bench quiet: ${this.pausedTicket}: could not resume ${p.image} ${p.pid}: ${r?.err ?? 'no answer'} (kept; tried again)`);
+      } else {
+        // w8112 finding E: said once a minute per process, not on every 5 s tick
+        const k = keyOf(p);
+        const last = this.resumeSaid.get(k);
+        if (last === undefined || this.now() - last >= 60_000) {
+          this.resumeSaid.set(k, this.now());
+          this.d.log(
+            `bench quiet: ${this.pausedTicket}: could not resume ${p.image} ${p.pid}: ${r?.err ?? 'no answer'} (kept; tried again every tick, said once a minute)`,
+          );
+        }
+      }
     }
+    for (const k of this.resumeSaid.keys()) if (!this.paused.has(k)) this.resumeSaid.delete(k);
     this.save();
     if (done.length) this.d.log(`bench quiet: ${this.pausedTicket}: resumed ${done.length} process(es) (${why}, w7737): ${listOf(done)}`);
     if (gone.length) this.d.log(`bench quiet: ${this.pausedTicket}: ${gone.length} paused process(es) ended meanwhile: ${listOf(gone)}`);
@@ -407,7 +425,12 @@ export class BenchQuiet {
       });
       // w8095 finding 3: listed before the suspend, so a daemon that dies during it still resumes them
       for (const q of list) this.paused.set(keyOf(q), q);
-      this.save();
+      if (!this.save()) {
+        // w8112 finding C: not on disk, so a daemon that dies would forget them: none is paused
+        for (const q of list) this.paused.delete(keyOf(q));
+        this.d.log(`bench quiet: ${h.ticket}: quiet.json could not be written, so nothing is paused (w8112)`);
+        return;
+      }
       const res = await this.signal(list, false);
       const done: QuietPaused[] = [];
       for (const q of list) {
