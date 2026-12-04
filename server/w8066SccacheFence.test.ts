@@ -123,7 +123,7 @@ const listenTcp = () =>
 const listenUnix = (p: string) =>
   new Promise<net.Server>((res, rej) => {
     const s = net.createServer((c) => c.end()).on('error', rej);
-    s.listen(p, () => res(s));
+    s.listen({ path: p }, () => res(s));
   });
 const freePoolPort = async () => {
   for (let p = 4990; p > 4300; p--) {
@@ -137,8 +137,8 @@ const freePoolPort = async () => {
   throw new Error('no free pool port');
 };
 test('live macOS: a fenced process reaches neither a pool port nor another holder\'s slot socket (nor a link to it); its own socket and other ports stay open', { skip: (process.platform !== 'darwin' && 'needs macOS') || (nested && 'already inside a sandbox (a fenced worker): sandbox-exec cannot nest; the profile is compiled above') }, async () => {
-  const tmp = fs.realpathSync(os.tmpdir());
-  const root = fs.mkdtempSync(path.join(tmp, 'w8066-root-'));
+  // a short root: a UNIX socket path holds 104 bytes, and the runner's temp folder is deep
+  const root = fs.realpathSync(fs.mkdtempSync('/tmp/w8066-'));
   const slot = path.join(root, 'ffu-sandboxes', 'slot1', 'sccache-tmp');
   fs.mkdirSync(slot, { recursive: true });
   const probe = path.join(root, 'probe.py');
@@ -147,15 +147,16 @@ test('live macOS: a fenced process reaches neither a pool port nor another holde
   const other = path.join(slot, `srv-${slotServerTag('sess-B')}.sock`);
   const link = path.join(root, 'tmp-link.sock');
   fs.symlinkSync(other, link);
-  const servers = [await freePoolPort(), await listenTcp(), await listenUnix(own), await listenUnix(other)];
-  const [pool, free] = servers.map((s) => (s.address() as net.AddressInfo).port);
+  const servers: net.Server[] = [];
   try {
+    servers.push(await freePoolPort(), await listenTcp(), await listenUnix(own), await listenUnix(other));
+    const [pool, free] = servers.map((s) => (s.address() as net.AddressInfo).port);
     const f: WorkerFence = { kind: 'seatbelt', root, home: fs.realpathSync(os.homedir()), darwinTemp: path.join(root, 'no-t'), darwinCache: path.join(root, 'no-c'), sccacheHolder: 'sess-A' };
     const run = (kind: string, where: string) =>
       new Promise<string>((res) => {
         const [c, ...a] = fencedArgv(f, '/usr/bin/python3', ['-I', probe, kind, where]);
         let out = '';
-        const p = spawn(c!, a, { stdio: ['ignore', 'pipe', 'inherit'] });
+        const p = spawn(c!, a, { stdio: ['ignore', 'pipe', 'inherit'], timeout: 20_000 });
         p.stdout.on('data', (d) => (out += d));
         p.on('close', () => res(out.trim()));
       });
@@ -176,13 +177,14 @@ test('live Linux: ff-landlock --deny-tcp refuses a pool port and leaves another 
   const dir = tmpDir('w8066-ll-');
   const probe = path.join(dir, 'probe.py');
   fs.writeFileSync(probe, PROBE);
-  const servers = [await freePoolPort(), await listenTcp()];
-  const [pool, free] = servers.map((s) => (s.address() as net.AddressInfo).port);
+  const servers: net.Server[] = [];
   try {
+    servers.push(await freePoolPort(), await listenTcp());
+    const [pool, free] = servers.map((s) => (s.address() as net.AddressInfo).port);
     const run = (port: number) =>
       new Promise<string>((res) => {
         let out = '';
-        const p = spawn('python3', [LANDLOCK, '--rw', '/dev', '--deny-tcp', fencedDenyTcpText(), '--', 'python3', '-I', probe, 'tcp', String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
+        const p = spawn('python3', [LANDLOCK, '--rw', '/dev', '--deny-tcp', fencedDenyTcpText(), '--', 'python3', '-I', probe, 'tcp', String(port)], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 20_000 });
         p.stdout.on('data', (d) => (out += d));
         p.on('close', () => res(out.trim()));
       });

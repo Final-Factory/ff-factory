@@ -18,6 +18,7 @@ import { DAEMON_CHOICE_KEYS } from '../shared/machineConfig.ts';
 import { FEATURE_KEYS, NON_FEATURE_KEYS } from '../shared/machineBaseline.ts';
 import { sccacheLayout } from './agentSccache.ts';
 import { tmpDir } from './testTmp.ts';
+import { reservePort } from './testPorts.ts';
 
 /**
  * w7864: the shared Rust compile cache of the ffu builds (docs/ffu-sandboxes.md "The compile cache"): daemon.json's
@@ -346,7 +347,7 @@ if (arg === '--server') {
     c.on('data', (d) => { if (String(d).startsWith('stop')) { c.end('stopped\\n'); process.exit(0); } c.end(body + '\\n'); });
   });
   if (sock === undefined) srv.listen(port, '127.0.0.1');
-  else srv.listen(sock);
+  else srv.listen({ path: sock });
   process.on('exit', forget);
   setTimeout(() => process.exit(0), 20000);
 } else if (arg === '--start-server') {
@@ -391,7 +392,7 @@ function fakeServerAt(t: { after: (f: () => void) => void }, exe: string, at: Sl
 
 /** A stand-in server of its own on a free port, stopped when the test ends. */
 async function fakeServer(t: { after: (f: () => void) => void }, exe: string, env: Record<string, string>): Promise<number> {
-  const port = await freePort();
+  const port = await takePort();
   fakeServerAt(t, exe, { port }, env);
   return port;
 }
@@ -407,7 +408,7 @@ const HOLDER = 'test-holder';
  */
 async function liveAddr(tmp: string, holder = HOLDER): Promise<{ at: SlotServerAddr; ports: Record<string, number> }> {
   fs.mkdirSync(tmp, { recursive: true });
-  const port = process.platform === 'win32' ? await freePort() : undefined;
+  const port = process.platform === 'win32' ? await takePort() : undefined;
   const at = slotServerAddr({ platform: process.platform, port, tmp, holder });
   assert.ok(at, `a socket address for ${tmp}`);
   return { at, ports: port === undefined ? {} : { '1': port } };
@@ -431,13 +432,8 @@ async function answeringListener(t: { after: (f: () => void) => void }): Promise
 }
 
 /** A port nothing listens on (just now). */
-async function freePort(): Promise<number> {
-  const s = net.createServer();
-  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
-  const p = (s.address() as net.AddressInfo).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return p;
-}
+/** A port no other test takes (server/testPorts.ts) and nothing listens on. */
+const takePort = reservePort;
 
 const slotEnv = (dir: string, port: number, extra: Record<string, string> = {}) => ({ SCCACHE_SERVER_PORT: String(port), SCCACHE_DIR: dir, SCCACHE_LOCAL_RW_MODE: 'READ_ONLY', ...extra });
 
@@ -451,18 +447,18 @@ async function muteAt(t: { after: (f: () => void) => void }, at: SlotServerAddr)
 test('startSccacheServer: a free port starts and is this slot\'s; a server of its own already up is usable', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-fake-', t);
   const exe = fakeSccache(dir);
-  const port = await freePort();
+  const port = await takePort();
   stopAtEnd(t, exe, { port });
   assert.equal(startSccacheServer(exe, slotEnv(dir, port), 3000), true, 'a free port: the start, then the check');
   assert.equal(startSccacheServer(exe, slotEnv(dir, port), 3000), true, 'again: the start exits 2, the server there is this slot\'s');
-  const hang = await freePort();
+  const hang = await takePort();
   assert.equal(startSccacheServer(exe, slotEnv(dir, hang, { FAKE_MODE: 'hang' }), 400), false, 'a start that does not return in time, nothing on the port');
 });
 
 test('startSccacheServer: a start that gets no server, exit 0 with empty stats (effective_cache_mode null), is no server', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-nosrv-', t);
   const exe = fakeSccache(dir);
-  const port = await freePort();
+  const port = await takePort();
   const r = spawnSync(exe, ['--show-stats'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(port) }, encoding: 'utf8' });
   assert.equal(r.status, 0, 'the program itself says nothing is wrong with nothing listening');
   assert.equal(JSON.parse(r.stdout).effective_cache_mode, null);
@@ -1419,7 +1415,7 @@ test('healthAnswers: a 2xx answers; a 503, a closed port and a port that accepts
   assert.equal(await healthAnswers(`http://127.0.0.1:${await answeringListener(t)}`), true);
   assert.equal(await healthAnswers((await cacheStandIn(t, 503, 404)).url), false, 'a server that is up and unwell');
   assert.equal(await healthAnswers((await cacheStandIn(t, 204, 404)).url + '/'), true, 'a trailing slash is not two');
-  assert.equal(await healthAnswers(`http://127.0.0.1:${await freePort()}`), false);
+  assert.equal(await healthAnswers(`http://127.0.0.1:${await takePort()}`), false);
   assert.equal(await healthAnswers('http://127.0.0.1:1x'), false, 'an address that does not parse');
   // the store behind the health endpoint: GET <url>/cache/<prefix>/.sccache_check, any HTTP code answers, a stall or refusal fails
   const ok = await cacheStandIn(t, 200, 404);
@@ -1441,7 +1437,7 @@ test('healthAnswers: a 2xx answers; a 503, a closed port and a port that accepts
   const t1 = Date.now();
   assert.equal(await healthAnswers(mute), false);
   assert.ok(Date.now() - t1 < 4000, 'the default total is 2 s');
-  assert.equal(await listening(await freePort()), false);
+  assert.equal(await listening(await takePort()), false);
   assert.equal(await listening(Number(new URL(mute).port)), true);
 });
 
@@ -1465,7 +1461,7 @@ test('realBreakerDeps (stand-in program): a server is the slot\'s with the remot
   assert.equal(await d.inspect(slot(remote, 'slot2')), undefined, 'another slot\'s checkout: not this slot\'s server');
   const rw = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite', ...sccacheChain });
   assert.equal(await d.inspect(slot(rw)), undefined, 'a runner\'s READ_WRITE server on the port is not left to the breaker');
-  const free = await freePort();
+  const free = await takePort();
   assert.equal(await d.inspect(slot(free)), undefined);
   assert.equal(await listening(free), false, 'asking started nothing');
   const sock = (await liveAddr(path.join(dir, 'sock'))).at;
@@ -1507,7 +1503,7 @@ test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf f
   assert.deepEqual(await d.inspect(slot), { remote: false }, 'local-only without the daemon having started it');
   assert.equal(slotServerOk(exe, slotEnv(dir, port, { SCCACHE_CONF: env.SCCACHE_CONF, SCCACHE_BASEDIRS: env.SCCACHE_BASEDIRS })), true);
   // no program placed: nothing is done; a program that cannot be run with nothing listening: the file is local-only and the marker left
-  const dead = { id: 'slot2', at: { port: await freePort() }, checkout: '/w/slot2/ffu', tmp: path.join(dir, 'slot2', 'sccache-tmp') };
+  const dead = { id: 'slot2', at: { port: await takePort() }, checkout: '/w/slot2/ffu', tmp: path.join(dir, 'slot2', 'sccache-tmp') };
   assert.equal(await realBreakerDeps({ sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).dropRemote(dead), false);
   assert.ok(!fs.existsSync(dead.tmp));
   const broken = realBreakerDeps({ sccache: () => path.join(dir, 'no-such-sccache'), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
@@ -1840,7 +1836,7 @@ test('real sccache: the slot\'s server starts READ_ONLY on a folder it cannot wr
   fs.writeFileSync(path.join(crate, 'src', 'lib.rs'), 'pub fn f() -> u32 { 7 }\n');
   const cargo = (target: string, env: Record<string, string>) => spawnSync('cargo', ['build', '--target-dir', path.join(dir, target)], { cwd: crate, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 });
   // a CI runner (read-write, with the same base dir: the key holds it) fills the folder
-  const rw = { RUSTC_WRAPPER: REAL!, SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(await freePort()), SCCACHE_CACHE_SIZE: '1G', SCCACHE_BASEDIRS: dir, CARGO_INCREMENTAL: '0', ...ciCargoEnv() };
+  const rw = { RUSTC_WRAPPER: REAL!, SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(await takePort()), SCCACHE_CACHE_SIZE: '1G', SCCACHE_BASEDIRS: dir, CARGO_INCREMENTAL: '0', ...ciCargoEnv() };
   assert.equal(cargo('t-rw', rw).status, 0);
   run(REAL!, ['--stop-server'], rw);
   // and nothing can write or delete there
@@ -1941,7 +1937,7 @@ test('real sccache: with a reachable cache server the slot\'s server runs disk,w
   fs.mkdirSync(cache);
   const slotTmp = path.join(dir, 'slot-tmp');
   fs.mkdirSync(slotTmp);
-  const port = process.platform === 'win32' ? await freePort() : undefined;
+  const port = process.platform === 'win32' ? await takePort() : undefined;
   // a holder's server is at the slot's port on Windows (the next holder's take replaces it), elsewhere at a socket of the holder's own
   const atOf = (holder: string) => slotServerAddr({ platform: process.platform, port, tmp: slotTmp, holder })!;
   t.after(() => void ['A', 'B'].forEach((h) => run(REAL!, ['--stop-server'], atEnv(atOf(h))))); // always the slot's own addresses
@@ -2001,7 +1997,7 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
   const slot = home(path.join(dir, 'slot1'));
   const build = (at: { co: string; cargo: string }, target: string, env: Record<string, string | undefined>) => spawnSync('cargo', ['build', '--target-dir', target], { cwd: at.co, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 });
   // CI: read-write, CARGO_HOME in the base dirs, ci.yml's CARGO_* (ciCargoEnv of this platform), CARGO_INCREMENTAL=0
-  const fill = { RUSTC_WRAPPER: REAL!, SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(await freePort()), SCCACHE_CACHE_SIZE: '1G', SCCACHE_BASEDIRS: `${ci.co}${sep}${ci.cargo}`, CARGO_HOME: ci.cargo, CARGO_INCREMENTAL: '0', ...COMPILE_CACHE_CI_CARGO_ENV };
+  const fill = { RUSTC_WRAPPER: REAL!, SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(await takePort()), SCCACHE_CACHE_SIZE: '1G', SCCACHE_BASEDIRS: `${ci.co}${sep}${ci.cargo}`, CARGO_HOME: ci.cargo, CARGO_INCREMENTAL: '0', ...COMPILE_CACHE_CI_CARGO_ENV };
   const filled = build(ci, path.join(dir, 'ci', 'target'), fill);
   assert.equal(filled.status, 0, filled.stderr);
   run(REAL!, ['--stop-server'], fill);
