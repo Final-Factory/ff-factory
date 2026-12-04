@@ -524,7 +524,7 @@ export function runQuiet(bin: string, args: string[], timeoutMs: number): Promis
  * (lowIntegrity.ts lowEnv), so uv finds no managed Python there, picks another one from PATH and needs other packages, and
  * a cache warmed under the daemon's own APPDATA still had no Unity MCP bridge for them (BEAST, w5402).
  */
-export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }, guard: UvWarmGuard = 'warn'): Promise<string> {
+export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }, guard: UvWarmGuard = 'warn'): Promise<string> {
   if (!runs) return `unity mcp: not warming the uv cache${forWhom === 'agents' ? '' : ` for ${forWhom}`}: the server (${command}) is not uvx --from <pkg>, so ${cacheDir} is filled only when an agent first starts it`;
   // w5542: the entry may come from <root>/claude/.claude.json, which workers can write, and this runs at the daemon's level:
   // never a uvx or a --from package inside the worker root (outside the daemon's folder). w7004 step 3b: except the pinned
@@ -533,20 +533,22 @@ export async function warmUvCache(command: string, runs: { offline: string[]; on
   const pinned = trust?.pinnedUvx !== undefined && samePath(command, trust.pinnedUvx, trust.root);
   const planted = trust && [command, ...runs.online].find((a, i) => !(i === 0 && pinned) && workerWritable(fileUrlPath(a), trust.root, trust.appDir));
   if (planted) return `unity mcp: did not warm the uv cache${forWhom === 'agents' ? '' : ` for ${forWhom}`}: ${planted} is in a folder workers can write (w5542)`;
-  const env: NodeJS.ProcessEnv = { ...process.env, ...agentEnv, UV_CACHE_DIR: cacheDir };
-  // A Low agent's APPDATA is inside the root: its uv.toml is a worker's file, so the daemon's run reads no uv config.
-  if (trust && Object.values(agentEnv).some((v) => workerWritable(v, trust.root, trust.appDir))) env.UV_NO_CONFIG = '1';
+  // A Low agent's APPDATA is inside the root: its uv.toml is a worker's file. w8023 (w8033 finding 6): no run of the warm
+  // reads a uv config, the daemon's own included; it costs nothing and leaves no config in question.
+  const lowEnv = !!trust && Object.values(agentEnv).some((v) => workerWritable(v, trust.root, trust.appDir));
   const tag = forWhom === 'agents' ? '' : ` for ${forWhom}`;
-  // w8023: the two gaps w8009's review of #1911 found. `warn` logs what `enforce` would refuse and warms as before.
+  // uv's errors span lines; the log and its readers take one line per event.
+  const oneLine = (e: string) => e.replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (guard === 'enforce') return enforcedUvFill(command, runs.online, cacheDir, run, agentEnv, tag, forWhom, oneLine, pinned, lowEnv, trust);
+  const env: NodeJS.ProcessEnv = { ...process.env, ...agentEnv, UV_CACHE_DIR: cacheDir, UV_NO_CONFIG: '1' };
+  // w8023: the two gaps w8009's review of #1911 found. `warn` (daemon.json uvWarmGuard "warn", the way back) logs what
+  // `enforce` would refuse and warms as before, through uvx, which runs the env's python from the cache it fills.
   const warns: string[] = [];
   const would = (what: string) => warns.push(`unity mcp: uv warm guard (warn only, w8023) would refuse the warm${tag}: ${what}`);
   const out = (line: string) => [...warns, line].join('\n');
   const source = uvWarmSourceProblem(runs.online);
-  if (source && guard === 'enforce') return `unity mcp: did not warm the uv cache${tag}: ${source} (w8023)`;
   if (source) would(source);
   const guarded = (args: string[]) => [...UV_WARM_GUARD_ARGS, ...args];
-  // uv's errors span lines; the log and its readers take one line per event.
-  const oneLine = (e: string) => e.replace(/\s+/g, ' ').trim().slice(0, 300);
   const why = (e: string) => `it ran only without ${UV_WARM_GUARD_ARGS.join(' ')} (a source build, or a Python uv would download outside ${cacheDir}): ${oneLine(e)}`;
   const off = await run(command, guarded(runs.offline), env);
   if (!off.error) return out(`unity mcp: its package is in ${cacheDir}${tag}`);
@@ -557,7 +559,6 @@ export async function warmUvCache(command: string, runs: { offline: string[]; on
   const fail = (e: string) => out(`unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: ${oneLine(e)}`);
   const online = await run(command, guarded(runs.online), env);
   if (!online.error) return out(`unity mcp: filled ${cacheDir} with its package${tag}`);
-  if (guard === 'enforce') return fail(online.error);
   const plain = await run(command, runs.online, env);
   if (plain.error) return fail(plain.error);
   would(`the online fill ${why(online.error)}`);
@@ -566,10 +567,97 @@ export async function warmUvCache(command: string, runs: { offline: string[]; on
 
 /**
  * w8023, from w8009's review of #1911: the warm runs at the daemon's level, and its `--from` may come from
- * `<root>/claude/.claude.json`, which workers can write. `warn` (the default until every machine's log shows no false hit)
- * logs `unity mcp: uv warm guard (warn only, w8023) would refuse ...` and warms as before; `enforce` refuses.
+ * `<root>/claude/.claude.json`, which workers can write. `warn` logs `unity mcp: uv warm guard (warn only, w8023) would
+ * refuse ...` and warms as before; `enforce` (the daemon's default since the enforce step, uvWarmGuardOf) refuses, and
+ * fills the cache with `uv pip install --target`, which runs nothing from the cache (enforcedUvFill).
  */
 export type UvWarmGuard = 'warn' | 'enforce';
+
+/** daemon.json `uvWarmGuard`: "warn" is the way back (w8023); anything else, unset included, enforces. */
+export function uvWarmGuardOf(v: unknown): UvWarmGuard {
+  return v === 'warn' ? 'warn' : 'enforce';
+}
+
+/** The index the enforced warm resolves against (w8033 finding 5): a pin means PyPI's file, never an index from the environment. */
+export const UV_WARM_INDEX = 'https://pypi.org/simple';
+
+/**
+ * uv variables the enforced warm keeps from the daemon's environment: TLS and network tuning only. Every other `UV_*`
+ * (indexes, find-links, constraints, a Python request or preference, a tool or project folder) is dropped (w8033 finding 5).
+ */
+const UV_WARM_ENV_KEEP = new Set(['UV_SYSTEM_CERTS', 'UV_NATIVE_TLS', 'UV_HTTP_TIMEOUT', 'UV_HTTP_RETRIES', 'UV_REQUEST_TIMEOUT', 'UV_CONCURRENT_DOWNLOADS']);
+
+/** The environment of the enforced warm: the daemon's, less its uv and venv variables, plus the agents' changes and the guard's. */
+export function enforcedUvEnv(base: NodeJS.ProcessEnv, agentEnv: Record<string, string>, cacheDir: string, lowNoPin: boolean): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) {
+    const K = k.toUpperCase();
+    if ((K.startsWith('UV_') && !UV_WARM_ENV_KEEP.has(K)) || K === 'VIRTUAL_ENV' || K === 'CONDA_PREFIX' || K.startsWith('PIP_')) continue;
+    env[k] = v;
+  }
+  return { ...env, ...agentEnv, UV_CACHE_DIR: cacheDir, UV_NO_CONFIG: '1', UV_PYTHON_DOWNLOADS: 'never', ...(lowNoPin ? { UV_NO_MANAGED_PYTHON: '1' } : {}) };
+}
+
+/** The uv beside a uvx (`uvx.exe` gives `uv.exe`, in the same folder): the enforced warm runs `uv pip install`, which uvx has not. */
+export function uvBesideUvx(uvx: string): string {
+  return uvx.replace(/uvx(\.exe)?$/i, (_m, ext: string | undefined) => `uv${ext ?? ''}`);
+}
+
+/**
+ * The enforced warm (w8023). Gap 1: only `mcpforunityserver` pinned to one version (no local `+label`, w8033 finding 3),
+ * from PyPI, wheels only (`--no-build`). Gap 2: `--no-python-downloads`, and for the Low warm with no UV_PYTHON pin no
+ * uv-managed Python either (`UV_NO_MANAGED_PYTHON`: their folder is under the root's APPDATA, which workers write, w8033
+ * finding 7). w8033 finding 4: uvx runs the env's `python` from inside the cache it fills (`archive-v0/<id>`), which
+ * Medium agents can write; this runs `uv pip install --target <a fresh folder of the daemon's>` instead, which fills the
+ * same wheel and index cache the agents' `uvx --offline` then installs from (measured on LothDesktop, uv 0.13.10: 72
+ * packages, 92 MB, the agents' run then started offline) and does not run the env's `python`. It is NOT free of the cache:
+ * uv probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp<random>/python/` (w8085 finding 1, raced and won
+ * in a scratch cache), so a worker who can write the cache can still race code into the daemon here; left to a follow-up.
+ * Its interpreter is the agents' own: their UV_PYTHON pin, else what `uv python find --system` names (uvx's own pick,
+ * measured the same), never one inside the cache or in a folder workers can write (w8085 finding 3). No plain fallback: what uv refuses is refused, and a network fault costs one run, not two (w8033 finding 2).
+ */
+async function enforcedUvFill(command: string, online: string[], cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string>, tag: string, forWhom: string, oneLine: (e: string) => string, pinned: boolean, lowEnv: boolean, trust?: { root: string; appDir: string }): Promise<string> {
+  const refuse = (why: string) => `unity mcp: did not warm the uv cache${tag}: ${why} (w8023)`;
+  const req = uvWarmRequirement(online);
+  if (typeof req !== 'string') return refuse(req.problem);
+  // The pinned uvx's uv is in the same folder only the daemon writes; any other uv must pass the root check, as the uvx did.
+  const uv = uvBesideUvx(command);
+  if (uv === command) return refuse(`${command} is not a uvx`);
+  if (trust && !pinned && workerWritable(uv, trust.root, trust.appDir)) return refuse(`${uv} is in a folder workers can write`);
+  const lowNoPin = lowEnv && !agentEnv.UV_PYTHON;
+  const env = enforcedUvEnv(process.env, agentEnv, cacheDir, lowNoPin);
+  let py: string | undefined = agentEnv.UV_PYTHON;
+  if (!py) {
+    const found = await run(uv, ['python', 'find', '--system', '--no-project', '--no-python-downloads', ...(lowNoPin ? ['--no-managed-python'] : [])], env);
+    py = found.error ? undefined : (found.out ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+    if (!py) return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: uv found no Python${lowNoPin ? ' outside uv-managed ones' : ''}: ${oneLine(found.error ?? 'no output')}`;
+  }
+  if (inFolderLoose(cacheDir, py)) return refuse(`the Python ${py} is inside the cache it fills`);
+  if (trust && workerWritable(py, trust.root, trust.appDir)) return refuse(`the Python ${py} is in a folder workers can write`);
+  if (trust && workerWritable(py, trust.root, trust.appDir)) return refuse(`the Python ${py} is in a folder workers can write`);
+  const install = async (offline: boolean) => {
+    const parent = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
+    fs.mkdirSync(parent, { recursive: true });
+    const target = fs.mkdtempSync(path.join(parent, 't-'));
+    try {
+      return await run(uv, ['pip', 'install', ...(offline ? ['--offline'] : []), ...UV_WARM_GUARD_ARGS, '--default-index', UV_WARM_INDEX, '--python', py!, '--target', target, '--quiet', req], env);
+    } finally {
+      fs.rmSync(target, { recursive: true, force: true });
+    }
+  };
+  if (!(await install(true)).error) return `unity mcp: its package is in ${cacheDir}${tag}`;
+  const fill = await install(false);
+  if (!fill.error) return `unity mcp: filled ${cacheDir} with its package${tag}`;
+  return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: ${oneLine(fill.error)}`;
+}
+
+/** `child` is `dir` or inside it, any case and either slash (a Python inside the cache is refused on every OS). */
+function inFolderLoose(dir: string, child: string): boolean {
+  const n = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const d = n(dir);
+  const c = n(child);
+  return c === d || c.startsWith(`${d}/`);
+}
 
 /**
  * Gap 2: with no usable Python uv downloads one into its Python folder (the daemon's APPDATA, or a Low agent's under the
@@ -584,15 +672,25 @@ export const UV_WARM_GUARD_ARGS = ['--no-build', '--no-python-downloads'];
  * workers could point the daemon's warm at; the reason, or undefined when it is one.
  */
 export function uvWarmSourceProblem(online: string[]): string | undefined {
+  const r = uvWarmRequirement(online);
+  return typeof r === 'string' ? undefined : r.problem;
+}
+
+/**
+ * The `--from` package as a pip requirement (`name[extras]==version`; uvx's `name@version` turned into that), or why it
+ * is not one the warm takes. w8033 finding 3: no local version label (`==10.0.0+evil`): PyPI takes none, so one can only
+ * come from another index.
+ */
+export function uvWarmRequirement(online: string[]): string | { problem: string } {
   const i = online.indexOf('--from');
   const pkg = i < 0 ? undefined : online[i + 1];
-  if (!pkg) return 'no --from package';
-  const m = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[[A-Za-z0-9._,-]+\])?(?:==|@)([A-Za-z0-9][A-Za-z0-9.!+_-]*)$/.exec(pkg);
-  if (!m || /^latest$/i.test(m[2])) return `--from ${pkg} is not a registry package pinned to one version (name==version)`;
+  if (!pkg) return { problem: 'no --from package' };
+  const m = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(\[[A-Za-z0-9._,-]+\])?(?:==|@)([A-Za-z0-9][A-Za-z0-9.!_-]*)$/.exec(pkg);
+  if (!m || /^latest$/i.test(m[3])) return { problem: `--from ${pkg} is not a registry package pinned to one version (name==version, no +local label)` };
   // PEP 503 normalised name: `MCP_For.Unity-Server` is `mcp-for-unity-server`.
   const norm = m[1].toLowerCase().replace(/[-_.]+/g, '-');
-  if (!UV_WARM_PACKAGES.includes(norm)) return `--from ${pkg} is not a package the daemon warms (${UV_WARM_PACKAGES.join(', ')})`;
-  return undefined;
+  if (!UV_WARM_PACKAGES.includes(norm)) return { problem: `--from ${pkg} is not a package the daemon warms (${UV_WARM_PACKAGES.join(', ')})` };
+  return `${m[1]}${m[2] ?? ''}==${m[3]}`;
 }
 
 /** The packages the daemon warms (PEP 503 names): MCP for Unity's server, what every machine registers (w5377, w8006). */

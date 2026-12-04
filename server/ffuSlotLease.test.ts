@@ -280,8 +280,8 @@ test("w5616: the daemon's run of ffu-slot gets the caller's session and the leas
   assert.equal(slotOfEnvLines("export FFU_SLOT='../x'\n"), undefined);
 });
 
-/** Review w7827 note: the end-to-end test's own run limit, and the watchdog sleeps it left (pgrep, Mac and Linux). */
-const E2E_RUN_LIMIT_MS = 1_234_567;
+/** Review w7827 note: the end-to-end test's own run limit (random per run, so a concurrent copy's sleeps never match this one's pattern), and the watchdog sleeps it left (pgrep, Mac and Linux). */
+const E2E_RUN_LIMIT_MS = 1_000_000 + Math.floor(Math.random() * 9_000_000);
 function e2eSleeps(): number[] {
   if (process.platform === 'win32') return [];
   const out = String(spawnSync('pgrep', ['-f', `^sleep ${E2E_RUN_LIMIT_MS / 1000}$`], { encoding: 'utf8' }).stdout ?? '');
@@ -309,7 +309,7 @@ test("w5616: a worker's release goes through the daemon's ffu/slot end to end (t
         sharedWrite: (f) => f(),
         seed: async () => '',
         log: () => {},
-        // Review w7827 note: a limit of its own, so the watchdog's sleep is `sleep 1234.567` and the test can find it (a
+        // Review w7827 note: a limit of its own, so the watchdog's sleep is `sleep <limit>` and the test can find it (a
         // regression left two 46-minute sleeps behind on the reviewer's machine), check it went, and end any left.
         run: (o) => (calls.push({ session: o.session, argv: o.argv }), runFfuSlotBrokered({ ...o, max: 2, runLimitMs: E2E_RUN_LIMIT_MS })),
       }),

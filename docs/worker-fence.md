@@ -70,6 +70,11 @@ anywhere the user could. Now `machine/playerFence.ts` wraps it on Linux and macO
   `/dev` stays writable for the GPU and `/dev/shm` (tmpfs, gone at reboot).
 - **macOS**: `sandbox-exec -p` with `(allow default) (deny file-write*)`, then the device nodes, the user's Darwin temp and
   cache folders (`getconf DARWIN_USER_TEMP_DIR`/`DARWIN_USER_CACHE_DIR`) and each writable folder.
+  It also has `(deny user-preference-write)` (`PREF_RULES`, w8111): Unity's PlayerPrefs are CFPreferences, written by
+  cfprefsd outside the player, so the file deny alone let a fenced player of w5605 on m3 change the person's
+  `~/Library/Preferences/com.Never-Games.finalfactory.plist` (2508 to 2509 bytes), and `CFFIXED_USER_HOME` did not move it
+  (no plist appeared in the run's home). With the file deny the rule refuses those writes; reads stay open (measured for
+  the worker fence on m5, w5659, "Preferences through cfprefsd" below).
 - **Fails closed**: the fence is probed once (a no-op inside it, `fenceProbe.ts`); if the wrapper is missing or the no-op
   fails, every leg is refused with the reason and no player starts. Windows players are unchanged (Low integrity comes
   from the folder labels, w5539). `launch.txt` in each leg's folder names the fence it ran under.
