@@ -231,8 +231,43 @@ test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, an
     ['(( n++ )); cd sub; rm -rf y', [sb('sub\\y')]],
     // Review w8093 low: a cd in one pipeline stage does not reach the next stage.
     ['cd sub | rm -rf x', [sb('x')]],
+    // Review w8109 medium: a pipeline inside a subshell; its reset stays at the subshell's level.
+    ['(cd repo && git log | head -5); rm -rf build', [sb('build')]],
+    ['(cd repo && git log | head -5; rm -rf a); rm -rf build', [sb('repo\\a'), sb('build')]],
+    ['(cd repo | cat); rm -rf build', [sb('build')]],
+    ['cd sub; (cd repo && ls | cat) && rm -rf b', [sb('sub\\b')]],
+    // Review w8109 low 2: a subshell as a pipeline's stage keeps its own cd inside it (as main did).
+    ['ls | (cd a; rm -rf b)', [sb('a\\b')]],
+    ['ls | (cd a; rm -rf b) | cat; rm -rf c', [sb('a\\b'), sb('c')]],
+    ['{ cd a; rm -rf b; } | cat; rm -rf c', [sb('a\\b'), sb('c')]],
+    // Review w8109 low 3: separators and brackets inside $( ), <( ), >( ), arr=( ) and backquotes are not this shell's.
+    ['cd a; x=$(cd c && pwd); rm -rf b', [sb('a\\b')]],
+    ['cd a; arr=(1 2 3); rm -rf b', [sb('a\\b')]],
+    ['cd a; cat <(cd c; ls); rm -rf b', [sb('a\\b')]],
+    ['cd a; diff <(ls) <(ls c); rm -rf b', [sb('a\\b')]],
+    ['cd a; tee >(cd c; cat) </dev/null; rm -rf b', [sb('a\\b')]],
+    ['cd a; echo "$(echo ")")"; rm -rf b', [sb('a\\b')]],
+    ['cd a; x=`cd c; pwd`; rm -rf b', [sb('a\\b')]],
+    ["cd a; echo '$(' ; rm -rf b", [sb('a\\b')]],
+    ['cd a 2>&1; rm -rf b &>/dev/null', [sb('a\\b')]],
+    ['rm -rf b 2>/dev/null > log; rm -rf c 2> err', [sb('b'), sb('c')]],
   ] as [string, string[]][])
     assert.deepEqual(rmRecursiveTargets(c, ctx), want, c);
+});
+
+test('w8083 (review w8109): on a real junction, a pipeline inside a subshell gives no false refusal, and a subshell stage still finds it', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    const at = { cwd: t.root };
+    // The junction is tree\sub\j: rm -rf j runs in t.root, where there is no j.
+    assert.deepEqual(junctionRmScan('(cd tree/sub && git log | head -5); rm -rf j', at).found, []);
+    assert.deepEqual(junctionRmScan('cd tree; x=$(cd sub && pwd); rm -rf j', at).found, []);
+    assert.equal(junctionRmScan('ls | (cd tree; rm -rf sub)', at).found[0]?.link, t.junction);
+    assert.equal(junctionRmScan('(cd tree/sub && ls | cat); cd tree && rm -rf sub', at).found[0]?.link, t.junction);
+    assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), 'the scan deleted nothing');
+  } finally {
+    t.done();
+  }
 });
 
 test('w8083: a drive root as the target gets no rd command, whose quoted backslash bash would read as \\"', () => {

@@ -18,7 +18,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { statements, unquote, verbOf, words, SUBSTITUTION } from './rootFence.ts';
+import { unquote, verbOf, words, SUBSTITUTION } from './rootFence.ts';
 
 /** The walk's budget: a Library-sized tree (hundreds of thousands of entries) must not stall the hook. */
 export const WALK_MAX_ENTRIES = 20_000;
@@ -115,59 +115,154 @@ export function rmTargetPath(raw: string, ctx: JunctionRmContext): string | unde
   return path.win32.normalize(p.replace(/^[a-z]:/, (d) => d.toUpperCase()));
 }
 
-/**
- * The subshell brackets of one pipeline stage (w8083, review w8093): each `(` that starts a word outside quotes opens one,
- * each `)` outside quotes closes one, after the word's quotes too (`git commit -m "msg")`). A `$( … )`, `$(( … ))` or a
- * function's `()` is no subshell of this shell and is skipped whole.
- */
-export function subshellParens(stage: string): { opens: number; closes: number } {
-  let opens = 0;
-  let closes = 0;
+/** One piece of a command line as `rmRecursiveTargets` walks it (w8083, reviews w8093 and w8109). */
+export type ShellToken =
+  | { k: 'cmd'; text: string }
+  /** `|` or `|&`: the stage before it ran in a subshell of its own. */
+  | { k: 'pipe' }
+  /** `;`, `;;`, `&&`, `||`, `&` or a newline. */
+  | { k: 'sep' }
+  /** A subshell's `(` and `)`. */
+  | { k: 'open' }
+  | { k: 'close' }
+  /** A group's `{` and `}`: no subshell, a `cd` inside it carries on. */
+  | { k: 'gopen' }
+  | { k: 'gclose' };
+
+/** The index of the `)` that closes the `(` at `i`, quotes, escapes and backquotes inside skipped (the end of `s` if none). */
+function closingParen(s: string, i: number): number {
+  let depth = 0;
   let q = '';
-  for (let i = 0; i < stage.length; i++) {
-    const c = stage[i];
+  for (; i < s.length; i++) {
+    const d = s[i];
     if (q) {
-      if (c === q) q = '';
-      else if (q === '"' && c === '\\') i++;
+      if (d === q) q = '';
+      else if (q !== "'" && d === '\\') i++;
+    } else if (d === '\\') i++;
+    else if (d === '"' || d === "'" || d === '`') q = d;
+    else if (d === '(') depth++;
+    else if (d === ')' && --depth === 0) return i;
+  }
+  return s.length;
+}
+
+/**
+ * A command line cut into commands and the shell's structure between them (w8083). Outside single quotes, a `$( … )`,
+ * `$(( … ))`, backquotes, a process substitution `<( … )` or `>( … )` and an array `name=( … )` become the word `$SUB`
+ * whole: their separators and brackets are not this shell's (review w8109), and an rm inside them is not read (worker-fence.md).
+ */
+export function shellTokens(cmd: string): ShellToken[] {
+  const out: ShellToken[] = [];
+  let buf = '';
+  let q = '';
+  const flush = () => {
+    if (buf.trim()) out.push({ k: 'cmd', text: buf.trim() });
+    buf = '';
+  };
+  const wordStart = () => buf === '' || /\s$/.test(buf);
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    const n = cmd[i + 1];
+    if (q === "'") {
+      buf += c;
+      if (c === "'") q = '';
       continue;
     }
-    if (c === '\\') i++;
-    else if (c === '"' || c === "'") q = c;
-    else if (c === '$' && stage[i + 1] === '(') {
-      // Skip to the bracket that closes it, quotes inside included.
-      let depth = 0;
-      let iq = '';
-      for (i++; i < stage.length; i++) {
-        const d = stage[i];
-        if (iq) {
-          if (d === iq) iq = '';
-          else if (iq === '"' && d === '\\') i++;
-        } else if (d === '\\') i++;
-        else if (d === '"' || d === "'") iq = d;
-        else if (d === '(') depth++;
-        else if (d === ')' && --depth === 0) break;
-      }
-    } else if (c === '(' && stage[i + 1] === ')') i++; // `f()`: a function's header
-    else if (c === '(' && (i === 0 || /[\s(;&|!]/.test(stage[i - 1]))) opens++;
-    else if (c === ')') closes++;
+    if (c === '\\' && i + 1 < cmd.length) {
+      buf += c + n;
+      i++;
+    } else if ((c === '$' || c === '<' || c === '>' || c === '=') && n === '(') {
+      i = closingParen(cmd, i + 1);
+      buf += c === '=' ? '=$SUB' : c === '$' ? '$SUB' : ' $SUB';
+    } else if (c === '`') {
+      for (i++; i < cmd.length && cmd[i] !== '`'; i++) if (cmd[i] === '\\') i++;
+      buf += '$SUB';
+    } else if (q === '"') {
+      buf += c;
+      if (c === '"') q = '';
+    } else if (c === '"' || c === "'") {
+      q = c;
+      buf += c;
+    } else if (c === '#' && wordStart()) {
+      while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++;
+    } else if (c === '|' && n !== '|') {
+      if (n === '&') i++;
+      flush();
+      out.push({ k: 'pipe' });
+    } else if (c === '&' && (cmd[i - 1] === '>' || cmd[i - 1] === '<' || n === '>')) buf += c; // 2>&1, &>file
+    else if (c === ';' || c === '\n' || c === '&' || c === '|') {
+      if (n === c || (c === ';' && n === '&')) i++;
+      flush();
+      out.push({ k: 'sep' });
+    } else if (c === '(' && n === ')') {
+      buf += '()'; // `f()`: a function's header
+      i++;
+    } else if (c === '(' && wordStart()) {
+      flush();
+      out.push({ k: 'open' });
+    } else if (c === ')') {
+      flush();
+      out.push({ k: 'close' });
+    } else if (c === '{' && (n === undefined || /\s/.test(n)) && (buf.trim() === '' || /\)\s*$/.test(buf))) {
+      flush();
+      out.push({ k: 'gopen' });
+    } else if (c === '}' && buf.trim() === '' && (n === undefined || /[\s;|&)]/.test(n))) {
+      flush();
+      out.push({ k: 'gclose' });
+    } else buf += c;
   }
-  return { opens, closes };
+  flush();
+  return out;
 }
 
 /** The folders each `rm -r` / `rm -rf` of a command names (Git Bash's rm only: rd and Remove-Item keep a junction's target). */
 export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 0): string[] {
   const out: string[] = [];
   let cwd = ctx.cwd;
-  // w8083: the folder before each open `(`; a `cd` inside a subshell ends at its `)`. A `)` with no `(` here forgets the folder.
-  const saved: (string | undefined)[] = [];
-  for (const stages of statements(cmd)) {
-    // Each stage of a pipeline runs in its own subshell: a `cd` there does not carry on.
-    const before = cwd;
-    for (let stage of stages) {
-      // Each stage starts in the folder the pipeline started in (review w8093: `cd sub | rm -rf x` runs rm in `.`).
-      if (stages.length > 1) cwd = before;
-      const { opens, closes } = subshellParens(stage);
-      for (let k = opens; k > 0; k--) saved.push(cwd);
+  // w8083 (reviews w8093, w8109): one frame per subshell `( … )` or group `{ … }`. A subshell's `)` brings back the folder
+  // its `(` saw; a group's `}` keeps the folder. Each pipeline stage runs in a subshell, so at each `|`, and at the end of
+  // a piped statement, the folder goes back to the one the pipeline started in, at that frame's level only. A `)` with no
+  // `(` (a case pattern) forgets the folder.
+  interface Frame {
+    saved: string | undefined;
+    group: boolean;
+    pipeStart: string | undefined;
+    piped: boolean;
+  }
+  const stack: Frame[] = [];
+  let fr: Frame = { saved: cwd, group: false, pipeStart: cwd, piped: false };
+  for (const tok of shellTokens(cmd)) {
+    if (tok.k === 'pipe') {
+      fr.piped = true;
+      cwd = fr.pipeStart;
+      continue;
+    }
+    if (tok.k === 'sep') {
+      if (fr.piped) cwd = fr.pipeStart;
+      fr.pipeStart = cwd;
+      fr.piped = false;
+      continue;
+    }
+    if (tok.k === 'open' || tok.k === 'gopen') {
+      stack.push(fr);
+      fr = { saved: cwd, group: tok.k === 'gopen', pipeStart: cwd, piped: false };
+      continue;
+    }
+    if (tok.k === 'close' || tok.k === 'gclose') {
+      if (fr.piped) cwd = fr.pipeStart;
+      const outer = stack.pop();
+      if (!outer) {
+        // A `)` with no `(`: where the shell is is not known. A stray `}` changes no folder.
+        if (tok.k === 'close') cwd = undefined;
+        fr = { saved: cwd, group: false, pipeStart: cwd, piped: false };
+        continue;
+      }
+      if (tok.k === 'close') cwd = fr.saved;
+      fr = outer;
+      continue;
+    }
+    {
+      let stage = tok.text;
       for (let n = 0; n < 5 && stage.search(SUBSTITUTION) >= 0; n++) stage = stage.replace(SUBSTITUTION, '$$SUB');
       const ws = words(stage);
       // w8074: a subshell's or group's brackets are no words of the command (`(rm -rf a)`, `{ rm -rf a; }`).
@@ -213,8 +308,14 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
         let flags = true;
         let recursive = false;
         const paths: string[] = [];
-        for (const raw of args) {
+        for (let j = 0; j < args.length; j++) {
+          const raw = args[j];
           const a = unquote(raw);
+          // A redirection is no path to rm (`2>/dev/null`, `&>log`, `> log`).
+          if (raw === a && /^(?:\d*|&)[<>]/.test(a)) {
+            if (/^(?:\d*|&)[<>]+&?$/.test(a)) j++;
+            continue;
+          }
           if (flags && a === '--') flags = false;
           else if (flags && a.startsWith('-') && a.length > 1) recursive ||= RECURSIVE(a);
           else paths.push(raw);
@@ -225,9 +326,7 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
           if (p) out.push(p);
         }
       }
-      for (let k = closes; k > 0; k--) cwd = saved.length ? saved.pop() : undefined;
     }
-    if (stages.length > 1) cwd = before;
   }
   return out;
 }
