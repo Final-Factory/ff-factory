@@ -880,8 +880,9 @@ reachable. Workers off that LAN build as they did before.
   that came up with the remote level again (a conf file rewritten by a `take` that found the cache server up, then the server
   stalling again) is taken from again at the next look. A server with no remote level, one that is not the slot's (a runner's, READ_WRITE) and a slot with no
   server are not looked at, and no health check is made while none has the remote level.
-- **The loopback route, closed (w8066).** sccache 0.20.1 runs whatever compiler path a client names, with the server's
-  own rights, so a fenced worker must reach no server that runs outside its fence. Before w8066 it could: the fences left
+- **The loopback route, closed (w8066), except to Windows runners (w8219, accepted risk).** sccache 0.20.1 runs whatever
+  compiler path a client names, with the server's own rights, so a fenced worker must reach no server that runs outside
+  its fence; on Windows a Low worker can still reach a CI runner's server (see the runners' ports below). Before w8066 it could: the fences left
   loopback open (measured on m3: a fenced shell connected to a listener on pool port 4555), a CI runner's server sat on a
   pool port named in `<runner work>/.ff-compile-cache.env`, and every agent, fenced or not, had the slots' ports.
   - **Slot servers listen on their holder's own UNIX socket on macOS and Linux**, not a port (`compileCache.ts`
@@ -903,9 +904,15 @@ reachable. Workers off that LAN build as they did before.
     agent outside the fence gets no `FF_SCCACHE` and no ports, so no slot server runs unfenced.
   - **The runners' ports are denied to fenced processes**: 4226 (sccache's default) and 4300-4999 but 4369 (epmd), by
     Seatbelt rules on macOS and `ff-landlock.py --deny-tcp` (Landlock ABI 4+) in every write-lock rule on Linux. Where a
-    fence cannot deny them the daemon writes no runner cache file, so runners build uncached (`runnerCacheSafe`):
-    Windows with `workerIntegrity: "low"` (Low integrity has no port rule) and Linux with `writeLock` on a kernel below
-    Landlock ABI 4. The port rule names ports, not addresses: it refuses those ports on every host, a remote one too
+    fence cannot deny them the daemon writes no runner cache file, so runners build uncached (`runnerCacheSafe`): Linux
+    with `writeLock` on a kernel below Landlock ABI 4. **Windows is an accepted risk (w8219)**: Low integrity has no port
+    rule, so a Low worker can reach a runner's server and have it run a compiler path of its choosing, unfenced. Without
+    the runners nothing fills the machine folder and Low slot builds never hit (0 hits, 146 misses, measured by w8090),
+    and no fix exists in stock sccache 0.20.1 (its Windows server is TCP only; a patched fork refusing Low clients by a
+    Medium-labelled named pipe or a peer integrity check was designed in report r428). lothsahn, 2026-12-04: "Do neither.
+    Close this as an accepted risk and enable the cache on windows". So a Windows runner keeps its cache file under
+    `workerIntegrity: "low"`. Other OS accounts reaching the cache are left open too (lothsahn: "Let's just leave the
+    security risk open for now."). The port rule names ports, not addresses: it refuses those ports on every host, a remote one too
     (a fenced worker cannot reach `example.com:4433` or `:4443`), and every loopback form (`127.0.0.1`, `0.0.0.0`, `::1`;
     all three are in the live test). TCP Fast Open (`sendto` with `MSG_FASTOPEN`) connects without `connect(2)`;
     the Linux live test sends it to a pool port and asserts it is refused.

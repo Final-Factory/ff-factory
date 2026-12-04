@@ -75,10 +75,10 @@ test('who gets the compile cache: on a machine that fences its workers, only fen
   assert.equal(compileCacheReach({ fences: false, sandbox: false }), true, 'no fence on the machine, nothing to cross');
 });
 
-test('the runners\' cache file: kept where a fence denies their ports, dropped where it cannot', () => {
+test('the runners\' cache file: kept where a fence denies their ports or the risk is accepted (Windows, w8219), dropped where it cannot', () => {
   const abi = (n: number) => () => n;
   assert.equal(runnerCacheSafe({ platform: 'darwin', cfg: { workerFence: 'seatbelt' }, landlockAbi: abi(0) }), true, 'Seatbelt denies the ports');
-  assert.equal(runnerCacheSafe({ platform: 'win32', cfg: { workerIntegrity: 'low' }, landlockAbi: abi(0) }), false, 'Low integrity has no port rule');
+  assert.equal(runnerCacheSafe({ platform: 'win32', cfg: { workerIntegrity: 'low' }, landlockAbi: abi(0) }), true, 'w8219: Low integrity has no port rule; lothsahn accepted the risk');
   assert.equal(runnerCacheSafe({ platform: 'win32', cfg: {}, landlockAbi: abi(0) }), true, 'no fenced workers');
   assert.equal(runnerCacheSafe({ platform: 'linux', cfg: { writeLock: true }, landlockAbi: abi(3) }), false, 'Landlock\'s port rules start at ABI 4');
   assert.equal(runnerCacheSafe({ platform: 'linux', cfg: { writeLock: true }, landlockAbi: abi(4) }), true);

@@ -694,11 +694,12 @@ export function compileCacheReach(o: { fences: boolean; sandbox: boolean }): boo
  * w8066: whether the CI runners may have their compile cache file (runnerCacheFile.ts). A runner's server listens on TCP and
  * runs unfenced; a fenced worker must be unable to reach it. macOS: Seatbelt denies the server ports (workerFence.ts
  * sccacheRules). Linux: Landlock denies them from ABI 4 (ff-landlock.py --deny-tcp), so an older kernel gets no file.
- * Windows: Low integrity has no port rule, so a machine that fences gets no file.
+ * Windows: Low integrity has no port rule, so a Low worker can reach a runner's server; lothsahn accepted that risk (w8219,
+ * 2026-12-04: "Do neither. Close this as an accepted risk and enable the cache on windows"), so Windows keeps its file.
  */
 export function runnerCacheSafe(o: { platform: NodeJS.Platform; cfg: FenceCfg; landlockAbi: () => number }): boolean {
   if (!fencesWorkers(o.platform, o.cfg)) return true;
-  if (o.platform === 'win32') return false;
+  if (o.platform === 'win32') return true; // w8219: an accepted risk, see above
   if (o.platform === 'linux') return o.landlockAbi() >= 4;
   return true;
 }
