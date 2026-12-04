@@ -221,7 +221,7 @@ test('w7315 review: warn says nothing would install while ownership is warn-only
   const l = deps([r]);
   assert.deepEqual(await new HookRefresh(l).tick(), []);
   assert.deepEqual(fs.readdirSync(away), []);
-  assert.match(l.lines[0], /bench-hook folder resolves outside/);
+  assert.match(l.lines[0], /bench-hook is a link or a junction: left alone/); // w8254: refused before the install looks (any link, not only one out of the root)
 });
 
 test('w7315 review: Windows writes bench_queue.py last of the hook files and keeps a CRLF .env CRLF', async () => {
