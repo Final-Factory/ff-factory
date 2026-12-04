@@ -11,7 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { RunnerCensus } from './benchRunners.ts';
-import { HOOK_DIR, HOOK_VAR, HookRefresh, gitBlobId, readText, wantText, writeTextAtomic, type HookRefreshDeps, type HookSource } from './hookRefresh.ts';
+import { readHookCopy } from './benchRunners.ts';
+import { HOOK_DIR, HOOK_VAR, HookRefresh, gitBlobId, readText, writeTextAtomic, type HookRefreshDeps, type HookSource } from './hookRefresh.ts';
+import { benchHookRoot } from './runnerOwner.ts';
 
 const posix = { skip: process.platform === 'win32' ? 'Windows has no FIFOs' : false };
 
@@ -84,6 +86,32 @@ test('writeTextAtomic: a link planted at the temp name is not written through; t
   }
 });
 
+test('writeTextAtomic: a link planted again between the unlink and the open fails the write (EEXIST), not written through', links, () => {
+  const s = scratch();
+  const unlink = fs.unlinkSync;
+  try {
+    const file = path.join(s.dir, 'ci_runner_hook.sh');
+    fs.writeFileSync(file, 'old\n');
+    const tmp = `${file}.ff-refresh-${process.pid}`;
+    // the race: right after writeTextAtomic clears its temp name, a job plants a link there again
+    fs.unlinkSync = (p: fs.PathLike) => {
+      try {
+        unlink(p);
+      } finally {
+        if (String(p) === tmp) fs.symlinkSync(s.victim, tmp, 'file');
+      }
+    };
+    assert.throws(() => writeTextAtomic(file, 'new\n', true), { code: 'EEXIST' });
+    fs.unlinkSync = unlink;
+    assert.equal(fs.readFileSync(s.victim, 'utf8'), 'the daemon must never write here\n', 'the link target is untouched');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'old\n', 'the hook is left as it was');
+    assert.equal(fs.lstatSync(tmp).isSymbolicLink(), true, 'the planted link is not this call\'s to remove');
+  } finally {
+    fs.unlinkSync = unlink;
+    s.done();
+  }
+});
+
 test('writeTextAtomic: a link at the hook file itself is replaced, never written through, and its target lends no mode', links, () => {
   const s = scratch();
   try {
@@ -137,15 +165,78 @@ test('the refresh: a bench-hook folder that is a link or a junction is neither r
       log: (l) => lines.push(l),
       now: () => 1_000_000,
     };
-    const done = await new HookRefresh(d).tick();
+    const refresh = new HookRefresh(d);
+    const done = await refresh.tick();
     assert.deepEqual(done, []);
     assert.deepEqual(reads.filter((f) => f.startsWith(path.join(root, HOOK_DIR))), [], 'nothing read through the linked bench-hook');
     assert.equal(fs.readFileSync(path.join(elsewhere, 'bench_queue.py'), 'utf8'), OLD, 'nothing written through it');
     assert.deepEqual(fs.readdirSync(elsewhere).sort(), ['bench_queue.py', 'ci_runner_hook.sh']);
     assert.equal(lines.filter((l) => /is a link or a junction/.test(l)).length, 1, lines.join('\n'));
-    await new HookRefresh(d).tick();
+    // the same refresh again (force: past its interval): still nothing through the link, and the line is not said again
+    assert.deepEqual(await refresh.tick(true), []);
     assert.equal(fs.readFileSync(path.join(elsewhere, 'bench_queue.py'), 'utf8'), OLD);
-    assert.equal(wantText('x.sh', 'a\r\n'), 'a\n');
+    assert.equal(lines.filter((l) => /is a link or a junction/.test(l)).length, 1, lines.join('\n'));
+  } finally {
+    s.done();
+  }
+});
+
+/** A runner whose bench-hook holds a worker-root and a bench_queue.py copy, as an install leaves it. */
+function installedRunner(s: { base: string }, name: string): string {
+  const root = path.join(s.base, name);
+  fs.mkdirSync(path.join(root, HOOK_DIR), { recursive: true });
+  fs.writeFileSync(path.join(root, HOOK_DIR, 'worker-root'), '/the/worker/root\n');
+  fs.writeFileSync(path.join(root, HOOK_DIR, 'bench_queue.py'), 'copy\n');
+  return root;
+}
+
+test('benchHookRoot and readHookCopy: a bench-hook that is a link or a junction is not read through', () => {
+  const s = scratch();
+  try {
+    const real = installedRunner(s, 'real');
+    assert.equal(benchHookRoot(real), '/the/worker/root', 'a real folder is read as before');
+    assert.equal(readHookCopy(real), 'copy\n');
+    // another runner whose bench-hook is a junction to the first one's: it records no worker root and has no copy
+    const linked = path.join(s.base, 'linked');
+    fs.mkdirSync(linked);
+    fs.symlinkSync(path.join(real, HOOK_DIR), path.join(linked, HOOK_DIR), 'junction');
+    assert.equal(benchHookRoot(linked), undefined);
+    assert.equal(readHookCopy(linked), undefined);
+  } finally {
+    s.done();
+  }
+});
+
+test('benchHookRoot and readHookCopy: a link at worker-root or at the copy is not followed', links, () => {
+  const s = scratch();
+  try {
+    const root = installedRunner(s, 'r');
+    for (const name of ['worker-root', 'bench_queue.py']) {
+      fs.rmSync(path.join(root, HOOK_DIR, name));
+      fs.symlinkSync(s.victim, path.join(root, HOOK_DIR, name), 'file');
+    }
+    assert.equal(benchHookRoot(root), undefined);
+    assert.equal(readHookCopy(root), undefined);
+  } finally {
+    s.done();
+  }
+});
+
+test('benchHookRoot and readHookCopy: a FIFO at worker-root or at the copy is not waited on (in a child, 10 s limit)', posix, () => {
+  const s = scratch();
+  try {
+    const root = installedRunner(s, 'r');
+    for (const name of ['worker-root', 'bench_queue.py']) {
+      fs.rmSync(path.join(root, HOOK_DIR, name));
+      mkfifo(path.join(root, HOOK_DIR, name));
+    }
+    const owner = pathToFileURL(path.join(import.meta.dirname, 'runnerOwner.ts')).href;
+    const runners = pathToFileURL(path.join(import.meta.dirname, 'benchRunners.ts')).href;
+    const code = `Promise.all([import(${JSON.stringify(owner)}), import(${JSON.stringify(runners)})]).then(([o, b]) => { const r = process.argv[1]; process.stdout.write(JSON.stringify([o.benchHookRoot(r) ?? null, b.readHookCopy(r) ?? null])); process.exit(0); });`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, root], { timeout: 10_000, encoding: 'utf8' });
+    assert.equal(r.error, undefined, `the reads did not finish within 10 s (they waited on a FIFO): ${String(r.error)}`);
+    assert.equal(r.status, 0, `${r.stdout} ${r.stderr}`);
+    assert.equal(r.stdout, '[null,null]');
   } finally {
     s.done();
   }

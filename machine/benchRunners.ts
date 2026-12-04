@@ -33,6 +33,7 @@
 // is not a listener's (a listener says "Listening for Jobs" when it starts): it holds the listener like an unread one.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLink, readRegularText } from '../server/fsLink.ts';
 import { descendsFrom } from './benchTurn.ts';
 import type { Proc } from './unity.ts';
 
@@ -191,12 +192,10 @@ export interface RunnersState {
  * were from 11-08 and read F:\ffw\tmp\bench.lock, which does not exist. A copy that knows the moved queue names it.
  */
 export const HOOK_COPY = path.join('bench-hook', 'bench_queue.py');
+/** w8254: none from a bench-hook that is a link or a junction, and the copy only as a regular file (no link, no FIFO). */
 export function readHookCopy(root: string): string | undefined {
-  try {
-    return fs.readFileSync(path.join(root, HOOK_COPY), 'utf8');
-  } catch {
-    return undefined;
-  }
+  if (isLink(path.join(root, 'bench-hook'))) return undefined;
+  return readRegularText(path.join(root, HOOK_COPY));
 }
 /**
  * w7315: the copy only when the runner's .env names a job-started hook. A copy with no .env line parks nothing (an install

@@ -24,6 +24,7 @@
 // (machine/benchRunners.ts walks its own paused list).
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLink, readRegularText } from '../server/fsLink.ts';
 
 export interface RunnerOwnerRule {
   /** This daemon's worker root; without one it owns no runner. */
@@ -49,14 +50,16 @@ export type Install = { kind: 'main' } | { kind: 'instance'; name: string } | { 
 const flat = (p: string) => p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
 const key = (p: string, platform: NodeJS.Platform) => (platform === 'win32' ? flat(p).toLowerCase() : flat(p));
 
-/** The worker root a runner's installed bench hook records: the first line of <runner>/bench-hook/worker-root. */
+/**
+ * The worker root a runner's installed bench hook records: the first line of <runner>/bench-hook/worker-root. A job can write
+ * the runner's folder (w8254): a bench-hook that is a link or a junction records nothing, and worker-root is read only as a
+ * regular file (a link there is not followed, a FIFO is not waited on).
+ */
 export function benchHookRoot(runnerRoot: string): string | undefined {
-  try {
-    const line = fs.readFileSync(path.join(runnerRoot, 'bench-hook', 'worker-root'), 'utf8').split(/\r?\n/)[0].trim();
-    return line || undefined;
-  } catch {
-    return undefined;
-  }
+  const dir = path.join(runnerRoot, 'bench-hook');
+  if (isLink(dir)) return undefined;
+  const line = readRegularText(path.join(dir, 'worker-root'))?.split(/\r?\n/)[0].trim();
+  return line || undefined;
 }
 
 /** What <root>/root.json says this install is: `instance` names a second instance (w14); none is the main install. */
