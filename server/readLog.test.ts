@@ -722,7 +722,10 @@ test('w7025: linuxReadLog.py\'s pid rules, peer check and record parser, against
 
 // The real helper as root (fanotify needs CAP_SYS_ADMIN): CI's Linux job sets FF_READLOG_ROOT_TEST=1, where sudo needs no
 // password; anywhere else it is skipped (a worker elevates nothing).
-test('w7025: the real Linux helper, as root, reports a file a host\'s child opens outside the allowlist, and nothing on it', { skip: process.platform !== 'linux' || process.env.FF_READLOG_ROOT_TEST !== '1' }, async (t) => {
+// The real Linux helper as root (CI's root job): a host's short `cat` of a file outside the allowlist and of one in the work
+// folder. lateMs makes the helper handle each batch's fork and exec events that long after its opens (w8178): the cat has
+// exited and been reaped by then, as on a loaded runner, so its program is known only from the fanotify events themselves.
+async function realLinuxHelper(t: TestContext, lateMs: number) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlroot-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const outside = path.join(dir, 'outside');
@@ -731,7 +734,7 @@ test('w7025: the real Linux helper, as root, reports a file a host\'s child open
   fs.mkdirSync(work);
   fs.writeFileSync(path.join(outside, 'secret.txt'), 'not read by the helper');
   fs.writeFileSync(path.join(work, 'mine.txt'), 'x');
-  const helper = spawn('sudo', ['-n', '/usr/bin/python3', '-I', '-S', '-B', path.join(import.meta.dirname, '..', 'machine', 'linuxReadLog.py'), '--stdio', '--uid', String(process.getuid!())], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const helper = spawn('sudo', ['-n', '/usr/bin/python3', '-I', '-S', '-B', path.join(import.meta.dirname, '..', 'machine', 'linuxReadLog.py'), '--stdio', '--uid', String(process.getuid!()), '--late-ms', String(lateMs)], { stdio: ['pipe', 'pipe', 'inherit'] });
   t.after(() => helper.stdin.end());
   const got: Record<string, unknown>[] = [];
   readlineOf(helper.stdout).on('line', (l) => got.push(JSON.parse(l)));
@@ -767,7 +770,13 @@ test('w7025: the real Linux helper, as root, reports a file a host\'s child open
   assert.match(String(read.image), /\/cat$/);
   assert.ok(!got.some((m) => m.event === 'read' && String(m.path).startsWith(work)), 'the work folder is not reported');
   assert.ok(!got.some((m) => m.event === 'root-refused'), JSON.stringify(got));
-});
+}
+
+const rootSkip = { skip: process.platform !== 'linux' || process.env.FF_READLOG_ROOT_TEST !== '1' };
+
+test('w7025: the real Linux helper, as root, reports a file a host\'s child opens outside the allowlist, and nothing on it', rootSkip, (t) => realLinuxHelper(t, 0));
+
+test('w8178: the real Linux helper, as root, names a short program by its exec even when its fork and exec are handled after it exited', rootSkip, (t) => realLinuxHelper(t, 300));
 
 test('w7367: the main daemon\'s instance is today\'s names; another daemon\'s are suffixed; a bad name throws', () => {
   assert.deepEqual(readLogInstance('com.fffactory.daemon'), {
