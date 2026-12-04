@@ -18,7 +18,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gamePortsState as stateWithSha, readGamePorts as readWithSha } from '../../machine/gamePorts.ts';
+import { gamePortsDir, gamePortsState as stateWithSha, readGamePorts as readWithSha } from '../../machine/gamePorts.ts';
 
 // The read side lives in machine/ (the daemon reads it); the installer has the step script, so it says stale too.
 export * from '../../machine/gamePorts.ts';
@@ -53,6 +53,7 @@ export function gamePortsState(platform: NodeJS.Platform = process.platform, sha
 
 /** machine/gamePorts.ts readGamePorts, against this install's own step. */
 export function readGamePorts(platform: NodeJS.Platform = process.platform, read?: (p: string) => string | undefined, exists?: (p: string) => boolean, now = Date.now(), sha?: string): string | undefined {
+  if (!gamePortsDir(platform)) return undefined;
   let s: string;
   try {
     s = sha ?? gamePortsStep().sha;
