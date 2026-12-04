@@ -172,6 +172,100 @@ export interface QuietState {
 
 export const quietFile = (root: string) => path.join(root, 'daemon', 'bench.queue', 'quiet.json');
 
+/**
+ * w8122 finding G: during a Windows update two daemons run side by side (unitySlots.ts onNewerTwin). Only the one that holds
+ * this lock pauses, resumes or writes quiet.json; the other does nothing until the first releases it (or dies).
+ */
+export interface QuietLock {
+  /** Take the lock, or keep it (refreshes it): false while another live daemon holds it. */
+  take(): boolean;
+  /** Whether this one holds it now, without taking it. */
+  held(): boolean;
+  drop(): void;
+}
+
+/** A lock older than this, untouched, is taken over: its daemon stopped ticking (a tick touches it; a signal waits 120 s at most). */
+export const QUIET_LOCK_STALE_MS = 5 * 60_000;
+
+const pidAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
+/** <root>/daemon/bench.queue/quiet.lock: "<pid> <token>", made with O_EXCL; a dead pid's, or a stale one, is taken over. */
+export function fileQuietLock(root: string, pid = process.pid, alive: (pid: number) => boolean = pidAlive, now: () => number = Date.now): QuietLock {
+  const file = path.join(path.dirname(quietFile(root)), 'quiet.lock');
+  const token = `${pid} ${Math.random().toString(36).slice(2)}${now().toString(36)}`;
+  const read = () => {
+    try {
+      return { text: fs.readFileSync(file, 'utf8').trim(), mtime: fs.statSync(file).mtimeMs };
+    } catch {
+      return undefined;
+    }
+  };
+  const held = () => read()?.text === token;
+  return {
+    held,
+    take() {
+      const cur = read();
+      if (cur?.text === token) {
+        try {
+          const t = new Date(now());
+          fs.utimesSync(file, t, t);
+        } catch {
+          // kept by the next tick
+        }
+        return true;
+      }
+      if (cur) {
+        const other = Number(cur.text.split(' ')[0]);
+        if (now() - cur.mtime < QUIET_LOCK_STALE_MS && Number.isFinite(other) && alive(other)) return false;
+        try {
+          fs.unlinkSync(file);
+        } catch {
+          // another took it over first: O_EXCL below decides
+        }
+      }
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const fd = fs.openSync(file, 'wx');
+        fs.writeSync(fd, token);
+        fs.closeSync(fd);
+      } catch {
+        return false;
+      }
+      // two that took over a stale lock at once: the file says which one won
+      return held();
+    },
+    drop() {
+      if (!held()) return;
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        // gone already
+      }
+    },
+  };
+}
+
+/** Resolves once `released` does, or after capMs: a daemon that cannot resume leaves the rest in quiet.json. */
+export function quietResumedOrCap(released: Promise<void>, capMs = 60_000): Promise<void> {
+  return new Promise<void>((r) => {
+    const t = setTimeout(r, capMs);
+    t.unref?.();
+    void released.finally(() => (clearTimeout(t), r()));
+  });
+}
+
+/** w8112 finding D: a daemon yielding to a newer one exits after minMs and once what it paused is resumed (capped). */
+export function exitAfterQuiet(released: Promise<void>, exit: () => void, minMs = 500, capMs = 60_000): Promise<void> {
+  return Promise.all([new Promise((r) => setTimeout(r, minMs)), quietResumedOrCap(released, capMs)]).then(() => exit());
+}
+
 export function readQuietFile(root: string): QuietState | undefined {
   try {
     return JSON.parse(fs.readFileSync(quietFile(root), 'utf8')) as QuietState;
@@ -207,8 +301,10 @@ export interface BenchQuietDeps {
   log(line: string): void;
   /** Suspend (resume false) or resume these processes, each checked to be the one meant (quietSignal.ts); any mode resumes. */
   signal?: QuietSignal;
-  /** quiet.json, read once at the start in every mode and written on every change. */
+  /** quiet.json, read on every tick in every mode (merged by key) and written on every change. */
   read?(): QuietState | undefined;
+  /** Only the daemon holding it quiets this machine (w8122 finding G); none: this daemon always does (tests). */
+  lock?: QuietLock;
   /** False when quiet.json could not be written: then nothing new is paused (w8112 finding C). */
   write?(s: QuietState): boolean;
   now?(): number;
@@ -232,6 +328,8 @@ export class BenchQuiet {
   /** When "could not resume" was last said for each entry (w8112 finding E). */
   private resumeSaid = new Map<string, number>();
   private loaded = false;
+  /** whether "another daemon quiets this machine" was said since this one last held the lock */
+  private lockSaid = false;
   private readonly d: BenchQuietDeps;
   constructor(d: BenchQuietDeps) {
     this.d = d;
@@ -247,6 +345,8 @@ export class BenchQuiet {
   }
 
   private save(): boolean {
+    // w8122 finding G: a daemon that lost the lock never overwrites the holder's quiet.json
+    if (this.d.lock && !this.d.lock.held()) return false;
     return (
       this.d.write?.({
         ticket: this.pausedTicket,
@@ -256,16 +356,40 @@ export class BenchQuiet {
     );
   }
 
-  /** w8095 finding 2: quiet.json is read in every mode, so a switch to "warn" or "off" still resumes what it lists. */
-  private load() {
-    if (this.loaded) return;
-    this.loaded = true;
+  /**
+   * w8095 finding 2: quiet.json is read in every mode, so a switch to "warn" or "off" still resumes what it lists.
+   * w8122 finding G: only with the lock, and on every tick, merged by key: an entry another daemon wrote is never lost. False
+   * while another daemon holds the lock: this one then holds nothing (what it had is in quiet.json for the holder).
+   */
+  private sync(): boolean {
+    if (this.d.lock && !this.d.lock.take()) {
+      if (!this.lockSaid) this.d.log('bench quiet: another daemon of this machine holds quiet.lock; this one pauses nothing (w8122)');
+      this.lockSaid = true;
+      this.paused.clear();
+      this.first.clear();
+      this.loaded = false;
+      return false;
+    }
+    this.lockSaid = false;
     const st = this.d.read?.();
-    if (!st) return;
-    this.pausedTicket = st.ticket;
-    for (const p of st.paused ?? []) this.paused.set(keyOf(p), { ...p, before: p.before ?? p.at });
-    for (const [k, v] of Object.entries(st.first ?? {})) this.first.set(k, v);
-    if (this.paused.size) this.d.log(`bench quiet: ${st.ticket}: ${this.paused.size} process(es) paused before the daemon started`);
+    if (!st) {
+      this.loaded = true;
+      return true;
+    }
+    let added = 0;
+    if (!this.paused.size) this.pausedTicket = st.ticket;
+    for (const p of st.paused ?? []) {
+      if (this.paused.has(keyOf(p))) continue;
+      this.paused.set(keyOf(p), { ...p, before: p.before ?? p.at });
+      added++;
+    }
+    if (!this.loaded) for (const [k, v] of Object.entries(st.first ?? {})) this.first.set(k, v);
+    if (added)
+      this.d.log(
+        `bench quiet: ${st.ticket}: ${added} process(es) ${this.loaded ? 'listed in quiet.json by another daemon' : 'paused before the daemon started'}`,
+      );
+    this.loaded = true;
+    return true;
   }
 
   /** quietSignal for these entries; a call that threw answers "failed" for each (it may have signalled some). */
@@ -329,8 +453,10 @@ export class BenchQuiet {
   async release(why = 'the daemon stopped'): Promise<void> {
     this.stopped = true;
     await this.busy;
-    this.load();
+    if (!this.sync()) return;
     if (this.paused.size) await this.resume([...this.paused.keys()], why);
+    // the next daemon takes the lock, and with it whatever could not be resumed
+    this.d.lock?.drop();
   }
 
   async tick(): Promise<void> {
@@ -346,7 +472,7 @@ export class BenchQuiet {
 
   private async step(): Promise<void> {
     try {
-      this.load();
+      if (!this.sync()) return;
       if (this.d.mode === 'off' && !this.paused.size) return;
       const enforce = this.d.mode === 'enforce' && !!this.d.signal;
       const h = this.d.mode === 'off' ? undefined : this.d.holder();

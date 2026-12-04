@@ -203,8 +203,21 @@ export async function identities(
       const comm = stat.slice(stat.indexOf('(') + 1, close).toLowerCase();
       const rest = stat.slice(close + 2).split(' ');
       if (rest[0] === 'Z' || rest[0] === 'X') {
-        out.set(pid, 'gone');
-        continue;
+        // w8122 finding H: a main thread that exited is a zombie while other threads run on; gone only with no thread left
+        let threads: number;
+        try {
+          threads = Number(/^Threads:\s+(\d+)/m.exec(readFile(`/proc/${pid}/status`))?.[1] ?? Number.NaN);
+        } catch {
+          threads = Number.NaN;
+        }
+        if (threads <= 1) {
+          out.set(pid, 'gone');
+          continue;
+        }
+        if (!Number.isFinite(threads)) {
+          out.set(pid, 'unknown');
+          continue;
+        }
       }
       const ticks = Number(rest[19]);
       if (close < 0 || !Number.isFinite(ticks)) {

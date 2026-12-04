@@ -141,7 +141,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchQuiet, readQuietFile, writeQuietFile, type QuietState } from './benchQuiet.ts';
+import { BenchQuiet, exitAfterQuiet, fileQuietLock, quietResumedOrCap, readQuietFile, writeQuietFile, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
@@ -1182,11 +1182,7 @@ export class Daemon {
 
   /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
   quietResumed(capMs = 60_000): Promise<void> {
-    return new Promise<void>((r) => {
-      const t = setTimeout(r, capMs);
-      t.unref?.();
-      void this.quietReleased.finally(() => (clearTimeout(t), r()));
-    });
+    return quietResumedOrCap(this.quietReleased, capMs);
   }
 
   /**
@@ -1200,7 +1196,7 @@ export class Daemon {
     this.send({ type: 'sandbox_event', text });
     this.shutdown();
     // w8112 finding D: it exits once what the bench turn paused is resumed too (capped), not after a bare 500 ms
-    void Promise.all([new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => process.exit(DAEMON_YIELD_EXIT));
+    void exitAfterQuiet(this.quietReleased, () => process.exit(DAEMON_YIELD_EXIT));
   }
   /** The activity pause as the tray last set it, until the portal's machines.activityPause says the same (w1574). */
   private trayActivity?: { enabled: boolean; idleMinutes: number };
@@ -1563,7 +1559,7 @@ export class Daemon {
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       log: (line) => log(line),
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
-      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true) } : {}),
+      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root) } : {}) } : {}),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.

@@ -4,7 +4,19 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BenchQuiet, PAUSE_CAP_MS, imageOf, isBuildTool, programOf, quietPicks, type QuietHolder, type QuietState } from './benchQuiet.ts';
+import {
+  BenchQuiet,
+  PAUSE_CAP_MS,
+  QUIET_LOCK_STALE_MS,
+  exitAfterQuiet,
+  fileQuietLock,
+  imageOf,
+  isBuildTool,
+  programOf,
+  quietPicks,
+  type QuietHolder,
+  type QuietState,
+} from './benchQuiet.ts';
 import { readEnvs } from './leftovers.ts';
 import { quietSignal, unixQuietSignal, type QuietResult, type QuietTarget } from './quietSignal.ts';
 import type { ProcEnv } from './leftovers.ts';
@@ -826,4 +838,146 @@ test('a process that never resumes is said once a minute, not every tick (w8112 
   await m.q.tick();
   assert.equal(m.lines.filter(said).length, 2);
   assert.ok(m.anySuspended());
+});
+
+// ---- w8122's review: two daemons side by side (G), a zombie main thread (H), the yield's wait (D)
+
+test('two daemons side by side never stack a suspend, and quiet.json keeps whatever either paused (w8122 finding G)', async () => {
+  // one machine: suspend counts per pid (NtSuspendProcess stacks), one quiet.json, one quiet.lock
+  const counts = new Map<number, number>();
+  let file: QuietState | undefined;
+  let lockOwner: string | undefined;
+  const lock = (me: string) => ({
+    take: () => (lockOwner === undefined || lockOwner === me ? ((lockOwner = me), true) : false),
+    held: () => lockOwner === me,
+    drop: () => void (lockOwner === me && (lockOwner = undefined)),
+  });
+  let holder: QuietHolder | undefined = H;
+  const daemon = (me: string) =>
+    new BenchQuiet({
+      mode: 'enforce',
+      holder: () => holder,
+      procs: async () => PROCS,
+      envOf: async () => ENVS,
+      log: () => undefined,
+      signal: async (targets, resume) =>
+        targets.map((t): QuietResult => {
+          const c = counts.get(t.pid) ?? 0;
+          counts.set(t.pid, resume ? Math.max(0, c - 1) : c + 1);
+          return { pid: t.pid, status: 'done', id: '0' };
+        }),
+      read: () => file,
+      write: (s) => ((file = s), true),
+      lock: lock(me),
+      now: () => 1_000,
+    });
+  const old = daemon('old');
+  await old.tick();
+  assert.equal(file?.paused.length, 8);
+  // the update starts the new daemon beside it: it pauses nothing and writes nothing while the old one holds the lock
+  const neu = daemon('new');
+  for (let i = 0; i < 3; i++) {
+    await neu.tick();
+    await old.tick();
+  }
+  assert.ok(
+    [...counts.values()].every((c) => c <= 1),
+    `stacked: ${JSON.stringify([...counts])}`,
+  );
+  assert.equal(file?.paused.length, 8);
+  assert.deepEqual(neu.pausedNow(), []);
+  // the old one yields: it resumes all and drops the lock; the new one takes it and pauses them again, once each
+  await old.release('the daemon yields');
+  assert.ok([...counts.values()].every((c) => c === 0));
+  await neu.tick();
+  assert.ok([...counts.values()].every((c) => c <= 1));
+  assert.equal(file?.paused.length, 8);
+  // an entry another daemon wrote while this one held nothing is merged, not overwritten
+  file = { ...file!, paused: [...file!.paused, { pid: 999, cmd: 'cargo build', image: 'cargo', session: 'other999', at: 1_000, before: 1_000, id: '0' }] };
+  counts.set(999, 1);
+  await neu.tick();
+  assert.ok(file.paused.some((p) => p.pid === 999));
+  holder = undefined;
+  await neu.tick();
+  assert.ok(
+    [...counts.values()].every((c) => c === 0),
+    `left suspended: ${JSON.stringify([...counts])}`,
+  );
+  assert.equal(file.paused.length, 0);
+});
+
+test('quiet.lock: one daemon holds it; a dead or stale holder is taken over (w8122 finding G)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quietlock-'));
+  try {
+    let t = 1_000_000;
+    const live = new Set([11, 22, 33]);
+    const a = fileQuietLock(
+      root,
+      11,
+      (p) => live.has(p),
+      () => t,
+    );
+    const b = fileQuietLock(
+      root,
+      22,
+      (p) => live.has(p),
+      () => t,
+    );
+    assert.ok(a.take());
+    assert.ok(a.take(), 'kept');
+    assert.ok(!b.take());
+    assert.ok(a.held() && !b.held());
+    a.drop();
+    assert.ok(b.take());
+    // b's daemon dies: its lock is taken over at once
+    live.delete(22);
+    assert.ok(a.take());
+    // a's daemon hangs (pid alive, lock untouched past the stale time): taken over
+    const c = fileQuietLock(
+      root,
+      33,
+      (p) => live.has(p),
+      () => t,
+    );
+    assert.ok(!c.take());
+    t = Date.now() + QUIET_LOCK_STALE_MS + 1_000;
+    assert.ok(c.take());
+    assert.ok(!a.held());
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  }
+});
+
+test('Linux: a zombie main thread with other threads running is the process, not gone (w8122 finding H)', async () => {
+  const zstat = (pid: number) => `${pid} (cargo) Z ${Array(18).fill('0').join(' ')} 500 0 0`;
+  for (const [status, want] of [
+    ['Name:\tcargo\nThreads:\t3\n', 'done'],
+    ['Name:\tcargo\nThreads:\t1\n', 'gone'],
+  ] as const) {
+    const kills: string[] = [];
+    const deps = {
+      readFile: (f: string) => (f.endsWith('/status') ? status : f === '/proc/uptime' ? '1000.00 1000.00' : zstat(202)),
+      free: () => false,
+      kill: (pid: number, sig: NodeJS.Signals) => void kills.push(`${sig} ${pid}`),
+    };
+    const [r] = await unixQuietSignal('linux', [{ pid: 202, image: 'cargo', id: '500', before: 0 }], true, deps);
+    assert.equal(r.status, want, status);
+    assert.deepEqual(kills, want === 'done' ? ['SIGCONT 202'] : []);
+  }
+});
+
+test('a daemon yielding to a newer one exits only once what it paused is resumed, or at the cap (w8112 finding D)', async () => {
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  let exited = false;
+  const done = exitAfterQuiet(released, () => (exited = true), 0, 5_000);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(!exited, 'exited before the resume');
+  release();
+  await done;
+  assert.ok(exited);
+  // a resume that never ends: it exits at the cap
+  let capped = false;
+  await exitAfterQuiet(new Promise<void>(() => undefined), () => (capped = true), 0, 30);
+  assert.ok(capped);
 });
