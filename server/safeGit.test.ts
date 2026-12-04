@@ -105,6 +105,7 @@ const NOT_GIT: Record<string, string> = {
   'server/publicGit.ts|cmd': 'gh and curl',
   'server/voice.ts|c.python': 'python',
   'server/machineDeployWin.ts|cmd': 'powershell or ssh',
+  'scripts/worker/ownerWalk.ts|cmd': "Windows PowerShell (machineDeployWin's scriptCommand(LOCAL)) for the installer's owner walk (w8156)",
   'server/deadMounts.ts|cmd': 'umount',
   'scripts/worker/codeHeal.ts|cmd': 'powershell or bash (the link job and the installer heal, w7121)',
   'server/updateLockRemote.ts|s.cmd': 'ssh, or PowerShell here (the update lock holder of the ssh deploy, w7143)',

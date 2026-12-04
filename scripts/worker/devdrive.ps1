@@ -224,10 +224,8 @@ try {
         Say "reusing $Vhdx at ${Letter}:"
       }
       if ($UserSid -match '^S-1-') {
-        Say "giving $UserSid full control of ${Letter}:\..."
-        icacls "${Letter}:\" /grant "*${UserSid}:(OI)(CI)F" /Q | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls ${Letter}:\ failed ($LASTEXITCODE)" }
-        Say "gave $UserSid full control of ${Letter}:\"
+        # w8156: only when the drive's root lacks that ACE (Grant-DriveRootFullControl, devdrive-lib.ps1; its test runs it).
+        Grant-DriveRootFullControl "${Letter}:\" $UserSid | ForEach-Object { Say $_ }
       }
       # The maximum the VHDX really has, not the one asked for or recorded: a drive grown by hand (Resize-VHD or diskpart
       # expand, LothDesktop 275 -> 300 GiB on 2026-10-12, w1070) keeps its old number otherwise, and the host guard then
