@@ -1421,7 +1421,7 @@ export function remergeJob(ref: string, head?: string): string {
   const ffu = /\/ffu$/i.test(repo);
   return (
     `GitHub says ${ref} is not mergeable as it stands${head ? ` at ${head.slice(0, 12)}` : ''}: its base moved under it and conflicts. FF Factory kept the report you left with merge_on_green (w3906). ` +
-    `Your one job: run ff-pr push, which merges the base in and names the files in conflict; resolve them${ffu ? ` (for a conflict in a keep-sorted list, run tools/keep_sorted.py --remerge <file> on it before git add, ffu #602)` : ''}, build and run the checks the merge touches, commit, and ff-pr push again. ` +
+    `Your one job: run ff-pr push, which merges the base in when it conflicts (\`--merge-base\` merges it anyway) and names the files in conflict; resolve them${ffu ? ` (for a conflict in a keep-sorted list, run tools/keep_sorted.py --remerge <file> on it before git add, ffu #602)` : ''}, build and run the checks the merge touches, commit, and ff-pr push again. ` +
     `Then call blocked_on with the same prs, the new head, and no merge_on_green: FF Factory re-arms the merge on green with the report it kept. Do not write that report again, and end your turn with only the still-open line.`
   );
 }
