@@ -171,6 +171,41 @@ jobs:
             grep -F "✔ $t" root-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
           done
 
+  game-ports-root:
+    if: github.event_name != 'push'
+    # The game ports' tailnet-only rules on Linux and macOS (w8274): the installer's sudo step loads the nftables table or
+    # the pf anchor for real, reads it back, reruns it (no duplicates), checks a LAN peer's UDP is dropped and the
+    # tailnet's passes (Linux, a network namespace), and removes it. A hosted runner's sudo needs no password and the
+    # machine is thrown away after, so this runs here and nowhere else (a worker elevates nothing: the test skips without
+    # FF_GAMEPORTS_ROOT_TEST; lothsahn's lockout rule: nobody edits a firewall by hand).
+    name: Game ports as root (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - if: runner.os == 'Linux'
+        run: command -v nft >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q nftables; }
+      - name: The step, as root
+        env:
+          FF_GAMEPORTS_ROOT_TEST: '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec scripts/worker/gamePorts.test.ts 2>&1 | tee root-tests.txt
+          # green only when the root test ran (a skipped one passes unseen otherwise, w7106 B1)
+          t='w8274: as root the step loads the rules, reads them back, reruns with no duplicates, and removes them'
+          grep -F "✔ $t" root-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.
     if: ${{ !cancelled() && github.event_name != 'push' }}

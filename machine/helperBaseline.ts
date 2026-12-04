@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { agentNodeExe, firewallCheckScript, parseFirewallCheck } from '../server/agentNode.ts';
 import { ffuServerExes } from './ffuSlots.ts';
+import { GAME_PORTS_NONE, GAME_PORTS_OK, readGamePorts } from './gamePorts.ts';
 
 /**
  * daemon.json `helperHeal` (`machine_update helper_heal`): on (unset) is the heal, an update that finds the machine off
@@ -222,7 +223,9 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   if (platform !== 'win32') {
     if ((platform !== 'darwin' && platform !== 'linux') || !flags?.['install.slotFile']) return undefined;
     const drift = helperDrift(flags);
-    return drift.length ? `helpers off the baseline (w6913): ${drift.join(', ')}` : undefined;
+    const ports = gamePortsLine(platform, flags['install.gamePorts']);
+    const line = drift.length ? `helpers off the baseline (w6913): ${drift.join(', ')}` : undefined;
+    return line && ports ? `${line}; ${ports}` : (line ?? ports);
   }
   // A hello whose read had not finished says so, never nothing (nothing reads as "all ok").
   if (flags?.['install.helpers'] === 'pending') return 'helpers not read yet (w6913): the firewall read outlasted the hello; the next hello brings it';
@@ -235,6 +238,19 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   // lothsahn (w6913): "if declined, don't ask again until something new is missing"; the card keeps saying so.
   const declined = flags['install.healDeclined'];
   return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator step was declined, failed or left this off on ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}${pubLine ? `; rules that ${pubLine}` : ''}`;
+}
+
+/**
+ * w8274: the game ports' line on a Mac or Linux PC, from `install.gamePorts` (machine/gamePorts.ts): what the pf
+ * anchor or nftables table holds, always said once it is read (as slotRules and unityRules are on Windows when off), and
+ * never drift: before lothsahn's go for the rollout, most machines read "none". Undefined from a daemon that does not read it.
+ */
+export function gamePortsLine(platform: string, v: string | undefined): string | undefined {
+  if (!v) return undefined;
+  const where = platform === 'darwin' ? 'pf anchor com.apple/ffw.gameports' : 'nftables table inet ffw_gameports';
+  if (v === GAME_PORTS_OK) return `game ports UDP 7777-9999 tailnet only (w8274, ${where})`;
+  if (v === GAME_PORTS_NONE) return 'game ports UDP 7777-9999 open to every network (w8274: no rules yet; the rollout waits for lothsahn\'s go)';
+  return `game ports (w8274, ${where}): ${v}`;
 }
 
 /**
@@ -300,7 +316,7 @@ export function sshdListens(timeoutMs = 1500, port = 22): Promise<boolean> {
  * Remote Login or sshd is never turned on: with none listening the key is ok as absent (lothsahn: "put the portal's key on
  * Macs and Linux where Remote Login or sshd is already on").
  */
-export async function readUnixHelpers(o: { root: string; pairs: number; platform: NodeJS.Platform; home?: string; sshd?: () => Promise<boolean>; read?: (f: string) => string }): Promise<Record<string, string>> {
+export async function readUnixHelpers(o: { root: string; pairs: number; platform: NodeJS.Platform; home?: string; sshd?: () => Promise<boolean>; read?: (f: string) => string; gamePorts?: () => string | undefined }): Promise<Record<string, string>> {
   const read = o.read ?? ((f: string) => fs.readFileSync(f, 'utf8'));
   let m: { outside?: { kind?: string; name?: string; note?: string }[] } | undefined;
   try {
@@ -331,6 +347,17 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
     'install.slotFile': real ? slotFileState(cfg, o.root, o.pairs, o.read, o.platform) : 'ok (a test install makes none)',
     'install.portalSsh': portalSsh,
     ...(declined ? { 'install.healDeclined': declined.at.slice(0, 10) } : {}),
+    // w8274: the game ports' pf anchor or nftables table, read from its loader's world-readable status (not in HELPER_KEYS:
+    // said on list_machines, never drift, until lothsahn's go for the rollout)
+    ...(() => {
+      let v: string | undefined;
+      try {
+        v = (o.gamePorts ?? (() => readGamePorts(o.platform)))();
+      } catch {
+        v = 'unread';
+      }
+      return v ? { 'install.gamePorts': v } : ({} as Record<string, string>);
+    })(),
   };
 }
 

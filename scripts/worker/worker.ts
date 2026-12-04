@@ -66,6 +66,7 @@ import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ownerWalk } from './ownerWalk.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
+import { GAME_PORTS_FIRST, GAME_PORTS_LAST, LINUX_GAME_PORTS_DIR, LINUX_GAME_PORTS_TABLE, MAC_GAME_PORTS_ANCHOR, MAC_GAME_PORTS_DIR, MAC_GAME_PORTS_LABEL, TAILNET, gamePortsOutsideName, gamePortsRemover, gamePortsState, readGamePorts, runGamePortsStep } from './gamePorts.ts';
 import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
@@ -156,7 +157,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit' | 'baseline-runner';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit' | 'baseline-runner' | 'game-ports';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -270,6 +271,8 @@ export interface InstallOptions {
   /** Windows task name or Mac LaunchAgent label; a second install on one computer (a test root) uses its own. */
   service: string;
   firewall: boolean;
+  /** w8274, Linux and macOS: put in the game ports' tailnet-only rules (gamePorts.ts); once a machine has them, every install or update keeps them current without it. */
+  gamePorts?: boolean;
   /** No clean-up passes of its own (a test install on a computer that holds other work). */
   noCleanup?: boolean;
   /** Its own Unity slots mailbox: only a test install beside another daemon (the default is the one every script finds). */
@@ -2704,6 +2707,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
     await posixBaselineRunner(l, m, !!o.update);
     sayBaseline(process.getuid?.() === 0 ? undefined : isMac ? "the read log's root helper" : "the read log's root unit");
   }
+  // w8274: the game ports, tailnet only, once per Linux PC or Mac (the main instance's), in its own sudo step at a terminal
+  if ((isLinux && o.service === LABEL) || (isMac && !o.firewallSuffix && !o.noCleanup)) await posixGamePorts(l, m, !!o.update, !!o.gamePorts);
 
   if (o.owner) await giveRoot(l, o.owner);
 
@@ -2772,6 +2777,8 @@ export interface UpdateFlags {
   /** Override what the install did: firewall rules (Windows) and the portal's ssh (--no-firewall, --no-ssh). */
   firewall?: boolean;
   ssh?: boolean;
+  /** w8274: put in the game ports' tailnet-only rules on Linux or macOS (--game-ports). */
+  gamePorts?: boolean;
   /** The GPU Whisper for the portal's mic (w615): a model name turns it on, "off" turns it off; unset carries daemon.json's. */
   voiceWhisper?: string;
   /** The worker write fence (w5377): "on" sets this platform's daemon.json key, "off" removes it; unset carries daemon.json's. */
@@ -3319,6 +3326,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     // w6919: a key whose fetch failed (root.json portalKeyPending) is still wanted, so this update tries it again.
     ssh: f.ssh ?? ((!testInstall && healOn) || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
+    ...(f.gamePorts ? { gamePorts: true } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
     ...(m.noUnity ? { noUnity: true } : {}),
     ...(typeof config.unitySlotsDir === 'string' ? { unitySlotsDir: config.unitySlotsDir } : {}),
@@ -4115,6 +4123,37 @@ async function posixBaselineRunner(l: Layout, m: Manifest, update: boolean): Pro
   }
   if (code === 0 && baselineRunnerState(process.platform, dir) === 'current') return record();
   say(`WARNING: the baseline runner was not installed (sudo exit ${code}); the ${update ? 'update' : 'install'} carries on without it. Run later: ${cmd}`);
+}
+
+const gamePortsNote = () => `the game ports, tailnet only (w8274): inbound UDP ${GAME_PORTS_FIRST}-${GAME_PORTS_LAST} dropped unless from ${TAILNET.join(' or ')} or loopback; ${isMac ? `root's LaunchDaemon ${MAC_GAME_PORTS_LABEL} loads ${MAC_GAME_PORTS_DIR}/rules.pf into the pf anchor ${MAC_GAME_PORTS_ANCHOR} at boot and every hour` : `root's ffw-gameports.timer loads ${LINUX_GAME_PORTS_DIR}/rules.nft (the nftables table ${LINUX_GAME_PORTS_TABLE}) at boot and every hour`}`;
+
+/**
+ * w8274: the game ports' tailnet-only rules on Linux or macOS (gamePorts.ts). Put in when asked (--game-ports) and kept
+ * current on every install or update once a machine has them; root's step through sudo at a terminal (or as root), the
+ * command said otherwise. Never throws: the install goes on without it.
+ */
+async function posixGamePorts(l: Layout, m: Manifest, update: boolean, asked: boolean): Promise<void> {
+  const record = () => {
+    noteOutside(m, { kind: 'game-ports', name: gamePortsOutsideName(), note: gamePortsNote() });
+    writeManifest(l.root, m);
+  };
+  const state = gamePortsState();
+  if (state === 'current') return record();
+  if (state === 'missing' && !asked) return;
+  const cmd = `"${process.execPath}" "${path.join(l.src, 'scripts', 'worker', 'worker.ts')}" game-ports --root "${l.root}"`;
+  if (process.getuid?.() !== 0 && !sudoAtTerminal()) return say(`Game ports (w8274) are ${state === 'missing' ? 'not tailnet only yet' : "not this install's rules"}: this ${update ? 'update' : 'install'} has no terminal and runs no sudo. Once, at a terminal on this computer: ${cmd}`);
+  say(`Game ports, tailnet only (w8274: inbound UDP ${GAME_PORTS_FIRST}-${GAME_PORTS_LAST} from outside the tailnet dropped; ssh and every other port untouched), in one sudo prompt...`);
+  let code = -1;
+  try {
+    code = await runGamePortsStep('add');
+  } catch (e) {
+    say(`WARNING: the game ports' step: ${(e as Error).message}`);
+  }
+  if (code === 0 && gamePortsState() === 'current') {
+    say(`Game ports: ${readGamePorts() ?? 'unread'}.`);
+    return record();
+  }
+  say(`WARNING: the game ports' rules were not put in (sudo exit ${code}); the ${update ? 'update' : 'install'} carries on without them. Run later: ${cmd}`);
 }
 
 /** w7327 (review w7353): whether the baseline runner's folder is admin-only, read unelevated by System32's PowerShell (baselineFolderPs). */
@@ -4971,6 +5010,12 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     if (code === 0) say('Removed the baseline runner.');
     else say(`WARNING: the baseline runner was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}); remove it with: "${process.execPath}" "${path.join(l.src, 'scripts', 'worker', 'worker.ts')}" baseline-runner --remove --root "${l.root}"`);
   }
+  // w8274: the game ports' rules, in their own sudo step at a terminal (without one, the command to run)
+  if (!isWin && m.outside.some((x) => x.kind === 'game-ports')) {
+    const code = process.getuid?.() === 0 || sudoAtTerminal() ? await runGamePortsStep('remove') : -1;
+    if (code === 0) say("Removed the game ports' rules.");
+    else say(`WARNING: the game ports' rules were not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}); remove them at a terminal on this computer with: sudo /bin/sh "${gamePortsRemover()}" (root's own file, which outlives this root)`);
+  }
   const macInst = readLogInstanceOf(m.service);
   if (isMac && macInst && m.outside.some((x) => x.kind === 'read-log-daemon')) {
     const why = haveTty() ? runMacReadLogStep('remove', m.service) : 'no terminal for sudo';
@@ -5189,9 +5234,9 @@ async function readCredential(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0].trim();
 }
 
-const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper|baseline-runner> --root <folder> [options]
+const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper|baseline-runner|game-ports> --root <folder> [options]
   install   --portal-url <url> --credential-stdin [--max-sandboxes 3] [--max-agents-per-sandbox 2] [--max-unity 2]
-            [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
+            [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--game-ports (w8274, Linux and macOS: UDP 7777-9999 from the tailnet only)] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
             [--instance <name> [--claude-config-dir <dir>] (a second instance's daemon beside the main one: docs/instances.md)]
             [--owner <user> (Windows: run elevated, e.g. over ssh, and give what it makes to that user)]
             [--seed-from <a local clone of the game repo> (its origin branches seed the root's clone: no download, and no
@@ -5207,7 +5252,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--machine-standard warn|heal] (w7745: daemon.json machineStandard, as on the update)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
-            [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
+            [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh] [--game-ports (w8274)]
             (this machine's own install, in place: every setting, the credential and the PATH carried; no game-repo
              fetch; restarts the daemon and checks the portal sees it; docs/worker-install.md, "Updating")
             [--voice-whisper <model>|off] (the GPU Whisper for the portal's mic, w615; default: as daemon.json has it)
@@ -5327,6 +5372,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              --anchor, --owner and the Dev Drive flags are Windows only)
   uninstall [--yes] [--force] [--keep-registration]
   check     [--service <task or label>] (lists what of the install exists on this computer)
+  game-ports [--remove] (w8274, Linux and macOS: inbound UDP 7777-9999 from the tailnet only, as install or update
+            --game-ports does: a pf anchor (macOS) or an nftables table (Linux) of its own; sudo asks for this computer's
+            password; --remove takes them away)
   baseline-runner [--remove] (w7248, Linux and macOS: puts in the baseline runner, root's, as the install's sudo step does;
             sudo asks for this computer's password; --remove takes it away)
   read-log-helper [--remove] (w7024, macOS: builds and registers the read log's root helper, this daemon's LaunchDaemon
@@ -5424,6 +5472,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts['seed-from'] ? { seedFrom: opts['seed-from'] } : {}),
       ...(opts['voice-whisper'] !== undefined ? { voiceWhisper: opts['voice-whisper'] } : {}),
       ...devDriveFlags(opts, flags),
+      ...(flags.has('game-ports') ? { gamePorts: true } : {}),
       ...(flags.has('play-only') ? { playOnly: true } : {}),
       ...(flags.has('no-unity') ? { noUnity: true } : {}),
       ...(opts.instance ? instanceOptions(opts.instance, path.resolve(opts.root), opts) : {}),
@@ -5515,6 +5564,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(machineConfigWriters ? { machineConfigWriters } : {}),
       ...(machineStandard ? { machineStandard } : {}),
       ...devDriveFlags(opts, flags),
+      ...(flags.has('game-ports') ? { gamePorts: true } : {}),
     });
   } else if (cmd === 'reinstall') {
     if (!opts.root) throw new Error(USAGE);
@@ -5528,6 +5578,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(flags.has('no-firewall') ? { firewall: false } : {}),
       ...(flags.has('no-ssh') ? { ssh: false } : {}),
       ...devDriveFlags(opts, flags),
+      ...(flags.has('game-ports') ? { gamePorts: true } : {}),
     });
     if (!ok && !process.exitCode) process.exitCode = 1;
   } else if (cmd === 'elevated') {
@@ -5598,6 +5649,22 @@ export async function main(argv = process.argv.slice(2)) {
     else if (m) throw new Error('the baseline runner is not there after the step');
     if (m) writeManifest(root, m);
     say(remove ? 'Removed the baseline runner.' : 'The baseline runner is in (warn only): it runs as root at boot and every hour.');
+  } else if (cmd === 'game-ports') {
+    // w8274: the game ports' tailnet-only rules alone on Linux or macOS: what the install's sudo step does (install or update
+    // --game-ports), run at a terminal when an update could not ask for the password. --remove takes them away.
+    if (isWin) throw new Error("game-ports: Linux and macOS only (Windows: firewall.ps1's rules, made by the install's administrator step)");
+    if (!opts.root) throw new Error(USAGE);
+    const root = path.resolve(opts.root);
+    const m = readManifest(root);
+    const remove = flags.has('remove');
+    if (!m && !remove) throw new Error(`${root} holds no worker install (no root.json)`);
+    const code = await runGamePortsStep(remove ? 'remove' : 'add');
+    if (code !== 0) throw new Error(`the game ports' step: sudo exit ${code}`);
+    if (m && remove) m.outside = m.outside.filter((x) => x.kind !== 'game-ports');
+    else if (m && gamePortsState() === 'current') noteOutside(m, { kind: 'game-ports', name: gamePortsOutsideName(), note: gamePortsNote() });
+    else if (m) throw new Error("the game ports' rules are not there after the step");
+    if (m) writeManifest(root, m);
+    say(remove ? "Removed the game ports' rules." : `Game ports: ${readGamePorts() ?? 'unread'}.`);
   } else if (cmd === 'read-log-helper') {
     // w7024: the Mac's read-log helper alone (install_helpers' equivalent): what the install's administrator step does, run
     // by the person in Terminal when the install or an update could not ask for the password. --remove takes it away.
