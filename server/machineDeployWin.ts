@@ -340,11 +340,20 @@ function Wait-FFSupervisorStop([DateTime]$Since) {
 # and after a stop or an uninstall no daemon follows. Once it is gone, machine/quietRelease.ts resumes what its quiet.json
 # and quiet.orphans list, with the node and flags its supervisor runs it with; bounded, and what it cannot resume stays listed.
 function Invoke-FFQuietRelease {
+  $done = @{}
   foreach ($d in $FFDirs) {
-    $bq = Join-Path $d 'bench.queue'
     $cli = Join-Path $d 'app\\machine\\quietRelease.ts'
     $sup = Join-Path $d 'run-daemon.ps1'
-    if ((Split-Path -Leaf $d) -ne 'daemon' -or -not (Test-Path -LiteralPath $cli) -or -not (Test-Path -LiteralPath $sup)) { continue }
+    if (-not (Test-Path -LiteralPath $cli) -or -not (Test-Path -LiteralPath $sup)) { continue }
+    # w8182 finding A: quiet.json is <root>\\daemon\\bench.queue (benchQuiet.ts quietFile), root from daemon.json: the daemon's
+    # own folder (app_dir) may be anywhere, %USERPROFILE%\\.ff-factory by default. A daemon without a root pauses nothing.
+    $root = ''
+    try { $root = [string]((Get-Content -LiteralPath (Join-Path $d 'daemon.json') -Raw -ErrorAction Stop | ConvertFrom-Json).root) } catch { }
+    if (-not $root) { continue }
+    $root = [IO.Path]::GetFullPath($root)
+    if ($done.ContainsKey($root.TrimEnd('\\').ToLowerInvariant())) { continue }
+    $done[$root.TrimEnd('\\').ToLowerInvariant()] = $true
+    $bq = Join-Path $root 'daemon\\bench.queue'
     $orphans = @(Get-ChildItem -LiteralPath (Join-Path $bq 'quiet.orphans') -Filter '*.json' -ErrorAction SilentlyContinue)
     if (-not (Test-Path -LiteralPath (Join-Path $bq 'quiet.json')) -and -not $orphans.Count) { continue }
     $txt = [string](Get-Content -LiteralPath $sup -Raw -ErrorAction SilentlyContinue)
@@ -355,7 +364,7 @@ function Invoke-FFQuietRelease {
     $flags = $(if ($a.Success) { $a.Groups[1].Value } else { '' })
     $logs = Join-Path $d 'logs'
     try {
-      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + (Split-Path -Parent $d) + '"') -WorkingDirectory (Join-Path $d 'app') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
+      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + ($root -replace '(\\\\+)$', '$1$1') + '" --daemon-stopped') -WorkingDirectory (Join-Path $d 'app') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
       # the handle read now, or ExitCode is empty once it ended (Start-Process -PassThru; measured on BEAST)
       $null = $p.Handle
       if (-not $p.WaitForExit(${QUIET_RELEASE_WAIT_MS})) { try { $p.Kill() } catch { }; Write-Host "bench quiet (w8143): the resume of what a turn paused took over ${QUIET_RELEASE_WAIT_MS / 1000} s and was ended; see logs\\quiet-release.log" }

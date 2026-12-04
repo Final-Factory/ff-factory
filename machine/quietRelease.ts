@@ -3,7 +3,10 @@
 // it resumes what quiet.json and quiet.orphans list, through the daemon's own BenchQuiet.release() (the same identity check
 // on every process, an entry leaving its file only on a confirmed resume, the orphans retried for ORPHAN_RETRY_MS).
 //
-//   node machine/quietRelease.ts <root>     (root: the worker install folder; quiet.json is <root>/daemon/bench.queue)
+//   node machine/quietRelease.ts <root> [--daemon-stopped]
+//     root: the worker install folder; quiet.json is <root>/daemon/bench.queue. --daemon-stopped (Stop-FFDaemon, once every
+//     daemon of the machine has ended): quiet.lock is taken over whoever it names, as a pid the OS gave again to another
+//     process would otherwise keep it for QUIET_LOCK_STALE_MS and nothing would be resumed (w8182 finding B).
 //
 // Exit 0 when nothing is left suspended, 1 when something is (it stays listed for the next daemon), 2 on a bad call.
 
@@ -15,7 +18,7 @@ import { quietSignal, type QuietSignal } from './quietSignal.ts';
 export async function releaseQuiet(
   root: string,
   log: (line: string) => void,
-  opts: { signal?: QuietSignal; orphanRetryMs?: number; orphanRetryStepMs?: number } = {},
+  opts: { signal?: QuietSignal; orphanRetryMs?: number; orphanRetryStepMs?: number; daemonStopped?: boolean } = {},
 ): Promise<number> {
   const q = new BenchQuiet({
     mode: 'enforce',
@@ -27,7 +30,7 @@ export async function releaseQuiet(
     signal: opts.signal ?? quietSignal(),
     read: () => readQuietFile(root),
     write: (st: QuietState) => writeQuietFile(root, st, log),
-    lock: fileQuietLock(root),
+    lock: opts.daemonStopped ? fileQuietLock(root, process.pid, () => false) : fileQuietLock(root),
     orphans: fileQuietOrphans(root, log),
     ...(opts.orphanRetryMs !== undefined ? { orphanRetryMs: opts.orphanRetryMs } : {}),
     ...(opts.orphanRetryStepMs !== undefined ? { orphanRetryStepMs: opts.orphanRetryStepMs } : {}),
@@ -49,7 +52,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(2);
   }
   const stamp = (l: string) => console.log(`${new Date().toISOString()} ${l}`);
-  const left = await releaseQuiet(root, stamp);
+  const left = await releaseQuiet(root, stamp, { daemonStopped: process.argv.includes('--daemon-stopped') });
   stamp(left ? `bench quiet: ${left} process(es) still suspended; listed for the next daemon` : 'bench quiet: nothing left suspended');
   process.exit(left ? 1 : 0);
 }

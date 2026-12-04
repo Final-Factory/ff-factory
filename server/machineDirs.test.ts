@@ -181,4 +181,15 @@ test('w8143 finding 1: Stop-FFDaemon resumes what a bench turn paused once the d
   const sup = win.supervisorScript(exe, true);
   assert.equal(node.exec(sup)?.[1].replaceAll("''", "'"), exe);
   assert.equal(argv.exec(sup)?.[1], '--experimental-strip-types --disable-warning=ExperimentalWarning');
+  // w8182 finding A: quiet.json is under the root daemon.json names, wherever the daemon's own folder is
+  const fn = s.slice(s.indexOf('function Invoke-FFQuietRelease'), s.indexOf('function Stop-FFDaemon'));
+  assert.ok(!fn.includes('Split-Path'), 'no guess of the root from the folder name');
+  assert.ok(fn.includes("(Join-Path $d 'daemon.json')") && fn.includes(').root)'));
+  assert.ok(fn.includes("Join-Path $root 'daemon\\bench.queue'"));
+  assert.ok(fn.includes('--daemon-stopped'), 'w8182 finding B: every daemon has ended, so its lock is taken over');
+  // the nit: a drive root's trailing backslash would escape the closing quote ("V:\" reaching node as V:")
+  const dbl = /\(\$root -replace '([^']+)', '([^']+)'\)/.exec(fn);
+  assert.ok(dbl);
+  assert.equal('V:\\'.replace(new RegExp(dbl[1]), dbl[2]), 'V:\\\\');
+  assert.equal('D:\\ffw'.replace(new RegExp(dbl[1]), dbl[2]), 'D:\\ffw');
 });

@@ -1292,3 +1292,34 @@ test('after Stop-FFDaemon ends the daemon, quietRelease resumes what quiet.json 
     }
   }
 });
+
+test('quietRelease --daemon-stopped takes over a quiet.lock whose pid the OS gave again to a live process (w8182 finding B)', async () => {
+  const entry = (pid: number): QuietPaused => ({ pid, cmd: `cargo build ${pid}`, image: 'cargo', session: 'other111', at: 0, before: 1, id: '0' });
+  for (const daemonStopped of [false, true]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quietrelease-'));
+    try {
+      assert.ok(writeQuietFile(root, { ticket: 't1', paused: [entry(202)], first: {} }));
+      // the killed daemon's lock, fresh, naming a pid that runs again (this test's own)
+      fs.writeFileSync(path.join(path.dirname(quietFile(root)), 'quiet.lock'), `${process.pid} killed-daemon`);
+      const resumed: number[] = [];
+      const left = await releaseQuiet(root, () => {}, {
+        signal: async (targets) => {
+          resumed.push(...targets.map((t) => t.pid));
+          return targets.map((t): QuietResult => ({ pid: t.pid, status: 'done', id: '0' }));
+        },
+        orphanRetryMs: 0,
+        daemonStopped,
+      });
+      if (daemonStopped) {
+        assert.equal(left, 0);
+        assert.deepEqual(resumed, [202]);
+        assert.deepEqual(readQuietFile(root)?.paused, []);
+      } else {
+        assert.equal(left, 1, 'without the flag a live pid keeps the lock: run by hand beside a daemon, it touches nothing');
+        assert.deepEqual(resumed, []);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    }
+  }
+});
