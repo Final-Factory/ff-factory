@@ -1120,18 +1120,22 @@ test('port registry: a stale lock is moved aside before it is removed, and a loc
   fs.writeFileSync(lock, '');
   // the stale look sees an old lock, but what is there by the time it is moved is a fresh one (another process took the
   // stale one over and made its own): it is put back, and the wait gives up
-  const real = fs.statSync;
+  // (w8216 review 5: this mocked statSync, which the code never calls; the lock is read by lstat)
+  const real = fs.lstatSync;
   let first = true;
-  t.mock.method(fs, 'statSync', ((f: fs.PathLike, ...a: unknown[]) => {
+  t.mock.method(fs, 'lstatSync', ((f: fs.PathLike, ...a: unknown[]) => {
+    const st = (real as (...x: unknown[]) => fs.Stats | fs.BigIntStats)(f, ...a);
     if (first && String(f) === lock) {
       first = false;
-      return { mtimeMs: 0 } as fs.Stats;
+      const old = typeof st.mtimeMs === 'bigint' ? 0n : 0;
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { mtimeMs: old });
     }
-    return (real as (...x: unknown[]) => unknown)(f, ...a);
-  }) as typeof fs.statSync);
+    return st;
+  }) as typeof fs.lstatSync);
   let now = Date.now();
   const raced = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 });
   assert.equal(raced.port('new'), undefined, 'the fresh lock is another\'s');
+  assert.ok(!first, 'the stale look ran');
   assert.ok(fs.existsSync(lock), 'and still there');
   assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), [], 'nothing left aside');
   t.mock.restoreAll();
@@ -1140,6 +1144,43 @@ test('port registry: a stale lock is moved aside before it is removed, and a loc
   fs.utimesSync(lock, old, old);
   assert.equal(portRegistry(file).port('new'), POOL_BASE + 1);
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ['ports.json']);
+});
+
+test('port registry (w8216): a lock a fourth process made before the put-back is never replaced by it', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'a dead process');
+  const old = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(lock, old, old);
+  const rename = fs.renameSync;
+  const lstat = fs.lstatSync;
+  let raced = false;
+  let fourth = false;
+  // between the stale look and the move, the dead lock is taken over and a live holder makes its own
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (!raced && String(a) === lock && String(b).includes('.stale-')) {
+      raced = true;
+      fs.rmSync(lock);
+      fs.writeFileSync(lock, 'the live holder');
+    }
+    return rename(a, b);
+  }) as typeof fs.renameSync);
+  // and when the moved lock is looked at, a fourth process makes the lock
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const st = (lstat as (...x: unknown[]) => unknown)(p, ...a);
+    if (raced && !fourth && String(p).includes('.stale-')) {
+      fourth = true;
+      fs.writeFileSync(lock, 'the fourth', { flag: 'wx' });
+    }
+    return st;
+  }) as typeof fs.lstatSync);
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new'), undefined);
+  t.mock.restoreAll();
+  assert.ok(raced && fourth, 'the race ran');
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'the fourth', 'the newer lock is kept');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), [], 'nothing left aside');
 });
 
 test('port registry: a file that cannot be read at all gives no port and is not renamed or replaced; the new file is on disk before its rename', (t) => {
@@ -1175,8 +1216,17 @@ test('port registry (w8216): a fresh lock is a live holder\'s even when its real
     if (String(p) === lock) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
     return (real as (...x: unknown[]) => unknown)(p, ...a);
   }) as typeof fs.realpathSync.native);
+  // the put-back would restore a moved lock, so the end state alone cannot tell (w8216 review 5): record every move
+  const rename = fs.renameSync;
+  const moves: string[] = [];
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (String(a) === lock) moves.push(String(b));
+    return rename(a, b);
+  }) as typeof fs.renameSync);
   let now = Date.now();
   assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new'), undefined, 'waited for, not taken');
+  t.mock.restoreAll();
+  assert.deepEqual(moves, [], 'never moved aside');
   assert.equal(fs.readFileSync(lock, 'utf8'), 'another holder', 'the holder\'s lock is where it was');
   assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), []);
 });

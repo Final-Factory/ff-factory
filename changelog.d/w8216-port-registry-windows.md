@@ -18,7 +18,8 @@
     the daemon's 500 ms wait. Lock mtimes still use the wall clock.
 
   Measured on BEAST with 16 processes over 400 runs: main gave a port to two keys in 4 runs and missed keys in 357; with the
-  fix, 400 of 400 runs were clean (no shared port, no missed key), and 200 of 200 at the daemon's 500 ms wait.
+  fix, 400 of 400 runs were clean (no shared port, no missed key), and 200 of 200 at the daemon's 500 ms wait. With a crashed holder's stale lock planted before
+  each run, no port was shared in 530 runs, but about 14% of runs left one key without a port (main: 1 shared in 100).
   `w7864CompileCache.test.ts` now passes on Windows too. Its conf-path and macOS socket-folder expectations follow what the
   code writes (measured: sccache 0.20.1 on Windows reads the forward-slash SCCACHE_CONF), and its multi-process test reports
   a missed port as a missed port, not as one port twice. Tests: `w7864CompileCache.test.ts`.
