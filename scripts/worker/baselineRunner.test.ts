@@ -250,7 +250,7 @@ test('w7248: a baseline step that fails is a warning line, never a failed admini
     const lines = fs.readFileSync(log, 'utf8').split(/\r?\n/);
     assert.ok(lines.includes(BASELINE_FAILED_LINE), lines.join('\n'));
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -461,7 +461,7 @@ test('w7248: the runner, run for real: warn fetches main\'s archive and records 
     assert.match(o.out, /local test server only/);
   } finally {
     await srv.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -475,7 +475,7 @@ test('w7248, on Linux and macOS: the runner refuses a folder others may write, b
     assert.match(o.out, /is not a folder only root writes: nothing run/);
     assert.ok(!fs.existsSync(path.join(r.dir, 'status')));
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -495,7 +495,7 @@ test('w7248, on Windows: the runner refuses a folder that inherits its rights or
     assert.match(o.out, /inherits its parent's rights|do more than read and run/);
     assert.ok(!fs.existsSync(path.join(r.dir, 'status')));
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -627,7 +627,7 @@ test('w7327, on Windows: enforce downloads the pinned node once, runs the commit
       else process.env[k] = v;
     }
     await srv.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -682,7 +682,7 @@ test('w7327, on Windows: a node zip or a node.exe that is not the pin\'s runs no
     assert.equal(site.hits.filter((h) => h.startsWith('/nodejs/') && !h.endsWith(z.zip)).length, 0);
   } finally {
     await srv.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -718,7 +718,7 @@ test('w7327, on Windows: enforce needs both the machine and the repo; warn at ei
     }
   } finally {
     await srv.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -794,7 +794,7 @@ test('w7354: the runner\'s own refresh is told apart by where its code lies, and
     }
     assert.equal(fetchedRunnerName(tmp, path.win32.join('..', '..', 'x')), undefined, 'only a commit id names a folder');
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -849,7 +849,7 @@ test('w7374, on Windows: a runner.log held open with no sharing does not stop th
   } finally {
     if (holder.exitCode === null) holder.kill();
     await srv.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -944,7 +944,7 @@ test('w7327 (LothDesktop): the install step removes the links in the old runner\
     assert.match(clear(r.dir).stdout, /^FFW-NOCODE$/m);
     assert.match(clear(path.join(tmp, 'none')).stdout, /^FFW-NOCODE$/m);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
