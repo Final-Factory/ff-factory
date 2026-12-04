@@ -787,7 +787,7 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   reads only each entry's owner, and writes the owner only where it is another account's, with SeRestorePrivilege. It
   writes no access list. It says progress every 5 s and its time at the end. What it could not read or give, it names,
   and those go through icacls as before; if it does not finish, every step it had goes through icacls as before.
-  Folders free of links stay one `icacls /setowner /T` each (icacls is as fast there), with a line every 10 s while one runs.
+  Folders free of links stay one `icacls /setowner /T` each (icacls is as fast there), with a progress line at most every 10 s between them.
   Measured on BEAST, on a copy of 54 slot homes (27,810 files): old route 39.8 s then 24.2 s, the walk 2.6 s then 0.7 s.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
