@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
@@ -67,10 +67,10 @@ const LOCK_STALE_MS = 15_000;
 /**
  * w8216: on Windows a file another process has open cannot be renamed over (the registry's lock-free first read holds `ports.json`
  * open for a moment), and a lock name being deleted cannot be made again until the last handle closes: both answer EPERM, EACCES
- * or EBUSY for a few milliseconds. Measured on BEAST: 8 processes allocating at once lost a key's port in about 1 run in 2 that way
- * (never two keys one port: the failed rename wrote nothing). They are waited out like a held lock; elsewhere they are real errors.
+ * or EBUSY for a few milliseconds. Measured on BEAST: 8 processes allocating at once lost a key's port in 13 of 20 runs that way.
+ * They are waited out like a held lock, within the same wait; on the other systems they are real errors and fail at once.
  */
-const transientOnWindows = (e: unknown, platform: NodeJS.Platform = process.platform) =>
+const transientOnWindows = (e: unknown, platform: NodeJS.Platform) =>
   platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '');
 /** A lock dated this far ahead of now is not a live process's (the allowance covers a coarse file time). */
 const LOCK_FUTURE_MS = 5_000;
@@ -132,6 +132,8 @@ export interface PortRegistryDeps {
   sleep?: (ms: number) => void;
   lockWaitMs?: number;
   lockStaleMs?: number;
+  /** The system whose file errors are judged (w8216: Windows' sharing errors are waited out); process.platform by default. */
+  platform?: NodeJS.Platform;
 }
 
 const sleepSync = (ms: number) => {
@@ -187,11 +189,12 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
   const now = d.now ?? Date.now;
   const sleep = d.sleep ?? sleepSync;
   const lock = `${file}.lock`;
+  const platform = d.platform ?? process.platform;
 
   /**
    * A lock older than lockStaleMs is a dead process's. It is moved aside under a name of its own before it is removed, never
    * removed by its own name: between the look and the removal another process may have taken the stale one over and made a
-   * lock of its own, and that one must not be deleted. A moved lock that proves fresh is put back, if nobody has made one since.
+   * lock of its own, and that one must not be deleted. A fresh regular file is a live holder's and is never moved.
    */
   const takeOverStale = () => {
     const staleMs = d.lockStaleMs ?? LOCK_STALE_MS;
@@ -202,12 +205,15 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       // lstat, never stat (w8106 review 3): a worker may plant a link at the lock; anything there but a regular file is junk,
       // moved aside and removed, and nothing is ever linked back (a link of a planted link made a hard link to its target)
       const st = fs.lstatSync(lock);
-      if (st.isFile() && !isLink(lock) && !stale(st.mtimeMs)) return;
+      // w8216: lstat alone judges a fresh lock. isLink's realpath fails while the holder deletes its lock (ENOENT, and EPERM or
+      // EBADF on Windows), which took a live lock for a link and moved it: two holders at once, measured giving two keys one port
+      // on BEAST (4 of 400 runs of 16 processes on main). A link or a junction is a link to lstat, so it is still junk here.
+      if (st.isFile() && !st.isSymbolicLink() && !stale(st.mtimeMs)) return;
       fs.renameSync(lock, dead);
     } catch {
       return; // gone already: the next try makes it
     }
-    // not put back even if it proves fresh: that one's maker finds its lock gone and the next look at the file is under its own lock again
+    // not put back: its maker finds its token gone before it writes (ours, in locked) and gives no port this time
     // never removed recursively (a planted folder's contents are a worker's): an empty folder goes, a full one stays as junk
     try {
       if (fs.lstatSync(dead).isDirectory() && !isLink(dead)) fs.rmdirSync(dead);
@@ -217,7 +223,11 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     }
   };
 
-  const locked = <T>(f: () => T): T | undefined => {
+  /**
+   * Runs f under the lock. f gets `ours` (whether the lock is still this call's: its token is in it, so a lock taken over after
+   * lockStaleMs is not written under) and `until`, the one deadline of the whole wait, the rename's retries included.
+   */
+  const locked = <T>(f: (ours: () => boolean, until: number) => T): T | undefined => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     // the registry's folder is a real one (w8106 review 3): a link or a junction there would put the lock and the file elsewhere
     const folder = fs.lstatSync(path.dirname(file));
@@ -229,24 +239,41 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       return st.dev === folder.dev && st.ino === folder.ino && fs.realpathSync.native(path.dirname(file)) === real;
     };
     const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
+    const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
     for (;;) {
       try {
-        fs.closeSync(fs.openSync(lock, 'wx'));
+        const fd = fs.openSync(lock, 'wx');
+        try {
+          fs.writeSync(fd, token);
+        } finally {
+          fs.closeSync(fd);
+        }
         break;
       } catch (e) {
         const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
-        if (!held && !transientOnWindows(e)) return undefined;
+        if (!held && !transientOnWindows(e, platform)) return undefined;
         if (held) takeOverStale();
         if (now() >= until) return undefined;
         sleep(15);
       }
     }
+    // whose the lock is: true or false, or undefined when it cannot be read just now (a sharing violation on Windows)
+    const whose = (): boolean | undefined => {
+      try {
+        const r = readRegularFile(lock);
+        return 'text' in r ? r.text === token : false;
+      } catch {
+        return undefined;
+      }
+    };
+    const ours = () => whose() === true;
     try {
       if (!same()) return undefined;
-      return f();
+      return f(ours, until);
     } finally {
       try {
-        fs.rmSync(lock, { force: true });
+        // only this call's own lock: one taken over meanwhile is another holder's now
+        if (whose() !== false) fs.rmSync(lock, { force: true });
       } catch {
         // a stale lock is taken over after lockStaleMs
       }
@@ -270,7 +297,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         // unreadable for a moment (a sharing violation while a holder renames the file in, w8216): the last known port, else the
         // locked path reads it again, where nobody renames it, and still writes nothing over a file it cannot read
         if (first.unreadable && known.has(key)) return known.get(key);
-        const made = locked(() => {
+        const made = locked((ours, until) => {
           const cur = readPorts(file);
           const again = cur.ports.get(key);
           if (again !== undefined) return again;
@@ -302,14 +329,15 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
             } finally {
               fs.closeSync(fd);
             }
-            // a reader's open handle on Windows refuses the rename for a moment (w8216): tried again until the lock's wait is spent
-            const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
+            // a reader's open handle on Windows refuses the rename for a moment (w8216): tried again until the lock's wait is spent;
+            // never written under a lock that is no longer ours (a missed port this time, never a port given twice)
             for (;;) {
+              if (!ours()) throw new Error(`${lock} was taken over`);
               try {
                 fs.renameSync(tmp, file);
                 break;
               } catch (e) {
-                if (!transientOnWindows(e) || now() >= until) throw e;
+                if (!transientOnWindows(e, platform) || now() >= until) throw e;
                 sleep(5);
               }
             }

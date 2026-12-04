@@ -36,6 +36,8 @@ const ENV = { sccache: '/w/tools/sccache-0.20.1/sccache', dir: '/w/cache/sccache
 
 /** macOS slot sockets' folder (compileCachePorts.ts slotSocketRoot) for these tests: short, as a socket path holds 103 bytes. */
 const shortTmp = (prefix: string) => {
+  // on Windows /tmp is the current drive's root (C:\tmp): never there, the test's own temp folder
+  if (process.platform === 'win32') return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   try {
     return fs.mkdtempSync(`/tmp/${prefix}`);
   } catch {
@@ -43,7 +45,8 @@ const shortTmp = (prefix: string) => {
   }
 };
 // w8216: on Windows too a folder of the test's own (the macOS takes below make the holder's folder in it), in the forward-slash
-// spelling compileCachePorts.ts gives it; a made-up C:/w/... path was made on a machine that let it, and warned where it could not.
+// spelling compileCache.ts gives a socket path (fwd); a made-up C:/w/... path was made on a machine that let it, and warned where
+// it could not. A temp folder past about 58 characters would make the macOS socket path longer than its 103 bytes.
 const SOCK = fs.realpathSync(shortTmp('w7864s-')).replace(/\\/g, '/');
 process.on('exit', () => fs.rmSync(SOCK, { recursive: true, force: true }));
 
@@ -1160,6 +1163,73 @@ test('port registry: an unwritable place answers no port and does not throw', (t
   const dir = tmpDir('w7864-ports-', t);
   fs.writeFileSync(path.join(dir, 'file'), 'x');
   assert.equal(portRegistry(path.join(dir, 'file', 'sub', 'p.json')).port('k'), undefined, 'a folder that cannot be made');
+});
+
+test('port registry (w8216): a fresh lock is a live holder\'s even when its realpath fails (its holder is deleting it): never moved aside', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'another holder');
+  const real = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, 'native', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    return (real as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.realpathSync.native);
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new'), undefined, 'waited for, not taken');
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'another holder', 'the holder\'s lock is where it was');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), []);
+});
+
+test('port registry (w8216): a lock taken over before the write (a holder past lockStaleMs) writes nothing and leaves the new holder\'s lock', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  const sync = fs.fsyncSync;
+  // between the lock and the rename another process takes it over: the lock now holds its token
+  t.mock.method(fs, 'fsyncSync', ((fd: number) => (sync(fd), fs.writeFileSync(lock, 'the new holder'))) as typeof fs.fsyncSync);
+  assert.equal(r.port('new'), undefined, 'no port this time, never one written under another\'s lock');
+  t.mock.restoreAll();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, { has: POOL_BASE }, 'the file is as it was');
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'the new holder', 'its lock is not deleted');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.tmp-')), [], 'no temp file left');
+});
+
+test('port registry (w8216): a rename Windows refuses for a moment (a reader has the file open) is tried again on win32 within the one wait; elsewhere it is an error', (t) => {
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    const { file } = reg(t);
+    const rename = fs.renameSync;
+    let refused = 0;
+    t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+      if (String(b) === file && refused < 3) {
+        refused++;
+        throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+      }
+      return rename(a, b);
+    }) as typeof fs.renameSync);
+    let now = Date.now();
+    const waits: number[] = [];
+    const got = portRegistry(file, { platform, now: () => now, sleep: (ms) => (waits.push(ms), void (now += ms)), lockWaitMs: 200 }).port('k');
+    t.mock.restoreAll();
+    if (platform === 'win32') {
+      assert.equal(got, POOL_BASE, 'win32: waited out');
+      assert.equal(refused, 3);
+    } else {
+      assert.equal(got, undefined, `${platform}: a real error, at once`);
+      assert.equal(refused, 1);
+      assert.deepEqual(waits, []);
+    }
+    assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.tmp-') || f.endsWith('.lock')), [], `${platform}: nothing left`);
+  }
+  // the rename's retries share the lock's deadline: a refusal that lasts gives up once the one wait is spent
+  const { file } = reg(t);
+  t.mock.method(fs, 'renameSync', ((_a: fs.PathLike, b: fs.PathLike) => {
+    throw Object.assign(new Error(`EPERM ${String(b)}`), { code: 'EPERM' });
+  }) as typeof fs.renameSync);
+  let now = Date.now();
+  const start = now;
+  assert.equal(portRegistry(file, { platform: 'win32', now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('k'), undefined);
+  assert.ok(now - start <= 200 + 15, `within the one wait (${now - start} ms)`);
 });
 
 test('port registry: several processes allocating at once (real lock): every key one port, no port twice, the same answer in each', async (t) => {
