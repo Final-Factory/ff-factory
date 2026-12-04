@@ -180,6 +180,14 @@ worker:
   `FF_LONG_RUN=<id>` names it instead. The record of each run is in `<appDir>/long-runs/<id>.json`, and the daemon log has
   "long runs: started <id> ..." and, when the keeper exits, "long runs: <id> (nightly) of <sandbox> ended: keeper pid <pid>
   exit <code>" (124 for its time limit, 143 for `runs/stop`). No sweep ends a run by `FF_LONG_RUN` yet.
+- **Its exit code outlives a daemon restart** (w8185): the daemon opens `<appDir>/long-runs/<id>.exit` and hands it
+  to the keeper as fd 3 (a Low-integrity keeper writes through the inherited handle), and the keeper writes its code
+  there as it exits, emptying the file first. A daemon that adopted the run logs "exit N, as its exit file says"; an
+  empty or unreadable file says "exit code unknown: its exit file holds no code, so its keeper most likely was ended from outside" (a kill
+  skips the write). The code is the file's word, not proof: a process of the same user at the keeper's integrity can
+  duplicate the keeper's handle and write the file too (review w8198, measured on BEAST). A `.exit` whose keeper
+  ended while no daemon ran is logged at the next start as "ended while no daemon watched it". Both files are then
+  removed (machine/longRuns.ts `readExitCode`, `adoptSurvivors`).
 - **Bounded**: the keeper ends the run's whole tree (taskkill /T /F) after 20 hours and exits 124. `runs/stop {id}` ends a
   live run of the caller's own sandbox sooner: the daemon writes "stop" to that keeper's stdin, which only the daemon
   process that started it holds, so a stop never reaches a process that reused the pid (review w6379 finding 7). A run
@@ -208,7 +216,11 @@ worker:
     carries it. Later installs keep daemon.json's env. An update's stop reads the daemon.json already on the machine,
     before the update writes its own, so the switch applies from the next stop after the edit. Every keeper is then
     spared, and the unlisted ones are named, as #1847 did.
-  - **With -Agents** (a stop or an uninstall), every keeper ends, as before.
+  - **With -Agents** (a stop, an uninstall or a migrate), this install's keepers end, whatever the rule, and the
+    same "spared" line names the rest: another install's keeper, or one that names no folder, runs on (w8185). Before
+    w8185 -Agents ended every keeper on the computer, so machineDeployWin.test.ts's w605 test, which runs the real
+    Stop-FFDaemon -Agents, ended LothDesktop's nightly keeper (lr-20261204T080455-116ef1) mid-run on 2026-12-04 at
+    08:44Z when a worker ran that test file there. The test now starts two stranger keepers and fails if either ends.
 - **Only one route**, a sandbox worker's only, at most 2 live per sandbox: `nightly` runs the game repo's
   `scripts/nightly/nightly_run.sh` in the caller's own sandbox, as a plain file there (no link out; junctions included, through
   `fs.realpathSync.native`, since the JS realpath leaves a Windows junction unresolved, review w6379 finding 6). It is allowed only for
