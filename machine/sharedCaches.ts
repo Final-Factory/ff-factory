@@ -9,7 +9,7 @@ import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from '../server/rustPin.ts';
 import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
-import { isLabelledMedium } from './lowIntegrity.ts';
+import { isExplicitMedium } from './lowIntegrity.ts';
 import { FF_LANDLOCK } from './writeLock.ts';
 
 /**
@@ -774,29 +774,52 @@ export async function uvLinkInside(dir: string): Promise<string | undefined> {
 }
 
 /**
- * Review w8183 must-fix 3, Windows: why the daemon may not write or prune `cache/uv` with the shared lock on, else
- * undefined. With Low workers (lowWanted) it runs only once the worker fence is on (the Low setup ran: a failed one still
- * resolves fenceReady) and `dir` itself is a folder, no link, that reads an explicit Medium label (icacls), so no Low
- * worker can write in it any more; then nothing inside may be a link (uvLinkInside). A folder not there yet is refused
- * too: Low workers can make one in `cache` with any content. Any doubt refuses; the warm then says why.
+ * Review w8183 must-fix 3 and w8192, Windows: why the daemon may not write or prune `cache/uv` with the shared lock on,
+ * else undefined. Any doubt refuses; the warm then says why. With Low workers (lowWanted), all of these must hold:
+ * - the worker fence is on (a failed Low setup still resolves fenceReady);
+ * - nothing from `root` down to `dir` is a link, and `dir`'s parent (`cache`) reads an explicit Medium label of its own,
+ *   so no Low worker can move `dir` aside and put a junction in its place (w8192 hole B: measured one level down);
+ * - `dir` is there and a folder (a Low worker could make a missing one in `cache`);
+ * - the whole tree was labelled Medium, every entry and folder, with no link and no trick name in it (`relabel`, the
+ *   daemon's own walk, once per process). A Medium label on `dir` alone is not enough: the Low setup labels the top
+ *   first and only warns when the walk under it fails, and a worker can make it fail (a deny of WRITE_DAC on its own
+ *   folder, w8192 hole A, measured), leaving Low-writable folders inside a top that reads Medium.
+ * After that walk no Low process can add a link inside, so no second walk is needed. With workers at Medium there is no
+ * label to rely on: nothing inside may be a link (uvLinkInside), as before.
  */
-export async function uvSharedWindowsRefusal(dir: string, o: { lowWanted: boolean; fenceState: string; icacls: (dir: string) => Promise<{ code: number | null; stdout: string }> }): Promise<string | undefined> {
+export async function uvSharedWindowsRefusal(
+  dir: string,
+  o: { lowWanted: boolean; fenceState: string; root: string; icacls: (dir: string) => Promise<{ code: number | null; stdout: string }>; relabel: () => Promise<string | undefined> },
+): Promise<string | undefined> {
+  const no = (why: string) => `${why}: not run as the daemon (w8101)`;
   if (o.lowWanted) {
-    if (o.fenceState !== 'on') return `the worker fence is ${o.fenceState}, not on, so Low workers may still write ${dir}: not run as the daemon (w8101)`;
-    const base = path.basename(dir).toLowerCase();
-    let self: fs.Dirent | undefined;
-    try {
-      self = fs.readdirSync(path.dirname(dir), { withFileTypes: true }).find((e) => e.name.toLowerCase() === base);
-    } catch (e) {
-      return `${path.dirname(dir)} could not be read (${(e as Error).message}): not run as the daemon (w8101)`;
+    if (o.fenceState !== 'on') return no(`the worker fence is ${o.fenceState}, not on, so Low workers may still write ${dir}`);
+    const rel = path.relative(o.root, dir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return no(`${dir} is not inside ${o.root}`);
+    // Every name from the root down to dir, read from its parent's listing (a Dirent sees a junction; lstat misses one).
+    let at = o.root;
+    for (const name of rel.split(path.sep)) {
+      let e: fs.Dirent | undefined;
+      try {
+        e = fs.readdirSync(at, { withFileTypes: true }).find((x) => x.name.toLowerCase() === name.toLowerCase());
+      } catch (err) {
+        return no(`${at} could not be read (${(err as Error).message})`);
+      }
+      at = path.join(at, name);
+      if (!e) return no(`${at} is not there yet, and a Low worker could make it`);
+      if (e.isSymbolicLink() || !e.isDirectory()) return no(`${at} is a link, junction or file, not a folder`);
     }
-    if (!self) return `${dir} is not there yet, and a Low worker could make it: not run as the daemon (w8101)`;
-    if (self.isSymbolicLink() || !self.isDirectory()) return `${dir} is a link, junction or file, not a folder: not run as the daemon (w8101)`;
+    const parent = path.dirname(dir);
+    const pr = await o.icacls(parent).catch((e: Error) => ({ code: -1, stdout: e.message }));
+    if (pr.code !== 0 || !isExplicitMedium(pr.stdout)) return no(`${parent} does not read a Medium label of its own (${pr.code !== 0 ? `icacls exit ${pr.code}` : 'none'}), so a Low worker could move ${dir} aside`);
+    const whole = await o.relabel().catch((e: Error) => e.message);
+    if (whole) return no(`${dir} could not be labelled Medium whole, so Low workers may still write in it (${whole.slice(0, 300)})`);
     const r = await o.icacls(dir).catch((e: Error) => ({ code: -1, stdout: e.message }));
-    if (r.code !== 0 || !isLabelledMedium(r.stdout)) return `${dir} does not read Medium (${r.code !== 0 ? `icacls exit ${r.code}` : 'no Medium label'}), so Low workers may still write it: not run as the daemon (w8101)`;
+    if (r.code !== 0 || !isExplicitMedium(r.stdout)) return no(`${dir} does not read Medium (${r.code !== 0 ? `icacls exit ${r.code}` : 'no Medium label'}), so Low workers may still write it`);
+    return undefined;
   }
   const link = await uvLinkInside(dir).catch((e: Error) => `(could not be read: ${e.message})`);
-  return link ? `${link} inside ${dir} is a link or junction: not run as the daemon (w8101)` : undefined;
+  return link ? no(`${link} inside ${dir} is a link or junction`) : undefined;
 }
 
 /**

@@ -215,8 +215,8 @@ export function labelTreeSync(root: string, level: 'low' | 'medium', icacls: Ica
  * labelTreeSync, without holding the event loop (the daemon's lock and unlock of every transcript). `found`, given, gets
  * the path of each link skipped.
  */
-export const labelTree = (root: string, level: 'low' | 'medium', icacls: Icacls, account = currentAccount(), found?: string[], odd?: string[]): Promise<number> =>
-  runStepsAsync(labelTreeSteps(root, level, account, found, odd), icacls);
+export const labelTree = (root: string, level: 'low' | 'medium', icacls: Icacls, account = currentAccount(), found?: string[], odd?: string[], opts: LabelTreeOptions = {}): Promise<number> =>
+  runStepsAsync(labelTreeSteps(root, level, account, found, odd, opts), icacls);
 
 /**
  * Takes delete-child back from the account on folder `p` (this folder only, not inherited). A Low process that has it on a

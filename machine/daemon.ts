@@ -5496,7 +5496,13 @@ export class Daemon {
         // with no link inside. macOS and Linux: as a worker started before the switch would (uvSharedOnArgv).
         if (process.platform !== 'win32') return uvSharedOnArgv(process.platform, { fence: this.workerFence, linuxLock: this.writeLock }, root!, cmd, argv, dir);
         await this.fenceReady;
-        const no = await uvSharedWindowsRefusal(dir, { lowWanted: lowCopiesWanted(this.cfg, 'win32'), fenceState: this.fence.state.state, icacls: (d) => run('icacls', [d], { timeoutMs: 60_000 }) });
+        const no = await uvSharedWindowsRefusal(dir, {
+          lowWanted: lowCopiesWanted(this.cfg, 'win32'),
+          fenceState: this.fence.state.state,
+          root: root!,
+          icacls: (d) => run('icacls', [d], { timeoutMs: 60_000 }),
+          relabel: () => this.uvTreeMedium(dir),
+        });
         return no ? { refuse: no } : { cmd, argv };
       }
       if (asDaemon) return { cmd, argv };
@@ -5507,6 +5513,30 @@ export class Daemon {
       }
       return uvWriterArgv(process.platform, { fence: this.workerFence, linuxLock: this.writeLock }, cmd, argv, dir);
     };
+  }
+
+  private uvTreeMediumDone?: Promise<string | undefined>;
+  /**
+   * Review w8192 hole A: the daemon's own Medium walk of the workers' `cache/uv` (every folder and entry labelled, links
+   * and trick names counted), once per process when it ends clean; a failed one is tried again at the next run. The
+   * shared lock is decided once per process (sharedLock), so nothing at Low writes in the tree after a clean walk.
+   * Measured on LothDesktop: 4,860 folders in V:\ffw\cache\uv, one icacls call each (oneCall).
+   */
+  private uvTreeMedium(dir: string): Promise<string | undefined> {
+    this.uvTreeMediumDone ??= (async () => {
+      const { icaclsOf, labelTree } = await import('../server/transcriptLabels.ts');
+      const found: string[] = [];
+      const odd: string[] = [];
+      const t0 = Date.now();
+      const links = await labelTree(dir, 'medium', icaclsOf((cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 })), currentAccount(), found, odd, { oneCall: true });
+      if (links || odd.length) return `${[...found, ...odd][0]} inside is a link, a junction or a trick name`;
+      log(`uv warm: labelled ${dir} Medium whole in ${Math.round((Date.now() - t0) / 1000)} s (w8101, review w8192)`);
+      return undefined;
+    })().catch((e: Error) => e.message);
+    return this.uvTreeMediumDone.then((r) => {
+      if (r) this.uvTreeMediumDone = undefined;
+      return r;
+    });
   }
 
   private workerCopy(): WorkerCopy {

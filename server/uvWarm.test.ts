@@ -506,47 +506,74 @@ test('w8101 (r425 sweep): cache/uv with the shared lock on runs as a worker lock
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
   const body = src.slice(src.indexOf('private uvRunAs('), src.indexOf('private workerCopy('));
   assert.match(body, /if \(process\.platform !== 'win32'\) return uvSharedOnArgv\(/);
-  assert.match(body, /await this\.fenceReady;\s+const no = await uvSharedWindowsRefusal\(dir, \{ lowWanted: lowCopiesWanted\(this\.cfg, 'win32'\), fenceState: this\.fence\.state\.state, icacls: /);
+  assert.match(body, /await this\.fenceReady;\s+const no = await uvSharedWindowsRefusal\(dir, \{\s+lowWanted: lowCopiesWanted\(this\.cfg, 'win32'\),\s+fenceState: this\.fence\.state\.state,\s+root: root!,\s+icacls: .*\s+relabel: \(\) => this\.uvTreeMedium\(dir\),/);
   assert.match(body, /return no \? \{ refuse: no \} : \{ cmd, argv \};/);
   assert.ok(body.indexOf('uvSharedOnArgv(') < body.indexOf('if (asDaemon) return { cmd, argv };'), 'before the plain daemon run');
 });
 
-test('w8101 (w8183 must-fix 3): on Windows cache/uv runs as the daemon only behind a fence that is on and a Medium label it reads back', async () => {
+test('w8101 (w8183 must-fix 3, w8192): on Windows cache/uv runs as the daemon only behind a fence that is on, a Medium parent, no link on the way and a whole-tree Medium walk that ended clean', async () => {
   const { uvSharedWindowsRefusal } = await import('../machine/sharedCaches.ts');
+  const { labelTree } = await import('./transcriptLabels.ts');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvshared-'));
   try {
-    const dir = path.join(tmp, 'uv');
-    fs.mkdirSync(path.join(dir, 'archive-v0'), { recursive: true });
-    const medium = 'uv NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n    Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)\n';
+    const root = path.join(tmp, 'ffw');
+    const cache = path.join(root, 'cache');
+    const dir = path.join(cache, 'uv');
+    fs.mkdirSync(path.join(dir, 'archive-v0', 'a', 'b'), { recursive: true });
+    const medium = 'x NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n    Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)\n';
+    const inherited = 'x NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n    Mandatory Label\\Medium Mandatory Level:(I)(OI)(CI)(NW)\n';
     const asked: string[] = [];
-    const icacls = (out: string, code = 0) => (d: string) => (asked.push(d), Promise.resolve({ code, stdout: out }));
-    // Labelled Medium behind a fence that is on: runs.
-    assert.equal(await uvSharedWindowsRefusal(dir, { lowWanted: true, fenceState: 'on', icacls: icacls(medium) }), undefined);
-    assert.deepEqual(asked, [dir]);
-    // The fence setup failed (fenceReady resolves all the same), or is still setting up: refused, icacls not even asked.
-    for (const s of ['failed', 'setting_up', 'off']) assert.match((await uvSharedWindowsRefusal(dir, { lowWanted: true, fenceState: s, icacls: icacls(medium) }))!, new RegExp(`fence is ${s}, not on`));
-    assert.equal(asked.length, 1);
-    // No Medium label read back, or icacls failed: refused.
-    assert.match((await uvSharedWindowsRefusal(dir, { lowWanted: true, fenceState: 'on', icacls: icacls('uv Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)\n') }))!, /does not read Medium \(no Medium label\)/);
-    assert.match((await uvSharedWindowsRefusal(dir, { lowWanted: true, fenceState: 'on', icacls: icacls(medium, 5) }))!, /icacls exit 5/);
-    // Not there yet (a Low worker could make it), a file in its place, a junction in its place: refused.
-    assert.match((await uvSharedWindowsRefusal(path.join(tmp, 'none'), { lowWanted: true, fenceState: 'on', icacls: icacls(medium) }))!, /not there yet/);
-    fs.writeFileSync(path.join(tmp, 'file'), 'x');
-    assert.match((await uvSharedWindowsRefusal(path.join(tmp, 'file'), { lowWanted: true, fenceState: 'on', icacls: icacls(medium) }))!, /link, junction or file/);
-    fs.symlinkSync(dir, path.join(tmp, 'jn'), 'junction');
-    assert.match((await uvSharedWindowsRefusal(path.join(tmp, 'jn'), { lowWanted: true, fenceState: 'on', icacls: icacls(medium) }))!, /link, junction or file/);
-    // A link inside, even when labelled: refused.
+    let walks = 0;
+    const base = { lowWanted: true, fenceState: 'on', root };
+    const icacls = (labels: Record<string, string> = {}, code = 0) => (d: string) => (asked.push(d), Promise.resolve({ code, stdout: labels[d] ?? medium }));
+    const clean = () => (walks++, Promise.resolve(undefined));
+    // Everything holds: runs, after the parent and the folder are read and the tree walked once.
+    assert.equal(await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls(), relabel: clean }), undefined);
+    assert.deepEqual([asked, walks], [[cache, dir], 1]);
+    // The fence setup failed (fenceReady resolves all the same), is still setting up, or is off: refused, nothing read.
+    for (const s of ['failed', 'setting_up', 'off']) assert.match((await uvSharedWindowsRefusal(dir, { ...base, fenceState: s, icacls: icacls(), relabel: clean }))!, new RegExp(`fence is ${s}, not on`));
+    assert.deepEqual([asked.length, walks], [2, 1]);
+    // w8192 hole A: the top reads Medium but the walk under it failed (a worker's deny of WRITE_DAC on its own folder makes
+    // icacls refuse there): refused. Here with the real walk and an icacls that is denied on uv\archive-v0\a's entries.
+    const deniedInside = (args: string[]) => Promise.resolve(args[0].startsWith(path.join(dir, 'archive-v0', 'a') + path.sep) ? { code: 5, out: 'Access is denied.' } : { code: 0, out: 'Successfully processed 1 files' });
+    const walk = () => labelTree(dir, 'medium', deniedInside, 'PC\\daemon', [], [], { oneCall: true }).then(() => undefined);
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls(), relabel: walk }))!, /could not be labelled Medium whole.*Access is denied/);
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls(), relabel: () => Promise.resolve(`${dir}\\x inside is a link`) }))!, /could not be labelled Medium whole/);
+    // w8192 hole B: the parent's Medium only inherited, or none, or its read failed: refused before any walk.
+    walks = 0;
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls({ [cache]: inherited }), relabel: clean }))!, /does not read a Medium label of its own \(none\)/);
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls({}, 5), relabel: clean }))!, /icacls exit 5/);
+    assert.equal(walks, 0);
+    // The folder itself not Medium after the walk: refused.
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls({ [dir]: 'x Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)\n' }), relabel: clean }))!, /does not read Medium \(no Medium label\)/);
+    // Not there yet (a Low worker could make it), a file in its place, a junction in its place or on the way: refused.
+    assert.match((await uvSharedWindowsRefusal(path.join(cache, 'none'), { ...base, icacls: icacls(), relabel: clean }))!, /not there yet/);
+    fs.writeFileSync(path.join(cache, 'file'), 'x');
+    assert.match((await uvSharedWindowsRefusal(path.join(cache, 'file'), { ...base, icacls: icacls(), relabel: clean }))!, /link, junction or file/);
+    fs.symlinkSync(dir, path.join(cache, 'jn'), 'junction');
+    assert.match((await uvSharedWindowsRefusal(path.join(cache, 'jn'), { ...base, icacls: icacls(), relabel: clean }))!, /link, junction or file/);
+    const root2 = path.join(tmp, 'ffw2');
+    fs.mkdirSync(root2);
+    fs.symlinkSync(cache, path.join(root2, 'cache'), 'junction');
+    assert.match((await uvSharedWindowsRefusal(path.join(root2, 'cache', 'uv'), { ...base, root: root2, icacls: icacls(), relabel: clean }))!, /cache is a link, junction or file/);
+    assert.match((await uvSharedWindowsRefusal(path.join(tmp, 'elsewhere', 'uv'), { ...base, icacls: icacls(), relabel: clean }))!, /is not inside/);
+    // Workers at Medium (no Low copies wanted): no label to rely on, the link walk refuses a link inside.
     const out = path.join(tmp, 'out');
     fs.mkdirSync(out);
     fs.symlinkSync(out, path.join(dir, 'archive-v0', 'x'), 'junction');
-    assert.match((await uvSharedWindowsRefusal(dir, { lowWanted: true, fenceState: 'on', icacls: icacls(medium) }))!, /inside .* is a link or junction/);
-    // Workers at Medium (no Low copies wanted): no label to read, the link walk still refuses.
-    assert.match((await uvSharedWindowsRefusal(dir, { lowWanted: false, fenceState: 'off', icacls: icacls('') }))!, /is a link or junction/);
+    const medWorkers = { lowWanted: false, fenceState: 'off', root, icacls: icacls(), relabel: clean };
+    assert.match((await uvSharedWindowsRefusal(dir, medWorkers))!, /inside .* is a link or junction/);
     (process.platform === 'win32' ? fs.rmdirSync : fs.unlinkSync)(path.join(dir, 'archive-v0', 'x'));
-    assert.equal(await uvSharedWindowsRefusal(dir, { lowWanted: false, fenceState: 'off', icacls: icacls('') }), undefined);
+    assert.equal(await uvSharedWindowsRefusal(dir, medWorkers), undefined);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+  // The daemon's wiring: the fence state, the root, and its own whole-tree walk, kept only when it ended clean.
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const body = src.slice(src.indexOf('private uvTreeMedium('), src.indexOf('private workerCopy('));
+  assert.match(body, /labelTree\(dir, 'medium', icaclsOf\(.*\), currentAccount\(\), found, odd, \{ oneCall: true \}\)/);
+  assert.match(body, /if \(links \|\| odd\.length\) return /);
+  assert.match(body, /if \(r\) this\.uvTreeMediumDone = undefined;/);
 });
 
 test('w8101 (r425 sweep): uvLinkInside finds a link or junction at any depth of the cache, and nothing in a plain one', async () => {
