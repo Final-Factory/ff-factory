@@ -135,7 +135,7 @@ $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; 
     return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(shifted) }, encoding: 'utf8' }).trim().split(',').filter(Boolean).map((id) => Number(id) - SHIFT).join(',');
   };
   assert.equal(run(false), '748,760,786,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
-  assert.equal(run(true), '748,780,784,760,770,786,782,764', 'a stop with -Agents takes the host and the long runs\' keepers too, but no node whose mark is out of place or in other case (790, 792)');
+  assert.equal(run(true), '748,760,770,786,764', 'a stop with -Agents takes the host, but no keeper that names no long-runs folder of its own (780, 784; w8185) and no node whose mark is out of place or in other case (790, 792)');
 });
 
 test('windows: the task runs at logon of this user, in their session, not elevated, at normal priority, forever', () => {
@@ -327,7 +327,14 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
   assert.ok(got, 'the stand-ins wrote their ids');
   const p = got;
   const agent = got.agent;
-  pids.push(p.daemon, p.shell, p.host, agent);
+  // w8185: real keepers of other installs, as a live night on the computer running this test has (another daemon folder's
+  // long-runs, and one started before w7724 that names none). This stop ran Stop-FFDaemon -Agents on LothDesktop's live
+  // process list and ended the 2026-12-04 nightly's keeper; none of them is this stop's to end. Without "go" a keeper waits
+  // a minute on its open stdin, then exits.
+  const otherRuns = path.join(tmpDir('ffwin-other-'), 'long-runs');
+  const strangers = [keeperScript(otherRuns), keeperScript(undefined)].map((s) => spawn(process.execPath, ['-e', s, process.execPath, appDir, '[]', '60'], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }));
+  const stranger = strangers.map((c) => c.pid ?? 0);
+  pids.push(p.daemon, p.shell, p.host, agent, ...stranger);
   starts(pids).forEach((s, i) => born.set(pids[i], s));
   assert.ok([...born.values()].every((s) => s !== '0'), `the stand-ins run: ${JSON.stringify([...born])}`);
 
@@ -344,6 +351,8 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
   const stop = await runPs(win.stopScript(true, appDir, service), { timeoutMs: 60_000 });
   assert.equal(stop.code, 0, stop.stderr);
   assert.deepEqual(alive(p.host, agent), [false, false], `a stop ends the host and its agent: ${stop.stdout.trim()}`);
+  assert.deepEqual(alive(...stranger), [true, true], `another install's keeper and an untagged one run on (w8185): ${stop.stdout.trim()}`);
+  for (const c of strangers) c.kill();
   pids.length = 0;
   assert.match(win.controlScript('stop'), /Stop-FFDaemon -Agents/);
   assert.match(win.uninstallScript(), /Stop-FFDaemon -Agents/);
@@ -1315,8 +1324,11 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   out = stop(a, { procs: bare });
   assert.equal(ended(out), '748', out);
   assert.match(out, /keeper pid\(s\) 784 spared: no live record of this daemon names them/);
-  // with -Agents (an uninstall, a migrate) every keeper still ends
-  assert.equal(ended(stop(b, { runs: path.join(a, 'long-runs'), agents: true })), '748,780,784');
+  // w8185: with -Agents (a stop, an uninstall, a migrate) B still ends none of A's keepers, nor A one that names no folder;
+  // A's own -Agents stop ends both of its own
+  assert.equal(ended(stop(b, { runs: path.join(a, 'long-runs'), agents: true })), '748');
+  assert.equal(ended(stop(a, { procs: bare, agents: true })), '748');
+  assert.equal(ended(stop(a, { agents: true })), '748,780,784');
 });
 
 test('windows: the install carries the long runs\' records into its folder after the stop; a migrate\'s stop ends every keeper (-Agents), so it has no night to carry (w7724, review w7769)', () => {

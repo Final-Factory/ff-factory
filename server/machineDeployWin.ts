@@ -204,7 +204,17 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
     foreach ($m in $marks) { if ($c.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $queue.Enqueue([int]$p.ProcessId) } }
     if (-not $Agents) { foreach ($h in $hosts) { if ($c.IndexOf($h, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $keep.Add([int]$p.ProcessId) } } }
     if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) {
-      if ($Agents) { $queue.Enqueue([int]$p.ProcessId) } else {
+      # Only this install's keeper is ours: its command line names one of $KeeperDirs (machine/longRuns.ts keeperScript,
+      # /*${KEEPER_RUNS_TAG}<folder>*/ after the mark; review w7775 finding 1).
+      $own = $false
+      if ($c -cmatch '-e "/\\*${KEEPER_MARK}\\*//\\*${KEEPER_RUNS_TAG}([^*"]*)\\*/') {
+        try { $tag = [IO.Path]::GetFullPath($Matches[1]).TrimEnd('\\', '/'); $own = @(@($KeeperDirs) | Where-Object { [string]$_ -ieq $tag }).Count -gt 0 } catch { }
+      }
+      # w8185: -Agents (a stop, an uninstall, a migrate) ends this install's keepers only. It ended every keeper on the
+      # computer: machineDeployWin.test.ts's w605 test runs the real Stop-FFDaemon -Agents on the computer it runs on, and on
+      # LothDesktop on 2026-12-04 at 08:44Z a worker's run of it ended the nightly's keeper (lr-20261204T080455-116ef1) and
+      # its nightly_run.sh mid-run. Another install's keeper, or one that names no folder (started before w7724), is spared.
+      if ($Agents) { if ($own) { $queue.Enqueue([int]$p.ProcessId) } else { $null = $keep.Add([int]$p.ProcessId); $script:FFKeeperForeign += [int]$p.ProcessId } } else {
         # w7687 (review w7430 minor 1): a keeper no live long-runs record names (its pid, started at most 10 min before the
         # record's startedAt and never after it) is named in $script:FFKeeperUnlisted. With -KeeperRule enforce (w7724) it
         # ends with the daemon, its night with it; with warn it is spared. A keeper under 2 min old is always spared: its
@@ -217,10 +227,6 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
           $at = if ($p.CreationDate) { ([DateTime]$p.CreationDate).ToUniversalTime() } else { $null }
           $young = $at -and $at -ge [DateTime]::UtcNow.AddMinutes(-2)
           $listed = @($KeeperRuns | Where-Object { [int]$_.pid -eq [int]$p.ProcessId -and $at -and $at -le $_.at.AddSeconds(5) -and $at -ge $_.at.AddMinutes(-10) }).Count
-          $own = $false
-          if ($c -cmatch '-e "/\\*${KEEPER_MARK}\\*//\\*${KEEPER_RUNS_TAG}([^*"]*)\\*/') {
-            try { $tag = [IO.Path]::GetFullPath($Matches[1]).TrimEnd('\\', '/'); $own = @(@($KeeperDirs) | Where-Object { [string]$_ -ieq $tag }).Count -gt 0 } catch { }
-          }
           if (-not $listed -and -not $young) {
             if ($own) { $unlisted = $true; $script:FFKeeperUnlisted += [int]$p.ProcessId } else { $script:FFKeeperForeign += [int]$p.ProcessId }
           }

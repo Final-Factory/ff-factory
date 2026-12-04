@@ -1835,7 +1835,10 @@ export function readFfuSlotsReport(o: { root: string; factsFile: string; max: nu
 export const FFU_SLOT_SWEEP_KILL_MS = 0;
 
 export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number; checkoutPin?: CheckoutPinMode }): Promise<{ ok: boolean; out: string }> {
-  const env = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
+  const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
+  // w8105: none of the compile cache's either: the sweep is the daemon's, unfenced, and its stop of a freed slot's server would run
+  // FF_SCCACHE, the worker root's tools/ copy a fenced worker may swap (the take that comes next stops one it finds anyway)
+  for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'sweep'];
   return new Promise((resolve) => {
     // w6639: from the spawn thread, as readFfuSlotsReport.

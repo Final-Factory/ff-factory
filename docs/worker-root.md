@@ -184,7 +184,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   cache-medium/<tool>/           Medium agents' pip, npm, upm, asset-store, nuget, dotnet, ms-playwright (and xdg) caches with "mediumAgentCaches": "on" (w5870)
   cache/uv-tools/                sandbox agents' and editors' UV_TOOL_DIR (uvx's temp files, w5693, w5745)
   cache/uv-bin/                  sandbox agents' and editors' UV_TOOL_BIN_DIR (`uv tool install`'s commands, w5745)
-  cache/sccache/                 the ffu builds' compile cache, disk level (w7864): written by the CI runners alone, read by the slots' sccache; locked only with sharedLock on (off by default)
+  cache/sccache/                 the ffu builds' compile cache, disk level (w7864): written by the CI runners, read by the slots' sccache; locked only with sharedLock on (off by default); same-user code can write it (w8107, ffu-sandboxes.md)
   cache/sccache-ports/           the compile cache's server-port registry (ports.json and its lock, w7864): the daemons' alone; locked only with sharedLock on (off by default); only in the outermost root of the machine's nested instances
   steam/                         steamcmd, its config and cached login, FFBox's release scripts: the daemon's alone (w5551, steam-upload.md)
   tools-medium/final-factory-agents/  FF Factory's own checkout of final-factory-agents, taken forward by the agent tools
@@ -1572,8 +1572,16 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     Right after those checks it is renamed to `.ff-gone-<id>-<t>`, so a sandbox of that id made later never gets it. Its
     new entries are then merged back into the seeds from there, and it is removed. Nothing goes when the pool's answer is
     empty or failed, when a folder is a link or junction, or when `cache/slots` is one. A tick spends at most 5 minutes on
-    this and stops as soon as a new light folder's clone waits for it. A failed remove is tried again in an hour. This also runs with `sharedLock` off, where it is all the tick does, so a machine that used warn or on is still
-    cleaned up.
+    this. A failed remove is tried again in an hour. This also runs with `sharedLock` off, where it is all the tick does,
+    so a machine that used warn or on is still cleaned up.
+    - It runs in a lane of its own, beside the clones' lane (clones, refreshes, a light folder's clone, the uv prunes and
+      the seeds' bound), so neither waits for the other. On LothDesktop on 2026-12-04 the tick after a restart held the
+      one lane for over 70 minutes, writing and logging nothing, and no gone folder went meanwhile.
+    - A clones' lane still running an hour after it started is logged hourly with the step it is at ("the clones' lane
+      has run 65 min ..., at agent12: copying the uv seed"). The daemon's removes in slot folders stop after 30 minutes
+      per `rd` or `rm` call, as its copies do (on Windows a remove may run `rd` twice, by the plain path and then the
+      `\\?\` one). A leftover `.ff-gone-` folder whose remove fails or runs out of time waits an hour and is named in the
+      log line, and leftovers go after the gone sandboxes, so one never stops the rest.
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or
@@ -1584,11 +1592,11 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       the cache and stays.
     - Measured on agent18's clone: 98,766 files (3.1 GiB) of 4.0 GB went in 24 s.
     - The time of a slot's last prune is kept in `.ff-uv-pruned` in its slot folder, so a daemon restart does not prune
-      again (w8144). A refresh never runs on a slot while its prune does.
+      again (w8144). Neither a refresh nor a light folder's clone runs on a slot while its prune does.
     - A failed prune is tried again in an hour.
   - *The seeds* (`boundSeeds`, daily): pip, npm, nuget and upm (`bound: "entries"`) stay under 5 GB each
-    (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by when they were last written in a slot (the copy keeps file times), down to 80%
-    of the cap. An entry younger than 30 days never goes, and a missing entry is only downloaded again. Playwright's browsers
+    (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by when they were last written in a slot
+    (the copy keeps file times), down to 80% of the cap. An entry younger than 30 days never goes, and a missing entry is only downloaded again. Playwright's browsers
     (`"warn"`) are only reported over the cap, because a missing browser needs `playwright install` rather than a download.
     uv's seed has its own daily `uv cache prune` (`UvCachePruner`). cargo's seed never grows (w5616). Measured on
     2026-12-04: uv 2.4 GB, ms-playwright 0.9, npm 0.8, cargo 0.8, upm 0.05.
@@ -1685,7 +1693,7 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   (not recursive), one daemon log line per entry an hour: `shared lock (warn): <path> changed and the daemon did not write it`.
 - **What `on` adds** (the enforce PR, w5615): the seeds `cache/uv`, `pip`, `npm`, `nuget/packages`, `upm`, `dotnet`,
   `ms-playwright`, then `players`, `seed` and `tools/node`, `low` and `unity-low` (and, w7864, `cache/sccache`, the compile
-  cache's disk level, which is no seed: only the CI runners write it, `cache/sccache-ports`, the port registry the daemons write, and `tools/sccache-0.20.1`) become read-only to sandbox workers
+  cache's disk level, which is no seed: of FF Factory's processes only the CI runners (and `worker.ts tools`) write it (same-user code on the machine can too, w8107), `cache/sccache-ports`, the port registry the daemons write, and `tools/sccache-0.20.1`) become read-only to sandbox workers
   (machine/sharedLockPaths.ts `sharedLockRel`, one list for the three fences). `on` with a sandbox that lacks a clone holds
   to `warn` for that daemon run and logs why (`sharedLockBlockers`); every check below reads the effective mode.
   - **Windows** (machine/lowIntegrity.ts `lowTargets`, `sharedLockLabels`): each locked folder gets a Medium No-Write-Up

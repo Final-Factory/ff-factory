@@ -1215,6 +1215,13 @@ overwrote the one `daemon.log.prev` it then kept and erased 08:15-08:30Z):
 
 A worker usually cannot read this folder (the daemon's folder is a protected path, docs/portal-logs.md): the ops worker
 or ssh reads it.
+## A machine's disk breakdown (w8091)
+
+Each daemon keeps a du-style breakdown of its install folder: df for each volume, then the largest folders three levels deep,
+each with its size, files, folders and newest change. It is taken at the lowest priority, daily, every 3 h while space is short,
+and on demand. Read it with the portal's `disk_usage` tool (`focus` for one subtree, `refresh` for a new scan). Workers on the
+machine can read the kept `disk-usage.json` in the daemon folder. See [disk-usage.md](disk-usage.md).
+
 ## Pausing a machine
 
 A Windows PC's owner pauses and unpauses all FF Factory work on it from a tray app the daemon installs (w1532, lothsahn,

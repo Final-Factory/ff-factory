@@ -14,7 +14,17 @@ import { ownFolderUnder, pinnedOps, readRegularText, writeFresh, type PinnedOp }
  * Only a runner this daemon serves is given one: its folder AND its resolved work folder both inside the worker root, and (when the
  * daemon says so) a runner that serves ffu. A runner elsewhere on the machine (another install's, or a `workFolder` that is an absolute
  * path out of the root) is left untouched: no file written, none removed. A job can write `_work`, so the file may be replaced between
- * two looks; each look reads the file on disk and rewrites it whenever it differs from what it should be (nothing remembered).
+ * two looks; each look reads the file on disk and rewrites it whenever it differs from what it should be.
+ *
+ * w8107 (w7864 review 12): the daemon remembers, in memory, the files it wrote or found as they should be at the last look. A
+ * remembered file that no runner wants at this look is removed: its runner left the list, stopped serving ffu, is no configured
+ * runner any more, or names another work folder. The removal goes the same way as w8106's (the work folder checked as a real
+ * folder under the root, the change made by pinnedOps). A file an earlier daemon process wrote, and one that was never this
+ * daemon's (a runner elsewhere, a stale file it never wrote), is not found this way and stays, unless its runner is listed at some
+ * look of this daemon: then the file is remembered (as it is, or after it is rewritten) like one this daemon wrote. A file is
+ * removed by its path, whatever it holds. Nothing is removed when the lister throws; a lister that swallows a failure (an
+ * unreadable folder, `.runner` or root.json) has the files removed, and they are written again at the next look that lists the
+ * runners. On win32 a path is compared without case (the runner list may spell a folder either way).
  */
 
 export const RUNNER_CACHE_FILE = '.ff-compile-cache.env';
@@ -71,6 +81,8 @@ export interface RunnerCacheFilesDeps {
   remove?: (file: string) => void;
   /** Makes the write or the removal in the work folder, checked (and with `make`, made) as a real folder under the root with no gap for a swap (pinnedOps; tests stand in). Used when `write` and `remove` are not given. */
   pinned?: (root: string, folder: string, opts: { make?: boolean }, ops: PinnedOp[]) => Promise<void>;
+  /** The work folder's check (ownFolderUnder: a real folder under the root, no link on the way; throws ENOENT when it is not there). Tests of another OS's paths stand in. */
+  ownFolder?: (root: string, folder: string, opts?: { make?: boolean }) => void;
   log: (line: string) => void;
 }
 
@@ -88,6 +100,8 @@ export function writeAtomic(file: string, text: string): void {
 /** Keeps each runner's `.ff-compile-cache.env` as the daemon's compile cache setting says: written when its content changes, deleted when there is no cache. Never restarts anything. */
 export class RunnerCacheFiles {
   private said = new Set<string>();
+  /** The files written, or found as they should be, at the last look (by `this.key`), each with its work folder and the runner folder it is for (w8107). */
+  private written = new Map<string, { file: string; dir: string; runner: string }>();
   private busy = false;
   private readonly d: RunnerCacheFilesDeps;
   constructor(d: RunnerCacheFilesDeps) {
@@ -101,7 +115,10 @@ export class RunnerCacheFiles {
     try {
       const read = this.d.read ?? readText;
       const pinned = this.d.pinned ?? pinnedOps;
-      for (const r of await this.d.runners()) {
+      const runners = await this.d.runners();
+      /** The files this look keeps (by `this.key`): a remembered file not in here is stale once the look is done. */
+      const kept = new Set<string>();
+      for (const r of runners) {
         const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !this.d.serves(r.root) ? 'it does not serve ffu' : undefined;
         const dir = skip ? undefined : runnerWorkFolder(r.root, this.d.platform, read);
         const out = !skip && dir && !insideRoot(this.d.root, dir, this.d.platform) ? `its work folder ${dir} is outside the worker root` : undefined;
@@ -122,34 +139,41 @@ export class RunnerCacheFiles {
           // a look by path first (a read through a swapped folder only sees another file by that name, O_NOFOLLOW and never a
           // FIFO); the change itself is made by pinnedOps in the folder it checks
           try {
-            ownFolderUnder(this.d.root, dir);
+            (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir);
           } catch (e) {
             if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-            if (want === undefined) continue; // no folder: no file to remove
+            if (want === undefined) {
+              this.written.delete(this.key(file));
+              continue; // no folder: no file to remove
+            }
           }
           const have = read(file);
-          const change = async (op: PinnedOp, legacy: () => void) => {
-            if (this.d.write || this.d.remove) {
-              ownFolderUnder(this.d.root, dir, { make: op.op === 'write' });
-              legacy();
-            } else await pinned(this.d.root, dir, { make: op.op === 'write' }, [op]);
-          };
           if (want === undefined) {
-            if (have === undefined && !presentAt(file)) continue;
-            await change({ op: 'remove', name: RUNNER_CACHE_FILE }, () => (this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true })))(file));
+            if (have === undefined && !presentAt(file)) {
+              this.written.delete(this.key(file));
+              continue;
+            }
+            await this.change(pinned, dir, { op: 'remove', name: RUNNER_CACHE_FILE }, () => (this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true })))(file));
+            this.written.delete(this.key(file)); // only once removed: a removal that fails stays remembered (w8107)
             this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
-          } else if (have !== want) {
-            await change({ op: 'write', name: RUNNER_CACHE_FILE, text: want, rename: true }, () => (this.d.write ?? writeAtomic)(file, want));
-            this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
+          } else {
+            kept.add(this.key(file));
+            if (have !== want) {
+              await this.change(pinned, dir, { op: 'write', name: RUNNER_CACHE_FILE, text: want, rename: true }, () => (this.d.write ?? writeAtomic)(file, want));
+              this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
+            }
+            this.written.set(this.key(file), { file, dir, runner: r.root });
           }
           this.said.delete(r.root);
         } catch (e) {
+          kept.add(this.key(file)); // a look that failed for this runner is tried again at the next, not taken for stale
           if (!this.said.has(r.root)) {
             this.said.add(r.root);
             this.d.log(`compile cache: could not update ${file}: ${(e as Error).message} (w7864)`);
           }
         }
       }
+      await this.dropStale(kept, read, pinned);
     } catch (e) {
       if (!this.said.has('')) {
         this.said.add('');
@@ -157,6 +181,48 @@ export class RunnerCacheFiles {
       }
     } finally {
       this.busy = false;
+    }
+  }
+
+  /** w8106: a change in a work folder: through pinnedOps, or (tests that stand in `write`/`remove`) the folder checked first. */
+  private async change(pinned: NonNullable<RunnerCacheFilesDeps['pinned']>, dir: string, op: PinnedOp, legacy: () => void): Promise<void> {
+    if (this.d.write || this.d.remove) {
+      (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir, { make: op.op === 'write' });
+      legacy();
+    } else await pinned(this.d.root, dir, { make: op.op === 'write' }, [op]);
+  }
+
+  /** A file's key in `written` and `kept`: case-folded on win32, where `C:\\X` and `c:\\x` are one file. */
+  private key(file: string): string {
+    return this.d.platform === 'win32' ? file.toLowerCase() : file;
+  }
+
+  /** w8107: removes each remembered file this look did not keep (its runner left the list, no longer serves ffu, or moved its work folder), the w8106 way. */
+  private async dropStale(kept: Set<string>, read: (file: string) => string | undefined, pinned: NonNullable<RunnerCacheFilesDeps['pinned']>): Promise<void> {
+    for (const [k, { file, dir, runner }] of [...this.written]) {
+      if (kept.has(k)) continue;
+      const key = `stale ${file}`;
+      try {
+        let folder = true;
+        try {
+          (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir); // a real folder under the root, no link on the way (w8106)
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+          folder = false; // the folder is gone: so is the file
+        }
+        if (folder && (read(file) !== undefined || presentAt(file))) {
+          await this.change(pinned, dir, { op: 'remove', name: RUNNER_CACHE_FILE }, () => (this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true })))(file));
+          this.d.log(`compile cache: removed ${file}: ${runner} is no longer a runner of this daemon that serves ffu there (w8107)`);
+        }
+        this.written.delete(k);
+        this.said.delete(key);
+      } catch (e) {
+        // kept in memory: tried again at the next look
+        if (!this.said.has(key)) {
+          this.said.add(key);
+          this.d.log(`compile cache: could not remove the stale ${file}: ${(e as Error).message} (w8107)`);
+        }
+      }
     }
   }
 }

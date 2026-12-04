@@ -108,6 +108,7 @@ import { commitNow, hostStats } from '../server/system.ts';
 import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
+import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -144,8 +145,8 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
-import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheBreaker.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, runnerPairs, slotPortsText, withRunnerPort } from './compileCache.ts';
+import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, realBreakerDeps } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -851,6 +852,8 @@ export const MCP_REFRESH_HUNG_MS = 60_000;
 const HOST_COMMANDS_EXIT_CAP_MS = 30_000;
 /** w5615: how often the clone keeper looks for a sandbox whose caches to make, merge back or refresh. */
 const SLOT_CACHES_EVERY_MS = 10 * 60_000;
+/** w8088: how long one remove in a slot cache folder may run (a copy's limit is the same, machine/daemon.ts workerCopy). */
+const SLOT_REMOVE_TIMEOUT_MS = 30 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
 const LIGHT_CLONE_WAIT_MS = 45_000;
 /** How often the status reads the ffu slots again (w5912): a git status and a few stats per held slot, in a child process. */
@@ -1103,6 +1106,8 @@ export class Daemon {
   });
   /** The machine's continuous clean-up (server/cleanup.ts), with the settings the portal sent. */
   readonly cleaner: CleanupRunner;
+  /** w8091: the du-style disk breakdown of the install folder (machine/diskUsage.ts), read through the portal's disk_usage. */
+  readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
@@ -1621,9 +1626,13 @@ export class Daemon {
     if (real && cfg.root) {
       const root = cfg.root;
       const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
+      // w8105: FF_SCCACHE (the tools/ copy) only says the cache is on; the program run is the daemon's own, fenced
+      const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line));
+      let breakerFence: PlayerFence | undefined;
       this.compileBreaker = new CacheBreaker(realBreakerDeps({
         root,
-        sccache: () => env('FF_SCCACHE'),
+        sccache: () => (env('FF_SCCACHE') ? own() : undefined),
+        fence: () => (breakerFence ??= playerFenceFor()),
         dir: () => env('FF_COMPILE_CACHE_DIR'),
         url: () => env('FF_COMPILE_CACHE_URL'),
         slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
@@ -1739,12 +1748,14 @@ export class Daemon {
       return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
     };
     if (real && cfg.root) {
+      // w8117: a runner is given the daemon's own checked sccache, never <root>/tools' (which a fenced worker can write)
+      const runnerSccache = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: the CI runners get no compile cache until an update places the daemon's own sccache at ${exe} (worker.ts tools); a runner is never given the one under the worker root's tools (w8117)`);
       this.runnerCache = new RunnerCacheFiles({
         platform: process.platform,
         root: cfg.root,
         serves: (root) => isFfuRunner(readRegistration(root)),
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
-        env: (root) => withRunnerPort(compileEnv(), root, compilePorts, process.platform),
+        env: (root) => withRunnerPort(runnerPairs(compileEnv(), runnerSccache), root, compilePorts, process.platform),
         log,
       });
     }
@@ -2110,6 +2121,17 @@ export class Daemon {
     // w5565: the daemon's and Medium agents' own cache, pruned on its own clock.
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
+    this.diskUsage = new DiskUsage({
+      machine: cfg.id,
+      appDir: appDirOfConfig(cfg),
+      // The install folder, and the sandbox root and the daemon's folder where they lie outside it; never C: on Windows.
+      roots: () => diskRoots({ root: cfg.root, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(cfg) }),
+      walk: realWalk(appDirOfConfig(cfg), log),
+      statfs: volumeStat,
+      // Short of space: the last clean-up pass ended below the soft threshold, or the pool's disk is at warn or worse.
+      low: () => !!this.cleaner?.last?.belowSoft || (this.pool?.diskState().level ?? 'ok') !== 'ok',
+      log,
+    });
     this.cleaner = new CleanupRunner({
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
       settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
@@ -3245,6 +3267,14 @@ export class Daemon {
     // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
     // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).
     this.timers.push(setInterval(loopLabel('timer cleaner.tick', () => void this.cleaner.tick().catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
+    // w8091: the disk breakdown, daily (every 3 h while space is short); its first turn 10 min after the start, off the start's rush.
+    const diskUsageTick = loopLabel('timer diskUsage.tick', () => void this.diskUsage.tick()?.catch((e) => log(`disk usage failed: ${(e as Error).message}`)));
+    this.timers.push(
+      setTimeout(() => {
+        diskUsageTick();
+        this.timers.push(setInterval(diskUsageTick, 5 * 60_000).unref());
+      }, 10 * 60_000).unref(), // never what keeps a process alive
+    );
     // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
     this.timers.push(setInterval(loopLabel('timer ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
@@ -3348,6 +3378,8 @@ export class Daemon {
     clearTimeout(this.usageTimer);
     clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
+    // w8091: a disk breakdown walk running now ends with its daemon, its scan spawns no next walker, and keeps nothing.
+    this.diskUsage.stop();
     if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
     this.readLog.stop();
     this.loopWatch?.stop();
@@ -5496,8 +5528,12 @@ export class Daemon {
                   (sb, holds) => this.liveIn(sb.id) === 0 && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
                 ),
               copy: this.workerCopy(),
+              // w8088: within a time limit, as the copies are (30 min per rd or rm call; on Windows removeTree may run rd twice,
+              // by the plain path then the \\?\\ one, so up to an hour in all): an rd or rm that never answered would hold its lane for
+              // good (LothDesktop's clones' lane held past an hour, the step not yet known); one cut off leaves its folder,
+              // which pruneGone and make see and try again.
               removeTree: async (dir) => {
-                await removeTree(dir);
+                await removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
               // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
@@ -7139,6 +7175,13 @@ export class Daemon {
         return;
       case 'test_history_ack':
         this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error);
+        return;
+      case 'disk_usage_now':
+        try {
+          this.send({ type: 'disk_usage_result', id: msg.id, ok: true, answer: this.diskUsage.ask(!!msg.refresh) });
+        } catch (e) {
+          this.send({ type: 'disk_usage_result', id: msg.id, ok: false, error: (e as Error).message });
+        }
         return;
       case 'cleanup_now':
         void this.cleaner.run('asked', { dryRun: !!msg.dryRun }).then(
