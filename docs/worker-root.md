@@ -1362,8 +1362,12 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `--offline` needs exactly those three, measured), running nothing from it. It never writes through a link or junction
   in the agents' cache, and refuses one where it writes a file or folder. uv on macOS and Linux makes each
   `wheels-v*/<index>/<name>/<wheel>` entry a relative symbolic link to `../../../archive-v0/<id>`. The copy makes such a
-  link again with the same target, as a link (never followed), when it stays inside the cache and lands in one of those
-  buckets. It keeps one already there with that target and leaves any other link out. Refusing them stopped every fill on
+  link again with the same target, as a link (never followed), only when the target has that shape: exactly as many `..`
+  as the link's folder is deep below the agents' cache, then a bucket, then plain names (no `.`, `..`, empty part, `\` or
+  `:`). Climbed from the link's place in the agents' cache, through folders the copy made or found as real folders, such
+  a target reaches the cache itself and goes down by plain names, so it resolves inside it however the kernel walks it
+  (review w8267). It keeps one already there with that target and leaves any other link out, counting those in the fill
+  line. Refusing them stopped every fill on
   m3 and m5 from about 13:39Z on 2026-12-04, so their Medium and sandbox agents got no Unity MCP bridge (w8262, w8264).
   The copy is a process of its own
   (`node -e UV_COPY_SCRIPT`) run with the rights of the workers who write that cache (`uvRunAs` in daemon.ts): for the

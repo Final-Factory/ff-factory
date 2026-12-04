@@ -715,14 +715,14 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
     filled = true;
   }
   // Then into the agents' cache, by file copy alone: nothing of the named cache runs (w8101).
-  let copied: { files: number; dirs: number; links: number };
+  let copied: { files: number; dirs: number; links: number; skipped: number };
   try {
     copied = await copyUvCacheEntries(own, cacheDir, { trustedAbove: trust?.root, as: trust?.copyAs });
   } catch (e) {
     return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: copying from the daemon's uv cache ${own}: ${oneLine((e as Error).message)} (w8101)`;
   }
-  if (!copied.files && !copied.dirs && !copied.links) return `unity mcp: its package is in ${cacheDir}${tag}${aside}`;
-  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${copied.links ? `, ${copied.links} of uv's own links` : ''}${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)${aside}`;
+  if (!copied.files && !copied.dirs && !copied.links) return `unity mcp: its package is in ${cacheDir}${tag}${copied.skipped ? ` (${copied.skipped} links of the daemon's uv cache left out)` : ''}${aside}`;
+  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${copied.links ? `, ${copied.links} of uv's own links` : ''}${copied.skipped ? `, ${copied.skipped} other links left out` : ''}${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)${aside}`;
 }
 
 /** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */
@@ -930,18 +930,24 @@ function sameFile(s, d, size) {
   } finally { fs.closeSync(fd); if (sfd !== undefined) fs.closeSync(sfd); }
 }
 // uv's own links (macOS and Linux: wheels-v*/<index>/<name>/<wheel> -> ../../../archive-v0/<id>): made again in to with
-// the same relative target when it stays inside the cache and lands in one of its buckets; any other link is left out.
+// the same relative target only when that target has uv's shape: exactly as many '..' as the link's folder is deep below
+// to, then a bucket, then plain names (no '.', '..', empty part, '\' or ':'). Climbed from the link's place in to, through
+// folders the walk made or found as real folders (a link there is refused), it reaches to itself and goes down into a
+// bucket by plain names, so it resolves inside to however the kernel walks it (review w8267). Any other link is left out.
 // A link is written and removed as itself (symlinkSync, unlink), never followed; one already there with the same target
 // is kept, one with another target replaced, and a real file or folder in its place is left as it is (w8101, m3 and m5).
-function inCache(t, at) {
-  if (!t || path.isAbsolute(t) || /^[\\/]|^[A-Za-z]:/.test(t)) return false;
-  const rel = path.relative(from, path.resolve(path.dirname(at), t));
-  const first = rel.split(/[\\/]/)[0];
-  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel) && BUCKET.test(first);
+function uvShaped(t, d) {
+  // Node on Windows answers a relative link's target with backslashes; uv makes none there.
+  const parts = process.platform === 'win32' ? t.split(/[\\/]/) : t.split('/');
+  const depth = path.relative(to, path.dirname(d)).split(path.sep).length;
+  let k = 0;
+  while (parts[k] === '..') k++;
+  const rest = parts.slice(k);
+  return k === depth && rest.length >= 2 && BUCKET.test(rest[0]) && rest.every((p) => p && p !== '.' && p !== '..' && !/[\\:]/.test(p));
 }
 function mirrorLink(s, d, e) {
   const t = fs.readlinkSync(s);
-  if (!inCache(t, s)) { skipped++; return; }
+  if (!uvShaped(t, d)) { skipped++; return; }
   if (e && !e.isSymbolicLink()) return;
   if (e) {
     if (fs.readlinkSync(d) === t) return;
@@ -1004,7 +1010,7 @@ export const UV_COPY_TIMEOUT_MS = 20 * 60_000;
  * `trustedAbove` (the worker root). Returns what it wrote. A child, so the daemon's loop never waits on it (one copy of
  * ~5,000 files took 6 s to 5 min inside the daemon's own process on LothDesktop, measured).
  */
-export async function copyUvCacheEntries(from: string, to: string, o: { trustedAbove?: string; as?: UvRunAs; timeoutMs?: number } = {}): Promise<{ files: number; dirs: number; links: number }> {
+export async function copyUvCacheEntries(from: string, to: string, o: { trustedAbove?: string; as?: UvRunAs; timeoutMs?: number } = {}): Promise<{ files: number; dirs: number; links: number; skipped: number }> {
   const trustedAbove = o.trustedAbove ?? path.dirname(to);
   const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
   const real = async (p: string) => fold(path.resolve(await fs.promises.realpath(p)));
@@ -1028,8 +1034,8 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
       else resolve(String(stdout));
     });
   }).finally(() => done?.());
-  const r = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { files?: number; dirs?: number; links?: number };
-  return { files: r.files ?? 0, dirs: r.dirs ?? 0, links: r.links ?? 0 };
+  const r = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { files?: number; dirs?: number; links?: number; skipped?: number };
+  return { files: r.files ?? 0, dirs: r.dirs ?? 0, links: r.links ?? 0, skipped: r.skipped ?? 0 };
 }
 
 /**
