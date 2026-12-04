@@ -20,8 +20,8 @@ import { spawnSync } from 'node:child_process';
  * install), and junctions for every other folder (etc, mingw64, usr\lib, usr\share, ...), which msys reads through. Hard
  * links need the Git on the same volume, which `<root>\tools\git` always is. The daemon makes it at Medium and it is
  * Medium-only (MEDIUM_TOOLS), so a Low worker cannot add, swap or remove its folders and junctions; the linked files are
- * the shared Git's own files, as writable as they are there. It is removed junction-safe once the session's temp folder is
- * gone (sweepSessionGits, Windows only: a link planted for the folder or its parent is skipped, never followed). It is built in
+ * the shared Git's own files, as writable as they are there. It is removed junction-safe once the daemon finds the session
+ * closed (sessionClosed, in sweepSessionGits, Windows only: a link planted for the folder or its parent is skipped, never followed). It is built in
  * `<session>.part` and renamed into place once whole. One made from an older shared Git (an update swaps
  * `<root>\tools\git`; its programs are then other files) is never rebuilt under its session: that session runs the shared
  * Git, and a new session gets a new one. Nothing on C: is read or written.
@@ -249,7 +249,7 @@ export function removeSessionGit(dir: string): string[] {
 }
 
 /**
- * Remove the session Gits whose session is closed (`closed`, the daemon's test for its temp folder). Only a real folder
+ * Remove the session Gits whose session is closed (`closed`: the daemon's sessionClosed). Only a real folder
  * this code made (its DONE marker a plain file) under a real `<root>\tools\git-session`: a link planted in its place, or
  * for the parent, is never followed (w8269 review: a sweep through one would empty whatever it names).
  */

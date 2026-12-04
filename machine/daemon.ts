@@ -96,7 +96,7 @@ import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
 import { ensureGitBashTmp, keepGitBashTmp } from '../server/gitBashTmp.ts';
-import { makeSessionGit, probeSessionTmp, sweepSessionGits, type SessionGitMode } from '../server/sessionGit.ts';
+import { makeSessionGit, probeSessionTmp, sessionGitParent, sweepSessionGits, type SessionGitMode } from '../server/sessionGit.ts';
 import { readImage } from '../server/images.ts';
 import { publishFromMachine } from './review.ts';
 import { PortalCalls } from './portalCalls.ts';
@@ -2233,7 +2233,7 @@ export class Daemon {
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
         passOpts.step?.('stray temp', {});
         await this.sweepStrayTemp(opts.dryRun);
-        if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) sweepSessionGits(this.cfg.root, (id) => this.sessionClosed(id), log);
+        if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
         const settings = staleOutputSettings(this.cleanupSettings.staleOutput);
@@ -2663,7 +2663,14 @@ export class Daemon {
   private sessionGit(root: string, git: string, id: string): string {
     const mode = this.cfg.sessionGitBash ?? 'warn';
     if (mode === 'off' || process.platform !== 'win32') return git;
-    const made = makeSessionGit(root, git, id);
+    // review 4 on #1980: the shared-lock watch counts git-session among the locked tool folders; mark this write as the daemon's own
+    const end = this.sharedWrites.begin([sessionGitParent(root)]);
+    let made: ReturnType<typeof makeSessionGit>;
+    try {
+      made = makeSessionGit(root, git, id);
+    } finally {
+      end();
+    }
     if (!made.dir) {
       log(`WARNING session git (w8269, ${mode}): could not make ${id}'s own Git (${made.error}); it runs the shared ${git}, whose /tmp is shared`);
       return git;
