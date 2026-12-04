@@ -165,7 +165,10 @@ fi
 # included, also goes to a log under <root>/logs (the temp folder until the root holds an install, and for --reinstall,
 # which remakes the root while it runs), and the end says where. An exit here ends only this bash, never the person's
 # terminal (install.ps1 had to learn that, w8016). The credential is never printed, so never logged.
-LOG="" LOGTEMP=0 TEEPID=""
+# SRCTMP: the download folder this script makes, and the only one its EXIT trap deletes. Set before the trap: an
+# exit before the download must find it empty, never a caller's own folder (the w8026 review: $TEMP from the
+# environment was deleted).
+LOG="" LOGTEMP=0 TEEPID="" SRCTMP=""
 ff_log_new() { # $1 dir, $2 prefix: a new file of its own (noclobber), the oldest beyond 30 trimmed
   local f
   mkdir -p "$1" 2>/dev/null || return 1
@@ -195,7 +198,7 @@ ff_log_start() {
 }
 ff_end() {
   local rc=$? to
-  [ -z "${TEMP:-}" ] || rm -rf "$TEMP"
+  [ -z "$SRCTMP" ] || rm -rf "$SRCTMP"
   if [ -n "$LOG" ]; then
     to=$LOG
     if [ "$LOGTEMP" = 1 ] && [ -f "$ROOT/root.json" ]; then to=$(ff_log_new "$ROOT/logs" install) || to=$LOG; fi
@@ -232,26 +235,25 @@ PINNED=0
 if [[ $REF =~ ^[0-9a-fA-F]{40}$ ]]; then PINNED=1; REF=$(printf '%s' "$REF" | tr 'A-F' 'a-f')
 elif [[ $REF =~ ^[0-9a-fA-F]{7,39}$ ]]; then echo "--ref $REF looks like a short commit id: pass the full 40-character id (or a branch name). Nothing was changed." >&2; exit 2; fi
 
-TEMP=""
 if [ -z "$SOURCE" ]; then
   HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
   if [ -n "$HERE" ] && [ -f "$HERE/../../machine/daemon.ts" ]; then SOURCE=$(cd "$HERE/../.." && pwd); fi
 fi
 if [ -z "$SOURCE" ]; then
   # A template with X's: GNU mktemp (Linux) refuses -t without them.
-  TEMP=$(mktemp -d "${TMPDIR:-/tmp}/ff-worker-src.XXXXXX")
+  SRCTMP=$(mktemp -d "${TMPDIR:-/tmp}/ff-worker-src.XXXXXX")
   # ff-factory is public: no credential helper and no prompt, so a keychain out of reach over ssh is never asked (w613).
   if [ "$PINNED" = 1 ]; then
     # A commit (w5516): exactly that commit, fetched by its id, or nothing.
-    { git init --quiet "$TEMP/src" &&
-      GIT_TERMINAL_PROMPT=0 git -C "$TEMP/src" -c credential.helper= -c credential.interactive=never fetch --quiet --depth 1 --no-tags https://github.com/Final-Factory/ff-factory.git "$REF" &&
-      git -C "$TEMP/src" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; } ||
-      { rm -rf "$TEMP"; echo "Could not download ff-factory at commit $REF (an anonymous git fetch of that commit failed): nothing was changed." >&2; exit 2; }
+    { git init --quiet "$SRCTMP/src" &&
+      GIT_TERMINAL_PROMPT=0 git -C "$SRCTMP/src" -c credential.helper= -c credential.interactive=never fetch --quiet --depth 1 --no-tags https://github.com/Final-Factory/ff-factory.git "$REF" &&
+      git -C "$SRCTMP/src" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; } ||
+      { rm -rf "$SRCTMP"; echo "Could not download ff-factory at commit $REF (an anonymous git fetch of that commit failed): nothing was changed." >&2; exit 2; }
   else
-    GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.interactive=never clone --quiet --depth 1 --branch "$REF" https://github.com/Final-Factory/ff-factory.git "$TEMP/src" ||
-      { rm -rf "$TEMP"; echo "Could not download the installer (an anonymous git clone of ff-factory failed): check the network, or run it from a local ff-factory checkout with --source DIR." >&2; exit 2; }
+    GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.interactive=never clone --quiet --depth 1 --branch "$REF" https://github.com/Final-Factory/ff-factory.git "$SRCTMP/src" ||
+      { rm -rf "$SRCTMP"; echo "Could not download the installer (an anonymous git clone of ff-factory failed): check the network, or run it from a local ff-factory checkout with --source DIR." >&2; exit 2; }
   fi
-  SOURCE="$TEMP/src"
+  SOURCE="$SRCTMP/src"
 fi
 # The EXIT trap (ff_end, above) removes it.
 if [ "$PINNED" = 1 ]; then
@@ -351,7 +353,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${MFOLDERS:-}" ] || UARGS+=(--medium-agent-folders "$MFOLDERS")
   [ -z "${DTMP:-}" ] || UARGS+=(--daemon-tmpdir "$DTMP")
   # A local checkout given with --source is the daemon code too: no download at all.
-  [ -z "$SOURCE" ] || [ -n "$TEMP" ] || UARGS+=(--source "$SOURCE")
+  [ -z "$SOURCE" ] || [ -n "$SRCTMP" ] || UARGS+=(--source "$SOURCE")
   "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" "${UARGS[@]}" </dev/null
   exit $?
 fi

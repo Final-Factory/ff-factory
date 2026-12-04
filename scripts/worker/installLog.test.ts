@@ -124,6 +124,17 @@ test('w8016: install.sh keeps its exit code and logs its whole output without th
     assert.equal(r.status, 5, out);
     checkLog(f.root, out);
     assert.match(logs(f.root)[0]!, /install\.sh --update/, 'the header names the run');
+
+    // The w8026 review: a refusal before the download ran the EXIT trap while $TEMP still held the caller's folder, and
+    // deleted it. The trap deletes only the folder the script made; the caller's $TEMP (with a file in it) survives.
+    const callers = path.join(f.dir, 'callers-temp');
+    fs.mkdirSync(callers);
+    fs.writeFileSync(path.join(callers, 'keep.txt'), 'mine');
+    for (const args of [['--ref', 'abc1234'], ['--source', f.src]]) {
+      const k = spawnSync('bash', [SH, '--update', '--root', f.root, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, TMPDIR: f.temp, TEMP: callers } });
+      assert.ok(k.status !== 0, `${args.join(' ')}: ${k.stdout}\n${k.stderr}`);
+      assert.equal(fs.readFileSync(path.join(callers, 'keep.txt'), 'utf8'), 'mine', `${args.join(' ')}: the caller's $TEMP folder is left whole`);
+    }
   } finally {
     fs.rmSync(f.dir, { recursive: true, force: true });
   }
