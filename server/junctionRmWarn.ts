@@ -244,10 +244,11 @@ export function shellTokens(cmd: string): ShellToken[] {
 /** The folders each `rm -r` / `rm -rf` of a command names (Git Bash's rm only: rd and Remove-Item keep a junction's target). */
 export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 0): string[] {
   // Review w8119: main's flat reading always runs too, and a folder either reading names is checked, so this guard never
-  // misses a junction main catches; where the structure cannot be read, only main's reading is used.
+  // misses a junction main catches; where the structure cannot be read, only main's reading is used. Main's folders come
+  // first: the walk budget is shared by the whole command, so they are walked as main walked them (review w8124).
   const flat = flatRmTargets(cmd, ctx, depth);
   const s = structuredRmTargets(cmd, ctx, depth);
-  return s ? [...new Set([...s, ...flat])] : flat;
+  return s ? [...new Set([...flat, ...s])] : flat;
 }
 
 /**
@@ -547,10 +548,12 @@ export function junctionRmScan(cmd: string, ctx: JunctionRmContext): JunctionRmR
 const more = (found: LinkFound[]) => (found.length > 1 ? ` (${found.length - 1} more target${found.length > 2 ? 's' : ''} of this command hold links too.)` : '');
 /** A drive's root (`V:\`): its path ends in a backslash, which bash reads as `\"` inside quotes, and it is never a folder to delete (w8083). */
 const DRIVE_ROOT = /^[a-zA-Z]:[\\/]*$/;
+/** The folder as rd's quoted argument: no trailing separator, which bash would read as `\"` (review w8124: `rm -rf a/`). */
+const rdArg = (t: string) => t.replace(/[\\/]+$/, '');
 const rdRoute = (t: string) =>
   DRIVE_ROOT.test(t)
     ? `${t} is a drive's root: never delete it; delete only the folders on it you made, each with \`cmd //c rd //s //q "<folder>"\`, which removes a junction and keeps its target.`
-    : `Delete a folder with \`cmd //c rd //s //q "${t}"\` (or \`Remove-Item -LiteralPath "${t}" -Recurse -Force\` in PowerShell): it removes the junction and keeps its target.`;
+    : `Delete a folder with \`cmd //c rd //s //q "${rdArg(t)}"\` (or \`Remove-Item -LiteralPath "${rdArg(t)}" -Recurse -Force\` in PowerShell): it removes the junction and keeps its target.`;
 
 /** The note the agent reads before its command runs (config junctionRmFence "warn"). */
 export function junctionRmMessage(found: LinkFound[]): string {
@@ -579,7 +582,7 @@ export function junctionRmUnfinishedNote(unfinished: string[]): string {
   return (
     `Note (the command still runs): ${t} is too big to check for a junction before \`rm -r\` runs. On Windows, Git Bash's \`rm -rf\` ` +
     `goes through a junction and deletes the folder it points at. If it may hold one (a node_modules a tool linked, a folder you ran ` +
-    `mklink /J in), delete ${DRIVE_ROOT.test(t) ? 'only the folders on it you made, each with `cmd //c rd //s //q "<folder>"`,' : `it with \`cmd //c rd //s //q "${t}"\``} next time.`
+    `mklink /J in), delete ${DRIVE_ROOT.test(t) ? 'only the folders on it you made, each with `cmd //c rd //s //q "<folder>"`,' : `it with \`cmd //c rd //s //q "${rdArg(t)}"\``} next time.`
   );
 }
 

@@ -339,6 +339,29 @@ test('w8083: a drive root as the target gets no rd command, whose quoted backsla
     assert.doesNotMatch(text, /"V:\\"/, text);
   }
   assert.match(junctionRmRefusal([{ target: 'V:\\ffw\\tmp\\x', link: 'V:\\ffw\\tmp\\x\\j', lstatLink: false }]), /cmd \/\/c rd \/\/s \/\/q "V:\\ffw\\tmp\\x"/);
+  // Review w8124: a trailing separator (`rm -rf a/`) is dropped from the advice, whose `"…\"` bash would read as `\"`.
+  const slash = [{ target: 'V:\\ffw\\tmp\\x\\', link: 'V:\\ffw\\tmp\\x\\j', lstatLink: false }];
+  for (const text of [junctionRmRefusal(slash), junctionRmMessage(slash), junctionRmUnfinishedNote(['V:\\ffw\\tmp\\x\\'])]) {
+    assert.match(text, /cmd \/\/c rd \/\/s \/\/q "V:\\ffw\\tmp\\x"/, text);
+    assert.doesNotMatch(text, /\\"/, text);
+  }
+  assert.match(junctionRmRefusal(slash), /Remove-Item -LiteralPath "V:\\ffw\\tmp\\x" -Recurse/);
+});
+
+test('w8083 (review w8124): main\'s folders are walked first, so the structured reading\'s cannot spend the budget main had', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    // ./sub is big and holds no link (the structured reading's folder); tree\sub holds the junction (main's folder).
+    fs.mkdirSync(path.join(t.root, 'sub'));
+    for (let k = 0; k < 150; k++) fs.writeFileSync(path.join(t.root, 'sub', `f${k}.txt`), '');
+    const cmd = '(cd tree); rm -rf sub';
+    assert.deepEqual(rmRecursiveTargets(cmd, { cwd: t.root }), [path.join(t.tree, 'sub'), path.join(t.root, 'sub')]);
+    const scan = junctionRmScan(cmd, { cwd: t.root, maxEntries: 100 });
+    assert.equal(scan.found[0]?.link, t.junction, 'main found it within this budget, and so must the PR');
+    assert.deepEqual(scan.unfinished, [path.join(t.root, 'sub')]);
+  } finally {
+    t.done();
+  }
 });
 
 test('w8083: the worker prompt\'s rd form, run in Git Bash, deletes only the folder with a space in its name and keeps the target', { skip: !gitBash && 'needs Git Bash that starts, on Windows' }, async () => {

@@ -1242,7 +1242,9 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
   `cd` forgets the folder after it. The structured reading gives up, leaving main's alone, where the structure cannot be
   read: the word `case` anywhere (its patterns end in a bare `)`, after `then`, `do` or `else` too); a bracket, quote,
   backquote, `$'…'` or substitution the line never closes (`${x:-(}`); a bracket that closes nothing or the other
-  kind. So the guard never walks fewer folders than main did (a fuzz test checks it); the structured reading adds the
+  kind. Main's folders are walked first, in main's order, and the structured reading's after them (review w8124: the
+  budget is shared by the whole command), so the guard reaches every folder main reached within that budget (a fuzz
+  test checks the set, a junction test the order); the structured reading adds the
   folders bash really deletes in where main guessed wrong, and main's false refusals stay (`(cd x && git log | head);
   rm -rf y` still walks `x/y`, which bash does not delete, besides `./y`). Not read by either (the command runs,
   nothing is refused; w8074's, w8080's, w8093's, w8109's, w8116's and w8119's reviews): `eval` nested more than 3
@@ -1250,7 +1252,8 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
   nested inside another one's double quotes (`\"`: the word splitter closes the quote there). Read wrongly by both: a
   here-document's body is read as commands, so an `rm -rf` line in it may be refused though it only goes to a file;
   and a `cd` in a `case` branch (`case q in q) cd c ;; esac; rm -rf d`) is not seen, as on main;
-- a drive's root as the target (`rm -rf V:/`) gets no `rd` command (its quoted `"V:\"` would read as an escaped quote in
+- the `rd` and Remove-Item advice drops a trailing separator (`rm -rf a/`: a quoted `"…\a\"` would read as `\"` in bash;
+  review w8124); a drive's root as the target (`rm -rf V:/`) gets no `rd` command (its quoted `"V:\"` would read as an escaped quote in
   bash): the refusal says to delete only the folders on it you made;
 - it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000
   entries or 200 ms), reading each folder entry by entry so a huge flat folder stops at the budget too;
