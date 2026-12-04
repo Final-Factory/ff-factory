@@ -9,9 +9,11 @@
  * editor, after leaving an "allow access" prompt's rule (inbound, from any address, outside the groups) on slot1-1. Then one
  * listening exe (TCP, TCP6 and UDP on every address) runs at slot1-0, slot1-1, the editor's path and a control path with no
  * rule. Each line is PASS or FAIL (exit 1 on any FAIL):
- * 1. every inbound slot and editor rule reads back as LocalSubnet plus the tailnet, the editor's outbound as Any;
+ * 1. every inbound slot and editor rule is two (w8248): the tailnet on every profile, and LocalSubnet on Private and Domain
+ *    only; the editor's outbound reads back as Any;
  * 2. the prompt's any-address rule on slot1-1 is gone;
- * 3. the install's own unelevated check (agentNode.ts firewallCheckScript, as helperBaseline reads it) finds none missing or wide;
+ * 3. the install's own unelevated check (agentNode.ts firewallCheckScript, as helperBaseline reads it) finds none missing,
+ *    wide, or taking the home network on a Public network (w8248);
  * 4. the control drew the prompt's signal (a new rule for its path, Security event 5031, or firewall event 2011), else the
  *    runner cannot show a prompt and the run proves nothing;
  * 5. the slots and the editor drew none: no new rule for their paths, no 5031, no 2011.
@@ -32,6 +34,8 @@ const players = path.join(scratch, 'players');
 const slots = [0, 1].map((p) => path.join(players, `slot1-${p}`, 'player', 'finalfactory.exe'));
 const editor = path.join(scratch, 'Unity', 'Hub', 'Editor', '6000.3.0f1', 'Editor', 'Unity.exe');
 const control = path.join(players, 'slot9-0', 'player', 'finalfactory.exe');
+// w8248 (review of #1972): an editor version an update left behind (LothLaptop had four, w8249); never installed here.
+const goneEditor = path.join(scratch, 'Unity', 'Hub', 'Editor', '6000.0.71f1', 'Editor', 'Unity.exe');
 const LISTEN_S = 25;
 let failed = 0;
 const check = (ok: boolean, what: string, detail = '') => {
@@ -65,26 +69,42 @@ Add-Type -TypeDefinition $src -OutputAssembly $exe -OutputType ConsoleApplicatio
 foreach ($p in @(${[...slots, editor, control].map(q).join(', ')})) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p) | Out-Null; Copy-Item $exe $p }
 # An "allow access" prompt's rule for slot1-1, as Windows leaves one: inbound, any address, outside the install's groups.
 New-NetFirewallRule -DisplayName 'finalfactory' -Direction Inbound -Program ${q(slots[1])} -Protocol TCP -Action Allow -Profile Any | Out-Null
+# w8248: the rules an install from before w8248 left: slot1-0 and an editor that is gone, from the tailnet and LocalSubnet on every profile.
+New-NetFirewallRule -DisplayName 'Final Factory player slot1-0' -Group ${q(`Final Factory player slots ${SUFFIX}`)} -Direction Inbound -Program ${q(slots[0])} -RemoteAddress @('100.64.0.0/10', 'fd7a:115c:a1e0::/48', 'LocalSubnet') -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'Final Factory Unity editor 6000.0.71f1 (Inbound UDP)' -Group ${q(`Final Factory Unity editors ${SUFFIX}`)} -Direction Inbound -Program ${q(goneEditor)} -Protocol UDP -RemoteAddress @('100.64.0.0/10', 'fd7a:115c:a1e0::/48', 'LocalSubnet') -Action Allow -Profile Any | Out-Null
 `));
+// The check reads the pre-w8248 slot rule as one on a Public network (the warn stage's flag), before the rerun.
+const old = parseFirewallCheck(ps(firewallCheckScript([slots[0]], scratch, [], [slots[0]])));
+check(!!old && old.public.includes(slots[0]), "0. the check reads a pre-w8248 slot rule as taking the home network on a Public network", JSON.stringify(old && { public: old.public, from: old.from }));
 console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -UnityExe ${q(editor)} -GroupSuffix ${q(SUFFIX)}`).trim());
 
 const rulesOf = (exe: string) =>
   ps(`@(Get-NetFirewallApplicationFilter -Program ${q(exe)} -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | ForEach-Object {
-  "$($_.Direction)|$($_.Action)|$((($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { [string]$_ }) -join ',')|$($_.Group)|$($_.DisplayName)" })`)
+  "$($_.Direction)|$($_.Action)|$((($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { [string]$_ }) -join ',')|$($_.Group)|$($_.DisplayName)|$([string]$_.Profile)" })`)
     .split(/\r?\n/)
     .filter(Boolean);
-const HOME = ['100.64.0.0/255.192.0.0', 'LocalSubnet', 'fd7a:115c:a1e0::/48'].sort().join(',');
+// w8248: the tailnet on every profile, the home network on Private and Domain only (a Public network takes the tailnet only).
+const TAILNET = ['100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48'].sort().join(',');
+const addrs = (r: string) => r.split('|')[2].split(',').sort().join(',');
+const prof = (r: string) => r.split('|')[5].split(',').map((x) => x.trim()).sort().join(',');
+// The runner's network type: on a Public one, check 5 shows the tailnet rule alone keeps the prompt away there.
+console.log(`network profiles: ${ps('@(Get-NetConnectionProfile | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join "; "').trim()}`);
 const before = new Map([...slots, editor, control].map((e) => [e, rulesOf(e)]));
+// The rerun replaced the old rules: no rule for the editor that is gone, and slot1-0's old one (DisplayName without ", home network", Profile Any with LocalSubnet) is not kept beside the new two.
+check(!rulesOf(goneEditor).length, '2. the rule of an editor that is gone is removed', rulesOf(goneEditor).join(' ; '));
 for (const e of [...slots, editor]) {
   const ours = before.get(e)!.filter((r) => r.split('|')[3].endsWith(SUFFIX));
   const inbound = ours.filter((r) => r.startsWith('Inbound|'));
   const outbound = ours.filter((r) => r.startsWith('Outbound|'));
-  check(inbound.length === (e === editor ? 2 : 1) && inbound.every((r) => r.split('|')[2].split(',').sort().join(',') === HOME), `1. ${path.basename(path.dirname(path.dirname(e)))} inbound from the tailnet and LocalSubnet`, inbound.join(' ; '));
+  const tail = inbound.filter((r) => addrs(r) === TAILNET && prof(r) === 'Any');
+  const lan = inbound.filter((r) => addrs(r) === 'LocalSubnet' && prof(r) === 'Domain,Private');
+  const n = e === editor ? 2 : 1;
+  check(inbound.length === 2 * n && tail.length === n && lan.length === n, `1. ${path.basename(path.dirname(path.dirname(e)))} inbound from the tailnet on every profile and LocalSubnet on Private and Domain only`, inbound.join(' ; '));
   if (e === editor) check(outbound.length === 2 && outbound.every((r) => r.split('|')[2] === 'Any'), '1. the editor\'s outbound from any address', outbound.join(' ; '));
 }
-check(!before.get(slots[1])!.some((r) => r.endsWith('|finalfactory')), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
+check(!before.get(slots[1])!.some((r) => r.split('|')[4] === 'finalfactory'), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
 const seen = parseFirewallCheck(ps(firewallCheckScript([...slots, editor], scratch, [], [...slots, editor])));
-check(!!seen && !seen.missing.length && !seen.wide.length, "3. the install's check finds none missing or wide", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, from: seen.from }));
+check(!!seen && !seen.missing.length && !seen.wide.length && !seen.public.length, "3. the install's check finds none missing, wide or on a Public network", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, public: seen.public, from: seen.from }));
 
 const out = ps(`
 $t0 = Get-Date

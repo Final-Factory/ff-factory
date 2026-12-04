@@ -5,8 +5,7 @@
 .DESCRIPTION
   Built players run only from <Root>\slotK-P\player\finalfactory.exe: each sandbox slotK (K = 1..Pairs) owns slotK-0
   (peer 0, the host) and slotK-1 (peer 1, the client) (w576; scripts/nightly/player_slots.py, layout sandbox-pairs),
-  so each of those paths needs its rules once. This adds, per player folder, allow rules for inbound and outbound, TCP and UDP, on
-  every profile, in the group "Final Factory player slots" (the group scripts/nightly/setup_player_slot_firewall.ps1
+  so each of those paths needs its rules once. This adds, per player folder, inbound allow rules, in the group "Final Factory player slots" (the group scripts/nightly/setup_player_slot_firewall.ps1
   uses too), after deleting rules an earlier prompt left for those exact paths (a dismissed prompt leaves Block rules,
   and a block outranks an allow). -UnityExe adds the same for the Unity editors (play mode's networking), in the
   group "Final Factory Unity editors". It records Root, the layout and the count (Pairs) in %ProgramData%\FinalFactory\player-slots.json,
@@ -14,7 +13,10 @@
 
   w6948 (lothsahn, w6913's card 2: "Close the player and editor rules to Tailscale plus the home network"): every inbound
   slot and editor rule takes only the tailnet and LocalSubnet (the home network; loopback is never filtered); an editor's
-  outbound rules stay from any address. A narrowed rule keeps Windows' "allow this app" prompt away as an any-address one
+  outbound rules stay from any address. w8248 (lothsahn, after audit w8243): each of those inbound rules is two, one from
+  the tailnet on every profile and one ("..., home network") from LocalSubnet on the Private and Domain profiles only, so
+  on a Public network (airport wifi, where LocalSubnet is everyone on it) a slot or an editor takes the tailnet only. A
+  rerun deletes the groups' rules first and makes them again, so an update replaces the old ones in place. A narrowed rule keeps Windows' "allow this app" prompt away as an any-address one
   does (measured on a GitHub-hosted runner, .github/workflows/firewall-prompt.yml). An inbound allow rule outside the
   groups for those exact paths (an earlier "allow access" prompt's, from any address) is removed, as for the node: it
   would keep the program open to the internet. Back to any address: Get-NetFirewallRule -Group 'Final Factory player
@@ -63,8 +65,10 @@ $FfuGroup = 'Final Factory ffu-server'
 if ($GroupSuffix) { $SlotGroup = "$SlotGroup $GroupSuffix"; $UnityGroup = "$UnityGroup $GroupSuffix"; $NodeGroup = "$NodeGroup $GroupSuffix"; $FfuGroup = "$FfuGroup $GroupSuffix" }
 # The tailnet's addresses (Tailscale's CGNAT range and its IPv6 ULA prefix): ffu-server's peers on the other machines.
 $Tailnet = @('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
-# w6948: the player slots' and Unity editors' inbound peers: the tailnet and the home network.
-$HomeNet = @($Tailnet + 'LocalSubnet')
+# w8248 (lothsahn, after audit w8243): the player slots' and Unity editors' inbound peers are the tailnet on every
+# profile, and the home network (LocalSubnet) on a Private or Domain network only: on a Public one (airport wifi)
+# LocalSubnet is the strangers' network. Two rules each, so a Public network lets in the tailnet only.
+$HomeProfiles = 'Private,Domain'
 $Config = Join-Path $env:ProgramData 'FinalFactory\player-slots.json'
 
 function Say([string]$text) {
@@ -100,21 +104,39 @@ function Add-Allow([string]$exe, [string]$name, [string]$group, [string]$why, [s
     }
     if ($One) {
         # One rule per player folder (lothsahn, w576): inbound, any protocol, every profile. The prompt only ever asks
-        # about inbound (a listening player), and Windows allows outbound unless a rule blocks it. -HomeNet (w6948): from
-        # the tailnet and the home network only.
-        New-NetFirewallRule -DisplayName $name -Group $group -Direction Inbound -Program $exe -Protocol Any `
-            -RemoteAddress $(if ($HomeNet) { $script:HomeNet } else { 'Any' }) -Action Allow -Profile Any -Description $why | Out-Null
-        return 1
+        # about inbound (a listening player), and Windows allows outbound unless a rule blocks it. -HomeNet (w6948, w8248):
+        # from the tailnet on every profile, plus a second rule from the home network on Private and Domain only.
+        if (-not $HomeNet) {
+            New-NetFirewallRule -DisplayName $name -Group $group -Direction Inbound -Program $exe -Protocol Any `
+                -RemoteAddress Any -Action Allow -Profile Any -Description $why | Out-Null
+            return 1
+        }
+        New-HomeNetPair $exe $name $group $why 'Any'
+        return 2
     }
     $n = 0
     foreach ($dir in 'Inbound', 'Outbound') {
         foreach ($proto in 'TCP', 'UDP') {
+            if ($HomeNet -and $dir -eq 'Inbound') {
+                New-HomeNetPair $exe "$name ($dir $proto)" $group $why $proto
+                $n += 2
+                continue
+            }
             New-NetFirewallRule -DisplayName "$name ($dir $proto)" -Group $group -Direction $dir -Program $exe `
-                -Protocol $proto -RemoteAddress $(if ($HomeNet -and $dir -eq 'Inbound') { $script:HomeNet } else { 'Any' }) -Action Allow -Profile Any -Description $why | Out-Null
+                -Protocol $proto -RemoteAddress Any -Action Allow -Profile Any -Description $why | Out-Null
             $n++
         }
     }
     $n
+}
+
+function New-HomeNetPair([string]$exe, [string]$name, [string]$group, [string]$why, [string]$Protocol) {
+    # w8248: the tailnet on every profile (it keeps Windows' prompt away on any network, as one allow rule for the path
+    # does), and the home network on Private and Domain only, as its own rule: a Public network takes the tailnet only.
+    New-NetFirewallRule -DisplayName $name -Group $group -Direction Inbound -Program $exe -Protocol $Protocol `
+        -RemoteAddress $script:Tailnet -Action Allow -Profile Any -Description $why | Out-Null
+    New-NetFirewallRule -DisplayName "$name, home network" -Group $group -Direction Inbound -Program $exe -Protocol $Protocol `
+        -RemoteAddress LocalSubnet -Action Allow -Profile $script:HomeProfiles.Split(',') -Description "$why; the home network on Private and Domain networks only (w8248)" | Out-Null
 }
 
 try {
@@ -137,7 +159,7 @@ try {
     foreach ($k in 1..$Pairs) {
         foreach ($p in 0, 1) {
             $who = "Sandbox slot$k"
-            $made += Add-Allow (Join-Path $Root "slot$k-$p\player\finalfactory.exe") "Final Factory player slot$k-$p" $SlotGroup "$who's player $p (scripts/nightly/player_slots.py, w576), from Tailscale and the home network (w6948)" -One -HomeNet
+            $made += Add-Allow (Join-Path $Root "slot$k-$p\player\finalfactory.exe") "Final Factory player slot$k-$p" $SlotGroup "$who's player $p (scripts/nightly/player_slots.py, w576), from Tailscale, and the home network on a Private or Domain network (w6948, w8248)" -One -HomeNet
         }
     }
     if ($AgentNode) {
@@ -160,14 +182,14 @@ try {
     }
     $editors = 0
     foreach ($exe in @($UnityExe -split ';' | Where-Object { $_ })) {
-        $made += Add-Allow $exe "Unity editor $(Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $exe)))" $UnityGroup 'Unity editor play mode (worker install, w513), inbound from Tailscale and the home network (w6948)' -HomeNet
+        $made += Add-Allow $exe "Unity editor $(Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $exe)))" $UnityGroup 'Unity editor play mode (worker install, w513), inbound from Tailscale, and the home network on a Private or Domain network (w6948, w8248)' -HomeNet
         $editors++
     }
     if (-not $GroupSuffix) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Config) | Out-Null
         [IO.File]::WriteAllText($Config, (@{ root = $Root; layout = 'sandbox-pairs'; count = $Pairs } | ConvertTo-Json))
     }
-    Say "OK: $made allow rule(s): $Root\slot1-0..slot$Pairs-1 ($(2 * $Pairs) player folders, one rule each) and $editors Unity editor(s), inbound from Tailscale and the home network only$(if ($AgentNode) { ", one for the agents' node $AgentNode (Tailscale only)" } else { '' })$(if ($ffu) { ", $ffu for ffu-server in the ffu slots (Tailscale only)" } else { '' })$(if ($staleGone) { "; removed $staleGone rule(s) earlier prompts left under $StaleUnder" } else { '' })$(if ($GroupSuffix) { ' (test groups; no slot config)' } else { "; slot root recorded in $Config" })."
+    Say "OK: $made allow rule(s): $Root\slot1-0..slot$Pairs-1 ($(2 * $Pairs) player folders, two rules each) and $editors Unity editor(s), inbound from Tailscale on every network and the home network on Private and Domain networks only$(if ($AgentNode) { ", one for the agents' node $AgentNode (Tailscale only)" } else { '' })$(if ($ffu) { ", $ffu for ffu-server in the ffu slots (Tailscale only)" } else { '' })$(if ($staleGone) { "; removed $staleGone rule(s) earlier prompts left under $StaleUnder" } else { '' })$(if ($GroupSuffix) { ' (test groups; no slot config)' } else { "; slot root recorded in $Config" })."
 } catch {
     Say "FAILED: $($_.Exception.Message)"
     exit 1

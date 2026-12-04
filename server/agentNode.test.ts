@@ -779,8 +779,8 @@ test('w1742: the firewall read names each path, quoted, and the temp folder in l
 
 test('w1742: the firewall answer (as lothdesktop gave it after #517: node and a tenth slot missing, six temp-node rules)', () => {
   const out = 'ok V:\\ffw\\players\\slot1-0\\player\\finalfactory.exe\r\nmissing V:\\ffw\\tools\\node\\node.exe\r\nmissing V:\\ffw\\players\\slot9-0\\player\\finalfactory.exe\r\nstale=6\r\n';
-  assert.deepEqual(parseFirewallCheck(out), { wide: [], missing: ['V:\\ffw\\tools\\node\\node.exe', 'V:\\ffw\\players\\slot9-0\\player\\finalfactory.exe'], stale: 6, from: [], peers: [], peersUnknown: [] });
-  assert.deepEqual(parseFirewallCheck('ok A\nstale=0'), { missing: [], wide: [], stale: 0, from: [], peers: [], peersUnknown: [] });
+  assert.deepEqual(parseFirewallCheck(out), { wide: [], missing: ['V:\\ffw\\tools\\node\\node.exe', 'V:\\ffw\\players\\slot9-0\\player\\finalfactory.exe'], stale: 6, from: [], peers: [], peersUnknown: [], public: [] });
+  assert.deepEqual(parseFirewallCheck('ok A\nstale=0'), { missing: [], wide: [], stale: 0, from: [], peers: [], peersUnknown: [], public: [] });
   assert.equal(parseFirewallCheck('reading the firewall rules failed: Access is denied'), undefined, 'an unreadable answer is not "all there"');
 });
 
@@ -793,8 +793,8 @@ test('w5581: the firewall read lists the tailnet-only paths an allow rule does n
   assert.ok(firewallCheckScript([node], 'F:\\ffw\\tmp').includes('foreach ($e in @()) {'), 'no tailnet-only paths: nothing is wide');
   // BEAST before w5581 (the ops worker's read, 2026-11-25): the node's rule allowed every address.
   const out = `read apps=858 addrs=858 inbound=549\r\nok ${node}\r\nfrom ${node} Any\r\nwide ${node}\r\npeer ${node} 192.168.1.20:8891\r\nstale=0\r\n`;
-  assert.deepEqual(parseFirewallCheck(out), { missing: [], wide: [node], stale: 0, from: [`${node} Any`], peers: [`${node} 192.168.1.20:8891`], peersUnknown: [], read: 'apps=858 addrs=858 inbound=549' });
-  assert.deepEqual(parseFirewallCheck(`ok ${node}\nstale=0`), { missing: [], wide: [], stale: 0, from: [], peers: [], peersUnknown: [] });
+  assert.deepEqual(parseFirewallCheck(out), { missing: [], wide: [node], stale: 0, from: [`${node} Any`], peers: [`${node} 192.168.1.20:8891`], peersUnknown: [], public: [], read: 'apps=858 addrs=858 inbound=549' });
+  assert.deepEqual(parseFirewallCheck(`ok ${node}\nstale=0`), { missing: [], wide: [], stale: 0, from: [], peers: [], peersUnknown: [], public: [] });
 });
 
 /**
@@ -802,13 +802,13 @@ test('w5581: the firewall read lists the tailnet-only paths an allow rule does n
  * values BEAST's real ones gave (the ops worker's elevated read, 2026-11-25: RemoteAddress the string 'Any'). The earlier
  * tests only matched the script's text, and the check it held said "tailnet only" for BEAST's wide rule on every run.
  */
-function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean } = {}): string {
+function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean; profile?: string } = {}): string {
   const rule = '{a7aa1dbe-357d-42e0-9480-e0ae525264e7}';
   const arr = (xs: string[]) => `@(${xs.map((x) => `'${x}'`).join(',')})`;
   const mocks = `
 function Get-NetFirewallApplicationFilter { @([pscustomobject]@{ InstanceID = '${rule}'; Program = '${node}' }, [pscustomobject]@{ InstanceID = 'other'; Program = 'C:/other.exe' }) }
 function Get-NetFirewallAddressFilter { param([Parameter(ValueFromPipeline = $true)] $InputObject) process { if ($InputObject) { [pscustomobject]@{ InstanceID = '${rule}'; RemoteAddress = ${remote.length === 1 ? `'${remote[0]}'` : arr(remote)} } } } end { if (-not $InputObject) { ${opts.inBulk === false ? '' : `[pscustomobject]@{ InstanceID = '${rule}'; RemoteAddress = ${remote.length === 1 ? `'${remote[0]}'` : arr(remote)} };`} [pscustomobject]@{ InstanceID = 'other'; RemoteAddress = 'Any' } } } }
-function Get-NetFirewallRule { param($Direction, $Name) [pscustomobject]@{ Name = '${rule}'; Enabled = 'True'; Action = 'Allow'; Group = 'Final Factory agent node' } }
+function Get-NetFirewallRule { param($Direction, $Name) [pscustomobject]@{ Name = '${rule}'; Enabled = 'True'; Action = 'Allow'; Group = 'Final Factory agent node'; Profile = '${opts.profile ?? 'Any'}' } }
 function Get-Process { param($ErrorAction) ${opts.procsThrow ? "throw 'Access is denied';" : ''} ${opts.running === false ? '' : `[pscustomobject]@{ Id = 42; Path = '${node}' };`} [pscustomobject]@{ Id = 4; Path = $null } }
 function Get-NetTCPConnection { param($State, $OwningProcess, $ErrorAction) if ($State -eq 'Listen') { [pscustomobject]@{ LocalPort = 8891 } } else { foreach ($p in ${arr(opts.peers ?? ['127.0.0.1', '100.86.157.116'])}) { [pscustomobject]@{ LocalPort = 8891; RemoteAddress = $p } }; [pscustomobject]@{ LocalPort = 50000; RemoteAddress = '8.8.8.8' } } }
 `;
@@ -851,15 +851,35 @@ test('w6948: the firewall read, run, passes a slot rule from the tailnet and Loc
   assert.deepEqual(parseFirewallCheck(runCheck(slot, ['Any'], { home: true, inBulk: false }))?.wide, [slot], 'a rule missing from the bulk read is read on its own');
 });
 
+test('w8248: the firewall read says a slot or editor rule that takes the home network on a Public network', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {
+  const slot = 'F:\\ffw\\players\\slot1-0\\player\\finalfactory.exe';
+  const home = ['LocalSubnet', '100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48'];
+  // Every Windows worker before w8248: one rule, the tailnet and LocalSubnet, Profile Any.
+  const before = parseFirewallCheck(runCheck(slot, home, { home: true }));
+  assert.deepEqual([before?.wide, before?.public], [[], [slot]], 'LocalSubnet on every profile is said, and is not "wide"');
+  for (const profile of ['Public', 'Domain, Public', 'Private, Public', '4', '0', '']) assert.deepEqual(parseFirewallCheck(runCheck(slot, ['LocalSubnet'], { home: true, profile }))?.public, [slot], `profile "${profile}"`);
+  // w8248's two rules: LocalSubnet on Private and Domain, the tailnet on every profile.
+  for (const profile of ['Domain, Private', 'Private', 'Domain', '3']) assert.deepEqual(parseFirewallCheck(runCheck(slot, ['LocalSubnet'], { home: true, profile }))?.public, [], `profile "${profile}"`);
+  assert.deepEqual(parseFirewallCheck(runCheck(slot, ['100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48'], { home: true }))?.public, [], 'the tailnet on every profile');
+});
+
 test('w6948: firewall.ps1 makes the slot and editor rules inbound from the tailnet and the home network, the editors\' outbound from any address', () => {
   const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
-  assert.match(ps, /\$HomeNet = @\(\$Tailnet \+ 'LocalSubnet'\)/);
   const forms = /\$Tailnet = @\(([^)]*)\)/.exec(ps)![1].split(',').map((x) => x.trim().replace(/'/g, ''));
   assert.deepEqual([...forms, 'LocalSubnet'].every((f) => HOME_FORMS.includes(f)), true, "firewall.ps1's home network is what the check passes (agentNode.ts HOME_FORMS)");
   assert.match(ps, /Add-Allow \(Join-Path \$Root "slot\$k-\$p\\player\\finalfactory\.exe"\) [^\n]* -One -HomeNet/, 'every slot');
   assert.match(ps, /Add-Allow \$exe "Unity editor [^\n]* -HomeNet/, 'every editor');
-  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the slot's one inbound rule");
-  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet -and \$dir -eq 'Inbound'\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the editor's inbound narrowed, its outbound any address");
+  // w8248: each narrowed inbound rule is two: the tailnet on every profile, LocalSubnet on Private and Domain only.
+  assert.match(ps, /\$HomeProfiles = 'Private,Domain'/);
+  assert.match(ps, /New-HomeNetPair \$exe \$name \$group \$why 'Any'\s+return 2/, "the slot's two inbound rules, any protocol");
+  assert.match(ps, /if \(\$HomeNet -and \$dir -eq 'Inbound'\) \{\s+New-HomeNetPair \$exe "\$name \(\$dir \$proto\)" \$group \$why \$proto/, "the editor's inbound split");
+  assert.match(ps, /-Protocol \$proto -RemoteAddress Any -Action Allow -Profile Any/, "the editor's outbound from any address");
+  const pair = /function New-HomeNetPair[\s\S]*?\r?\n\}/.exec(ps)![0];
+  assert.match(pair, /-RemoteAddress \$script:Tailnet -Action Allow -Profile Any /, 'the tailnet on every profile');
+  assert.match(pair, /-RemoteAddress LocalSubnet -Action Allow -Profile \$script:HomeProfiles\.Split\(','\) /, 'the home network on Private and Domain only');
+  assert.doesNotMatch(ps, /LocalSubnet[^\r\n]*-Profile Any/, 'LocalSubnet never on every profile');
+  // A rerun (an update) deletes every rule of the install's groups before it makes them: no duplicate, no old editor's rule left.
+  assert.match(ps, /\$old = @\(Get-NetFirewallRule -Group \$SlotGroup [^\n]*\$UnityGroup[^\n]*\r?\n\s+if \(\$old\.Count\) \{ \$old \| Remove-NetFirewallRule \}/);
   assert.match(ps, /\(\(\$Tailnet -or \$HomeNet\) -and \$_\.Action -eq 'Allow' -and \[string\]\$_\.Direction -eq 'Inbound'\)/, "a prompt's inbound allow for those paths goes");
 });
 
