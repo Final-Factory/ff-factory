@@ -7,12 +7,16 @@ import { fileUrlPath, warmUvCache } from '../machine/sharedCaches.ts';
 
 const UVX = { command: 'C:/Users/u/.local/bin/uvx.exe', args: ['--offline', '--from', 'mcpforunityserver==10.0.0', 'mcp-for-unity'] };
 
-test('an offline uvx server warms its own package; any other server is left alone', () => {
-  assert.deepEqual(uvWarmRuns(UVX), {
+test('a uvx --from server warms its own package, with or without --offline; any other server is left alone', () => {
+  const runs = {
     offline: ['--offline', '--from', 'mcpforunityserver==10.0.0', 'python', '-c', 'pass'],
     online: ['--from', 'mcpforunityserver==10.0.0', 'python', '-c', 'pass'],
-  });
-  assert.equal(uvWarmRuns({ ...UVX, args: ['--from', 'mcpforunityserver==10.0.0', 'mcp-for-unity'] }), undefined);
+  };
+  assert.deepEqual(uvWarmRuns(UVX), runs);
+  // w8006: m3's ~/.claude.json entry has no --offline; its caches were never warmed.
+  assert.deepEqual(uvWarmRuns({ command: '/Users/u/.local/bin/uvx', args: ['--from', 'mcpforunityserver==10.0.0', 'mcp-for-unity'] }), runs);
+  assert.equal(uvWarmRuns({ ...UVX, args: ['--from', '--offline', 'mcp-for-unity'] }), undefined);
+  assert.equal(uvWarmRuns({ ...UVX, args: ['mcp-for-unity', '--from'] }), undefined);
   assert.equal(uvWarmRuns({ command: 'node', args: ['--offline', '--from', 'x', 'y'] }), undefined);
   assert.equal(uvWarmRuns({ command: '/usr/local/bin/uvx', args: ['--offline', 'mcp-for-unity'] }), undefined);
 });
@@ -31,7 +35,17 @@ test('the warm runs offline first, goes online only when the package is missing,
   assert.match(await warmUvCache(UVX.command, runs, 'V:/ffw/cache/uv', fake(true)) ?? '', /filled/);
   assert.deepEqual(calls.map((c) => [c.args[0], c.cache]), [['--offline', 'V:/ffw/cache/uv'], ['--from', 'V:/ffw/cache/uv']]);
   assert.match(await warmUvCache(UVX.command, runs, 'V:/ffw/cache/uv', fake(true, true)) ?? '', /no Unity MCP bridge: no network/);
-  assert.equal(await warmUvCache('node', undefined, 'V:/ffw/cache/uv', fake(true)), undefined);
+});
+
+test('a server it cannot warm is never skipped silently (w8006)', async () => {
+  let ran = 0;
+  const fake = async () => (ran++, {});
+  assert.equal(await warmUvCache('node', undefined, 'V:/ffw/cache/uv', fake), 'unity mcp: not warming the uv cache: the server (node) is not uvx --from <pkg>, so V:/ffw/cache/uv is filled only when an agent first starts it');
+  assert.equal(
+    await warmUvCache('/usr/local/bin/uvx', uvWarmRuns({ command: '/usr/local/bin/uvx', args: ['mcp-for-unity'] }), '/ffw/cache-medium/uv', fake, {}, 'Medium agents'),
+    'unity mcp: not warming the uv cache for Medium agents: the server (/usr/local/bin/uvx) is not uvx --from <pkg>, so /ffw/cache-medium/uv is filled only when an agent first starts it',
+  );
+  assert.equal(ran, 0);
 });
 
 test('the warm for Low agents runs under its own APPDATA and LOCALAPPDATA and says so (BEAST, w5402)', async () => {
