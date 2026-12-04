@@ -1222,13 +1222,18 @@ Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `se
 On Windows, Git Bash's `rm -rf` on a folder that holds a junction deletes the folder the junction points at, then fails on
 the junction (w6252, w6264, measured). A junction made in a worker session stores its target as `\??\Global\X:\...`, which
 lstat calls a plain folder; a folder entry's `isSymbolicLink()` calls it a link. The worker prompt says to delete a folder
-with `cmd //c "rd /s /q <winpath>"` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`) is the backstop:
+with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`) is the backstop:
 - before a Bash command with `rm -r`, `rm -rf` or `rm --recursive` runs, it reads the folders it names (`$TMPDIR`, `$TMP`,
   `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
-  substitutions and globs are not judged;
+  substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
+  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Not read (the command
+  runs): a `bash -c` nested inside another one's double quotes (`\"`), and a `cd` in a subshell carries on past its `)`;
 - it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000
   entries or 200 ms), reading each folder entry by entry so a huge flat folder stops at the budget too;
-- a link found: **refused**, naming the `rd /s /q` and Remove-Item commands (config `junctionRmFence` "on", unset);
+- a link found: **refused**, naming `` cmd //c rd //s //q "<winpath>" `` and Remove-Item (config `junctionRmFence` "on",
+  unset). The path is quoted outside cmd's own string: w8074's review measured that `cmd //c "rd /s /q <path>"` reads a
+  path with a space as two folders and deleted the wrong one. A tree holding a real symlink (`lstatLink=true`), which
+  Git Bash's `rm` would only unlink, is refused too: rare (0 in the warn week), and `rd` deletes it just as well;
 - a walk that runs out of budget: the command runs, with a note to use `rd` if the folder may hold a junction (a measured
   full walk of a 7,901-entry node_modules took 124 to 553 ms on LothDesktop, too slow to finish in the hook);
 - one line per command to daemon.log and the portal log (the `junctionRm` signal):

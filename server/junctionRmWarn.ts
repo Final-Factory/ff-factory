@@ -90,6 +90,9 @@ export function shellString(w: string): string {
   return out;
 }
 
+/** Words before a command that leave it the command: shell keywords, `!`, and runners with no options taken here. */
+const PREFIX_WORDS = new Set(['!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'exec', 'nohup', 'time', 'command']);
+
 const RECURSIVE = (a: string) => a === '--recursive' || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a);
 
 /** A path as an `rm` word names it, made absolute in Windows form, or undefined when the text does not say. */
@@ -119,11 +122,32 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
   for (const stages of statements(cmd)) {
     for (let stage of stages) {
       for (let n = 0; n < 5 && stage.search(SUBSTITUTION) >= 0; n++) stage = stage.replace(SUBSTITUTION, '$$SUB');
-      const w = words(stage);
+      // w8074: a subshell's or group's brackets are no words of the command (`(rm -rf a)`, `{ rm -rf a; }`).
+      const w = words(stage)
+        .map((x) => x.replace(/^\(+/, '').replace(/\)+$/, ''))
+        .filter((x) => x && x !== '{' && x !== '}');
       let i = 0;
-      while (i < w.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i]) || ['sudo', 'exec', 'nohup', 'time', 'env', 'command'].includes(unquote(w[i]).toLowerCase()))) i++;
+      for (;;) {
+        const x = w[i] === undefined ? '' : unquote(w[i]).toLowerCase();
+        if (!x) break;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i]) || PREFIX_WORDS.has(x)) i++;
+        // A runner and its options: `timeout 10 rm`, `nice -n 5 rm`, `env -i rm`, `sudo -u x rm`.
+        else if (x === 'timeout' || x === 'nice' || x === 'sudo' || x === 'env') {
+          i++;
+          while (w[i] !== undefined && /^-/.test(unquote(w[i]))) {
+            const o = unquote(w[i++]);
+            if (/^-[nuUgCkspt]$|^--(user|group|signal|kill-after|adjustment)$/.test(o) && w[i] !== undefined) i++;
+          }
+          if (x === 'timeout' && w[i] !== undefined && /^[0-9.]+[smhd]?$/.test(unquote(w[i]))) i++;
+        } else break;
+      }
       const verb = w[i] ? verbOf(w[i]) : '';
       const args = w.slice(i + 1);
+      // w8074: `eval "rm -rf a"` runs its words as a command.
+      if (verb === 'eval' && depth < 3) {
+        out.push(...rmRecursiveTargets(args.map(shellString).join(' '), { ...ctx, cwd }, depth + 1));
+        continue;
+      }
       if (verb === 'cd' || verb === 'pushd') {
         const t = args.map(unquote).find((a) => !a.startsWith('-'));
         cwd = t ? rmTargetPath(t, { ...ctx, cwd }) : undefined;
@@ -250,7 +274,7 @@ export function junctionRmScan(cmd: string, ctx: JunctionRmContext): JunctionRmR
 
 const more = (found: LinkFound[]) => (found.length > 1 ? ` (${found.length - 1} more target${found.length > 2 ? 's' : ''} of this command hold links too.)` : '');
 const rdRoute = (t: string) =>
-  `Delete a folder with \`cmd //c "rd /s /q ${t}"\` (or \`Remove-Item -LiteralPath "${t}" -Recurse -Force\` in PowerShell): it removes the junction and keeps its target.`;
+  `Delete a folder with \`cmd //c rd //s //q "${t}"\` (or \`Remove-Item -LiteralPath "${t}" -Recurse -Force\` in PowerShell): it removes the junction and keeps its target.`;
 
 /** The note the agent reads before its command runs (config junctionRmFence "warn"). */
 export function junctionRmMessage(found: LinkFound[]): string {
@@ -279,7 +303,7 @@ export function junctionRmUnfinishedNote(unfinished: string[]): string {
   return (
     `Note (the command still runs): ${t} is too big to check for a junction before \`rm -r\` runs. On Windows, Git Bash's \`rm -rf\` ` +
     `goes through a junction and deletes the folder it points at. If it may hold one (a node_modules a tool linked, a folder you ran ` +
-    `mklink /J in), delete it with \`cmd //c "rd /s /q ${t}"\` next time.`
+    `mklink /J in), delete it with \`cmd //c rd //s //q "${t}"\` next time.`
   );
 }
 
