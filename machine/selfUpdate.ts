@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import type { FromDaemon, LinkUpdateFlags, LinkUpdateReport, ToDaemon } from '../server/machineProtocol.ts';
-import { notePortalRedirect } from './portalPin.ts';
+import { portalFetch } from './portalPin.ts';
 import { launchJob, removeJob } from './osJob.ts';
 import { jobSection } from '../server/updateLog.ts';
 
@@ -296,9 +296,10 @@ export async function downloadBundle(
       arm();
       try {
         const from = size;
-        const res = await doFetch(url, { headers: { authorization: `Bearer ${token}`, ...(from ? { range: `bytes=${from}-` } : {}) }, signal: ctl.signal });
+        // w5715 (w5726 review, finding 2): a redirect of the bundle is only reported, never refused: the SHA-256 and the
+        // published-commit check decide what installs, and a pin must never stop a machine's updates.
+        const res = await portalFetch(url, { headers: { authorization: `Bearer ${token}`, ...(from ? { range: `bytes=${from}-` } : {}) }, signal: ctl.signal }, { fetch: doFetch, refuse: false });
         arm(true);
-        notePortalRedirect(url, res);
         // A range the portal will not serve (416): the kept bytes are not part of this bundle, so it starts again from 0.
         if (from && res.status === 416) {
           await res.body?.cancel();
