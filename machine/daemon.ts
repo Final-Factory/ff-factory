@@ -108,6 +108,7 @@ import { commitNow, hostStats } from '../server/system.ts';
 import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
+import { DiskUsage, diskRoots, realWalk, stopWalks } from './diskUsage.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -1075,6 +1076,8 @@ export class Daemon {
   });
   /** The machine's continuous clean-up (server/cleanup.ts), with the settings the portal sent. */
   readonly cleaner: CleanupRunner;
+  /** w8091: the du-style disk breakdown of the install folder (machine/diskUsage.ts), read through the portal's disk_usage. */
+  readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
@@ -2049,6 +2052,17 @@ export class Daemon {
     // w5565: the daemon's and Medium agents' own cache, pruned on its own clock.
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
+    this.diskUsage = new DiskUsage({
+      machine: cfg.id,
+      appDir: appDirOfConfig(cfg),
+      // The install folder, and the sandbox root and the daemon's folder where they lie outside it; never C: on Windows.
+      roots: () => diskRoots({ root: cfg.root, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(cfg) }),
+      walk: realWalk(appDirOfConfig(cfg), log),
+      statfs: volumeStat,
+      // Short of space: the last clean-up pass ended below the soft threshold, or the pool's disk is at warn or worse.
+      low: () => !!this.cleaner?.last?.belowSoft || (this.pool?.diskState().level ?? 'ok') !== 'ok',
+      log,
+    });
     this.cleaner = new CleanupRunner({
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
       settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
@@ -3182,6 +3196,14 @@ export class Daemon {
     // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
     // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).
     this.timers.push(setInterval(loopLabel('timer cleaner.tick', () => void this.cleaner.tick().catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
+    // w8091: the disk breakdown, daily (every 3 h while space is short); its first turn 10 min after the start, off the start's rush.
+    const diskUsageTick = loopLabel('timer diskUsage.tick', () => void this.diskUsage.tick()?.catch((e) => log(`disk usage failed: ${(e as Error).message}`)));
+    this.timers.push(
+      setTimeout(() => {
+        diskUsageTick();
+        this.timers.push(setInterval(diskUsageTick, 5 * 60_000));
+      }, 10 * 60_000),
+    );
     // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
     this.timers.push(setInterval(loopLabel('timer ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
@@ -3285,6 +3307,8 @@ export class Daemon {
     clearTimeout(this.usageTimer);
     clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
+    // w8091: a disk breakdown walk running now ends with its daemon.
+    stopWalks();
     if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
     this.readLog.stop();
     this.loopWatch?.stop();
@@ -7050,6 +7074,13 @@ export class Daemon {
         return;
       case 'test_history_ack':
         this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error);
+        return;
+      case 'disk_usage_now':
+        try {
+          this.send({ type: 'disk_usage_result', id: msg.id, ok: true, answer: this.diskUsage.ask(!!msg.refresh) });
+        } catch (e) {
+          this.send({ type: 'disk_usage_result', id: msg.id, ok: false, error: (e as Error).message });
+        }
         return;
       case 'cleanup_now':
         void this.cleaner.run('asked', { dryRun: !!msg.dryRun }).then(

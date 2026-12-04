@@ -1,6 +1,7 @@
 // The WebSocket protocol between the portal (server/machines.ts) and a machine daemon
 // (machine/daemon.ts). JSON messages, one per frame. Types only, plus the version constant.
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
+import type { DiskUsageAnswer as DiskUsageAnswerWire } from '../shared/diskUsage.ts';
 import type { MachineConfigReport } from '../shared/machineConfig.ts';
 import type { AgentCensus } from './agentCensus.ts';
 import type { MoveRescueReport } from './moveRescue.ts';
@@ -354,6 +355,12 @@ export type ToDaemon =
    * carrying the pass's summary; `dryRun`: plan only, nothing removed (older daemons ignore both and run a real pass).
    */
   | { type: 'cleanup_now'; id?: string; dryRun?: boolean }
+  /**
+   * w8091: the daemon's last du-style disk breakdown (machine/diskUsage.ts), answered by a `disk_usage_result`; `refresh`
+   * starts a new scan too (at low priority, minutes on a big tree) unless one runs or ended in the last 10 min. An older
+   * daemon ignores it (the portal times out).
+   */
+  | { type: 'disk_usage_now'; id: string; refresh?: boolean }
   /** w4922: the portal kept (ok) or refused for good a `test_history` file; either way the daemon deletes it. */
   | { type: 'test_history_ack'; sandbox: string; file: string; ok: boolean; error?: string }
   /**
@@ -627,6 +634,8 @@ export type FromDaemon =
   | { type: 'cleanup_log'; entry: Record<string, unknown> }
   /** The answer to a `cleanup_now` with an id (w459). */
   | { type: 'cleanup_result'; id: string; ok: boolean; summary?: CleanupSummary; error?: string }
+  /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
+  | { type: 'disk_usage_result'; id: string; ok: boolean; answer?: DiskUsageAnswerWire; error?: string }
   /** A timed run's progress, its end (the table, the legs, the logs' size and hash) and the logs' attachment (w1946). */
   | TimedRunReport
   /** The answer to a `lab_fixture` (w3939): the fixtures it holds that match, or why not. An older portal drops it. */

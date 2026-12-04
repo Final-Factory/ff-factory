@@ -108,6 +108,8 @@ export const TOOL_MANIFEST = {
   // w5929: a worker on a disk clean-up request runs it on its own machine only (Agents.workerCleanup).
   machine_cleanup: { group: 'machines', kinds: [D, R, W] },
   cleanup_log: { group: 'machines', kinds: [D, R] },
+  // w8091: read only, the daemon's kept disk breakdown.
+  disk_usage: { group: 'machines', kinds: [D, P, R, O], always: [O] },
   remove_machine: { group: 'machines', kinds: [D, R] },
   host_recovery: { group: 'machines', kinds: [D, R] },
   ops_worker: { group: 'machines', kinds: [P] },

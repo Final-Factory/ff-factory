@@ -161,6 +161,7 @@ import { statsLine, systemStats } from './system.ts';
 import { commandLine, launchIndependent, run } from './proc.ts';
 import { fetchBaseClone } from './baseFetch.ts';
 import { type HostHealthMonitor } from './hostHealth.ts';
+import { describeDiskUsage } from '../shared/diskUsage.ts';
 import { describeCleanup, describeCleanupItems, describeCleanupLog } from './cleanup.ts';
 import type { BenchTicketGlance, PairPlayer, BuildHold, HostHealth, TimedVerdict } from '../shared/types.ts';
 import { workerTickets } from './benchHolders.ts';
@@ -10062,6 +10063,19 @@ ${w.repo ?? ''}
           const file = local ? path.join(this.cfg.dataDir, 'cleanup-log.jsonl') : path.join(this.cfg.dataDir, 'cleanup', mm.require(computer!).id, 'cleanup-log.jsonl');
           return describeCleanupLog(file, { passes: passes ?? 3, onlyRemovals: !!only_removals });
         })),
+      ),
+      tool(
+        'disk_usage',
+        "A machine's du-style disk breakdown (w8091, docs/disk-usage.md), read only: df for each volume (free and total), then its install folder (and the sandbox root and daemon folder where they lie outside it) as a tree of its largest folders three levels deep (cache/slots/<name>, sandboxes/<id>/<part>), each with its size in GB, files, folders and newest change; smaller ones rolled into one '+N more' line. Its daemon walks the tree at the lowest CPU and I/O priority with a time budget, never following links or junctions and leaving secret folders out, once a day (every 3 h while space is short), and keeps the last result; this answers that result at once with its age. refresh starts a new scan in the background (minutes on a big tree; not within 10 min of the last): ask again later for it. focus shows one subtree in full (\"cache/slots\": every slot's cache by size). Use it to see what fills a disk before a clean-up, instead of counting files by hand.",
+        {
+          machine: z.string(),
+          focus: z.string().max(300).optional().describe('One folder, relative to the install folder ("cache/slots", "sandboxes") or absolute: its children listed in full, two levels.'),
+          refresh: z.boolean().optional().describe('Start a new scan now (in the background, at low priority); the answer is still the last one kept.'),
+        },
+        wrap(async ({ machine, focus, refresh }) => {
+          const a = await mm.diskUsageNow(machine, { refresh: !!refresh });
+          return describeDiskUsage(a, { focus });
+        }),
       ),
       tool(
         'remove_machine',
