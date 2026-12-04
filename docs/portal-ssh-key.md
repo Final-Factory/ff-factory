@@ -98,7 +98,9 @@ Measured use (portal journal, 2026-11-25 to 12-02, read through `portal_logs`):
 ## Stage 2: enforce, one machine at a time (w7957)
 
 `set_app_config portalSsh {"machines":{"lothdesktop":"enforce"}}` puts one machine in enforce; every machine not named
-is `warn`, and `"warn"` (or removing the entry) is the switch back. The mode reaches the installer through the answer
+is `warn`, and `"warn"` (or removing the entry) is the switch back. The setting applies to the running portal at once,
+with no restart (w8245: before that fix it reached config.json only, and the portal kept the old value until it
+restarted); a daemon gets the new mode in its `portal_ssh` message when it next connects. The mode reaches the installer through the answer
 it already fetches (`GET /machine/ssh`, with the machine's own credential), so it needs no new flag. On the next
 install or update the machine's installer:
 
@@ -143,7 +145,8 @@ Warn (the default) is the line as before w7957: the portal's IPv4 now, written a
 If an enforced entry refuses the portal:
 
 1. **The daemon's link keeps working**: it does not use ssh, so everything the portal does over the link goes on.
-2. **Switch the machine back**: `set_app_config portalSsh {"machines":{"<id>":"warn"}}`. lothsahn's rule also names
+2. **Switch the machine back**: `set_app_config portalSsh {"machines":{"<id>":"warn"}}`. It applies at once (its
+   read-back shows `warn`), with no portal restart (w8245). lothsahn's rule also names
    `set_app_config checkoutPin {"machines":{"lothdesktop":"warn"}}`, but that is the checkout pin's switch (w7100), a
    different feature: it does not change this key's line.
 3. **Rewrite the line without ssh**:

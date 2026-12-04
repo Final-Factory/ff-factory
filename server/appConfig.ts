@@ -1,6 +1,6 @@
 import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
 import { checkoutPinConfigError, type CheckoutPinConfig } from './checkoutPin.ts';
-import { portalSshConfigError } from './machineSsh.ts';
+import { portalSshConfigError, type PortalSshConfig } from './machineSsh.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1247,6 +1247,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'movedAwayWorkers') cfg.movedAwayWorkers = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'moveRescue') cfg.moveRescue = v as MoveRescueConfig | undefined;
   else if (key === 'checkoutPin') cfg.checkoutPin = v as CheckoutPinConfig | undefined;
+  // w8245: GET /machine/ssh and the connect-time portal_ssh message read cfg.portalSsh, so "warn" (the way back from an
+  // enforce that locks the portal out) takes effect at once, with no restart.
+  else if (key === 'portalSsh') cfg.portalSsh = v as PortalSshConfig | undefined;
   else if (key === 'placementAgentCount') cfg.placementAgentCount = v as 'off' | 'on' | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
   else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
