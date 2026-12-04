@@ -1296,7 +1296,13 @@ test('port registry (w8216): making the lock Windows refuses for a moment (a loc
     const lock = `${file}.lock`;
     const open = fs.openSync;
     let refused = 0;
+    // the name is there while it is refused (a lock being deleted), gone once the refusals end
+    fs.writeFileSync(lock, 'being deleted');
     t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+      if (String(p) === lock && refused === 2) {
+        refused++;
+        fs.rmSync(lock, { force: true });
+      }
       if (String(p) === lock && refused < 2) {
         refused++;
         throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' });
@@ -1307,7 +1313,7 @@ test('port registry (w8216): making the lock Windows refuses for a moment (a loc
     const got = portRegistry(file, { platform, now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('k');
     t.mock.restoreAll();
     assert.equal(got, platform === 'win32' ? POOL_BASE : undefined, platform);
-    assert.equal(refused, platform === 'win32' ? 2 : 1, platform);
+    assert.equal(refused, platform === 'win32' ? 3 : 1, platform);
   }
 });
 
@@ -1333,11 +1339,109 @@ test('port registry (w8216 review): a holder whose lock was taken over never mov
   assert.equal(fs.readFileSync(lock, 'utf8'), 'the new holder');
 });
 
+test('port registry (w8216 review 3): a live lock moved aside by a waiter that judged an older lock there is put back', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'a dead process');
+  const old = new Date(Date.now() - 3600_000);
+  fs.utimesSync(lock, old, old);
+  const rename = fs.renameSync;
+  let raced = false;
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (!raced && String(a) === lock && String(b).includes('.stale-')) {
+      // stalled after its look: meanwhile another waiter took the dead lock over and made its own
+      raced = true;
+      fs.rmSync(lock);
+      fs.writeFileSync(lock, 'the live holder');
+    }
+    return rename(a, b);
+  }) as typeof fs.renameSync);
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new'), undefined, 'waited for the live holder');
+  t.mock.restoreAll();
+  assert.ok(raced);
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'the live holder', 'its lock is back');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.stale-')), [], 'nothing left aside');
+});
+
+test('port registry (w8223): the lock wait runs on a monotonic clock: a wall clock stepped back never stretches it', (t) => {
+  const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx') throw Object.assign(new Error('EEXIST: file already exists, open'), { code: 'EEXIST' });
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  // injected: the wall clock goes back an hour at every wait, the monotonic one forward by the wait
+  let wall = Date.now();
+  let mono = 0;
+  let slept = 0;
+  const got = portRegistry(file, { now: () => wall, clock: () => mono, sleep: (ms) => {
+    // a runaway wait (judged by the stepped-back wall clock) is cut off, which the assert below then fails on
+    if ((slept += ms) > 5000) throw new Error('runaway wait');
+    mono += ms;
+    wall -= 3600_000;
+  }, lockWaitMs: 500 }).port('k');
+  assert.equal(got, undefined);
+  assert.ok(slept >= 500 && slept <= 500 + 15, `the wait ended at lockWaitMs (${slept} ms)`);
+  // the default clock is not Date.now: a Date.now that only goes back still ends a real 100 ms wait
+  let back = Date.now();
+  t.mock.method(Date, 'now', () => (back -= 1000));
+  let waits = 0;
+  // real waits; a runaway loop (the wait judged by Date.now) is cut off after 200 of them, which the test then fails on
+  const sleep = (ms: number) => {
+    if (++waits > 200) throw new Error('runaway wait');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  };
+  assert.equal(portRegistry(file, { sleep, lockWaitMs: 100 }).port('k'), undefined);
+  t.mock.restoreAll();
+  assert.ok(waits <= 20, `ended on the monotonic clock (${waits} waits of 15 ms)`);
+});
+
+test('port registry (w8216 review 3): a Windows refusal to make the lock with no lock there is tried only a few times, never the whole wait', (t) => {
+  const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx') throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' });
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  const waits: number[] = [];
+  let now = Date.now();
+  assert.equal(portRegistry(file, { platform: 'win32', now: () => now, sleep: (ms) => (waits.push(ms), void (now += ms)), lockWaitMs: 500 }).port('k'), undefined);
+  t.mock.restoreAll();
+  // a lock being deleted is not seen by lstat (measured on BEAST): 4 tries of 15 ms, not the 500 ms wait
+  assert.deepEqual(waits, [15, 15, 15, 15], 'a few short waits');
+});
+
+test('port registry (w8216 review 3): a lock that cannot be read is not written under, and is still released', (t) => {
+  for (const unreadableAt of [1, 2] as const) {
+    const { r, file } = reg(t);
+    assert.equal(r.port('has'), POOL_BASE);
+    const lock = `${file}.lock`;
+    const open = fs.openSync;
+    let reads = 0;
+    t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+      // the token's reads (a number of flags; the lock is made with 'wx'): the first before the rename, the second at release
+      if (String(p) === lock && typeof a[0] === 'number' && ++reads === unreadableAt) throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+      return (open as (...x: unknown[]) => number)(p, ...a);
+    }) as typeof fs.openSync);
+    const got = portRegistry(file).port('new');
+    t.mock.restoreAll();
+    if (unreadableAt === 1) {
+      assert.equal(got, undefined, 'not written while its token cannot be read');
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).ports, { has: POOL_BASE });
+    } else assert.equal(got, POOL_BASE + 1);
+    assert.equal(fs.existsSync(lock), false, `released (unreadable at read ${unreadableAt})`);
+  }
+});
+
 test('port registry: several processes allocating at once (real lock): every key one port, no port twice, the same answer in each', async (t) => {
   const dir = tmpDir('w7864-ports-mp-', t);
   const file = path.join(dir, 'p.json');
   const script = path.join(dir, 'alloc.mjs');
-  fs.writeFileSync(script, `import { portRegistry } from ${JSON.stringify(pathToFileURL(path.resolve('machine/compileCachePorts.ts')).href)};\nconst r = portRegistry(process.argv[2], { lockWaitMs: 30000 });\nconsole.log(JSON.stringify(process.argv.slice(3).map((k) => [k, r.port(k)])));\n`);
+  fs.writeFileSync(script, `import { portRegistry } from ${JSON.stringify(pathToFileURL(path.resolve('machine/compileCachePorts.ts')).href)};\nconst r = portRegistry(process.argv[2], { lockWaitMs: 10000 });\nconsole.log(JSON.stringify(process.argv.slice(3).map((k) => [k, r.port(k)])));\n`);
   const shared = ['runner:/s/a', 'runner:/s/b', 'slot:/s:slot1'];
   const runs = Array.from({ length: 8 }, (_, i) => new Promise<[string, number][]>((res, rej) => {
     const c = spawn(process.execPath, [script, file, ...shared, `runner:/own/${i}`, `slot:/own${i}:slot1`], { stdio: ['ignore', 'pipe', 'inherit'] });
@@ -1349,7 +1453,7 @@ test('port registry: several processes allocating at once (real lock): every key
   const all = (await Promise.all(runs)).flat();
   const byKey = new Map<string, Set<number>>();
   for (const [k, p] of all) byKey.set(k, (byKey.get(k) ?? new Set()).add(p));
-  // a long wait (30 s, not the 3 s default): a machine loaded by CI times a lock out, the registry's designed answer, which is
+  // a long wait (10 s, not the 3 s default, and under lockStaleMs' 15 s): a machine loaded by CI times a lock out, the registry's designed answer, which is
   // not what this test asks. A key given no port comes back null (JSON has no undefined): w8216 found the old `!s.has(undefined)` let two such keys pass
   // here and fail below as "one port twice", which they were not
   const missed = [...byKey].filter(([, s]) => s.size !== 1 || ![...s].every((p) => Number.isInteger(p)));

@@ -4,6 +4,9 @@ import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
 import { isLink, readRegularFile } from '../server/fsLink.ts';
 
+/** Times a Windows refusal to make the lock is tried again with no lock name there (a lock being deleted, or a real denial). */
+const REFUSED_UNNAMED_TRIES = 4;
+
 /** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose' lstat and fstat checks stand alone). */
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
@@ -131,7 +134,13 @@ export const runnerPortKey = (runnerRoot: string, platform: NodeJS.Platform = pr
 export const slotPortKey = (workerRoot: string, slot: string, platform: NodeJS.Platform = process.platform) => `slot:${spell(workerRoot, platform)}:${slot}`;
 
 export interface PortRegistryDeps {
+  /** The wall clock (lock mtimes, names); Date.now by default. */
   now?: () => number;
+  /**
+   * A monotonic clock in ms for the lock's wait (w8223: a wall clock stepped back stretched a 500 ms wait); performance.now by
+   * default, or `now` when a test gives `now` alone (its `sleep` moves that clock).
+   */
+  clock?: () => number;
   /** Waits (synchronously) this long; tests give a no-op or a counter. */
   sleep?: (ms: number) => void;
   lockWaitMs?: number;
@@ -191,6 +200,7 @@ function readPorts(file: string): { ports: Map<string, number>; bad: boolean; un
  */
 export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegistry {
   const now = d.now ?? Date.now;
+  const clock = d.clock ?? d.now ?? (() => performance.now());
   const sleep = d.sleep ?? sleepSync;
   const lock = `${file}.lock`;
   const platform = d.platform ?? process.platform;
@@ -198,27 +208,50 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
   /**
    * A lock older than lockStaleMs is a dead process's. It is moved aside under a name of its own before it is removed, never
    * removed by its own name: between the look and the removal another process may have taken the stale one over and made a
-   * lock of its own, and that one must not be deleted. A fresh regular file is a live holder's and is never moved.
+   * lock of its own, and that one must not be deleted. A fresh regular file is a live holder's and is not moved on purpose; one
+   * moved by a waiter that judged an older lock at that name is put back (below).
    */
   const takeOverStale = () => {
     const staleMs = d.lockStaleMs ?? LOCK_STALE_MS;
     // older than staleMs is a dead process's; so is one dated ahead of the clock (a lock that is never old would hold the registry for good)
     const stale = (mtimeMs: number) => now() - mtimeMs > staleMs || mtimeMs - now() > LOCK_FUTURE_MS;
-    const dead = `${lock}.stale-${process.pid}-${now()}`;
+    const dead = `${lock}.stale-${process.pid}-${now()}-${randomBytes(4).toString('hex')}`;
+    let judged: fs.BigIntStats;
     try {
       // lstat, never stat (w8106 review 3): a worker may plant a link at the lock; anything there but a regular file is junk,
       // moved aside and removed, and nothing is ever linked back (a link of a planted link made a hard link to its target)
-      const st = fs.lstatSync(lock);
+      const st = fs.lstatSync(lock, { bigint: true });
       // w8216: lstat alone judges a fresh lock. isLink's realpath fails while the holder deletes its lock (ENOENT, and EPERM or
       // EBADF on Windows), which took a live lock for a link and moved it: two holders at once, measured giving two keys one port
       // on BEAST (4 of 400 runs of 16 processes on main). Only a regular file is a holder's: a symbolic link is not a file to
       // lstat, and a junction is a folder to it (Node 24 on Windows), so either is still junk here.
-      if (st.isFile() && !stale(st.mtimeMs)) return;
+      if (st.isFile() && !stale(Number(st.mtimeMs))) return;
+      judged = st;
       fs.renameSync(lock, dead);
     } catch {
       return; // gone already: the next try makes it
     }
-    // not put back: its maker finds its token gone before it writes (ours, in locked) and gives no port this time
+    // w8216 review 3: two waiters may judge one dead lock. The first moves it and makes its own; the second, stalled between its
+    // look and its rename, then moved the first one's live lock (measured: two keys one port). A regular file that is not the one
+    // judged is put back by a hard link, which never replaces a lock made meanwhile (rename would), then checked to be that file.
+    try {
+      const moved = fs.lstatSync(dead, { bigint: true });
+      if (moved.isFile() && (moved.ino !== judged.ino || moved.dev !== judged.dev)) {
+        try {
+          fs.linkSync(dead, lock);
+          const back = fs.lstatSync(lock, { bigint: true });
+          // a link that is not that file (a swap at the aside name, on a system whose link follows a symbolic link) goes again
+          if (!back.isFile() || back.ino !== moved.ino || back.dev !== moved.dev) fs.rmSync(lock, { force: true });
+        } catch {
+          // a newer lock is there (EEXIST), or no hard links here: its holder finds its token gone and gives no port this time
+        }
+        fs.rmSync(dead, { force: true });
+        return;
+      }
+    } catch {
+      // gone from the aside name: nothing to put back
+    }
+    // the judged one is junk or a dead process's: not put back
     // never removed recursively (a planted folder's contents are a worker's): an empty folder goes, a full one stays as junk
     try {
       if (fs.lstatSync(dead).isDirectory() && !isLink(dead)) fs.rmdirSync(dead);
@@ -243,17 +276,29 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       const st = fs.statSync(path.dirname(file));
       return st.dev === folder.dev && st.ino === folder.ino && fs.realpathSync.native(path.dirname(file)) === real;
     };
-    const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
+    const until = clock() + (d.lockWaitMs ?? LOCK_WAIT_MS);
     const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
+    const lockNamed = () => {
+      try {
+        fs.lstatSync(lock);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+      }
+    };
+    let refusedUnnamed = 0;
     for (;;) {
       let fd: number;
       try {
         fd = fs.openSync(lock, 'wx');
       } catch (e) {
         const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
-        if (!held && !transientOnWindows(e, platform)) return undefined;
+        // A Windows refusal is waited out while a lock is there. A lock being deleted is neither lstat'd nor listed (measured on
+        // BEAST), so with no name there it is tried only a few times (about 60 ms): a real denial (a folder that refuses new
+        // files) costs that, never the whole wait (w8216 review 3)
+        if (!held && !(transientOnWindows(e, platform) && (lockNamed() || ++refusedUnnamed <= REFUSED_UNNAMED_TRIES))) return undefined;
         if (held) takeOverStale();
-        if (now() >= until) return undefined;
+        if (clock() >= until) return undefined;
         sleep(15);
         continue;
       }
@@ -280,10 +325,10 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     const whose = (): boolean | undefined => {
       let fd: number | undefined;
       try {
-        const look = fs.lstatSync(lock);
+        const look = fs.lstatSync(lock, { bigint: true });
         if (!look.isFile()) return false; // a link or a folder is never this call's lock
         fd = fs.openSync(lock, fs.constants.O_RDONLY | NONBLOCK | NOFOLLOW);
-        const st = fs.fstatSync(fd);
+        const st = fs.fstatSync(fd, { bigint: true }); // bigint: ReFS file ids pass 2^53
         if (!st.isFile() || st.ino !== look.ino || st.dev !== look.dev) return false; // replaced: another's
         const b = Buffer.alloc(token.length + 1);
         const n = fs.readSync(fd, b, 0, b.length, 0);
@@ -368,7 +413,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
                 fs.renameSync(tmp, file);
                 break;
               } catch (e) {
-                if (!transientOnWindows(e, platform) || now() >= until) throw e;
+                if (!transientOnWindows(e, platform) || clock() >= until) throw e;
                 sleep(5);
               }
             }
