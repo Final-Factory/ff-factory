@@ -715,14 +715,14 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
     filled = true;
   }
   // Then into the agents' cache, by file copy alone: nothing of the named cache runs (w8101).
-  let copied: { files: number; dirs: number };
+  let copied: { files: number; dirs: number; links: number };
   try {
     copied = await copyUvCacheEntries(own, cacheDir, { trustedAbove: trust?.root, as: trust?.copyAs });
   } catch (e) {
     return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: copying from the daemon's uv cache ${own}: ${oneLine((e as Error).message)} (w8101)`;
   }
-  if (!copied.files && !copied.dirs) return `unity mcp: its package is in ${cacheDir}${tag}${aside}`;
-  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)${aside}`;
+  if (!copied.files && !copied.dirs && !copied.links) return `unity mcp: its package is in ${cacheDir}${tag}${aside}`;
+  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${copied.links ? `, ${copied.links} of uv's own links` : ''}${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)${aside}`;
 }
 
 /** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */
@@ -906,7 +906,7 @@ const fs = require('node:fs'), path = require('node:path');
 const [, from, to] = process.argv;
 const BUCKET = /^(archive|wheels|simple)-v\d+$/;
 const NB = fs.constants.O_NONBLOCK || 0;
-let files = 0, dirs = 0;
+let files = 0, dirs = 0, links = 0, skipped = 0;
 function fail(m) { process.stderr.write(m + '\n'); process.exit(3); }
 function listing(d) {
   try { return new Map(fs.readdirSync(d, { withFileTypes: true }).map((e) => [e.name, e])); }
@@ -929,12 +929,36 @@ function sameFile(s, d, size) {
     return true;
   } finally { fs.closeSync(fd); if (sfd !== undefined) fs.closeSync(sfd); }
 }
+// uv's own links (macOS and Linux: wheels-v*/<index>/<name>/<wheel> -> ../../../archive-v0/<id>): made again in to with
+// the same relative target when it stays inside the cache and lands in one of its buckets; any other link is left out.
+// A link is written and removed as itself (symlinkSync, unlink), never followed; one already there with the same target
+// is kept, one with another target replaced, and a real file or folder in its place is left as it is (w8101, m3 and m5).
+function inCache(t, at) {
+  if (!t || path.isAbsolute(t) || /^[\\/]|^[A-Za-z]:/.test(t)) return false;
+  const rel = path.relative(from, path.resolve(path.dirname(at), t));
+  const first = rel.split(/[\\/]/)[0];
+  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel) && BUCKET.test(first);
+}
+function mirrorLink(s, d, e) {
+  const t = fs.readlinkSync(s);
+  if (!inCache(t, s)) { skipped++; return; }
+  if (e && !e.isSymbolicLink()) return;
+  if (e) {
+    if (fs.readlinkSync(d) === t) return;
+    try { fs.unlinkSync(d); } catch (x) { if (x.code !== 'EPERM' && x.code !== 'EISDIR') throw x; fs.rmdirSync(d); }
+  }
+  let dir = false;
+  try { dir = fs.statSync(s).isDirectory(); } catch { /* a dangling link: a file link */ }
+  fs.symlinkSync(t, d, dir ? 'dir' : 'file');
+  links++;
+}
 function walk(src, dst, keep, top) {
   const there = listing(dst);
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
     if (ent.name.startsWith('.tmp')) continue;
     if (top && !(ent.isDirectory() && BUCKET.test(ent.name))) continue;
     const s = path.join(src, ent.name), d = path.join(dst, ent.name), e = there.get(ent.name);
+    if (ent.isSymbolicLink()) { mirrorLink(s, d, e); continue; }
     if (e && e.isSymbolicLink()) fail(d + ' is a link or junction');
     if (ent.isDirectory()) {
       if (e && !e.isDirectory()) fail(d + ' is not a folder');
@@ -956,7 +980,7 @@ const t = listing(path.dirname(to)).get(path.basename(to));
 if (t && (t.isSymbolicLink() || !t.isDirectory())) fail(to + ' is a link or not a folder');
 if (!t) fs.mkdirSync(to, { recursive: true });
 walk(from, to, false, true);
-process.stdout.write(JSON.stringify({ files, dirs }));
+process.stdout.write(JSON.stringify({ files, dirs, links, skipped }));
 `;
 
 /**
@@ -980,7 +1004,7 @@ export const UV_COPY_TIMEOUT_MS = 20 * 60_000;
  * `trustedAbove` (the worker root). Returns what it wrote. A child, so the daemon's loop never waits on it (one copy of
  * ~5,000 files took 6 s to 5 min inside the daemon's own process on LothDesktop, measured).
  */
-export async function copyUvCacheEntries(from: string, to: string, o: { trustedAbove?: string; as?: UvRunAs; timeoutMs?: number } = {}): Promise<{ files: number; dirs: number }> {
+export async function copyUvCacheEntries(from: string, to: string, o: { trustedAbove?: string; as?: UvRunAs; timeoutMs?: number } = {}): Promise<{ files: number; dirs: number; links: number }> {
   const trustedAbove = o.trustedAbove ?? path.dirname(to);
   const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
   const real = async (p: string) => fold(path.resolve(await fs.promises.realpath(p)));
@@ -1004,8 +1028,8 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
       else resolve(String(stdout));
     });
   }).finally(() => done?.());
-  const r = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { files?: number; dirs?: number };
-  return { files: r.files ?? 0, dirs: r.dirs ?? 0 };
+  const r = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { files?: number; dirs?: number; links?: number };
+  return { files: r.files ?? 0, dirs: r.dirs ?? 0, links: r.links ?? 0 };
 }
 
 /**
