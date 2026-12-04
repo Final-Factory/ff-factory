@@ -559,7 +559,7 @@ rm "$(people_file ben/claude-tokens/2)"
 rc=0; out=$(FAKE_REMOVE_FAIL=vault-ben-2 bash "$H/fff-vm" vault-sync 2>&1) || rc=$?; secret=$out; noleak "$b1" "$b2"
 [ "$rc" != 0 ] || fail "a failed remove: the sync exited 0: $out"
 printf '%s' "$out" | matches -F 'could not remove vault-ben-2 from the VM' || fail "a failed remove: not said: $out"
-[ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced" || fail "a failed remove: the entry or its vault-synced line is gone: $(cat "$T/etc/secrets/vault-synced")"
+if ! { [ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced"; }; then fail "a failed remove: the entry or its vault-synced line is gone: $(cat "$T/etc/secrets/vault-synced")"; fi
 out=$(standalone); secret=$out; noleak "$b1" "$b2"
 [ ! -e "$(people_file ben/claude-tokens/2)" ] && [ "$(names)" = vault-ben-1 ] || fail "after a failed remove: the next sync copied it back or left it: $(names): $out"
 ok "a remove the VM refuses is said (exit 1), the entry kept, and the next sync removes it instead of copying it back"
@@ -575,7 +575,7 @@ vm_add vault-ben-9 claude ben "$b9" "" owner wizards
 out=$(FAKE_REMOVE_FAIL=vault-ben-2 standalone); secret=$out; noleak "$b1" "$b2" "$b9"
 printf '%s' "$out" | matches -F 'could not remove vault-ben-2 from the VM' || fail "a failed remove after a skipped entry: not said: $out"
 printf '%s' "$out" | matches -F 'kept: vault-ben-2 vault-ben-9' || fail "a failed remove after a skipped entry: not named among the kept: $out"
-[ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced" || fail "a failed remove after a skipped entry: the entry or its vault-synced line is gone"
+if ! { [ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced"; }; then fail "a failed remove after a skipped entry: the entry or its vault-synced line is gone"; fi
 out=$(standalone); secret=$out; noleak "$b1" "$b2" "$b9"
 [ "$(names)" = "vault-ben-1 vault-ben-9" ] || fail "after a failed remove and a skipped entry: the next sync left $(names): $out"
 ok "after a copy that skipped an entry, a refused remove is said and kept, and the next sync removes it"
