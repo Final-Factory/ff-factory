@@ -229,7 +229,12 @@ export function runDaemonSccache(fence: PlayerFence, exe: string, args: string[]
  * daemonSccacheReady says so, else undefined with one log line for each stretch it is not (an install whose next update has
  * not placed it yet, or a new pin). No appDir: never.
  */
-export function daemonOwnSccache(appDir: string | undefined, log: (line: string) => void, ready: (dir: string) => boolean = (dir) => daemonSccacheReady(dir)): () => string | undefined {
+export function daemonOwnSccache(
+  appDir: string | undefined,
+  log: (line: string) => void,
+  ready: (dir: string) => boolean = (dir) => daemonSccacheReady(dir),
+  line: (exe: string) => string = (exe) => `compile cache breaker: off until an update places the daemon's own sccache at ${exe} (worker.ts tools); it never runs the one under the worker root's tools (w8105)`,
+): () => string | undefined {
   let said = false;
   return () => {
     if (appDir && ready(appDir)) {
@@ -238,7 +243,7 @@ export function daemonOwnSccache(appDir: string | undefined, log: (line: string)
     }
     if (!said) {
       said = true;
-      log(`compile cache breaker: off until an update places the daemon's own sccache at ${appDir ? daemonSccacheLayout(appDir).exe : '<appDir>/tools'} (worker.ts tools); it never runs the one under the worker root's tools (w8105)`);
+      log(line(appDir ? daemonSccacheLayout(appDir).exe : '<appDir>/tools'));
     }
     return undefined;
   };

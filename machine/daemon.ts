@@ -145,7 +145,7 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, runnerPairs, slotPortsText, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, realBreakerDeps } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -852,6 +852,8 @@ export const MCP_REFRESH_HUNG_MS = 60_000;
 const HOST_COMMANDS_EXIT_CAP_MS = 30_000;
 /** w5615: how often the clone keeper looks for a sandbox whose caches to make, merge back or refresh. */
 const SLOT_CACHES_EVERY_MS = 10 * 60_000;
+/** w8088: how long one remove in a slot cache folder may run (a copy's limit is the same, machine/daemon.ts workerCopy). */
+const SLOT_REMOVE_TIMEOUT_MS = 30 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
 const LIGHT_CLONE_WAIT_MS = 45_000;
 /** How often the status reads the ffu slots again (w5912): a git status and a few stats per held slot, in a child process. */
@@ -1746,12 +1748,14 @@ export class Daemon {
       return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
     };
     if (real && cfg.root) {
+      // w8117: a runner is given the daemon's own checked sccache, never <root>/tools' (which a fenced worker can write)
+      const runnerSccache = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: the CI runners get no compile cache until an update places the daemon's own sccache at ${exe} (worker.ts tools); a runner is never given the one under the worker root's tools (w8117)`);
       this.runnerCache = new RunnerCacheFiles({
         platform: process.platform,
         root: cfg.root,
         serves: (root) => isFfuRunner(readRegistration(root)),
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
-        env: (root) => withRunnerPort(compileEnv(), root, compilePorts, process.platform),
+        env: (root) => withRunnerPort(runnerPairs(compileEnv(), runnerSccache), root, compilePorts, process.platform),
         log,
       });
     }
@@ -5524,8 +5528,12 @@ export class Daemon {
                   (sb, holds) => this.liveIn(sb.id) === 0 && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
                 ),
               copy: this.workerCopy(),
+              // w8088: within a time limit, as the copies are (30 min per rd or rm call; on Windows removeTree may run rd twice,
+              // by the plain path then the \\?\\ one, so up to an hour in all): an rd or rm that never answered would hold its lane for
+              // good (LothDesktop's clones' lane held past an hour, the step not yet known); one cut off leaves its folder,
+              // which pruneGone and make see and try again.
               removeTree: async (dir) => {
-                await removeTree(dir);
+                await removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
               // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said

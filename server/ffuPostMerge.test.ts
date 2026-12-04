@@ -11,8 +11,8 @@ import { Identity } from './identity.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { useFakeVault } from './testVault.ts';
 import type { Config } from './config.ts';
-import { JOB_SKIPPED, ghMasterBatch, type BatchRun, type MasterBatchGh, type PrFacts } from './masterBatch.ts';
-import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict } from './ffuPostMerge.ts';
+import { JOB_SKIPPED, ghMasterBatch, parseJobs, type BatchRun, type MasterBatchGh, type PrFacts, type RunJob } from './masterBatch.ts';
+import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict, RUNS_PER_PAGE } from './ffuPostMerge.ts';
 import type { RunResult } from './proc.ts';
 import type { RevertOpened } from './batchRevert.ts';
 import type { Requester, UserInfo, WorkItem } from '../shared/types.ts';
@@ -71,10 +71,21 @@ class FakeGh implements MasterBatchGh {
   list: BatchRun[] = [];
   logs = new Map<number, string | typeof JOB_SKIPPED | Error | undefined>();
   prs = new Map<number, PrFacts | Error>();
+  /** w8162: runs of a workflow other than ci.yml (culprit.yml); `list` is ci.yml's. */
+  lists = new Map<string, BatchRun[] | Error>();
+  jobsOf = new Map<number, RunJob[] | Error>();
   calls: string[] = [];
   async runs(repo: string, workflow: string) {
     this.calls.push(`runs ${repo} ${workflow}`);
-    return this.list;
+    const l = this.lists.get(workflow);
+    if (l instanceof Error) throw l;
+    return l ?? (workflow === 'ci.yml' ? this.list : []);
+  }
+  async jobs(_repo: string, id: number) {
+    this.calls.push(`jobs ${id}`);
+    const j = this.jobsOf.get(id);
+    if (j instanceof Error) throw j;
+    return j ?? [];
   }
   async jobLog(_repo: string, id: number) {
     this.calls.push(`log ${id}`);
@@ -109,8 +120,8 @@ test('w4930: parsePostMergeVerdict reads the line postmerge_culprit.py prints, t
 });
 
 test('w4930: settings default to ffu ci.yml, on, and refuse a malformed repo or workflow', () => {
-  assert.deepEqual(ffuPostMergeSettings({}), { enabled: true, repo: REPO, workflow: 'ci.yml' });
-  assert.deepEqual(ffuPostMergeSettings({ ffuPostMerge: { enabled: false, repo: 'x y', workflow: 'ci.sh' } }), { enabled: false, repo: REPO, workflow: 'ci.yml' });
+  assert.deepEqual(ffuPostMergeSettings({}), { enabled: true, repo: REPO, workflow: 'ci.yml', culpritWorkflow: 'culprit.yml' });
+  assert.deepEqual(ffuPostMergeSettings({ ffuPostMerge: { enabled: false, repo: 'x y', workflow: 'ci.sh', culpritWorkflow: '../x' } }), { enabled: false, repo: REPO, workflow: 'ci.yml', culpritWorkflow: 'culprit.yml' });
 });
 
 test('w4930: the gh reads ask for main and the culprit job', async () => {
@@ -150,8 +161,9 @@ function setup(t: { after: (fn: () => void) => void }) {
   const known = new Map([BEN, LOTH].map((r) => [r.userId, r]));
   const identity = { systemPayer: () => BEN, requester: (id?: string) => (id ? known.get(id) : undefined) };
   const gh = new FakeGh();
-  const make = (reverts?: FakeReverts) => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, now: () => NOW });
-  return { dir, work, told, people, answer, gh, make };
+  const clock = { t: NOW };
+  const make = (reverts?: FakeReverts) => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, now: () => clock.t });
+  return { dir, work, told, people, answer, gh, make, clock };
 }
 
 const item = (id: string, o: Partial<WorkItem> = {}): WorkItem =>
@@ -381,4 +393,228 @@ test('w7754: a named culprit FF Factory cannot revert goes to the ops people; a 
   await make(reverts).tick();
   assert.equal(people.length, 3);
   assert.deepEqual(told, []);
+});
+
+// ---------------------------------------------------------------- w8162: culprit.yml and the red-main notice
+
+const job = (name: string, conclusion: string | null, o: Partial<RunJob> = {}): RunJob => ({
+  name,
+  status: conclusion ? 'completed' : 'in_progress',
+  conclusion,
+  runnerName: conclusion ? 'ffu-biscuit-2' : '',
+  completedAt: conclusion ? '2026-12-04T04:11:30Z' : null,
+  ...o,
+});
+
+test('w8162: the culprit job of a culprit.yml run is read and routed as one of ci.yml', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.lists.set('culprit.yml', [run(70)]);
+  gh.logs.set(70, logOf(verdict({ verdict: 'no culprit' })));
+  await make().tick();
+  assert.ok(gh.calls.includes(`runs ${REPO} ci.yml`) && gh.calls.includes(`runs ${REPO} culprit.yml`), gh.calls.join(', '));
+  assert.equal(people.length, 1);
+  assert.match(people[0].text, /run 70 .*found no merge to blame/);
+  // A failed read of one workflow does not stop the other's.
+  gh.lists.set('culprit.yml', new Error('HTTP 502'));
+  gh.list = [run(71)];
+  gh.logs.set(71, logOf(verdict({ verdict: 'no culprit' })));
+  await make().tick();
+  assert.match(people[1].text, /run 71 /);
+});
+
+test('w8162: the first red leg of a ci.yml run on main tells the ops people at once, once per run attempt', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.list = [run(80, { status: 'in_progress', conclusion: null }), run(81, { status: 'queued', conclusion: null }), run(82, { status: 'in_progress', conclusion: null })];
+  gh.jobsOf.set(80, [job('check (Linux)', null), job('check-oracle', 'failure'), job('check-release', 'success'), job('crosscompare', 'cancelled', { runnerName: '' })]);
+  gh.jobsOf.set(82, [job('check (Linux)', 'success'), job('test (Windows)', null)]);
+  const w = make();
+  await w.tick();
+  assert.equal(people.length, 1, people.map((p) => p.text).join('\n'));
+  assert.deepEqual(people[0].to, ['lothsahn', 'ben']);
+  assert.match(people[0].text, /^\[ffu main RED\] ffu main is red: run 80 \(aaaaaaaaaa\) failed check-oracle, the first at 04:11Z\./);
+  assert.ok(!gh.calls.includes('jobs 81'), 'a run waiting in the queue has run no leg');
+  // A second red leg, the run's end and a restart tell nobody again; run 82's first red does.
+  gh.jobsOf.set(80, [job('check (Linux)', 'failure'), job('check-oracle', 'failure')]);
+  gh.jobsOf.set(82, [job('check (Linux)', 'success'), job('test (Windows)', 'timed_out')]);
+  await w.tick();
+  gh.list[0] = run(80);
+  await make().tick();
+  assert.equal(people.length, 2);
+  assert.match(people[1].text, /run 82 .*failed test \(Windows\)/);
+  // A leg cancelled after it started on a runner is a hang (w7754): red. A run that ended long ago is not told.
+  gh.list = [run(83, { status: 'in_progress', conclusion: null }), run(84, { updatedAt: new Date(NOW - 2 * 3_600_000).toISOString() })];
+  gh.jobsOf.set(83, [job('check-release', 'cancelled')]);
+  gh.jobsOf.set(84, [job('check-release', 'failure')]);
+  await make().tick();
+  assert.equal(people.length, 3);
+  assert.match(people[2].text, /run 83 .*failed check-release/);
+});
+
+test('w8162 review: the jobs of a ci.yml run are read once per change of the run, and culprit.yml only while a culprit may be due', async (t) => {
+  const { people, gh, make } = setup(t);
+  const jobsReads = () => gh.calls.filter((c) => c.startsWith('jobs ')).length;
+  const culpritReads = () => gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length;
+  const going = (id: number, min: number) => run(id, { status: 'in_progress', conclusion: null, updatedAt: new Date(NOW - min * 60_000).toISOString() });
+  // A green batch going, a green, a skipped, a queued and an old red run; a cancelled one with no leg on a runner.
+  gh.list = [
+    going(100, 10),
+    run(101, { conclusion: 'success' }),
+    run(102, { conclusion: 'skipped' }),
+    run(103, { status: 'queued', conclusion: null }),
+    run(104, { createdAt: new Date(NOW - 20 * 3_600_000).toISOString(), updatedAt: new Date(NOW - 15 * 3_600_000).toISOString() }),
+    run(105, { conclusion: 'cancelled' }),
+  ];
+  gh.jobsOf.set(100, [job('check (Linux)', 'success'), job('test (Windows)', null)]);
+  gh.jobsOf.set(105, [job('check (Linux)', 'cancelled', { runnerName: '' })]);
+  gh.logs.set(101, JOB_SKIPPED);
+  gh.logs.set(105, undefined);
+  const w = make();
+  await w.tick();
+  assert.deepEqual(gh.calls.filter((c) => c.startsWith('jobs ')), ['jobs 100', 'jobs 105'], 'green, skipped, queued and old runs: no jobs read');
+  assert.equal(culpritReads(), 1, 'one culprit.yml read after a start');
+  // Five more looks with nothing changed: no jobs read, and no culprit.yml read while main is green.
+  for (let i = 0; i < 5; i++) await w.tick();
+  assert.equal(jobsReads(), 2);
+  assert.equal(culpritReads(), 1);
+  // The run moved: one read. It moved to a red leg: one read, the notice, and culprit.yml is read from then on.
+  gh.list[0] = going(100, 5);
+  await w.tick();
+  assert.equal(jobsReads(), 3);
+  gh.list[0] = going(100, 1);
+  gh.jobsOf.set(100, [job('check (Linux)', 'failure'), job('test (Windows)', null)]);
+  await w.tick();
+  assert.equal(jobsReads(), 4);
+  assert.equal(people.length, 1);
+  assert.equal(culpritReads(), 2);
+  await w.tick();
+  assert.equal(jobsReads(), 4, 'a noticed run is read no more');
+  assert.equal(culpritReads(), 3, 'culprit.yml is read while a red is under 14 h old');
+  assert.equal(people.length, 1);
+});
+
+test('w8162 review: a jobs read that fails is tried again at the next look; a red ci.yml run alone makes culprit.yml due', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.list = [run(110, { status: 'in_progress', conclusion: null })];
+  gh.jobsOf.set(110, new Error('HTTP 502'));
+  const w = make();
+  await w.tick();
+  assert.equal(people.length, 0);
+  gh.jobsOf.set(110, [job('check-oracle', 'failure')]);
+  await w.tick();
+  assert.equal(gh.calls.filter((c) => c === 'jobs 110').length, 2);
+  assert.equal(people.length, 1);
+});
+
+test('w8176 review: a red ci.yml run keeps culprit.yml due after it leaves the list and across a restart; then a sweep every 30 min', async (t) => {
+  const { people, gh, make, clock } = setup(t);
+  const culpritReads = () => gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length;
+  // 03:47 the batch starts; its first red leg is noticed; the early culprit run is read and routed.
+  gh.list = [run(140, { status: 'in_progress', conclusion: null, createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString() })];
+  gh.jobsOf.set(140, [job('check-oracle', 'failure')]);
+  gh.lists.set('culprit.yml', [run(141, { createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString() })]);
+  gh.logs.set(141, logOf(verdict({ verdict: 'no culprit' })));
+  await make().tick();
+  assert.equal(people.length, 2, people.map((p) => p.text).join('\n'));
+  // 4 h 30 later: run 140 has left ci.yml's list (newer replaced batches only), early run 141 is routed, nothing open.
+  clock.t = NOW + 4.5 * 3_600_000;
+  gh.list = [run(150, { conclusion: 'cancelled', createdAt: new Date(clock.t).toISOString(), updatedAt: new Date(clock.t).toISOString() })];
+  gh.logs.set(150, undefined);
+  gh.calls.length = 0;
+  const w = make();
+  await w.tick();
+  await w.tick();
+  assert.equal(culpritReads(), 2, 'due from the remembered window after a restart, with the red run off the list');
+  // Its late culprit run appears and is routed.
+  gh.lists.set('culprit.yml', [run(141, { createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString() }), run(142, { createdAt: new Date(clock.t).toISOString(), updatedAt: new Date(clock.t).toISOString() })]);
+  gh.logs.set(142, logOf(verdict({ verdict: 'no culprit' })));
+  await w.tick();
+  assert.match(people[people.length - 1].text, /run 142 .*found no merge to blame/);
+  // Past the window (14 h from the start): culprit.yml only every 30 minutes, which still finds a run started by hand.
+  clock.t = NOW + 15 * 3_600_000;
+  const w2 = make();
+  await w2.tick();
+  gh.calls.length = 0;
+  for (let i = 0; i < 5; i++) {
+    clock.t += 3 * 60_000;
+    await w2.tick();
+  }
+  assert.equal(culpritReads(), 0, 'no read for 15 min while nothing is due');
+  gh.lists.set('culprit.yml', [run(160, { createdAt: new Date(clock.t).toISOString(), updatedAt: new Date(clock.t).toISOString() })]);
+  gh.logs.set(160, logOf(verdict({ verdict: 'no culprit' })));
+  for (let i = 0; i < 5; i++) {
+    clock.t += 3 * 60_000;
+    await w2.tick();
+  }
+  assert.equal(culpritReads(), 1, 'one sweep read in the next 15 min');
+  assert.match(people[people.length - 1].text, /run 160 .*found no merge to blame/);
+});
+
+test('w8176 review: a failed ci.yml read alone (culprit.yml last listed empty) makes culprit.yml due', async (t) => {
+  const { gh, make } = setup(t);
+  const w = make();
+  await w.tick();
+  await w.tick();
+  assert.equal(gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length, 1, 'green main: once after the start');
+  gh.lists.set('ci.yml', new Error('HTTP 502'));
+  await w.tick();
+  assert.equal(gh.calls.filter((c) => c === `runs ${REPO} culprit.yml`).length, 2);
+});
+
+test('w8176 review: the runs are listed 100 a read, one call', async () => {
+  assert.equal(RUNS_PER_PAGE, 100);
+});
+
+test('w8162 review: a failed ci.yml read still routes culprit.yml; a throw in the red notice does not stop routing', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.lists.set('ci.yml', new Error('HTTP 502'));
+  gh.lists.set('culprit.yml', [run(120)]);
+  gh.logs.set(120, logOf(verdict({ verdict: 'no culprit' })));
+  await make().tick();
+  assert.equal(people.length, 1);
+  assert.match(people[0].text, /run 120 .*found no merge to blame/);
+  // The notice throws (its people's orchestrators fail): ci.yml's finished runs are still routed.
+  gh.lists.delete('ci.yml');
+  gh.lists.set('culprit.yml', []);
+  gh.list = [run(121, { status: 'in_progress', conclusion: null }), run(122)];
+  gh.jobsOf.set(121, [job('check-oracle', 'failure')]);
+  gh.logs.set(122, logOf(verdict({ verdict: 'no culprit' })));
+  const w = make();
+  const real = people.push.bind(people);
+  let threw = 0;
+  people.push = (...p) => (p[0].text.startsWith('[ffu main RED]') ? (threw++, (() => { throw new Error('orchestrators down'); })()) : real(...p));
+  await w.tick();
+  assert.equal(threw, 1);
+  assert.match(people[people.length - 1].text, /run 122 .*found no merge to blame/);
+});
+
+test('w8162 review: a culprit named by both stages (early and late culprit.yml runs) opens one revert', async (t) => {
+  const { work, told, people, gh, make } = setup(t);
+  work.set('w900', item('w900', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  gh.lists.set('culprit.yml', [run(130), run(131)]);
+  const named = logOf(verdict({ verdict: 'named', revert: null }));
+  gh.logs.set(130, named);
+  gh.logs.set(131, named);
+  // As BatchReverts.open: once per repo and PR, a second ask answers the first's revert as a repeat.
+  const reverts = new FakeReverts();
+  const opened = new Set<number>();
+  reverts.open = async (a) => {
+    reverts.asked.push({ repo: a.repo, pr: a.pr, body: a.body, by: a.by });
+    const repeat = opened.has(a.pr);
+    opened.add(a.pr);
+    return { ok: true, number: 1601, url: '', repeat };
+  };
+  await make(reverts).tick();
+  assert.equal(reverts.asked.length, 2);
+  assert.equal(told.length, 1, told.map((x) => x.mark).join('\n'));
+  assert.deepEqual(people, []);
+});
+
+test('w8162: parseJobs keeps a job with its runner and end, and drops a malformed one', () => {
+  assert.deepEqual(
+    parseJobs({ jobs: [{ name: 'check-oracle', status: 'completed', conclusion: 'failure', runner_name: 'ffu-biscuit', completed_at: '2026-12-04T04:11:30Z' }, { name: 7 }, { name: 'test (Windows)', status: 'queued', conclusion: null, runner_name: null, completed_at: null }] }),
+    [
+      { name: 'check-oracle', status: 'completed', conclusion: 'failure', runnerName: 'ffu-biscuit', completedAt: '2026-12-04T04:11:30.000Z' },
+      { name: 'test (Windows)', status: 'queued', conclusion: null, runnerName: '', completedAt: null },
+    ],
+  );
 });

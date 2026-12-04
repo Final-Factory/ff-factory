@@ -232,6 +232,34 @@ export interface PrFacts {
   author: string;
 }
 
+/** One job of a run, from `GET /repos/{repo}/actions/runs/{id}/jobs` (w8162). */
+export interface RunJob {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  /** The runner it ran on; empty for a job that never started (cancelled before a runner took it). */
+  runnerName: string;
+  completedAt: string | null;
+}
+
+/** The jobs of a run, each checked; a bad entry is dropped. */
+export function parseJobs(body: unknown): RunJob[] {
+  const out: RunJob[] = [];
+  for (const raw of Array.isArray(obj(body)?.jobs) ? (obj(body)!.jobs as unknown[]).slice(0, 100) : []) {
+    const j = obj(raw);
+    if (!j || typeof j.name !== 'string' || typeof j.status !== 'string') continue;
+    const done = typeof j.completed_at === 'string' && Number.isFinite(Date.parse(j.completed_at)) ? new Date(Date.parse(j.completed_at)).toISOString() : null;
+    out.push({
+      name: j.name,
+      status: j.status,
+      conclusion: typeof j.conclusion === 'string' ? j.conclusion : null,
+      runnerName: typeof j.runner_name === 'string' ? j.runner_name : '',
+      completedAt: done,
+    });
+  }
+  return out;
+}
+
 /** The three reads the watch needs; injected in tests. */
 export interface MasterBatchGh {
   /** The newest runs of the workflow on `branch` (default the reader's own, master), newest first. */
@@ -239,6 +267,8 @@ export interface MasterBatchGh {
   /** The log of the run's `Master batch (full editmode)` job; undefined when the run has no such job, JOB_SKIPPED when it was skipped. */
   jobLog(repo: string, runId: number): Promise<string | typeof JOB_SKIPPED | undefined>;
   pr(repo: string, number: number): Promise<PrFacts | undefined>;
+  /** Every job of the run, finished or not (w8162: ffu's red-main notice on the first red leg). */
+  jobs?(repo: string, runId: number): Promise<RunJob[]>;
 }
 
 /** The workflow's runs from `GET /repos/{repo}/actions/workflows/{workflow}/runs`, each checked; a bad entry is dropped. */
@@ -306,6 +336,7 @@ export function ghMasterBatch(runnerFor: (what: string) => Runner, o: { branch?:
       if (!p) return undefined;
       return { body: typeof p.body === 'string' ? p.body : '', title: typeof p.title === 'string' ? cleanLine(p.title, 200) : '', url: typeof p.url === 'string' ? p.url : '', author: cleanLine(String(obj(p.author)?.login ?? ''), 60) };
     },
+    jobs: async (repo, runId) => parseJobs(JSON.parse(await call(`the jobs of run ${runId} of ${repo}`, [`repos/${repo}/actions/runs/${runId}/jobs?per_page=100`]))),
   };
 }
 
