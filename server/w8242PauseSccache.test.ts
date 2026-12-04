@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { PauseSccache, sccacheProcs, samePathOn, type PauseSccacheDeps, type SccacheServer } from '../machine/pauseSccache.ts';
 import { PAUSE_DAEMON_KILL_MS, PAUSE_RESWEEP_MS, PauseStop, type PauseStopDeps } from '../machine/pauseStop.ts';
 import type { SlotServerAddr } from '../machine/compileCache.ts';
+import { portRegistry, runnerPortKey } from '../machine/compileCachePorts.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // w8242 (lothsahn, 2026-12-04): "Can we shutdown sscache when the daemon is paused and resume it when the daemon is restarted?"
 // A paused machine's daemon stops every sccache server of the compile cache, a CI runner's only once its job is over, and
@@ -10,7 +14,7 @@ import type { SlotServerAddr } from '../machine/compileCache.ts';
 
 const key = (at: SlotServerAddr) => ('port' in at ? `port:${at.port}` : `uds:${at.uds}`);
 
-function fake(o: { servers: SccacheServer[]; up: string[]; jobs?: string[]; procs?: { pid: number; cmd: string }[]; stopFails?: boolean; stuck?: string[] }) {
+function fake(o: { servers: SccacheServer[]; up: string[]; jobs?: string[]; procs?: { pid: number; cmd: string }[]; stopFails?: boolean; stuck?: string[]; onStop?: (at: string, jobs: string[]) => void }) {
   const st = { up: new Set(o.up), jobs: [...(o.jobs ?? [])], stops: [] as string[], kills: [] as number[], procs: [...(o.procs ?? [])] };
   const d: PauseSccacheDeps = {
     servers: async () => o.servers,
@@ -19,6 +23,7 @@ function fake(o: { servers: SccacheServer[]; up: string[]; jobs?: string[]; proc
     stop: async (at) => {
       if (o.stopFails) return false;
       st.stops.push(key(at));
+      o.onStop?.(key(at), st.jobs);
       if (!o.stuck?.includes(key(at))) st.up.delete(key(at));
       return true;
     },
@@ -147,4 +152,41 @@ test('w8242: PauseStop stops the sccache servers at its deadline after the worke
   assert.equal(st.resumed, 1);
   await advance(PAUSE_RESWEEP_MS * 4);
   assert.equal(st.sccache, 2, 'nothing once it runs again');
+});
+
+test('w8242 review w8250: a CI job that starts while servers are being stopped keeps its runner server and stops the stray kill', async () => {
+  const procs = [{ pid: 88, cmd: 'D:\\work\\ffw\\daemon\\tools\\sccache-0.20.1\\sccache.exe' }];
+  // the job on ffu-2 starts during slot1's stop: run2 is asked again before its stop, and the kill again after the stops
+  const { st, ps } = fake({ servers: [slot1, run2], up: ['port:4401', 'port:4502'], procs, onStop: (at, jobs) => void (at === 'port:4401' && jobs.push('V:\\ffw\\ffu-runners\\ffu-2')) });
+  const done = await ps.stopAll();
+  assert.deepEqual(st.stops, ['port:4401']);
+  assert.ok(done.some((l) => /runner ffu-2.*left to its running CI job/.test(l)), done.join('\n'));
+  assert.deepEqual(st.kills, [], 'no process ended while a job runs');
+});
+
+test('w8242 review w8250: a stop that cannot run is said once per pause, not at every resweep', async () => {
+  const { ps } = fake({ servers: [slot1], up: ['port:4401'], stopFails: true });
+  assert.equal((await ps.stopAll()).length, 1);
+  assert.deepEqual(await ps.stopAll(), []);
+  ps.reset();
+  assert.equal((await ps.stopAll()).length, 1, 'said again at the next pause');
+});
+
+test("w8242 review w8250: the registry's peek reads a port and never writes one", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8242-'));
+  try {
+    const file = path.join(dir, 'ports.json');
+    const r = portRegistry(file);
+    const k1 = runnerPortKey('V:\\ffw\\ffu-runners\\ffu-1');
+    assert.equal(r.peek?.(k1), undefined);
+    assert.equal(fs.existsSync(file), false, 'no registry made by a peek');
+    const given = r.port(k1);
+    assert.notEqual(given, undefined);
+    const before = fs.readFileSync(file, 'utf8');
+    assert.equal(portRegistry(file).peek?.(k1), given);
+    assert.equal(portRegistry(file).peek?.(runnerPortKey('V:\\ffw\\ffu-runners\\ffu-2')), undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), before, 'the file unchanged');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

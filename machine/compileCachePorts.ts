@@ -85,6 +85,11 @@ const LOCK_FUTURE_MS = 5_000;
 export interface PortRegistry {
   /** The port of `key`: the one it has, else a new one written down; undefined when none can be given. */
   port(key: string): number | undefined;
+  /**
+   * The port `key` has, never writing one (w8242: a pause asks for every slot's and runner's address, and a key never given a
+   * port has had no server to stop). Undefined when it has none or the file cannot be read and this process knows none.
+   */
+  peek?(key: string): number | undefined;
 }
 
 /**
@@ -425,6 +430,14 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
           return port;
         });
         return made !== undefined ? remember(key, made) : known.get(key);
+      } catch {
+        return known.get(key);
+      }
+    },
+    peek(key) {
+      try {
+        const had = readPorts(file).ports.get(key);
+        return had !== undefined ? remember(key, had) : known.get(key);
       } catch {
         return known.get(key);
       }

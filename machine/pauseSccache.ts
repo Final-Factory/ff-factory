@@ -15,9 +15,11 @@
  *
  * What PauseStop runs here, at its deadline (90 s, after every worker's process tree is ended) and at every resweep (15 s):
  * - every slot server and every runner server the daemon knows the address of is asked to stop (`sccache --stop-server`, the
- *   daemon's own program, fenced as the breaker runs it), except a runner's while a CI job runs on that runner: its compiles
- *   are never cut. That job's own stop step ends it; a resweep after the job ends stops one it left;
- * - then, only while no CI job runs on the machine at all, any process still running one of the two sccache programs FF
+ *   daemon's own program, fenced as the breaker runs it), except a runner's while a CI job runs on that runner (asked again
+ *   just before each stop): its compiles are never cut. That job's own stop step ends it; a resweep after the job ends stops
+ *   one it left. Only addresses the port registry already holds are tried (peek): a pause never gives a slot or a runner a
+ *   port, with the cache on or off (review w8250);
+ * - then, only while no CI job runs on the machine at all (asked after the stops and again before each kill), any process still running one of the two sccache programs FF
  *   Factory places (the daemon's own copy and the worker root's tools/ copy) is ended: a server on an address the daemon does
  *   not know (a runner on rust-cache's fallback port, a slot whose holder stamp moved). A person's own sccache, from any other
  *   path, is never touched.
@@ -52,8 +54,11 @@ export interface PauseSccacheDeps {
 
 export class PauseSccache {
   private readonly d: PauseSccacheDeps;
-  /** Runner servers already said to be left to their job, so a resweep every 15 s does not say it again. */
-  private leftSaid = new Set<string>();
+  /**
+   * Lines that would say the same each resweep (a runner left to its job, a stop that cannot run or does not take, a process
+   * that will not end): said once per pause, so a long pause's log and events stay quiet (review w8250).
+   */
+  private said = new Set<string>();
 
   constructor(d: PauseSccacheDeps) {
     this.d = d;
@@ -61,39 +66,46 @@ export class PauseSccache {
 
   /** The pause ended: what was said once is said again at the next pause. */
   reset(): void {
-    this.leftSaid.clear();
+    this.said.clear();
   }
 
   /** Stop what runs (see the file's comment): what was done, in words. Never throws. */
   async stopAll(): Promise<string[]> {
     const done: string[] = [];
+    const once = (line: string) => {
+      if (this.said.has(line)) return;
+      this.said.add(line);
+      done.push(line);
+    };
+    // asked again just before each act (review w8250): a stop or a kill can take seconds each, and a CI job may start meanwhile
+    const busy = async (root: string) => (await this.d.jobs()).some((r) => this.d.sameRoot(r, root));
     try {
-      const jobs = await this.d.jobs();
       for (const s of await this.d.servers()) {
         if (!(await this.d.listening(s.at))) continue;
-        if (s.runnerRoot && jobs.some((r) => this.d.sameRoot(r, s.runnerRoot!))) {
-          if (!this.leftSaid.has(s.what)) {
-            this.leftSaid.add(s.what);
-            done.push(`sccache of ${s.what} (${addrText(s.at)}) left to its running CI job, whose own stop step ends it (stopped here once the job is over)`);
-          }
+        if (s.runnerRoot && (await busy(s.runnerRoot))) {
+          once(`sccache of ${s.what} (${addrText(s.at)}) left to its running CI job, whose own stop step ends it (stopped here once the job is over)`);
           continue;
         }
         if (!(await this.d.stop(s.at))) {
-          done.push(`sccache of ${s.what} (${addrText(s.at)}): could not ask it to stop`);
+          once(`sccache of ${s.what} (${addrText(s.at)}): could not ask it to stop`);
           continue;
         }
         // the stop answers before the listener is gone
         for (let n = 0; n < 20 && (await this.d.listening(s.at)); n++) await this.d.wait(100);
-        done.push((await this.d.listening(s.at)) ? `sccache of ${s.what} (${addrText(s.at)}) still listens after its stop` : `sccache of ${s.what} (${addrText(s.at)}) stopped`);
+        if (await this.d.listening(s.at)) once(`sccache of ${s.what} (${addrText(s.at)}) still listens after its stop`);
+        else done.push(`sccache of ${s.what} (${addrText(s.at)}) stopped`);
       }
-      // Stragglers on addresses the daemon does not know: only while no CI job runs here, so no job's server is cut.
-      if (!jobs.length) {
+      // Stragglers on addresses the daemon does not know: only while no CI job runs here, asked now, after the stops above, and
+      // again before each kill, so no job's server is cut (a runner's server runs the daemon's own copy, w8117).
+      if (!(await this.d.jobs()).length) {
         for (const p of await this.d.procs()) {
-          done.push((await this.d.kill(p.pid)) ? `sccache process ${p.pid} ended (${p.cmd.slice(0, 120)})` : `sccache process ${p.pid}: could not end it`);
+          if ((await this.d.jobs()).length) break;
+          if (await this.d.kill(p.pid)) done.push(`sccache process ${p.pid} ended (${p.cmd.slice(0, 120)})`);
+          else once(`sccache process ${p.pid}: could not end it`);
         }
       }
     } catch (e) {
-      done.push(`sccache: ${(e as Error).message}`);
+      once(`sccache: ${(e as Error).message}`);
     }
     return done;
   }

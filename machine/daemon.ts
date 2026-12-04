@@ -1662,11 +1662,13 @@ export class Daemon {
       // w8105: FF_SCCACHE (the tools/ copy) only says the cache is on; the program run is the daemon's own, fenced
       const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line));
       let breakerFence: PlayerFence | undefined;
-      const slotServers = () =>
+      // w8242: `portOf` is the registry's port() for the breaker (which asks only with the cache on) and its peek() for a pause,
+      // which runs whether or not the cache is on and must never give a slot a port as a side effect
+      const slotServers = (portOf: (key: string) => number | undefined = (k) => compilePorts.port(k)) =>
         Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
           // w8066: the port on Windows; elsewhere the socket of the holder the slot's stamp names (the daemon is not fenced: it reaches any)
           const tmp = path.join(slotDir(root, id), 'sccache-tmp');
-          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: compilePorts.port(slotPortKey(root, id)) } : { tmp, sock: slotSocketRoot(root), holder: stampedHolder(tmp) }) });
+          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: portOf(slotPortKey(root, id)) } : { tmp, sock: slotSocketRoot(root), holder: stampedHolder(tmp) }) });
           return at === undefined ? [] : [{ id, at, checkout: slotCheckout(root, id), tmp }];
         });
       this.compileBreaker = new CacheBreaker(realBreakerDeps({
@@ -1675,7 +1677,7 @@ export class Daemon {
         fence: () => (breakerFence ??= playerFenceFor()),
         dir: () => env('FF_COMPILE_CACHE_DIR'),
         url: () => env('FF_COMPILE_CACHE_URL'),
-        slots: slotServers,
+        slots: () => slotServers(),
         log,
       }));
       // w8242: the same program, fence and slot addresses stop every server while the machine is paused. Its program is the
@@ -1683,12 +1685,15 @@ export class Daemon {
       const pauseOwn = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: a pause stops sccache servers by process only until an update places the daemon's own sccache at ${exe} (w8242)`);
       this.pauseSccache = new PauseSccache({
         servers: async () => {
-          const out: SccacheServer[] = slotServers().map((s) => ({ what: s.id, at: s.at }));
+          // only ports already written down: a key with none never had a server (review w8250: port() would write one)
+          const peek = (k: string) => compilePorts.peek?.(k);
+          const out: SccacheServer[] = slotServers(peek).map((s) => ({ what: s.id, at: s.at }));
           try {
             for (const r of await placeRunners()) {
-              // the runners RunnerCacheFiles gives a port to (an ffu runner of this install's); port() would hand any other a new one
+              // an ffu runner of this install's, the only kind RunnerCacheFiles gives a port to; read only (peek), since a pause runs
+              // with the cache off too, or where runnerCacheSafe() gives no runner a port (review w8250)
               if (!owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env') || !isFfuRunner(readRegistration(r.root))) continue;
-              const port = compilePorts.port(runnerPortKey(r.root));
+              const port = peek(runnerPortKey(r.root));
               if (port !== undefined) out.push({ what: `runner ${r.name}`, at: { port }, runnerRoot: r.root });
             }
           } catch (e) {
