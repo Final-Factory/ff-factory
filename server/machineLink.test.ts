@@ -780,7 +780,7 @@ test('w5987: a chunk read between late checks starts their count again, so more 
   const part = path.join(dir, `${b.sha256.slice(0, 16)}.bundle.part`);
   // The order is set by the bytes downloadBundle has counted, not by timers (w6057) or the part's size on disk (w6967:
   // the write lands on disk before its completion is handled and counted, so a check due in the block reported the count
-  // before): 1000 bytes, then 4 times over the loop blocks 1.2 s outside a timer, so the 500 ms check comes late with
+  // before): 1000 bytes, then 4 times over the loop blocks 2 s outside a timer, so the 1.5 s check comes late with
   // nothing new read, and the next 1000 bytes come only after it (a timer due after the check's). Each wait for a chunk
   // counted follows its read, which re-armed the check.
   let ctl!: ReadableStreamDefaultController<Uint8Array>;
@@ -802,7 +802,7 @@ test('w5987: a chunk read between late checks starts their count again, so more 
     for (let i = 1; i < 5; i++) {
       await onCounted(i * 1000);
       await new Promise<void>((r) => setImmediate(() => {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
         setTimeout(() => (aborted || ctl.enqueue(body.subarray(i * 1000, (i + 1) * 1000)), r()), 1);
       }));
     }
@@ -810,8 +810,9 @@ test('w5987: a chunk read between late checks starts their count again, so more 
     if (!aborted) ctl.close();
   })();
   const lines: string[] = [];
-  // lateRow 2: without the count starting again on each chunk, the second late check would end it as a stall.
-  const file = await downloadBundle('http://portal.invalid', 'tok', b, dir, doFetch, { stallMs: 500, lateMs: 100, lateRow: 2, attempts: 1, log: (l) => lines.push(l), counted: (n) => ((counted = n), wake()) }).finally(() => drive);
+  // stallMs 1.5 s, not 0.5 s: a busy Linux runner once took over 0.5 s between a chunk counted and the next step, so a
+  // check came on time with nothing read and ended it (CI run 47349074815, w8101). lateRow 2: without the count starting again on each chunk, the second late check would end it as a stall.
+  const file = await downloadBundle('http://portal.invalid', 'tok', b, dir, doFetch, { stallMs: 1500, lateMs: 100, lateRow: 2, attempts: 1, log: (l) => lines.push(l), counted: (n) => ((counted = n), wake()) }).finally(() => drive);
   assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'), b.sha256);
   const late = lines.filter((l) => /stall check came \d+ s late .*not a stall/.test(l));
   assert.equal(late.length, 4, lines.join('\n'));
