@@ -545,7 +545,11 @@ w1832), the daemon:
   2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if the…"); a process
   the cap resumed is not paused again in that turn. It logs "bench quiet: <ticket>: paused N build tool process(es)"
   and "resumed N process(es) (the turn ended | paused 15 min, the cap)". What it paused is in
-  `<root>/daemon/bench.queue/quiet.json`, so a daemon restarted mid-turn resumes it. It never picks the holder's session
+  `<root>/daemon/bench.queue/quiet.json`, so a daemon restarted mid-turn resumes it. Nothing stays paused for good
+  (w8095's review): each process is checked to be the one listed right before it is signalled (`machine/quietSignal.ts`:
+  its image and start time, through the same handle on Windows), all in one call; an entry is written before its
+  suspend, kept when the suspend gave no answer, and dropped only once resumed or once no process with its identity
+  runs; quiet.json is read and resumed in "warn" and "off" too; and a daemon that stops resumes everything. It never picks the holder's session
   or anything below its process, a person's own work (no FF session, or FF_FOR_PERSON), CI jobs (they have the ci-park
   hook), the timed run, Unity MCP, `ffu-mcp` or `ffu-slot`, nor claude, node, the daemon, Unity, shells, python or git.
   daemon.json `benchQuiet` "warn" only logs what it would pause (stage 1, #1862), "off" turns it off. Why: during

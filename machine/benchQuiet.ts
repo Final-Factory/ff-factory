@@ -23,12 +23,19 @@
 // listeners) and resumes them when the turn ends, or once one has been paused PAUSE_CAP_MS even while the turn goes on; a
 // process resumed by the cap is not paused again in that turn. What it paused is kept in
 // <root>/daemon/bench.queue/quiet.json, so a daemon restarted mid-turn still resumes it.
+//
+// w8095's review found ways a process could stay suspended for good; so: each process is checked to be the one listed right
+// before it is signalled (quietSignal.ts: image and start time, through one handle on Windows); an entry is written before
+// its suspend and kept when the suspend did not answer; it leaves the list only once resumed or once no process with its
+// identity runs; quiet.json is read and resumed in every mode ("warn" and "off" too); and the daemon resumes everything when
+// it stops (release).
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { descendsFrom } from './benchTurn.ts';
 import { runnerCensus } from './benchRunners.ts';
 import type { ProcEnv } from './leftovers.ts';
+import type { QuietResult, QuietSignal } from './quietSignal.ts';
 import type { Proc } from './unity.ts';
 
 export type BenchQuietMode = 'off' | 'warn' | 'enforce';
@@ -37,7 +44,8 @@ export type BenchQuietMode = 'off' | 'warn' | 'enforce';
 export const PAUSE_CAP_MS = 15 * 60_000;
 
 /** The build tools an exclusive turn holds back, by image name (no extension, lower case). */
-export const BUILD_TOOL_RE = /^(cargo|cargo-clippy|cargo-fmt|rustc|clippy-driver|rustdoc|rustfmt|link|lld|ld|ld\.lld|ld64\.lld|rust-lld|lld-link|cc|cargo-nextest|build-script-[\w-]+|ffu[\w-]*)$/;
+export const BUILD_TOOL_RE =
+  /^(cargo|cargo-clippy|cargo-fmt|rustc|clippy-driver|rustdoc|rustfmt|link|lld|ld|ld\.lld|ld64\.lld|rust-lld|lld-link|cc|cargo-nextest|build-script-[\w-]+|ffu[\w-]*)$/;
 /** ffu* binaries that are an agent's own tooling, not a build or a run. */
 export const NEVER_IMAGES = new Set(['ffu-mcp', 'ffu-slot']);
 
@@ -82,7 +90,10 @@ function fileExists(p: string): boolean {
 /** The program a process runs, lower case and without .exe: Windows' image name, else the last part of programOf. */
 export function imageOf(p: Pick<Proc, 'cmd' | 'name'>, exists?: (p: string) => boolean): string {
   const first = p.name || programOf(p.cmd, exists);
-  return path.basename(first.replace(/\\/g, '/')).toLowerCase().replace(/\.exe$/, '');
+  return path
+    .basename(first.replace(/\\/g, '/'))
+    .toLowerCase()
+    .replace(/\.exe$/, '');
 }
 
 /**
@@ -93,7 +104,10 @@ export const TARGET_DEPS_RE = /(^|[\\/])target[\\/](?:[^\\/]+[\\/])*deps[\\/][^\
 
 export const isBuildTool = (p: Pick<Proc, 'cmd' | 'name'>, exists?: (p: string) => boolean) => {
   const prog = programOf(p.cmd, exists);
-  const img = path.basename((p.name || prog).replace(/\\/g, '/')).toLowerCase().replace(/\.exe$/, '');
+  const img = path
+    .basename((p.name || prog).replace(/\\/g, '/'))
+    .toLowerCase()
+    .replace(/\.exe$/, '');
   if (NEVER_IMAGES.has(img)) return false;
   return BUILD_TOOL_RE.test(img) || TARGET_DEPS_RE.test(prog);
 };
@@ -110,7 +124,6 @@ export interface QuietPick {
   session: string;
 }
 
-/** The build-tool processes `tick` would hold under holder `h`: other agent sessions' only (see the file's head). */
 /**
  * The build tools whose environment is worth reading: neither below the holder's process nor below a CI job (w7749 F1: a
  * turn whose only build tools are the holder's own reads no environment).
@@ -131,19 +144,30 @@ export function quietPicks(procs: Proc[], envs: Map<number, ProcEnv>, h: QuietHo
   return out.sort((a, b) => a.pid - b.pid);
 }
 
-/** One process the turn paused: pid and command line (a reused pid with another command line is not it), and when. */
+/**
+ * One process the turn paused, or set out to: an entry is written before its suspend (w8095 finding 3), and one whose suspend
+ * did not answer is kept as if it took (finding 4). It leaves the list only once resumed, or once quietSignal says no
+ * process with its identity runs (finding 1: never because the listing shows its pid running something else).
+ */
 export interface QuietPaused {
   pid: number;
   cmd: string;
   image: string;
   session: string;
+  /** when its pause began: the cap counts from it */
   at: number;
+  /** the listing that picked it was taken before this (ms): a process at its pid that started later is another one */
+  before: number;
+  /** its own start as the system gives it, once a suspend answered (quietSignal) */
+  id?: string;
 }
 
-/** <root>/daemon/bench.queue/quiet.json: what the turn paused, so a restarted daemon resumes it. */
+/** <root>/daemon/bench.queue/quiet.json: what the turn paused, so a restarted daemon resumes it in any mode. */
 export interface QuietState {
   ticket: string;
   paused: QuietPaused[];
+  /** "pid cmd": when this ticket first paused it, so the cap holds across a daemon restart that resumed it */
+  first?: Record<string, number>;
 }
 
 export const quietFile = (root: string) => path.join(root, 'daemon', 'bench.queue', 'quiet.json');
@@ -174,32 +198,34 @@ export interface BenchQuietDeps {
   /** The granted exclusive timing ticket here, if any (daemon.timedHolderHere: a person's play hold is no timing). */
   holder(): QuietHolder | undefined;
   procs(): Promise<Proc[]>;
+  /** An uncached listing, taken right before a suspend: a pid whose command line changed since procs() is not paused. */
+  freshProcs?(): Promise<Proc[]>;
   /** FF_SESSION_ID and the other FF variables of these pids, with the CI flag (leftovers.ts readEnvs). */
   envOf(pids: number[]): Promise<Map<number, ProcEnv>>;
   log(line: string): void;
-  /** enforce: suspend (resume false) or resume a process; answers why it could not, nothing when done. */
-  suspend?(pid: number, resume: boolean): string | void | Promise<string | void>;
-  /** enforce: quiet.json, read once at the start and written on every change. */
+  /** Suspend (resume false) or resume these processes, each checked to be the one meant (quietSignal.ts); any mode resumes. */
+  signal?: QuietSignal;
+  /** quiet.json, read once at the start in every mode and written on every change. */
   read?(): QuietState | undefined;
   write?(s: QuietState): void;
   now?(): number;
 }
 
 const keyOf = (p: { pid: number; cmd: string }) => `${p.pid} ${p.cmd}`;
-const listOf = (ps: { pid: number; image: string; session: string }[]) =>
-  ps.map((p) => `${p.image} ${p.pid} (session ${p.session.slice(0, 8)})`).join(', ');
+const listOf = (ps: { pid: number; image: string; session: string }[]) => ps.map((p) => `${p.image} ${p.pid} (session ${p.session.slice(0, 8)})`).join(', ');
 
 export class BenchQuiet {
   private said = '';
-  private busy = false;
+  private busy: Promise<void> | undefined;
+  private stopped = false;
   /** w7749 F1: environments read this ticket, by pid and command line (a process's environment does not change). */
   private envs = new Map<string, ProcEnv | null>();
   private envTicket = '';
-  /** enforce: what this turn paused (by key) and the ticket it paused them for. */
+  /** What this turn paused (by key) and the ticket it paused them for. */
   private paused = new Map<string, QuietPaused>();
   private pausedTicket = '';
-  /** enforce: processes the cap resumed this ticket; never paused again in it. */
-  private capped = new Set<string>();
+  /** When this ticket first paused each process (by key): one paused PAUSE_CAP_MS since is never paused again in it. */
+  private first = new Map<string, number>();
   private loaded = false;
   private readonly d: BenchQuietDeps;
   constructor(d: BenchQuietDeps) {
@@ -216,62 +242,121 @@ export class BenchQuiet {
   }
 
   private save() {
-    this.d.write?.({ ticket: this.pausedTicket, paused: [...this.paused.values()] });
+    this.d.write?.({
+      ticket: this.pausedTicket,
+      paused: [...this.paused.values()],
+      first: Object.fromEntries(this.first),
+    });
   }
 
-  /** Resume these paused processes that still run (procs: the live listing; a gone or reused pid is only forgotten). */
-  private async resume(keys: string[], procs: Proc[] | undefined, why: string): Promise<void> {
-    const live = procs ? new Set(procs.map(keyOf)) : undefined;
-    const done: QuietPaused[] = [];
-    for (const k of keys) {
-      const p = this.paused.get(k);
-      if (!p) continue;
-      if (!live || live.has(k)) {
-        const err = await this.d.suspend?.(p.pid, true);
-        if (err) {
-          this.d.log(`bench quiet: ${this.pausedTicket}: could not resume ${p.image} ${p.pid}: ${err}`);
-          continue;
-        }
-        done.push(p);
-      }
-      this.paused.delete(k);
+  /** w8095 finding 2: quiet.json is read in every mode, so a switch to "warn" or "off" still resumes what it lists. */
+  private load() {
+    if (this.loaded) return;
+    this.loaded = true;
+    const st = this.d.read?.();
+    if (!st) return;
+    this.pausedTicket = st.ticket;
+    for (const p of st.paused ?? []) this.paused.set(keyOf(p), { ...p, before: p.before ?? p.at });
+    for (const [k, v] of Object.entries(st.first ?? {})) this.first.set(k, v);
+    if (this.paused.size) this.d.log(`bench quiet: ${st.ticket}: ${this.paused.size} process(es) paused before the daemon started`);
+  }
+
+  /** quietSignal for these entries; a call that threw answers "failed" for each (it may have signalled some). */
+  private async signal(list: QuietPaused[], resume: boolean): Promise<Map<number, QuietResult>> {
+    let res: QuietResult[];
+    try {
+      if (!this.d.signal) throw new Error('no way to signal a process here');
+      res = await this.d.signal(
+        list.map((p) => ({
+          pid: p.pid,
+          image: p.image,
+          before: p.before,
+          ...(p.id ? { id: p.id } : {}),
+        })),
+        resume,
+      );
+    } catch (e) {
+      res = list.map((p) => ({
+        pid: p.pid,
+        status: 'failed' as const,
+        err: (e as Error).message,
+      }));
     }
+    return new Map(res.map((r) => [r.pid, r]));
+  }
+
+  /** Resume these entries; one that failed stays listed and is tried again on the next tick. */
+  private async resume(keys: string[], why: string): Promise<void> {
+    const list = keys.map((k) => this.paused.get(k)).filter((p): p is QuietPaused => !!p);
+    if (!list.length) return;
+    const res = await this.signal(list, true);
+    const done: QuietPaused[] = [];
+    const gone: QuietPaused[] = [];
+    for (const p of list) {
+      const r = res.get(p.pid);
+      if (r?.status === 'done' || r?.status === 'gone') {
+        (r.status === 'done' ? done : gone).push(p);
+        this.paused.delete(keyOf(p));
+      } else this.d.log(`bench quiet: ${this.pausedTicket}: could not resume ${p.image} ${p.pid}: ${r?.err ?? 'no answer'} (kept; tried again)`);
+    }
+    this.save();
     if (done.length) this.d.log(`bench quiet: ${this.pausedTicket}: resumed ${done.length} process(es) (${why}, w7737): ${listOf(done)}`);
-    if (keys.length) this.save();
+    if (gone.length) this.d.log(`bench quiet: ${this.pausedTicket}: ${gone.length} paused process(es) ended meanwhile: ${listOf(gone)}`);
+  }
+
+  /**
+   * The daemon stops (w8095 finding 2): no tick starts after this, and everything paused is resumed. The cap's start times
+   * stay in quiet.json, so a daemon started again in the same turn pauses them only for what is left of their 15 minutes.
+   */
+  async release(why = 'the daemon stopped'): Promise<void> {
+    this.stopped = true;
+    await this.busy;
+    this.load();
+    if (this.paused.size) await this.resume([...this.paused.keys()], why);
   }
 
   async tick(): Promise<void> {
-    if (this.d.mode === 'off' || this.busy) return;
-    const enforce = this.d.mode === 'enforce' && !!this.d.suspend;
-    this.busy = true;
+    if (this.stopped || this.busy) return;
+    const run = this.step();
+    this.busy = run;
     try {
-      if (enforce && !this.loaded) {
-        this.loaded = true;
-        const st = this.d.read?.();
-        if (st?.paused?.length) {
-          this.pausedTicket = st.ticket;
-          for (const p of st.paused) this.paused.set(keyOf(p), p);
-          this.d.log(`bench quiet: ${st.ticket}: ${st.paused.length} process(es) paused before the daemon started: kept to the turn's end or the cap`);
-        }
+      await run;
+    } finally {
+      this.busy = undefined;
+    }
+  }
+
+  private async step(): Promise<void> {
+    try {
+      this.load();
+      if (this.d.mode === 'off' && !this.paused.size) return;
+      const enforce = this.d.mode === 'enforce' && !!this.d.signal;
+      const h = this.d.mode === 'off' ? undefined : this.d.holder();
+      if (this.paused.size && (!enforce || !h || this.pausedTicket !== h.ticket)) {
+        const why = !enforce ? `benchQuiet is "${this.d.mode}" now` : h ? 'another ticket holds the machine' : 'the turn ended';
+        await this.resume([...this.paused.keys()], why);
       }
-      const h = this.d.holder();
-      if (!h || (this.paused.size && this.pausedTicket !== h.ticket)) {
-        if (this.paused.size) await this.resume([...this.paused.keys()], await this.d.procs(), h ? 'another ticket holds the machine' : 'the turn ended');
-        this.capped.clear();
-        if (!h) {
-          this.said = '';
-          this.envs.clear();
-          this.envTicket = '';
-          return;
+      if (!h) {
+        if (this.first.size && !this.paused.size) {
+          this.first.clear();
+          this.save();
         }
+        this.said = '';
+        this.envs.clear();
+        this.envTicket = '';
+        return;
+      }
+      // the last turn's could not all be resumed: nothing new is paused until they are (each tick tries again)
+      if (enforce && this.paused.size && this.pausedTicket !== h.ticket) return;
+      if (enforce && this.pausedTicket !== h.ticket) {
+        this.pausedTicket = h.ticket;
+        this.first.clear();
       }
       const procs = await this.d.procs();
       if (this.envTicket !== h.ticket) {
         this.envTicket = h.ticket;
         this.envs.clear();
-        this.capped.clear();
       }
-      this.pausedTicket = h.ticket;
       const cands = quietCandidates(procs, h);
       const unread = cands.filter((p) => !this.envs.has(keyOf(p)));
       if (unread.length) {
@@ -290,41 +375,60 @@ export class BenchQuiet {
         this.warn(h, picks);
         return;
       }
-      // the cap: one paused PAUSE_CAP_MS runs again, and stays running this turn; a process that ended is forgotten
-      const all = new Set(procs.map(keyOf));
+      // the cap: one paused PAUSE_CAP_MS runs again, and stays running this turn
       const t = this.now();
-      const over = [...this.paused.entries()].filter(([k, p]) => all.has(k) && t - p.at >= PAUSE_CAP_MS).map(([k]) => k);
-      for (const k of over) this.capped.add(k);
-      if (over.length) await this.resume(over, procs, `paused ${PAUSE_CAP_MS / 60_000} min, the cap`);
-      const gone = [...this.paused.keys()].filter((k) => !all.has(k));
-      if (gone.length) {
-        for (const k of gone) this.paused.delete(k);
-        this.save();
-      }
+      const over = [...this.paused.entries()].filter(([, p]) => t - p.at >= PAUSE_CAP_MS).map(([k]) => k);
+      if (over.length) await this.resume(over, `paused ${PAUSE_CAP_MS / 60_000} min, the cap`);
       const cmdOf = new Map(procs.map((p) => [p.pid, p.cmd]));
-      const fresh = picks.filter((p) => {
-        const k = `${p.pid} ${cmdOf.get(p.pid)}`;
-        return !this.paused.has(k) && !this.capped.has(k);
+      const pausedPids = new Set([...this.paused.values()].map((p) => p.pid));
+      let fresh = picks.filter((p) => {
+        const f = this.first.get(`${p.pid} ${cmdOf.get(p.pid)}`);
+        return !pausedPids.has(p.pid) && !(f !== undefined && t - f >= PAUSE_CAP_MS);
       });
+      if (!fresh.length) return;
+      // w8095 finding 1: procs() can be seconds old. Only a pid an uncached listing taken after `before` still shows with the
+      // same command line is paused, and quietSignal refuses a process at it that started after `before`.
+      const before = Date.now();
+      if (this.d.freshProcs) {
+        const now = new Map((await this.d.freshProcs()).map((p) => [p.pid, p.cmd]));
+        fresh = fresh.filter((p) => now.get(p.pid) === cmdOf.get(p.pid));
+        if (!fresh.length) return;
+      }
+      const list: QuietPaused[] = fresh.map((p) => {
+        const cmd = cmdOf.get(p.pid) ?? '';
+        return {
+          pid: p.pid,
+          cmd,
+          image: p.image,
+          session: p.session,
+          at: this.first.get(`${p.pid} ${cmd}`) ?? t,
+          before,
+        };
+      });
+      // w8095 finding 3: listed before the suspend, so a daemon that dies during it still resumes them
+      for (const q of list) this.paused.set(keyOf(q), q);
+      this.save();
+      const res = await this.signal(list, false);
       const done: QuietPaused[] = [];
-      for (const p of fresh) {
-        const err = await this.d.suspend!(p.pid, false);
-        if (err) {
-          this.d.log(`bench quiet: ${h.ticket}: could not pause ${p.image} ${p.pid}: ${err}`);
+      for (const q of list) {
+        const r = res.get(q.pid);
+        if (r?.status === 'gone') {
+          this.paused.delete(keyOf(q));
           continue;
         }
-        const q = { pid: p.pid, cmd: cmdOf.get(p.pid) ?? '', image: p.image, session: p.session, at: t };
-        this.paused.set(keyOf(q), q);
-        done.push(q);
+        if (r?.id) q.id = r.id;
+        if (!this.first.has(keyOf(q))) this.first.set(keyOf(q), q.at);
+        if (r?.status === 'done') done.push(q);
+        // w8095 finding 4: a suspend that failed or timed out may have taken: kept, and resumed with the rest
+        else this.d.log(`bench quiet: ${h.ticket}: could not pause ${q.image} ${q.pid}: ${r?.err ?? 'no answer'} (kept, to be resumed with the rest)`);
       }
-      if (done.length) {
-        this.save();
-        this.d.log(`bench quiet: ${h.ticket}: paused ${done.length} build tool process(es) of other sessions to the turn's end or ${PAUSE_CAP_MS / 60_000} min (w7737): ${listOf(done)}`);
-      }
+      this.save();
+      if (done.length)
+        this.d.log(
+          `bench quiet: ${h.ticket}: paused ${done.length} build tool process(es) of other sessions to the turn's end or ${PAUSE_CAP_MS / 60_000} min (w7737): ${listOf(done)}`,
+        );
     } catch (e) {
       this.d.log(`bench quiet: ${this.d.holder()?.ticket ?? '-'}: ${(e as Error).message}`);
-    } finally {
-      this.busy = false;
     }
   }
 

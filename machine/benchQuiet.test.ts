@@ -5,21 +5,28 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BenchQuiet, PAUSE_CAP_MS, imageOf, isBuildTool, programOf, quietPicks, type QuietHolder, type QuietState } from './benchQuiet.ts';
-import { sendSignal } from './benchRunners.ts';
 import { readEnvs } from './leftovers.ts';
-import { winSuspendScript } from './loadRunners.ts';
+import { quietSignal, type QuietResult, type QuietTarget } from './quietSignal.ts';
 import type { ProcEnv } from './leftovers.ts';
 import type { Proc } from './unity.ts';
 
 // w7737: during w7664's exclusive turn on LothDesktop (ticket t00001293) other sessions ran cargo, clippy, a build.sh and a
 // release ffu-server beside the timing (w7719). Holder session "hold0000", others "other111" and "other222".
-const H: QuietHolder = { ticket: 't00001293', session: 'hold0000', ownerPid: 100 };
+const H: QuietHolder = {
+  ticket: 't00001293',
+  session: 'hold0000',
+  ownerPid: 100,
+};
 const PROCS: Proc[] = [
   { pid: 1, ppid: 0, cmd: 'init' },
   // the holder: its shell, its own cargo and the timed run's player under its process
   { pid: 100, ppid: 1, cmd: 'bash' },
   { pid: 101, ppid: 100, cmd: '/home/u/.cargo/bin/cargo build --release' },
-  { pid: 102, ppid: 101, cmd: '/home/u/.rustup/toolchains/stable/bin/rustc --crate-name ffu' },
+  {
+    pid: 102,
+    ppid: 101,
+    cmd: '/home/u/.rustup/toolchains/stable/bin/rustc --crate-name ffu',
+  },
   // the holder session's cargo started from another shell (not under ownerPid): kept by FF_SESSION_ID
   { pid: 110, ppid: 1, cmd: 'cargo test' },
   // another session: cargo, its rustc and linker, clippy, a build script, a release ffu-server, its claude and node
@@ -28,15 +35,28 @@ const PROCS: Proc[] = [
   { pid: 202, ppid: 201, cmd: 'cargo build' },
   { pid: 203, ppid: 202, cmd: 'rustc --crate-name sim' },
   { pid: 204, ppid: 202, cmd: 'cc -o target/x' },
-  { pid: 205, ppid: 201, cmd: '"C:\\Users\\b\\.rustup\\toolchains\\stable\\bin\\clippy-driver.exe" --edition 2021' },
-  { pid: 206, ppid: 202, cmd: 'target/debug/build/ring-abc/build-script-build' },
+  {
+    pid: 205,
+    ppid: 201,
+    cmd: '"C:\\Users\\b\\.rustup\\toolchains\\stable\\bin\\clippy-driver.exe" --edition 2021',
+  },
+  {
+    pid: 206,
+    ppid: 202,
+    cmd: 'target/debug/build/ring-abc/build-script-build',
+  },
   { pid: 207, ppid: 1, cmd: 'target/release/ffu-server --port 7000' },
   { pid: 208, ppid: 1, cmd: 'node /x/agent-host.js' },
   { pid: 209, ppid: 1, cmd: 'ffu-mcp --stdio' },
   { pid: 210, ppid: 1, cmd: 'git fetch' },
   // a second session on Windows: image names given
   { pid: 300, ppid: 1, cmd: 'C:\\x\\link.exe /OUT:a.exe', name: 'link.exe' },
-  { pid: 301, ppid: 1, cmd: 'C:\\x\\ffu-headless.exe run', name: 'ffu-headless.exe' },
+  {
+    pid: 301,
+    ppid: 1,
+    cmd: 'C:\\x\\ffu-headless.exe run',
+    name: 'ffu-headless.exe',
+  },
   // a person's own cargo (no FF session), and one started for a person
   { pid: 400, ppid: 1, cmd: 'cargo run' },
   { pid: 401, ppid: 1, cmd: 'ffu --window' },
@@ -100,22 +120,31 @@ test('BenchQuiet logs what it would suspend once per change, and nothing without
   await q.tick();
   await q.tick();
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^bench quiet: t00001293: would suspend 8 build tool process\(es\) of other sessions \(warn-only, w7737\): cargo 202 \(session other111\), rustc 203/);
+  assert.match(
+    lines[0],
+    /^bench quiet: t00001293: would suspend 8 build tool process\(es\) of other sessions \(warn-only, w7737\): cargo 202 \(session other111\), rustc 203/,
+  );
   assert.match(lines[0], /ffu-server 207 .*link 300 \(session other222\), ffu-headless 301/);
   // only build tools' environments are read
   assert.ok(!envAsks[0].includes(200) && !envAsks[0].includes(208));
   procs = PROCS.filter((p) => p.pid < 200 || p.pid >= 400);
   await q.tick();
-  assert.equal(lines.at(-1), 'bench quiet: t00001293: no other session\'s build tool runs now (warn-only, w7737)');
+  assert.equal(lines.at(-1), "bench quiet: t00001293: no other session's build tool runs now (warn-only, w7737)");
   holder = undefined;
   await q.tick();
   assert.equal(lines.length, 2);
   // off reads nothing
-  const off = new BenchQuiet({ mode: 'off', holder: () => H, procs: async () => assert.fail('read'), envOf: async () => assert.fail('read'), log: () => assert.fail('log') });
+  const off = new BenchQuiet({
+    mode: 'off',
+    holder: () => H,
+    procs: async () => assert.fail('read'),
+    envOf: async () => assert.fail('read'),
+    log: () => assert.fail('log'),
+  });
   await off.tick();
 });
 
-test('a turn whose build tools are the holder\'s own or CI\'s reads no environment, and each process is read once (w7749 F1)', async () => {
+test("a turn whose build tools are the holder's own or CI's reads no environment, and each process is read once (w7749 F1)", async () => {
   const asks: number[][] = [];
   let procs = PROCS.filter((p) => p.pid <= 102 || p.pid >= 500);
   const q = new BenchQuiet({
@@ -141,8 +170,17 @@ test('a turn whose build tools are the holder\'s own or CI\'s reads no environme
 
 test('cargo test binaries are build tools, and an unquoted path with spaces is read whole (w7749 F2, F3)', () => {
   // F2: an integration test binary and a unit test binary under target/, cargo-nextest
-  assert.ok(isBuildTool({ cmd: 'target/debug/deps/failover-61b5f9b5559a661a --test-threads 4' }));
-  assert.ok(isBuildTool({ cmd: '"V:\\ffw\\slot\\target\\debug\\deps\\zone_failover-194fa6e5bdaffd39.exe" --exact', name: 'zone_failover-194fa6e5bdaffd39.exe' }));
+  assert.ok(
+    isBuildTool({
+      cmd: 'target/debug/deps/failover-61b5f9b5559a661a --test-threads 4',
+    }),
+  );
+  assert.ok(
+    isBuildTool({
+      cmd: '"V:\\ffw\\slot\\target\\debug\\deps\\zone_failover-194fa6e5bdaffd39.exe" --exact',
+      name: 'zone_failover-194fa6e5bdaffd39.exe',
+    }),
+  );
   assert.ok(isBuildTool({ cmd: '/home/u/.cargo/bin/cargo-nextest nextest run' }));
   assert.ok(!isBuildTool({ cmd: 'target/debug/failover --x' }));
   assert.ok(!isBuildTool({ cmd: '/x/node_modules/deps/thing-61b5f9b5559a661a' }));
@@ -152,51 +190,115 @@ test('cargo test binaries are build tools, and an unquoted path with spaces is r
   assert.equal(programOf('/Users/b/My Work/target/release/ffu-server --port 7000', exists), '/Users/b/My Work/target/release/ffu-server');
   assert.equal(imageOf({ cmd: '/Users/b/My Work/target/release/ffu-server --port 7000' }, exists), 'ffu-server');
   // a first word that is a file is never extended: bash running a script named cargo is bash
-  assert.equal(imageOf({ cmd: '/bin/bash /tmp/a b/cargo' }, (p) => files.has(p) || p === '/bin/bash /tmp/a b/cargo'), 'bash');
+  assert.equal(
+    imageOf({ cmd: '/bin/bash /tmp/a b/cargo' }, (p) => files.has(p) || p === '/bin/bash /tmp/a b/cargo'),
+    'bash',
+  );
   assert.equal(programOf('/nowhere/x y z', exists), '/nowhere/x');
 });
 
-/** A fake machine: which pids are suspended, and quiet.json. */
-function fakeEnforce(holder: () => QuietHolder | undefined, procs: () => Proc[], now: () => number, state?: QuietState) {
-  const stopped = new Set<number>();
+const keyOf = (p: { pid: number; cmd: string }) => `${p.pid} ${p.cmd}`;
+
+/**
+ * A fake machine, checked as quietSignal checks a real one: each process (pid and command line) has an image and a start
+ * (0, long ago, unless `starts` says), and a suspend count (NtSuspendProcess counts; a resume at 0 stays 0).
+ */
+function fakeEnforce(
+  holder: () => QuietHolder | undefined,
+  procs: () => Proc[],
+  now: () => number,
+  state?: QuietState,
+  opts: {
+    mode?: 'enforce' | 'warn' | 'off';
+    listed?: () => Proc[];
+    fresh?: () => Proc[];
+    onSignal?: (t: QuietTarget[], resume: boolean) => void;
+    fail?: boolean;
+  } = {},
+) {
+  const starts = new Map<string, number>();
+  const counts = new Map<string, number>();
   const lines: string[] = [];
+  const signals: { pids: number[]; resume: boolean }[] = [];
   let file = state;
   const q = new BenchQuiet({
-    mode: 'enforce',
+    mode: opts.mode ?? 'enforce',
     holder,
-    procs: async () => procs(),
+    procs: async () => (opts.listed ?? procs)(),
+    ...(opts.fresh ? { freshProcs: async () => opts.fresh!() } : {}),
     envOf: async () => ENVS,
     log: (l) => lines.push(l),
-    suspend: (pid, resume) => {
-      if (resume) stopped.delete(pid);
-      else stopped.add(pid);
+    signal: async (targets, resume) => {
+      signals.push({ pids: targets.map((t) => t.pid), resume });
+      opts.onSignal?.(targets, resume);
+      const out = targets.map((t): QuietResult => {
+        const p = procs().find((x) => x.pid === t.pid);
+        if (!p) return { pid: t.pid, status: 'gone', err: 'no such process' };
+        const start = starts.get(keyOf(p)) ?? 0;
+        if (imageOf(p) !== t.image) return { pid: t.pid, status: 'gone', err: 'another image' };
+        if (t.id !== undefined ? t.id !== String(start) : start >= t.before) return { pid: t.pid, status: 'gone', err: 'started later' };
+        const c = counts.get(keyOf(p)) ?? 0;
+        counts.set(keyOf(p), resume ? Math.max(0, c - 1) : c + 1);
+        return { pid: t.pid, status: 'done', id: String(start) };
+      });
+      if (opts.fail) throw new Error('powershell timed out');
+      return out;
     },
     read: () => file,
     write: (s) => (file = s),
     now,
   });
-  return { q, stopped, lines, file: () => file };
+  /** The process at this pid now, and whether it is suspended. */
+  const suspended = (pid: number) => {
+    const p = procs().find((x) => x.pid === pid);
+    return !!p && (counts.get(keyOf(p)) ?? 0) > 0;
+  };
+  const anySuspended = () => [...counts.values()].some((c) => c > 0);
+  return {
+    q,
+    suspended,
+    anySuspended,
+    counts,
+    starts,
+    lines,
+    signals,
+    file: () => file,
+  };
 }
 
-test('a granted exclusive turn leaves no other session\'s build tool running, and its end resumes them (w7737)', async () => {
+const pidsOf = (m: { suspended: (pid: number) => boolean }) => PROCS.map((p) => p.pid).filter((pid) => m.suspended(pid));
+
+test("a granted exclusive turn leaves no other session's build tool running, and its end resumes them (w7737)", async () => {
   let holder: QuietHolder | undefined = H;
-  const m = fakeEnforce(() => holder, () => PROCS, () => 1_000);
+  const m = fakeEnforce(
+    () => holder,
+    () => PROCS,
+    () => 1_000,
+  );
   await m.q.tick();
   // every build tool still running is the holder's, a person's, CI's or the timed run's
-  const running = PROCS.filter((p) => isBuildTool(p) && !m.stopped.has(p.pid));
+  const running = PROCS.filter((p) => isBuildTool(p) && !m.suspended(p.pid));
   for (const p of running) {
     const e = ENVS.get(p.pid);
     assert.ok(!e?.session || e.session === H.session || e.person || e.ci || e.run, `pid ${p.pid} (${p.cmd}) is another session's build tool, still running`);
   }
-  assert.deepEqual([...m.stopped].sort((a, b) => a - b), [202, 203, 204, 205, 206, 207, 300, 301]);
-  assert.deepEqual(m.file()?.paused.map((p) => p.pid).sort((a, b) => a - b), [202, 203, 204, 205, 206, 207, 300, 301]);
+  assert.deepEqual(pidsOf(m), [202, 203, 204, 205, 206, 207, 300, 301]);
+  assert.deepEqual(
+    m
+      .file()
+      ?.paused.map((p) => p.pid)
+      .sort((a, b) => a - b),
+    [202, 203, 204, 205, 206, 207, 300, 301],
+  );
   assert.match(m.lines[0], /^bench quiet: t00001293: paused 8 build tool process\(es\) of other sessions to the turn's end or 15 min/);
-  // a second tick pauses nothing twice (NtSuspendProcess counts: one suspend, one resume)
+  // one call for all of them (w8095 finding 5), and a second tick pauses nothing twice (NtSuspendProcess counts)
+  assert.equal(m.signals.length, 1);
   await m.q.tick();
   assert.equal(m.lines.length, 1);
+  assert.ok([...m.counts.values()].every((c) => c <= 1));
   holder = undefined;
   await m.q.tick();
-  assert.equal(m.stopped.size, 0);
+  assert.ok(!m.anySuspended());
   assert.deepEqual(m.file()?.paused, []);
   assert.match(m.lines.at(-1)!, /resumed 8 process\(es\) \(the turn ended, w7737\)/);
 });
@@ -205,110 +307,373 @@ test('a process paused 15 minutes runs again and is not paused again that turn; 
   let t = 0;
   let holder: QuietHolder | undefined = H;
   const procs = PROCS.filter((p) => p.pid !== 207);
-  const m = fakeEnforce(() => holder, () => procs, () => t);
+  const m = fakeEnforce(
+    () => holder,
+    () => procs,
+    () => t,
+  );
   await m.q.tick();
-  assert.ok(m.stopped.has(202));
+  assert.ok(m.suspended(202));
   // a new one shows up later: paused then, so its own 15 minutes start then
   procs.push(PROCS.find((p) => p.pid === 207)!);
   t = 5 * 60_000;
   await m.q.tick();
-  assert.ok(m.stopped.has(207));
+  assert.ok(m.suspended(207));
   t = PAUSE_CAP_MS;
   await m.q.tick();
-  assert.ok(!m.stopped.has(202) && m.stopped.has(207));
+  assert.ok(!m.suspended(202) && m.suspended(207));
   assert.match(m.lines.at(-1)!, /resumed 7 process\(es\) \(paused 15 min, the cap, w7737\)/);
   t += 60_000;
   await m.q.tick();
-  assert.ok(!m.stopped.has(202), 'paused again after the cap');
+  assert.ok(!m.suspended(202), 'paused again after the cap');
   t = 5 * 60_000 + PAUSE_CAP_MS;
   await m.q.tick();
-  assert.equal(m.stopped.size, 0);
+  assert.ok(!m.anySuspended());
   // the next ticket starts fresh
   holder = { ...H, ticket: 't00001300' };
   await m.q.tick();
-  assert.ok(m.stopped.has(202) && m.stopped.has(207));
+  assert.ok(m.suspended(202) && m.suspended(207));
 });
 
 test('a daemon restarted mid-turn keeps what quiet.json says it paused, and resumes it when the turn ends (w7737)', async () => {
   let holder: QuietHolder | undefined = H;
-  const before: QuietState = { ticket: H.ticket, paused: [{ pid: 202, cmd: 'cargo build', image: 'cargo', session: 'other111', at: 0 }, { pid: 999, cmd: 'cargo gone', image: 'cargo', session: 'other111', at: 0 }] };
-  const m = fakeEnforce(() => holder, () => PROCS, () => 60_000, before);
-  m.stopped.add(202);
+  const before: QuietState = {
+    ticket: H.ticket,
+    paused: [
+      {
+        pid: 202,
+        cmd: 'cargo build',
+        image: 'cargo',
+        session: 'other111',
+        at: 0,
+        before: 1,
+        id: '0',
+      },
+      {
+        pid: 999,
+        cmd: 'cargo gone',
+        image: 'cargo',
+        session: 'other111',
+        at: 0,
+        before: 1,
+        id: '0',
+      },
+    ],
+  };
+  const m = fakeEnforce(
+    () => holder,
+    () => PROCS,
+    () => 60_000,
+    before,
+  );
+  m.counts.set('202 cargo build', 1);
   await m.q.tick();
   assert.match(m.lines[0], /2 process\(es\) paused before the daemon started/);
-  // 999 ended: forgotten; 202 kept with its first pause time
+  // 202 kept with its first pause time, and not suspended a second time
   assert.deepEqual(m.q.pausedNow().find((p) => p.pid === 202)?.at, 0);
-  assert.ok(!m.q.pausedNow().some((p) => p.pid === 999));
+  assert.equal(m.counts.get('202 cargo build'), 1);
   holder = undefined;
   await m.q.tick();
-  assert.equal(m.stopped.size, 0);
+  assert.ok(!m.anySuspended());
+  // 999 ended meanwhile: forgotten once the resume says no such process runs
+  assert.deepEqual(m.file()?.paused, []);
+  assert.ok(m.lines.some((l) => /1 paused process\(es\) ended meanwhile: cargo 999/.test(l)));
   // a restart after the turn ended resumes at once
-  const late = fakeEnforce(() => undefined, () => PROCS, () => 0, before);
-  late.stopped.add(202);
+  const late = fakeEnforce(
+    () => undefined,
+    () => PROCS,
+    () => 0,
+    before,
+  );
+  late.counts.set('202 cargo build', 1);
   await late.q.tick();
-  assert.equal(late.stopped.size, 0);
+  assert.ok(!late.anySuspended());
   assert.deepEqual(late.file()?.paused, []);
 });
 
-test('on Linux a real other session\'s cargo is stopped during the turn and runs again after it (w7737)', { skip: process.platform !== 'linux' }, async () => {
+test('a reused pid is never paused, and a paused process whose pid was reused is never forgotten unresumed (w8095 finding 1)', async () => {
+  let holder: QuietHolder | undefined = H;
+  // the cached listing still shows link.exe at 300; the machine already runs a person's app.exe there
+  const listed = PROCS.filter((p) => p.pid === 300 || p.pid === 1);
+  let machine: Proc[] = [
+    { pid: 1, ppid: 0, cmd: 'init' },
+    { pid: 300, ppid: 1, cmd: 'C:\\x\\app.exe', name: 'app.exe' },
+  ];
+  const m = fakeEnforce(
+    () => holder,
+    () => machine,
+    () => 1_000,
+    undefined,
+    { listed: () => listed },
+  );
+  await m.q.tick();
+  assert.equal(m.signals.length, 1);
+  assert.ok(!m.suspended(300), 'app.exe at the reused pid is not suspended');
+  assert.deepEqual(m.q.pausedNow(), [], 'and not tracked');
+  // the uncached listing alone already keeps it out: no signal at all
+  const f = fakeEnforce(
+    () => H,
+    () => machine,
+    () => 1_000,
+    undefined,
+    { listed: () => listed, fresh: () => machine },
+  );
+  await f.q.tick();
+  assert.equal(f.signals.length, 0);
+
+  // same image: another session's rustc 203 is paused, ends, and the holder's own rustc starts at pid 203
+  machine = PROCS.filter((p) => p.pid <= 203);
+  const r = fakeEnforce(
+    () => holder,
+    () => machine,
+    () => 1_000,
+  );
+  await r.q.tick();
+  assert.ok(r.suspended(203));
+  r.counts.delete('203 rustc --crate-name sim');
+  machine = [...machine.filter((p) => p.pid !== 203), { pid: 203, ppid: 100, cmd: 'rustc --crate-name sim' }];
+  r.starts.set('203 rustc --crate-name sim', Date.now() + 60_000);
+  await r.q.tick();
+  // still tracked while the turn goes on (not dropped because the listing changed), never signalled again
+  assert.ok(r.q.pausedNow().some((p) => p.pid === 203));
+  holder = undefined;
+  await r.q.tick();
+  assert.equal(r.counts.get('203 rustc --crate-name sim') ?? 0, 0, "the holder's rustc was never suspended or resumed");
+  assert.deepEqual(r.q.pausedNow(), []);
+  assert.ok(!r.anySuspended());
+});
+
+test('switching benchQuiet to "warn" or "off", or stopping the daemon, resumes what quiet.json lists (w8095 finding 2)', async () => {
+  const st = (): QuietState => ({
+    ticket: H.ticket,
+    paused: [
+      {
+        pid: 202,
+        cmd: 'cargo build',
+        image: 'cargo',
+        session: 'other111',
+        at: 0,
+        before: 1,
+        id: '0',
+      },
+    ],
+  });
+  for (const mode of ['warn', 'off'] as const) {
+    const m = fakeEnforce(
+      () => H,
+      () => PROCS,
+      () => 1_000,
+      st(),
+      { mode },
+    );
+    m.counts.set('202 cargo build', 1);
+    await m.q.tick();
+    assert.ok(!m.anySuspended(), `${mode} resumes it`);
+    assert.deepEqual(m.file()?.paused, []);
+    assert.ok(
+      m.lines.some((l) => l.includes(`resumed 1 process(es) (benchQuiet is "${mode}" now`)),
+      `${mode}: ${m.lines.join(' | ')}`,
+    );
+    // and pauses nothing itself
+    await m.q.tick();
+    assert.ok(!m.anySuspended());
+  }
+  // the daemon stops mid-turn: everything runs again, and nothing is paused after
+  let t = 0;
+  const m = fakeEnforce(
+    () => H,
+    () => PROCS,
+    () => t,
+  );
+  await m.q.tick();
+  assert.ok(m.anySuspended());
+  await m.q.release();
+  assert.ok(!m.anySuspended());
+  assert.deepEqual(m.file()?.paused, []);
+  await m.q.tick();
+  assert.ok(!m.anySuspended());
+  // started again 10 min into the same turn: paused again, for the 5 min left of their 15
+  t = 10 * 60_000;
+  const again = fakeEnforce(
+    () => H,
+    () => PROCS,
+    () => t,
+    m.file(),
+  );
+  await again.q.tick();
+  assert.ok(again.suspended(202));
+  assert.equal(again.q.pausedNow().find((p) => p.pid === 202)?.at, 0);
+  t = PAUSE_CAP_MS;
+  await again.q.tick();
+  assert.ok(!again.anySuspended());
+});
+
+test('quiet.json lists a process before its suspend, and a suspend with no answer is kept and resumed (w8095 findings 3, 4)', async () => {
+  let holder: QuietHolder | undefined = H;
+  let file: QuietState | undefined;
+  const m = fakeEnforce(
+    () => holder,
+    () => PROCS,
+    () => 1_000,
+    undefined,
+    {
+      onSignal: (t, resume) => {
+        if (!resume) file = m.file();
+      },
+      fail: true,
+    },
+  );
+  await m.q.tick();
+  // written before the call: a daemon that died during it would still resume them
+  assert.deepEqual(
+    file?.paused.map((p) => p.pid).sort((a, b) => a - b),
+    [202, 203, 204, 205, 206, 207, 300, 301],
+  );
+  // the call threw after suspending: every target is kept
+  assert.ok(m.anySuspended());
+  assert.equal(m.q.pausedNow().length, 8);
+  assert.ok(m.lines.some((l) => /could not pause cargo 202: powershell timed out \(kept/.test(l)));
+  holder = undefined;
+  const ok = fakeEnforce(
+    () => undefined,
+    () => PROCS,
+    () => 1_000,
+    m.file(),
+  );
+  for (const [k, c] of m.counts) ok.counts.set(k, c);
+  await ok.q.tick();
+  assert.ok(!ok.anySuspended());
+  assert.deepEqual(ok.file()?.paused, []);
+});
+
+test("on Linux a real other session's cargo is stopped during the turn and runs again after it (w7737)", { skip: process.platform !== 'linux' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-'));
   const cargo = path.join(dir, 'cargo');
   fs.copyFileSync('/bin/sleep', cargo);
   fs.chmodSync(cargo, 0o755);
-  const child = spawn(cargo, ['60'], { env: { ...process.env, FF_SESSION_ID: 'other-real' }, stdio: 'ignore' });
+  const child = spawn(cargo, ['60'], {
+    env: { ...process.env, FF_SESSION_ID: 'other-real' },
+    stdio: 'ignore',
+  });
   const state = () => fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8').split(') ')[1][0];
   try {
-    await new Promise((r) => setTimeout(r, 200));
-    const procs = async (): Promise<Proc[]> => [{ pid: child.pid!, ppid: process.pid, cmd: fs.readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').split('\0').join(' ').trim() }];
-    let holder: QuietHolder | undefined = { ticket: 't-real', session: 'holder-real' };
+    await new Promise((r) => setTimeout(r, 300));
+    const procs = async (): Promise<Proc[]> => [
+      {
+        pid: child.pid!,
+        ppid: process.pid,
+        cmd: fs.readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').split('\0').join(' ').trim(),
+      },
+    ];
+    // the identity check: another image, or a start after the listing, is refused and never stopped
+    const sig = quietSignal('linux');
+    assert.equal((await sig([{ pid: child.pid!, image: 'rustc', before: Date.now() }], false))[0].status, 'gone');
+    assert.equal((await sig([{ pid: child.pid!, image: 'cargo', before: Date.now() - 60_000 }], false))[0].status, 'gone');
+    assert.notEqual(state(), 'T');
+    let holder: QuietHolder | undefined = {
+      ticket: 't-real',
+      session: 'holder-real',
+    };
     const q = new BenchQuiet({
       mode: 'enforce',
       holder: () => holder,
       procs,
+      freshProcs: procs,
       envOf: (pids) => readEnvs('linux', pids, { ci: true }),
       log: () => undefined,
-      suspend: (pid, resume) => sendSignal(pid, resume ? 'SIGCONT' : 'SIGSTOP'),
+      signal: sig,
     });
     await q.tick();
-    assert.equal(state(), 'T', 'the other session\'s cargo is stopped during the turn');
+    assert.equal(state(), 'T', "the other session's cargo is stopped during the turn");
+    assert.match(q.pausedNow()[0].id ?? '', /^\d+$/);
     holder = undefined;
     await q.tick();
     assert.notEqual(state(), 'T', 'it runs again once the turn ends');
   } finally {
     child.kill('SIGKILL');
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 20,
+      retryDelay: 250,
+    });
   }
 });
 
-test('on Windows a real other session\'s cargo.exe is suspended during the turn and resumed after it (w7737)', { skip: process.platform !== 'win32' }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-'));
-  const cargo = path.join(dir, 'cargo.exe');
-  fs.copyFileSync(process.execPath, cargo);
-  const child = spawn(cargo, ['-e', 'setTimeout(() => {}, 60000)'], { env: { ...process.env, FF_SESSION_ID: 'other-real' }, stdio: 'ignore' });
-  const ps = (script: string) => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' }).trim();
-  // every thread waits Suspended while NtSuspendProcess holds the process
-  const suspended = () => ps(`@((Get-Process -Id ${child.pid}).Threads | ForEach-Object { [string]$_.WaitReason }) -join ','`).split(',').every((w) => w === 'Suspended');
-  try {
-    await new Promise((r) => setTimeout(r, 1000));
-    const procs = async (): Promise<Proc[]> => [{ pid: child.pid!, ppid: process.pid, cmd: `"${cargo}" -e x`, name: 'cargo.exe' }];
-    let holder: QuietHolder | undefined = { ticket: 't-real', session: 'holder-real' };
-    const q = new BenchQuiet({
-      mode: 'enforce',
-      holder: () => holder,
-      procs,
-      envOf: (pids) => readEnvs('win32', pids, { ci: true }),
-      log: () => undefined,
-      suspend: (pid, resume) => void ps(winSuspendScript(pid, resume)),
+test(
+  "on Windows a real other session's cargo.exe is suspended during the turn and resumed after it (w7737)",
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-'));
+    const cargo = path.join(dir, 'cargo.exe');
+    fs.copyFileSync(process.execPath, cargo);
+    const child = spawn(cargo, ['-e', 'setTimeout(() => {}, 60000)'], {
+      env: { ...process.env, FF_SESSION_ID: 'other-real' },
+      stdio: 'ignore',
     });
-    await q.tick();
-    assert.equal(q.pausedNow().length, 1, 'the other session cargo.exe was picked');
-    assert.ok(suspended(), 'it is suspended during the turn');
-    holder = undefined;
-    await q.tick();
-    assert.ok(!suspended(), 'it runs again once the turn ends');
-  } finally {
-    child.kill();
-    await new Promise((r) => setTimeout(r, 500));
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
+    const ps = (script: string) => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' }).trim();
+    // every thread waits Suspended while NtSuspendProcess holds the process
+    const suspended = () =>
+      ps(`@((Get-Process -Id ${child.pid}).Threads | ForEach-Object { [string]$_.WaitReason }) -join ','`)
+        .split(',')
+        .every((w) => w === 'Suspended');
+    try {
+      await new Promise((r) => setTimeout(r, 1000));
+      const procs = async (): Promise<Proc[]> => [
+        {
+          pid: child.pid!,
+          ppid: process.pid,
+          cmd: `"${cargo}" -e x`,
+          name: 'cargo.exe',
+        },
+      ];
+      // the identity check, on the handle it would suspend: another image, or a start after the listing, is refused
+      const sig = quietSignal('win32');
+      const refused = await sig(
+        [
+          { pid: child.pid!, image: 'rustc', before: Date.now() },
+          { pid: 4_000_000, image: 'cargo', before: Date.now() },
+        ],
+        false,
+      );
+      assert.deepEqual(
+        refused.map((r) => r.status),
+        ['gone', 'gone'],
+      );
+      assert.equal((await sig([{ pid: child.pid!, image: 'cargo', before: Date.now() - 60_000 }], false))[0].status, 'gone');
+      assert.ok(!suspended(), 'a refused target is never suspended');
+      let holder: QuietHolder | undefined = {
+        ticket: 't-real',
+        session: 'holder-real',
+      };
+      const q = new BenchQuiet({
+        mode: 'enforce',
+        holder: () => holder,
+        procs,
+        freshProcs: procs,
+        envOf: (pids) => readEnvs('win32', pids, { ci: true }),
+        log: () => undefined,
+        signal: sig,
+      });
+      await q.tick();
+      assert.equal(q.pausedNow().length, 1, 'the other session cargo.exe was picked');
+      assert.match(q.pausedNow()[0].id ?? '', /^\d+$/);
+      assert.ok(suspended(), 'it is suspended during the turn');
+      // a resume with another start time is refused: the process stays suspended
+      assert.equal((await sig([{ ...q.pausedNow()[0], id: '1' }], true))[0].status, 'gone');
+      assert.ok(suspended());
+      holder = undefined;
+      await q.tick();
+      assert.ok(!suspended(), 'it runs again once the turn ends');
+    } finally {
+      child.kill();
+      // w8095 finding 7: the copied exe stays locked a moment after kill(); a cleanup error must not hide a failed assert
+      fs.rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 250,
+      });
+    }
+  },
+);

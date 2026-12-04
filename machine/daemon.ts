@@ -141,7 +141,8 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchQuiet, readQuietFile, writeQuietFile } from './benchQuiet.ts';
+import { BenchQuiet, readQuietFile, writeQuietFile, type QuietState } from './benchQuiet.ts';
+import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -938,6 +939,8 @@ export class Daemon {
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
   readonly benchRunners: BenchRunners;
   readonly benchQuiet: BenchQuiet;
+  /** w8095: resolves once shutdown() resumed what benchQuiet paused. */
+  private quietReleased: Promise<void> = Promise.resolve();
   readonly loadGate: LoadGate;
   readonly runnerUnits: RunnerUnits;
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
@@ -1174,7 +1177,13 @@ export class Daemon {
 
   /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
   exitWhenWritten(): Promise<void> {
-    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500))]).then(() => undefined);
+    // w8095: and until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json)
+    const quiet = new Promise<void>((r) => {
+      const t = setTimeout(r, 60_000);
+      t.unref?.();
+      void this.quietReleased.finally(() => (clearTimeout(t), r()));
+    });
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), quiet]).then(() => undefined);
   }
 
   /**
@@ -1546,12 +1555,11 @@ export class Daemon {
       mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
       holder: () => this.timedHolderHere(),
       procs: () => pd.procs(),
+      freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       log: (line) => log(line),
-      // as the bench runners' listeners: SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows (w3454)
-      suspend: (pid, resume) => (process.platform === 'win32' ? winSuspend(pid, resume) : sendSignal(pid, resume ? 'SIGCONT' : 'SIGSTOP')),
-      read: () => (cfg.root ? readQuietFile(cfg.root) : undefined),
-      write: (st) => cfg.root && writeQuietFile(cfg.root, st, log),
+      // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
+      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => cfg.root && writeQuietFile(cfg.root, st, log) } : {}),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
@@ -3281,6 +3289,8 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
+    this.quietReleased = this.benchQuiet.release();
     this.slotHomesStop.abort();
     this.rpc?.close();
     this.tray?.stop();
