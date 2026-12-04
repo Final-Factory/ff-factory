@@ -125,7 +125,7 @@ test('the compile cache folder is locked like the seeds under "on" (Seatbelt den
   const root = tmp(t);
   fs.mkdirSync(path.join(root, 'cache', 'sccache'), { recursive: true });
   const real = fs.realpathSync(root);
-  const text = (sharedLock: boolean) => seatbeltProfile(fenceFor({ setting: 'seatbelt', root, platform: 'darwin', home: os.homedir(), sharedLock })!);
+  const text = (sharedLock: boolean) => seatbeltProfile(fenceFor({ setting: 'seatbelt', root, platform: 'darwin', home: os.homedir(), sharedLock, exists: () => true, getconf: (n) => `/t/${n}` })!);
   assert.ok(text(true).includes(path.join(real, 'cache', 'sccache')), 'under "on" the profile names cache/sccache');
   assert.ok(!text(false).includes(path.join(real, 'cache', 'sccache')), 'under off it does not');
 });
