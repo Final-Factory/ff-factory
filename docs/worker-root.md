@@ -1342,10 +1342,18 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   uvx, `uv pip install --no-build --no-python-downloads --default-index https://pypi.org/simple --python <py> --target
   <daemon>/uv-warm/t-*` (`enforcedUvFill`), offline first: uvx would run the env's `python` from inside the cache it fills
   (`archive-v0/<id>`), which Medium agents can write (w8033 finding 4, measured), and `uv pip install --target` does not
-  run it; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). It is not free
-  of the cache, though: uv probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, and a worker
-  who can write the cache (`cache-medium/uv` for Medium agents) can race its own code into it while the daemon warms
-  (w8085 finding 1, measured in a scratch cache; the old uvx warm had the same race). Its
+  run it; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). uv also probes
+  its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, which a worker who can write the cache
+  (`cache-medium/uv` for Medium agents) could swap while the daemon warms (w8085 finding 1, raced and won in a scratch
+  cache). So since w8101 every uv run of the warm uses the daemon's own cache, `<daemon>/uv-warm/cache` (kept between
+  warms, shared by the Medium and Low warms), and the warm then copies its `archive-v*`, `wheels-v*` and `simple-v*`
+  entries into the agents' cache (`copyUvCacheEntries`; uvx `--offline` needs exactly those three, measured), running
+  nothing from it. The copy throws on any symlink or junction on its way (the cache itself, a bucket, a folder, a file;
+  on Windows Node's lstat does not call a junction a link, measured, so each folder is also checked by its real path),
+  makes folders one level at a time, writes files with COPYFILE_EXCL, keeps an archive folder already there and replaces
+  an index or wheel entry that differs, all off the event loop (one copy of ~5,000 files took 6 s to 5 min on
+  LothDesktop, measured): `unity mcp: filled <cache> with its package for <who> (<n> files, copied from the
+  daemon's uv cache)`, or `... its package is in <cache>` when nothing was missing. Its
   Python is the agents' UV_PYTHON pin, else `uv python find --system --no-project` (uvx's own pick, measured), never one
   inside the cache or in a folder workers can write; the Low warm with no pin also takes no uv-managed Python (`UV_NO_MANAGED_PYTHON`), since those sit
   under the root's APPDATA. It drops the daemon's `UV_*` variables but TLS and timeouts (`enforcedUvEnv`: indexes,
@@ -1353,7 +1361,9 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   and a daemon restart (ops_worker `machine_update` has no setting for it: edit daemon.json by hand, and `machine.json`
   too where the machine config is enforced, since `uvWarmGuard` is a feature key it resets; w8085 finding 2): the old uvx warm, each run first with `--no-build --no-python-downloads`, its Python with `-I -S`
   (which stops a package's `.pth` and site code, not a planted interpreter), logging
-  `unity mcp: uv warm guard (warn only, w8023) would refuse the warm ...` and warming as before. The guard governs only
+  `unity mcp: uv warm guard (warn only, w8023) would refuse the warm ...` and warming as before. The warn route keeps
+  w8085 finding 1's race (its uvx runs in the agents' cache, as before w8023): it is the way back if the enforced warm
+  breaks, so it does not depend on the private cache or the copy (w8101). The guard governs only
   the Unity MCP cache warm: a refused warm leaves agents without a bridge until they fill the cache themselves, and
   touches no daemon update, login or other agent work.
 - **uv's Python and the missing Low folders** (w5403 on LothLaptop, fixed by w6947). With no managed Python under the Low APPDATA, uv fell back to the Microsoft Store `python.exe` alias, which fails under the moved home of the scoped Unity MCP server (`Broken Python trampoline`, exit 2): no bridge. The server now gets `UV_PYTHON` set to the daemon's pinned Python. And `lowTargets` labelled only the `WORKER_CHILDREN` that already existed, so on LothLaptop `gamedata` and `player-cache` were missing and a Low worker could not create them under the Medium root (the player's data folder and `build_player.sh`'s cache were refused); the daemon now creates them and labels them Low.

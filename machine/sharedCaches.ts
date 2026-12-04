@@ -610,9 +610,12 @@ export function uvBesideUvx(uvx: string): string {
  * finding 7). w8033 finding 4: uvx runs the env's `python` from inside the cache it fills (`archive-v0/<id>`), which
  * Medium agents can write; this runs `uv pip install --target <a fresh folder of the daemon's>` instead, which fills the
  * same wheel and index cache the agents' `uvx --offline` then installs from (measured on LothDesktop, uv 0.13.10: 72
- * packages, 92 MB, the agents' run then started offline) and does not run the env's `python`. It is NOT free of the cache:
- * uv probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp<random>/python/` (w8085 finding 1, raced and won
- * in a scratch cache), so a worker who can write the cache can still race code into the daemon here; left to a follow-up.
+ * packages, 92 MB, the agents' run then started offline) and does not run the env's `python`. w8101 (w8085 finding 1): uv
+ * probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp<random>/python/`, which a worker who can write the
+ * agents' cache could swap while the daemon warms (raced and won in a scratch cache), so every uv run here uses the
+ * daemon's own cache, `<appDir>/uv-warm/cache` (kept between warms, shared by the Medium and Low warms), and only then are
+ * its wheel, archive and index entries copied into the agents' cache (`copyUvCacheEntries`), running nothing from it.
+ * Without `trust` (tests only: the daemon always passes it) that cache is beside the agents' one.
  * Its interpreter is the agents' own: their UV_PYTHON pin, else what `uv python find --system` names (uvx's own pick,
  * measured the same), never one inside the cache or in a folder workers can write (w8085 finding 3). No plain fallback: what uv refuses is refused, and a network fault costs one run, not two (w8033 finding 2).
  */
@@ -625,7 +628,12 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   if (uv === command) return refuse(`${command} is not a uvx`);
   if (trust && !pinned && workerWritable(uv, trust.root, trust.appDir)) return refuse(`${uv} is in a folder workers can write`);
   const lowNoPin = lowEnv && !agentEnv.UV_PYTHON;
-  const env = enforcedUvEnv(process.env, agentEnv, cacheDir, lowNoPin);
+  // w8101 (w8085 finding 1): every uv run of the warm uses the daemon's own cache, so uv's interpreter probe script
+  // (`<UV_CACHE_DIR>/.tmp<random>/python/get_interpreter_info.py`) is never in a folder a worker can write.
+  const warmDir = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
+  const own = path.join(warmDir, 'cache');
+  fs.mkdirSync(own, { recursive: true });
+  const env = enforcedUvEnv(process.env, agentEnv, own, lowNoPin);
   let py: string | undefined = agentEnv.UV_PYTHON;
   if (!py) {
     const found = await run(uv, ['python', 'find', '--system', '--no-project', '--no-python-downloads', ...(lowNoPin ? ['--no-managed-python'] : [])], env);
@@ -634,21 +642,98 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   }
   if (inFolderLoose(cacheDir, py)) return refuse(`the Python ${py} is inside the cache it fills`);
   if (trust && workerWritable(py, trust.root, trust.appDir)) return refuse(`the Python ${py} is in a folder workers can write`);
-  if (trust && workerWritable(py, trust.root, trust.appDir)) return refuse(`the Python ${py} is in a folder workers can write`);
   const install = async (offline: boolean) => {
-    const parent = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
-    fs.mkdirSync(parent, { recursive: true });
-    const target = fs.mkdtempSync(path.join(parent, 't-'));
+    const target = fs.mkdtempSync(path.join(warmDir, 't-'));
     try {
       return await run(uv, ['pip', 'install', ...(offline ? ['--offline'] : []), ...UV_WARM_GUARD_ARGS, '--default-index', UV_WARM_INDEX, '--python', py!, '--target', target, '--quiet', req], env);
     } finally {
       fs.rmSync(target, { recursive: true, force: true });
     }
   };
-  if (!(await install(true)).error) return `unity mcp: its package is in ${cacheDir}${tag}`;
-  const fill = await install(false);
-  if (!fill.error) return `unity mcp: filled ${cacheDir} with its package${tag}`;
-  return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: ${oneLine(fill.error)}`;
+  let filled = false;
+  if ((await install(true)).error) {
+    const fill = await install(false);
+    if (fill.error) return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: ${oneLine(fill.error)}`;
+    filled = true;
+  }
+  // Then into the agents' cache, by file copy alone: nothing of the named cache runs (w8101).
+  let copied: { files: number; dirs: number };
+  try {
+    copied = await copyUvCacheEntries(own, cacheDir, trust?.root);
+  } catch (e) {
+    return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: copying from the daemon's uv cache ${own}: ${oneLine((e as Error).message)} (w8101)`;
+  }
+  if (!copied.files && !copied.dirs) return `unity mcp: its package is in ${cacheDir}${tag}`;
+  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)`;
+}
+
+/** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */
+export const UV_CACHE_COPY_BUCKETS = /^(archive|wheels|simple)-v\d+$/;
+
+/**
+ * w8101: copy the wheel, archive and index entries of the daemon's own uv cache `from` into the agents' cache `to`, which
+ * workers may write. Nothing is run. It never follows a link a worker planted: a symlink or junction anywhere on the way
+ * (the cache itself, a bucket, a folder, a file) throws and stops the copy; folders are made one level at a time and
+ * checked; files are written with COPYFILE_EXCL after any old one is removed, so a link planted between the two makes the
+ * copy fail rather than write through it. An archive folder already there is kept (uv names them by a random id, and an
+ * agent's uvx may be using it); an index or wheel entry that differs is replaced. Returns what it wrote. Async: a copy
+ * of ~5,000 files took from 6 s to 5 min in one Node process on LothDesktop (measured), and the daemon must not stall.
+ */
+export async function copyUvCacheEntries(from: string, to: string, trustedAbove = path.dirname(to)): Promise<{ files: number; dirs: number }> {
+  const fsp = fs.promises;
+  const count = { files: 0, dirs: 0 };
+  const isLink = (st: fs.Stats) => st.isSymbolicLink();
+  const lst = async (p: string) => { try { return await fsp.lstat(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw e; } };
+  const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const real = async (p: string) => fold(path.resolve(await fsp.realpath(p)));
+  const top = await lst(to);
+  if (!top) await fsp.mkdir(to, { recursive: true });
+  else if (isLink(top) || !top.isDirectory()) throw new Error(`${to} is a link or not a folder`);
+  // Windows: lstat does not call a junction a link (measured, Node on LothDesktop), so every folder is also checked by
+  // where it really leads. The agents' cache itself must be where its path says, below `trustedAbove` (the worker root).
+  const toReal = await real(to);
+  const meant = fold(path.join(await real(trustedAbove), path.relative(trustedAbove, to)));
+  if (toReal !== meant) throw new Error(`${to} leads outside where it should be (${toReal})`);
+  const checkDir = async (d: string) => {
+    const st = await lst(d);
+    if (!st || isLink(st) || !st.isDirectory()) throw new Error(`${d} is a link or not a folder`);
+    const r = await real(d);
+    if (r !== toReal && !r.startsWith(toReal + path.sep)) throw new Error(`${d} leads outside ${to}`);
+  };
+  const same = async (a: string, b: string) => (await fsp.readFile(a)).equals(await fsp.readFile(b));
+  const walk = async (src: string, dst: string, keepExisting: boolean): Promise<void> => {
+    for (const ent of await fsp.readdir(src, { withFileTypes: true })) {
+      if (ent.name.startsWith('.tmp')) continue;
+      const s = path.join(src, ent.name);
+      const d = path.join(dst, ent.name);
+      const st = await lst(d);
+      if (st && isLink(st)) throw new Error(`${d} is a link`);
+      if (ent.isDirectory()) {
+        if (st && keepExisting) continue;
+        if (!st) { await fsp.mkdir(d); count.dirs++; }
+        await checkDir(d);
+        await walk(s, d, false);
+      } else if (ent.isFile()) {
+        if (st && !st.isFile()) throw new Error(`${d} is not a file`);
+        if (st && st.size === (await fsp.stat(s)).size && (await same(s, d))) continue;
+        await checkDir(dst);
+        if (st) await fsp.unlink(d);
+        await fsp.copyFile(s, d, fs.constants.COPYFILE_EXCL);
+        count.files++;
+      }
+    }
+  };
+  for (const b of await fsp.readdir(from, { withFileTypes: true })) {
+    if (!b.isDirectory() || !UV_CACHE_COPY_BUCKETS.test(b.name)) continue;
+    const d = path.join(to, b.name);
+    const st = await lst(d);
+    if (st && isLink(st)) throw new Error(`${d} is a link`);
+    if (!st) { await fsp.mkdir(d); count.dirs++; }
+    await checkDir(d);
+    // archive-v*: each entry is a folder named by a random id; one already there is kept whole.
+    await walk(path.join(from, b.name), d, b.name.startsWith('archive-'));
+  }
+  return count;
 }
 
 /** `child` is `dir` or inside it, any case and either slash (a Python inside the cache is refused on every OS). */

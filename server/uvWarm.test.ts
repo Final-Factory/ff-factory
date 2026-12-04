@@ -193,14 +193,27 @@ test('w8023 enforce: the cache is filled by uv pip install --target, from PyPI, 
     calls.push({ bin, args, env, target: t >= 0 && fs.existsSync(args[t + 1]) });
     if (args[0] === 'python') return { out: `${o.py ?? '/usr/bin/python3'}\n` };
     if (args.includes('--offline')) return o.offlineMiss ? { error: 'not in the cache' } : {};
-    return o.onlineFails ? { error: o.onlineFails } : {};
+    if (o.onlineFails) return { error: o.onlineFails };
+    // A fill writes into the cache uv was given (w8101: the daemon's own), an archive folder and an index entry.
+    const c = env.UV_CACHE_DIR!;
+    fs.mkdirSync(path.join(c, 'archive-v0', 'abc'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'archive-v0', 'abc', 'mod.py'), 'x = 1');
+    fs.mkdirSync(path.join(c, 'simple-v28', 'pypi'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv'), 'index');
+    fs.mkdirSync(path.join(c, 'interpreter-v6'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'interpreter-v6', 'probe'), 'not copied');
+    return {};
   };
+  const own = path.join(trust.appDir, 'uv-warm', 'cache');
   const saved = { UV_INDEX_URL: process.env.UV_INDEX_URL, UV_PYTHON: process.env.UV_PYTHON };
   process.env.UV_INDEX_URL = 'https://evil.example/simple';
   process.env.UV_PYTHON = '/evil/python';
   try {
     const uvx = '/Users/u/.local/bin/uvx';
-    assert.equal(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true }), {}, 'Medium agents', trust, 'enforce'), `unity mcp: filled ${cache} with its package for Medium agents`);
+    assert.equal(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true }), {}, 'Medium agents', trust, 'enforce'), `unity mcp: filled ${cache} with its package for Medium agents (2 files, downloaded, copied from the daemon's uv cache)`);
+    assert.equal(fs.readFileSync(path.join(cache, 'archive-v0', 'abc', 'mod.py'), 'utf8'), 'x = 1', "w8101: the fill reaches the agents' cache by copy");
+    assert.ok(fs.existsSync(path.join(cache, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv')));
+    assert.ok(!fs.existsSync(path.join(cache, 'interpreter-v6')), 'only the wheel, archive and index buckets');
     assert.deepEqual(calls.map((c) => c.bin), ['/Users/u/.local/bin/uv', '/Users/u/.local/bin/uv', '/Users/u/.local/bin/uv']);
     assert.deepEqual(calls[0].args, ['python', 'find', '--system', '--no-project', '--no-python-downloads']);
     const [off, on] = [calls[1].args, calls[2].args];
@@ -215,11 +228,11 @@ test('w8023 enforce: the cache is filled by uv pip install --target, from PyPI, 
       assert.ok(!a.includes('-c'), 'no python run');
     }
     assert.ok(calls.slice(1).every((c) => c.target), 'the target folder exists while uv runs');
-    assert.deepEqual(fs.readdirSync(path.join(trust.appDir, 'uv-warm')), [], 'and is gone after');
+    assert.deepEqual(fs.readdirSync(path.join(trust.appDir, 'uv-warm')), ['cache'], "and is gone after; the daemon's own cache stays");
     for (const c of calls) {
       assert.equal(c.env.UV_INDEX_URL, undefined, "the daemon's index variables are dropped (w8033 finding 5)");
       assert.equal(c.env.UV_PYTHON, undefined);
-      assert.deepEqual([c.env.UV_CACHE_DIR, c.env.UV_NO_CONFIG, c.env.UV_PYTHON_DOWNLOADS, c.env.UV_NO_MANAGED_PYTHON], [cache, '1', 'never', undefined]);
+      assert.deepEqual([c.env.UV_CACHE_DIR, c.env.UV_NO_CONFIG, c.env.UV_PYTHON_DOWNLOADS, c.env.UV_NO_MANAGED_PYTHON], [own, '1', 'never', undefined], "w8101: every uv run of the warm uses the daemon's own cache, never the agents'");
     }
     // Already there: one offline install and nothing online.
     calls.length = 0;
@@ -270,4 +283,52 @@ test('w8023 enforce: the daemon passes daemon.json uvWarmGuard to every warm, un
   const calls = src.split('warmUvCache(').slice(1);
   assert.ok(calls.length >= 2);
   for (const c of calls) assert.match(c.slice(0, c.indexOf('\n')), /, uvWarmGuardOf\(this\.cfg\.uvWarmGuard\)\)/, `a warm without the guard setting: ${c.slice(0, 120)}`);
+});
+
+test('w8101: the warm copies wheel, archive and index entries into the agents\' cache, never through a link a worker planted', async () => {
+  const { copyUvCacheEntries } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvcopy-'));
+  const put = (p: string, s: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+  const from = path.join(tmp, 'own');
+  put(path.join(from, 'archive-v0', 'a', 'mod.py'), 'daemon');
+  put(path.join(from, 'archive-v0', 'b', 'pkg', 'mod.py'), 'daemon');
+  put(path.join(from, 'wheels-v8', 'pypi', 'm', '1.0-py3-none-any.msgpack'), 'wheel');
+  put(path.join(from, 'simple-v28', 'pypi', 'm.rkyv'), 'index new');
+  put(path.join(from, 'interpreter-v6', 'probe'), 'not copied');
+  put(path.join(from, 'archive-v0', '.tmpX', 'half'), 'not copied');
+  const to = path.join(tmp, 'agents');
+  put(path.join(to, 'archive-v0', 'a', 'mod.py'), 'agent');
+  put(path.join(to, 'simple-v28', 'pypi', 'm.rkyv'), 'index old');
+  try {
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 3, dirs: 5 });
+    assert.equal(fs.readFileSync(path.join(to, 'archive-v0', 'a', 'mod.py'), 'utf8'), 'agent', 'an archive folder already there is kept whole');
+    assert.equal(fs.readFileSync(path.join(to, 'archive-v0', 'b', 'pkg', 'mod.py'), 'utf8'), 'daemon');
+    assert.equal(fs.readFileSync(path.join(to, 'simple-v28', 'pypi', 'm.rkyv'), 'utf8'), 'index new', 'an index entry that differs is replaced');
+    assert.ok(!fs.existsSync(path.join(to, 'interpreter-v6')) && !fs.existsSync(path.join(to, 'archive-v0', '.tmpX')));
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 0, dirs: 0 }, 'a second copy writes nothing');
+    // A link a worker planted, at a bucket or deeper, stops the copy before anything is written through it.
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(outside);
+    for (const at of [['simple-v28'], ['wheels-v8', 'pypi'], ['archive-v0']]) {
+      const t = path.join(tmp, `agents-${at.join('-')}`);
+      fs.mkdirSync(path.join(t, ...at.slice(0, -1)), { recursive: true });
+      fs.symlinkSync(outside, path.join(t, ...at), 'junction');
+      await assert.rejects(copyUvCacheEntries(from, t), /is a link|leads outside/, at.join('/'));
+      assert.deepEqual(fs.readdirSync(outside), [], `nothing written through ${at.join('/')}`);
+    }
+    // A link where a file goes is refused, not followed.
+    const t2 = path.join(tmp, 'agents-file');
+    put(path.join(t2, 'simple-v28', 'pypi', 'other'), '');
+    const victim = path.join(outside, 'victim');
+    fs.writeFileSync(victim, 'keep');
+    try { fs.symlinkSync(victim, path.join(t2, 'simple-v28', 'pypi', 'm.rkyv'), 'file'); } catch { /* no symlink right on this Windows account: the junction cases cover it */ }
+    if (fs.existsSync(path.join(t2, 'simple-v28', 'pypi', 'm.rkyv'))) await assert.rejects(copyUvCacheEntries(from, t2), /is a link|leads outside/);
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'keep');
+    // The agents' cache itself as a link is refused too.
+    const t3 = path.join(tmp, 'agents-link');
+    fs.symlinkSync(outside, t3, 'junction');
+    await assert.rejects(copyUvCacheEntries(from, t3), /is a link or not a folder|leads outside/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
