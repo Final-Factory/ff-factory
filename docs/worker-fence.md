@@ -1231,8 +1231,38 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
 - before a Bash command with `rm -r`, `rm -rf` or `rm --recursive` runs, it reads the folders it names (`$TMPDIR`, `$TMP`,
   `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
   substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
-  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Not read (the command
-  runs): a `bash -c` nested inside another one's double quotes (`\"`), and a `cd` in a subshell carries on past its `)`;
+  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Since w8083 (reviews
+  w8093, w8109, w8116 and w8119) **two readings run, and a folder either names is walked**. Main's flat reading
+  (`flatRmTargets`, unchanged from before w8083) cuts the command at `;`, `&&`, `||`, `&`, `|` and newlines and carries
+  the folder of a `cd` through every bracket and pipe. The structured reading (`structuredRmTargets`, from
+  `shellTokens`) follows the shell's structure: a `cd` inside `( … )` ends at its `)` (a `)` after a quoted word too:
+  `(cd x && git commit -m "m"); rm -rf y`); a `cd` in `{ …; }` carries on; a `cd` in a pipeline stage reaches neither
+  the next stage nor the next command (bash runs each stage in a subshell), and that holds at each level, so `ls | (cd
+  a; rm -rf b)` is judged as `a/b`. A function's body (`f() { … }`, `f() ( … )`, `function f { … }`) runs nothing where
+  it is defined, so its `cd` is dropped at its end; a later call of a function whose body ran `cd` forgets the folder.
+  Outside double quotes, `$( … )`, `$(( … ))`, backquotes, `$'…'`, `<( … )`, `>( … )` and an array `name=( … )` are one
+  word whole (inside double quotes only `$( … )` and backquotes are: `"tests fail =("` is text), and a `(` inside a
+  word (an extglob `@(a|b)`) is text to its `)`: their `;`, `|`, `(` and `)` are not this shell's, and a `cd` inside
+  them changes no folder here. A redirection (`2>/dev/null`, `> log`) is no path to rm, and an `eval` whose string runs
+  `cd` forgets the folder after it. The structured reading gives up, leaving main's alone, where the structure cannot be
+  read: the word `case` anywhere (its patterns end in a bare `)`, after `then`, `do` or `else` too); a bracket, quote,
+  backquote, `$'…'` or substitution the line never closes (`${x:-(}`); a bracket that closes nothing or the other
+  kind. Main's folders are walked first, in main's order, and the structured reading's after them (review w8124: the
+  budget is shared by the whole command), and both readings run before the budget's clock starts, in time linear in
+  the line (review w8132: reading a 140 KB line spent main's 200 ms; review w8146: the `eval` branch's `cd` check took
+  37 s on 200,000 newlines), and a throw in the structured reading leaves
+  main's alone (review w8141: 80,000 targets in an `eval` threw a RangeError that lost main's), so the guard reaches every folder main reached
+  within that budget (a fuzz test checks the set, junction tests the order and a long line); the structured reading adds the
+  folders bash really deletes in where main guessed wrong, and main's false refusals stay (`(cd x && git log | head);
+  rm -rf y` still walks `x/y`, which bash does not delete, besides `./y`). Not read by either (the command runs,
+  nothing is refused; w8074's, w8080's, w8093's, w8109's, w8116's and w8119's reviews): `eval` nested more than 3
+  deep; an `rm` inside `$( … )`, backquotes, `<( … )`, `>( … )` or `name=( … )`; an `rm` after `xargs`; a `bash -c`
+  nested inside another one's double quotes (`\"`: the word splitter closes the quote there). Read wrongly by both: a
+  here-document's body is read as commands, so an `rm -rf` line in it may be refused though it only goes to a file;
+  and a `cd` in a `case` branch (`case q in q) cd c ;; esac; rm -rf d`) is not seen, as on main;
+- the `rd` and Remove-Item advice drops a trailing separator (`rm -rf a/`: a quoted `"…\a\"` would read as `\"` in bash;
+  review w8124); a drive's root as the target (`rm -rf V:/`) gets no `rd` command (its quoted `"V:\"` would read as an escaped quote in
+  bash): the refusal says to delete only the folders on it you made;
 - it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000
   entries or 200 ms), reading each folder entry by entry so a huge flat folder stops at the budget too;
 - a link found: **refused**, naming `` cmd //c rd //s //q "<winpath>" `` and Remove-Item (config `junctionRmFence` "on",

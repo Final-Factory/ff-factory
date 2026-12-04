@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
 import { labelProblem, readProblem } from './agentNode.ts';
+import { isLink, openRegular, readRegularFile } from './fsLink.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
 
 /**
@@ -77,26 +78,112 @@ export type AgentUvGhResult = { dir: string; status: 'current' | 'installed' };
  * 3a, when the folder was Low: a worker could have added a file beside the programs (a DLL uv.exe loads), and the daemon's
  * Medium pass, which runs before `worker.ts tools` on an update, relabels such a copy Medium, so its labels no longer show it.
  */
-type Stamp = { version: string; archive: string; tree?: true; files: Record<string, string> };
-const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+type Stamp = { version: string; archive: string; tree?: true; files: Record<string, string>; sizes?: Record<string, number> };
 
-/** Every file under `dir` ('/'-separated, sorted) with its SHA-256, and those with another hard link. */
-export function tree(dir: string): { files: Record<string, string>; linked: string[] } {
-  const files: Record<string, string> = {};
+/**
+ * The SHA-256 of regular file `file`, which must hold exactly `size` bytes (the size the walk saw: a file renamed in since, a
+ * sparse gigabyte one, is refused from its size, never read), read in 1 MiB chunks through openRegular (no FIFO, link or folder,
+ * opened without waiting for a writer: the daemon hashes copies a worker may write, w8106). Throws on a refusal.
+ */
+export function sha256File(file: string, size: number): string {
+  const o = openRegular(file, size);
+  if (!('fd' in o)) throw new Error('missing' in o ? `${file} is gone` : o.refused);
+  try {
+    if (o.size !== size) throw new Error(`${file} holds ${o.size} bytes, not the ${size} it had when looked at`);
+    const h = crypto.createHash('sha256');
+    const b = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(1, size)));
+    for (let left = size; left > 0; ) {
+      const n = fs.readSync(o.fd, b, 0, Math.min(b.length, left), null);
+      if (n === 0) throw new Error(`${file} ended before its ${size} bytes`);
+      h.update(b.subarray(0, n));
+      left -= n;
+    }
+    return h.digest('hex');
+  } finally {
+    fs.closeSync(o.fd);
+  }
+}
+
+/** What a walk of a folder a worker may write is held to: every entry (folders, links and the rest too) counts against `maxEntries`; a folder deeper than `maxDepth` is too deep. */
+export interface WalkLimits {
+  maxEntries?: number;
+  maxDepth?: number;
+}
+
+/**
+ * What is under `dir` from lstat calls alone, nothing opened or read (w8106, review 16): each regular file's size (names
+ * '/'-separated, sorted), those with another hard link, and `odd`, every entry that is neither a regular file nor a real folder
+ * (a link, a junction, a FIFO, a device). A folder that is a link or a junction is never entered. Past the limits (`over`) the
+ * walk stops where it is: a folder is read entry by entry (opendir), never whole, so 100,000 empty folders cost no more than the
+ * limit. `visit` hears every entry's lstat (the memo's signature).
+ */
+export function inventory(dir: string, limits: WalkLimits = {}, visit?: (rel: string, st: fs.Stats) => void): { sizes: Record<string, number>; linked: string[]; odd: string[]; over: boolean } {
+  const maxEntries = limits.maxEntries ?? Infinity;
+  const maxDepth = limits.maxDepth ?? Infinity;
+  // no prototype: a file named __proto__ is a key like any other (w8106 review 4)
+  const sizes: Record<string, number> = Object.create(null);
   const linked: string[] = [];
-  const walk = (rel: string) => {
-    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      const r = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isDirectory()) walk(r);
-      else {
-        const p = path.join(dir, r);
-        files[r] = sha(p);
-        if (fs.lstatSync(p).nlink > 1) linked.push(r);
+  const odd: string[] = [];
+  let seen = 0;
+  let over = false;
+  // the top folder too is never a link or a junction (w8106 review 3: a link at the copy's folder was walked and hashed outside)
+  const top = fs.lstatSync(dir);
+  if (!top.isDirectory() || isLink(dir)) throw new Error(`${dir} is ${top.isSymbolicLink() || isLink(dir) ? 'a link or a junction' : 'not a folder'}`);
+  const walk = (rel: string, depth: number, want: fs.Stats) => {
+    if (depth > maxDepth) {
+      over = true;
+      return;
+    }
+    const names: string[] = [];
+    const at = path.join(dir, rel);
+    const d = fs.opendirSync(at);
+    // the folder opened is the one looked at: one swapped for a link between the lstat and the open is refused (its names unread)
+    const now = fs.lstatSync(at);
+    if (now.ino !== want.ino || now.dev !== want.dev || !now.isDirectory() || isLink(at)) {
+      d.closeSync();
+      throw new Error(`${at} was replaced while it was walked`);
+    }
+    try {
+      for (let e = d.readSync(); e; e = d.readSync()) {
+        if (++seen > maxEntries) {
+          over = true;
+          return;
+        }
+        names.push(e.name);
       }
+    } finally {
+      d.closeSync();
+    }
+    for (const n of names.sort()) {
+      if (over) return;
+      const r = rel ? `${rel}/${n}` : n;
+      const p = path.join(dir, r);
+      const st = fs.lstatSync(p);
+      visit?.(r, st);
+      if (st.isDirectory()) {
+        if (isLink(p)) odd.push(r);
+        else walk(r, depth + 1, st);
+      } else if (st.isFile() && !(process.platform === 'win32' && isLink(p))) {
+        sizes[r] = st.size;
+        if (st.nlink > 1) linked.push(r);
+      } else odd.push(r);
     }
   };
-  walk('');
-  return { files, linked };
+  walk('', 1, top);
+  return { sizes, linked, odd, over };
+}
+
+/**
+ * Every regular file under `dir` ('/'-separated, sorted) with its SHA-256 and its size, and those with another hard link. Throws
+ * on any `odd` entry (inventory: a link, a junction, a FIFO, a device), which it never follows or hashes: a copy holding one is
+ * never "exactly the stamped files" (w8106 review: a caller comparing only `files` must not pass a planted link).
+ */
+export function tree(dir: string): { files: Record<string, string>; sizes: Record<string, number>; linked: string[]; odd: string[] } {
+  const inv = inventory(dir);
+  if (inv.odd.length) throw new Error(`${dir} holds an entry that is not a regular file or a folder (${inv.odd.slice(0, 3).join(', ')}${inv.odd.length > 3 ? ', ...' : ''})`);
+  const files: Record<string, string> = Object.create(null);
+  for (const [r, size] of Object.entries(inv.sizes)) files[r] = sha256File(path.join(dir, r), size);
+  return { files, sizes: inv.sizes, linked: inv.linked, odd: inv.odd };
 }
 
 /** A stage or a put-aside copy this old is a crashed run's (w7041 review N2, N3), never one in flight. */
@@ -130,24 +217,54 @@ export function tidyLeftovers(tools: string, name: string, now: number): void {
   }
 }
 
+/** What `stamped` refuses to look at, for a folder a worker may write: past the walk's limits (every entry counts), or more than `maxBytes` in all its files. */
+export interface StampLimits extends WalkLimits {
+  maxBytes?: number;
+}
+
 /**
  * Whether the copy at `dir` is the pinned one, from its stamp: it names the pinned archive, it is a whole-tree stamp (w7064
- * review), and the files there are exactly the stamped ones, none with another hard link; else false and why. As agentGit.ts: a Low worker writes here, so a program is never run to ask (w5717).
+ * review), and the files there are exactly the stamped ones, regular files only, none with another hard link; else false and why. As agentGit.ts: a Low worker writes here, so a program is never run to ask (w5717).
+ *
+ * The daemon asks this about copies a worker can write (the sccache on macOS and Linux), and never stops its event loop on what a
+ * worker made (w8106): the stamp is read as a small regular file (readRegularFile: a FIFO or a link there is refused), the names,
+ * kinds and sizes are compared with the stamp from lstat calls alone (a bounded walk with `limits`), and a copy that differs
+ * there, holds an entry that is no regular file, or is over `limits` is refused without a byte hashed. Only then are the files
+ * hashed, each opened without waiting for a writer and held to the size the walk saw.
  */
-export function stamped(s: Pick<Spec, 'exes'> & { pin: Pick<PinnedTool, 'version'> }, dir: string, stampFile: string, archive: string): { ok: boolean; why: string } {
-  if (!s.exes.every((e) => fs.existsSync(path.join(dir, e)))) return { ok: false, why: 'none there' };
+export function stamped(s: Pick<Spec, 'exes'> & { pin: Pick<PinnedTool, 'version'> }, dir: string, stampFile: string, archive: string, limits: StampLimits = {}): { ok: boolean; why: string } {
+  if (!s.exes.every((e) => fs.lstatSync(path.join(dir, e), { throwIfNoEntry: false }) !== undefined)) return { ok: false, why: 'none there' };
+  let read;
   try {
-    const st = JSON.parse(fs.readFileSync(stampFile, 'utf8')) as Stamp;
+    read = readRegularFile(stampFile);
+  } catch (e) {
+    return { ok: false, why: `no stamp of its install (${stampFile}: ${(e as Error).message})` };
+  }
+  if (!('text' in read)) return { ok: false, why: `no stamp of its install (${stampFile}${'refused' in read ? `: ${read.refused}` : ''})` };
+  try {
+    const st = JSON.parse(read.text) as Stamp;
     if (st.version !== s.pin.version || st.archive !== archive) return { ok: false, why: `a stamp of another build (${stampFile})` };
     if (st.tree !== true) return { ok: false, why: `a stamp from before w7004 step 3a, when a Low worker could write it (${stampFile})` };
-    const now = tree(dir);
+    const now = inventory(dir, limits);
+    const list = (names: string[]) => `${names.slice(0, 3).join(', ')}${names.length > 3 ? ', ...' : ''}`;
+    if (now.over) return { ok: false, why: `more than ${limits.maxEntries ?? 'any number of'} entries, or folders more than ${limits.maxDepth ?? 'any'} deep` };
+    if (now.odd.length) return { ok: false, why: `an entry that is not a regular file (${list(now.odd)})` };
     const want = st.files ?? {};
-    const changed = [...new Set([...Object.keys(want), ...Object.keys(now.files)])].filter((k) => want[k] !== now.files[k]).sort();
-    if (changed.length) return { ok: false, why: `files that are not the ones stamped in ${stampFile} (${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', ...' : ''})` };
-    if (now.linked.length) return { ok: false, why: `a file with another hard link (${now.linked.slice(0, 3).join(', ')})` };
+    const has = (o: object, k: string) => Object.hasOwn(o, k);
+    const changed = [...new Set([...Object.keys(want), ...Object.keys(now.sizes)])]
+      .filter((k) => !has(want, k) || !has(now.sizes, k) || (st.sizes !== undefined && st.sizes[k] !== now.sizes[k]))
+      .sort();
+    if (changed.length) return { ok: false, why: `files that are not the ones stamped in ${stampFile} (${list(changed)})` };
+    const bytes = Object.values(now.sizes).reduce((x, y) => x + y, 0);
+    if (limits.maxBytes !== undefined && bytes > limits.maxBytes) return { ok: false, why: `${bytes} bytes in its files, more than the ${limits.maxBytes} it is checked up to` };
+    if (now.linked.length) return { ok: false, why: `a file with another hard link (${list(now.linked)})` };
+    const differs = Object.keys(want)
+      .sort()
+      .filter((k) => sha256File(path.join(dir, k), now.sizes[k]!) !== want[k]);
+    if (differs.length) return { ok: false, why: `files that are not the ones stamped in ${stampFile} (${list(differs)})` };
     return { ok: true, why: 'stamped' };
-  } catch {
-    return { ok: false, why: `no stamp of its install (${stampFile})` };
+  } catch (e) {
+    return { ok: false, why: `no stamp of its install (${stampFile})${e instanceof Error && !(e instanceof SyntaxError) ? `: ${e.message}` : ''}` };
   }
 }
 

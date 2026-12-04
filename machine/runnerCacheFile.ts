@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { ownFolderUnder, pinnedOps, readRegularText, writeFresh, type PinnedOp } from '../server/fsLink.ts';
 
 /**
  * w7864: where a CI runner finds the machine's compile cache. The daemon writes one file per runner, `<work folder>/.ff-compile-cache.env`
@@ -68,19 +69,20 @@ export interface RunnerCacheFilesDeps {
   /** Writes through a temp file in the same folder and a rename. */
   write?: (file: string, text: string) => void;
   remove?: (file: string) => void;
+  /** Makes the write or the removal in the work folder, checked (and with `make`, made) as a real folder under the root with no gap for a swap (pinnedOps; tests stand in). Used when `write` and `remove` are not given. */
+  pinned?: (root: string, folder: string, opts: { make?: boolean }, ops: PinnedOp[]) => Promise<void>;
   log: (line: string) => void;
 }
 
+/**
+ * Writes `file` whole through a fresh temp in its folder (`wx`, a stale one unlinked first) and a rename, which replaces a link or
+ * a FIFO planted at the name itself, never what it leads to (w8106, review 13). The folder is made and checked first: a real
+ * folder of its own under the folder above it, no link or junction on the way (the daemon's tick checks it from the worker root).
+ */
 export function writeAtomic(file: string, text: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tmp, text);
-    fs.renameSync(tmp, file);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
+  const dir = path.dirname(file);
+  ownFolderUnder(path.dirname(dir), dir, { make: true });
+  writeFresh(file, text, true);
 }
 
 /** Keeps each runner's `.ff-compile-cache.env` as the daemon's compile cache setting says: written when its content changes, deleted when there is no cache. Never restarts anything. */
@@ -98,8 +100,7 @@ export class RunnerCacheFiles {
     this.busy = true;
     try {
       const read = this.d.read ?? readText;
-      const write = this.d.write ?? writeAtomic;
-      const remove = this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true }));
+      const pinned = this.d.pinned ?? pinnedOps;
       for (const r of await this.d.runners()) {
         const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !this.d.serves(r.root) ? 'it does not serve ffu' : undefined;
         const dir = skip ? undefined : runnerWorkFolder(r.root, this.d.platform, read);
@@ -116,13 +117,29 @@ export class RunnerCacheFiles {
         const file = (this.d.platform === 'win32' ? path.win32 : path.posix).join(dir, RUNNER_CACHE_FILE);
         try {
           const want = runnerCacheText(this.d.env(r.root));
+          // w8106 (review 13): a job can write _work, so the work folder must be a real folder of its own under the worker root,
+          // no link or junction on the way, before the daemon (outside every fence) reads, writes or removes anything in it
+          // a look by path first (a read through a swapped folder only sees another file by that name, O_NOFOLLOW and never a
+          // FIFO); the change itself is made by pinnedOps in the folder it checks
+          try {
+            ownFolderUnder(this.d.root, dir);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+            if (want === undefined) continue; // no folder: no file to remove
+          }
           const have = read(file);
+          const change = async (op: PinnedOp, legacy: () => void) => {
+            if (this.d.write || this.d.remove) {
+              ownFolderUnder(this.d.root, dir, { make: op.op === 'write' });
+              legacy();
+            } else await pinned(this.d.root, dir, { make: op.op === 'write' }, [op]);
+          };
           if (want === undefined) {
-            if (have === undefined) continue;
-            remove(file);
+            if (have === undefined && !presentAt(file)) continue;
+            await change({ op: 'remove', name: RUNNER_CACHE_FILE }, () => (this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true })))(file));
             this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
           } else if (have !== want) {
-            write(file, want);
+            await change({ op: 'write', name: RUNNER_CACHE_FILE, text: want, rename: true }, () => (this.d.write ?? writeAtomic)(file, want));
             this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
           }
           this.said.delete(r.root);
@@ -144,10 +161,13 @@ export class RunnerCacheFiles {
   }
 }
 
-function readText(file: string): string | undefined {
+/** A regular file's text, or undefined (w8106, review 15): a FIFO or a link a job planted reads as no file, never waits for a writer. */
+const readText = (file: string): string | undefined => readRegularText(file);
+
+function presentAt(file: string): boolean {
   try {
-    return fs.readFileSync(file, 'utf8');
+    return fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
   } catch {
-    return undefined;
+    return true;
   }
 }

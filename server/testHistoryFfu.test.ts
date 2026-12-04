@@ -93,7 +93,7 @@ test('w7904: the CI collector reads ffu artifacts by prefix, labels gate and mai
     run: async (_repo, runId) => ({ event: runId >= 30 ? 'push' : 'pull_request', attempt: 1, prs: runId >= 30 ? [] : [1501], url: `u${runId}`, status: 'completed' }),
     download: async (_repo, runId, _name, dir) => {
       downloads++;
-      fs.writeFileSync(path.join(dir, 'r.json'), files[runId] ?? '');
+      fs.writeFileSync(path.join(dir, `r${runId}.json`), files[runId] ?? '');
     },
     // between the gate's heads only a test file changed: the failure was the test's own
     diff: async (_repo, sha) => new Map(sha === 'aaa' ? [['crates/ffu-sim/src/belt/tests.rs', '1']] : [['crates/ffu-sim/src/belt/tests.rs', '2']]),
@@ -157,4 +157,79 @@ test("w7904: gate tuning reads the game repo's tests only", async () => {
   h.applyBatchVerdict(2, { culprits: [{ sha: 'abcdef1234', pr: 6, tests: ['A.T.b'] }] });
   const misses = await findMisses(h, GAME_REPO, async () => undefined, 0);
   assert.deepEqual(misses.map((m) => m.test), ['A.T']);
+});
+
+// w8158: a Windows runner kept earlier jobs' records in its upload folder, and later artifacts carried them again.
+const dayOf = (h: TestHistory, name: string) =>
+  h.all('SELECT d.source, d.runs, d.passes, d.fails FROM test_days d JOIN tests t ON t.id = d.test_id WHERE t.name = ? ORDER BY d.source', name).map((r) => ({ ...r }));
+const ffuRun = (artifact: number, file: string, source: 'pr-gate' | 'master-batch' = 'pr-gate', ciFile = true) => ({
+  source, key: `gh:${artifact}:${file}`, repo: FFU_REPO, finished: iso(0), mode: 'gate-gpu-Windows', ...(ciFile ? { ciFile: { file, artifact } } : {}),
+});
+const OLD = [tc('ffu-world/it::world_identity', 'fail'), tc('ffu-world/it::ok', 'pass')];
+
+test('w8158: one ffu record file is one run, whichever artifact carries it and in whatever order they are read', () => {
+  const h = history();
+  assert.equal(h.addRun(ffuRun(30, 'a.json'), OLD).added, true, 'a later artifact read first');
+  assert.equal(h.addRun(ffuRun(40, 'a.json'), OLD).added, false, 'a still later copy is not counted');
+  assert.equal(h.addRun(ffuRun(20, 'a.json'), OLD).added, true, 'the artifact that wrote it replaces the later copy');
+  assert.equal(h.addRun(ffuRun(30, 'a.json'), OLD).added, false);
+  assert.deepEqual(h.all("SELECT key FROM runs").map((r) => r.key), ['gh:20:a.json']);
+  assert.equal(labelOf(h, 'ffu-world/it::world_identity').length, 1);
+  assert.deepEqual(dayOf(h, 'ffu-world/it::world_identity'), [{ source: 'pr-gate', runs: 1, passes: 0, fails: 1 }]);
+  assert.deepEqual(dayOf(h, 'ffu-world/it::ok'), [{ source: 'pr-gate', runs: 1, passes: 1, fails: 0 }]);
+});
+
+test('w8158: the copies stored before ci_files are dropped once, the oldest artifact kept, their day counts taken out', () => {
+  const h = history();
+  h.addRun({ ...ffuRun(10, 'a.json', 'pr-gate', false) }, OLD);
+  h.addRun({ ...ffuRun(12, 'a.json', 'master-batch', false) }, OLD);
+  h.addRun({ ...ffuRun(11, 'a.json', 'pr-gate', false) }, OLD);
+  h.addRun({ ...ffuRun(11, 'b.json', 'pr-gate', false) }, [tc('ffu-world/it::ok', 'pass')]);
+  h.addRun({ ...ffuRun(13, 'm.json', 'master-batch', false) }, OLD);
+  h.addRun({ ...ffuRun(14, 'm.json', 'master-batch', false) }, OLD);
+  h.addRun({ source: 'pr-gate', key: 'gh:15', repo: GAME_REPO, finished: iso(0) }, [tc('A.T.x', 'fail')]);
+  assert.equal(labelOf(h, 'ffu-world/it::world_identity').length, 5);
+  assert.deepEqual(h.dedupeCiFiles(), { files: 2, dropped: 3, failures: 3, inexact: 1 });
+  assert.equal(h.dedupeCiFiles(), undefined, 'once per database');
+  assert.deepEqual(h.all('SELECT key FROM runs ORDER BY key').map((r) => r.key), ['gh:10:a.json', 'gh:11:b.json', 'gh:13:m.json', 'gh:15']);
+  assert.equal(labelOf(h, 'ffu-world/it::world_identity').length, 2);
+  assert.deepEqual(dayOf(h, 'ffu-world/it::world_identity'), [
+    { source: 'master-batch', runs: 1, passes: 0, fails: 1 },
+    { source: 'pr-gate', runs: 1, passes: 0, fails: 1 },
+  ]);
+  // m.json's dropped master-batch copy kept no passes in results: its pass stays in the day count (inexact: 1)
+  assert.deepEqual(dayOf(h, 'ffu-world/it::ok'), [
+    { source: 'master-batch', runs: 2, passes: 2, fails: 0 },
+    { source: 'pr-gate', runs: 2, passes: 2, fails: 0 },
+  ]);
+  assert.equal(h.addRun(ffuRun(16, 'a.json'), OLD).added, false, 'a later copy of a file stored before ci_files is not counted');
+});
+
+test('w8158: the CI collector counts a record file carried by later artifacts once', async () => {
+  const now = T0 + 3600_000;
+  const h = history(now);
+  const art = (id: number, runId: number): ArtifactRef => ({ id, name: `${FFU_ARTIFACT_PREFIX}gate-gpu-Windows-0-1`, created: iso(runId), expired: false, runId, sha: `s${runId}`, branch: 'feat' });
+  const rec = (tests: TestCase[]) => JSON.stringify({ version: 1, repo: FFU_REPO, mode: 'parallel', started: iso(-5), finished: iso(0), machine: 'ffu-lothdesktop-2', head: 'x', job: 'gate-gpu', tests });
+  const held: Record<number, Record<string, string>> = {
+    1: { 'r1.json': rec(OLD) },
+    2: { 'r1.json': rec(OLD), 'r2.json': rec([tc('ffu-world/it::ok', 'pass')]) },
+    3: { 'r1.json': rec(OLD), 'r2.json': rec([tc('ffu-world/it::ok', 'pass')]), 'r3.json': rec([tc('ffu-world/it::ok', 'pass')]) },
+  };
+  const gh: TestHistoryGh = {
+    artifacts: async (repo, name, page) => (repo === FFU_REPO && name === '' && page === 1 ? [art(103, 3), art(102, 2), art(101, 1)] : []),
+    run: async (_repo, runId) => ({ event: 'pull_request', attempt: 1, prs: [1600 + runId], url: `u${runId}`, status: 'completed' }),
+    download: async (_repo, runId, _name, dir) => {
+      for (const [f, body] of Object.entries(held[runId]!)) fs.writeFileSync(path.join(dir, f), body);
+    },
+    diff: async () => new Map(),
+  };
+  const ci = new TestHistoryCi({ cfg: { dataDir: tmpDir('test-history-ffu-ci-') }, history: h, gh, now: () => now });
+  await ci.look();
+  assert.deepEqual(h.all("SELECT key, pr FROM runs ORDER BY key").map((r) => ({ ...r })), [
+    { key: 'gh:101:r1.json', pr: 1601 },
+    { key: 'gh:102:r2.json', pr: 1602 },
+    { key: 'gh:103:r3.json', pr: 1603 },
+  ]);
+  assert.equal(labelOf(h, 'ffu-world/it::world_identity').length, 1);
+  assert.deepEqual(dayOf(h, 'ffu-world/it::ok'), [{ source: 'pr-gate', runs: 3, passes: 3, fails: 0 }]);
 });

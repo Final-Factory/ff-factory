@@ -55,6 +55,7 @@ const NOT_GIT: Record<string, string> = {
   'server/agentNode.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedPosixNode, w7004)",
   'scripts/worker/elevatedRun.ts|cmd': 'System32 powershell.exe and icacls.exe by full path (systemExe), for the elevated steps\' protected route (w7036)',
   'scripts/worker/baselineEnforce.ts|psExe': 'System32 powershell.exe by full path (elevatedTools), for the baseline runner\'s enforce reads as SYSTEM (w7327)',
+  'server/fsLink.ts|process.execPath': "the daemon's own node (process.execPath) running PINNED_CHILD, a fixed script that writes or removes one named file in a folder under the worker root (pinnedOps, w8106)",
   'server/tmpWriteFence.ts|cygpath': "Git for Windows' cygpath.exe (cygpathCandidates), asked only `cygpath -w /tmp` (gitBashTmpSync, w7771)",
   'server/spawnThread.ts|m.cmd': 'whatever execFileOffThread is given: its callers fence git (proc.run), and the lint checks each caller as a spawner (w6077)',
   'server/spawnThread.ts|cmd': 'the same, on the main thread when the spawn thread is off: its callers fence git (proc.run; w6077)',

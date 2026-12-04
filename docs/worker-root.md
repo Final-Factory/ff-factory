@@ -1583,9 +1583,11 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     - The next run rebuilds those environments from the kept wheels, with no download. A project's own `.venv` is not in
       the cache and stays.
     - Measured on agent18's clone: 98,766 files (3.1 GiB) of 4.0 GB went in 24 s.
+    - The time of a slot's last prune is kept in `.ff-uv-pruned` in its slot folder, so a daemon restart does not prune
+      again (w8144). A refresh never runs on a slot while its prune does.
     - A failed prune is tried again in an hour.
   - *The seeds* (`boundSeeds`, daily): pip, npm, nuget and upm (`bound: "entries"`) stay under 5 GB each
-    (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by the time they reached the seed, down to 80%
+    (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by when they were last written in a slot (the copy keeps file times), down to 80%
     of the cap. An entry younger than 30 days never goes, and a missing entry is only downloaded again. Playwright's browsers
     (`"warn"`) are only reported over the cap, because a missing browser needs `playwright install` rather than a download.
     uv's seed has its own daily `uv cache prune` (`UvCachePruner`). cargo's seed never grows (w5616). Measured on

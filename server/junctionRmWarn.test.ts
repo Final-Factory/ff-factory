@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmSignalLine, junctionRmUnfinishedNote, rmRecursiveTargets, shellString, walkBudget } from './junctionRmWarn.ts';
+import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmSignalLine, junctionRmUnfinishedNote, flatRmTargets, rmRecursiveTargets, shellString, shellTokens, structuredRmTargets, walkBudget } from './junctionRmWarn.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import { sandboxGuard } from './guard.ts';
@@ -195,6 +195,248 @@ test('w8074: the rd command a refusal names, run in Git Bash, deletes only the f
     execFileSync(gitBash!, ['-c', rd], { stdio: 'ignore', cwd: t.root });
     assert.ok(!fs.existsSync(spaced), 'the named folder is gone');
     assert.ok(fs.existsSync(path.join(sibling, 'keep.txt')), 'the sibling without the space is kept');
+    assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), "the junction's target is kept");
+  } finally {
+    t.done();
+  }
+});
+
+test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, and an unmatched ) forgets the folder', () => {
+  const sb = (x: string) => 'V:\\ffw\\sandboxes\\sb1\\' + x;
+  for (const [c, want] of [
+    ['( cd X ); rm -rf j', [sb('j')]],
+    ['(cd X) && rm -rf j', [sb('j')]],
+    ['(cd X; rm -rf a); rm -rf b', [sb('X\\a'), sb('b')]],
+    ['((cd X); rm -rf a); rm -rf b', [sb('a'), sb('b')]],
+    ['( cd X ); cd Y; rm -rf j', [sb('Y\\j')]],
+    ['{ cd X; }; rm -rf j', [sb('X\\j')]],
+    ['cd X | cat; rm -rf j', [sb('j')]],
+    ['echo "a)"; rm -rf j', [sb('j')]],
+    // A ) with no ( : the command is read flat, as main read it (review w8116).
+    ['x); rm -rf j; rm -rf /v/ffw/tmp/k', [sb('j'), 'V:\\ffw\\tmp\\k']],
+    // A cd in eval's string changes this shell's folder: forgotten, not guessed.
+    ['eval "cd X"; rm -rf j', []],
+    ['eval "rm -rf a"; rm -rf j', [sb('a'), sb('j')]],
+    ['eval "echo cd"; rm -rf j', [sb('j')]],
+    // Review w8093 medium 1: a ) after a quoted last word closes the subshell too.
+    ['(cd repo && git commit -m "msg"); rm -rf build', [sb('build')]],
+    ["(cd 'sub'); (cd x); rm -rf y", [sb('y')]],
+    ['(cd "a b"); rm -rf y', [sb('y')]],
+    ['(echo ")"; cd x); rm -rf y', [sb('y')]],
+    // Review w8093 medium 2: $(( … )), $( … ) and a function's () are no subshell brackets.
+    ['for i in 1 2; do n=$((n+1)); done; rm -rf build', [sb('build')]],
+    ['x=$((1+2)); cd sub; rm -rf y', [sb('sub\\y')]],
+    ['cd sub; f() { :; }; rm -rf y', [sb('sub\\y')]],
+    ['x="$(basename "$(pwd)")"; cd sub; rm -rf y', [sb('sub\\y')]],
+    ['(( n++ )); cd sub; rm -rf y', [sb('sub\\y')]],
+    // Review w8093 low: a cd in one pipeline stage does not reach the next stage.
+    ['cd sub | rm -rf x', [sb('x')]],
+    // Review w8109 medium: a pipeline inside a subshell; its reset stays at the subshell's level.
+    ['(cd repo && git log | head -5); rm -rf build', [sb('build')]],
+    ['(cd repo && git log | head -5; rm -rf a); rm -rf build', [sb('repo\\a'), sb('build')]],
+    ['(cd repo | cat); rm -rf build', [sb('build')]],
+    ['cd sub; (cd repo && ls | cat) && rm -rf b', [sb('sub\\b')]],
+    // Review w8109 low 2: a subshell as a pipeline's stage keeps its own cd inside it (as main did).
+    ['ls | (cd a; rm -rf b)', [sb('a\\b')]],
+    ['ls | (cd a; rm -rf b) | cat; rm -rf c', [sb('a\\b'), sb('c')]],
+    ['{ cd a; rm -rf b; } | cat; rm -rf c', [sb('a\\b'), sb('c')]],
+    // Review w8109 low 3: separators and brackets inside $( ), <( ), >( ), arr=( ) and backquotes are not this shell's.
+    ['cd a; x=$(cd c && pwd); rm -rf b', [sb('a\\b')]],
+    ['cd a; arr=(1 2 3); rm -rf b', [sb('a\\b')]],
+    ['cd a; cat <(cd c; ls); rm -rf b', [sb('a\\b')]],
+    ['cd a; diff <(ls) <(ls c); rm -rf b', [sb('a\\b')]],
+    ['cd a; tee >(cd c; cat) </dev/null; rm -rf b', [sb('a\\b')]],
+    ['cd a; echo "$(echo ")")"; rm -rf b', [sb('a\\b')]],
+    ['cd a; x=`cd c; pwd`; rm -rf b', [sb('a\\b')]],
+    ["cd a; echo '$(' ; rm -rf b", [sb('a\\b')]],
+    ['cd a 2>&1; rm -rf b &>/dev/null', [sb('a\\b')]],
+    ['rm -rf b 2>/dev/null > log; rm -rf c 2> err', [sb('b'), sb('c')]],
+    // Review w8116 A: a ( inside a word (extglob) is no subshell, and its ) closes none.
+    ['cd a; (cd c; [[ q == @(q|z) ]] && rm -rf x)', [sb('a\\c\\x')]],
+    ['cd a; [[ $x == @(y|z) ]] && rm -rf d', [sb('a\\d')]],
+    ['cd a; (cd c; [[ q == !(z) || q == +(q) ]]; rm -rf x); rm -rf y', [sb('a\\c\\x'), sb('a\\y')]],
+    // Review w8116 B: a case command's patterns end in a bare ), so the whole command is read flat, as main read it.
+    ['cd a; (cd c; case q in q) : ;; esac; rm -rf d)', [sb('a\\c\\d')]],
+    ['cd a; { cd c; case q in (q) : ;; esac; rm -rf d; }', [sb('a\\c\\d')]],
+    // Main reads `case q in q) cd c` as one command whose verb is case: the cd in a branch is not seen (worker-fence.md).
+    ['case q in q) cd c ;; esac; rm -rf d', [sb('d')]],
+    // Review w8119: 3, a case after then, do or else is still a case (read flat).
+    ['cd a; if :; then case q in q) : ;; esac; fi; (cd c); rm -rf y', [sb('a\\c\\y')]],
+    ['cd a; for x in 1; do case q in q) : ;; esac; done; (cd c); rm -rf y', [sb('a\\c\\y')]],
+    // 1, `=(`, `<(` and `>(` inside double quotes are text, so what follows is read;
+    ['cd a; git commit -m "tests fail =("; rm -rf y', [sb('a\\y')]],
+    ['cd a; echo "a <( b"; rm -rf y; echo ">(" ; rm -rf z', [sb('a\\y'), sb('a\\z')]],
+    // 2, a ( that never closes (in a word, a substitution, $'…' or backquotes): read flat.
+    ['cd a; echo ${x:-(}; rm -rf y', [sb('a\\y')]],
+    ['cd a; (cd c); echo $(foo; rm -rf y', [sb('a\\c\\y')]],
+    ['cd a; (cd c); echo `foo; rm -rf y', [sb('a\\c\\y')]],
+    // Brackets that close nothing, the wrong kind, or are left open: read flat too.
+    ['(cd c; rm -rf d }; rm -rf e', [sb('c\\d'), sb('c\\e')]],
+    ['(cd c; rm -rf d', [sb('c\\d')]],
+    // Review w8116 C: a function's definition runs nothing; calling one whose body ran cd forgets the folder.
+    ['cd a; f() { cd c; }; rm -rf x', [sb('a\\x')]],
+    ['cd a; function f { cd c; }; rm -rf x', [sb('a\\x')]],
+    ['cd a; f () ( cd c ); rm -rf x', [sb('a\\x')]],
+    ['cd a; f() { cd c; }; f; rm -rf x; rm -rf /v/ffw/tmp/k', ['V:\\ffw\\tmp\\k']],
+    ['cd a; f() { echo hi; }; f; rm -rf x', [sb('a\\x')]],
+    ['cd a; f() { rm -rf x; }; rm -rf y', [sb('a\\x'), sb('a\\y')]],
+    // Review w8116 D: ANSI-C quoting keeps the quotes in step.
+    ["cd a; echo $'it\\'s ('; rm -rf b", [sb('a\\b')]],
+  ] as [string, string[]][])
+    // The structured reading alone; where it gives up, main's flat one (review w8119: the guard checks both).
+    assert.deepEqual(structuredRmTargets(c, ctx) ?? flatRmTargets(c, ctx), want, c);
+});
+
+test('w8083 (review w8109): on a real junction, a subshell stage still finds the junction, and so does what main read (review w8119)', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    const at = { cwd: t.root };
+    // The junction is tree\sub\j: rm -rf j runs in t.root, where there is no j.
+    // Review w8119: main's flat reading is checked too, so main's refusal here stays (tree\sub\j, which bash does not delete).
+    assert.equal(junctionRmScan('(cd tree/sub && git log | head -5); rm -rf j', at).found[0]?.link, t.junction);
+    assert.deepEqual(junctionRmScan('cd tree; x=$(cd sub && pwd); rm -rf j', at).found, []);
+    assert.equal(junctionRmScan('ls | (cd tree; rm -rf sub)', at).found[0]?.link, t.junction);
+    assert.equal(junctionRmScan('(cd tree/sub && ls | cat); cd tree && rm -rf sub', at).found[0]?.link, t.junction);
+    // Review w8116: A, an extglob's ) closes no subshell (no false refusal of tree\j, none found where bash deletes);
+    assert.deepEqual(junctionRmScan('cd tree/sub; (cd ..; [[ q == @(q|z) ]] && rm -rf j)', at).found, []);
+    assert.equal(junctionRmScan('cd tree; (cd sub; [[ q == @(q|z) ]] && rm -rf j)', at).found[0]?.link, t.junction);
+    // B, a case pattern's ) inside a subshell: read flat, so the junction is found;
+    assert.equal(junctionRmScan('cd tree; (cd sub; case q in q) : ;; esac; rm -rf j)', at).found[0]?.link, t.junction);
+    // C, a function body's cd has not run.
+    assert.equal(junctionRmScan('cd tree/sub; f() { cd ..; }; rm -rf j', at).found[0]?.link, t.junction);
+    // Review w8119: 1 and 2, what follows an unclosed `=(` in quotes or `${x:-(}` is still read, as main read it.
+    assert.equal(junctionRmScan('cd tree/sub; git commit -m "tests fail =("; rm -rf j', at).found[0]?.link, t.junction);
+    assert.equal(junctionRmScan('cd tree/sub; echo ${x:-(}; rm -rf j', at).found[0]?.link, t.junction);
+    assert.equal(junctionRmScan('cd tree; if :; then case q in q) : ;; esac; fi; (cd sub); rm -rf j', at).found[0]?.link, t.junction);
+    assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), 'the scan deleted nothing');
+  } finally {
+    t.done();
+  }
+});
+
+test('w8083 (review w8119): on a fuzz corpus, every folder main\'s reading names is checked, and nothing throws', () => {
+  const pieces = ['cd a', 'cd c', 'cd ..', '(', ')', '{', '}', ';', ' | ', ' && ', ' || ', '\n', 'rm -rf x', 'rm -rf y', 'rm -r "z q"',
+    '"', "'", '`', '=(', '<(', '$(', '$((', "$'", '${x:-(}', '@(q|z)', 'case q in q)', ';;', 'esac', 'f()', 'function g', 'g',
+    'then', 'do', 'else', 'fi', 'done', '#', '\\', '2>&1', '> log', 'eval "cd b; rm -rf w"', 'bash -c "cd d && rm -rf v"', 'x=$(cd e)'];
+  let seed = 8119;
+  const rnd = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % n;
+  };
+  for (let k = 0; k < 3000; k++) {
+    const parts: string[] = [];
+    for (let m = 1 + rnd(12); m > 0; m--) parts.push(pieces[rnd(pieces.length)]);
+    const c = parts.join(rnd(2) ? ' ' : '');
+    const got = new Set(rmRecursiveTargets(c, ctx));
+    for (const p of flatRmTargets(c, ctx)) assert.ok(got.has(p), `${JSON.stringify(c)} misses ${p}, which main checks`);
+  }
+});
+
+test('w8083: a drive root as the target gets no rd command, whose quoted backslash bash would read as \\"', () => {
+  const found = [{ target: 'V:\\', link: 'V:\\j', lstatLink: false }];
+  for (const text of [junctionRmRefusal(found), junctionRmMessage(found), junctionRmUnfinishedNote(['V:\\'])]) {
+    assert.match(text, /drive's root|the folders on it you made/, text);
+    assert.doesNotMatch(text, /"V:\\"/, text);
+  }
+  assert.match(junctionRmRefusal([{ target: 'V:\\ffw\\tmp\\x', link: 'V:\\ffw\\tmp\\x\\j', lstatLink: false }]), /cmd \/\/c rd \/\/s \/\/q "V:\\ffw\\tmp\\x"/);
+  // Review w8124: a trailing separator (`rm -rf a/`) is dropped from the advice, whose `"…\"` bash would read as `\"`.
+  const slash = [{ target: 'V:\\ffw\\tmp\\x\\', link: 'V:\\ffw\\tmp\\x\\j', lstatLink: false }];
+  for (const text of [junctionRmRefusal(slash), junctionRmMessage(slash), junctionRmUnfinishedNote(['V:\\ffw\\tmp\\x\\'])]) {
+    assert.match(text, /cmd \/\/c rd \/\/s \/\/q "V:\\ffw\\tmp\\x"/, text);
+    assert.doesNotMatch(text, /\\"/, text);
+  }
+  assert.match(junctionRmRefusal(slash), /Remove-Item -LiteralPath "V:\\ffw\\tmp\\x" -Recurse/);
+});
+
+test('w8083 (review w8124): main\'s folders are walked first, so the structured reading\'s cannot spend the budget main had', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    // ./sub is big and holds no link (the structured reading's folder); tree\sub holds the junction (main's folder).
+    fs.mkdirSync(path.join(t.root, 'sub'));
+    for (let k = 0; k < 150; k++) fs.writeFileSync(path.join(t.root, 'sub', `f${k}.txt`), '');
+    const cmd = '(cd tree); rm -rf sub';
+    assert.deepEqual(rmRecursiveTargets(cmd, { cwd: t.root }), [path.join(t.tree, 'sub'), path.join(t.root, 'sub')]);
+    const scan = junctionRmScan(cmd, { cwd: t.root, maxEntries: 100 });
+    assert.equal(scan.found[0]?.link, t.junction, 'main found it within this budget, and so must the PR');
+    assert.deepEqual(scan.unfinished, [path.join(t.root, 'sub')]);
+  } finally {
+    t.done();
+  }
+});
+
+test('w8083 (review w8132): a long one-line prefix neither spends the walk\'s time nor reads in quadratic time', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    // 140 KB on one line, each `#` and `(` mid-word: the old wordStart ran a regex over the whole word per character.
+    for (const prefix of ['echo ' + 'a#'.repeat(70_000), 'echo ' + 'a(b)'.repeat(35_000), 'echo ' + '{ x; } '.repeat(20_000)]) {
+      const cmd = `${prefix}; rm -rf tree`;
+      const t0 = Date.now();
+      shellTokens(cmd);
+      const ms = Date.now() - t0;
+      assert.ok(ms < 150, `${prefix.slice(0, 12)}…: read in ${ms} ms`);
+      const scan = junctionRmScan(cmd, { cwd: t.root });
+      assert.equal(scan.found[0]?.link, t.junction, `${prefix.slice(0, 12)}…: main found it, and so must the PR`);
+    }
+  } finally {
+    t.done();
+  }
+});
+
+test('w8083 (review w8146): an eval of 200,000 newlines is read in linear time, and a cd after newlines and spaces is still seen', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    for (const gap of ['\n'.repeat(200_000), '\n '.repeat(100_000)]) {
+      const cmd = `eval "${gap}rm -rf tree"`;
+      const t0 = Date.now();
+      const got = rmRecursiveTargets(cmd, { cwd: t.root });
+      const ms = Date.now() - t0;
+      // About 300 ms on LothDesktop; quadratic, the same 200,000 newlines took over 30 s (review w8146: 37 s).
+      assert.ok(ms < 3000, `${JSON.stringify(gap.slice(0, 2))} × ${gap.length}: read in ${ms} ms`);
+      assert.deepEqual(got, [t.tree]);
+      assert.equal(junctionRmScan(cmd, { cwd: t.root }).found[0]?.link, t.junction);
+    }
+  } finally {
+    t.done();
+  }
+  // The cd check still sees a cd after blank lines and indentation, and forgets the folder.
+  const x = (c: string) => (structuredRmTargets(c, ctx) ?? []).some((p) => /[\\/]x$/.test(p));
+  for (const c of ['eval "\n\n  cd b\nrm -rf a"; rm -rf x', 'eval "if true; then\n\t cd b; fi"; rm -rf x']) assert.equal(x(c), false, c);
+  assert.equal(x('eval "echo hi"; rm -rf x'), true, 'no cd in the eval: x is read in this folder');
+});
+
+test('w8083 (review w8141): an eval of 80,000 rm targets still finds main\'s junction (no RangeError from a spread push)', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    // The junction is tree\sub\j: main reads `(cd sub)` as a cd that stays, so it names tree\sub\j (the structured
+    // reading tree\j). Spreading the union (about twice main's list) into push() threw a RangeError, and the scan's catch
+    // lost main's junction with it.
+    const names = Array.from({ length: 80_000 }, (_, k) => (k === 0 ? 'j' : `x${k}`));
+    const cmd = `eval "cd '${t.root.replace(/\\/g, '/')}/tree'; (cd sub); rm -rf ${names.join(' ')}"`;
+    const flat = flatRmTargets(cmd, { cwd: t.root });
+    assert.ok(flat.includes(t.junction), 'main names tree\\sub\\j');
+    const got = rmRecursiveTargets(cmd, { cwd: t.root });
+    assert.ok(got.length >= flat.length, `${got.length} targets`);
+    const scan = junctionRmScan(cmd, { cwd: t.root });
+    assert.equal(scan.found[0]?.link, t.junction, 'main found it, and so must the PR');
+  } finally {
+    t.done();
+  }
+});
+
+test('w8083: the worker prompt\'s rd form, run in Git Bash, deletes only the folder with a space in its name and keeps the target', { skip: !gitBash && 'needs Git Bash that starts, on Windows' }, async () => {
+  const { diskHygiene } = await import('./agents.ts');
+  const form = /`(cmd \/\/c rd [^`]+)`/.exec(diskHygiene('win32'))![1];
+  assert.equal(form, 'cmd //c rd //s //q "$(cygpath -w "$TMPDIR/<name>")"');
+  const t = junctionTree();
+  try {
+    const spaced = path.join(t.root, 'a b');
+    fs.mkdirSync(path.join(t.root, 'a'));
+    fs.writeFileSync(path.join(t.root, 'a', 'keep.txt'), 'keep');
+    fs.mkdirSync(spaced);
+    execFileSync('cmd.exe', ['/c', 'mklink', '/J', path.join(spaced, 'j'), t.target], { stdio: 'ignore' });
+    execFileSync(gitBash!, ['-c', form.replace('<name>', 'a b')], { stdio: 'ignore', env: { ...process.env, TMPDIR: t.root.replace(/\\/g, '/') } });
+    assert.ok(!fs.existsSync(spaced), 'the named folder is gone');
+    assert.ok(fs.existsSync(path.join(t.root, 'a', 'keep.txt')), 'the sibling without the space is kept');
     assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), "the junction's target is kept");
   } finally {
     t.done();
