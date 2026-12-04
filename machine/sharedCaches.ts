@@ -518,13 +518,14 @@ export function runQuiet(bin: string, args: string[], timeoutMs: number): Promis
 
 /**
  * Fills `cacheDir` with the Unity MCP server's package when it is not there yet (machine/unityMcp.ts uvWarmRuns); what
- * it did, in a line for the log, or undefined when the server is not an offline uvx one. `agentEnv` is what the agents'
+ * it did, in a line for the log; a server that is not `uvx --from <pkg>` is not warmed, and the line says so (w8006: m3's
+ * skip was silent, its caches empty, and nothing in the log said why). `agentEnv` is what the agents'
  * environment changes (`for` names them in the line): a Low agent's APPDATA and LOCALAPPDATA move into the root
  * (lowIntegrity.ts lowEnv), so uv finds no managed Python there, picks another one from PATH and needs other packages, and
  * a cache warmed under the daemon's own APPDATA still had no Unity MCP bridge for them (BEAST, w5402).
  */
-export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }): Promise<string | undefined> {
-  if (!runs) return undefined;
+export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }): Promise<string> {
+  if (!runs) return `unity mcp: not warming the uv cache${forWhom === 'agents' ? '' : ` for ${forWhom}`}: the server (${command}) is not uvx --from <pkg>, so ${cacheDir} is filled only when an agent first starts it`;
   // w5542: the entry may come from <root>/claude/.claude.json, which workers can write, and this runs at the daemon's level:
   // never a uvx or a --from package inside the worker root (outside the daemon's folder). w7004 step 3b: except the pinned
   // uvx (`pinnedUvx`: <root>\tools\uv\uvx.exe on Windows, which only the daemon writes and pinnedUv checked against its stamp),

@@ -1328,6 +1328,10 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   the first one on PATH and resolves the server again. On BEAST that was Python 3.10, which needs packages (tomli)
   the daemon's own warm never fetched, and Low agents still had no bridge (`CONNECTION_CLOSED`). The daemon now fills
   the cache once more under the Low APPDATA when the fence comes on ("its package is in ... for Low agents"; w5402).
+- **A server without `--offline` is warmed too, and a skip is logged** (w8006). m3 reads its Unity MCP server from
+  `~/.claude.json` as `uvx --from mcpforunityserver==10.0.0 mcp-for-unity`, with no `--offline`; the daemon warmed only
+  `--offline` servers and said nothing, so m3's `cache-medium/uv` never existed. Any `uvx --from <pkg>` server is warmed now,
+  and a server that cannot be warmed logs `unity mcp: not warming the uv cache ...` once per cache at start.
 - **uv's Python and the missing Low folders** (w5403 on LothLaptop, fixed by w6947). With no managed Python under the Low APPDATA, uv fell back to the Microsoft Store `python.exe` alias, which fails under the moved home of the scoped Unity MCP server (`Broken Python trampoline`, exit 2): no bridge. The server now gets `UV_PYTHON` set to the daemon's pinned Python. And `lowTargets` labelled only the `WORKER_CHILDREN` that already existed, so on LothLaptop `gamedata` and `player-cache` were missing and a Low worker could not create them under the Medium root (the player's data folder and `build_player.sh`'s cache were refused); the daemon now creates them and labels them Low.
 - **`AppData\LocalLow` is writable at Low by Windows' design**, so the fence does not stop a player writing there. The
   game's own data goes to `FF_GAME_DATA_DIR` (w5297), but Unity's native writes are not checked.
