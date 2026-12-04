@@ -1171,6 +1171,8 @@ so nothing is left behind.
 On Windows, Git Bash mounts `/tmp` on the temp folder of whichever session started its first shell. That folder is inside ffw
 (`cygpath -w /tmp` gave `V:\ffw\tmp\ffa-93122ec3`, another session's folder, on lothdesktop). So the rule is "outside your own
 folders", not "outside ffw": a write there lands in another worker's folder and is refused too.
+With daemon.json `sessionGitBash: "on"` each Low session runs its own Git and its `/tmp` is its own folder (w8269,
+docs/self-recovery.md "Per-agent hygiene").
 
 These count as writes:
 - a redirect: `>`, `>>`, `2>`, `&>`, `*>`;
@@ -1178,6 +1180,7 @@ These count as writes:
 - the destination of cp, Copy-Item, rsync or robocopy (`cp -T` is not `-t`), and both ends of a move;
 - a delete, and `find ... -delete` on its roots;
 - an in-place edit: `sed -i`, `perl -pi`;
+- a git command that writes its repository (switch, commit, checkout, reset, ...) after `cd` into a temp folder, as `git -C` there is (w8269);
 - `mktemp` given a folder or template there;
 - an output flag: `-o` of curl and sort, `--output`, `-OutFile`, `-DestinationPath`, `-logFile`, `dd of=`, `unzip -d`,
   `tar -C` on extract, `tar -cf`, ffmpeg's output, `pip --target` or `-t`, `gh run download -D` or `--dir`, a zip or

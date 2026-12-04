@@ -983,6 +983,17 @@ removing it makes every bash print `could not find /tmp, please create!`. The da
 (`server/gitBashTmp.ts`). Every sandbox worker's brief (`DISK_HYGIENE` in `server/agents.ts`) tells it to put
 everything it makes there and to leave it: since w913 workers do not clean up, the harness does (below).
 
+w8269: that shared mount is why two workers' `/tmp` were one folder (LothDesktop, 2026-12-04: a worker's `cd /tmp/ff && git
+switch -c ...` ran in another worker's clone). msys shares its mount table per install, an install being the path its
+msys-2.0.dll loads from (a junction is resolved; a hard link is not, measured). So the daemon makes each Low session its own
+Git, `<root>\tools\git-session\<session>` (`server/sessionGit.ts`: hard links of `bin`, `cmd` and `usr\bin`, junctions for
+the rest, about 0.25 s and no disk), and with daemon.json `sessionGitBash: "on"` gives it to the session as Claude Code's Git
+Bash and first on PATH: its `/tmp` is then its own `ffa-<session>`. Absent or `"warn"` (the default until an independent
+review) it is made and checked and the daemon logs `session git (w8269, warn): ... maps /tmp to ...`; `"off"` does nothing.
+The clean-up pass removes a closed session's Git without entering its junctions. macOS and Linux have one `/tmp` per machine
+and no way to give a process another without a mount namespace: TMPDIR is each session's own, and the fence below refuses
+writes in `/tmp`.
+
 **Visibility.** Every pass appends one line to `cleanup-log.jsonl` (the app's `dataDir` on the host, the
 daemon's folder on a machine): when, why, free space before and after, each entry removed with its size
 and rule, and what was skipped. `system_status` shows the host's last pass, `list_machines` each

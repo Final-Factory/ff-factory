@@ -307,9 +307,10 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
 /**
  * The children of `<root>/tools` only the daemon and `worker.ts tools` write, kept Medium (w5717 node; w5838 the rest; w7004 the
  * placed uv and gh, which Low agents read and run: server/agentUvGh.ts; w7004 the pinned rustup and Rust toolchain: server/agentRust.ts;
- * w7864 the pinned sccache the Medium runners and Low slots run: server/agentSccache.ts, its folder named by sccachePin.ts SCCACHE_FOLDER, checked equal by a test).
+ * w7864 the pinned sccache the Medium runners and Low slots run: server/agentSccache.ts, its folder named by sccachePin.ts SCCACHE_FOLDER, checked equal by a test;
+ * w8269 git-session, each Low session's own Git, made by the daemon, whose junctions a worker must not be able to swap: server/sessionGit.ts).
  */
-export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1'];
+export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'git-session'];
 
 /**
  * w6101: `<root>/tools/shims`, the Windows shims folder from w5838 until the move to `<root>/tools-medium/shims`. Out of

@@ -323,3 +323,15 @@ test('w7771: the PreToolUse guard on Windows lets Bash delete in /tmp when its m
   mount = undefined;
   assert.match(await run('rm -f /tmp/x'), /system temp folder/);
 });
+
+test('w8269: a git command that writes, run after cd into a system temp folder, is judged a write there (LothDesktop 2026-12-04: cd /tmp/ff && git switch ran in another session clone)', () => {
+  for (const ctx of [LINUX, MAC]) {
+    assert.deepEqual(paths('cd /tmp/ff && git switch -c w8259-runner-copy-walk', ctx), ['/tmp/ff']);
+    assert.deepEqual(paths('cd /tmp/ff; git -c user.name=x commit -m y', ctx), ['/tmp/ff']);
+    // reads stay reads, and a clone of one's own is fine
+    for (const cmd of ['cd /tmp/ff && git status', 'cd /tmp/ff && git log -1', 'cd "$TMPDIR/ff" && git switch -c x', 'cd /tmp && cd "$TMPDIR/ff" && git commit -m y'])
+      assert.deepEqual(paths(cmd, ctx), [], cmd);
+  }
+  // with -C the folder -C names is judged (w6040), once
+  assert.deepEqual(paths('cd /tmp && git -C /tmp/ff switch -c x', LINUX), ['/tmp/ff']);
+});

@@ -96,6 +96,7 @@ import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
 import { ensureGitBashTmp, keepGitBashTmp } from '../server/gitBashTmp.ts';
+import { makeSessionGit, probeSessionTmp, sweepSessionGits, type SessionGitMode } from '../server/sessionGit.ts';
 import { readImage } from '../server/images.ts';
 import { publishFromMachine } from './review.ts';
 import { PortalCalls } from './portalCalls.ts';
@@ -274,6 +275,12 @@ export interface DaemonConfig {
    * caches, the user PATH loses its entries in folders workers write, and `ffu-slot take` refuses a Medium agent.
    */
   mediumAgentCaches?: MediumCachesMode;
+  /**
+   * w8269: each Windows Low worker session's own Git Bash (server/sessionGit.ts), so its /tmp is its own temp folder. Absent
+   * or "warn": the folder is made and checked and the result logged, but the session keeps the shared Git; "on": the session
+   * runs its own Git (the shared one, with a WARNING, when its own cannot be made); "off": nothing.
+   */
+  sessionGitBash?: SessionGitMode;
   /**
    * Paths outside the worker root that Low workers may write, labelled Low with the root (w5377): the person's decision,
    * never a default (lothsahn: "under no circumstances should workers write outside of ffw"). A path that is a file now is
@@ -2226,6 +2233,7 @@ export class Daemon {
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
         passOpts.step?.('stray temp', {});
         await this.sweepStrayTemp(opts.dryRun);
+        if (!opts.dryRun && this.cfg.root && this.welcomed && this.owners) sweepSessionGits(this.cfg.root, (id) => this.sessionClosed(id), log);
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
         const settings = staleOutputSettings(this.cleanupSettings.staleOutput);
@@ -2645,6 +2653,26 @@ export class Daemon {
       if (!this.entries.get(id)?.spec?.sandbox && fs.existsSync(d)) return d;
     }
     return sessionTempDir(agentTempRoot(this.cfg.tempDir), id);
+  }
+
+  /**
+   * w8269: the Git a Low session runs (server/sessionGit.ts): its own under "on", else the shared `git`. Under "warn" (the
+   * default) its own is made and checked here and the line logged says which /tmp it would have had.
+   */
+  private sessionGit(root: string, git: string, id: string): string {
+    const mode = this.cfg.sessionGitBash ?? 'warn';
+    if (mode === 'off' || process.platform !== 'win32') return git;
+    const made = makeSessionGit(root, git, id);
+    if (!made.dir) {
+      log(`WARNING session git (w8269, ${mode}): could not make ${id}'s own Git (${made.error}); it runs the shared ${git}, whose /tmp is shared`);
+      return git;
+    }
+    if (mode === 'on') return made.dir;
+    const temp = this.sessionTemp(id);
+    const tmp = probeSessionTmp(made.dir, temp);
+    const same = !!tmp && path.resolve(tmp).toLowerCase() === path.resolve(temp).toLowerCase();
+    log(`session git (w8269, warn): ${id}'s own Git at ${made.dir} maps /tmp to ${tmp ?? '(cygpath gave nothing)'}${same ? ', its own temp folder' : `, NOT its temp folder ${temp}`}; it runs the shared ${git} until daemon.json sessionGitBash is "on"`);
+    return git;
   }
 
   /** Every temp folder a session may have (w5862): what guards and grants name, so a session's is covered either way. */
@@ -5149,7 +5177,8 @@ export class Daemon {
     // load config: open ~/.config/gh/config.yml: operation not permitted"), so a token-holding fenced run on macOS or Linux
     // gets an empty gh folder of its own in the root. Windows already moves gh's APPDATA into the root (lowEnv).
     const { ghOwn } = ow;
-    const lowVars = low && this.cfg.root ? { ...lowEnv(this.cfg.root, low.git, pathKey, lowPath, ghDir), ...(low.unity ? { FF_UNITY_EDITOR_ROOT: low.unity } : {}) } : {};
+    const lowGit = low?.git && this.cfg.root ? this.sessionGit(this.cfg.root, low.git, info.id) : low?.git;
+    const lowVars = low && this.cfg.root ? { ...lowEnv(this.cfg.root, lowGit, pathKey, lowPath, ghDir), ...(low.unity ? { FF_UNITY_EDITOR_ROOT: low.unity } : {}) } : {};
     const claudeExecutable = low ? this.checkedLowClaude(low) : (spec.claudeExecutable ?? this.agentClaude());
     const groups = spec.sandbox && this.shellGroupsOn ? shellGroupEnv(this.slotMailbox, { ...process.env, ...spec.env }) : {};
     // w5616: the sandbox's own shell-groups subfolder, which the worker's zsh writes in when it exists (shellGroups.ts zshenvText). Best effort: without it the shell writes to the top folder.
