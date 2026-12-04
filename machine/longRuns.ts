@@ -76,13 +76,18 @@ export const KEEPER_MARK = 'ff-long-run-keeper';
  *   keeper holds its stdin, so a stop never reaches a process that reused a pid (review w6379 finding 7).
  * - stdin closing (the daemon restarts) changes nothing: the run goes on, to its end or its limit.
  * - At the limit it ends the run's whole tree the same way and exits 124.
+ * - w8185: with a sixth argument `3`, it writes the code it exits with (once a run started) to fd 3 before it exits: a file
+ *   the daemon opened for it, `<id>.exit` beside the run's record (exitFileOf). The handle is inherited, so the keeper at
+ *   Low integrity writes a file in the daemon's Medium folder it could never open by name, and no worker can name it. A
+ *   daemon started later (adoptSurvivors) reads it, so a night that outlived a daemon restart logs its real exit code.
  */
 export const KEEPER_SCRIPT = [
   `/*${KEEPER_MARK}*/`,
-  String.raw`const{spawn}=require('node:child_process');const[,b,c,a,l]=process.argv;let p=null,buf='',cut=0;`,
+  String.raw`const{spawn}=require('node:child_process');const[,b,c,a,l,x]=process.argv;let p=null,buf='',cut=0,fd=0;`,
+  String.raw`const fin=(n)=>{if(fd)return;fd=1;if(x==='3')try{require('node:fs').writeSync(3,String(n),0)}catch{}process.exit(n)};`,
   String.raw`const t=setTimeout(()=>process.exit(3),60000);`,
-  String.raw`const tree=(code)=>{if(cut)return;cut=code;if(process.platform==='win32'){const tk=(process.env.SystemRoot||'C:\\Windows')+'\\System32\\taskkill.exe';const k=spawn(tk,['/PID',String(p.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});k.on('exit',()=>process.exit(code));k.on('error',()=>process.exit(code))}else{try{p.kill('SIGKILL')}catch{}process.exit(code)}};`,
-  String.raw`const line=(s)=>{if(p){if(s==='stop')tree(143);return}if(!s.startsWith('go '))process.exit(2);let env;try{env=JSON.parse(s.slice(3))}catch{process.exit(2)}clearTimeout(t);p=spawn(b,JSON.parse(a),{cwd:c,env,stdio:'ignore',windowsHide:true});p.on('error',()=>process.exit(4));p.on('exit',(code)=>process.exit(cut||(code??1)));setTimeout(()=>tree(124),Number(l)*1000).unref()};`,
+  String.raw`const tree=(code)=>{if(cut)return;cut=code;if(process.platform==='win32'){const tk=(process.env.SystemRoot||'C:\\Windows')+'\\System32\\taskkill.exe';const k=spawn(tk,['/PID',String(p.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});k.on('exit',()=>fin(code));k.on('error',()=>fin(code))}else{try{p.kill('SIGKILL')}catch{}fin(code)}};`,
+  String.raw`const line=(s)=>{if(p){if(s==='stop')tree(143);return}if(!s.startsWith('go '))process.exit(2);let env;try{env=JSON.parse(s.slice(3))}catch{process.exit(2)}clearTimeout(t);p=spawn(b,JSON.parse(a),{cwd:c,env,stdio:'ignore',windowsHide:true});p.on('error',()=>fin(4));p.on('exit',(code)=>fin(cut||(code??1)));setTimeout(()=>tree(124),Number(l)*1000).unref()};`,
   String.raw`process.stdin.on('error',()=>{});process.stdin.on('end',()=>{if(!p)process.exit(2)});`,
   String.raw`process.stdin.on('data',(d)=>{buf+=d;let n;while((n=buf.indexOf('\n'))>=0){const s=buf.slice(0,n).replace(/\r$/,'');buf=buf.slice(n+1);line(s)}});`,
 ].join('');
@@ -145,6 +150,35 @@ export interface LongRunPlan {
   limitS: number;
   /** The long-runs folder its record goes in, named on the keeper's command line (keeperScript). */
   runsDir?: string;
+  /** The file the keeper writes its exit code to, through fd 3 (w8185): `<runsDir>/<id>.exit` (exitFileOf). */
+  exitFile?: string;
+}
+
+/** Where a run's keeper writes the code it exits with (w8185): beside its record, `<dir>/<id>.exit`. */
+export const exitFileOf = (dir: string, id: string): string => path.join(dir, `${id}.exit`);
+
+/**
+ * The code a run's keeper wrote at its end (w8185), or undefined: no file, an empty one (the keeper was ended from outside,
+ * before it could write: a kill, not its run's end) or anything but a whole number.
+ */
+export function readExitCode(file: string): number | undefined {
+  try {
+    const s = fs.readFileSync(file, 'utf8').trim();
+    return /^-?\d{1,10}$/.test(s) ? Number(s) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a log line says of an adopted run's end, from its exit file (w8185). */
+function exitSaid(file: string): string {
+  const code = readExitCode(file);
+  if (code === undefined) {
+    return fs.existsSync(file)
+      ? 'exit code unknown: its keeper wrote none, so it was ended from outside (a kill), not by its run\'s end'
+      : 'exit code unknown (an earlier daemon started it, before keepers wrote their code)';
+  }
+  return `exit ${code}${code === 124 ? ' (its time limit)' : code === 143 ? ' (runs/stop)' : ''}, as its keeper wrote it`;
 }
 
 export interface Keeper {
@@ -271,7 +305,7 @@ export function planOf(d: LongRunsDeps, c: Caller, b: Record<string, unknown>, i
   const base = d.base ?? process.env;
   const keeperEnv: Record<string, string> = {};
   for (const k of BASICS) if (typeof base[k] === 'string') keeperEnv[k] = base[k] as string;
-  return { name: 'nightly', exe: d.bash() ?? 'bash.exe', argv: [script, ...args], cwd: sandbox, env, keeperEnv, limitS: MAX_RUN_S, runsDir: d.dir };
+  return { name: 'nightly', exe: d.bash() ?? 'bash.exe', argv: [script, ...args], cwd: sandbox, env, keeperEnv, limitS: MAX_RUN_S, runsDir: d.dir, exitFile: exitFileOf(d.dir, id) };
 }
 
 /** The call's own checks (name, a sandbox worker, a nightly session, its args), before any file is read. */
@@ -315,14 +349,30 @@ function blocker(d: LongRunsDeps, platform: NodeJS.Platform): { node?: string; h
 /** The keeper's node arguments: its script naming the plan's long-runs folder (what Stop-FFDaemon reads to know the keeper
  * is this install's, w7724), then the run. Exported so a test holds the real start to the tag (review w7784). */
 export function keeperArgs(plan: LongRunPlan): string[] {
-  return ['-e', keeperScript(plan.runsDir), plan.exe, plan.cwd, JSON.stringify(plan.argv), String(plan.limitS)];
+  const args = ['-e', keeperScript(plan.runsDir), plan.exe, plan.cwd, JSON.stringify(plan.argv), String(plan.limitS)];
+  return plan.exitFile ? [...args, '3'] : args;
 }
 
 /** The keeper, started by the daemon detached (no process of a worker's host), its stdin kept for "go". `spawnFn` is for a
  * test that holds what the daemon really starts (review w7784). */
 export function startKeeperReal(node: string, plan: LongRunPlan, spawnFn: typeof spawn = spawn): Promise<Keeper> {
   return new Promise((resolve, reject) => {
-    const c = spawnFn(node, keeperArgs(plan), { cwd: plan.cwd, env: plan.keeperEnv, detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    // w8185: the exit file, opened here (the daemon's Medium) and handed to the keeper as its fd 3; our copy closes at once.
+    let fd: number | undefined;
+    if (plan.exitFile) {
+      try {
+        fs.mkdirSync(path.dirname(plan.exitFile), { recursive: true });
+        fd = fs.openSync(plan.exitFile, 'w');
+      } catch (e) {
+        return reject(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+    let c: ChildProcess;
+    try {
+      c = spawnFn(node, keeperArgs(plan), { cwd: plan.cwd, env: plan.keeperEnv, detached: true, stdio: fd === undefined ? ['pipe', 'ignore', 'ignore'] : ['pipe', 'ignore', 'ignore', fd], windowsHide: true });
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
     c.once('error', reject);
     c.stdin!.on('error', () => undefined);
     const exited: ((code: number | null) => void)[] = [];
@@ -412,6 +462,29 @@ export const pastLimit = (r: Pick<LongRun, 'startedAt'>, now = Date.now()): bool
   return !Number.isFinite(t) || now > t + MAX_RUN_S * 1000 + LIMIT_SLACK_MS; // no readable start: never live (review w7430 minor 2)
 };
 
+/** The names in the long-runs folder that end in `ext` (none when it cannot be listed). */
+function namesIn(dir: string, ext: string): string[] {
+  try {
+    return fs.readdirSync(dir).filter((n) => n.endsWith(ext));
+  } catch {
+    return [];
+  }
+}
+
+/** Every readable record in the folder, by id, alive or not (w8185). */
+function recordsIn(dir: string): Map<string, LongRun> {
+  const m = new Map<string, LongRun>();
+  for (const n of namesIn(dir, '.json')) {
+    try {
+      const r = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')) as LongRun;
+      if (typeof r.id === 'string') m.set(r.id, r);
+    } catch {
+      // half-written
+    }
+  }
+  return m;
+}
+
 /** The runs this daemon started that are still alive, from their records. */
 export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(d.alive ?? pidAlive), now = Date.now()): LongRun[] {
   const alive = d.alive ?? pidAlive;
@@ -436,16 +509,28 @@ export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(
 
 /**
  * At the daemon's start: the runs an earlier daemon started that still live (their keepers outlive it, w6367) are named in
- * the log, then watched every minute, and their end is logged and their record removed. Their exit code is not known
- * here (the keeper is no child of this daemon), and runs/stop cannot reach them (no stdin); they end by themselves or at
- * their limit. A record from before the PC's boot, or past its limit (pastLimit), is no survivor whatever its pid
+ * the log, then watched every minute, and their end is logged and their record removed. Their exit code comes from the
+ * file their keeper wrote at its end (w8185, exitFileOf: the keeper is no child of this daemon); an empty one says the
+ * keeper was ended from outside. A run that ended while no daemon ran is logged at the start, from its file. runs/stop
+ * cannot reach them (no stdin); they end by themselves or at their limit. A record from before the PC's boot, or past its limit (pastLimit), is no survivor whatever its pid
  * (liveRuns drops it). Returns the watch's stop. `o` is for tests: the boot and the clock.
  */
 export function adoptSurvivors(d: Pick<LongRunsDeps, 'dir' | 'alive' | 'log'>, everyMs = 60_000, o: { boot?: number; now?: () => number } = {}): () => void {
   const alive = d.alive ?? pidAlive;
   const now = o.now ?? Date.now;
+  const before = recordsIn(d.dir); // w8185: as they stand before liveRuns drops the ended ones, to name those below
   const runs = liveRuns(d, bootFor(alive, o.boot), now());
   for (const r of runs) d.log(`long runs: ${r.id} (${r.name}) of ${r.sandbox} survived the daemon's start: keeper pid ${r.pid} still runs (started ${r.startedAt}); watched for its end (w6367)`);
+  // w8185: a keeper that ended while no daemon ran left its exit file and no live record: its end is logged now.
+  const ids = new Set(runs.map((r) => r.id));
+  for (const n of namesIn(d.dir, '.exit')) {
+    const id = n.slice(0, -'.exit'.length);
+    if (ids.has(id)) continue;
+    const r = before.get(id);
+    const file = exitFileOf(d.dir, id);
+    d.log(`long runs: ${id}${r ? ` (${r.name}) of ${r.sandbox}` : ''} ended while no daemon watched it: ${exitSaid(file)} (w8185)`);
+    fs.rmSync(file, { force: true });
+  }
   if (!runs.length) return () => undefined;
   const left = new Map(runs.map((r) => [r.id, r]));
   const t = setInterval(() => {
@@ -454,12 +539,14 @@ export function adoptSurvivors(d: Pick<LongRunsDeps, 'dir' | 'alive' | 'log'>, e
       const late = pastLimit(r, now());
       if (up && !late) continue;
       left.delete(id);
-      fs.rmSync(path.join(d.dir, `${id}.json`), { force: true });
+      const file = exitFileOf(d.dir, id);
       d.log(
         up
-          ? `long runs: ${id} (${r.name}) of ${r.sandbox} ended: past its ${MAX_RUN_S / 3600} h limit, so pid ${r.pid} is no longer its keeper (a reused pid), exit code unknown (w6367)`
-          : `long runs: ${id} (${r.name}) of ${r.sandbox} ended: keeper pid ${r.pid} gone, exit code unknown (an earlier daemon started it) (w6367)`,
+          ? `long runs: ${id} (${r.name}) of ${r.sandbox} ended: past its ${MAX_RUN_S / 3600} h limit, so pid ${r.pid} is no longer its keeper (a reused pid), ${readExitCode(file) === undefined ? 'exit code unknown' : exitSaid(file)} (w6367)`
+          : `long runs: ${id} (${r.name}) of ${r.sandbox} ended: keeper pid ${r.pid} gone, ${exitSaid(file)} (w6367, w8185)`,
       );
+      fs.rmSync(path.join(d.dir, `${id}.json`), { force: true });
+      fs.rmSync(file, { force: true });
     }
     if (!left.size) clearInterval(t);
   }, everyMs);
@@ -498,9 +585,16 @@ export function longRunsRpcHandlers(d: LongRunsDeps): Record<string, RpcHandler>
       }
       if (k.why) throw refuse(503, `runs/start: ${k.why}`);
       if (live.length >= MAX_LIVE) throw refuse(409, `runs/start: ${live.length} long runs of ${c.sandbox} are live (${live.map((r) => r.id).join(', ')})`);
-      const keeper = await (d.startKeeper ?? startKeeperReal)(k.node!, plan);
+      let keeper: Keeper;
+      try {
+        keeper = await (d.startKeeper ?? startKeeperReal)(k.node!, plan);
+      } catch (e) {
+        if (plan.exitFile) fs.rmSync(plan.exitFile, { force: true });
+        throw e;
+      }
       if (!(await (d.joinJob ?? joinJobReal)(k.helper!, keeper.pid, caps === 'enforce' ? 'enforce' : 'warn'))) {
         keeper.kill();
+        if (plan.exitFile) fs.rmSync(plan.exitFile, { force: true });
         throw refuse(503, `runs/start: could not put the run in a job of its own (pid ${keeper.pid}); not started`);
       }
       keeper.go(plan.env);
@@ -511,6 +605,7 @@ export function longRunsRpcHandlers(d: LongRunsDeps): Record<string, RpcHandler>
       keeper.onExit((code) => {
         mine.delete(id);
         fs.rmSync(path.join(d.dir, `${id}.json`), { force: true });
+        if (plan.exitFile) fs.rmSync(plan.exitFile, { force: true }); // its code is known here (w8185)
         d.log(`long runs: ${id} (${plan.name}) of ${c.sandbox} ended: keeper pid ${keeper.pid} exit ${code ?? 'unknown'}${code === 124 ? ' (its time limit)' : code === 143 ? ' (runs/stop)' : ''} (w6367)`);
       });
       d.log(`long runs: started ${id} (${plan.name}) for ${c.session} in ${c.sandbox}: keeper pid ${keeper.pid}, ${said(plan)}, ${how} (w6367)`);
