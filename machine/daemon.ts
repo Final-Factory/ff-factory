@@ -20,7 +20,7 @@ import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
-import { deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
+import { deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
 import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
@@ -187,7 +187,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
@@ -2051,7 +2051,7 @@ export class Daemon {
     });
     // w6314: a prune inside the shared-lock folders (the shared uv seed) is the daemon's own write for the warn watch.
     const pruneAround = (dir: string) => <T>(f: () => Promise<T>) => asDaemonWrite(this.sharedWrites, cfg.root, [dir], f);
-    if (cfg.root) this.uvPruner = new UvCachePruner({ dir: workerUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(workerUvCacheDir(cfg.root)) });
+    if (cfg.root) this.uvPruner = new UvCachePruner({ dir: workerUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(workerUvCacheDir(cfg.root)), as: this.uvRunAs(workerUvCacheDir(cfg.root)) });
     // w5565: the daemon's and Medium agents' own cache, pruned on its own clock.
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
@@ -3106,7 +3106,7 @@ export class Daemon {
       const root = this.cfg.root;
       void (async () => {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
-          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx }, uvWarmGuardOf(this.cfg.uvWarmGuard))).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
+          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx, account: currentAccount(), copyAs: this.uvRunAs(dir) }, uvWarmGuardOf(this.cfg.uvWarmGuard))).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
           if (m) for (const l of m.split('\n')) log(l);
         }
       })();
@@ -5457,6 +5457,26 @@ export class Daemon {
    * w5615, review w6212 B1: the broker's and the slot caches' copies run with a worker's rights (machine/workerCopy.ts):
    * the Seatbelt fence with its read rules on (macOS), the write lock and its read half (Linux), the Low node (Windows).
    */
+  /**
+   * w8101 (r422 findings 1 and 6): a write into the uv cache `dir` with the rights of the workers who write it, for the
+   * warm's copy and the daily prune. The workers' cache (cache/uv) while the shared lock leaves it to them: a Low copy of
+   * the program on Windows (refused when none can be made), the workers' fence on macOS, their write lock on Linux. Any
+   * other cache (cache-medium/uv, written by this account at Medium, whose rights are the daemon's) or cache/uv with the
+   * shared lock on (closed to workers) runs as the daemon.
+   */
+  private uvRunAs(dir: string): UvRunAs {
+    return async (cmd, argv) => {
+      const root = this.cfg.root;
+      if (!root || path.resolve(dir) !== path.resolve(workerUvCacheDir(root)) || this.sharedLock === 'on') return { cmd, argv };
+      if (process.platform === 'win32') {
+        if (!lowCopiesWanted(this.cfg, 'win32')) return { cmd, argv };
+        const low = await this.lowMakeAsync(cmd);
+        return low ? { cmd: low, argv } : { refuse: `no Low copy of ${cmd} to write ${dir} with the Low workers' rights (w8101)` };
+      }
+      return uvWriterArgv(process.platform, { fence: this.workerFence, linuxLock: this.writeLock }, cmd, argv, dir);
+    };
+  }
+
   private workerCopy(): WorkerCopy {
     return workerCopier({
       macFence: () => this.workerFence,
@@ -5977,7 +5997,7 @@ export class Daemon {
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
         const server = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
-        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx }, uvWarmGuardOf(this.cfg.uvWarmGuard))).then((m) => { for (const l of m.split('\n')) log(l); }).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
+        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx , account: currentAccount(), copyAs: this.uvRunAs(workerUvCacheDir(root)) }, uvWarmGuardOf(this.cfg.uvWarmGuard))).then((m) => { for (const l of m.split('\n')) log(l); }).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.

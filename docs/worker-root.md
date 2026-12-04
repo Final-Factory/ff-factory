@@ -1346,13 +1346,24 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, which a worker who can write the cache
   (`cache-medium/uv` for Medium agents) could swap while the daemon warms (w8085 finding 1, raced and won in a scratch
   cache). So since w8101 every uv run of the warm uses the daemon's own cache, `<daemon>/uv-warm/cache` (kept between
-  warms, shared by the Medium and Low warms), and the warm then copies its `archive-v*`, `wheels-v*` and `simple-v*`
-  entries into the agents' cache (`copyUvCacheEntries`; uvx `--offline` needs exactly those three, measured), running
-  nothing from it. The copy throws on any symlink or junction on its way (the cache itself, a bucket, a folder, a file;
-  on Windows Node's lstat does not call a junction a link, measured, so each folder is also checked by its real path),
-  makes folders one level at a time, writes files with COPYFILE_EXCL, keeps an archive folder already there and replaces
-  an index or wheel entry that differs, all off the event loop (one copy of ~5,000 files took 6 s to 5 min on
-  LothDesktop, measured): `unity mcp: filled <cache> with its package for <who> (<n> files, copied from the
+  warms, shared by the Medium and Low warms). `<daemon>/uv-warm` is closed to all but the daemon's account and SYSTEM,
+  with no inherited rights and a Medium label (`lockUvWarmDir`; on LothDesktop D:\ hands Authenticated Users Modify down
+  to the daemon's folder, r422 finding 2), and refused if it is a link; mode 700 on macOS and Linux. Same-account Medium
+  processes can still write it, as they can the daemon's folder and the daemon itself: that is the boundary. The warm
+  then copies its `archive-v*`, `wheels-v*` and `simple-v*` entries into the agents' cache (`copyUvCacheEntries`; uvx
+  `--offline` needs exactly those three, measured), running nothing from it. The copy is a process of its own
+  (`node -e UV_COPY_SCRIPT`) run with the rights of the workers who write that cache (`uvRunAs` in daemon.ts): for the
+  workers' cache while the shared lock leaves it to them, a Low copy of node on Windows (refused when none can be made),
+  the workers' Seatbelt fence on macOS, their Landlock write lock on Linux. A check-then-write copy as the daemon could
+  be sent outside the cache by a folder a worker swaps for a junction mid-copy, writes and deletes both (r422 finding 1,
+  reproduced); with the workers' rights such a race wins nothing they could not write themselves (and a Low process
+  cannot even make a junction into a folder it cannot write: EPERM, measured on LothDesktop). `cache-medium/uv`, and
+  the workers' cache with the shared lock on, are copied as the daemon: their writers are this account at Medium,
+  whose rights are the daemon's, and other accounts on the PC (Authenticated Users Modify on LothDesktop), which could
+  still race it. The copy reads each folder's names from its Dirents (lstat misses a Windows junction) and stops at a
+  link, keeps an archive folder already there and replaces an index or wheel entry that differs, comparing an existing
+  file only once it is opened non-blocking and is a regular file of the same size (r422 finding 5), and is ended after
+  20 minutes: `unity mcp: filled <cache> with its package for <who> (<n> files, copied from the
   daemon's uv cache)`, or `... its package is in <cache>` when nothing was missing. Its
   Python is the agents' UV_PYTHON pin, else `uv python find --system --no-project` (uvx's own pick, measured), never one
   inside the cache or in a folder workers can write; the Low warm with no pin also takes no uv-managed Python (`UV_NO_MANAGED_PYTHON`), since those sit

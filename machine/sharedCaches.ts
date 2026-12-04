@@ -7,6 +7,8 @@ import { agentAgyDir, agentGhDir, agentUvDir, pinnedAgyReady, pinnedGhReady, pin
 import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from '../server/rustPin.ts';
 import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
+import { FF_LANDLOCK } from './writeLock.ts';
 
 /**
  * The machine's shared caches inside the worker install folder (w5281). Before it, every `uv run --with pillow ...` the
@@ -453,6 +455,8 @@ export interface UvPruneDeps {
   now?: () => number;
   /** Runs the prune as the daemon's own write, for the shared-lock warn watch (w6314: m5 logged its deletes as a worker's). */
   around?: <T>(f: () => Promise<T>) => Promise<T>;
+  /** w8101 (r422 finding 6): the prune deletes in a cache workers may write, so it runs with their rights (UvRunAs). */
+  as?: UvRunAs;
 }
 
 /** One `uv cache prune` of the machine's shared uv cache at a time, daily (hourly while space is low), never blocking a pass. */
@@ -486,7 +490,11 @@ export class UvCachePruner {
       this.d.log(`uv cache prune: no uv found (PATH, ~/.local/bin, ~/.cargo/bin, Homebrew); ${this.d.dir} not pruned`);
       return undefined;
     }
-    const prune = () => this.d.run(uv, ['cache', 'prune', '--cache-dir', this.d.dir], UV_PRUNE_TIMEOUT_MS);
+    const prune = async () => {
+      const argv = ['cache', 'prune', '--cache-dir', this.d.dir];
+      const w = this.d.as ? await this.d.as(uv, argv) : { cmd: uv, argv };
+      return 'refuse' in w ? { out: '', error: w.refuse } : this.d.run(w.cmd, w.argv, UV_PRUNE_TIMEOUT_MS);
+    };
     const p = (this.d.around ? this.d.around(prune) : prune())
       .then(({ out, error }) => {
         if (error) {
@@ -524,7 +532,7 @@ export function runQuiet(bin: string, args: string[], timeoutMs: number): Promis
  * (lowIntegrity.ts lowEnv), so uv finds no managed Python there, picks another one from PATH and needs other packages, and
  * a cache warmed under the daemon's own APPDATA still had no Unity MCP bridge for them (BEAST, w5402).
  */
-export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: { root: string; appDir: string; pinnedUvx?: string }, guard: UvWarmGuard = 'warn'): Promise<string> {
+export async function warmUvCache(command: string, runs: { offline: string[]; online: string[] } | undefined, cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string> = {}, forWhom = 'agents', trust?: UvWarmTrust, guard: UvWarmGuard = 'warn'): Promise<string> {
   if (!runs) return `unity mcp: not warming the uv cache${forWhom === 'agents' ? '' : ` for ${forWhom}`}: the server (${command}) is not uvx --from <pkg>, so ${cacheDir} is filled only when an agent first starts it`;
   // w5542: the entry may come from <root>/claude/.claude.json, which workers can write, and this runs at the daemon's level:
   // never a uvx or a --from package inside the worker root (outside the daemon's folder). w7004 step 3b: except the pinned
@@ -604,6 +612,18 @@ export function uvBesideUvx(uvx: string): string {
 }
 
 /**
+ * What the daemon vouches for in a warm: the worker root and its own folder, the uvx it pinned, its account's SID for
+ * the warm folder's rights (Windows), and how the copy into the agents' cache gets those agents' rights (w8101).
+ */
+export interface UvWarmTrust {
+  root: string;
+  appDir: string;
+  pinnedUvx?: string;
+  account?: string;
+  copyAs?: UvRunAs;
+}
+
+/**
  * The enforced warm (w8023). Gap 1: only `mcpforunityserver` pinned to one version (no local `+label`, w8033 finding 3),
  * from PyPI, wheels only (`--no-build`). Gap 2: `--no-python-downloads`, and for the Low warm with no UV_PYTHON pin no
  * uv-managed Python either (`UV_NO_MANAGED_PYTHON`: their folder is under the root's APPDATA, which workers write, w8033
@@ -619,7 +639,7 @@ export function uvBesideUvx(uvx: string): string {
  * Its interpreter is the agents' own: their UV_PYTHON pin, else what `uv python find --system` names (uvx's own pick,
  * measured the same), never one inside the cache or in a folder workers can write (w8085 finding 3). No plain fallback: what uv refuses is refused, and a network fault costs one run, not two (w8033 finding 2).
  */
-async function enforcedUvFill(command: string, online: string[], cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string>, tag: string, forWhom: string, oneLine: (e: string) => string, pinned: boolean, lowEnv: boolean, trust?: { root: string; appDir: string }): Promise<string> {
+async function enforcedUvFill(command: string, online: string[], cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string>, tag: string, forWhom: string, oneLine: (e: string) => string, pinned: boolean, lowEnv: boolean, trust?: UvWarmTrust): Promise<string> {
   const refuse = (why: string) => `unity mcp: did not warm the uv cache${tag}: ${why} (w8023)`;
   const req = uvWarmRequirement(online);
   if (typeof req !== 'string') return refuse(req.problem);
@@ -629,9 +649,16 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   if (trust && !pinned && workerWritable(uv, trust.root, trust.appDir)) return refuse(`${uv} is in a folder workers can write`);
   const lowNoPin = lowEnv && !agentEnv.UV_PYTHON;
   // w8101 (w8085 finding 1): every uv run of the warm uses the daemon's own cache, so uv's interpreter probe script
-  // (`<UV_CACHE_DIR>/.tmp<random>/python/get_interpreter_info.py`) is never in a folder a worker can write.
+  // (`<UV_CACHE_DIR>/.tmp<random>/python/get_interpreter_info.py`) is never in a folder a worker can write: neither Low nor
+  // fenced workers can write the daemon's folder, and other accounts are shut out of this one (lockUvWarmDir, r422
+  // finding 2). Same-account Medium processes can, as they can the daemon's folder and the daemon itself.
   const warmDir = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
   const own = path.join(warmDir, 'cache');
+  fs.mkdirSync(warmDir, { recursive: true });
+  if (trust) {
+    const locked = await lockUvWarmDir(warmDir, (c, a) => run(c, a, process.env), trust.account);
+    if (locked) return refuse(`its own cache folder: ${locked}`);
+  }
   fs.mkdirSync(own, { recursive: true });
   const env = enforcedUvEnv(process.env, agentEnv, own, lowNoPin);
   let py: string | undefined = agentEnv.UV_PYTHON;
@@ -659,7 +686,7 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   // Then into the agents' cache, by file copy alone: nothing of the named cache runs (w8101).
   let copied: { files: number; dirs: number };
   try {
-    copied = await copyUvCacheEntries(own, cacheDir, trust?.root);
+    copied = await copyUvCacheEntries(own, cacheDir, { trustedAbove: trust?.root, as: trust?.copyAs });
   } catch (e) {
     return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: copying from the daemon's uv cache ${own}: ${oneLine((e as Error).message)} (w8101)`;
   }
@@ -671,69 +698,151 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
 export const UV_CACHE_COPY_BUCKETS = /^(archive|wheels|simple)-v\d+$/;
 
 /**
- * w8101: copy the wheel, archive and index entries of the daemon's own uv cache `from` into the agents' cache `to`, which
- * workers may write. Nothing is run. It never follows a link a worker planted: a symlink or junction anywhere on the way
- * (the cache itself, a bucket, a folder, a file) throws and stops the copy; folders are made one level at a time and
- * checked; files are written with COPYFILE_EXCL after any old one is removed, so a link planted between the two makes the
- * copy fail rather than write through it. An archive folder already there is kept (uv names them by a random id, and an
- * agent's uvx may be using it); an index or wheel entry that differs is replaced. Returns what it wrote. Async: a copy
- * of ~5,000 files took from 6 s to 5 min in one Node process on LothDesktop (measured), and the daemon must not stall.
+ * w8101 (r422 findings 1 and 6): how a command that writes a cache workers can write runs with those workers' own rights,
+ * or why it cannot. A folder a worker swaps for a link between a check and a write then sends the write, or a delete,
+ * only where that worker could write anyway. Undefined runs it as the daemon: for a cache only same-account Medium
+ * processes write (cache-medium/uv: their rights are the daemon's), or one the shared lock closes to workers.
  */
-export async function copyUvCacheEntries(from: string, to: string, trustedAbove = path.dirname(to)): Promise<{ files: number; dirs: number }> {
-  const fsp = fs.promises;
-  const count = { files: 0, dirs: 0 };
-  const isLink = (st: fs.Stats) => st.isSymbolicLink();
-  const lst = async (p: string) => { try { return await fsp.lstat(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw e; } };
-  const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
-  const real = async (p: string) => fold(path.resolve(await fsp.realpath(p)));
-  const top = await lst(to);
-  if (!top) await fsp.mkdir(to, { recursive: true });
-  else if (isLink(top) || !top.isDirectory()) throw new Error(`${to} is a link or not a folder`);
-  // Windows: lstat does not call a junction a link (measured, Node on LothDesktop), so every folder is also checked by
-  // where it really leads. The agents' cache itself must be where its path says, below `trustedAbove` (the worker root).
-  const toReal = await real(to);
-  const meant = fold(path.join(await real(trustedAbove), path.relative(trustedAbove, to)));
-  if (toReal !== meant) throw new Error(`${to} leads outside where it should be (${toReal})`);
-  const checkDir = async (d: string) => {
-    const st = await lst(d);
-    if (!st || isLink(st) || !st.isDirectory()) throw new Error(`${d} is a link or not a folder`);
-    const r = await real(d);
-    if (r !== toReal && !r.startsWith(toReal + path.sep)) throw new Error(`${d} leads outside ${to}`);
-  };
-  const same = async (a: string, b: string) => (await fsp.readFile(a)).equals(await fsp.readFile(b));
-  const walk = async (src: string, dst: string, keepExisting: boolean): Promise<void> => {
-    for (const ent of await fsp.readdir(src, { withFileTypes: true })) {
-      if (ent.name.startsWith('.tmp')) continue;
-      const s = path.join(src, ent.name);
-      const d = path.join(dst, ent.name);
-      const st = await lst(d);
-      if (st && isLink(st)) throw new Error(`${d} is a link`);
-      if (ent.isDirectory()) {
-        if (st && keepExisting) continue;
-        if (!st) { await fsp.mkdir(d); count.dirs++; }
-        await checkDir(d);
-        await walk(s, d, false);
-      } else if (ent.isFile()) {
-        if (st && !st.isFile()) throw new Error(`${d} is not a file`);
-        if (st && st.size === (await fsp.stat(s)).size && (await same(s, d))) continue;
-        await checkDir(dst);
-        if (st) await fsp.unlink(d);
-        await fsp.copyFile(s, d, fs.constants.COPYFILE_EXCL);
-        count.files++;
-      }
-    }
-  };
-  for (const b of await fsp.readdir(from, { withFileTypes: true })) {
-    if (!b.isDirectory() || !UV_CACHE_COPY_BUCKETS.test(b.name)) continue;
-    const d = path.join(to, b.name);
-    const st = await lst(d);
-    if (st && isLink(st)) throw new Error(`${d} is a link`);
-    if (!st) { await fsp.mkdir(d); count.dirs++; }
-    await checkDir(d);
-    // archive-v*: each entry is a folder named by a random id; one already there is kept whole.
-    await walk(path.join(from, b.name), d, b.name.startsWith('archive-'));
+export type UvRunAs = (cmd: string, argv: string[]) => Promise<{ cmd: string; argv: string[] } | { refuse: string }>;
+
+/**
+ * The fenced command for macOS and Linux (Windows runs a Low copy of the program instead, made by the daemon): the
+ * workers' Seatbelt fence with `dir` writable and its read rules off (the copy reads the daemon's own cache; nothing it
+ * reads leaves the machine), or ff-landlock.py's write lock with `dir` writable. With no fence or lock there, the
+ * workers are not fenced from the daemon's files either, and it runs as is.
+ */
+export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence; linuxLock?: string[] }, cmd: string, argv: string[], dir: string): { cmd: string; argv: string[] } {
+  if (platform === 'darwin' && w.fence) {
+    const [c, ...a] = fencedArgv({ ...w.fence, readOff: true, extraWritable: [...(w.fence.extraWritable ?? []), dir] }, cmd, argv);
+    return { cmd: c, argv: a };
   }
-  return count;
+  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--rw', dir, '--', cmd, ...argv] };
+  return { cmd, argv };
+}
+
+/**
+ * The copy itself, run as its own process (`node -e UV_COPY_SCRIPT <from> <to>`) with the rights `UvRunAs` gives it. It
+ * runs nothing from either cache. Every name in a folder of the agents' cache is read from its Dirents (lstat misses a
+ * `\??\Global\` junction on Windows, a Dirent does not, w6247): a link there ends the copy (exit 3). An existing file is
+ * compared only after it is opened non-blocking and fstat says it is a regular file of the same size (a FIFO or a huge
+ * file stalls nothing, r422 finding 5), in 1 MB pieces. Prints `{"files":n,"dirs":n}`.
+ */
+export const UV_COPY_SCRIPT = String.raw`'use strict';
+const fs = require('node:fs'), path = require('node:path');
+const [, from, to] = process.argv;
+const BUCKET = /^(archive|wheels|simple)-v\d+$/;
+const NB = fs.constants.O_NONBLOCK || 0;
+let files = 0, dirs = 0;
+function fail(m) { process.stderr.write(m + '\n'); process.exit(3); }
+function listing(d) {
+  try { return new Map(fs.readdirSync(d, { withFileTypes: true }).map((e) => [e.name, e])); }
+  catch (e) { if (e.code === 'ENOENT') return new Map(); throw e; }
+}
+function sameFile(s, d, size) {
+  let fd;
+  try { fd = fs.openSync(d, fs.constants.O_RDONLY | NB); } catch { return false; }
+  const a = Buffer.alloc(1 << 20), b = Buffer.alloc(1 << 20);
+  let sfd;
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size !== size) return false;
+    sfd = fs.openSync(s, 'r');
+    for (let o = 0; o < size; ) {
+      const n = fs.readSync(sfd, a, 0, a.length, o);
+      if (!n || fs.readSync(fd, b, 0, n, o) !== n || !a.subarray(0, n).equals(b.subarray(0, n))) return false;
+      o += n;
+    }
+    return true;
+  } finally { fs.closeSync(fd); if (sfd !== undefined) fs.closeSync(sfd); }
+}
+function walk(src, dst, keep, top) {
+  const there = listing(dst);
+  for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+    if (ent.name.startsWith('.tmp')) continue;
+    if (top && !(ent.isDirectory() && BUCKET.test(ent.name))) continue;
+    const s = path.join(src, ent.name), d = path.join(dst, ent.name), e = there.get(ent.name);
+    if (e && e.isSymbolicLink()) fail(d + ' is a link or junction');
+    if (ent.isDirectory()) {
+      if (e && !e.isDirectory()) fail(d + ' is not a folder');
+      if (e && keep) continue;
+      if (!e) { fs.mkdirSync(d); dirs++; }
+      // archive-v*: each entry is a folder named by a random id; one already there is kept whole (an agent's uvx may use it).
+      walk(s, d, top && ent.name.startsWith('archive-'), false);
+    } else if (ent.isFile()) {
+      if (e && !e.isFile()) fail(d + ' is not a file');
+      const size = fs.statSync(s).size;
+      if (e && sameFile(s, d, size)) continue;
+      if (e) fs.unlinkSync(d);
+      fs.copyFileSync(s, d, fs.constants.COPYFILE_EXCL);
+      files++;
+    }
+  }
+}
+const t = listing(path.dirname(to)).get(path.basename(to));
+if (t && (t.isSymbolicLink() || !t.isDirectory())) fail(to + ' is a link or not a folder');
+if (!t) fs.mkdirSync(to, { recursive: true });
+walk(from, to, false, true);
+process.stdout.write(JSON.stringify({ files, dirs }));
+`;
+
+/** A copy that runs longer than this is ended (a stalled disk, or a worker holding a file open; r422 finding 5). */
+export const UV_COPY_TIMEOUT_MS = 20 * 60_000;
+
+/**
+ * w8101: copy the wheel, archive and index entries of the daemon's own uv cache `from` into the agents' cache `to`
+ * (UV_COPY_SCRIPT, in a process of its own). `as` gives it the rights of the workers who write `to` (r422 finding 1: a
+ * check-then-write copy as the daemon can be sent outside `to` by a folder swapped for a junction mid-copy; reproduced),
+ * so a race wins a worker nothing it could not write itself. Before it, `to` must be where its path says, below
+ * `trustedAbove` (the worker root). Returns what it wrote. A child, so the daemon's loop never waits on it (one copy of
+ * ~5,000 files took 6 s to 5 min inside the daemon's own process on LothDesktop, measured).
+ */
+export async function copyUvCacheEntries(from: string, to: string, o: { trustedAbove?: string; as?: UvRunAs; timeoutMs?: number } = {}): Promise<{ files: number; dirs: number }> {
+  const trustedAbove = o.trustedAbove ?? path.dirname(to);
+  const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const real = async (p: string) => fold(path.resolve(await fs.promises.realpath(p)));
+  if (fs.existsSync(to)) {
+    const toReal = await real(to);
+    const meant = fold(path.join(await real(trustedAbove), path.relative(trustedAbove, to)));
+    if (toReal !== meant) throw new Error(`${to} leads outside where it should be (${toReal})`);
+  }
+  let cmd = process.execPath;
+  let argv = ['-e', UV_COPY_SCRIPT, from, to];
+  if (o.as) {
+    const w = await o.as(cmd, argv);
+    if ('refuse' in w) throw new Error(w.refuse);
+    ({ cmd, argv } = w);
+  }
+  const out = await new Promise<string>((resolve, reject) => {
+    execFile(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`the copy failed (${err.killed ? 'timed out' : `exit ${err.code}`}): ${(String(stderr) || err.message).trim().split('\n').slice(-3).join(' ').slice(0, 300)}`));
+      else resolve(String(stdout));
+    });
+  });
+  const r = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { files?: number; dirs?: number };
+  return { files: r.files ?? 0, dirs: r.dirs ?? 0 };
+}
+
+/**
+ * w8101 (r422 finding 2): the daemon's warm folder `<appDir>/uv-warm` closed to everyone but this account and SYSTEM (no
+ * inherited rights: on LothDesktop D:\ hands Authenticated Users Modify down to the daemon's folder) and labelled Medium,
+ * refused if it is a link. On macOS and Linux, mode 700. Same-account Medium processes can still write it, as they can the daemon's folder
+ * and the daemon itself: that is the boundary. Undefined when done, else why not.
+ */
+export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string[]) => Promise<{ error?: string }>, account?: string): Promise<string | undefined> {
+  const e = fs.readdirSync(path.dirname(dir), { withFileTypes: true }).find((x) => x.name === path.basename(dir));
+  if (!e || e.isSymbolicLink() || !e.isDirectory()) return `${dir} is a link or not a folder`;
+  if (process.platform !== 'win32') {
+    fs.chmodSync(dir, 0o700);
+    return undefined;
+  }
+  if (!account) return `no account to give ${dir} to`;
+  // Existing files inside lose the inherited rights too (icacls hands the change down; measured on LothDesktop), and an
+  // explicit Medium label keeps Low out whatever the parent's label is.
+  for (const argv of [[dir, '/inheritance:r', '/grant:r', `${account}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F', '/Q'], [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]) {
+    const r = await run('icacls', argv);
+    if (r.error) return `icacls ${dir}: ${r.error.trim().slice(0, 200)}`;
+  }
+  return undefined;
 }
 
 /** `child` is `dir` or inside it, any case and either slash (a Python inside the cache is refused on every OS). */
