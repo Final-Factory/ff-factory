@@ -113,14 +113,21 @@ export function makeLabelledDir(dir: string, sddl = MEDIUM_DIR_SDDL): Promise<{ 
 /**
  * Holds `dir` (Windows) open so nothing can move or delete it until `release`, and answers its file id; or why not (a
  * link, a junction, a file, missing). The holder ends by itself when the daemon does (its stdin closes).
+ * `release` resolves once the holder has exited, so its handle is closed: closing its stdin alone left the folder open
+ * for about 140 ms more (a delete just after it refused with EPERM 10 times of 10 on LothDesktop, w8252).
  */
-export function holdDir(dir: string, timeoutMs = 120_000): Promise<{ id: string; release: () => void } | { refuse: string }> {
+export function holdDir(dir: string, timeoutMs = 120_000): Promise<{ id: string; release: () => Promise<void> } | { refuse: string }> {
   return new Promise((resolve) => {
     const p = spawn('powershell.exe', argv(), { env: { ...process.env, FF_UV_DIR_OP: 'hold', FF_UV_DIR: dir }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const exited = new Promise<void>((r) => p.once('close', () => r()));
+    const release = () => {
+      p.stdin.end();
+      return exited;
+    };
     let out = '';
     let err = '';
     let done = false;
-    const finish = (r: { id: string; release: () => void } | { refuse: string }) => {
+    const finish = (r: { id: string; release: () => Promise<void> } | { refuse: string }) => {
       if (done) return;
       done = true;
       clearTimeout(t);
@@ -135,7 +142,7 @@ export function holdDir(dir: string, timeoutMs = 120_000): Promise<{ id: string;
       const nl = out.indexOf('\n');
       if (nl < 0) return;
       const line = out.slice(0, nl).trim();
-      if (line.startsWith('held ')) finish({ id: line.slice(5), release: () => p.stdin.end() });
+      if (line.startsWith('held ')) finish({ id: line.slice(5), release });
       else {
         p.stdin.end();
         finish({ refuse: `${dir} could not be held open: ${line}` });
