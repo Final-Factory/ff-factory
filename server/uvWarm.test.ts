@@ -817,6 +817,13 @@ test('w8101 (w8271, m3): a sandbox\'s own uv clone is filled from the daemon\'s 
     assert.equal(ran.length, 1, 'with the rights the caller gave');
     assert.equal(ran[0][0], '-e', 'the copy script, running nothing of the cache');
     assert.match(await fillUvClone(own, clone, "agent1's agents", { trustedAbove: tmp, as }), /^unity mcp: its package is in .*agent1.uv for agent1's agents$/);
+    // m5 (w8272): a clone with the wheel entry but not the index entry gets the index, and counts as filled.
+    const m5 = path.join(tmp, 'cache', 'slots', 'agent6', 'uv');
+    put(path.join(m5, 'wheels-v8', 'pypi', 'mcpforunityserver', '10.0.0-py3-none-any.msgpack'), 'wheel');
+    put(path.join(m5, 'archive-v0', 'a', 'mod.py'), 'daemon');
+    put(path.join(own, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv'), 'index');
+    assert.match(await fillUvClone(own, m5, "agent6's agents", { trustedAbove: tmp, as }), /^unity mcp: filled .*agent6.uv with its package for agent6's agents \(1 files, copied/);
+    assert.equal(fs.readFileSync(path.join(m5, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv'), 'utf8'), 'index');
     assert.match(await fillUvClone(own, clone, "agent1's agents", { trustedAbove: tmp, as: async () => ({ refuse: 'no Low copy' }) }), /^unity mcp: could not fill .* for agent1's agents, so agent1's agents get no Unity MCP bridge offline: .*no Low copy \(w8101\)$/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
