@@ -555,7 +555,7 @@ export async function warmUvCache(command: string, runs: { offline: string[]; on
   const tag = forWhom === 'agents' ? '' : ` for ${forWhom}`;
   // uv's errors span lines; the log and its readers take one line per event.
   const oneLine = (e: string) => e.replace(/\s+/g, ' ').trim().slice(0, 300);
-  if (guard === 'enforce') return enforcedUvFill(command, runs.online, cacheDir, run, agentEnv, tag, forWhom, oneLine, pinned, lowEnv, trust);
+  if (guard === 'enforce') return oneFillAtATime(() => enforcedUvFill(command, runs.online, cacheDir, run, agentEnv, tag, forWhom, oneLine, pinned, lowEnv, trust));
   const env: NodeJS.ProcessEnv = { ...process.env, ...agentEnv, UV_CACHE_DIR: cacheDir, UV_NO_CONFIG: '1' };
   // w8023: the two gaps w8009's review of #1911 found. `warn` (daemon.json uvWarmGuard "warn", the way back) logs what
   // `enforce` would refuse and warms as before, through uvx, which runs the env's python from the cache it fills.
@@ -647,6 +647,19 @@ export interface UvWarmTrust {
  * Its interpreter is the agents' own: their UV_PYTHON pin, else what `uv python find --system` names (uvx's own pick,
  * measured the same), never one inside the cache or in a folder workers can write (w8085 finding 3). No plain fallback: what uv refuses is refused, and a network fault costs one run, not two (w8033 finding 2).
  */
+let fillChain: Promise<unknown> = Promise.resolve();
+/**
+ * w8101: the enforced fills of one daemon run one after the other. They share the daemon's own warm folder, and the
+ * sandbox and Low warms fill the same `cache/uv`: run at once on LothDesktop, the sandbox copy failed (exit 1, 2026-12-04
+ * T16:01:14) two seconds before the Low one filled it, as a file one copy checked was then made by the other
+ * (COPYFILE_EXCL).
+ */
+export function oneFillAtATime<T>(f: () => Promise<T>): Promise<T> {
+  const next = fillChain.then(f, f);
+  fillChain = next.catch(() => undefined);
+  return next;
+}
+
 async function enforcedUvFill(command: string, online: string[], cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string>, tag: string, forWhom: string, oneLine: (e: string) => string, pinned: boolean, lowEnv: boolean, trust?: UvWarmTrust): Promise<string> {
   const refuse = (why: string) => `unity mcp: did not warm the uv cache${tag}: ${why} (w8023)`;
   const req = uvWarmRequirement(online);
@@ -946,6 +959,16 @@ walk(from, to, false, true);
 process.stdout.write(JSON.stringify({ files, dirs }));
 `;
 
+/**
+ * What a failed copy said, in one line: the thrown error's own line when there is one. Its last lines are only node's
+ * stack and version ("} Node.js v24.22.1", LothDesktop daemon.log 2026-12-04T16:01:14, w8101).
+ */
+export function copyFailure(stderr: string): string {
+  const lines = stderr.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const thrown = lines.find((l) => /^[A-Za-z]*Error\b|^Error:|\bE[A-Z]{3,}\b:/.test(l));
+  return (thrown ?? lines.slice(-3).join(' ')).slice(0, 300);
+}
+
 /** A copy that runs longer than this is ended (a stalled disk, or a worker holding a file open; r422 finding 5). */
 export const UV_COPY_TIMEOUT_MS = 20 * 60_000;
 
@@ -977,7 +1000,7 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
   const out = await new Promise<string>((resolve, reject) => {
     // r423 m3: none of the daemon's tokens or keys reach a child the workers' rights could open; PATH finds python3 or sandbox-exec.
     execFile(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true, env: { ...bareEnv(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) } }, (err, stdout, stderr) => {
-      if (err) reject(new Error(`the copy failed (${err.killed ? 'timed out' : `exit ${err.code}`}): ${(String(stderr) || err.message).trim().split('\n').slice(-3).join(' ').slice(0, 300)}`));
+      if (err) reject(new Error(`the copy failed (${err.killed ? 'timed out' : `exit ${err.code}`}): ${copyFailure(String(stderr) || err.message)}`));
       else resolve(String(stdout));
     });
   }).finally(() => done?.());

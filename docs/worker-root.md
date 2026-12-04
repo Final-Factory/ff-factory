@@ -1393,7 +1393,9 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   own handles were such files at first (w8101, after #1940 every start refused on LothDesktop): the shared-lock watch
   (`watchShared`) holds each top folder of `cache/uv` open, and a slot cache clone each file it copies. So the move runs
   with that watch closed (it only logs; the Medium label refuses) and started again on the new folder, inside the slot
-  caches' lanes (`SlotCaches.exclusive`, which waits up to 35 minutes for a clone in progress). The old trees
+  caches' lanes (`SlotCaches.exclusive`, which waits up to 35 minutes for a clone in progress). The daemon's enforced
+  fills run one at a time (`oneFillAtATime`): the sandbox and Low warms fill the same `cache/uv`, and at once one copy
+  failed on a file the other had just made (LothDesktop, 2026-12-04T16:01:14). The old trees
   are deleted in the background by `noFollowDelete` (machine/noFollowDelete.ts), which opens each entry by name relative
   to its folder's own handle without following reparse points, so a junction made mid-way is deleted as itself.
   `cache/uv` must then read a Medium label of its own

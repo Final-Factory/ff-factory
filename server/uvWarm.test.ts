@@ -709,3 +709,32 @@ test('w8101: every warm and the workers\' cache prune get the daemon\'s uvRunAs 
   assert.match(slot, /this\.uvRunAs\(dir, true\)\(uv, /);
   assert.match(slot, /if \('refuse' in w\) return \{ error: w\.refuse \};\s+const \{ out, error \} = await runQuiet\(w\.cmd, w\.argv,/);
 });
+
+test('w8101: a failed copy names its thrown error, not node\'s last lines', async () => {
+  const { copyFailure } = await import('../machine/sharedCaches.ts');
+  const stderr = ['node:fs:3021', '  binding.copyFile(', '  ^', '', "Error: EEXIST: file already exists, copyfile 'a' -> 'b'", '    at Object.copyFileSync (node:fs:3021:11) {', "  code: 'EEXIST'", '}', '', 'Node.js v24.22.1'].join('\r\n');
+  assert.equal(copyFailure(stderr), "Error: EEXIST: file already exists, copyfile 'a' -> 'b'");
+  assert.equal(copyFailure('x is a link or not a folder\n'), 'x is a link or not a folder');
+});
+
+test('w8101: the enforced fills run one after the other, and one that fails does not stop the next', async () => {
+  const { oneFillAtATime } = await import('../machine/sharedCaches.ts');
+  const seen: string[] = [];
+  let release!: () => void;
+  const first = oneFillAtATime(async () => {
+    seen.push('first starts');
+    await new Promise<void>((r) => (release = r));
+    seen.push('first ends');
+    throw new Error('first failed');
+  });
+  const second = oneFillAtATime(async () => {
+    seen.push('second');
+    return 2;
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(seen, ['first starts'], 'the second waits for the first');
+  release();
+  await assert.rejects(first, /first failed/);
+  assert.equal(await second, 2);
+  assert.deepEqual(seen, ['first starts', 'first ends', 'second']);
+});
