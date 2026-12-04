@@ -3087,7 +3087,7 @@ export class Daemon {
       void (async () => {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
           const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
-          if (m) log(m);
+          if (m) for (const l of m.split('\n')) log(l);
         }
       })();
     }
@@ -5940,7 +5940,7 @@ export class Daemon {
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
         const server = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
-        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
+        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).then((m) => { for (const l of m.split('\n')) log(l); }).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.
