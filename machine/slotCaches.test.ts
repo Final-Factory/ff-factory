@@ -1341,3 +1341,34 @@ test("w8101 (Windows): the shared watch's handle on a top folder blocks renaming
   fs.renameSync(uv, `${uv}-old-1`);
   assert.ok(fs.existsSync(path.join(`${uv}-old-1`, "archive-v0")));
 });
+
+test("w8101 (w8271, m3): eachUvClone runs on each made clone's uv folder, one at a time, and on none under off", async (t) => {
+  const { root, caches } = pool(t, []);
+  wholeClone(root, "agent1");
+  wholeClone(root, "agent2");
+  // A slot folder with no marker is a clone not yet made: left alone.
+  fs.mkdirSync(path.join(slotCacheDir(root, "agent3"), "uv"), { recursive: true });
+  // A marked slot with no uv folder: nothing to fill.
+  writeMarker(root, "agent4", ["npm"]);
+  let running = 0;
+  let most = 0;
+  const seen: string[] = [];
+  const lines = await caches.eachUvClone(async (dir, id) => {
+    running++;
+    most = Math.max(most, running);
+    await wait(20);
+    running--;
+    seen.push(path.relative(root, dir));
+    if (id === "agent2") throw new Error("refused");
+    return `filled ${id}`;
+  });
+  assert.deepEqual(seen, [path.join("cache", "slots", "agent1", "uv"), path.join("cache", "slots", "agent2", "uv")]);
+  assert.equal(most, 1, "one clone at a time");
+  assert.equal(lines[0], "filled agent1");
+  assert.match(lines[1], /^slot caches: agent2: its uv clone was not filled: refused \(w8101\)$/);
+  assert.equal(lines.length, 2);
+
+  const off = pool(t, [], { setting: "off" });
+  wholeClone(off.root, "agent1");
+  assert.deepEqual(await off.caches.eachUvClone(async () => "x"), []);
+});

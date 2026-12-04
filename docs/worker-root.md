@@ -1369,6 +1369,12 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   (review w8267). It keeps one already there with that target and leaves any other link out, counting those in the fill
   line. Refusing them stopped every fill on
   m3 and m5 from about 13:39Z on 2026-12-04, so their Medium and sandbox agents got no Unity MCP bridge (w8262, w8264).
+  After `cache/uv`, the same copy fills each sandbox's own uv clone (`cache/slots/<sandbox>/uv`, `eachUvClone` in
+  slotCaches.ts, `fillUvClone`), one at a time in the clones' lane and never one being pruned, with the workers' rights
+  whatever the shared lock: a clone is made from `cache/uv` only when its sandbox gets one and again at its idle refresh,
+  so the clones made before the warm filled `cache/uv` lacked the package, and m3's agent1 `uvx --offline` failed (w8271).
+  Only after the enforced warm filled the daemon's own cache; the log says each clone it filled or could not, then one
+  line of how many already had the package.
   The copy is a process of its own
   (`node -e UV_COPY_SCRIPT`) run with the rights of the workers who write that cache (`uvRunAs` in daemon.ts): for the
   workers' cache while the shared lock leaves it to them, a Low copy of node on Windows (refused when none can be made),

@@ -855,6 +855,42 @@ export class SlotCaches {
     }
   }
 
+  /**
+   * w8101 (w8271, m3 2026-12-04): `f` on each made clone's uv folder (`cache/slots/<sandbox>/uv`: a slot folder with its
+   * marker, a plain folder from the root down), one at a time, each in the clones' lane (exclusive: no clone, refresh or
+   * merge back runs on it meanwhile), never one whose uv prune runs. The warm fills them after `cache/uv`, so a sandbox
+   * whose clone was made before gets the Unity MCP package without waiting for its refresh. Answers the lines of `f`, and
+   * a line for each clone it could not reach.
+   */
+  async eachUvClone(f: (dir: string, id: string) => Promise<string | undefined>, waitMs = 5 * 60_000): Promise<string[]> {
+    if (this.d.setting === "off") return [];
+    const root = this.d.root;
+    const top = slotCachesRoot(root);
+    let names: string[];
+    try {
+      if (!plainDirAt(top, root, path.relative(root, top))) return [];
+      names = fs.readdirSync(top).sort();
+    } catch {
+      return [];
+    }
+    const out: string[] = [];
+    for (const id of names) {
+      if (!okSandboxId(id)) continue;
+      const slot = slotCacheDir(root, id);
+      const dir = path.join(slot, "uv");
+      if (!readMarker(slot)) continue;
+      try {
+        const line = await this.exclusive(`filling ${id}'s uv clone`, waitMs, async () =>
+          this.pruningUv(id) || !plainDirAt(dir, root, path.relative(root, dir)) ? undefined : f(dir, id),
+        );
+        if (line) out.push(line);
+      } catch (e) {
+        out.push(`slot caches: ${id}: its uv clone was not filled: ${(e as Error).message} (w8101)`);
+      }
+    }
+    return out;
+  }
+
   /** w8088: the sandboxes this tick's pass read from the pool; undefined when that read failed. */
   /** w8088: gone sandboxes whose prune failed, and when it may be tried again (RETRY_MS), so one stuck folder logs hourly. */
   private goneRetryAt = new Map<string, number>();

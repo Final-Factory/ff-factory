@@ -195,7 +195,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
@@ -3260,6 +3260,16 @@ export class Daemon {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
           const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx, account: currentAccount(), copyAs: this.uvRunAs(dir) }, uvWarmGuardOf(this.cfg.uvWarmGuard))).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
           if (m) for (const l of m.split('\n')) log(l);
+          // w8101 (w8271, m3): then each sandbox's own uv clone, which was made from cache/uv before it had the package and
+          // is made again only at its idle refresh. From the daemon's own uv cache, by file copy alone, with the workers'
+          // rights; only once the enforced warm filled that cache (its line: filled, or in).
+          if (forWhom === 'sandbox agents' && uvWarmGuardOf(this.cfg.uvWarmGuard) === 'enforce' && /^unity mcp: (filled|its package is in) /.test(m.split('\n').pop() ?? '')) {
+            const own = uvWarmOwnCache(appDirOfConfig(this.cfg));
+            const lines = (await this.slotCaches?.eachUvClone((d, id) => fillUvClone(own, d, `${id}'s agents`, { trustedAbove: root, as: this.uvRunAs(d, true) })).catch((e: Error) => [`unity mcp: filling the sandboxes' uv clones failed: ${e.message} (w8101)`])) ?? [];
+            const had = lines.filter((l) => l.startsWith('unity mcp: its package is in ')).length;
+            for (const l of lines) if (!l.startsWith('unity mcp: its package is in ')) log(l);
+            if (lines.length) log(`unity mcp: the sandboxes' uv clones: ${lines.length - had} filled or failed (above), ${had} had its package (w8101)`);
+          }
         }
       })();
     }
