@@ -83,7 +83,8 @@ test('w6264: removeTree on the junction itself removes the link and keeps the ta
 
 test('w6264: a Windows worker is told to delete a folder with rd, never rm -r; other workers are not', () => {
   const w = diskHygiene('win32');
-  assert.match(w, /On Windows a folder goes with `cmd \/\/c "rd \/s \/q \$\(cygpath -w "\$TMPDIR\/<name>"\)"`/);
+  // w8083: rd's switches as `//s //q` and the path as one quoted word (the old `cmd //c "rd /s /q …"` split a path with a space).
+  assert.match(w, /On Windows a folder goes with `cmd \/\/c rd \/\/s \/\/q "\$\(cygpath -w "\$TMPDIR\/<name>"\)"`/);
   assert.match(w, /Remove-Item -LiteralPath "\$env:TEMP\\<name>" -Recurse -Force/);
   assert.match(w, /never `rm -r`: Git Bash's `rm -rf` goes through a junction/);
   for (const p of ['darwin', 'linux']) assert.doesNotMatch(diskHygiene(p), /On Windows a folder goes with/);

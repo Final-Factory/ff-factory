@@ -115,8 +115,308 @@ export function rmTargetPath(raw: string, ctx: JunctionRmContext): string | unde
   return path.win32.normalize(p.replace(/^[a-z]:/, (d) => d.toUpperCase()));
 }
 
+/** One piece of a command line as `rmRecursiveTargets` walks it (w8083, reviews w8093 and w8109). */
+export type ShellToken =
+  | { k: 'cmd'; text: string }
+  /** `|` or `|&`: the stage before it ran in a subshell of its own. */
+  | { k: 'pipe' }
+  /** `;`, `;;`, `&&`, `||`, `&` or a newline. */
+  | { k: 'sep' }
+  /** A subshell's `(` and `)`; `fn` names the function whose body it is (`f() ( … )`). */
+  | { k: 'open'; fn?: string }
+  | { k: 'close' }
+  /** A group's `{` and `}`: no subshell, a `cd` inside it carries on; `fn` names the function whose body it is. */
+  | { k: 'gopen'; fn?: string }
+  | { k: 'gclose' }
+  /** A bracket, quote or backquote the line never closes (review w8119): the structure cannot be read. */
+  | { k: 'unclosed' };
+
+/** A function's header before its body's bracket: `f()`, `f ()`, `function f`, `function f()`. */
+const FN_HEADER = /^(?:function\s+([^\s()]+)(?:\s*\(\))?|([^\s()]+)\s*\(\))\s*$/;
+
+/** The index of the `)` that closes the `(` at `i`, quotes, escapes and backquotes inside skipped (the end of `s` if none). */
+function closingParen(s: string, i: number): number {
+  let depth = 0;
+  let q = '';
+  for (; i < s.length; i++) {
+    const d = s[i];
+    if (q) {
+      if (d === q) q = '';
+      else if (q !== "'" && d === '\\') i++;
+    } else if (d === '\\') i++;
+    else if (d === '"' || d === "'" || d === '`') q = d;
+    else if (d === '(') depth++;
+    else if (d === ')' && --depth === 0) return i;
+  }
+  return s.length;
+}
+
+/**
+ * A command line cut into commands and the shell's structure between them (w8083). Outside single quotes, a `$( … )`,
+ * `$(( … ))`, backquotes, a process substitution `<( … )` or `>( … )` and an array `name=( … )` become the word `$SUB`
+ * whole: their separators and brackets are not this shell's (review w8109), and an rm inside them is not read (worker-fence.md).
+ */
+export function shellTokens(cmd: string): ShellToken[] {
+  const out: ShellToken[] = [];
+  let buf = '';
+  // buf's last character and whether it holds a word, kept as text is added: reading a long `+=`-built string by index
+  // or regex per `#`, `(` or brace flattens it each time, quadratic on a long line (review w8132: 140 KB went past 200 ms).
+  let last = '';
+  let word = false;
+  const put = (s: string) => {
+    buf += s;
+    last = s[s.length - 1];
+    word ||= /\S/.test(s);
+  };
+  const clear = () => {
+    buf = '';
+    last = '';
+    word = false;
+  };
+  let q = '';
+  const flush = () => {
+    if (buf.trim()) out.push({ k: 'cmd', text: buf.trim() });
+    clear();
+  };
+  const wordStart = () => last === '' || /\s/.test(last);
+  /** buf holds no word yet. */
+  const blank = () => !word;
+  /** The name of the function whose header `buf` holds, before its body's bracket. */
+  const fnName = (): string | undefined => {
+    // A function header is short (`function name ()`): a long buf is none, and is never trimmed per bracket (review w8132).
+    if (buf.length > 512) return undefined;
+    const m = FN_HEADER.exec(buf.trim());
+    return m ? (m[1] ?? m[2]) : undefined;
+  };
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    const n = cmd[i + 1];
+    if (q === "'") {
+      put(c);
+      if (c === "'") q = '';
+      continue;
+    }
+    if (c === '\\' && i + 1 < cmd.length) {
+      put(c + n);
+      i++;
+    } else if ((c === '$' || (q !== '"' && (c === '<' || c === '>' || c === '='))) && n === '(') {
+      // Inside double quotes only `$(` substitutes: `"tests fail =("` is text (review w8119 finding 1).
+      i = closingParen(cmd, i + 1);
+      if (i >= cmd.length) out.push({ k: 'unclosed' });
+      put(c === '=' ? '=$SUB' : c === '$' ? '$SUB' : ' $SUB');
+    } else if (c === '$' && n === "'" && q !== '"') {
+      // ANSI-C quoting `$'…'`, where `\'` is a quote inside (review w8116 D): one word whose value is not judged.
+      for (i += 2; i < cmd.length && cmd[i] !== "'"; i++) if (cmd[i] === '\\') i++;
+      if (i >= cmd.length) out.push({ k: 'unclosed' });
+      put('$SUB');
+    } else if (c === '`') {
+      for (i++; i < cmd.length && cmd[i] !== '`'; i++) if (cmd[i] === '\\') i++;
+      if (i >= cmd.length) out.push({ k: 'unclosed' });
+      put('$SUB');
+    } else if (q === '"') {
+      put(c);
+      if (c === '"') q = '';
+    } else if (c === '"' || c === "'") {
+      q = c;
+      put(c);
+    } else if (c === '#' && wordStart()) {
+      while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++;
+    } else if (c === '|' && n !== '|') {
+      if (n === '&') i++;
+      flush();
+      out.push({ k: 'pipe' });
+    } else if (c === '&' && (cmd[i - 1] === '>' || cmd[i - 1] === '<' || n === '>')) put(c); // 2>&1, &>file
+    else if (c === ';' || c === '\n' || c === '&' || c === '|') {
+      if (n === c || (c === ';' && n === '&')) i++;
+      flush();
+      out.push({ k: 'sep' });
+    } else if (c === '(' && (n === ')' || !wordStart())) {
+      // Inside a word (`@(a|b)`, `f()`) or `()`: no subshell; kept as text whole (review w8116 A).
+      const e = closingParen(cmd, i);
+      if (e >= cmd.length) out.push({ k: 'unclosed' }); // `${x:-(}` (review w8119 finding 2)
+      put(cmd.slice(i, e + 1));
+      i = e;
+    } else if (c === '(' && wordStart()) {
+      const fn = fnName();
+      if (fn !== undefined) clear();
+      flush();
+      out.push(fn !== undefined ? { k: 'open', fn } : { k: 'open' });
+    } else if (c === ')') {
+      flush();
+      out.push({ k: 'close' });
+    } else if (c === '{' && (n === undefined || /\s/.test(n)) && (blank() || fnName() !== undefined)) {
+      const fn = fnName();
+      if (fn !== undefined) clear();
+      flush();
+      out.push(fn !== undefined ? { k: 'gopen', fn } : { k: 'gopen' });
+    } else if (c === '}' && blank() && (n === undefined || /[\s;|&)]/.test(n))) {
+      flush();
+      out.push({ k: 'gclose' });
+    } else put(c);
+  }
+  flush();
+  if (q) out.push({ k: 'unclosed' });
+  return out;
+}
+
 /** The folders each `rm -r` / `rm -rf` of a command names (Git Bash's rm only: rd and Remove-Item keep a junction's target). */
 export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 0): string[] {
+  // Review w8119: main's flat reading always runs too, and a folder either reading names is checked, so this guard never
+  // misses a junction main catches; where the structure cannot be read, only main's reading is used. Main's folders come
+  // first: the walk budget is shared by the whole command, so they are walked as main walked them (review w8124).
+  const flat = flatRmTargets(cmd, ctx, depth);
+  // Review w8141: a throw in the structured reading (a RangeError, a bug) must not cost main's folders: it reads as
+  // not readable, and main's reading alone is used.
+  let s: string[] | undefined;
+  try {
+    s = structuredRmTargets(cmd, ctx, depth);
+  } catch {
+    s = undefined;
+  }
+  return s ? [...new Set([...flat, ...s])] : flat;
+}
+
+/**
+ * The folders each `rm -r` names, read with the shell's structure (w8083), or undefined where it cannot be read: a `case`
+ * anywhere, a bracket, quote or backquote the line never closes, a bracket that closes nothing or the wrong kind.
+ */
+export function structuredRmTargets(cmd: string, ctx: JunctionRmContext, depth = 0): string[] | undefined {
+  const out: string[] = [];
+  let cwd = ctx.cwd;
+  // w8083 (reviews w8093, w8109, w8116): one frame per subshell `( … )`, group `{ … }` or function body. A subshell's `)`
+  // and a function body's end bring back the folder its start saw (a definition runs nothing); a group's `}` keeps it.
+  // Each pipeline stage runs in a subshell, so at each `|`, and at the end of a piped statement, the folder goes back to
+  // the one the pipeline started in, at that frame's level only. Calling a function whose body ran `cd` forgets the
+  // folder. Where the brackets cannot be classified (a `case` command, whose patterns end in a bare `)`, a bracket that
+  // closes nothing or the wrong kind, or one left open) this reading gives up and only main's flat one is used.
+  let verb = '';
+  /** Judge one simple command in `cwd`, which a `cd` changes; sets `verb`. */
+  const judgeCmd = (text: string) => {
+    verb = '';
+    {
+      let stage = text;
+      for (let n = 0; n < 5 && stage.search(SUBSTITUTION) >= 0; n++) stage = stage.replace(SUBSTITUTION, '$$SUB');
+      const ws = words(stage);
+      // w8074: a subshell's or group's brackets are no words of the command (`(rm -rf a)`, `{ rm -rf a; }`).
+      const w = ws.map((x) => x.replace(/^\(+/, '').replace(/\)+$/, '')).filter((x) => x && x !== '{' && x !== '}');
+      judge: {
+        let i = 0;
+        for (;;) {
+          const x = w[i] === undefined ? '' : unquote(w[i]).toLowerCase();
+          if (!x) break;
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i]) || PREFIX_WORDS.has(x)) i++;
+          // A runner and its options: `timeout 10 rm`, `nice -n 5 rm`, `env -i rm`, `sudo -u x rm`.
+          else if (x === 'timeout' || x === 'nice' || x === 'sudo' || x === 'env') {
+            i++;
+            while (w[i] !== undefined && /^-/.test(unquote(w[i]))) {
+              const o = unquote(w[i++]);
+              if (/^-[nuUgCkspt]$|^--(user|group|signal|kill-after|adjustment)$/.test(o) && w[i] !== undefined) i++;
+            }
+            if (x === 'timeout' && w[i] !== undefined && /^[0-9.]+[smhd]?$/.test(unquote(w[i]))) i++;
+          } else break;
+        }
+        verb = w[i] ? verbOf(w[i]) : '';
+        const args = w.slice(i + 1);
+        // w8074: `eval "rm -rf a"` runs its words as a command.
+        if (verb === 'eval' && depth < 3) {
+          const inner = args.map(shellString).join(' ');
+          for (const t of rmRecursiveTargets(inner, { ...ctx, cwd }, depth + 1)) out.push(t); // no spread: 120k+ args throw (review w8141)
+          // w8083: a `cd` in eval's string changes this shell's folder; where to is not followed, so it is forgotten.
+          // No `\s*` after the class: it matched the `\n` the class did, so each newline of a long run rescanned the rest
+          // (review w8146: 200,000 newlines took 37 s). A newline starts its own match instead.
+          if (/(?:^|[;&|(\n{]|\b(?:then|do|else)\s)[ \t\r]*(?:cd|pushd|popd)(?:$|\s)/.test(inner)) cwd = undefined;
+          break judge;
+        }
+        if (verb === 'cd' || verb === 'pushd') {
+          const t = args.map(unquote).find((a) => !a.startsWith('-'));
+          cwd = t ? rmTargetPath(t, { ...ctx, cwd }) : undefined;
+          break judge;
+        }
+        // w8067: `bash -c "rm -rf ..."` runs its string as a command, in the same folder.
+        if (SHELLS.has(verb) && depth < 3) {
+          const c = args.findIndex((a) => DASH_C.test(unquote(a)));
+          if (c >= 0 && args[c + 1] !== undefined) for (const t of rmRecursiveTargets(shellString(args[c + 1]), { ...ctx, cwd }, depth + 1)) out.push(t);
+          break judge;
+        }
+        if (verb !== 'rm') break judge;
+        let flags = true;
+        let recursive = false;
+        const paths: string[] = [];
+        for (let j = 0; j < args.length; j++) {
+          const raw = args[j];
+          const a = unquote(raw);
+          // A redirection is no path to rm (`2>/dev/null`, `&>log`, `> log`).
+          if (raw === a && /^(?:\d*|&)[<>]/.test(a)) {
+            if (/^(?:\d*|&)[<>]+&?$/.test(a)) j++;
+            continue;
+          }
+          if (flags && a === '--') flags = false;
+          else if (flags && a.startsWith('-') && a.length > 1) recursive ||= RECURSIVE(a);
+          else paths.push(raw);
+        }
+        if (!recursive) break judge;
+        for (const raw of paths) {
+          const p = rmTargetPath(raw, { ...ctx, cwd });
+          if (p) out.push(p);
+        }
+      }
+    }
+  };
+  interface Frame {
+    saved: string | undefined;
+    kind: 'sub' | 'group' | 'fn';
+    /** The function's name, for a body. */
+    name?: string;
+    /** A `cd` ran in this frame or one inside it. */
+    cd: boolean;
+    pipeStart: string | undefined;
+    piped: boolean;
+  }
+  const toks = shellTokens(cmd);
+  const structured = (): boolean => {
+    const stack: Frame[] = [];
+    const cdFns = new Set<string>();
+    let fr: Frame = { saved: cwd, kind: 'sub', cd: false, pipeStart: cwd, piped: false };
+    for (const tok of toks) {
+      if (tok.k === 'pipe') {
+        fr.piped = true;
+        cwd = fr.pipeStart;
+      } else if (tok.k === 'sep') {
+        if (fr.piped) cwd = fr.pipeStart;
+        fr.pipeStart = cwd;
+        fr.piped = false;
+      } else if (tok.k === 'open' || tok.k === 'gopen') {
+        stack.push(fr);
+        fr = { saved: cwd, kind: tok.fn !== undefined ? 'fn' : tok.k === 'open' ? 'sub' : 'group', name: tok.fn, cd: false, pipeStart: cwd, piped: false };
+      } else if (tok.k === 'close' || tok.k === 'gclose') {
+        const outer = stack.pop();
+        // A bracket that closes nothing, or a `)` for a `{` (or `}` for a `(`): not classified.
+        if (!outer || (fr.kind === 'group' && tok.k === 'close') || (fr.kind === 'sub' && tok.k === 'gclose')) return false;
+        if (fr.piped) cwd = fr.pipeStart;
+        if (fr.kind === 'fn') {
+          if (fr.cd && fr.name) cdFns.add(fr.name);
+          cwd = fr.saved;
+        } else if (fr.kind === 'sub') cwd = fr.saved;
+        else outer.cd ||= fr.cd;
+        fr = outer;
+      } else if (tok.k === 'cmd') {
+        const was = cwd;
+        judgeCmd(tok.text);
+        if (cdFns.has(verb)) cwd = undefined;
+        if (cwd !== was || verb === 'cd' || verb === 'pushd' || verb === 'popd' || cdFns.has(verb)) fr.cd = true;
+      }
+    }
+    return stack.length === 0;
+  };
+  if (/(?:^|[\s;&|({])case\s/.test(cmd) || toks.some((t) => t.k === 'unclosed') || !structured()) return undefined;
+  return out;
+}
+
+/**
+ * The folders main (before w8083) read for each `rm -r`: statements in order, the folder of a `cd` carried through every
+ * bracket and pipe. Kept as main had it, so `rmRecursiveTargets` is never short of what main found (review w8119).
+ */
+export function flatRmTargets(cmd: string, ctx: JunctionRmContext, depth = 0): string[] {
   const out: string[] = [];
   let cwd = ctx.cwd;
   for (const stages of statements(cmd)) {
@@ -145,7 +445,7 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
       const args = w.slice(i + 1);
       // w8074: `eval "rm -rf a"` runs its words as a command.
       if (verb === 'eval' && depth < 3) {
-        out.push(...rmRecursiveTargets(args.map(shellString).join(' '), { ...ctx, cwd }, depth + 1));
+        out.push(...flatRmTargets(args.map(shellString).join(' '), { ...ctx, cwd }, depth + 1));
         continue;
       }
       if (verb === 'cd' || verb === 'pushd') {
@@ -156,7 +456,7 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
       // w8067: `bash -c "rm -rf ..."` runs its string as a command, in the same folder.
       if (SHELLS.has(verb) && depth < 3) {
         const c = args.findIndex((a) => DASH_C.test(unquote(a)));
-        if (c >= 0 && args[c + 1] !== undefined) out.push(...rmRecursiveTargets(shellString(args[c + 1]), { ...ctx, cwd }, depth + 1));
+        if (c >= 0 && args[c + 1] !== undefined) out.push(...flatRmTargets(shellString(args[c + 1]), { ...ctx, cwd }, depth + 1));
         continue;
       }
       if (verb !== 'rm') continue;
@@ -260,8 +560,10 @@ export function junctionRmScan(cmd: string, ctx: JunctionRmContext): JunctionRmR
   const res: JunctionRmResult = { found: [], unfinished: [] };
   try {
     if (!/(?:^|[\s;&|(`'"/\\])rm(?:\.exe)?\s/.test(cmd)) return res;
+    // The targets are read before the budget starts: reading a long line must not spend the walk's time (review w8132).
+    const targets = rmRecursiveTargets(cmd, ctx);
     const b = walkBudget(ctx); // w8067: one budget for the whole command
-    for (const target of rmRecursiveTargets(cmd, ctx)) {
+    for (const target of targets) {
       const r = firstLink(target, ctx, b);
       if (r.link) res.found.push({ target, link: r.link, lstatLink: lstatIsLink(r.link) });
       else if (!r.done) res.unfinished.push(target);
@@ -273,8 +575,14 @@ export function junctionRmScan(cmd: string, ctx: JunctionRmContext): JunctionRmR
 }
 
 const more = (found: LinkFound[]) => (found.length > 1 ? ` (${found.length - 1} more target${found.length > 2 ? 's' : ''} of this command hold links too.)` : '');
+/** A drive's root (`V:\`): its path ends in a backslash, which bash reads as `\"` inside quotes, and it is never a folder to delete (w8083). */
+const DRIVE_ROOT = /^[a-zA-Z]:[\\/]*$/;
+/** The folder as rd's quoted argument: no trailing separator, which bash would read as `\"` (review w8124: `rm -rf a/`). */
+const rdArg = (t: string) => t.replace(/[\\/]+$/, '');
 const rdRoute = (t: string) =>
-  `Delete a folder with \`cmd //c rd //s //q "${t}"\` (or \`Remove-Item -LiteralPath "${t}" -Recurse -Force\` in PowerShell): it removes the junction and keeps its target.`;
+  DRIVE_ROOT.test(t)
+    ? `${t} is a drive's root: never delete it; delete only the folders on it you made, each with \`cmd //c rd //s //q "<folder>"\`, which removes a junction and keeps its target.`
+    : `Delete a folder with \`cmd //c rd //s //q "${rdArg(t)}"\` (or \`Remove-Item -LiteralPath "${rdArg(t)}" -Recurse -Force\` in PowerShell): it removes the junction and keeps its target.`;
 
 /** The note the agent reads before its command runs (config junctionRmFence "warn"). */
 export function junctionRmMessage(found: LinkFound[]): string {
@@ -303,7 +611,7 @@ export function junctionRmUnfinishedNote(unfinished: string[]): string {
   return (
     `Note (the command still runs): ${t} is too big to check for a junction before \`rm -r\` runs. On Windows, Git Bash's \`rm -rf\` ` +
     `goes through a junction and deletes the folder it points at. If it may hold one (a node_modules a tool linked, a folder you ran ` +
-    `mklink /J in), delete it with \`cmd //c rd //s //q "${t}"\` next time.`
+    `mklink /J in), delete ${DRIVE_ROOT.test(t) ? 'only the folders on it you made, each with `cmd //c rd //s //q "<folder>"`,' : `it with \`cmd //c rd //s //q "${rdArg(t)}"\``} next time.`
   );
 }
 
