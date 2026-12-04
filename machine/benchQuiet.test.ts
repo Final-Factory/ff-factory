@@ -574,20 +574,21 @@ test('quiet.json lists a process before its suspend, and a suspend with no answe
 test("on Linux a real other session's cargo is stopped during the turn and runs again after it (w7737)", { skip: process.platform !== 'linux' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-'));
   const cargo = path.join(dir, 'cargo');
-  fs.copyFileSync('/bin/sleep', cargo);
+  // node itself under cargo's name: on Ubuntu 26.04 /bin/sleep is uutils' multicall binary, which exits when named cargo
+  fs.copyFileSync(process.execPath, cargo);
   fs.chmodSync(cargo, 0o755);
-  const child = spawn(cargo, ['60'], {
+  const child = spawn(cargo, ['-e', 'setTimeout(() => {}, 900000)'], {
     env: { ...process.env, FF_SESSION_ID: 'other-real' },
     stdio: 'ignore',
   });
   const state = () => fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8').split(') ')[1][0];
   try {
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 1000));
     const procs = async (): Promise<Proc[]> => [
       {
         pid: child.pid!,
         ppid: process.pid,
-        cmd: fs.readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').split('\0').join(' ').trim(),
+        cmd: `${cargo} -e x`,
       },
     ];
     // the identity check: another image, or a start after the listing, is refused and never stopped
