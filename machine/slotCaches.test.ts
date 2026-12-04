@@ -1372,3 +1372,66 @@ test("w8101 (w8271, m3): eachUvClone runs on each made clone's uv folder, one at
   wholeClone(off.root, "agent1");
   assert.deepEqual(await off.caches.eachUvClone(async () => "x"), []);
 });
+
+test("review w8278 3: eachUvClone says when it leaves a clone alone: cache/slots or a clone a link, a clone being pruned", async (t) => {
+  const kind = process.platform === "win32" ? "junction" : "dir";
+  const { root, caches } = pool(t, []);
+  wholeClone(root, "agent1");
+  wholeClone(root, "agent2");
+  const elsewhere = path.join(root, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  writeMarker(root, "agent3", ["uv"]);
+  fs.symlinkSync(elsewhere, path.join(slotCacheDir(root, "agent3"), "uv"), kind);
+  (caches as unknown as { uvPruning?: string }).uvPruning = "agent2";
+  const seen: string[] = [];
+  const lines = await caches.eachUvClone(async (_dir, id) => {
+    seen.push(id);
+    return `filled ${id}`;
+  });
+  assert.deepEqual(seen, ["agent1"], "only the plain clone whose prune does not run");
+  assert.equal(lines[0], "filled agent1");
+  assert.match(lines[1], /^slot caches: agent2: its uv clone is being pruned, so it was not filled; .* \(w8101\)$/);
+  assert.match(lines[2], /^slot caches: agent3: its uv clone .* is a link or not a plain folder from .*, so it was not filled \(w8101\)$/);
+  assert.equal(lines.length, 3);
+
+  const linked = pool(t, []);
+  fs.mkdirSync(path.join(linked.root, "cache"), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(linked.root, "cache", "slots"), kind);
+  const none: string[] = [];
+  const out = await linked.caches.eachUvClone(async (_dir, id) => {
+    none.push(id);
+    return "x";
+  });
+  assert.deepEqual(none, []);
+  assert.equal(out.length, 1);
+  assert.match(out[0], /^slot caches: .* is a link or not a plain folder from .*, so no sandbox's uv clone was filled \(w8101\)$/);
+  // No cache/slots yet: nothing to fill, nothing to say.
+  assert.deepEqual(await pool(t, []).caches.eachUvClone(async () => "x"), []);
+});
+
+test("review w8278 1, 2: eachUvClone lets a waiting ensure in between clones, and takes `around` before the lane", async (t) => {
+  const { root, caches } = pool(t, []);
+  for (const id of ["agent1", "agent2", "agent3"]) wholeClone(root, id);
+  const order: string[] = [];
+  let arounds = 0;
+  const sweep = caches.eachUvClone(
+    async (_dir, id) => {
+      order.push(id);
+      await wait(400);
+      return id;
+    },
+    undefined,
+    async (g) => {
+      // taken before the lane: the lane is free when `around` runs (the sweep holds no lane between clones)
+      assert.equal((caches as unknown as { busy: boolean }).busy, false);
+      arounds++;
+      return g();
+    },
+  );
+  await wait(100);
+  const ensured = caches.ensure("agent9").then(() => order.push("ensure"));
+  assert.deepEqual(await sweep, ["agent1", "agent2", "agent3"]);
+  await ensured;
+  assert.equal(arounds, 3);
+  assert.ok(order.indexOf("ensure") < order.indexOf("agent3"), `ensure got the lane before the sweep ended: ${order.join(", ")}`);
+});

@@ -742,17 +742,18 @@ export const uvWarmOwnCache = (appDir: string) => uvWarmOwnCacheIn(path.join(app
  * and again at its daily refresh, which waits for the sandbox to be idle, so the clones made before the warm filled
  * `cache/uv` lacked the package: m3's agent1 had no mcpforunityserver, and its agents' `uvx --offline` failed. Call it only
  * after the enforced warm filled `own` (its line said filled or in): with nothing in `own` it would say "in" for nothing.
- * One copy at a time with the warm's own fills (oneFillAtATime), so none reads `own` while a fill writes it.
+ * Run it inside oneFillAtATime (the daemon wraps each clone's turn of eachUvClone in it, taken before the slot caches'
+ * lanes: review w8278 2), so none reads `own` while a fill writes it; it does not take that chain itself.
  */
 export function fillUvClone(own: string, cloneDir: string, forWhom: string, o: { trustedAbove: string; as: UvRunAs }): Promise<string> {
   const tag = ` for ${forWhom}`;
-  return oneFillAtATime(async () => {
+  return (async () => {
     try {
       return uvCopyLine(cloneDir, tag, await copyUvCacheEntries(own, cloneDir, o));
     } catch (e) {
       return `unity mcp: could not fill ${cloneDir} with its package${tag}, so ${forWhom} get no Unity MCP bridge offline: copying from the daemon's uv cache ${own}: ${(e as Error).message.replace(/\s+/g, ' ').trim().slice(0, 300)} (w8101)`;
     }
-  });
+  })();
 }
 
 /** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */

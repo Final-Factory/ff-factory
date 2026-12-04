@@ -833,5 +833,5 @@ test('w8101 (w8271, m3): a sandbox\'s own uv clone is filled from the daemon\'s 
 test('w8101 (w8271, m3): after the enforced warm fills cache/uv, the daemon fills each sandbox\'s uv clone with the workers\' rights', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
   assert.match(src, /forWhom === 'sandbox agents' && uvWarmGuardOf\(this\.cfg\.uvWarmGuard\) === 'enforce' && \/\^unity mcp: \(filled\|its package is in\) \/\.test/);
-  assert.match(src, /this\.slotCaches\?\.eachUvClone\(\(d, id\) => fillUvClone\(own, d, `\$\{id\}'s agents`, \{ trustedAbove: root, as: this\.uvRunAs\(d, true\) \}\)\)/);
+  assert.match(src, /this\.slotCaches\?\.eachUvClone\(\(d, id\) => fillUvClone\(own, d, `\$\{id\}'s agents`, \{ trustedAbove: root, as: this\.uvRunAs\(d, true\) \}\), undefined, oneFillAtATime\)/);
 });

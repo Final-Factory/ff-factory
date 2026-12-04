@@ -31,7 +31,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { sharedCacheDir } from "./sharedCaches.ts";
-import { plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
+import { isLinkAt, plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
 import { sharedLockParents, sharedLockRel } from "./sharedLockPaths.ts";
 import { isLink } from "../server/fsLink.ts";
 
@@ -549,6 +549,8 @@ export async function mergeBack(
 export class SlotCaches {
   /** The clones' lane: pass (one sandbox's clone or refresh), the uv prunes, the seeds' bound, and ensure. */
   private busy = false;
+  /** review w8278 1: ensure and exclusive calls waiting for a lane now, so a long sweep (eachUvClone) lets them in between clones. */
+  private waiters = 0;
   /**
    * w8088: the gone sandboxes' lane (pruneGone), apart from busy, so a refresh that runs long, or whose copy or remove
    * never answers, no longer holds the removal of folders that no sandbox uses. The two lanes touch different folders:
@@ -814,9 +816,14 @@ export class SlotCaches {
   async ensure(sandbox: string, waitMs = 5 * 60_000): Promise<string | undefined> {
     if (this.d.setting === "off" || !okSandboxId(sandbox)) return undefined;
     const until = this.now() + waitMs;
-    while (this.busy) {
-      if (this.now() > until) throw new Error(`a tick still ran after ${Math.round(waitMs / 1000)} s; ${sandbox} is cloned at a later tick`);
-      await new Promise((r) => setTimeout(r, 250));
+    this.waiters++;
+    try {
+      while (this.busy) {
+        if (this.now() > until) throw new Error(`a tick still ran after ${Math.round(waitMs / 1000)} s; ${sandbox} is cloned at a later tick`);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } finally {
+      this.waiters--;
     }
     this.take(`ensure ${sandbox}`);
     try {
@@ -841,9 +848,14 @@ export class SlotCaches {
    */
   async exclusive<T>(step: string, waitMs: number, f: () => Promise<T>): Promise<T> {
     const until = this.now() + waitMs;
-    while (this.busy || this.pruning) {
-      if (this.now() > until) throw new Error(`the slot caches' ${this.busy ? `clones lane was still taken (${this.step || "an unnamed step"})` : "gone sandboxes' lane was still taken"} after ${Math.round(waitMs / 1000)} s`);
-      await new Promise((r) => setTimeout(r, 250));
+    this.waiters++;
+    try {
+      while (this.busy || this.pruning) {
+        if (this.now() > until) throw new Error(`the slot caches' ${this.busy ? `clones lane was still taken (${this.step || "an unnamed step"})` : "gone sandboxes' lane was still taken"} after ${Math.round(waitMs / 1000)} s`);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } finally {
+      this.waiters--;
     }
     this.take(step);
     this.pruning = true;
@@ -860,28 +872,45 @@ export class SlotCaches {
    * marker, a plain folder from the root down), one at a time, each in the clones' lane (exclusive: no clone, refresh or
    * merge back runs on it meanwhile), never one whose uv prune runs. The warm fills them after `cache/uv`, so a sandbox
    * whose clone was made before gets the Unity MCP package without waiting for its refresh. Answers the lines of `f`, and
-   * a line for each clone it could not reach.
+   * a line for each clone it could not reach or left alone (a link, its prune running; review w8278 3).
+   * `around` wraps each clone's turn outside the lane (review w8278 2: the daemon passes oneFillAtATime, so its fill chain
+   * is always taken before the lanes, as a warm fill that waits on the lanes inside that chain takes them). Between clones
+   * the lane is let go for a moment when an ensure or another exclusive step waits (review w8278 1: a light folder made
+   * during a long sweep got its clones only after it, cold, as m3's agent1 was in w8271).
    */
-  async eachUvClone(f: (dir: string, id: string) => Promise<string | undefined>, waitMs = 5 * 60_000): Promise<string[]> {
+  async eachUvClone(
+    f: (dir: string, id: string) => Promise<string | undefined>,
+    waitMs = 5 * 60_000,
+    around: <T>(g: () => Promise<T>) => Promise<T> = (g) => g(),
+  ): Promise<string[]> {
     if (this.d.setting === "off") return [];
     const root = this.d.root;
     const top = slotCachesRoot(root);
     let names: string[];
     try {
-      if (!plainDirAt(top, root, path.relative(root, top))) return [];
+      if (!fs.existsSync(top) && !isLinkAt(top)) return [];
+      if (!plainDirAt(top, root, path.relative(root, top))) return [`slot caches: ${top} is a link or not a plain folder from ${root}, so no sandbox's uv clone was filled (w8101)`];
       names = fs.readdirSync(top).sort();
-    } catch {
-      return [];
+    } catch (e) {
+      return [`slot caches: could not list ${top}, so no sandbox's uv clone was filled: ${(e as Error).message} (w8101)`];
     }
     const out: string[] = [];
+    let first = true;
     for (const id of names) {
       if (!okSandboxId(id)) continue;
       const slot = slotCacheDir(root, id);
       const dir = path.join(slot, "uv");
       if (!readMarker(slot)) continue;
+      if (!first && this.waiters > 0) await new Promise((r) => setTimeout(r, 600));
+      first = false;
       try {
-        const line = await this.exclusive(`filling ${id}'s uv clone`, waitMs, async () =>
-          this.pruningUv(id) || !plainDirAt(dir, root, path.relative(root, dir)) ? undefined : f(dir, id),
+        const line = await around(() =>
+          this.exclusive(`filling ${id}'s uv clone`, waitMs, async () => {
+            if (this.pruningUv(id)) return `slot caches: ${id}: its uv clone is being pruned, so it was not filled; its next clone gets the package (w8101)`;
+            if (!fs.existsSync(dir) && !isLinkAt(dir)) return undefined;
+            if (!plainDirAt(dir, root, path.relative(root, dir))) return `slot caches: ${id}: its uv clone ${dir} is a link or not a plain folder from ${root}, so it was not filled (w8101)`;
+            return f(dir, id);
+          }),
         );
         if (line) out.push(line);
       } catch (e) {

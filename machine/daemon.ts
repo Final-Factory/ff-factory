@@ -195,7 +195,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
@@ -3265,10 +3265,10 @@ export class Daemon {
           // rights; only once the enforced warm filled that cache (its line: filled, or in).
           if (forWhom === 'sandbox agents' && uvWarmGuardOf(this.cfg.uvWarmGuard) === 'enforce' && /^unity mcp: (filled|its package is in) /.test(m.split('\n').pop() ?? '')) {
             const own = uvWarmOwnCache(appDirOfConfig(this.cfg));
-            const lines = (await this.slotCaches?.eachUvClone((d, id) => fillUvClone(own, d, `${id}'s agents`, { trustedAbove: root, as: this.uvRunAs(d, true) })).catch((e: Error) => [`unity mcp: filling the sandboxes' uv clones failed: ${e.message} (w8101)`])) ?? [];
+            const lines = (await this.slotCaches?.eachUvClone((d, id) => fillUvClone(own, d, `${id}'s agents`, { trustedAbove: root, as: this.uvRunAs(d, true) }), undefined, oneFillAtATime).catch((e: Error) => [`unity mcp: filling the sandboxes' uv clones failed: ${e.message} (w8101)`])) ?? [];
             const had = lines.filter((l) => l.startsWith('unity mcp: its package is in ')).length;
             for (const l of lines) if (!l.startsWith('unity mcp: its package is in ')) log(l);
-            if (lines.length) log(`unity mcp: the sandboxes' uv clones: ${lines.length - had} filled or failed (above), ${had} had its package (w8101)`);
+            if (lines.length) log(`unity mcp: the sandboxes' uv clones: ${lines.length - had} filled, failed or left alone (above), ${had} had its package (w8101)`);
           }
         }
       })();

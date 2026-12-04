@@ -1375,6 +1375,10 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   so the clones made before the warm filled `cache/uv` lacked the package, and m3's agent1 `uvx --offline` failed (w8271).
   Only after the enforced warm filled the daemon's own cache; the log says each clone it filled or could not, then one
   line of how many already had the package.
+  Each clone's turn takes the warm's fill chain (`oneFillAtATime`) before the lanes, as a warm fill that waits on the
+  lanes does; between clones the lane is let go for a moment when an `ensure` waits, so a light folder made during the
+  sweep gets its clones at once; a clone or `cache/slots` that is a link, or a clone being pruned, gets a line of its own
+  (review w8278).
   The copy is a process of its own
   (`node -e UV_COPY_SCRIPT`) run with the rights of the workers who write that cache (`uvRunAs` in daemon.ts): for the
   workers' cache while the shared lock leaves it to them, a Low copy of node on Windows (refused when none can be made),
