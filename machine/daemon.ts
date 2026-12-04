@@ -5479,14 +5479,18 @@ export class Daemon {
    * w8101 (r422 findings 1 and 6): a write into the uv cache `dir` with the rights of the workers who write it, for the
    * warm's copy and the daily prune. The workers' cache (cache/uv) while the shared lock leaves it to them: a Low copy of
    * the program on Windows (refused when none can be made), the workers' fence on macOS, their write lock on Linux. Any
-   * other cache (cache-medium/uv, written by this account at Medium, whose rights are the daemon's) or cache/uv with the
-   * shared lock on (closed to workers) runs as the daemon. `workersWrite`: `dir` is a worker's own folder whatever the
+   * named cache (cache-medium/uv, written by this account at Medium, whose rights are the daemon's) or cache/uv with the
+   * shared lock on (closed to workers) runs as the daemon; any other folder with the workers' rights (r423 m1). `workersWrite`: `dir` is a worker's own folder whatever the
    * lock (a slot's uv clone, w8088's daily prune).
    */
   private uvRunAs(dir: string, workersWrite = false): UvRunAs {
     return async (cmd, argv) => {
       const root = this.cfg.root;
-      if (!workersWrite && (!root || path.resolve(dir) !== path.resolve(workerUvCacheDir(root)) || this.sharedLock === 'on')) return { cmd, argv };
+      // r423 m1: only the two caches named run as the daemon, matched with the case and slashes folded on Windows; any other
+      // folder gets the workers' rights.
+      const key = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+      const asDaemon = !workersWrite && !!root && (key(dir) === key(mediumUvCacheDir(root)) || (key(dir) === key(workerUvCacheDir(root)) && this.sharedLock === 'on'));
+      if (asDaemon) return { cmd, argv };
       if (process.platform === 'win32') {
         if (!lowCopiesWanted(this.cfg, 'win32')) return { cmd, argv };
         const low = await this.lowMakeAsync(cmd);

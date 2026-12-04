@@ -373,7 +373,12 @@ test('w8101 (r422 findings 1 and 6): on macOS and Linux the copy and the prune r
   assert.match(mac.argv[1], /\/Users\/u\/ffw\/cache\/uv/, 'the cache is the one folder it adds');
   assert.deepEqual(mac.argv.slice(2), ['/usr/local/bin/node', '-e', 'x', 'a', 'b']);
   const lin = uvWriterArgv('linux', { linuxLock: ['--rw', '/home/u/ffw/sb'] }, '/usr/bin/uv', ['cache', 'prune'], '/home/u/ffw/cache/uv');
-  assert.deepEqual(lin, { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/home/u/ffw/sb', '--rw', '/home/u/ffw/cache/uv', '--', '/usr/bin/uv', 'cache', 'prune'] });
+  assert.deepEqual(lin, { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/home/u/ffw/sb', '--rw-nofollow', '/home/u/ffw/cache/uv', '--', '/usr/bin/uv', 'cache', 'prune'] });
+  // r423 M1: the extra grant is never a plain --rw, which ff-landlock.py opens following a link a worker swapped in.
+  assert.ok(!lin.argv.slice(lin.argv.indexOf('/home/u/ffw/sb') + 1).includes('--rw'));
+  const ll = fs.readFileSync(path.join(path.dirname(FF_LANDLOCK), path.basename(FF_LANDLOCK)), 'utf8');
+  assert.match(ll, /elif a == '--rw-nofollow':[\s\S]*?nofollow_rw\.append/);
+  assert.match(ll, /os\.O_NOFOLLOW if p in nofollow[\s\S]*?not landed_at\(fd, p\)/);
   assert.deepEqual(uvWriterArgv('linux', {}, 'uv', ['x'], '/c'), { cmd: 'uv', argv: ['x'] }, 'no lock there: workers are not fenced from the daemon either');
 });
 
@@ -404,12 +409,12 @@ test('w8101 (r422 finding 2): the warm folder is closed to other accounts and re
     const calls: string[][] = [];
     const run = async (c: string, a: string[]) => { calls.push([c, ...a]); return {}; };
     assert.equal(await lockUvWarmDir(dir, run, 'PC\\daemon'), undefined);
-    if (process.platform === 'win32') assert.deepEqual(calls, [['icacls', dir, '/inheritance:r', '/grant:r', 'PC\\daemon:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q'], ['icacls', dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]);
+    if (process.platform === 'win32') assert.deepEqual(calls, [['icacls', dir, '/setowner', 'PC\\daemon', '/T', '/Q'], ['icacls', dir, '/reset', '/T', '/Q'], ['icacls', dir, '/inheritance:r', '/grant:r', 'PC\\daemon:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q'], ['icacls', dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]);
     else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
     const link = path.join(tmp, 'linked');
     fs.symlinkSync(dir, link, 'junction');
     assert.match((await lockUvWarmDir(link, run, 'PC\\daemon'))!, /is a link/);
-    assert.equal(calls.length, process.platform === 'win32' ? 2 : 0, 'a link is never given rights');
+    assert.equal(calls.length, process.platform === 'win32' ? 4 : 0, 'a link is never given rights');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

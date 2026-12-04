@@ -59,7 +59,7 @@ test('shared caches: one prune a day, hourly while space is low, one at a time, 
     });
     const first = p.maybe(false);
     assert.ok(first);
-    assert.deepEqual(calls[0], ['cache', 'prune', '--cache-dir', dir], 'no --force: uv waits for running uv processes');
+    assert.deepEqual(calls[0], ['--no-config', 'cache', 'prune', '--cache-dir', dir], 'no --force: uv waits for running uv processes; --no-config (r423 m4)');
     assert.equal(p.maybe(true), undefined, 'not while one runs');
     release({ out: 'Removed 3 files (2.0GiB)' });
     assert.equal(await first, 2 * 1024 ** 3);

@@ -1026,7 +1026,7 @@ test("a uv cache prune run through `around` is the daemon's write: its events du
     log: () => undefined,
     around: (f) => sharedWrite(f),
     run: async (_uv, args) => {
-      assert.deepEqual(args.slice(0, 2), ["cache", "prune"]);
+      assert.deepEqual(args.slice(0, 3), ["--no-config", "cache", "prune"]);
       seenBusy = busy > 0;
       clock = Date.now();
       on(path.join(uvDir, "archive-v0"), uvDir, path.basename(gone)); // a delete while it runs

@@ -1,3 +1,4 @@
+import { bareEnv } from './maxEventsFence.ts';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -491,7 +492,8 @@ export class UvCachePruner {
       return undefined;
     }
     const prune = async () => {
-      const argv = ['cache', 'prune', '--cache-dir', this.d.dir];
+      // --no-config: no uv.toml a worker left in the cache or its folders is read (r423 m4).
+      const argv = ['--no-config', 'cache', 'prune', '--cache-dir', this.d.dir];
       const w = this.d.as ? await this.d.as(uv, argv) : { cmd: uv, argv };
       return 'refuse' in w ? { out: '', error: w.refuse } : this.d.run(w.cmd, w.argv, UV_PRUNE_TIMEOUT_MS);
     };
@@ -716,7 +718,7 @@ export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence
     const [c, ...a] = fencedArgv({ ...w.fence, readOff: true, extraWritable: [...(w.fence.extraWritable ?? []), dir] }, cmd, argv);
     return { cmd: c, argv: a };
   }
-  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--rw', dir, '--', cmd, ...argv] };
+  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--rw-nofollow', dir, '--', cmd, ...argv] };
   return { cmd, argv };
 }
 
@@ -813,7 +815,8 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
     ({ cmd, argv } = w);
   }
   const out = await new Promise<string>((resolve, reject) => {
-    execFile(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true }, (err, stdout, stderr) => {
+    // r423 m3: none of the daemon's tokens or keys reach a child the workers' rights could open; PATH finds python3 or sandbox-exec.
+    execFile(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true, env: { ...bareEnv(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) } }, (err, stdout, stderr) => {
       if (err) reject(new Error(`the copy failed (${err.killed ? 'timed out' : `exit ${err.code}`}): ${(String(stderr) || err.message).trim().split('\n').slice(-3).join(' ').slice(0, 300)}`));
       else resolve(String(stdout));
     });
@@ -825,7 +828,7 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
 /**
  * w8101 (r422 finding 2): the daemon's warm folder `<appDir>/uv-warm` closed to everyone but this account and SYSTEM (no
  * inherited rights: on LothDesktop D:\ hands Authenticated Users Modify down to the daemon's folder) and labelled Medium,
- * refused if it is a link. On macOS and Linux, mode 700. Same-account Medium processes can still write it, as they can the daemon's folder
+ * refused if it is a link; this account owns all inside, with no explicit rights left there. On macOS and Linux, mode 700. Same-account Medium processes can still write it, as they can the daemon's folder
  * and the daemon itself: that is the boundary. Undefined when done, else why not.
  */
 export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string[]) => Promise<{ error?: string }>, account?: string): Promise<string | undefined> {
@@ -836,9 +839,11 @@ export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string
     return undefined;
   }
   if (!account) return `no account to give ${dir} to`;
-  // Existing files inside lose the inherited rights too (icacls hands the change down; measured on LothDesktop), and an
-  // explicit Medium label keeps Low out whatever the parent's label is.
-  for (const argv of [[dir, '/inheritance:r', '/grant:r', `${account}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F', '/Q'], [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]) {
+  // r423 m2: first this account owns everything inside and every explicit right there goes (/reset: only what is
+  // inherited), so nothing another account made or granted in an older uv-warm keeps a way in. Then the folder keeps only
+  // the account and SYSTEM, which icacls hands down to what is inside (measured on LothDesktop: a file with an explicit
+  // Everyone:F was left with SYSTEM and the account), and an explicit Medium label keeps Low out whatever the parent's is.
+  for (const argv of [[dir, '/setowner', account, '/T', '/Q'], [dir, '/reset', '/T', '/Q'], [dir, '/inheritance:r', '/grant:r', `${account}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F', '/Q'], [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]) {
     const r = await run('icacls', argv);
     if (r.error) return `icacls ${dir}: ${r.error.trim().slice(0, 200)}`;
   }
