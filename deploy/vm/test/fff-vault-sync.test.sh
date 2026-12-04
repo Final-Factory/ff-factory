@@ -55,6 +55,8 @@ case "$cmd" in
     [ -z "${FAKE_NO_EXPORT:-}" ] || exit 2
     name=${cmd##* }
     [ -f "$FAKE/values/$name" ] || exit 1
+    # an entry the VM lists whose value it will not give (a portal error on that one entry)
+    [ "$name" != "${FAKE_EXPORT_FAIL:-}" ] || exit 1
     echo "export $name" >>"$FAKE/calls"
     if [ -n "${FAKE_EXPORT_WRONG:-}" ]; then printf 'sk-ant-oat01-%s\n' "$(head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c 44)"; else cat "$FAKE/values/$name"; fi ;;
   'sudo fffctl vault put '*)
@@ -473,8 +475,8 @@ out=$(standalone); secret=$out; noleak "$b1" "$steam" "$gem"
 [ "$(vm_value vault-ben-gemini)" = "$gem" ] && [ "$(cut -d'|' -f1 "$FAKE/meta/vault-ben-gemini")" = gemini ] || fail "rebuild: vault-ben-gemini came back as: $(cat "$FAKE/meta/vault-ben-gemini")"
 ok "an entry with role releases (the Steam build account) and a gemini key are copied as extras, do not block a deliberate removal, and come back into a rebuilt VM"
 
-# One entry still malformed: nothing is removed yet (the rule stands), the field is named, and the warn-only line names what a
-# narrower rule would remove: the entry deleted here on purpose, never the VM-only one nor the skipped one.
+# One entry still malformed (w8097, enforcing w8078's warn-only rule): the field is named, and the entry deleted here on purpose is
+# removed all the same; the VM-only one is copied and kept, and nothing else goes.
 fresh
 b1=$(tok); b2=$(tok); b3=$(tok)
 put ben claude-tokens/1 "$b1"
@@ -485,12 +487,79 @@ vm_add vault-ben-3 claude ben "$b3"
 fp12=$(printf %s "$b3" | sha256sum | cut -c1-12)
 bad=$(printf 'vault-ben-9\tclaude\t-\tben\towner\twizards\t*\t%s\tabcd\t0' "$fp12")
 out=$(FAKE_MANIFEST_EXTRA=$bad standalone); secret=$out; noleak "$b1" "$b2" "$b3"
-[ "$(calls removed)" = 0 ] && [ -f "$FAKE/vault/vault-ben-2" ] || fail "a skipped entry: something was removed: $out"
+[ "$(calls removed)" = 1 ] && [ "$(names)" = "vault-ben-1 vault-ben-3" ] || fail "a skipped entry: the vault holds $(names), not vault-ben-1 and vault-ben-3: $out"
 printf '%s' "$out" | matches -F 'skipped (vault-ben-9: its roles field does not match)' || fail "a skipped entry: the field is not named: $out"
-printf '%s' "$out" | matches 'nothing was removed from the VM' || fail "a skipped entry: no warning that nothing was removed: $out"
-printf '%s' "$out" | matches -F 'not removed (warn-only, w8078): vault-ben-2: deleted here on purpose' || fail "a skipped entry: the warn-only line does not name vault-ben-2 alone: $out"
+printf '%s' "$out" | matches -F 'removed vault-ben-2 (its file is gone from' || fail "a skipped entry: the removal is not logged: $out"
+printf '%s' "$out" | matches -F 'only entries deleted here on purpose were removed; kept: none' || fail "a skipped entry: no warning that only deletions went: $out"
+printf '%s' "$out" | matches 'nothing was removed from the VM|warn-only' && fail "a skipped entry: the old blocking or warn-only line is still said: $out"
 [ -f "$(people_file ben/claude-tokens/3)" ] || fail "a skipped entry: the VM-only entry was not copied"
-ok "one entry still not shaped like an entry: nothing removed, its failing field named, and the warn-only line names only the entry deleted here on purpose"
+ok "one entry still not shaped like an entry: its failing field named, the entry deleted here on purpose removed, nothing else"
+
+# w8097 (the gap w8081's review of #1924 found): entries the VM's `vault list --names` does list, with no host file, that the copy
+# skipped (a role the host does not know) or could not fetch. Only the copy's own "deleted here on purpose" list keeps them out of
+# the removal: without it they look exactly like vault-ben-2.
+fresh
+b1=$(tok); b2=$(tok); b4=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+vm_add vault-ben-4 claude ben "$b4"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone); secret=$out; noleak "$b1" "$b2" "$b4" "$b9"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-9: its roles field does not match)' || fail "listed but skipped: the field is not named: $out"
+printf '%s' "$out" | matches -F 'would not export vault-ben-4' || fail "listed but not fetched: not said: $out"
+[ ! -e "$(people_file ben/claude-tokens/4)" ] && [ ! -e "$(people_file ben/claude-tokens/9)" ] || fail "listed but skipped or not fetched: copied anyway"
+[ -f "$FAKE/vault/vault-ben-9" ] && [ -f "$FAKE/vault/vault-ben-4" ] || fail "listed but skipped or not fetched: removed from the VM: $out"
+[ "$(calls removed)" = 1 ] && [ "$(names)" = "vault-ben-1 vault-ben-4 vault-ben-9" ] || fail "listed but skipped or not fetched: the vault holds $(names), not all but vault-ben-2: $out"
+printf '%s' "$out" | matches -F 'only entries deleted here on purpose were removed; kept: vault-ben-4 vault-ben-9' || fail "listed but skipped or not fetched: the kept ones are not named: $out"
+if grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced" || ! grep -qxF vault-ben-1 "$T/etc/secrets/vault-synced"; then fail "the removed name is still in vault-synced (or the rest of it was lost): $(cat "$T/etc/secrets/vault-synced")"; fi
+ok "an entry the VM lists that the copy skipped or could not fetch is never removed; only the one deleted here on purpose goes"
+# The same name added in the VM again afterwards (a new token for ben's slot 2): copied here as new, never taken for a deletion.
+b2b=$(tok)
+vm_add vault-ben-2 claude ben "$b2b"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone); secret=$out; noleak "$b1" "$b2b" "$b4" "$b9"
+[ "$(cat "$(people_file ben/claude-tokens/2)" 2>/dev/null)" = "$b2b" ] && [ -f "$FAKE/vault/vault-ben-2" ] || fail "re-added in the VM after the removal: not copied, or removed again: $out"
+ok "a name removed that way and added in the VM again is copied here, not removed again"
+# The list cannot be read at all: nothing is removed, whatever was deleted here.
+rm "$(people_file ben/claude-tokens/2)"
+out=$(FAKE_NO_EXPORT=1 standalone); secret=$out
+[ "$(calls removed)" = 1 ] && [ -f "$FAKE/vault/vault-ben-2" ] || fail "an unreadable list: something was removed: $out"
+printf '%s' "$out" | matches 'nothing was removed from the VM' || fail "an unreadable list: no warning that nothing was removed: $out"
+ok "when the VM's list cannot be read at all, nothing is removed"
+# A scan that finds no token file at all while the copy also failed: nothing is removed (w744); --prune removes only the entries
+# the copy found deleted here on purpose, never the skipped or unfetched ones.
+fresh
+b1=$(tok); b4=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+standalone >/dev/null
+rm -rf "$(people_file ben)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+vm_add vault-ben-4 claude ben "$b4"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone); secret=$out; noleak "$b1" "$b4" "$b9"
+[ "$(calls removed)" = 0 ] || fail "no token file and a failed copy: something was removed: $out"
+printf '%s' "$out" | matches -F 'found no token file' || fail "no token file and a failed copy: not said: $out"
+out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone --prune); secret=$out; noleak "$b1" "$b4" "$b9"
+[ "$(names)" = "vault-ben-4 vault-ben-9" ] || fail "--prune with a failed copy: the vault holds $(names), not the skipped and unfetched ones alone: $out"
+ok "no token file at all and a failed copy: nothing removed; --prune then removes only the entries deleted here on purpose"
+
+# vault_restore_extras with an extra whose meta is not a vault entry's grants: that one is not put into the VM (said, by field),
+# the host copy stays as it was, and a good extra beside it is still restored.
+fresh
+b1=$(tok); disc=$(rnd 40); junk=$(rnd 40)
+put ben claude-tokens/1 "$b1"
+mkdir -p "$X/max-discord" "$X/odd-extra"
+printf '%s\n' "$disc" >"$X/max-discord/value"
+printf 'kind=env\nenv=DISCORD_TOKEN\nowner=-\nshare=anyone\nroles=standing\nmachines=*\n' >"$X/max-discord/meta"
+printf '%s\n' "$junk" >"$X/odd-extra/value"
+printf 'kind=env\nenv=ODD\nowner=-\nshare=anyone\nroles=wizards; id\nmachines=*\n' >"$X/odd-extra/meta"
+meta0=$(cat "$X/odd-extra/meta")
+out=$(standalone); secret=$out; noleak "$b1" "$disc" "$junk"
+[ "$(names)" = "max-discord vault-ben-1" ] || fail "malformed extra: the vault holds $(names): $out"
+printf '%s' "$out" | matches -F "odd-extra/meta is not a vault entry's grants (roles); odd-extra not restored" || fail "malformed extra: not said by field: $out"
+printf '%s' "$out" | matches -F 'restored max-discord' || fail "malformed extra: the good extra beside it was not restored: $out"
+[ "$(cat "$X/odd-extra/value")" = "$junk" ] && [ "$(cat "$X/odd-extra/meta")" = "$meta0" ] || fail "malformed extra: the host copy was changed"
+ok "an extra whose meta is not a vault entry's grants is not restored (the field said), its host copy is kept, and the others are restored"
 
 # ---------------------------------------------------------------- w749: the nightly's copy is in fff-vm, before the VM stops
 awk '/^cmd_nightly\(\) \{/ {n = 1} n && /nightly_vault_copy$/ {c = NR} n && /prepare-shutdown/ {p = NR} END {exit !(c && p && c < p)}' "$H/fff-vm" || fail "fff-vm nightly does not copy the vault entries before it drains and stops the VM"
