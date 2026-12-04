@@ -1136,6 +1136,17 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    hashing the copy is about 600 MB), else the ones on PATH, so the drift check covers them. A failure prints
    `WARNING: Agent Rust:`, leaves what was there and changes nothing else. Mac and Linux: tools.sh `ff_place_rust` (the table
    above).
+8c. Every OS: puts the pinned sccache 0.20.1 at `<root>/tools/sccache-0.20.1` (`sccache.exe` on Windows) and makes the local compile
+   cache folder `<root>/cache/sccache` (w7864, `server/agentSccache.ts`, pins in `server/sccachePin.ts`). Placed as step 8a places the
+   uv and gh (a stage of this run's own, the pinned SHA-256, run once from the stage, a whole-folder stamp, a Windows label check,
+   Medium: `sccache-0.20.1` is in `MEDIUM_TOOLS` and `SHARED_LOCK_TOOLS`), but on Mac and Linux too (musl builds on Linux). A failure prints
+   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. Once the stamp checks the daemon writes
+   `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
+   `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
+   default `_work`; only for ffu runners inside the worker root, whose work folder is inside it too), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
+   touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
+   server and adds its lines, read-only. `cache/sccache` is locked like the seeds: only the CI runners write it. daemon.json
+   `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

@@ -1,0 +1,256 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { isRoot as isWorkerRoot } from './runnerOwner.ts';
+
+/**
+ * The sccache server ports of the compile cache (w7864, machine/compileCache.ts): one server per CI runner and one per ffu slot,
+ * and a computer may run several FF Factory instances (BEAST runs three, each with its own daemon, worker root and slots), so a
+ * port must be one nobody else here has, and the same each time. Neither can come from a count: a runner's place in a list
+ * moves when another runner is added or goes (and each instance counts only its own), and slot N is slot N in every instance.
+ *
+ * So a port is allocated once, the lowest of POOL_BASE..POOL_BASE+POOL_SPAN-1 no entry holds, and written down in one JSON file
+ * every instance of the machine reads (portRegistryFile: inside the worker install, never the account's home, which is C: on
+ * Windows), under a lock; it is never renumbered, so a runner that is
+ * stopped keeps its port for when it starts again and a runner that goes does not move the others'. Only daemons allocate: a
+ * slot's port reaches `ffu-slot take` in the agent's environment (compileCache.ts FF_SCCACHE_SLOT_PORTS), since a sandboxed
+ * worker may not write the file or even read it.
+ *
+ * A key is the thing the port is for, spelled as the machine spells it: `runner:<the runner's folder>` (a folder is one
+ * runner's, whichever instance owns it) and `slot:<the instance's worker root>:slotN`.
+ *
+ * Never throws: whatever goes wrong (no lock within LOCK_WAIT_MS, an unwritable folder, a full pool) answers no port, and a
+ * build with no port for its server runs without the cache.
+ */
+
+export const POOL_BASE = 4300;
+export const POOL_SPAN = 700;
+/** Ports of the pool never given: 4369 is Erlang's epmd (RabbitMQ, CouchDB and the like), which a machine here may run. */
+const RESERVED_PORTS = new Set([4369]);
+const LOCK_WAIT_MS = 3000;
+/**
+ * The wait for the lock on the daemon's path: the registry is synchronous (a wait is an Atomics.wait that holds the daemon's event
+ * loop), and a lock is held for a read and a rename, so 500 ms is long past a live holder; a key not given within it answers
+ * no port this time (the last known one when there is one) and the next call asks again.
+ */
+export const DAEMON_LOCK_WAIT_MS = 500;
+const LOCK_STALE_MS = 15_000;
+/** A lock dated this far ahead of now is not a live process's (the allowance covers a coarse file time). */
+const LOCK_FUTURE_MS = 5_000;
+
+export interface PortRegistry {
+  /** The port of `key`: the one it has, else a new one written down; undefined when none can be given. */
+  port(key: string): number | undefined;
+}
+
+/**
+ * The registry file: `cache/sccache-ports/ports.json` of the outermost worker root above this instance's, so every instance of the
+ * machine (BEAST: F:\ffw, F:\ffw\ben-factory\worker, F:\ffw\math-factory\worker) reads one file, and a lone root has its own. An
+ * enclosing root is the parent's or, past an instance's container folder (`ben-factory`), the grandparent's; a folder is a
+ * worker root by machine/runnerOwner.ts's isRoot (a root.json or a daemon folder). `FF_SCCACHE_PORTS_FILE` names another file, but only
+ * one inside a worker root (this instance's or the outermost): anything else is refused (undefined: no port is given), since a
+ * daemon locks and renames files there and the variable is read from an environment a worker may share.
+ *
+ * In a folder of its own, a locked one (machine/sharedLockPaths.ts SHARED_LOCK_CACHE_DIRS): a fenced worker may write the files of
+ * `cache` itself (the Seatbelt profile denies a literal for `cache` and what is under the locked folders only) and would write a
+ * port into the registry, or take its lock. Not inside `cache/sccache`, the disk level itself: sccache reads every file there as
+ * a cache entry and evicts the least recently used ones when a cache over its cap makes room, which a file it never reads is.
+ * Undefined with no worker root and no override: nothing to give a port from.
+ */
+export function portRegistryFile(workerRoot: string | undefined, d: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; isRoot?: (dir: string) => boolean } = {}): string | undefined {
+  const env = d.env ?? process.env;
+  if (!workerRoot) return undefined;
+  const p = (d.platform ?? process.platform) === 'win32' ? path.win32 : path.posix;
+  const isRoot = d.isRoot ?? isWorkerRoot;
+  const own = p.resolve(workerRoot);
+  let top = own;
+  for (;;) {
+    const up = p.dirname(top);
+    const up2 = p.dirname(up);
+    const outer = up !== top && isRoot(up) ? up : up2 !== up && isRoot(up2) ? up2 : undefined;
+    if (!outer) break;
+    top = outer;
+  }
+  if (env.FF_SCCACHE_PORTS_FILE) {
+    const file = p.resolve(own, env.FF_SCCACHE_PORTS_FILE);
+    const inside = (root: string) => {
+      const rel = p.relative(root, file);
+      return rel !== '' && !rel.startsWith('..') && !p.isAbsolute(rel);
+    };
+    return inside(own) || inside(top) ? file : undefined;
+  }
+  return p.join(top, 'cache', 'sccache-ports', 'ports.json');
+}
+
+const spell = (p: string, platform: NodeJS.Platform) => {
+  const k = p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
+  return platform === 'win32' ? k.toLowerCase() : k;
+};
+export const runnerPortKey = (runnerRoot: string, platform: NodeJS.Platform = process.platform) => `runner:${spell(runnerRoot, platform)}`;
+export const slotPortKey = (workerRoot: string, slot: string, platform: NodeJS.Platform = process.platform) => `slot:${spell(workerRoot, platform)}:${slot}`;
+
+export interface PortRegistryDeps {
+  now?: () => number;
+  /** Waits (synchronously) this long; tests give a no-op or a counter. */
+  sleep?: (ms: number) => void;
+  lockWaitMs?: number;
+  lockStaleMs?: number;
+}
+
+const sleepSync = (ms: number) => {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // no wait: the caller's loop just spins until its deadline
+  }
+};
+
+/**
+ * What a file holds: `{ ports: { key: port } }`, only entries that are a whole port of the pool, the first holder of a port
+ * keeping it. `bad`: it reads but is not a registry (put aside, a new one begun); `unreadable`: it could not be read at all
+ * (a permission, a sharing violation: no word on what it holds, so nothing is changed and no port given).
+ */
+function readPorts(file: string): { ports: Map<string, number>; bad: boolean; unreadable: boolean } {
+  const ports = new Map<string, number>();
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return { ports, bad: false, unreadable: (e as NodeJS.ErrnoException).code !== 'ENOENT' };
+  }
+  try {
+    const j = JSON.parse(text.replace(/^\uFEFF/, '')) as { ports?: unknown };
+    const o = j && typeof j === 'object' && j.ports && typeof j.ports === 'object' && !Array.isArray(j.ports) ? (j.ports as Record<string, unknown>) : undefined;
+    if (!o) return { ports, bad: true, unreadable: false };
+    const held = new Set<number>();
+    for (const [k, v] of Object.entries(o)) {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < POOL_BASE || v >= POOL_BASE + POOL_SPAN || held.has(v)) continue;
+      held.add(v);
+      ports.set(k, v);
+    }
+    return { ports, bad: false, unreadable: false };
+  } catch {
+    return { ports, bad: true, unreadable: false };
+  }
+}
+
+/**
+ * The registry in `file`. A key it has is answered from the file at once; a new key takes the lock (a `<file>.lock` made
+ * exclusively; one older than lockStaleMs is a dead process's and is taken over), reads again, picks the lowest port nobody has
+ * and writes the file whole under another name and a rename, so a reader never sees half of it. A file that cannot be read as
+ * a registry is put aside (`<file>.bad-<time>`) and a new one begun: its ports were never trusted.
+ */
+export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegistry {
+  const now = d.now ?? Date.now;
+  const sleep = d.sleep ?? sleepSync;
+  const lock = `${file}.lock`;
+
+  /**
+   * A lock older than lockStaleMs is a dead process's. It is moved aside under a name of its own before it is removed, never
+   * removed by its own name: between the look and the removal another process may have taken the stale one over and made a
+   * lock of its own, and that one must not be deleted. A moved lock that proves fresh is put back, if nobody has made one since.
+   */
+  const takeOverStale = () => {
+    const staleMs = d.lockStaleMs ?? LOCK_STALE_MS;
+    // older than staleMs is a dead process's; so is one dated ahead of the clock (a lock that is never old would hold the registry for good)
+    const stale = (mtimeMs: number) => now() - mtimeMs > staleMs || mtimeMs - now() > LOCK_FUTURE_MS;
+    const dead = `${lock}.stale-${process.pid}-${now()}`;
+    try {
+      if (!stale(fs.statSync(lock).mtimeMs)) return;
+      fs.renameSync(lock, dead);
+    } catch {
+      return; // gone already: the next try makes it
+    }
+    try {
+      if (!stale(fs.statSync(dead).mtimeMs)) fs.linkSync(dead, lock); // fails with EEXIST when one was made since
+    } catch {
+      // not put back: that one's maker finds its lock gone and the next look at the file is under its own lock again
+    }
+    fs.rmSync(dead, { force: true });
+  };
+
+  const locked = <T>(f: () => T): T | undefined => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
+    for (;;) {
+      try {
+        fs.closeSync(fs.openSync(lock, 'wx'));
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
+        takeOverStale();
+        if (now() >= until) return undefined;
+        sleep(15);
+      }
+    }
+    try {
+      return f();
+    } finally {
+      try {
+        fs.rmSync(lock, { force: true });
+      } catch {
+        // a stale lock is taken over after lockStaleMs
+      }
+    }
+  };
+
+  // What this process has read or written of each key: a read that fails now (a sharing violation while another process renames
+  // the file in, a lock held too long) must not turn a runner's FF_SCCACHE_PORT into nothing, so the last known port answers.
+  const known = new Map<string, number>();
+  const remember = (key: string, port: number) => {
+    known.set(key, port);
+    return port;
+  };
+
+  return {
+    port(key) {
+      try {
+        const first = readPorts(file);
+        const had = first.ports.get(key);
+        if (had !== undefined) return remember(key, had);
+        if (first.unreadable) return known.get(key);
+        const made = locked(() => {
+          const cur = readPorts(file);
+          const again = cur.ports.get(key);
+          if (again !== undefined) return again;
+          if (cur.unreadable) return undefined;
+          if (cur.bad) {
+            try {
+              fs.renameSync(file, `${file}.bad-${now()}`);
+            } catch {
+              // nothing to put aside
+            }
+          }
+          const held = new Set(cur.ports.values());
+          let port: number | undefined;
+          for (let p = POOL_BASE; p < POOL_BASE + POOL_SPAN; p++) {
+            if (!held.has(p) && !RESERVED_PORTS.has(p)) {
+              port = p;
+              break;
+            }
+          }
+          if (port === undefined) return undefined;
+          cur.ports.set(key, port);
+          const tmp = `${file}.tmp-${process.pid}-${now()}`;
+          try {
+            // on disk before the rename: a power cut must not leave the new name over an empty file
+            const fd = fs.openSync(tmp, 'wx');
+            try {
+              fs.writeSync(fd, `${JSON.stringify({ ports: Object.fromEntries(cur.ports) }, null, 1)}\n`);
+              fs.fsyncSync(fd);
+            } finally {
+              fs.closeSync(fd);
+            }
+            fs.renameSync(tmp, file);
+          } catch (e) {
+            fs.rmSync(tmp, { force: true });
+            throw e;
+          }
+          return port;
+        });
+        return made !== undefined ? remember(key, made) : known.get(key);
+      } catch {
+        return known.get(key);
+      }
+    },
+  };
+}

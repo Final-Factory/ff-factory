@@ -48,6 +48,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/compileCacheBreaker.ts|exe': 'the pinned sccache (<root>/tools/sccache-0.20.1), asked only --show-stats --stats-format=json of a slot\'s own server (w7864)',
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
   'machine/daemon.ts|runnerEnvCmd': 'plutil, launchctl and powershell.exe for the macOS and Windows CI runners (machine/runnerEnv.ts, w5999)',
   'scripts/worker/unixTools.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedNode, w6919)",
@@ -95,6 +96,8 @@ const NOT_GIT: Record<string, string> = {
   'machine/ghApp.ts|gh': 'gh',
   'machine/unitySlots.ts|run.cmd': "a worker's own batch command (unity-slot run)",
   'machine/unitySlots.ts|process.execPath': 'node',
+  'machine/compileCache.ts|process.execPath': "node running one `fetch` of the compile cache server's /v1/health, never git (probeCacheServer, w7864)",
+  'machine/compileCache.ts|exe': "the pinned sccache program (`--start-server`, `--show-stats`), never git (runCapped, w7864)",
   'machine/ffuSlots.ts|process.execPath': 'node (the daemon runs `ffu-slot list --json`, w5912)',
   'machine/ffuSlots.ts|cmd': 'rustc -V, to find rustc for the native slot hook (findRustc, w6062)',
   'machine/ffuSlots.ts|rustc.cmd': 'rustc, building the native slot hook (ensureNativeSlotHooks, w6062)',
