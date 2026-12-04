@@ -84,7 +84,7 @@ export const KEEPER_MARK = 'ff-long-run-keeper';
 export const KEEPER_SCRIPT = [
   `/*${KEEPER_MARK}*/`,
   String.raw`const{spawn}=require('node:child_process');const[,b,c,a,l,x]=process.argv;let p=null,buf='',cut=0,fd=0;`,
-  String.raw`const fin=(n)=>{if(fd)return;fd=1;if(x==='3')try{require('node:fs').writeSync(3,String(n),0)}catch{}process.exit(n)};`,
+  String.raw`const fin=(n)=>{if(fd)return;fd=1;if(x==='3')try{const f=require('node:fs');f.ftruncateSync(3,0);f.writeSync(3,String(n),0)}catch{}process.exit(n)};`,
   String.raw`const t=setTimeout(()=>process.exit(3),60000);`,
   String.raw`const tree=(code)=>{if(cut)return;cut=code;if(process.platform==='win32'){const tk=(process.env.SystemRoot||'C:\\Windows')+'\\System32\\taskkill.exe';const k=spawn(tk,['/PID',String(p.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});k.on('exit',()=>fin(code));k.on('error',()=>fin(code))}else{try{p.kill('SIGKILL')}catch{}fin(code)}};`,
   String.raw`const line=(s)=>{if(p){if(s==='stop')tree(143);return}if(!s.startsWith('go '))process.exit(2);let env;try{env=JSON.parse(s.slice(3))}catch{process.exit(2)}clearTimeout(t);p=spawn(b,JSON.parse(a),{cwd:c,env,stdio:'ignore',windowsHide:true});p.on('error',()=>fin(4));p.on('exit',(code)=>fin(cut||(code??1)));setTimeout(()=>tree(124),Number(l)*1000).unref()};`,
@@ -175,10 +175,10 @@ function exitSaid(file: string): string {
   const code = readExitCode(file);
   if (code === undefined) {
     return fs.existsSync(file)
-      ? 'exit code unknown: its keeper wrote none, so it was ended from outside (a kill), not by its run\'s end'
+      ? 'exit code unknown: its exit file is empty, so its keeper most likely was ended from outside (a kill), not by its run\'s end'
       : 'exit code unknown (an earlier daemon started it, before keepers wrote their code)';
   }
-  return `exit ${code}${code === 124 ? ' (its time limit)' : code === 143 ? ' (runs/stop)' : ''}, as its keeper wrote it`;
+  return `exit ${code}${code === 124 ? ' (its time limit)' : code === 143 ? ' (runs/stop)' : ''}, as its exit file says (its keeper writes it; a process of the same user could too, review w8198)`;
 }
 
 export interface Keeper {

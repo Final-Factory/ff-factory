@@ -182,8 +182,10 @@ worker:
   exit <code>" (124 for its time limit, 143 for `runs/stop`). No sweep ends a run by `FF_LONG_RUN` yet.
 - **Its exit code outlives a daemon restart** (w8185): the daemon opens `<appDir>/long-runs/<id>.exit` and hands it
   to the keeper as fd 3 (a Low-integrity keeper writes through the inherited handle), and the keeper writes its code
-  there as it exits. A daemon that adopted the run logs "exit N, as its keeper wrote it"; an empty file says "exit
-  code unknown: its keeper wrote none, so it was ended from outside" (a kill skips the write); a `.exit` whose keeper
+  there as it exits, emptying the file first. A daemon that adopted the run logs "exit N, as its exit file says"; an
+  empty file says "exit code unknown: its exit file is empty, so its keeper most likely was ended from outside" (a kill
+  skips the write). The code is the file's word, not proof: a process of the same user at the keeper's integrity can
+  duplicate the keeper's handle and write the file too (review w8198, measured on BEAST). A `.exit` whose keeper
   ended while no daemon ran is logged at the next start as "ended while no daemon watched it". Both files are then
   removed (machine/longRuns.ts `readExitCode`, `adoptSurvivors`).
 - **Bounded**: the keeper ends the run's whole tree (taskkill /T /F) after 20 hours and exits 124. `runs/stop {id}` ends a

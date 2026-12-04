@@ -514,9 +514,11 @@ test('machine_update long_runs: its text says on needs a person\'s go and warn a
 });
 
 /** The real keeper with an exit file on fd 3 (w8185), as startKeeperReal hands it one. */
-function keeperWithExitFile(file: string, args: string[], input: string, limitS = 60): Promise<number | null> {
+function keeperWithExitFile(file: string, args: string[], input: string, limitS = 60, plant = ''): Promise<number | null> {
   return new Promise((resolve) => {
     const fd = fs.openSync(file, 'w');
+    // review w8198: a process holding a duplicate of the handle may have written into it first
+    if (plant) fs.writeSync(fd, plant, 0);
     const c = spawn(process.execPath, ['-e', KEEPER_SCRIPT, process.execPath, os.tmpdir(), JSON.stringify(args), String(limitS), '3'], { stdio: ['pipe', 'ignore', 'ignore', fd] });
     fs.closeSync(fd);
     c.on('exit', (code) => resolve(code));
@@ -536,6 +538,9 @@ test('the keeper writes the code it exits with to its exit file, its limit and s
   assert.equal(await keeperWithExitFile(f('nogo'), ['-e', 'process.exit(7)'], ''), 2);
   assert.equal(fs.readFileSync(f('nogo'), 'utf8'), '', 'no run started: nothing written');
   assert.equal(readExitCode(f('nogo')), undefined);
+  // review w8198: what another holder of the handle wrote first is replaced whole, not left behind the code
+  assert.equal(await keeperWithExitFile(f('plant'), ['-e', 'process.exit(0)'], go(), 60, '777777'), 0);
+  assert.equal(fs.readFileSync(f('plant'), 'utf8'), '0');
 });
 
 test('keeperArgs and planOf: the exit file sits beside the record and the keeper is told to write fd 3 (w8185)', async () => {
@@ -590,7 +595,7 @@ test('a run that outlives a daemon restart: the next daemon logs its real exit c
   assert.match(lines[0] ?? '', /lr-restart \(nightly\) of sb1 survived the daemon's start/);
   const t0 = Date.now();
   while (lines.length < 2 && Date.now() - t0 < 20_000) await new Promise((r) => setTimeout(r, 100));
-  assert.match(lines[1] ?? '', /lr-restart \(nightly\) of sb1 ended: keeper pid \d+ gone, exit 7, as its keeper wrote it/);
+  assert.match(lines[1] ?? '', /lr-restart \(nightly\) of sb1 ended: keeper pid \d+ gone, exit 7, as its exit file says \(its keeper writes it/);
   assert.deepEqual(fs.readdirSync(runs), [], 'record and exit file removed');
 });
 
@@ -607,10 +612,10 @@ test('adoptSurvivors: an empty exit file says the keeper was ended from outside;
   const stop = adoptSurvivors({ dir: w.d.dir, alive: (pid) => pid === 7 && up, log: (l) => lines.push(l) }, 5);
   assert.equal(lines.length, 2);
   assert.match(lines[0], /lr-killed \(nightly\) of sb1 survived/);
-  assert.match(lines[1], /lr-down \(nightly\) of sb1 ended while no daemon watched it: exit 0, as its keeper wrote it/);
+  assert.match(lines[1], /lr-down \(nightly\) of sb1 ended while no daemon watched it: exit 0, as its exit file says \(its keeper writes it/);
   up = false;
   await new Promise((r) => setTimeout(r, 30));
   stop();
-  assert.match(lines[2], /lr-killed \(nightly\) of sb1 ended: keeper pid 7 gone, exit code unknown: its keeper wrote none, so it was ended from outside/);
+  assert.match(lines[2], /lr-killed \(nightly\) of sb1 ended: keeper pid 7 gone, exit code unknown: its exit file is empty, so its keeper most likely was ended from outside/);
   assert.deepEqual(fs.readdirSync(w.d.dir), []);
 });
