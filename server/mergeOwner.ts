@@ -4,7 +4,9 @@
 // FF Factory merged it on green. The check reads the pull request's head from GitHub (PrHealth: headRef, headRepo,
 // crossRepo, server/blockerWatch.ts ghPrHealth), never the worker's word, when the worker arms it (Agents.declareBlocked,
 // Orchestrators.mergeOnGreenAsk) and again at the merge (BlockerWatch.ownedAtMerge).
-import type { PrHealth } from '../shared/blockers.ts';
+import { branchCarriesRequest, type PrHealth } from '../shared/blockers.ts';
+
+export { branchCarriesRequest };
 
 /** Branches no request owns: the trunks and release lines every worker merges into. */
 const SHARED_BRANCH = /^(develop|master|main|release\/.*)$/i;
@@ -21,12 +23,6 @@ export interface MergeOwner {
   sourceBranch?: string;
 }
 
-/** Whether a branch is named for the request: the id as a whole word (`w5549-merge-owner`, `design/w5549`, not `w55490`). */
-export function branchCarriesRequest(branch: string, request: string): boolean {
-  const id = request.trim().toLowerCase();
-  if (!/^w\d+$/.test(id)) return false;
-  return new RegExp(`(^|[^a-z0-9])${id}(?![0-9])`, 'i').test(branch);
-}
 
 /**
  * Why merge on green must not merge `ref` for this worker, or undefined when it is the worker's own: its head is a branch of

@@ -141,6 +141,33 @@ export function ownsPr(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'>
   return !!(h?.headRef && w.source?.branch && h.headRef === w.source.branch);
 }
 
+/** Whether a branch is named for the request: the id as a whole word (`w5549-merge-owner`, `design/w5549`, not `w55490`; w5549). */
+export function branchCarriesRequest(branch: string, request: string): boolean {
+  const id = request.trim().toLowerCase();
+  if (!/^w\d+$/.test(id)) return false;
+  return new RegExp(`(^|[^a-z0-9])${id}(?![0-9])`, 'i').test(branch);
+}
+
+/**
+ * w8060: pull request `ref` is request `w`'s own, so a wait for it to merge waits on nothing but `w`'s own worker: `w` owns
+ * it (ownsPr: linked to it, its `Request:` line, the request's branch) or its head branch is named for `w`. w7682's worker
+ * 8476ec6e blocked on "w7742 finishing and PR Final-Factory/ffu#1519 merging" at 16:43Z on 2026-12-02, #1519 being its own
+ * (`Request: w7682`); w7742 cleared at 00:04Z on 12-04 and w7682 sat Blocked on that merge for 35 h with its worker stopped.
+ */
+export function ownPrMerge(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef'> | undefined): boolean {
+  if (!w || !ref) return false;
+  return ownsPr(w, ref, h) || (!!h?.headRef && !h.requests?.length && branchCarriesRequest(h.headRef, w.id));
+}
+
+/** w8060: the refusal blocked_on answers for a wait on the caller's own pull request merging. */
+export function ownPrMergeRefusal(ref: string, w: string): string {
+  return (
+    `${ref} is ${w}'s own pull request, so nothing merges it but you: a wait for it to merge never clears (w8060; w7682 sat Blocked 35 h on its own ffu#1519). ` +
+    `Wait on its CI instead (prs: ["ci:${ref}"] with head, then merge it yourself on green), on a review or a person with waiting_on_person, ` +
+    `and on anything else by its own kind (requests, reports, deploys). Nothing was recorded.`
+  );
+}
+
 /** w5845: pull request `ref` names `w` only as the request it is one step of (`Part of:`), and it is not `w`'s own (ownsPr). */
 export function partOfPr(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef'> | undefined): boolean {
   if (!w || !ref || ownsPr(w, ref, h)) return false;
@@ -610,6 +637,10 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // merges or closes (its owner is told once, BlockerWatch.tellPrConflicts).
       const h = b.ref && b.by.startsWith('worker ') ? f.prHealth?.(b.ref) : undefined;
       if (h?.state === 'open' && h.conflict && ownsPr(waiter ? f.work(waiter) : undefined, b.ref, h)) return { state: 'clear', why: conflictText(b.ref, h.conflict.base) };
+      // w8060: a wait on the waiting request's own pull request merging (set before blocked_on refused one) waits on nothing
+      // but its own worker: it clears, so a compound gate whose other parts cleared resumes that worker (gatesCleared).
+      if (h?.state === 'open' && ownPrMerge(waiter ? f.work(waiter) : undefined, b.ref, h))
+        return { state: 'clear', why: `${b.ref} is ${waiter}'s own pull request, which nothing merges but its worker (w8060): wait on its CI (ci:${b.ref}) and merge it yourself on green` };
       return late(p?.text ?? `PR ${b.ref} is open`);
     }
     case 'steam': {
