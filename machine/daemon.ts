@@ -1718,6 +1718,8 @@ export class Daemon {
     if (real && cfg.root) {
       this.runnerCache = new RunnerCacheFiles({
         platform: process.platform,
+        root: cfg.root,
+        serves: (root) => isFfuRunner(readRegistration(root)),
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
         env: (root) => withRunnerPort(compileEnv(), root, compilePorts, process.platform),
         log,

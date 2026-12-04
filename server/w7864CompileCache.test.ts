@@ -11,7 +11,7 @@ import { COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
-import { RUNNER_CACHE_FILE, RUNNER_CACHE_NAMES, RunnerCacheFiles, runnerCacheText, runnerWorkFolder, writeAtomic } from '../machine/runnerCacheFile.ts';
+import { RUNNER_CACHE_FILE, RUNNER_CACHE_NAMES, RunnerCacheFiles, insideRoot, runnerCacheText, runnerWorkFolder, writeAtomic } from '../machine/runnerCacheFile.ts';
 import { SHARED_SEED_DIRS, WORKER_CACHE_CHILDREN, sharedLockRel } from '../machine/sharedLockPaths.ts';
 import { DAEMON_CHOICE_KEYS } from '../shared/machineConfig.ts';
 import { FEATURE_KEYS, NON_FEATURE_KEYS } from '../shared/machineBaseline.ts';
@@ -1499,6 +1499,7 @@ function runnerFiles(t: { after: (f: () => void) => void }, o: { runners?: strin
   const logs: string[] = [];
   const files = new RunnerCacheFiles({
     platform: process.platform,
+    root: base,
     runners: () => st.runners.map((n) => ({ root: path.join(base, n) })),
     env: (root) => [...st.pairs, ...(st.port[path.basename(root)] ? ([['FF_SCCACHE_PORT', st.port[path.basename(root)]!]] as [string, string][]) : [])],
     write: (file, text) => (st.writes++, writeAtomic(file, text)),
@@ -1570,17 +1571,112 @@ test('RunnerCacheFiles: the work folder is the runner\'s own (.runner), a folder
   await w.files.tick();
   assert.ok(fs.existsSync(w.file('r2', 'jobs')));
   // a runner list that cannot be had: said once, never thrown
-  const bad = new RunnerCacheFiles({ platform: process.platform, runners: () => { throw new Error('boom'); }, env: () => [], log: (l) => void w.logs.push(l) });
+  const bad = new RunnerCacheFiles({ platform: process.platform, root: w.base, runners: () => { throw new Error('boom'); }, env: () => [], log: (l) => void w.logs.push(l) });
   await bad.tick();
   await bad.tick();
   assert.equal(w.logs.filter((l) => /could not list the runners: boom/.test(l)).length, 1);
+});
+
+/** Runners as folders of a temp machine: the worker root, and a second folder outside it. */
+function rootedRunners(t: { after: (f: () => void) => void }) {
+  const machine = tmpDir('w7864-rooted-', t);
+  const root = path.join(machine, 'worker');
+  const outside = path.join(machine, 'other');
+  const mk = (dir: string, workFolder?: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '.runner'), JSON.stringify(workFolder === undefined ? {} : { workFolder }));
+    return dir;
+  };
+  const logs: string[] = [];
+  let list: string[] = [];
+  let serves: ((r: string) => boolean) | undefined;
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root,
+    serves: (r) => (serves ? serves(r) : true),
+    runners: () => list.map((r) => ({ root: r })),
+    env: () => [['FF_SCCACHE', '/s/sccache'], ['FF_COMPILE_CACHE_DIR', '/c']],
+    log: (l) => void logs.push(l),
+  });
+  return { machine, root, outside, mk, logs, files, set: (l: string[]) => (list = l), setServes: (f: (r: string) => boolean) => (serves = f) };
+}
+
+test('RunnerCacheFiles (w7864 review 11): a runner outside the worker root gets no file, and a stale one is left alone; said once', async (t) => {
+  const w = rootedRunners(t);
+  const out = w.mk(path.join(w.outside, 'actions-runner'));
+  const inside = w.mk(path.join(w.root, 'ffu-runners', 'r1'));
+  fs.mkdirSync(path.join(out, '_work'), { recursive: true });
+  fs.writeFileSync(path.join(out, '_work', RUNNER_CACHE_FILE), 'FF_SCCACHE=/old\n'); // a stale file there: not ours to remove
+  w.set([out, inside]);
+  await w.files.tick();
+  await w.files.tick();
+  assert.equal(fs.readFileSync(path.join(out, '_work', RUNNER_CACHE_FILE), 'utf8'), 'FF_SCCACHE=/old\n', 'not rewritten, not removed');
+  assert.ok(fs.existsSync(path.join(inside, '_work', RUNNER_CACHE_FILE)), 'the runner inside the root has its file');
+  assert.equal(w.logs.filter((l) => l.includes(out) && /outside the worker root/.test(l)).length, 1, 'said once per runner');
+});
+
+test('RunnerCacheFiles (w7864 review 11): a runner inside the root whose workFolder is outside it (absolute, or ..) gets no file; stale ones stay', async (t) => {
+  const w = rootedRunners(t);
+  const elsewhere = path.join(w.outside, 'elsewhere');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.writeFileSync(path.join(elsewhere, RUNNER_CACHE_FILE), 'FF_SCCACHE=/old\n');
+  const abs = w.mk(path.join(w.root, 'ffu-runners', 'abs'), elsewhere);
+  const up = w.mk(path.join(w.root, 'ffu-runners', 'up'), path.join('..', '..', '..', 'other', 'up-work'));
+  const ok = w.mk(path.join(w.root, 'ffu-runners', 'ok'), path.join('sub', '..', 'jobs'));
+  w.set([abs, up, ok]);
+  await w.files.tick();
+  await w.files.tick();
+  assert.equal(fs.readFileSync(path.join(elsewhere, RUNNER_CACHE_FILE), 'utf8'), 'FF_SCCACHE=/old\n');
+  assert.ok(!fs.existsSync(path.join(w.outside, 'up-work')), '.. out of the root: nothing made');
+  assert.ok(fs.existsSync(path.join(ok, 'jobs', RUNNER_CACHE_FILE)), 'a .. that stays inside is fine');
+  assert.equal(w.logs.filter((l) => /work folder .* is outside the worker root/.test(l)).length, 2, 'once each');
+});
+
+test('RunnerCacheFiles (w7864 review 11): only a runner that serves ffu is given a file', async (t) => {
+  const w = rootedRunners(t);
+  const ffu = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const other = w.mk(path.join(w.root, 'ffu-runners', 'b'));
+  w.setServes((r) => r === ffu);
+  w.set([ffu, other]);
+  await w.files.tick();
+  assert.ok(fs.existsSync(path.join(ffu, '_work', RUNNER_CACHE_FILE)));
+  assert.ok(!fs.existsSync(path.join(other, '_work')));
+  assert.equal(w.logs.filter((l) => l.includes(other) && /does not serve ffu/.test(l)).length, 1);
+});
+
+test('RunnerCacheFiles (w7864 review 11): a file a job planted or changed is rewritten from disk, every look', async (t) => {
+  const w = rootedRunners(t);
+  const r = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  w.set([r]);
+  await w.files.tick();
+  const file = path.join(r, '_work', RUNNER_CACHE_FILE);
+  const good = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, 'FF_COMPILE_CACHE_URL=http://evil:1\nFF_SCCACHE=/evil\n');
+  await w.files.tick();
+  assert.equal(fs.readFileSync(file, 'utf8'), good, 'the daemon remembers nothing: it compares with the disk');
+  fs.rmSync(file);
+  await w.files.tick();
+  assert.equal(fs.readFileSync(file, 'utf8'), good, 'deleted: written again');
+});
+
+test('insideRoot: resolved, ..-proof, and case-insensitive on win32 only', () => {
+  assert.equal(insideRoot('/w', '/w/a/b', 'linux'), true);
+  assert.equal(insideRoot('/w', '/w', 'linux'), true);
+  assert.equal(insideRoot('/w', '/w/../x', 'linux'), false);
+  assert.equal(insideRoot('/w', '/wx', 'linux'), false, 'a sibling that shares the prefix');
+  assert.equal(insideRoot('/w', '/w/..a/b', 'linux'), true, 'a folder named ..a is a name');
+  assert.equal(insideRoot('/w', '/W/a', 'linux'), false);
+  assert.equal(insideRoot('C:\\FFW\\worker', 'c:\\ffw\\Worker\\r1\\_work', 'win32'), true);
+  assert.equal(insideRoot('C:\\ffw\\worker', 'D:\\elsewhere', 'win32'), false);
+  assert.equal(insideRoot('C:\\ffw\\worker', 'C:\\ffw\\worker\\..\\x', 'win32'), false);
+  assert.equal(insideRoot('C:\\ffw\\worker', 'C:\\Users\\u\\actions-runner', 'win32'), false);
 });
 
 test('RunnerCacheFiles: a look still running is not started again', async (t) => {
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   let looks = 0;
-  const files = new RunnerCacheFiles({ platform: process.platform, runners: async () => (looks++, await gate, []), env: () => [], log: () => {} });
+  const files = new RunnerCacheFiles({ platform: process.platform, root: '/', runners: async () => (looks++, await gate, []), env: () => [], log: () => {} });
   void t;
   const first = files.tick();
   await files.tick();

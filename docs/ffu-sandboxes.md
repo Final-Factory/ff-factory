@@ -740,7 +740,7 @@ reachable. Workers off that LAN build as they did before.
   outermost) each get their own registry, from 4300 up, and so the same ports, and `FF_SCCACHE_PORTS_FILE` cannot join them (it is confined to the worker root): their runners and slots can clash on a port. A port some other program already listens on, or another install's server, is not known to the registry: the slot's
   `take` finds that out when the server cannot be started or is not its own (below), and the build runs without the cache. A lock file dated ahead of the clock (more than 5 s) is a dead process's, like one older than 15 s: it is taken over, not waited on for good.
 - **The runners** (the machine's CI runners) get the cache from **a file in their work folder**, not from their environment: the
-  daemon writes `<work folder>/.ff-compile-cache.env` for each of its runners (`machine/runnerCacheFile.ts`; the work folder is the
+  daemon writes `<work folder>/.ff-compile-cache.env` for each of its runners that serves ffu, and only when the runner's folder and its resolved work folder are both inside the worker root (a runner elsewhere, or an absolute or `..` `workFolder` out of the root, is skipped with one log line and its file is neither written nor removed; `machine/runnerCacheFile.ts`; the work folder is the
   `workFolder` of the runner's own `.runner`, resolved against the runner's folder, `_work` when it names none: inside a job
   that is `dirname(RUNNER_TEMP)`). It holds `KEY=value` lines, only `FF_COMPILE_CACHE_URL` (when `url` is set),
   `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` (the program) and `FF_SCCACHE_PORT` (the port of the runner's own

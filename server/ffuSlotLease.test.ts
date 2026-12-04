@@ -231,6 +231,26 @@ test("w5616: a brokered take writes the daemon's slot with the worker's own line
   assert.match(lost.d.said.join(''), /ffu-slot where/, 'a lost answer says how to find the slot it may have given');
 });
 
+test("w7864: the daemon's run of ffu-slot gets none of the compile cache's variables, whatever the daemon's own environment says", async (t) => {
+  const dir = tmp(t, 'w7864-child');
+  const script = path.join(dir, 'fake-ffu-slot.mjs');
+  fs.writeFileSync(
+    script,
+    `const e = Object.keys(process.env).filter((n) => /^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(n));\n` +
+      `process.stderr.write(JSON.stringify({ cache: e, keep: process.env.FF_KEEP_ME ?? null }));\n` +
+      `process.stdout.write("export FFU_SLOT='slot1'\\n");\n`,
+  );
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  });
+  Object.assign(process.env, { FF_SCCACHE: '/s/sccache', FF_SCCACHE_PORT: '4400', FF_SCCACHE_SLOT_PORTS: '1:4701', FF_COMPILE_CACHE_URL: 'http://h:1', FF_COMPILE_CACHE_DIR: '/c', FF_COMPILE_CACHE_GB: '5', FF_COMPILE_CACHE_CARGO_ENV: '{}', FF_KEEP_ME: 'yes' });
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'facts.json'), max: 3, session: 'aaaa1111', argv: ['take'], script });
+  assert.equal(a.code, 0);
+  assert.deepEqual(JSON.parse(a.say), { cache: [], keep: 'yes' });
+});
+
 test("w5616: the daemon's run of ffu-slot gets the caller's session and the lease's 'run', never the daemon's rpc token, a Medium mark or a pinned Rust", async (t) => {
   const dir = tmp(t, 'w5616-child');
   const script = path.join(dir, 'fake-ffu-slot.mjs');

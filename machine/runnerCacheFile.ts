@@ -9,6 +9,11 @@ import path from 'node:path';
  *
  * KEY=value lines, the five names below only, a name with no value left out. The file is there only while the cache is on and the
  * sccache is placed (FF_SCCACHE has a value); it is deleted when the cache is off or the program is not ready.
+ *
+ * Only a runner this daemon serves is given one: its folder AND its resolved work folder both inside the worker root, and (when the
+ * daemon says so) a runner that serves ffu. A runner elsewhere on the machine (another install's, or a `workFolder` that is an absolute
+ * path out of the root) is left untouched: no file written, none removed. A job can write `_work`, so the file may be replaced between
+ * two looks; each look reads the file on disk and rewrites it whenever it differs from what it should be (nothing remembered).
  */
 
 export const RUNNER_CACHE_FILE = '.ff-compile-cache.env';
@@ -30,6 +35,14 @@ export function runnerWorkFolder(root: string, platform: NodeJS.Platform = proce
   return p.resolve(root, name);
 }
 
+/** Whether `p` is `root` or inside it: both resolved, case-insensitively on win32, and no `..` or other drive in between. */
+export function insideRoot(root: string, p: string, platform: NodeJS.Platform = process.platform): boolean {
+  const m = platform === 'win32' ? path.win32 : path.posix;
+  const fold = (x: string) => (platform === 'win32' ? x.toLowerCase() : x);
+  const rel = m.relative(fold(m.resolve(root)), fold(m.resolve(p)));
+  return !m.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${m.sep}`);
+}
+
 /** The file's text for a runner given the daemon's pairs (compileCacheEnv + withRunnerPort); undefined (no file) while FF_SCCACHE has no value. */
 export function runnerCacheText(pairs: readonly [string, string][]): string | undefined {
   const m = new Map(pairs);
@@ -43,6 +56,10 @@ export function runnerCacheText(pairs: readonly [string, string][]): string | un
 
 export interface RunnerCacheFilesDeps {
   platform: NodeJS.Platform;
+  /** The worker root (daemon.json root): a runner's folder and its work folder must both be inside it. */
+  root: string;
+  /** Whether the runner at this folder serves ffu (its .runner's repository or group). Absent: every runner inside the root. */
+  serves?: (root: string) => boolean;
   /** The runners' folders this daemon manages (its own, by the ownership rule). */
   runners: () => Promise<{ root: string }[]> | { root: string }[];
   /** The compile cache's pairs for this runner now: compileCacheEnv's four and the runner's port. Empty: the cache is not ready. */
@@ -84,7 +101,17 @@ export class RunnerCacheFiles {
       const write = this.d.write ?? writeAtomic;
       const remove = this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true }));
       for (const r of await this.d.runners()) {
-        const dir = runnerWorkFolder(r.root, this.d.platform, read);
+        const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !this.d.serves(r.root) ? 'it does not serve ffu' : undefined;
+        const dir = skip ? undefined : runnerWorkFolder(r.root, this.d.platform, read);
+        const out = !skip && dir && !insideRoot(this.d.root, dir, this.d.platform) ? `its work folder ${dir} is outside the worker root` : undefined;
+        if (skip ?? out) {
+          if (!this.said.has(`skip ${r.root}`)) {
+            this.said.add(`skip ${r.root}`);
+            this.d.log(`compile cache: no ${RUNNER_CACHE_FILE} for ${r.root}: ${skip ?? out} (w7864)`);
+          }
+          continue;
+        }
+        this.said.delete(`skip ${r.root}`);
         if (!dir) continue;
         const file = (this.d.platform === 'win32' ? path.win32 : path.posix).join(dir, RUNNER_CACHE_FILE);
         try {

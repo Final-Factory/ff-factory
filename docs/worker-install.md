@@ -1123,7 +1123,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. Once the stamp checks the daemon writes
    `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
    `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
-   default `_work`), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
+   default `_work`; only for ffu runners inside the worker root, whose work folder is inside it too), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
    touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
    server and adds its lines, read-only. `cache/sccache` is locked like the seeds: only the CI runners write it. daemon.json
    `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).

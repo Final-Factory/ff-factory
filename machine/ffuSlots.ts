@@ -1944,7 +1944,7 @@ export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.
 /**
  * w5616: the daemon runs `argv` (brokeredSlotArgs, never with --wait: brokeredTake waits) for `session`, as its own process
  * like runFfuSlotSweep, with FFU_SLOT_LEASE_VAR "run" so that run never asks the daemon again. Nothing of the daemon's own
- * environment that would make it a Medium agent, a pinned Rust's lines or an rpc client goes in. Never rejects.
+ * environment that would make it a Medium agent, a pinned Rust's lines, a compile cache's sccache or an rpc client goes in. Never rejects.
  * Review w7766 1: past `timeoutMs` its whole tree is killed (`killTree`: a git it runs, whose own timer died with it, goes
  * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
  * not kill it (brokeredTake stops asking and gives back what it took).
@@ -1956,6 +1956,9 @@ export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: nu
   const runLimit = o.runLimitMs ?? (o.timeoutMs ? o.timeoutMs + FFU_RUN_LIMIT_MARGIN_MS : 0);
   if (runLimit > 0) env[FFU_RUN_LIMIT_VAR] = String(runLimit);
   for (const k of [MEDIUM_AGENT_VAR, RPC_ENV, TOKEN_ENV, 'FF_PINNED_RUST_BIN', 'FF_PINNED_RUST_WHY']) delete env[k];
+  // w7864: and none of the compile cache's (FF_SCCACHE, FF_SCCACHE_PORT, FF_SCCACHE_SLOT_PORTS, FF_COMPILE_CACHE_*, whatever daemon.json's
+  // env set): `take` would start an sccache server from them, and the daemon's own are not for a take it runs for an agent.
+  for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, ...o.argv];
   return new Promise((resolve) => {
     let pid = 0;
