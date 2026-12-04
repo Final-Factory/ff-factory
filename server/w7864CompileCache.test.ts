@@ -1716,16 +1716,10 @@ test('port registry (w8234): the lock is never made at a name lstat cannot see b
   const lock = `${file}.lock`;
   fs.mkdirSync(lock);
   danglingAt(t, lock);
-  const open = fs.openSync;
-  let through = 0;
-  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
-    if (String(p) === lock && a[0] === 'wx' && fs.existsSync(lock)) through++;
-    return (open as (...x: unknown[]) => number)(p, ...a);
-  }) as typeof fs.openSync);
   let now = Date.now();
   const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new');
   t.mock.restoreAll();
-  assert.equal(through, 0, 'never made through the listed name');
+  assert.ok(!fs.existsSync(lock) || fs.readdirSync(lock).length === 0, 'nothing made in the listed name');
   assert.equal(got, POOL_BASE + 1);
 });
 
@@ -1863,6 +1857,43 @@ test('port registry (w8234 review 2): a live registry that isLink and stat misju
   const ports = (JSON.parse(fs.readFileSync(file, 'utf8')) as { ports: Record<string, number> }).ports;
   assert.equal(ports.a, POOL_BASE, 'the live registry is kept');
   assert.equal(ports.b, POOL_BASE + 1);
+});
+
+test('port registry (w8234 review 3): the own name of the lock and the temp name of the registry carry a random part no worker can plant at first', (t) => {
+  const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  const own: string[] = [];
+  const tmp: string[] = [];
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (a[0] === 'wx' && String(p).startsWith(`${lock}.new-`)) own.push(String(p).slice(lock.length));
+    if (a[0] === 'wx' && String(p).startsWith(`${file}.tmp-`)) tmp.push(String(p).slice(file.length));
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  const now = Date.now();
+  const r = portRegistry(file, { now: () => now });
+  assert.equal(r.port('a'), POOL_BASE);
+  assert.equal(r.port('b'), POOL_BASE + 1);
+  t.mock.restoreAll();
+  assert.equal(own.length, 2);
+  for (const n of own) assert.match(n, new RegExp(`^\\.new-${process.pid}-[0-9a-f]{16}-\\d+$`));
+  assert.notEqual(own[0]!.replace(/-\d+$/, ''), own[1]!.replace(/-\d+$/, ''), 'a new random part each call');
+  assert.equal(tmp.length, 2);
+  for (const n of tmp) assert.match(n, new RegExp(`^\\.tmp-${process.pid}-${now}-[0-9a-f]{12}$`));
+  assert.notEqual(tmp[0], tmp[1], 'the same time, still another name');
+});
+
+test('port registry (w8234 review 3): a link planted at the temp name of the registry a worker can work out (pid and time) is never written through', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const now = Date.now();
+  const target = path.join(path.dirname(file), 'gone');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, `${file}.tmp-${process.pid}-${now}`, process.platform === 'win32' ? 'junction' : 'dir');
+  fs.rmdirSync(target);
+  const got = portRegistry(file, { now: () => now, lockWaitMs: 200 }).port('new');
+  assert.equal(got, POOL_BASE + 1);
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
 });
 
 test('port registry: several processes allocating at once (real lock): every key one port, no port twice, the same answer in each', async (t) => {

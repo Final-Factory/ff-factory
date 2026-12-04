@@ -486,8 +486,8 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
             // Not written under a lock found taken over at the check (a missed port this time). A takeover can still land between
             // the check and the rename; that needs this holder stalled past lockStaleMs, or two waiters racing over a dead lock.
             for (;;) {
-              if (!ours()) throw new Error(`${lock} was taken over`);
               clearDangling(file); // w8234: a junction at ports.json whose target is gone refuses the rename (EPERM) every time
+              if (!ours()) throw new Error(`${lock} was taken over`);
               try {
                 fs.renameSync(tmp, file);
                 break;
