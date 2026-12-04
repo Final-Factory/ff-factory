@@ -1968,9 +1968,17 @@ test('machine: a self_reboot message lands on the machine, sanitized, and its el
   ]);
 });
 
+/** w6806: lets the backstop act on the first ssh answer (DAEMON_BACKSTOP.reachMs 0) for the test, as before the m3's look. */
+function noReachWait(t: { after(fn: () => void): void }) {
+  const was = DAEMON_BACKSTOP.reachMs;
+  DAEMON_BACKSTOP.reachMs = 0;
+  t.after(() => (DAEMON_BACKSTOP.reachMs = was));
+}
+
 test('machine: the offline backstop (w6784) warns, then enforced restarts, a daemon the redeploy leaves alone (a worker root install) once it has been offline 10 min while ssh answers, at most every 30 min', async (t) => {
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
+  noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2016,6 +2024,7 @@ test('machine: the offline backstop (w6784) warns, then enforced restarts, a dae
 test('w6806: the offline backstop leaves alone a daemon that still dials, keeps its 30 min across a portal restart, skips a noSsh install, and never reaches a machine the redeploy owns', async (t) => {
   const { mm, store, sessions, daemon, token, cleanup } = await setup();
   t.after(cleanup);
+  noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2081,6 +2090,7 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
 test('w6806: the offline backstop holds for a daemon that started after the drop and still writes its log, and while an update job is under way; never for one stuck since before the drop, a crash loop or a log it cannot read', async (t) => {
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
+  noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2138,6 +2148,53 @@ test('w6806: the offline backstop holds for a daemon that started after the drop
   calls.settle('job1', {});
   await at(30);
   assert.equal(warns(), 5);
+});
+
+test('w6806: the offline backstop waits for ssh to answer without a break for 5 min: a computer just woken dials within seconds (the m3, 2026-12-03)', async (t) => {
+  const { mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const reports: string[] = [];
+  mm.report = (text) => reports.push(text);
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx'));
+  mm.update('mx', { root: '/Users/x/ffw' } as never);
+  d.shutdown();
+  await until('offline', () => !mm.isOnline('mx'));
+  mm.controlDaemon = (async () => assert.fail('warn-only restarts nothing')) as never;
+  mm.deployMachine = (() => assert.fail('a root install is never redeployed')) as never;
+  mm.daemonLogTail = async () => ({ now: Date.now(), text: '' });
+  const warns = () => reports.filter((r) => r.includes('backstop (w6784, warn-only)')).length;
+  const t0 = Date.now();
+  let up = false;
+  const at = (min: number) => mm.watchOffline(t0 + min * 60_000, async () => up);
+  await at(0);
+  // Asleep: ssh does not answer, for 90 min.
+  for (let min = 10; min <= 90; min += 0.5) await at(min);
+  assert.equal(warns(), 0);
+  // Woken: ssh answers, and the daemon dials seconds later; the backstop holds until ssh has answered 5 min.
+  up = true;
+  await at(94);
+  assert.equal(warns(), 0, reports.join('\n'));
+  await at(96);
+  assert.equal(warns(), 0);
+  // It sleeps again for 3 min and wakes (no answer from 96 to 100): the 5 min begin again.
+  up = false;
+  await at(97);
+  up = true;
+  await at(100);
+  assert.equal(warns(), 0, 'ssh lost in between: the 5 min begin again');
+  // A missed probe longer than reachGapMs (2 min) begins them again too.
+  await at(104);
+  assert.equal(warns(), 0, 'no probe from 100 to 104: not seen without a break');
+  // One or two probes that fail on a busy computer (no answer for 1.5 min) do not begin them again (w8229's review).
+  for (let min = 104.5; min < 109; min += 0.5) {
+    up = min !== 106 && min !== 106.5;
+    await at(min);
+  }
+  up = true;
+  assert.equal(warns(), 0);
+  await at(109);
+  assert.equal(warns(), 1, 'stuck: ssh answered 5 min without a break, and the daemon never dialled');
 });
 
 test('w6806: daemonStartingSince reads a start after a point in time that still writes', async () => {

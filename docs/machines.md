@@ -221,6 +221,17 @@ What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
   job's `daemonLogWatch`). `skewMs` (2 min) allows for the two clocks. A daemon stuck mid-exit started before the drop,
   so it never counts, whatever it still writes. A crash loop does not count either, and a log it cannot read leaves the
   rule as it was. The journal says once per reason why it holds: `[machines] backstop: <id> is offline; holding: ...`.
+- **A computer that just woke is not stuck (the third look, 2026-12-02 to 12-04).** In two days under the holds above
+  there was one warning, and it was wrong. The m3 (a Mac worker root install) had been asleep since 2026-12-02 or earlier
+  (the portal could not reach it at 18:54Z on 12-03) and warned at 20:29:25Z on 2026-12-03. A person woke it: its daemon
+  dialled at 20:29:29Z, 4 s later, and the screen unlocked at 20:29:31Z. Its daemon never restarted, so the start hold did
+  not apply. ssh answering says only that the computer is awake. The backstop now warns or acts only once ssh has
+  answered without a break for `reachMs` (5 min), its answers no more than `reachGapMs` (2 min) apart (it probes every
+  30 s). No answer for more than 2 min, or the machine coming online, begins the 5 min again; one probe that fails on a
+  busy computer does not (w8229's review: else a stuck daemon there could be held off for good). While it waits, the journal says
+  `holding: ssh answers it again only lately`. BEAST's stuck daemon on 2026-11-28 had ssh answering for hours, so this
+  delays a real restart by 5 min at most. The window is kept in memory: a portal restart begins it again, which only
+  delays.
 - **Agents keep running through a restart because agent hosts are detached (w605), not because of a check.** Measured on
   BEAST on 2026-10-07 ("Why detached" below): node's own job ends only its plain children, and Task Scheduler's stop ends
   only the task's process. `controlDaemon`'s live-agent refusal does not fire for an offline machine (its count is 0).
