@@ -477,3 +477,88 @@ test('tree (w8106 review): a link planted in a placed copy (python, rust, uv, gh
   fs.symlinkSync('/', path.join(dir, 'Lib', 'site-packages'));
   assert.throws(() => tree(dir), /not a regular file/);
 });
+
+test('pinnedSccacheReady and inventory (w8106 review 3, all OSes): the copy\'s folder or tools as a link (a junction on Windows) to a good copy elsewhere is refused, never walked', (t) => {
+  const c = placedCopy(t);
+  if (!c) return t.skip('no pinned sccache for this platform');
+  assert.deepEqual(pinnedSccacheReady(c.root), { ok: true, why: 'stamped' });
+  const away = path.join(c.root, 'away-copy');
+  fs.renameSync(c.l.dir, away);
+  fs.symlinkSync(away, c.l.dir, linkType);
+  assert.throws(() => inventory(c.l.dir), /link or a junction/);
+  const r = pinnedSccacheReady(c.root);
+  assert.equal(r.ok, false, r.why);
+  assert.match(r.why, /link|junction/);
+  fs.unlinkSync(c.l.dir);
+  fs.renameSync(away, c.l.dir);
+  assert.deepEqual(pinnedSccacheReady(c.root), { ok: true, why: 'stamped' });
+  const tools = path.dirname(c.l.dir);
+  const awayTools = path.join(c.root, 'away-tools');
+  fs.renameSync(tools, awayTools);
+  fs.symlinkSync(awayTools, tools, linkType);
+  const r2 = pinnedSccacheReady(c.root);
+  assert.equal(r2.ok, false, r2.why);
+  fs.unlinkSync(tools);
+  fs.renameSync(awayTools, tools);
+});
+
+test('port registry lock (w8106 review 3): a stale lock that is a link to a file elsewhere is removed, never hard-linked back (its target keeps one link and its bytes); a registry folder that is a link gives no port and writes nothing there', { ...posix }, (t) => {
+  const dir = tmpDir('w8106-lock-', t);
+  const file = path.join(dir, 'reg', 'ports.json');
+  fs.mkdirSync(path.dirname(file));
+  const victim = path.join(dir, 'victim.txt');
+  fs.writeFileSync(victim, 'mine');
+  const old = new Date(Date.now() - 3600_000);
+  fs.utimesSync(victim, old, old);
+  fs.symlinkSync(victim, `${file}.lock`);
+  assert.equal(typeof portRegistry(file, { lockWaitMs: 2000 }).port('slot:x:slot1'), 'number');
+  assert.equal(fs.lstatSync(victim).nlink, 1, 'no hard link to the target was made');
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'mine');
+  assert.ok(!fs.existsSync(`${file}.lock`));
+  // a fresh link (its target's mtime now) is junk too, not a live lock: it is removed and the port given
+  fs.utimesSync(victim, new Date(), new Date());
+  fs.symlinkSync(victim, `${file}.lock`);
+  assert.equal(typeof portRegistry(file, { lockWaitMs: 2000 }).port('slot:x:slot2'), 'number');
+  assert.equal(fs.lstatSync(victim).nlink, 1);
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(outside);
+  const linked = path.join(dir, 'linked');
+  fs.symlinkSync(outside, linked, 'dir');
+  assert.equal(portRegistry(path.join(linked, 'ports.json'), { lockWaitMs: 0 }).port('k'), undefined);
+  assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test('openRegular (w8106 review 3): a FIFO or a link out swapped in between the look and the open is refused by the open\'s own flags, at once, never read through', { ...posix }, (t) => {
+  const dir = tmpDir('w8106-swap-', t);
+  const name = path.join(dir, 'f');
+  const secret = path.join(dir, 'secret');
+  fs.writeFileSync(secret, 'SECRET');
+  // a FIFO: without O_NONBLOCK the open would wait for a writer for good (this test would never end)
+  fs.writeFileSync(name, 'plain');
+  const fifo = quick(() =>
+    openRegular(name, undefined, () => {
+      fs.unlinkSync(name);
+      mkfifo(name);
+    }),
+  );
+  assert.ok('refused' in fifo, JSON.stringify(fifo));
+  assert.match(fifo.refused, /FIFO/);
+  // a link: without O_NOFOLLOW the open would read the secret
+  fs.unlinkSync(name);
+  fs.writeFileSync(name, 'plain');
+  const link = openRegular(name, undefined, () => {
+    fs.unlinkSync(name);
+    fs.symlinkSync(secret, name);
+  });
+  assert.ok('refused' in link, JSON.stringify(link));
+  assert.match(link.refused, /became a link/);
+  // a regular file swapped in: another file than the one looked at
+  fs.unlinkSync(name);
+  fs.writeFileSync(name, 'plain');
+  const other = openRegular(name, undefined, () => {
+    fs.unlinkSync(name);
+    fs.writeFileSync(name, 'other');
+  });
+  assert.ok('refused' in other, JSON.stringify(other));
+  assert.match(other.refused, /replaced/);
+});

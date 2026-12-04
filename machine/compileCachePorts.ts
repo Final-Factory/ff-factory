@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
-import { readRegularFile } from '../server/fsLink.ts';
+import { isLink, readRegularFile } from '../server/fsLink.ts';
 
 /**
  * The sccache server ports of the compile cache (w7864, machine/compileCache.ts): one server per CI runner and one per ffu slot,
@@ -162,21 +162,23 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     const stale = (mtimeMs: number) => now() - mtimeMs > staleMs || mtimeMs - now() > LOCK_FUTURE_MS;
     const dead = `${lock}.stale-${process.pid}-${now()}`;
     try {
-      if (!stale(fs.statSync(lock).mtimeMs)) return;
+      // lstat, never stat (w8106 review 3): a worker may plant a link at the lock; anything there but a regular file is junk,
+      // moved aside and removed, and nothing is ever linked back (a link of a planted link made a hard link to its target)
+      const st = fs.lstatSync(lock);
+      if (st.isFile() && !isLink(lock) && !stale(st.mtimeMs)) return;
       fs.renameSync(lock, dead);
     } catch {
       return; // gone already: the next try makes it
     }
-    try {
-      if (!stale(fs.statSync(dead).mtimeMs)) fs.linkSync(dead, lock); // fails with EEXIST when one was made since
-    } catch {
-      // not put back: that one's maker finds its lock gone and the next look at the file is under its own lock again
-    }
+    // not put back even if it proves fresh: that one's maker finds its lock gone and the next look at the file is under its own lock again
     fs.rmSync(dead, { force: true });
   };
 
   const locked = <T>(f: () => T): T | undefined => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    // the registry's folder is a real one (w8106 review 3): a link or a junction there would put the lock and the file elsewhere
+    const folder = fs.lstatSync(path.dirname(file));
+    if (!folder.isDirectory() || isLink(path.dirname(file))) return undefined;
     const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
     for (;;) {
       try {

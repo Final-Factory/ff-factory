@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes } from './agentGit.ts';
 import { inventory, labelsProblem, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult, type StampLimits } from './agentUvGh.ts';
-import { writeFresh } from './fsLink.ts';
+import { ownFolderUnder, writeFresh } from './fsLink.ts';
 import { PINNED_SCCACHE, SCCACHE_FOLDER } from './sccachePin.ts';
 import type { PinnedTarget } from './uvGhPin.ts';
 
@@ -191,6 +191,13 @@ export function pinnedSccacheReady(root: string, platform: NodeJS.Platform = pro
   const stampFile = agentSccacheStamp(root);
   const key = `${root}\0${platform}\0${arch}`;
   try {
+    // tools and the copy's folder are real folders of the root, no link or junction (w8106 review 3: a link there was walked)
+    try {
+      ownFolderUnder(root, dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { ok: false, why: 'none there' };
+      throw e;
+    }
     // The daemon asks every minute: the program is hashed again only when a name, size, mtime, inode or ctime under it changed.
     const sig = signature(dir, stampFile);
     const had = readyMemo.get(key);

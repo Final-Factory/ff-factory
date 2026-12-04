@@ -7,4 +7,4 @@
   `.ff-compile-cache.env`, `.runner`, `ports.json`, the sccache stamp and the program open with `O_NONBLOCK | O_NOFOLLOW` and
   read only a regular file (`readRegularFile`). The check of the daemon's sccache copy walks at most 64 entries and 8 folders
   deep, hashes each file only at the size the walk saw, and is remembered until a name, size, mtime, inode or ctime there
-  changes. `tree` refuses a copy holding a link (python, rust, uv, gh). Tests: `machine/w8106DaemonFsHardening.test.ts` (on Windows too).
+  changes. `tree` refuses a copy holding a link (python, rust, uv, gh). The copy's folder and `tools` must be real folders (a link or a junction there is refused, never walked), and the port registry's lock is looked at with lstat and never linked back (a lock planted as a link is removed, its target untouched). Tests: `machine/w8106DaemonFsHardening.test.ts` (on Windows too).

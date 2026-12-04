@@ -125,13 +125,23 @@ export function inventory(dir: string, limits: WalkLimits = {}, visit?: (rel: st
   const odd: string[] = [];
   let seen = 0;
   let over = false;
-  const walk = (rel: string, depth: number) => {
+  // the top folder too is never a link or a junction (w8106 review 3: a link at the copy's folder was walked and hashed outside)
+  const top = fs.lstatSync(dir);
+  if (!top.isDirectory() || isLink(dir)) throw new Error(`${dir} is ${top.isSymbolicLink() || isLink(dir) ? 'a link or a junction' : 'not a folder'}`);
+  const walk = (rel: string, depth: number, want: fs.Stats) => {
     if (depth > maxDepth) {
       over = true;
       return;
     }
     const names: string[] = [];
-    const d = fs.opendirSync(path.join(dir, rel));
+    const at = path.join(dir, rel);
+    const d = fs.opendirSync(at);
+    // the folder opened is the one looked at: one swapped for a link between the lstat and the open is refused (its names unread)
+    const now = fs.lstatSync(at);
+    if (now.ino !== want.ino || now.dev !== want.dev || !now.isDirectory() || isLink(at)) {
+      d.closeSync();
+      throw new Error(`${at} was replaced while it was walked`);
+    }
     try {
       for (let e = d.readSync(); e; e = d.readSync()) {
         if (++seen > maxEntries) {
@@ -151,14 +161,14 @@ export function inventory(dir: string, limits: WalkLimits = {}, visit?: (rel: st
       visit?.(r, st);
       if (st.isDirectory()) {
         if (isLink(p)) odd.push(r);
-        else walk(r, depth + 1);
+        else walk(r, depth + 1, st);
       } else if (st.isFile() && !(process.platform === 'win32' && isLink(p))) {
         sizes[r] = st.size;
         if (st.nlink > 1) linked.push(r);
       } else odd.push(r);
     }
   };
-  walk('', 1);
+  walk('', 1, top);
   return { sizes, linked, odd, over };
 }
 
@@ -222,7 +232,7 @@ export interface StampLimits extends WalkLimits {
  * hashed, each opened without waiting for a writer and held to the size the walk saw.
  */
 export function stamped(s: Pick<Spec, 'exes'> & { pin: Pick<PinnedTool, 'version'> }, dir: string, stampFile: string, archive: string, limits: StampLimits = {}): { ok: boolean; why: string } {
-  if (!s.exes.every((e) => fs.existsSync(path.join(dir, e)))) return { ok: false, why: 'none there' };
+  if (!s.exes.every((e) => fs.lstatSync(path.join(dir, e), { throwIfNoEntry: false }) !== undefined)) return { ok: false, why: 'none there' };
   let read;
   try {
     read = readRegularFile(stampFile);

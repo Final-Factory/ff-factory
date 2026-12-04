@@ -124,7 +124,7 @@ export type ReadRegular = { text: string } | { missing: true } | { refused: stri
  * refuses a bigger file before anything is read. A system error other than a missing file (EACCES, EBUSY) is thrown. The caller
  * closes `fd`.
  */
-export function openRegular(file: string, maxSize?: number): OpenRegular {
+export function openRegular(file: string, maxSize?: number, afterLook?: () => void): OpenRegular {
   let look: fs.Stats;
   try {
     look = fs.lstatSync(file);
@@ -135,6 +135,8 @@ export function openRegular(file: string, maxSize?: number): OpenRegular {
   if (!look.isFile()) return { refused: `${file} is ${kindOf(look)}, not a regular file` };
   if (process.platform === 'win32' && isLink(file)) return { refused: `${file} is a link, not a regular file` };
   if (maxSize !== undefined && look.size > maxSize) return { refused: `${file} holds ${look.size} bytes, more than the ${maxSize} it is read up to` };
+  // tests: a swap made between the look and the open, where only the open's flags stand
+  afterLook?.();
   let fd: number;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | NONBLOCK | NOFOLLOW);

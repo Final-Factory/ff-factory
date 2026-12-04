@@ -633,7 +633,8 @@ export class RunnerPlace {
 /** The work folder a runner's .runner names (relative to its folder unless absolute), or undefined. */
 function workFolderOf(root: string): string | undefined {
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(root, '.runner'), 'utf8').replace(/^﻿/, '')) as { workFolder?: unknown };
+    // w8106 review 3: a job can plant a FIFO or a link at .runner; read as a regular file only (readRunnerFile)
+    const j = JSON.parse(readRunnerFile(path.join(root, '.runner')).replace(/^\uFEFF/, '')) as { workFolder?: unknown };
     return typeof j.workFolder === 'string' ? j.workFolder : undefined;
   } catch {
     return undefined;
