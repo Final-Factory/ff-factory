@@ -774,6 +774,11 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   portal's ssh deploy does). It refuses when the task runs as another user than the session's. The install's guard
   against elevated runs stays: its purpose is that files an elevated shell makes belong to Administrators and the
   daemon's non-elevated git then refuses the clone. Giving them back to the task's user is what removes that risk.
+  What it walks (w8015, w8045, w8082): a loose file is given without `/T`, a link never, the daemon's retired app copies
+  never; `cache` and `cache-medium`, which only the daemon's LeastPrivilege task and its workers write (as that user),
+  are not walked: the update reads the owner of their folders (each child, and each `cache/slots/<sandbox>` and its tool
+  folders) by SID in one PowerShell, and gives a folder whole only where it is not the user's. On LothDesktop the walk
+  of `V:\ffw\cache` had covered 7.2 million entries, all owned right.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
   (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json

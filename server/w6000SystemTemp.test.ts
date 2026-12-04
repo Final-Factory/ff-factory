@@ -152,7 +152,7 @@ const CENSUS: Record<string, [number, string]> = {
   'machine/benchQueue.ts': [1, 'a bench status file with no root (w5834): os.tmpdir(), the daemon\'s own <root>/tmp-daemon once moved'],
   'machine/daemon.ts': [4, 'a comment; the Git Bash /tmp kept from clean-up (reads, with systemTempDir()); writer: agentTempRoot\'s no-temp_dir default, the system temp as before w6000 (an install always sets temp_dir to <root>/tmp, so only a hand-made daemon.json without it lands there)'],
   'machine/evidenceGate.ts': [2, 'fetchHudData\'s default folder: called from server/blockerWatch.ts on the portal VM (and the daemon\'s os.tmpdir() is in the root)'],
-  'machine/sharedCaches.ts': [1, 'a comment: Unity\'s own fixed /tmp sockets (w5833, measured), which no TMPDIR moves'],
+  'machine/sharedCaches.ts': [2, 'a comment: Unity\'s own fixed /tmp sockets (w5833, measured), which no TMPDIR moves; and the enforced uv warm\'s mkdtemp target (w8023), under <appDir>/uv-warm (else beside the cache), never the system temp'],
   'machine/unitySlots.ts': [1, 'unity-slot run --detach\'s log: the caller\'s TMPDIR or TEMP first (a worker\'s ffa-<session>), os.tmpdir() only as the last fallback'],
   'machine/writeLock.ts': [1, 'Linux write lock: /tmp create-only for Unity\'s fixed sockets (w5561), a fence rule, not a writer'],
   'server/agentTools.ts': [1, 'mkdtemp in <root>/tools-medium (inside the root)'],

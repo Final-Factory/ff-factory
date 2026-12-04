@@ -124,10 +124,12 @@ test('live (macOS): under "on" Seatbelt refuses a rename of cache, cache/nuget a
 test('the compile cache folder is locked like the seeds under "on" (Seatbelt denies writes there) and written under off: only the CI runners write it', (t) => {
   const root = tmp(t);
   fs.mkdirSync(path.join(root, 'cache', 'sccache'), { recursive: true });
-  const real = fs.realpathSync(root);
-  const text = (sharedLock: boolean) => seatbeltProfile(fenceFor({ setting: 'seatbelt', root, platform: 'darwin', home: os.homedir(), sharedLock })!);
-  assert.ok(text(true).includes(path.join(real, 'cache', 'sccache')), 'under "on" the profile names cache/sccache');
-  assert.ok(!text(false).includes(path.join(real, 'cache', 'sccache')), 'under off it does not');
+  const fence = (sharedLock: boolean) => fenceFor({ setting: 'seatbelt', root, platform: 'darwin', home: os.homedir(), sharedLock, exists: () => true, getconf: (n) => `/t/${n}` })!;
+  // The profile joins macOS paths (path.posix) onto the fence's root, on every OS this test runs on.
+  // As the profile writes it: a Seatbelt string literal (backslashes doubled, so a Windows test root matches too).
+  const folder = `(subpath "${path.posix.join(fence(true).root, 'cache', 'sccache').replace(/\\/g, '\\\\')}")`;
+  assert.ok(seatbeltProfile(fence(true)).includes(folder), 'under "on" the profile names cache/sccache');
+  assert.ok(!seatbeltProfile(fence(false)).includes(folder), 'under off it does not');
 });
 
 test('Linux: "on" leaves players and seed out and opens only the other children of cache, cache/nuget and tools', (t) => {
