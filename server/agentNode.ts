@@ -847,7 +847,10 @@ export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
  * "peers unread <path>" when that could not be seen, never a silent "none". "read ..." gives the counts read.
  *
  * For each path in `homeOk` (w6948: the player slots and the Unity editors, from the tailnet and the home network): the
- * same "from" and "wide" lines, with LocalSubnet allowed beside the tailnet (HOME_FORMS), and no peers.
+ * same "from" and "wide" lines, with LocalSubnet allowed beside the tailnet (HOME_FORMS), and no peers. Then "public
+ * <path>" when an allow rule naming it takes LocalSubnet on the Public profile (its Profile Any, unread, or with Public):
+ * w8248 keeps the home network to Private and Domain networks, since on a Public one (airport wifi) LocalSubnet is
+ * everyone on it.
  */
 export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = []): string {
   const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
@@ -861,11 +864,12 @@ foreach ($f in $apps) { if ($f.Program) { $progs[[string]$f.InstanceID] = ([stri
 $from = @{}
 $addrs = @(Get-NetFirewallAddressFilter)
 foreach ($a in $addrs) { $from[[string]$a.InstanceID] = @($a.RemoteAddress | ForEach-Object { [string]$_ }) }
-$allow = @{}; $block = @{}; $rules = @{}; $stale = 0
+$allow = @{}; $block = @{}; $rules = @{}; $prof = @{}; $stale = 0
 $inbound = @(Get-NetFirewallRule -Direction Inbound)
 foreach ($r in $inbound) {
   $p = $progs[[string]$r.Name]
   if (-not $p) { continue }
+  $prof[[string]$r.Name] = [string]$r.Profile
   if ([string]$r.Enabled -eq 'True') { if ([string]$r.Action -eq 'Allow') { $allow[$p] = 1; $rules[$p] = @($rules[$p]) + [string]$r.Name } elseif ([string]$r.Action -eq 'Block') { $block[$p] = 1 } }
   if ($p.StartsWith(${q(under)}) -and ([string]$r.Group) -notlike 'Final Factory*') { $stale++ }
 }
@@ -914,14 +918,18 @@ $homeNet = @(${HOME_FORMS.map(q).join(', ')})
 foreach ($e in ${home}) {
   $k = $e.ToLowerInvariant()
   try {
-    $isWide = $false
+    $isWide = $false; $isPublic = $false
     foreach ($n in @($rules[$k] | Where-Object { $_ })) {
       $ra = $from[$n]
       if ($null -eq $ra) { $ra = @(Get-NetFirewallRule -Name $n | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) }
       "from $e $(@($ra) -join ',')"
       if (-not @($ra).Count -or @($ra | Where-Object { $homeNet -notcontains $_ }).Count) { $isWide = $true }
+      $pv = [string]$prof[$n]
+      $onPublic = if ($pv -match '^\\d+$') { ([int]$pv -eq 0) -or (([int]$pv -band 4) -ne 0) } else { (-not $pv) -or $pv -eq 'Any' -or $pv -match 'Public' }
+      if ($onPublic -and @($ra) -contains 'LocalSubnet') { $isPublic = $true }
     }
     if ($isWide) { "wide $e" }
+    if ($isPublic) { "public $e" }
   } catch { "wide $e"; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
 }
 "stale=$stale"
@@ -932,11 +940,11 @@ foreach ($e in ${home}) {
  * firewallCheckScript's answer: the paths without an allow rule, the tailnet-only paths an allow rule opens to any
  * address (w5581), and the count of stale temp rules; undefined when unreadable.
  */
-export function parseFirewallCheck(out: string): { missing: string[]; wide: string[]; stale: number; from: string[]; peers: string[]; peersUnknown: string[]; read?: string } | undefined {
+export function parseFirewallCheck(out: string): { missing: string[]; wide: string[]; public: string[]; stale: number; from: string[]; peers: string[]; peersUnknown: string[]; read?: string } | undefined {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trim()).filter(Boolean);
   const stale = lines.map((l) => /^stale=(\d+)$/.exec(l)).find(Boolean);
   if (!stale) return undefined;
   const after = (word: string) => lines.filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1));
   const read = lines.find((l) => l.startsWith('read '))?.slice(5);
-  return { missing: after('missing'), wide: after('wide'), stale: Number(stale[1]), from: after('from'), peers: after('peer'), peersUnknown: after('peers'), ...(read ? { read } : {}) };
+  return { missing: after('missing'), wide: after('wide'), public: after('public'), stale: Number(stale[1]), from: after('from'), peers: after('peer'), peersUnknown: after('peers'), ...(read ? { read } : {}) };
 }
