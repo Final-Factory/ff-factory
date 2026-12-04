@@ -8,6 +8,7 @@
 // never restarted twice for one. daemon.json ciHookRestart: "enforce" (unset), "warn" (logs "would restart" only), "off".
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLink } from '../server/fsLink.ts';
 
 export const HOOK_ENV_VAR = 'ACTIONS_RUNNER_HOOK_JOB_STARTED';
 /** A listener counts as started before .env changed only when it started this much earlier (clock and mtime rounding). */
@@ -40,7 +41,9 @@ export function readHookEnv(root: string): HookEnv | undefined {
     // make runnerEnv -> runnerUnits -> this -> runnerEnv a cycle
     let value: string | undefined;
     for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) if (line.startsWith(`${HOOK_ENV_VAR}=`)) value = line.slice(HOOK_ENV_VAR.length + 1);
-    if (!value || !fs.existsSync(path.join(root, 'bench-hook', 'bench_queue.py'))) return undefined;
+    // w8254: a bench-hook that is a link or a junction has no copy, as for the refresh and the bench pause; the copy is a file
+    const dir = path.join(root, 'bench-hook');
+    if (!value || isLink(dir) || !fs.lstatSync(path.join(dir, 'bench_queue.py'), { throwIfNoEntry: false })?.isFile()) return undefined;
     return { value, mtime: fs.statSync(file).mtimeMs };
   } catch {
     return undefined;

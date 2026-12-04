@@ -206,14 +206,16 @@ export const LEFTOVER_MS = 60 * 60_000;
  * Removes this tool's own stages (`<name>-<version>.part-<ts>`, and the fixed `<name>-<version>.part` of before) and
  * put-aside copies (`<name>.old-<ts>`) an hour old or more, or an hour or more in the future (a clock set back). The age of
  * one with a time in its name is that time, never its mtime: a rename keeps the mtime of the copy put aside (w7047 review),
- * so a fresh `.old-<ts>` can carry a months-old one. Never throws; one it cannot remove stays for the next run.
+ * so a fresh `.old-<ts>` can carry a months-old one. Never throws; one it cannot remove (a program still running from it on
+ * Windows, w8273) stays for the next run, and its name is returned.
  */
-export function tidyLeftovers(tools: string, name: string, now: number): void {
+export function tidyLeftovers(tools: string, name: string, now: number): string[] {
   let entries: string[];
+  const held: string[] = [];
   try {
     entries = fs.readdirSync(tools);
   } catch {
-    return;
+    return held;
   }
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const timed = new RegExp(`^(?:${esc}-\\d[\\w.]*\\.part|${esc}\\.old)-(\\d+)$`);
@@ -226,8 +228,10 @@ export function tidyLeftovers(tools: string, name: string, now: number): void {
       if (when !== undefined && Math.abs(now - when) >= LEFTOVER_MS) rmInside(tools, p);
     } catch {
       // one in use stays for the next run
+      held.push(e);
     }
   }
+  return held;
 }
 
 /** What `stamped` refuses to look at, for a folder a worker may write: past the walk's limits (every entry counts), or more than `maxBytes` in all its files. */
@@ -317,7 +321,8 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
   const stage = path.join(tools, `${s.name}-${s.pin.version}.part-${run}`);
   let old: string | undefined;
   try {
-    tidyLeftovers(tools, s.name, run);
+    const held = tidyLeftovers(tools, s.name, run);
+    if (held.length) d.say(`${s.label}: ${held.join(', ')} in ${tools} ${held.length === 1 ? 'is' : 'are'} still held and stay${held.length === 1 ? 's' : ''} for a later run (w8273).`);
     let st = stamped(s, dir, stampFile, want);
     // Its bytes are the pinned ones, but who could write them is in its labels, which only a fresh copy resets.
     if (st.ok) {
@@ -367,7 +372,16 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     fs.renameSync(unpacked, dir);
     fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
     fs.rmSync(stage, { recursive: true, force: true });
-    if (old) fs.rmSync(old, { recursive: true, force: true });
+    // w8273: the new copy is in place and stamped. On Windows a program still running from the copy put aside (an agent's
+    // agy.exe, measured on LothDesktop) lets its folder be renamed but not its file removed (EPERM), so a removal that fails
+    // here is no failure of the install: the copy stays aside, and tidyLeftovers removes it on a later run once nothing holds it.
+    if (old) {
+      try {
+        rmInside(tools, old);
+      } catch (e) {
+        d.say(`${s.label}: the copy put aside at ${old} is still held (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); a later run removes it once nothing holds it.`);
+      }
+    }
     d.say(`${s.label}: ${s.pin.version} placed at ${dir} (${s.use ?? (s.name === 'uv' ? 'the daemon runs it once its stamp checks, w7004 step 3b' : 'not used yet, w7004')}).`);
     return { dir, status: 'installed' };
   } catch (e) {

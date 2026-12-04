@@ -40,7 +40,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { envFileValues, withEnv } from './runnerEnv.ts';
-import { readRegularFile } from '../server/fsLink.ts';
+import { isLink, readRegularFile } from '../server/fsLink.ts';
 
 export type HookRefreshMode = 'off' | 'warn' | 'enforce';
 
@@ -206,6 +206,12 @@ export class HookRefresh {
       let installed: boolean;
       let named: string | undefined;
       let inside: boolean;
+      // w8254: a bench-hook that is a link or a junction is never read or written through, wherever it leads (a job can
+      // write the runner's folder; insideRoot alone kept only the writes inside the worker root)
+      if (isLink(dir)) {
+        this.sayOnce(`${root} read`, 'linked', `ci hook refresh: runner ${root}'s ${HOOK_DIR} is a link or a junction: left alone, nothing read or written through it (w8254)`);
+        continue;
+      }
       try {
         installed = this.d.read(path.join(dir, HOOK_FILES[0].name)) !== undefined;
         named = envFileValues(this.d.read(path.join(root, '.env'))).get(HOOK_VAR);
@@ -310,6 +316,7 @@ export class HookRefresh {
         this.sayOnce(key, 'warn', `ci hook install: would install runner ${root}'s ci-park hook: ${what} (w7315, warn-only: daemon.json ciHookInstall)`);
         return envFile;
       }
+      if (isLink(dir)) return no(`its ${HOOK_DIR} is a link or a junction (w8254)`);
       if (this.d.mkdir) this.d.mkdir(dir);
       else fs.mkdirSync(dir, { recursive: true });
       // the hook files first (bench_queue.py, which the refresh reads as "there", last of them), .env last of all: the
@@ -357,26 +364,46 @@ export function readText(file: string): string | undefined {
   throw new Error(r.refused);
 }
 
-/** Write beside the file, then rename over it: a reader sees the old text or the new one whole. The old file's mode is kept
- * (a new one gets 0775 when exec, else 0664), executable wherever it is readable when exec. */
+/** How writeTextAtomic opens its temp: a new file only (O_EXCL refuses any name there, a link or a FIFO included, without
+ * following or opening it), never through a link, never waiting (O_NOFOLLOW, O_NONBLOCK: 0 on Windows, which has neither). */
+const FRESH_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+/**
+ * Write beside the file, then rename over it: a reader sees the old text or the new one whole. The old file's mode is kept
+ * when it is a regular file (a new one, or a link or anything else at the name, gets 0775 when exec, else 0664), executable
+ * wherever it is readable when exec. The temp `<file>.ff-refresh-<pid>` is made fresh (w8254): a job can write the hook's
+ * folder, so whatever is planted at that name (a link, a FIFO, a file) is unlinked first, never written through or waited on,
+ * and one planted again before the open fails it (EEXIST). The rename replaces a link at `file` itself, never its target.
+ */
 export function writeTextAtomic(file: string, text: string, exec: boolean) {
   const tmp = `${file}.ff-refresh-${process.pid}`;
+  let made = false;
   try {
     let mode = exec ? 0o775 : 0o664;
-    try {
-      mode = fs.statSync(file).mode & 0o7777;
-    } catch {
-      /* no file yet: the default */
-    }
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st?.isFile()) mode = st.mode & 0o7777;
     if (exec) mode |= 0o100 | ((mode & 0o044) >> 2);
-    fs.writeFileSync(tmp, text, { mode });
-    if (process.platform !== 'win32') fs.chmodSync(tmp, mode);
+    try {
+      fs.unlinkSync(tmp); // a link goes, never what it leads to; a FIFO goes unopened
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+    const fd = fs.openSync(tmp, FRESH_FLAGS, mode);
+    made = true;
+    try {
+      fs.writeFileSync(fd, text);
+      if (process.platform !== 'win32') fs.fchmodSync(fd, mode);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, file);
   } catch (e) {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      /* the write's own error is the one to say */
+    if (made) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* the write's own error is the one to say */
+      }
     }
     throw e;
   }

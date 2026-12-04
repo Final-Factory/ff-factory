@@ -304,12 +304,12 @@ test('w8101: the warm copies wheel, archive and index entries into the agents\' 
   put(path.join(to, 'archive-v0', 'a', 'mod.py'), 'agent');
   put(path.join(to, 'simple-v28', 'pypi', 'm.rkyv'), 'index old');
   try {
-    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 3, dirs: 5 });
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 3, dirs: 5, links: 0, skipped: 0 });
     assert.equal(fs.readFileSync(path.join(to, 'archive-v0', 'a', 'mod.py'), 'utf8'), 'agent', 'an archive folder already there is kept whole');
     assert.equal(fs.readFileSync(path.join(to, 'archive-v0', 'b', 'pkg', 'mod.py'), 'utf8'), 'daemon');
     assert.equal(fs.readFileSync(path.join(to, 'simple-v28', 'pypi', 'm.rkyv'), 'utf8'), 'index new', 'an index entry that differs is replaced');
     assert.ok(!fs.existsSync(path.join(to, 'interpreter-v6')) && !fs.existsSync(path.join(to, 'archive-v0', '.tmpX')));
-    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 0, dirs: 0 }, 'a second copy writes nothing');
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 0, dirs: 0, links: 0, skipped: 0 }, 'a second copy writes nothing');
     // A link a worker planted, at a bucket or deeper, stops the copy before anything is written through it.
     const outside = path.join(tmp, 'outside');
     fs.mkdirSync(outside);
@@ -337,6 +337,67 @@ test('w8101: the warm copies wheel, archive and index entries into the agents\' 
   }
 });
 
+test('w8101 (m3, m5): uv\'s own relative links into its archive are made again in the agents\' cache; any other link is left out', async (t) => {
+  const { copyUvCacheEntries } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvlinks-'));
+  const put = (p: string, s: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+  const link = (target: string, at: string) => { fs.mkdirSync(path.dirname(at), { recursive: true }); fs.symlinkSync(target, at, 'dir'); };
+  try {
+    // uv on macOS: wheels-v8/pypi/<name>/<wheel> is a symbolic link to ../../../archive-v0/<id> (m3, 2026-12-04).
+    const from = path.join(tmp, 'own');
+    const wheel = (c: string) => path.join(c, 'wheels-v8', 'pypi', 'aiofile', '3.12.3-py3-none-any');
+    put(path.join(from, 'archive-v0', 'Fq', 'aiofile', '__init__.py'), 'daemon');
+    put(path.join(from, 'archive-v0', 'Old', 'aiofile', '__init__.py'), 'daemon');
+    put(path.join(from, 'wheels-v8', 'pypi', 'aiofile', '3.12.3-py3-none-any.msgpack'), 'wheel');
+    try {
+      link('../../../archive-v0/Fq', wheel(from));
+    } catch {
+      t.skip('this account may not make symbolic links (Windows without Developer Mode); uv makes none in its cache there');
+      return;
+    }
+    const outside = path.join(tmp, 'outside');
+    put(path.join(outside, 'secret'), 'keep');
+    link('../../../../outside', path.join(from, 'wheels-v8', 'pypi', 'aiofile', 'up-and-out'));
+    link(outside, path.join(from, 'wheels-v8', 'pypi', 'aiofile', 'absolute'));
+    link('../../../interpreter-v4', path.join(from, 'wheels-v8', 'pypi', 'aiofile', 'other-bucket'));
+    // Review w8267 must-fix 2: text that resolves inside the daemon's cache but not inside the agents' (one '..' too many,
+    // or up to / and down again), and a target through another link (the kernel follows it one part at a time).
+    const odd = {
+      'one-too-many': '../../../../agents/archive-v0/Fq',
+      'via-root': `${'../'.repeat(30)}${from.split(path.sep).filter(Boolean).slice(process.platform === 'win32' ? 1 : 0).join('/')}/archive-v0/Fq`,
+      'through-link': '3.12.3-py3-none-any/../../../outside',
+      'dot-dot-after': '../../../archive-v0/Fq/../../../../outside',
+      'dot': '../../../archive-v0/./Fq',
+      'bucket-only': '../../../archive-v0',
+    };
+    for (const [n, target] of Object.entries(odd)) link(target, path.join(from, 'wheels-v8', 'pypi', 'aiofile', n));
+    const leftOut = ['up-and-out', 'absolute', 'other-bucket', ...Object.keys(odd)];
+    const to = path.join(tmp, 'agents');
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 3, dirs: 8, links: 1, skipped: leftOut.length });
+    // Node on Windows answers a relative link's target with backslashes (review w8267 must-fix 1).
+    const target = (p: string) => fs.readlinkSync(p).replace(/\\/g, '/');
+    assert.equal(target(wheel(to)), '../../../archive-v0/Fq', 'the same relative target');
+    assert.equal(fs.readFileSync(path.join(wheel(to), 'aiofile', '__init__.py'), 'utf8'), 'daemon', 'it resolves inside the agents\' cache');
+    for (const n of leftOut) assert.throws(() => fs.lstatSync(path.join(to, 'wheels-v8', 'pypi', 'aiofile', n)), /ENOENT/, `${n} left out`);
+    // The m3 case: the agents' cache already holds uv's link (made by their own uv). It is kept, not refused.
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 0, dirs: 0, links: 0, skipped: leftOut.length }, 'a second copy writes nothing');
+    // One that points at another archive entry is replaced as a link, never followed.
+    fs.unlinkSync(wheel(to));
+    link('../../../archive-v0/Old', wheel(to));
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 0, dirs: 0, links: 1, skipped: leftOut.length });
+    assert.equal(target(wheel(to)), '../../../archive-v0/Fq');
+    assert.ok(fs.existsSync(path.join(to, 'archive-v0', 'Old', 'aiofile', '__init__.py')), 'the old target is untouched');
+    assert.equal(fs.readFileSync(path.join(outside, 'secret'), 'utf8'), 'keep');
+    // A worker's link where the copy writes a file or folder is still refused.
+    const t2 = path.join(tmp, 'agents-planted');
+    link(outside, path.join(t2, 'wheels-v8', 'pypi', 'aiofile'));
+    await assert.rejects(copyUvCacheEntries(from, t2), /is a link/);
+    assert.deepEqual(fs.readdirSync(outside), ['secret'], 'nothing written through it');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('w8101 (r422 finding 1): the copy is its own process, run with the rights the caller gives it, and refused when there are none', async () => {
   const { copyUvCacheEntries, UV_COPY_SCRIPT } = await import('../machine/sharedCaches.ts');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvcopyas-'));
@@ -347,7 +408,7 @@ test('w8101 (r422 finding 1): the copy is its own process, run with the rights t
   try {
     const seen: { cmd: string; argv: string[] }[] = [];
     const as = async (cmd: string, argv: string[]) => { seen.push({ cmd, argv }); return { cmd, argv }; };
-    assert.deepEqual(await copyUvCacheEntries(from, to, { as }), { files: 1, dirs: 2 });
+    assert.deepEqual(await copyUvCacheEntries(from, to, { as }), { files: 1, dirs: 2, links: 0, skipped: 0 });
     assert.equal(seen.length, 1);
     assert.equal(seen[0].cmd, process.execPath);
     assert.deepEqual(seen[0].argv, ['-e', UV_COPY_SCRIPT, from, to], 'nothing of the copy runs in the daemon: the whole walk is the child');

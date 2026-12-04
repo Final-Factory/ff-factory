@@ -6,8 +6,8 @@
  *
  * Locked: the seeds of the cloned tool caches (machine/slotCaches.ts SLOT_CACHE_TOOLS, checked equal by its test), `players`
  * (the broker installs, the daemon launches) and `seed` (the Library seed, written by `worker.ts install`). In `tools`, the
- * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python, rust and (w7864)
- * sccache-<version>. uv, gh, python and rust are placed in `tools` on Windows only; on Mac and Linux they are paths that do not
+ * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python, rust, (w8273) agy and (w7864)
+ * sccache-<version>. uv, gh, agy, python and rust are placed in `tools` on Windows only; on Mac and Linux they are paths that do not
  * exist, which neither fence minds (Seatbelt matches paths, and Landlock only skips the names it is given); the sccache is
  * placed on every OS. Also locked (w7864): `cache/sccache`, the compile cache's disk level, which only the CI runners (and
  * `worker.ts tools`) write: a sandbox worker's slot reads it (READ_ONLY sccache) and, while `sharedLock` is in effect `on`, no fenced
@@ -34,7 +34,7 @@ export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'd
  */
 export const SHARED_LOCK_CACHE_DIRS = ['sccache', 'sccache-ports'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
-export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'git-session'] as const;
+export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'agy', 'git-session'] as const;
 /**
  * The cache children workers write under the lock (machine/sharedCaches.ts workerToolCacheEnv, workerUvToolDir and the
  * rest; slotCaches.ts slotCacheDir). On Windows `cache` turns Medium, so a missing one could no longer be made by a worker:
