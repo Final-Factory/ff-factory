@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { LEFTOVER_MS, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, pinnedGhReady, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
-import { PINNED_GH, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
+import { LEFTOVER_MS, agentAgyDir, agentAgyStamp, ensureAgentAgy, pinnedAgyReady, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, pinnedGhReady, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
 /**
@@ -17,7 +17,7 @@ import { tmpDir } from './testTmp.ts';
 const tmp = () => tmpDir('agent-uvgh-');
 const bytes = Buffer.from('a release zip');
 const sum = crypto.createHash('sha256').update(bytes).digest('hex');
-const say = (tool: 'uv' | 'gh', version: string) => (tool === 'uv' ? `uv ${version} (abc123 2026-11-25)` : `gh version ${version} (2026-11-25)\nhttps://github.com/cli/cli/releases/tag/v${version}`);
+const say = (tool: 'uv' | 'gh' | 'agy', version: string) => (tool === 'agy' ? version : tool === 'uv' ? `uv ${version} (abc123 2026-11-25)` : `gh version ${version} (2026-11-25)\nhttps://github.com/cli/cli/releases/tag/v${version}`);
 
 /**
  * `icacls <dir> /T /C` as Windows prints it (as agentNode.test.ts icaclsTree, the layout of BEAST's live tools\node): each
@@ -51,7 +51,7 @@ interface Opts {
 }
 
 /** A `tar -xf` that unpacks what the real archives hold (Windows: uv.exe, uvx.exe, uvw.exe; gh.exe in bin), each program's content being what it says to --version. */
-function fake(tool: 'uv' | 'gh', pin: PinnedTool, o: Opts = {}) {
+function fake(tool: 'uv' | 'gh' | 'agy', pin: PinnedTool, o: Opts = {}) {
   const said: string[] = [];
   const ran: string[] = [];
   const urls: string[] = [];
@@ -75,7 +75,8 @@ function fake(tool: 'uv' | 'gh', pin: PinnedTool, o: Opts = {}) {
         if (o.unpackFails) return { code: 1, stdout: '', stderr: 'bad archive' };
         const into = args[args.indexOf('-C') + 1]!;
         const says = say(tool, o.says ?? pin.version);
-        if (tool === 'uv') for (const f of ['uv.exe', 'uvx.exe', 'uvw.exe']) fs.writeFileSync(path.join(into, f), f === 'uv.exe' ? says : f);
+        if (tool === 'agy') fs.writeFileSync(path.join(into, 'antigravity.exe'), says);
+        else if (tool === 'uv') for (const f of ['uv.exe', 'uvx.exe', 'uvw.exe']) fs.writeFileSync(path.join(into, f), f === 'uv.exe' ? says : f);
         else {
           fs.mkdirSync(path.join(into, 'bin'));
           fs.writeFileSync(path.join(into, 'bin', 'gh.exe'), says);
@@ -415,7 +416,7 @@ test('skips off Windows, and on a CPU with no pinned build, touching nothing', a
 });
 
 test('the pins: a digest and a release URL for each build, Windows zips whose tools sit where agentUvGh.ts looks', () => {
-  for (const pin of [PINNED_UV, PINNED_GH]) {
+  for (const pin of [PINNED_UV, PINNED_GH, PINNED_AGY]) {
     assert.deepEqual(Object.keys(pin.assets).sort(), ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64']);
     for (const a of Object.values(pin.assets)) assert.match(a.sha256, /^[0-9a-f]{64}$/);
     assert.ok(pin.base.includes(pin.version));
@@ -486,4 +487,30 @@ test('w7004 step 4: pinnedGhReady is ok only for a whole-tree stamp of the pinne
   fs.writeFileSync(path.join(dir, 'bin', 'gh.exe'), 'planted');
   assert.match(pinnedGhReady(root, 'x64').why, /not the ones stamped.*bin\/gh\.exe/, 'a changed program');
   assert.match(pinnedGhReady(root, 'riscv').why, /no pinned gh .* build for win32-riscv/);
+});
+
+const agy = (o?: Opts) => fake('agy', PINNED_AGY, o);
+
+test('w8014: places the pinned Antigravity CLI at <root>\\tools\\agy as bin\\agy.exe (the zip\'s antigravity.exe renamed), runs it before the swap, and pinnedAgyReady accepts it', async () => {
+  const root = tmp();
+  const { d, ran, urls, said } = agy();
+  assert.deepEqual(await ensureAgentAgy(root, d), { dir: agentAgyDir(root), status: 'installed' });
+  assert.deepEqual(urls, [`${PINNED_AGY.base}/${PINNED_AGY.assets['win32-x64'].file}`]);
+  assert.ok(fs.existsSync(path.join(agentAgyDir(root), 'bin', 'agy.exe')));
+  assert.ok(!fs.existsSync(path.join(agentAgyDir(root), 'antigravity.exe')), 'renamed, not copied');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['agy', 'agy.json'], 'no stage or archive left behind');
+  assert.ok(ran.includes('agy.exe --version'));
+  assert.ok(said.some((l) => l.includes('Agent agy') && l.includes('placed') && l.includes('w8014')), said.join('\n'));
+  assert.ok(fs.existsSync(agentAgyStamp(root)));
+  assert.deepEqual(pinnedAgyReady(root, 'x64').ok, false, 'a test digest is not the pinned one');
+  const again = agy();
+  assert.equal((await ensureAgentAgy(root, again.d))?.status, 'current');
+  assert.deepEqual(again.urls, []);
+  const wrong = agy({ says: '1.5.22' });
+  const other = tmp();
+  assert.equal(await ensureAgentAgy(other, wrong.d), undefined);
+  assert.ok(wrong.said.some((l) => l.startsWith('WARNING: Agent agy') && l.includes('says 1.5.22')), wrong.said.join('\n'));
+  assert.ok(!fs.existsSync(agentAgyDir(other)));
+  const mac = agy({ platform: 'darwin' });
+  assert.equal(await ensureAgentAgy(other, mac.d), undefined, 'Windows only: tools.sh places it on a Mac');
 });
