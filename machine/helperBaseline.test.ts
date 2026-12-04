@@ -76,6 +76,19 @@ test('w8248 warn stage: slot and editor rules that take the home network on a Pu
   assert.match(warnHoldsFirewall(true, 'warn', [...helperDrift(flags), ...publicHomeWarnings(flags)])!, /slotRules home network on public networks/);
   assert.equal(warnHoldsFirewall(true, 'on', [...helperDrift(flags), ...publicHomeWarnings(flags)]), undefined, 'on (the default) narrows it');
   assert.equal(warnHoldsFirewall(true, 'warn', helperDrift(flags)), undefined, 'the drift alone never holds it: the hold is passed the warnings');
+  // Second review of #1972: a missing rule beside them (a new sandbox, an editor installed since) keeps the note, so the
+  // value is still drift for the missing one, and the hold still sees the rules its rebuild would narrow.
+  const gap = answer({ sshd: 'Running', missing: [P.slots[3], P.unity[0]] }).replace('stale=0', [...P.slots.slice(0, 3)].map((e) => `public ${e}`).join('\r\n') + '\r\nstale=0');
+  const gapFlags = helperFlags(P, parseHelperBaseline(gap), true, 'ok');
+  assert.equal(gapFlags['install.slotRules'], 'missing 1 of 4 (home network on public networks)');
+  assert.equal(gapFlags['install.unityRules'], 'missing 1 of 1', 'no public rule: no note');
+  assert.deepEqual(helperDrift(gapFlags), ['slotRules missing 1 of 4 (home network on public networks)', 'unityRules missing 1 of 1']);
+  assert.deepEqual(publicHomeWarnings(gapFlags), ['slotRules home network on public networks']);
+  assert.match(warnHoldsFirewall(true, 'warn', [...helperDrift(gapFlags), ...publicHomeWarnings(gapFlags)])!, /slotRules missing 1 of 4 \(home network/);
+  assert.match(warnHoldsFirewall(true, 'off', helperDrift(gapFlags))!, /slotRules missing 1 of 4 \(home network/, 'the note in the drift holds it even without the warnings');
+  const { isNewlyMissing } = await import('../scripts/worker/helperAsks.ts');
+  assert.equal(isNewlyMissing('slotRules missing 1 of 4 (home network on public networks)', ['slotRules missing 2 of 4 (home network on public networks)']), false, 'fewer missing is not new');
+  assert.equal(isNewlyMissing('slotRules missing 2 of 4 (home network on public networks)', ['slotRules missing 1 of 4']), true, 'more missing is new');
   assert.equal(flags['install.nodeRule'], 'tailnet');
   assert.deepEqual(helperDrift(flags), [], "the heal asks nobody for it until lothsahn's go for the enforce stage");
   // An open rule is still said first.

@@ -143,17 +143,19 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     // An open or unread address-checked rule (the tailnet's, or the tailnet's and the home network's) is said before a
     // missing one beside it (w6913 fifth review): helper_heal warn's hold reads these words, and a rebuild for the missing
     // one would narrow the open one.
+    // w8248's warn stage: a slot or editor rule that takes the home network on a Public network too (an install from
+    // before w8248) is said as a note on the value, whatever else it says (review of #1972: a missing rule beside it must
+    // not hide it from helper_heal warn's hold, as the rebuild for the missing one narrows it), and as "ok (...)" when
+    // nothing else is off, so helperDrift keeps it out of the heal until lothsahn's go for the enforce stage.
+    const pub = narrow && list.some((e) => has(read.public ?? [], e)) ? PUBLIC_NOTE : '';
     const wide = narrow ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
     if (wide) return `any address ${wide} of ${list.length}`;
     const failed = narrow ? list.filter((e) => addrFailed(e)).length : 0;
-    if (failed) return `unread ${failed} of ${list.length}`;
+    if (failed) return `unread ${failed} of ${list.length}${pub}`;
     const off = list.filter((e) => has(read.missing, e)).length;
-    if (off) return `missing ${off} of ${list.length}`;
+    if (off) return `missing ${off} of ${list.length}${pub}`;
     const unread = list.filter((e) => !has(read.ok, e) || (narrow && !narrowRead(e))).length;
-    if (unread) return `unread ${unread} of ${list.length}`;
-    // w8248's warn stage: a slot or editor rule that takes the home network on a Public network too (an install from
-    // before w8248) is said, as "ok (...)" so helperDrift keeps it out of the heal until lothsahn's go for the enforce stage.
-    const pub = narrow ? list.filter((e) => has(read.public ?? [], e)).length : 0;
+    if (unread) return `unread ${unread} of ${list.length}${pub}`;
     return pub ? PUBLIC_HOME : 'ok';
   };
   // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
@@ -174,16 +176,17 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
  * w8248's warn value: a slot or editor rule that takes the home network on a Public network too (an install from before
  * w8248). No count, so every machine still on it reads the same (review of #1972: a count made cross-machine noise).
  */
-export const PUBLIC_HOME = 'ok (home network on public networks)';
+export const PUBLIC_NOTE = ' (home network on public networks)';
+export const PUBLIC_HOME = `ok${PUBLIC_NOTE}`;
 
 /**
- * The flags at w8248's warn value, as "<flag> home network on public networks": not drift (the heal asks no one for them),
+ * The flags at w8248's warn value or with its note ("missing 1 of 2 (home network on public networks)"), as "<flag> home network on public networks": not drift (the heal asks no one for them),
  * but said on list_machines and the update's line, and helper_heal warn's or off's hold reads them, since firewall.ps1's
  * rebuild narrows them (review of #1972).
  */
 export function publicHomeWarnings(flags: Record<string, string>): string[] {
   return Object.entries(flags)
-    .filter(([k, v]) => HELPER_KEYS.includes(k) && v === PUBLIC_HOME)
+    .filter(([k, v]) => HELPER_KEYS.includes(k) && v.endsWith(PUBLIC_NOTE))
     .map(([k]) => `${k.slice('install.'.length)} home network on public networks`);
 }
 
@@ -227,7 +230,7 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   const drift = helperDrift(flags);
   // w8248's warn stage: said, never drift; the next elevated install or update narrows them.
   const pub = publicHomeWarnings(flags);
-  const pubLine = pub.length ? `take the home network on public networks too (w8248, an install from before it; the next elevated update narrows them): ${pub.map((w) => w.split(' ')[0]).join(', ')}` : undefined;
+  const pubLine = pub.length ? `take the home network on public networks too (w8248, an install from before it; the next elevated install or update narrows them where helper_heal is on): ${pub.map((w) => w.split(' ')[0]).join(', ')}` : undefined;
   if (!drift.length) return pubLine && `helper rules ${pubLine}`;
   // lothsahn (w6913): "if declined, don't ask again until something new is missing"; the card keeps saying so.
   const declined = flags['install.healDeclined'];

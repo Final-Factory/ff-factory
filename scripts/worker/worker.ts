@@ -3990,18 +3990,18 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
   if (reportClearsHealRecord(drift, declined)) clearHealRecord(l.root);
   const after = declined && drift.length ? `The heal's administrator prompt on ${declined.at.slice(0, 10)} was declined, failed or left these off (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
-  if (lastPublicHome.length) say(`Helper baseline (w8248): ${lastPublicHome.join(', ')} (an install from before w8248): not drift, so nothing asks for it; the next elevated install or update makes them from the home network on Private and Domain networks only.`);
+  if (lastPublicHome.length) say(`Helper baseline (w8248): ${lastPublicHome.join(', ')} (an install from before w8248): not drift, so nothing asks for it; ${heal === 'on' ? 'the next elevated install or update makes them' : `helper_heal ${heal} keeps them as they are (no update rebuilds the rules while one reads so, nor makes one for a new sandbox or editor) until helper_heal on makes them`} from the home network on Private and Domain networks only.`);
   say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
+
+/** w8248: publicHomeWarnings of helperDriftNow's last Windows read, for the update's line. */
+let lastPublicHome: string[] = [];
 
 /**
  * helperDrift of this computer as it is now (machine/helperBaseline.ts), read unelevated (a Mac or Linux PC: readUnixHelpers), and
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
-/** w8248: publicHomeWarnings of helperDriftNow's last Windows read, for the update's line. */
-let lastPublicHome: string[] = [];
-
 async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false, baseline = false, warnings = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).

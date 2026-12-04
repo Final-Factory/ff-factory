@@ -139,7 +139,7 @@ export function isNewlyMissing(entry: string, before: string[]): boolean {
   const old = before.find((b) => b.split(' ')[0] === key);
   if (old === undefined) return true;
   if (old === entry) return false;
-  const count = (s: string) => /^\S+ missing (\d+) of \d+$/.exec(s)?.[1];
+  const count = (s: string) => /^\S+ missing (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s)?.[1];
   const n = count(entry), o = count(old);
   if (n !== undefined && o !== undefined) return Number(n) > Number(o);
   return true;
@@ -169,7 +169,7 @@ export function warnHoldsFirewall(update: boolean, heal: HelperHealSetting, drif
   if (!update || heal === 'on') return undefined;
   if (!drift) return `helper_heal is ${heal} and the rules could not be read, so none is rebuilt (a rebuild would narrow an open one)`;
   // Every address-checked rule (w5581's node and ffu-server, w6948's slots and editors): a rebuild narrows each.
-  const open = drift.filter((d) => /^(nodeRule|ffuRules|slotRules|unityRules) (any address|unread|home network on public networks)/.test(d));
+  const open = drift.filter((d) => /^(nodeRule|ffuRules|slotRules|unityRules) (any address|unread|home network on public networks)/.test(d) || /\(home network on public networks\)$/.test(d));
   return open.length ? `helper_heal is ${heal} and ${open.join(', ')}, so none is rebuilt (a rebuild would narrow it)` : undefined;
 }
 
