@@ -880,8 +880,9 @@ reachable. Workers off that LAN build as they did before.
   that came up with the remote level again (a conf file rewritten by a `take` that found the cache server up, then the server
   stalling again) is taken from again at the next look. A server with no remote level, one that is not the slot's (a runner's, READ_WRITE) and a slot with no
   server are not looked at, and no health check is made while none has the remote level.
-- **The loopback route, closed (w8066).** sccache 0.20.1 runs whatever compiler path a client names, with the server's
-  own rights, so a fenced worker must reach no server that runs outside its fence. Before w8066 it could: the fences left
+- **The loopback route, closed (w8066), except to Windows runners (w8219, accepted risk).** sccache 0.20.1 runs whatever
+  compiler path a client names, with the server's own rights, so a fenced worker must reach no server that runs outside
+  its fence; on Windows a Low worker can still reach a CI runner's server (see the runners' ports below). Before w8066 it could: the fences left
   loopback open (measured on m3: a fenced shell connected to a listener on pool port 4555), a CI runner's server sat on a
   pool port named in `<runner work>/.ff-compile-cache.env`, and every agent, fenced or not, had the slots' ports.
   - **Slot servers listen on their holder's own UNIX socket on macOS and Linux**, not a port (`compileCache.ts`
