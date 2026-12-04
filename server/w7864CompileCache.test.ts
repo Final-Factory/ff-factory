@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
+import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
 import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
@@ -1583,6 +1584,74 @@ test('port registry (w8216 review 6): a Windows refusal to make the lock while a
   t.mock.restoreAll();
   assert.equal(refused, 9);
   assert.equal(got, POOL_BASE, 'more than 4 refusals with the lock named are waited out');
+});
+
+test('port registry (w8233 review): a registry swapped once during the read under the lock is read again and gives a port', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('a'), POOL_BASE);
+  assert.equal(r.port('b'), POOL_BASE + 1);
+  const lstat = fs.lstatSync;
+  let n = 0;
+  // the swap lands only once the lock is held: the read under the lock is refused once, and read again
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const st = (lstat as (...x: unknown[]) => unknown)(p, ...a);
+    if (String(p) === file && n < 1 && fs.existsSync(`${file}.lock`)) {
+      n++;
+      fs.copyFileSync(file, `${file}.swap`);
+      fs.renameSync(`${file}.swap`, file);
+    }
+    return st;
+  }) as typeof fs.lstatSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('c');
+  t.mock.restoreAll();
+  assert.equal(n, 1, 'swapped under the lock');
+  assert.equal(got, POOL_BASE + 2);
+});
+
+test('port registry (w8233 review): a regular registry over the read cap is still bad (w8106): moved aside and begun again', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, Buffer.alloc(REGULAR_READ_CAP + 1, 0x20));
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k'), POOL_BASE);
+  assert.ok(fs.readdirSync(path.dirname(file)).some((f) => f.includes('.bad-')), 'moved aside');
+});
+
+test('port registry (w8232 review): a name at the lock lstat cannot see but its folder lists is removed by rmdir, on any file system', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.mkdirSync(lock);
+  const lstat = fs.lstatSync;
+  // the code's own looks (no options, or bigint) see nothing while a folder is there, as with a junction on ReFS
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const o = a[0] as { bigint?: boolean } | undefined;
+    if (String(p) === lock && (o === undefined || o.bigint) && fs.statSync(lock, { throwIfNoEntry: false })?.isDirectory()) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+    return (lstat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.lstatSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new');
+  t.mock.restoreAll();
+  assert.equal(got, POOL_BASE + 1);
+});
+
+test('port registry (w8232 review): a live regular lock that lstat cannot see but its folder lists is never removed (rmdir refuses a file)', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'live holder');
+  const lstat = fs.lstatSync;
+  // only the code's own looks fail (Node's rmSync looks with throwIfNoEntry, which a wider mock would break)
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && (a[0] === undefined || (a[0] as { bigint?: boolean }).bigint)) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+    return (lstat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.lstatSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k');
+  t.mock.restoreAll();
+  assert.equal(got, undefined);
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'live holder', 'the live lock is untouched');
 });
 
 test('port registry: several processes allocating at once (real lock): every key one port, no port twice, the same answer in each', async (t) => {

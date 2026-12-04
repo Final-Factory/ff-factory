@@ -246,10 +246,10 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       st = fs.lstatSync(lock, { bigint: true });
     } catch {
       // w8232: a junction whose target became a file is no entry to lstat (ENOENT on BEAST's ReFS, measured) while its folder
-      // still lists it and making the lock answers EEXIST: the registry was locked for good. isLink calls such a name a link (a
-      // lock being deleted is not listed, measured, so a holder's is never taken for one). rmdir removes the junction without
-      // following it and keeps its target (measured); a regular file made there meanwhile refuses rmdir (ENOENT on Windows, measured; ENOTDIR elsewhere), so a live
-      // lock is never removed by it.
+      // still lists it and making the lock answers EEXIST: the registry was locked for good. isLink calls such a name a link.
+      // Under contention isLink can call a holder's live lock one too (w8232 review: about 6,800 times in 6 s), so only rmdir
+      // may remove it: rmdir removes the junction without following it and keeps its target (measured), and refuses a regular
+      // file (ENOENT on Windows, measured; ENOTDIR elsewhere). Never rmSync or unlink here.
       try {
         if (isLink(lock)) fs.rmdirSync(lock);
       } catch {

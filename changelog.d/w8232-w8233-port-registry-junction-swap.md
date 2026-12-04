@@ -7,7 +7,8 @@
     live lock is never removed by it. A dangling symbolic link on Linux and macOS was already removed as junk; a test now
     covers it.
   - A registry refused while lstat still calls it a regular file (a rename landing between the look and the open, or on
-    Windows a realpath that failed for a moment) is read again up to 3 times, then judged unreadable (no port this time),
+    Windows a realpath that failed for a moment) is read up to 3 times, then judged unreadable (no port while it stays so; on Windows a file whose realpath fails for good
+    stays unreadable, where before it was moved aside),
     never bad: a bad registry is moved aside, which handed every port out again over sccache servers still running.
     Measured on BEAST: 150 storms of 16 processes left no `.bad-` file before or after the change.
   Tests: `w7864CompileCache.test.ts`.
