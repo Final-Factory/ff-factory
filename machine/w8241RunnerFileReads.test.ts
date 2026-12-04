@@ -92,3 +92,27 @@ test('runnerAdopt runsAs: a link at .runner to a registration naming <name> is n
     t.done();
   }
 });
+
+// Runs on every OS (listed in .github/windows-tests.txt): the readers' ordinary path through readRegularFile on Windows, where
+// open has neither O_NONBLOCK nor O_NOFOLLOW and the lstat and fstat checks stand alone, and a junction planted at .runner.
+test('both readers on every OS: a registration with a BOM reads, a missing one is none, a junction (a folder link) at .runner is refused', () => {
+  const t = planted();
+  try {
+    const file = path.join(t.root, '.runner');
+    assert.equal(readText(file), undefined);
+    assert.equal(runsAs(t.root, NAME), false);
+    fs.writeFileSync(file, registration);
+    assert.equal(readText(file), registration);
+    assert.equal(runsAs(t.root, NAME), true);
+    fs.writeFileSync(file, ' '.repeat(65 * 1024));
+    assert.equal(runsAs(t.root, NAME), false, 'over 64 KB is no registration');
+    fs.rmSync(file);
+    const folder = path.join(path.dirname(t.root), 'folder');
+    fs.mkdirSync(folder);
+    fs.symlinkSync(folder, file, 'junction');
+    assert.throws(() => readText(file), /link|junction|not a regular file/);
+    assert.equal(runsAs(t.root, NAME), false);
+  } finally {
+    t.done();
+  }
+});
