@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { isLink } from "../server/fsLink.ts";
-import { GONE_MS, GONE_PREFIX, MARKER, RETRY_MS, SlotCaches, UV_SLOT_PRUNE_MS, lastTouched, slotCacheDir, slotCachesRoot } from "./slotCaches.ts";
+import { GONE_MS, GONE_PREFIX, MARKER, RETRY_MS, SlotCaches, UV_PRUNED, UV_SLOT_PRUNE_MS, lastTouched, slotCacheDir, slotCachesRoot } from "./slotCaches.ts";
 
 /**
  * w8088 (lothsahn: "Shouldn't that cache clean up?"): the cache folders of sandboxes the pool no longer lists go once
@@ -394,21 +394,217 @@ test("review w8126 1: a folder whose sandbox is still on disk stays whatever the
   assert.ok(fs.existsSync(other), "a stillThere that throws keeps it");
 });
 
-test("review w8126: a light folder's ensure waiting behind the tick stops the removal loop", async (t) => {
-  let ensuring: Promise<unknown> | undefined;
+test("w8088: a light folder's ensure does not wait for the gone sandboxes' removal, nor the removal for it", async (t) => {
+  let ensured: string | undefined;
+  let during = false;
   const p = pool(t, ["slot1"], {
     now: () => Date.now() + 30 * GONE_MS,
     removeTree: async (d) => {
-      ensuring ??= p.caches.ensure("slot2", 60_000);
-      await new Promise((r) => setTimeout(r, 300));
+      if (path.basename(d).startsWith(GONE_PREFIX) && ensured === undefined) {
+        ensured = (await p.caches.ensure("slot2", 60_000)) ?? "";
+        during = fs.existsSync(d);
+      }
       fs.rmSync(d, { recursive: true, force: true });
     },
   });
   await settle(p);
   for (const id of ["agent1", "agent2", "agent3"]) clone(p.root, id);
   await p.caches.tick();
-  const left = fs.readdirSync(slotCachesRoot(p.root)).filter((n) => n.startsWith("agent"));
-  assert.equal(left.length, 2, "one went, then the waiting ensure stopped the loop");
-  await ensuring;
-  assert.ok(fs.existsSync(path.join(slotCacheDir(p.root, "slot2"), MARKER)), "the ensure ran right after");
+  assert.ok(during, "the ensure ran to its end while a gone folder was still being removed");
+  assert.ok(fs.existsSync(path.join(slotCacheDir(p.root, "slot2"), MARKER)), "the light folder got its clones");
+  const left = fs.readdirSync(slotCachesRoot(p.root)).filter((n) => n.startsWith("agent") || n.startsWith(GONE_PREFIX));
+  assert.deepEqual(left, [], "all three gone folders went in that one tick");
+});
+
+test("w8088: a clone or refresh that never ends holds back neither the gone sandboxes' removal nor a line saying where it is", async (t) => {
+  const root = tmp(t);
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
+  let clock = Date.now();
+  const log: string[] = [];
+  let copies = 0;
+  const caches = new SlotCaches({
+    root,
+    setting: "warn",
+    sandboxes: async () => [{ id: "slot1", idle: false }],
+    // LothDesktop, 2026-12-04: the tick after the restart held for 70 minutes and more, writing nothing and logging nothing
+    // only a clone's copy hangs (a gone folder's merge-back copies too, and goes on)
+    copy: async (src, dst) => {
+      if (!path.basename(dst).startsWith(".ff-new-")) return fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
+      copies++;
+      return new Promise<void>(() => undefined);
+    },
+    removeTree: async (d) => fs.rmSync(d, { recursive: true, force: true }),
+    log: (l) => log.push(l),
+    now: () => clock,
+  });
+  const gone = clone(root, "agent7");
+  age(gone, 2 * GONE_MS);
+  // The first tick's clones' lane never ends; its gone lane does all the same (not awaited: the tick as a whole hangs).
+  void caches.tick();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(copies, 1, "the first tick is stuck in its copy");
+  assert.equal(fs.existsSync(gone), false, "the gone folder went beside the stuck copy");
+  // A later tick: it answers, removes another gone folder, and the stuck lane says where it is once STUCK_MS has passed.
+  const later = clone(root, "agent8");
+  age(later, 2 * GONE_MS);
+  clock += 20 * 60_000;
+  const quiet = await caches.tick();
+  assert.equal(fs.existsSync(later), false, "a later tick removes gone folders while the first still hangs");
+  assert.doesNotMatch(quiet ?? "", /clones' lane has run/, "nothing said before STUCK_MS");
+  clock += 45 * 60_000;
+  const line = await caches.tick();
+  assert.match(line!, /the clones' lane has run 65 min \(since .*\), at slot1: copying the uv seed; no clone is made or refreshed until it ends, gone sandboxes' folders still go \(w8088\)/);
+  clock += 10 * 60_000;
+  assert.equal(await caches.tick(), undefined, "said hourly, not at every tick");
+  assert.equal(copies, 1, "no second clone starts beside the stuck one");
+  assert.equal(log.filter((l) => l.includes("clones' lane has run")).length, 1);
+});
+
+/** w8144: a SlotCaches over `root` whose uv prunes wait for `release`; `idle` says which listed sandboxes are idle. */
+function uvPool(root: string, list: { id: string; idle: boolean }[], clock: () => number) {
+  const runs: string[] = [];
+  const releases: (() => void)[] = [];
+  const log: string[] = [];
+  const c = new SlotCaches({
+    root,
+    setting: "warn",
+    sandboxes: async () => list,
+    copy: async (src, dst) => fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true }),
+    removeTree: async (d) => fs.rmSync(d, { recursive: true, force: true }),
+    log: (l) => log.push(l),
+    now: clock,
+    pruneUv: (dir) => {
+      runs.push(path.basename(path.dirname(dir)));
+      return new Promise((r) => releases.push(() => r({ bytes: 1 })));
+    },
+  });
+  return { c, runs, log, release: () => releases.shift()?.() };
+}
+
+test("w8144 1: the last uv prune time is kept on disk, so a restarted daemon does not prune again within the day", async (t) => {
+  const root = tmp(t);
+  let clock = Date.now();
+  clone(root, "slot1");
+  const a = uvPool(root, [], () => clock);
+  const first = a.c.pruneUvClones(new Set(["slot1"]))!;
+  a.release();
+  await first;
+  assert.deepEqual(a.runs, ["slot1"]);
+  assert.equal(fs.readFileSync(path.join(slotCacheDir(root, "slot1"), UV_PRUNED), "utf8"), String(clock));
+  // a new daemon (nothing in memory) an hour later: kept time says the day is not up
+  clock += RETRY_MS;
+  const b = uvPool(root, [], () => clock);
+  assert.equal(b.c.pruneUvClones(new Set(["slot1"])), undefined, "pruned an hour ago, by the daemon before");
+  clock += UV_SLOT_PRUNE_MS;
+  const again = b.c.pruneUvClones(new Set(["slot1"]))!;
+  b.release();
+  await again;
+  assert.deepEqual(b.runs, ["slot1"], "a day after the kept time");
+  // a time in the future or garbage is no time
+  fs.writeFileSync(path.join(slotCacheDir(root, "slot1"), UV_PRUNED), "nonsense");
+  const d = uvPool(root, [], () => clock + 2 * UV_SLOT_PRUNE_MS);
+  const p = d.c.pruneUvClones(new Set(["slot1"]))!;
+  assert.ok(p, "an unreadable kept time does not stop a prune");
+  d.release();
+  await p;
+});
+
+test("w8144 4: tick prunes only idle listed slots' uv clones, never a busy one's", async (t) => {
+  const root = tmp(t);
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
+  const clock = Date.now();
+  for (const id of ["busy1", "idle1"]) clone(root, id);
+  // keep the refresh off both (just made per the marker), so only the prune is left to decide
+  for (const id of ["busy1", "idle1"])
+    fs.writeFileSync(path.join(slotCacheDir(root, id), MARKER), JSON.stringify({ v: 1, made: clock, tools: ["uv", "cargo"] }));
+  const fresh = uvPool(root, [{ id: "busy1", idle: false }, { id: "idle1", idle: true }], () => clock + UV_SLOT_PRUNE_MS + 1);
+  for (let i = 0; i < 3; i++) {
+    await fresh.c.tick();
+    fresh.release();
+  }
+  assert.deepEqual(fresh.runs, ["idle1"], "the busy slot is never pruned");
+});
+
+test("w8144 2: pass() leaves a slot alone while its uv clone is being pruned, and refreshes it after", async (t) => {
+  const root = tmp(t);
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
+  const clock = Date.now();
+  const p = uvPool(root, [{ id: "slot1", idle: true }], () => clock);
+  const dir = clone(root, "slot1");
+  await p.c.tick(); // the other tools' clones are made; then the clone is set a year old, so only a refresh is due
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8"));
+  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ ...marker, made: 1 }));
+  const pruning = p.c.pruneUvClones(new Set(["slot1"]))!;
+  assert.ok(pruning);
+  await p.c.tick();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8")).made, 1, "no refresh while uv prunes the clone");
+  p.release();
+  await pruning;
+  await p.c.tick();
+  assert.notEqual(JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8")).made, 1, "refreshed once the prune ended");
+});
+
+test("w8144 5: a gone folder's merge-back never creates anything through a link planted at cache/<tool>", async (t) => {
+  const p = pool(t, ["slot1"]);
+  await settle(p);
+  const outside = tmp(t);
+  // the seed is cache/nuget/packages; the link is planted one level up, where a recursive mkdir made packages through it
+  const nuget = path.join(p.root, "cache", "nuget");
+  fs.rmSync(nuget, { recursive: true, force: true });
+  fs.symlinkSync(outside, nuget, process.platform === "win32" ? "junction" : "dir");
+  const gone = clone(p.root, "agent7");
+  put(path.join(gone, "nuget", "packages", "some.package", "1.0.0", "some.package.nuspec"), "<package/>");
+  age(gone, GONE_MS + 60_000);
+  await p.caches.tick();
+  assert.deepEqual(fs.readdirSync(outside), [], "nothing created through the link");
+  assert.ok(isLink(nuget), "the link itself is left");
+  assert.ok(!fs.existsSync(gone), "the gone folder still goes");
+});
+
+test("review w8184 1: a leftover .ff-gone- folder whose remove runs out of time stops no gone sandbox, waits an hour and is named", async (t) => {
+  let clock = Date.now() + 30 * GONE_MS;
+  const tries: string[] = [];
+  const p = pool(t, ["slot1"], {
+    now: () => clock,
+    pruneBudgetMs: 5 * 60_000,
+    removeTree: async (d) => {
+      if (path.basename(d).startsWith(`${GONE_PREFIX}agent0-`)) {
+        tries.push(d);
+        clock += 30 * 60_000; // an rd that ran to its limit and left the folder
+        return;
+      }
+      fs.rmSync(d, { recursive: true, force: true });
+    },
+  });
+  await settle(p);
+  put(path.join(slotCachesRoot(p.root), `${GONE_PREFIX}agent0-5`, "uv", "f"));
+  const b = clone(p.root, "agent2");
+  const line = await p.caches.tick();
+  assert.equal(fs.existsSync(b), false, "the gone sandbox goes before the leftover is tried");
+  assert.match(line!, /: agent2 .*; failed, tried again in 60 min: the leftover \.ff-gone-agent0-5 \(still there after removing it\)/);
+  clock += 10 * 60_000;
+  await p.caches.tick();
+  assert.equal(tries.length, 1, "not tried again within the hour");
+  clock += RETRY_MS;
+  await p.caches.tick();
+  assert.equal(tries.length, 2, "tried again after the hour");
+});
+
+test("review w8184 4: a light folder's ensure leaves a slot alone while its uv clone is being pruned", async (t) => {
+  const root = tmp(t);
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
+  const clock = Date.now();
+  const p = uvPool(root, [{ id: "slot1", idle: true }], () => clock);
+  const dir = clone(root, "slot1");
+  await p.c.tick();
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8"));
+  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ ...marker, made: 1 }));
+  const pruning = p.c.pruneUvClones(new Set(["slot1"]))!;
+  assert.ok(pruning);
+  assert.equal(await p.c.ensure("slot1"), undefined);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8")).made, 1, "no refresh while uv prunes the clone");
+  p.release();
+  await pruning;
+  assert.ok(await p.c.ensure("slot1"), "refreshed once the prune ended");
+  assert.notEqual(JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8")).made, 1);
 });

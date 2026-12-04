@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
@@ -108,6 +108,7 @@ import { commitNow, hostStats } from '../server/system.ts';
 import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
+import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -125,7 +126,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -141,9 +142,13 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchQuiet } from './benchQuiet.ts';
+import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
+import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerPort } from './compileCache.ts';
+import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, realBreakerDeps } from './compileCacheBreaker.ts';
+import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
@@ -155,6 +160,7 @@ import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, r
 import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
+import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
@@ -444,6 +450,14 @@ export interface DaemonConfig {
    */
   ownRunners?: string[];
   /**
+   * w7864: the shared Rust compile cache of the ffu builds (docs/ffu-sandboxes.md "The compile cache", machine/compileCache.ts):
+   * `url` the LAN cache server (`http://host:port`; none: no remote level), `gb` the local disk cap (default 10), `off` no cache
+   * at all, `cargoEnv` the CARGO_* the slots export with the cache on (default: CI's check job env on every platform, compileCache.ts ciCargoEnv).
+   * The local folder is always `<root>/cache/sccache`. The same on every OS; read live (at most once a minute), so an
+   * edit reaches the runners and the next `ffu-slot take` without a daemon restart.
+   */
+  compileCache?: { url?: string; gb?: number; off?: boolean; cargoEnv?: Record<string, string> };
+  /**
    * w6861: "enforce" (the default when unset) leaves another instance's runners alone; "warn" manages every runner as before and
    * only says once which it would leave (stage 1, #1591): the switch back if enforcing leaves a runner of this instance's
    * unmanaged, with nobody at the machine. Read at the daemon's start.
@@ -451,10 +465,10 @@ export interface DaemonConfig {
   runnerOwnership?: 'warn' | 'enforce';
   /**
    * w7737: what an exclusive timing turn does with other agent sessions' build tools (cargo, rustc, linkers, ffu*,
-   * machine/benchQuiet.ts): "warn" (the default when unset) logs what it would suspend, "off" looks at nothing. Read at the
-   * daemon's start.
+   * machine/benchQuiet.ts): "enforce" (the default when unset, lothsahn's go on 2026-12-04) pauses them to the turn's end or
+   * 15 minutes, "warn" only logs what it would pause, "off" looks at nothing. Read at the daemon's start.
    */
-  benchQuiet?: 'off' | 'warn';
+  benchQuiet?: 'off' | 'warn' | 'enforce';
   /**
    * w6547: what the low first step of a clean-up does with an idle FFU runner's settled job folders (server/installLeftovers.ts
    * runnerFirstMode): "on" (the default when unset) takes them, "warn" only lists them in the log, "off" leaves them to the
@@ -841,6 +855,8 @@ export const MCP_REFRESH_HUNG_MS = 60_000;
 const HOST_COMMANDS_EXIT_CAP_MS = 30_000;
 /** w5615: how often the clone keeper looks for a sandbox whose caches to make, merge back or refresh. */
 const SLOT_CACHES_EVERY_MS = 10 * 60_000;
+/** w8088: how long one remove in a slot cache folder may run (a copy's limit is the same, machine/daemon.ts workerCopy). */
+const SLOT_REMOVE_TIMEOUT_MS = 30 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
 const LIGHT_CLONE_WAIT_MS = 45_000;
 /** How often the status reads the ffu slots again (w5912): a git status and a few stats per held slot, in a child process. */
@@ -946,8 +962,20 @@ export class Daemon {
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
   readonly benchRunners: BenchRunners;
   readonly benchQuiet: BenchQuiet;
+  /** w8095: resolves once shutdown() resumed what benchQuiet paused. */
+  private quietReleased: Promise<void> = Promise.resolve();
   readonly loadGate: LoadGate;
   readonly runnerUnits: RunnerUnits;
+  /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
+  private compileEnv: () => [string, string][] = () => [];
+  /** w7864: daemon.json compileCache.cargoEnv now (CI's CARGO_* variables the slots' builds export with the cache on). */
+  private compileCargoEnv: () => Record<string, string> = () => ({});
+  /** w7864: watches the cache server for the slots' servers that have the remote level (machine/compileCacheBreaker.ts); none in a test daemon. */
+  private compileBreaker?: CacheBreaker;
+  /** w7864: each CI runner's `<work folder>/.ff-compile-cache.env`, which ci-actions' rust-cache.sh reads at a job's start (machine/runnerCacheFile.ts); nothing restarts for it. */
+  private runnerCache?: RunnerCacheFiles;
+  /** w7864: the machine-wide registry of the compile cache's sccache server ports (machine/compileCachePorts.ts); a daemon of a test has none. */
+  private compilePorts: PortRegistry = { port: () => undefined };
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
   /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
@@ -1083,6 +1111,8 @@ export class Daemon {
   });
   /** The machine's continuous clean-up (server/cleanup.ts), with the settings the portal sent. */
   readonly cleaner: CleanupRunner;
+  /** w8091: the du-style disk breakdown of the install folder (machine/diskUsage.ts), read through the portal's disk_usage. */
+  readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
@@ -1182,7 +1212,13 @@ export class Daemon {
 
   /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
   exitWhenWritten(): Promise<void> {
-    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500))]).then(() => undefined);
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => undefined);
+  }
+
+  /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
+  quietResumed(capMs = 60_000): Promise<void> {
+    // w8129 finding I: and no suspend still in flight that could land after the next daemon resumed what quiet.json lists
+    return quietResumedOrCap(this.quietReleased, capMs).then(() => quietResumedOrCap(this.benchQuiet.suspendsSettled(), SUSPEND_SETTLE_CAP_MS));
   }
 
   /**
@@ -1195,7 +1231,8 @@ export class Daemon {
     log(text);
     this.send({ type: 'sandbox_event', text });
     this.shutdown();
-    setTimeout(() => process.exit(DAEMON_YIELD_EXIT), 500);
+    // w8112 finding D: it exits once what the bench turn paused is resumed too (capped), not after a bare 500 ms
+    void exitAfterQuiet(this.quietReleased, () => process.exit(DAEMON_YIELD_EXIT), 500, 60_000, () => this.benchQuiet.suspendsSettled());
   }
   /** The activity pause as the tray last set it, until the portal's machines.activityPause says the same (w1574). */
   private trayActivity?: { enabled: boolean; idleMinutes: number };
@@ -1548,13 +1585,17 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w7737: other agent sessions' build tools beside a timed run (stage 1: warn-only, lothsahn's lockout rule)
+    // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or 15 minutes (stage 2, lothsahn's
+    // go; daemon.json benchQuiet "warn" switches back to the log only)
     this.benchQuiet = new BenchQuiet({
-      mode: !real || cfg.benchQuiet === 'off' ? 'off' : 'warn',
+      mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
       holder: () => this.timedHolderHere(),
       procs: () => pd.procs(),
+      freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       log: (line) => log(line),
+      // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
+      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
@@ -1590,6 +1631,43 @@ export class Daemon {
     // w5263, w5264: a Linux machine's CI runner units start again after a full disk, a listener stuck busy after its job's
     // worker died is restarted, and each unit outlives one job's OOM kill (machine/runnerUnits.ts)
     const userUnits = path.join(os.homedir(), '.config', 'systemd', 'user');
+    // w7864: the compile cache's FF_* pairs, daemon.json's compileCache read live (machine/compileCache.ts); empty until sccache is placed
+    const compileEnv = compileCacheEnvSource(cfg, real, log);
+    this.compileEnv = compileEnv;
+    this.compileCargoEnv = compileCacheCargoEnvSource(cfg, real);
+    const portsFile = real ? portRegistryFile(cfg.root) : undefined;
+    if (portsFile) this.compilePorts = portRegistry(portsFile, { lockWaitMs: DAEMON_LOCK_WAIT_MS });
+    else if (real && process.env.FF_SCCACHE_PORTS_FILE) log(`compile cache: FF_SCCACHE_PORTS_FILE=${process.env.FF_SCCACHE_PORTS_FILE} is not inside the worker root: refused, so no compile cache port is given (w7864)`);
+    const compilePorts = this.compilePorts;
+    if (real && cfg.root) {
+      const root = cfg.root;
+      // w8066 (review w8167): the slot servers' socket folder, which fenced workers cannot write (workerFence.ts sccacheRules)
+      if (process.platform === 'darwin') {
+        try {
+          fs.mkdirSync(slotSocketRoot(root), { recursive: true, mode: 0o700 });
+        } catch (e) {
+          log(`compile cache: the socket folder ${slotSocketRoot(root)} cannot be made, so no slot server starts on macOS (w8066): ${(e as Error).message}`);
+        }
+      }
+      const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
+      // w8105: FF_SCCACHE (the tools/ copy) only says the cache is on; the program run is the daemon's own, fenced
+      const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line));
+      let breakerFence: PlayerFence | undefined;
+      this.compileBreaker = new CacheBreaker(realBreakerDeps({
+        root,
+        sccache: () => (env('FF_SCCACHE') ? own() : undefined),
+        fence: () => (breakerFence ??= playerFenceFor()),
+        dir: () => env('FF_COMPILE_CACHE_DIR'),
+        url: () => env('FF_COMPILE_CACHE_URL'),
+        slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
+          // w8066: the port on Windows; elsewhere the socket of the holder the slot's stamp names (the daemon is not fenced: it reaches any)
+          const tmp = path.join(slotDir(root, id), 'sccache-tmp');
+          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: compilePorts.port(slotPortKey(root, id)) } : { tmp, sock: slotSocketRoot(root), holder: stampedHolder(tmp) }) });
+          return at === undefined ? [] : [{ id, at, checkout: slotCheckout(root, id), tmp }];
+        }),
+        log,
+      }));
+    }
     this.runnerUnits = new RunnerUnits({
       units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
@@ -1695,6 +1773,19 @@ export class Daemon {
       if (!real || process.platform !== 'linux') return [];
       return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
     };
+    if (real && cfg.root) {
+      // w8117: a runner is given the daemon's own checked sccache, never <root>/tools' (which a fenced worker can write)
+      const runnerSccache = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: the CI runners get no compile cache until an update places the daemon's own sccache at ${exe} (worker.ts tools); a runner is never given the one under the worker root's tools (w8117)`);
+      this.runnerCache = new RunnerCacheFiles({
+        platform: process.platform,
+        root: cfg.root,
+        serves: (root) => isFfuRunner(readRegistration(root)),
+        runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
+        // w8066: none where a fenced worker could still reach a runner's server (runnerCacheSafe): the file is then removed
+        env: (root) => (this.runnerCacheSafe() ? withRunnerPort(runnerPairs(compileEnv(), runnerSccache), root, compilePorts, process.platform) : []),
+        log,
+      });
+    }
     this.runnerPlace = new RunnerPlace({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
@@ -2057,6 +2148,17 @@ export class Daemon {
     // w5565: the daemon's and Medium agents' own cache, pruned on its own clock.
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
+    this.diskUsage = new DiskUsage({
+      machine: cfg.id,
+      appDir: appDirOfConfig(cfg),
+      // The install folder, and the sandbox root and the daemon's folder where they lie outside it; never C: on Windows.
+      roots: () => diskRoots({ root: cfg.root, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(cfg) }),
+      walk: realWalk(appDirOfConfig(cfg), log),
+      statfs: volumeStat,
+      // Short of space: the last clean-up pass ended below the soft threshold, or the pool's disk is at warn or worse.
+      low: () => !!this.cleaner?.last?.belowSoft || (this.pool?.diskState().level ?? 'ok') !== 'ok',
+      log,
+    });
     this.cleaner = new CleanupRunner({
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
       settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
@@ -3003,6 +3105,8 @@ export class Daemon {
       log(`github apps: could not write the gh shim: ${(e as Error).message}`);
     }
     this.timers.push(setInterval(loopLabel('timer slotTick', () => void this.slotTick()), 5_000));
+    if (this.runnerCache) this.timers.push(setInterval(loopLabel('timer runnerCache.tick', () => void this.runnerCache?.tick()), 60_000));
+    if (this.compileBreaker) this.timers.push(setInterval(loopLabel('timer compileBreaker.tick', () => void this.compileBreaker?.tick()), BREAKER_EVERY_MS));
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
     this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
@@ -3190,6 +3294,14 @@ export class Daemon {
     // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
     // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).
     this.timers.push(setInterval(loopLabel('timer cleaner.tick', () => void this.cleaner.tick().catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
+    // w8091: the disk breakdown, daily (every 3 h while space is short); its first turn 10 min after the start, off the start's rush.
+    const diskUsageTick = loopLabel('timer diskUsage.tick', () => void this.diskUsage.tick()?.catch((e) => log(`disk usage failed: ${(e as Error).message}`)));
+    this.timers.push(
+      setTimeout(() => {
+        diskUsageTick();
+        this.timers.push(setInterval(diskUsageTick, 5 * 60_000).unref());
+      }, 10 * 60_000).unref(), // never what keeps a process alive
+    );
     // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
     this.timers.push(setInterval(loopLabel('timer ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
@@ -3284,6 +3396,8 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
+    this.quietReleased = this.benchQuiet.release();
     this.slotHomesStop.abort();
     this.rpc?.close();
     this.tray?.stop();
@@ -3293,6 +3407,8 @@ export class Daemon {
     clearTimeout(this.usageTimer);
     clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
+    // w8091: a disk breakdown walk running now ends with its daemon, its scan spawns no next walker, and keeps nothing.
+    this.diskUsage.stop();
     if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
     this.readLog.stop();
     this.loopWatch?.stop();
@@ -4151,6 +4267,20 @@ export class Daemon {
     const rustBin = rust && path.dirname(rust.rustc);
     if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;
     else if (this.cfg.root) env.FF_PINNED_RUST_WHY = this.pinnedRustWhy;
+    // w7864: and where the compile cache is (FF_SCCACHE, FF_COMPILE_CACHE_DIR, _GB, _URL), which `ffu-slot take` reads to add
+    // its RUSTC_WRAPPER lines. Nothing while the sccache is not placed or the cache is off. w8066: and nothing for an agent outside
+    // the fence on a machine that fences its workers: a slot server it started would run, unfenced, whatever compiler a fenced
+    // worker that reached it named (compileCacheReach).
+    const cc = compileCacheReach({ fences: this.fencesWorkers, sandbox: !!spec.sandbox }) ? this.compileEnv().filter(([, v]) => v) : [];
+    for (const [k, v] of cc) env[k] = v;
+    // and CI's CARGO_* variables (compileCache.cargoEnv), which the cache keys on, so a slot's build exports them with the cache on
+    if (cc.some(([k]) => k === 'FF_SCCACHE')) env[COMPILE_CACHE_CARGO_ENV_VAR] = JSON.stringify(this.compileCargoEnv());
+    // and on Windows the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot
+    // read it. w8066: elsewhere a slot server listens on its holder's own UNIX socket (compileCache.ts slotServerAddr), no port.
+    if (this.cfg.root && process.platform === 'win32' && cc.some(([k]) => k === 'FF_SCCACHE')) {
+      const ports = slotPortsText(this.cfg.root, Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => i + 1), this.compilePorts);
+      if (ports) env.FF_SCCACHE_SLOT_PORTS = ports;
+    }
     // w7004: on Mac and Linux, the installer's pinned node's bin (pinnedNodeDecision), so `node` and `npm` are 24.22.1 there too.
     const posixNode = this.pinnedNodeDecision();
     // w7462: and the pinned claude's folder (pinnedClaudeDir), so a plain `claude` in their shells (plugin scripts, `claude
@@ -5430,8 +5560,12 @@ export class Daemon {
                   (sb, holds) => this.liveIn(sb.id) === 0 && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
                 ),
               copy: this.workerCopy(),
+              // w8088: within a time limit, as the copies are (30 min per rd or rm call; on Windows removeTree may run rd twice,
+              // by the plain path then the \\?\\ one, so up to an hour in all): an rd or rm that never answered would hold its lane for
+              // good (LothDesktop's clones' lane held past an hour, the step not yet known); one cut off leaves its folder,
+              // which pruneGone and make see and try again.
               removeTree: async (dir) => {
-                await removeTree(dir);
+                await removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
               // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
@@ -6566,6 +6700,27 @@ export class Daemon {
     void this.probeReadFence();
   }
 
+  /** w8066: whether daemon.json fences this machine's sandbox workers (its setting, whether or not the fence could be set up: an unset-up one holds them). */
+  private get fencesWorkers(): boolean {
+    return fencesWorkers(process.platform, this.cfg);
+  }
+
+  private landlockAbiMemo?: number;
+  /** w8066: the kernel's Landlock ABI (ff-landlock.py --abi), once; 0 when there is none or it cannot be asked. */
+  private landlockAbi(): number {
+    if (this.landlockAbiMemo === undefined) {
+      const r = spawnSync('python3', [FF_LANDLOCK, '--abi'], { encoding: 'utf8', timeout: 10_000 });
+      const n = Number(r.stdout?.trim());
+      this.landlockAbiMemo = r.status === 0 && Number.isInteger(n) ? n : 0;
+    }
+    return this.landlockAbiMemo;
+  }
+
+  /** w8066: whether the CI runners may have their compile cache file (runnerCacheSafe, with this machine's fence and kernel). */
+  private runnerCacheSafe(): boolean {
+    return runnerCacheSafe({ platform: process.platform, cfg: this.cfg, landlockAbi: () => this.landlockAbi() });
+  }
+
   private lockMemo?: { args?: string[]; why?: string; transcripts?: string; transcriptsWait?: boolean };
   /** The workers' write rules (writeLockArgs) with `home` as the home whose Unity prefs folders are granted (w5631: the editor's is `<root>/home`). */
   private lockRules(root: string, home: string, transcriptLock: boolean, dropped?: (folder: string, why: string) => void): string[] {
@@ -7157,6 +7312,13 @@ export class Daemon {
       case 'test_history_ack':
         this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error);
         return;
+      case 'disk_usage_now':
+        try {
+          this.send({ type: 'disk_usage_result', id: msg.id, ok: true, answer: this.diskUsage.ask(!!msg.refresh) });
+        } catch (e) {
+          this.send({ type: 'disk_usage_result', id: msg.id, ok: false, error: (e as Error).message });
+        }
+        return;
       case 'cleanup_now':
         void this.cleaner.run('asked', { dryRun: !!msg.dryRun }).then(
           (summary) => {
@@ -7641,6 +7803,46 @@ async function runnerPowerShell(script: string): Promise<string> {
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs: 60_000 });
   if (r.code !== 0) throw new Error(`powershell exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
   return r.stdout;
+}
+
+/**
+ * w7864: the compile cache's FF_* pairs (compileCacheEnv) from daemon.json's compileCache read now, kept 60 s so the runner
+ * loops do not hash the sccache folder at every look; what daemon.json's compileCache holds that makes no sense is said once.
+ * daemon.json unreadable: the startup config's. Empty (nothing to change) while no root is set or the sccache is not placed.
+ */
+export function compileCacheEnvSource(cfg: DaemonConfig, real: boolean, log: (line: string) => void, now: () => number = Date.now): () => [string, string][] {
+  let at = -Infinity;
+  let last: [string, string][] = [];
+  const said = new Set<string>();
+  return () => {
+    if (!real || !cfg.root) return [];
+    if (now() - at < 60_000) return last;
+    const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+    const raw = file ? file.compileCache : cfg.compileCache;
+    last = compileCacheEnv(cfg.root, raw, process.platform, {
+      why: (w) => {
+        if (said.has(w)) return;
+        said.add(w);
+        log(`compile cache: ${w} (w7864)`);
+      },
+    });
+    at = now();
+    return last;
+  };
+}
+
+/** w7864: daemon.json compileCache.cargoEnv (compileCacheCargoEnv: its default when absent or bad), read live and kept 60 s. */
+export function compileCacheCargoEnvSource(cfg: DaemonConfig, real: boolean, now: () => number = Date.now): () => Record<string, string> {
+  let at = -Infinity;
+  let last: Record<string, string> = compileCacheCargoEnv(undefined).env;
+  return () => {
+    if (!real || !cfg.root) return last;
+    if (now() - at < 60_000) return last;
+    const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+    last = compileCacheCargoEnv(file ? file.compileCache : cfg.compileCache).env;
+    at = now();
+    return last;
+  };
 }
 
 /** w5834, w7013: one variable of a Linux process's environment as it started (null unset); undefined when unreadable. */

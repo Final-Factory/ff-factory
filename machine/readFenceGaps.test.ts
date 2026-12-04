@@ -337,8 +337,11 @@ test('w5957 N7 (Windows): a Low child is refused a No-Read-Up folder and reads a
     assert.deepEqual([reverted.blocks, reverted.reverted], [true, false], lines.join('\n'));
     assert.match(reverted.line, /0\/1 closed paths refused, 3\/3 given-back paths open/);
   } finally {
-    // Labels at Medium do not stop the test (Medium) removing its own folder.
-    fs.rmSync(d, { recursive: true, force: true });
+    // Labels at Medium do not stop the test (Medium) removing its own folder. node-low.exe was just run from it: Windows
+    // (and an antivirus scan of a new .exe) can hold its image a moment after the child exits, so its delete is pending
+    // and the folder's rmdir answers EPERM (CI run 47288847221 at 48d5c8cc, w6898's on 2026-11-29). rmSync's own retry
+    // waits for that handle to close.
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 

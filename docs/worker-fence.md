@@ -32,9 +32,9 @@ LothDesktop):
 
 | | Covers | Does not cover |
 |---|---|---|
-| Windows Low integrity | writes outside the root, registry under HKCU\Software, scheduled tasks, shutdown (measured on BEAST); writes to `daemon`, `secrets`, `ffu-runners`, `tools\node`, `tools` itself (w5717; its other folders stay Low) | reads of anything, including `secrets\`; writes to every other sandbox, instance portals, `claude\` and players inside the root; signalling or injecting into other Low workers' processes; the network; code that runs above the fence (the instances updater task, a Medium editor, the daemon's `git status`) |
-| macOS Seatbelt | file writes outside the root; other conversations' transcripts in the root's Claude home (w5563, docs/transcript-seal.md); with the read fence `on`: reads of `~/.ssh`, browsers, `~/.config/gh` and the Keychain, Keychain services and preference writes (w5553, w5560, "Owner secrets" below); preference writes also with `workerPrefFence` (w5659) | with the read fence off: those reads; preference writes through cfprefsd unless `workerPrefFence`; signals to other processes of the user; other sandboxes inside the root; the network |
-| Linux Landlock | file writes outside the root; with `transcriptLock` on, other conversations' transcripts (w5702, docs/transcript-seal.md) | reads; signals; other sandboxes inside the root; the network; the systemd user bus (`systemd-run --user`, guess) |
+| Windows Low integrity | writes outside the root, registry under HKCU\Software, scheduled tasks, shutdown (measured on BEAST); writes to `daemon`, `secrets`, `ffu-runners`, `tools\node`, `tools` itself (w5717; its other folders stay Low) | reads of anything, including `secrets\`; writes to every other sandbox, instance portals, `claude\` and players inside the root; signalling or injecting into other Low workers' processes; the network; code that runs above the fence (the instances updater task, a Medium editor, the daemon's `git status`); the sccache servers on loopback (sccache 0.20.1's server runs any compiler path a client names, with the server's rights; Low integrity has no port rule, so a fencing machine gives no runner cache file and no Medium agent the cache, w8066, docs/ffu-sandboxes.md "The loopback route, closed"); the local compile cache `cache/sccache`, whose trust level is the machine's user: a pull request job's code runs as the same user, unfenced, and can plant entries a slot's READ_ONLY read then uses (a Low worker cannot write it only with `sharedLock` in effect `on`, not off, warn or an `on` held to warn; `tools\sccache-0.20.1` is Medium under every setting) |
+| macOS Seatbelt | file writes outside the root; signals to processes outside the fence (`SIGNAL_RULES`, w5562); other conversations' transcripts in the root's Claude home (w5563, docs/transcript-seal.md); with the read fence `on`: reads of `~/.ssh`, browsers, `~/.config/gh` and the Keychain, Keychain services and preference writes (w5553, w5560, "Owner secrets" below); preference writes also with `workerPrefFence` (w5659) | with the read fence off: those reads; preference writes through cfprefsd unless `workerPrefFence`; other sandboxes inside the root; the network but for the sccache servers outside the fence (sccache 0.20.1's server runs any compiler path a client names, with the server's rights; w8066 refuses their ports 4226 and 4300-4999 but 4369 on every host, not only loopback, so `example.com:4433` is refused too, and other holders' slot sockets, whose folder `<root>/sccache-sock` workers cannot write, link from or connect into but for their own `<tag>` folder; docs/ffu-sandboxes.md "The loopback route, closed"); the local compile cache `cache/sccache`, whose trust level is the machine's user: a pull request job's code runs as the same user, unfenced, and can plant entries a slot's READ_ONLY read then uses, and so can a fenced worker while `sharedLock` is not in effect `on`; with `sharedLock` off (the default), `warn`, or an `on` held to warn, writes to `tools/sccache-0.20.1` and its stamp, so a fenced worker can replace the program the runners run outside any fence (w8105 is fixing the daemon side, docs/ffu-sandboxes.md "Known limit: the program"). The daemon's player fence (w5564, below) limits writes, not reads or the network |
+| Linux Landlock | file writes outside the root; with `transcriptLock` on, other conversations' transcripts (w5702, docs/transcript-seal.md) | reads; signals on a kernel before Landlock ABI 6 (from 6 a command signals only its own domain, w5562); other sandboxes inside the root; the network; the systemd user bus (`systemd-run --user`, guess); the sccache servers outside the fence (sccache 0.20.1's server runs any compiler path a client names, with the server's rights; w8066 refuses ports 4226 and 4300-4999 but 4369 at Landlock ABI 4+, on every host and by TCP Fast Open too, and abstract sockets made outside an agent's domain at ABI 6+; docs/ffu-sandboxes.md "The loopback route, closed"); the local compile cache `cache/sccache`, whose trust level is the machine's user: a pull request job's code runs as the same user, unfenced, and can plant entries a slot's READ_ONLY read then uses, and so can a fenced worker while `sharedLock` is not in effect `on`; with `sharedLock` off (the default), `warn`, or an `on` held to warn, writes to `tools/sccache-0.20.1` and its stamp, so a fenced worker can replace the program the runners run outside any fence (w8105 is fixing the daemon side, docs/ffu-sandboxes.md "Known limit: the program"). The daemon's player fence (w5564, below) limits writes and signals (Landlock ABI 6 or later), not reads or the network |
 | Any OS | | a worker is not walled off from other workers' sandboxes inside the root (w5451 items 7 and 8) |
 
 **Resource caps** are not a fence, but they bound what one worker can use: memory, processes and temp disk per worker
@@ -180,10 +180,48 @@ worker:
   `FF_LONG_RUN=<id>` names it instead. The record of each run is in `<appDir>/long-runs/<id>.json`, and the daemon log has
   "long runs: started <id> ..." and, when the keeper exits, "long runs: <id> (nightly) of <sandbox> ended: keeper pid <pid>
   exit <code>" (124 for its time limit, 143 for `runs/stop`). No sweep ends a run by `FF_LONG_RUN` yet.
+- **Its exit code outlives a daemon restart** (w8185): the daemon opens `<appDir>/long-runs/<id>.exit` and hands it
+  to the keeper as fd 3 (a Low-integrity keeper writes through the inherited handle), and the keeper writes its code
+  there as it exits, emptying the file first. A daemon that adopted the run logs "exit N, as its exit file says"; an
+  empty or unreadable file says "exit code unknown: its exit file holds no code, so its keeper most likely was ended from outside" (a kill
+  skips the write). The code is the file's word, not proof: a process of the same user at the keeper's integrity can
+  duplicate the keeper's handle and write the file too (review w8198, measured on BEAST). A `.exit` whose keeper
+  ended while no daemon ran is logged at the next start as "ended while no daemon watched it". Both files are then
+  removed (machine/longRuns.ts `readExitCode`, `adoptSurvivors`).
 - **Bounded**: the keeper ends the run's whole tree (taskkill /T /F) after 20 hours and exits 124. `runs/stop {id}` ends a
   live run of the caller's own sandbox sooner: the daemon writes "stop" to that keeper's stdin, which only the daemon
   process that started it holds, so a stop never reaches a process that reused the pid (review w6379 finding 7). A run
   from before the daemon's last start can no longer be stopped this way and ends at its limit.
+- **Outlives the daemon only when listed** (w7724; w7687 warned first): a daemon stop or update (Stop-FFDaemon,
+  server/machineDeployWin.ts) spares a keeper only if a live `<appDir>/long-runs/lr-*.json` record names its pid. The
+  record's `startedAt` must fall within 10 minutes after the keeper started, and the record must be under 21 hours old.
+  - **Unlisted keepers:** an unlisted keeper and its night end with the daemon, and the stop prints
+    "long runs (enforce, w7724): keeper pid(s) ... ended".
+  - **Exceptions:** a keeper under 2 minutes old is always spared, since its record is written just after it starts. A
+    long-runs folder that cannot be listed falls back to warn, and so does a stop whose daemon folders have no long-runs
+    folder at all (review w7769).
+  - **Only this install's keepers** (review w7775): the keeper names the long-runs folder it was started for, in a
+    second comment right after the mark (`/*ff-runs:<folder>*/`, machine/longRuns.ts keeperScript). A stop enforces only
+    on a keeper that names the long-runs folder of one of its own daemon folders. A keeper of a second FF Factory
+    install on the same PC (docs/worker-install.md, "A second instance's daemon"), or one started before w7724 that
+    names no folder, is spared under either rule. The stop prints "long runs (w7724): keeper pid(s) ... spared: ... they
+    name no long-runs folder of this daemon".
+  - **A moved daemon folder** (a deploy with previousAppDir): the install moves the `lr-*.json` records from the old
+    folder into the new one once the old daemon is stopped (Move-FFKeeperRuns). The install's own stop has the old
+    folder among its daemon folders, so it treats the old folder's keepers as its own. Later stops, which read the new
+    folder only, find the night's record there and spare the old folder's other keepers as not their own. A migrate
+    stops the old daemon with -Agents, so it has no live night to carry.
+  - **The way back to warn:** edit the machine's daemon.json by hand and add `"FF_KEEPER_RULE": "warn"` to its `env`
+    object, or set `FF_KEEPER_RULE=warn` in the environment of the process that runs the stop. No machine_update setting
+    carries it. A worker-root update (worker.ts install or update) keeps daemon.json's env; a portal Windows machine
+    deploy rewrites daemon.json without it, so set warn again after one (review w7792). An update's stop reads the daemon.json already on the machine,
+    before the update writes its own, so the switch applies from the next stop after the edit. Every keeper is then
+    spared, and the unlisted ones are named, as #1847 did.
+  - **With -Agents** (a stop, an uninstall or a migrate), this install's keepers end, whatever the rule, and the
+    same "spared" line names the rest: another install's keeper, or one that names no folder, runs on (w8185). Before
+    w8185 -Agents ended every keeper on the computer, so machineDeployWin.test.ts's w605 test, which runs the real
+    Stop-FFDaemon -Agents, ended LothDesktop's nightly keeper (lr-20261204T080455-116ef1) mid-run on 2026-12-04 at
+    08:44Z when a worker ran that test file there. The test now starts two stranger keepers and fails if either ends.
 - **Only one route**, a sandbox worker's only, at most 2 live per sandbox: `nightly` runs the game repo's
   `scripts/nightly/nightly_run.sh` in the caller's own sandbox, as a plain file there (no link out; junctions included, through
   `fs.realpathSync.native`, since the JS realpath leaves a Windows junction unresolved, review w6379 finding 6). It is allowed only for
@@ -1231,8 +1269,38 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
 - before a Bash command with `rm -r`, `rm -rf` or `rm --recursive` runs, it reads the folders it names (`$TMPDIR`, `$TMP`,
   `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
   substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
-  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Not read (the command
-  runs): a `bash -c` nested inside another one's double quotes (`\"`), and a `cd` in a subshell carries on past its `)`;
+  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Since w8083 (reviews
+  w8093, w8109, w8116 and w8119) **two readings run, and a folder either names is walked**. Main's flat reading
+  (`flatRmTargets`, unchanged from before w8083) cuts the command at `;`, `&&`, `||`, `&`, `|` and newlines and carries
+  the folder of a `cd` through every bracket and pipe. The structured reading (`structuredRmTargets`, from
+  `shellTokens`) follows the shell's structure: a `cd` inside `( … )` ends at its `)` (a `)` after a quoted word too:
+  `(cd x && git commit -m "m"); rm -rf y`); a `cd` in `{ …; }` carries on; a `cd` in a pipeline stage reaches neither
+  the next stage nor the next command (bash runs each stage in a subshell), and that holds at each level, so `ls | (cd
+  a; rm -rf b)` is judged as `a/b`. A function's body (`f() { … }`, `f() ( … )`, `function f { … }`) runs nothing where
+  it is defined, so its `cd` is dropped at its end; a later call of a function whose body ran `cd` forgets the folder.
+  Outside double quotes, `$( … )`, `$(( … ))`, backquotes, `$'…'`, `<( … )`, `>( … )` and an array `name=( … )` are one
+  word whole (inside double quotes only `$( … )` and backquotes are: `"tests fail =("` is text), and a `(` inside a
+  word (an extglob `@(a|b)`) is text to its `)`: their `;`, `|`, `(` and `)` are not this shell's, and a `cd` inside
+  them changes no folder here. A redirection (`2>/dev/null`, `> log`) is no path to rm, and an `eval` whose string runs
+  `cd` forgets the folder after it. The structured reading gives up, leaving main's alone, where the structure cannot be
+  read: the word `case` anywhere (its patterns end in a bare `)`, after `then`, `do` or `else` too); a bracket, quote,
+  backquote, `$'…'` or substitution the line never closes (`${x:-(}`); a bracket that closes nothing or the other
+  kind. Main's folders are walked first, in main's order, and the structured reading's after them (review w8124: the
+  budget is shared by the whole command), and both readings run before the budget's clock starts, in time linear in
+  the line (review w8132: reading a 140 KB line spent main's 200 ms; review w8146: the `eval` branch's `cd` check took
+  37 s on 200,000 newlines), and a throw in the structured reading leaves
+  main's alone (review w8141: 80,000 targets in an `eval` threw a RangeError that lost main's), so the guard reaches every folder main reached
+  within that budget (a fuzz test checks the set, junction tests the order and a long line); the structured reading adds the
+  folders bash really deletes in where main guessed wrong, and main's false refusals stay (`(cd x && git log | head);
+  rm -rf y` still walks `x/y`, which bash does not delete, besides `./y`). Not read by either (the command runs,
+  nothing is refused; w8074's, w8080's, w8093's, w8109's, w8116's and w8119's reviews): `eval` nested more than 3
+  deep; an `rm` inside `$( … )`, backquotes, `<( … )`, `>( … )` or `name=( … )`; an `rm` after `xargs`; a `bash -c`
+  nested inside another one's double quotes (`\"`: the word splitter closes the quote there). Read wrongly by both: a
+  here-document's body is read as commands, so an `rm -rf` line in it may be refused though it only goes to a file;
+  and a `cd` in a `case` branch (`case q in q) cd c ;; esac; rm -rf d`) is not seen, as on main;
+- the `rd` and Remove-Item advice drops a trailing separator (`rm -rf a/`: a quoted `"…\a\"` would read as `\"` in bash;
+  review w8124); a drive's root as the target (`rm -rf V:/`) gets no `rd` command (its quoted `"V:\"` would read as an escaped quote in
+  bash): the refusal says to delete only the folders on it you made;
 - it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000
   entries or 200 ms), reading each folder entry by entry so a huge flat folder stops at the budget too;
 - a link found: **refused**, naming `` cmd //c rd //s //q "<winpath>" `` and Remove-Item (config `junctionRmFence` "on",
@@ -1501,8 +1569,9 @@ session id under `/Users/<name>/ffw/tmp` it is about 90 (`server/w5616SessionTem
 **Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
 each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
 `kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py
---scope-abstract-unix` adds `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`. This change does not pass the option yet. Measured on
-biscuit:
+--scope-abstract-unix` adds `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`. Every fenced Claude agent runs with it (w8066,
+`writeLock.ts` `AGENT_SCOPE_ARGS`), so its slot's sccache server, on an abstract socket, is its own; its `DISPLAY` is
+rewritten to the path form (`pathDisplay`). Measured on biscuit:
 
 - Without it, an abstract socket made outside the domain is reachable, and so is `@/tmp/.X11-unix/X0` (the X server).
 - With it, both are refused (errno 1).

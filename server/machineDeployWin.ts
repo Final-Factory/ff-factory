@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
-import { KEEPER_MARK, MAX_RUN_S } from '../machine/longRuns.ts';
+import { KEEPER_MARK, KEEPER_RUNS_TAG, MAX_RUN_S } from '../machine/longRuns.ts';
 import { DAEMON_ALIVE, DAEMON_ALIVE_FRESH_S, SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
 
 /**
@@ -192,8 +192,9 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
 export const KEEPER_RX = String.raw`^("[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"|[^" ]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe) -e "/\*${KEEPER_MARK}\*/`;
 
 export const KILL_SET = `
-function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null) {
+function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null, [string]$KeeperRule = 'warn', $KeeperDirs = $null) {
   $script:FFKeeperUnlisted = @()
+  $script:FFKeeperForeign = @()
   $born = @{}
   foreach ($p in $all) { $born[[int]$p.ProcessId] = $p.CreationDate }
   $queue = New-Object System.Collections.Generic.Queue[int]
@@ -203,15 +204,34 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
     foreach ($m in $marks) { if ($c.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $queue.Enqueue([int]$p.ProcessId) } }
     if (-not $Agents) { foreach ($h in $hosts) { if ($c.IndexOf($h, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $keep.Add([int]$p.ProcessId) } } }
     if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) {
-      if ($Agents) { $queue.Enqueue([int]$p.ProcessId) } else {
-        $null = $keep.Add([int]$p.ProcessId)
-        # w7687 (review w7430 minor 1), warn only: a keeper no live long-runs record names (its pid, started at most 10 min
-        # before the record's startedAt and never after it) is still spared, and named in $script:FFKeeperUnlisted.
+      # Only this install's keeper is ours: its command line names one of $KeeperDirs (machine/longRuns.ts keeperScript,
+      # /*${KEEPER_RUNS_TAG}<folder>*/ after the mark; review w7775 finding 1).
+      $own = $false
+      if ($c -cmatch '-e "/\\*${KEEPER_MARK}\\*//\\*${KEEPER_RUNS_TAG}([^*"]*)\\*/') {
+        try { $tag = [IO.Path]::GetFullPath($Matches[1]).TrimEnd('\\', '/'); $own = @(@($KeeperDirs) | Where-Object { [string]$_ -ieq $tag }).Count -gt 0 } catch { }
+      }
+      # w8185: -Agents (a stop, an uninstall, a migrate) ends this install's keepers only. It ended every keeper on the
+      # computer: machineDeployWin.test.ts's w605 test runs the real Stop-FFDaemon -Agents on the computer it runs on, and on
+      # LothDesktop on 2026-12-04 at 08:44Z a worker's run of it ended the nightly's keeper (lr-20261204T080455-116ef1) and
+      # its nightly_run.sh mid-run. Another install's keeper, or one that names no folder (started before w7724), is spared.
+      if ($Agents) { if ($own) { $queue.Enqueue([int]$p.ProcessId) } else { $null = $keep.Add([int]$p.ProcessId); $script:FFKeeperForeign += [int]$p.ProcessId } } else {
+        # w7687 (review w7430 minor 1): a keeper no live long-runs record names (its pid, started at most 10 min before the
+        # record's startedAt and never after it) is named in $script:FFKeeperUnlisted. With -KeeperRule enforce (w7724) it
+        # ends with the daemon, its night with it; with warn it is spared. A keeper under 2 min old is always spared: its
+        # record is written just after it starts. No records asked ($null: migrate.ts, an older call) spares every keeper.
+        # Only this install's keeper can be unlisted (review w7775 finding 1): its command line names one of $KeeperDirs
+        # (machine/longRuns.ts keeperScript, /*${KEEPER_RUNS_TAG}<folder>*/ after the mark). A keeper that names another
+        # install's folder, or none (started before w7724), is spared under either rule and named in $script:FFKeeperForeign.
+        $unlisted = $false
         if ($null -ne $KeeperRuns) {
           $at = if ($p.CreationDate) { ([DateTime]$p.CreationDate).ToUniversalTime() } else { $null }
+          $young = $at -and $at -ge [DateTime]::UtcNow.AddMinutes(-2)
           $listed = @($KeeperRuns | Where-Object { [int]$_.pid -eq [int]$p.ProcessId -and $at -and $at -le $_.at.AddSeconds(5) -and $at -ge $_.at.AddMinutes(-10) }).Count
-          if (-not $listed) { $script:FFKeeperUnlisted += [int]$p.ProcessId }
+          if (-not $listed -and -not $young) {
+            if ($own) { $unlisted = $true; $script:FFKeeperUnlisted += [int]$p.ProcessId } else { $script:FFKeeperForeign += [int]$p.ProcessId }
+          }
         }
+        if ($unlisted -and $KeeperRule -eq 'enforce') { $queue.Enqueue([int]$p.ProcessId) } else { $null = $keep.Add([int]$p.ProcessId) }
       }
     }
   }
@@ -228,11 +248,22 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
   ,$kill
 }
 # w7687: the long runs the daemon's records name (machine/longRuns.ts, <appDir>\\long-runs\\lr-*.json): pid and start (UTC),
-# within the 20 h limit and its hour of slack. An unreadable record names nothing.
+# within the 20 h limit and its hour of slack. An unreadable record names nothing. A long-runs folder that is there but
+# cannot be listed sets $script:FFKeeperRunsUnread (w7724): the stop then only warns, since no keeper can be told listed.
+# No long-runs folder in any of $FFDirs sets $script:FFKeeperRunsNone (w7724, review w7769): a daemon folder moved during
+# a night (its records left behind) warns too, rather than ending the night for want of a record.
 function Get-FFKeeperRuns {
+  $script:FFKeeperRunsUnread = $false
+  $script:FFKeeperRunsNone = $true
   $now = (Get-Date).ToUniversalTime()
   foreach ($d in @($FFDirs)) {
-    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $d 'long-runs') -Filter 'lr-*.json' -File -ErrorAction SilentlyContinue)) {
+    $lr = Join-Path $d 'long-runs'
+    $files = @()
+    if (Test-Path -LiteralPath $lr) {
+      $script:FFKeeperRunsNone = $false
+      try { $files = @(Get-ChildItem -LiteralPath $lr -Filter 'lr-*.json' -File -ErrorAction Stop) } catch { $script:FFKeeperRunsUnread = $true }
+    }
+    foreach ($f in $files) {
       try {
         $r = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
         $at = [DateTime]::Parse([string]$r.startedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
@@ -240,6 +271,25 @@ function Get-FFKeeperRuns {
       } catch { }
     }
   }
+}
+# The long-runs folders that are this daemon's (review w7775 finding 1): a keeper naming one of them is this install's.
+function Get-FFKeeperDirs {
+  foreach ($d in @($FFDirs)) { try { [IO.Path]::GetFullPath((Join-Path $d 'long-runs')).TrimEnd('\\', '/') } catch { } }
+}
+# w7724: enforce ends an unlisted keeper with the daemon. The way back is warn: FF_KEEPER_RULE=warn in this process's
+# environment, or in the "env" of daemon.json in a daemon folder, edited by hand (no machine_update setting carries it;
+# a worker-root update keeps daemon.json's env, but a portal Windows machine deploy rewrites daemon.json without it, so
+# set warn again after one (review w7792)). An update's stop reads the daemon.json already there, before the update writes
+# its own. Anything else, or none, is enforce.
+function Get-FFKeeperRule {
+  if ([string]$env:FF_KEEPER_RULE -eq 'warn') { return 'warn' }
+  foreach ($d in @($FFDirs)) {
+    try {
+      $j = Get-Content -LiteralPath (Join-Path $d 'daemon.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+      if ([string]$j.env.FF_KEEPER_RULE -eq 'warn') { return 'warn' }
+    } catch { }
+  }
+  'enforce'
 }`;
 
 /**
@@ -255,7 +305,10 @@ function Get-FFKeeperRuns {
  * one or after an unload (Worker update CI run 46196699062, 2026-11-28: three supervisors outlived an unload over the link and
  * two of them started daemons 40 s later).
  */
-const stopFns = (task: string) => `
+/** w8143: how long Stop-FFDaemon waits for machine/quietRelease.ts (its orphan retries take up to 45 s, a resume call 120 s). */
+export const QUIET_RELEASE_WAIT_MS = 180_000;
+
+export const stopFns = (task: string) => `
 ${KILL_SET}
 function Request-FFSupervisorStop([string]$Why) {
   $id = [guid]::NewGuid().ToString('N')
@@ -290,6 +343,51 @@ function Wait-FFSupervisorStop([DateTime]$Since) {
     }
   }
 }
+# w8143 finding 1: Stop-Process -Force gives the daemon no chance to resume what a bench turn paused (benchQuiet.ts release),
+# and after a stop or an uninstall no daemon follows. Once it is gone, machine/quietRelease.ts resumes what its quiet.json
+# and quiet.orphans list, with the node and flags its supervisor runs it with; bounded, and what it cannot resume stays listed.
+function Invoke-FFQuietRelease {
+  $done = @{}
+  foreach ($d in $FFDirs) {
+    $cli = Join-Path $d 'app\\machine\\quietRelease.ts'
+    $sup = Join-Path $d 'run-daemon.ps1'
+    if (-not (Test-Path -LiteralPath $cli) -or -not (Test-Path -LiteralPath $sup)) { continue }
+    # w8182 finding A: quiet.json is <root>\\daemon\\bench.queue (benchQuiet.ts quietFile), root from daemon.json: the daemon's
+    # own folder (app_dir) may be anywhere, %USERPROFILE%\\.ff-factory by default. A daemon without a root pauses nothing.
+    # w8190 finding D: a daemon.json another program holds is read again for up to 30 s, and one never read is said, with the
+    # root a worker install gives it (<root>\\daemon) tried; only a daemon.json with no root (nothing paused) is skipped quietly
+    $root = ''; $dj = Join-Path $d 'daemon.json'; $err = ''
+    for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $dj); $i++) {
+      try { $root = [string]((Get-Content -LiteralPath $dj -Raw -ErrorAction Stop | ConvertFrom-Json).root); $err = ''; break } catch { $err = $_.Exception.Message; Start-Sleep -Seconds 1 }
+    }
+    if ($err) {
+      Write-Host "bench quiet (w8190): $dj could not be read ($err), so its root is not known"
+      if ((Split-Path -Leaf $d) -eq 'daemon') { $root = Split-Path -Parent $d; Write-Host "bench quiet (w8190): trying $root, the root of a worker install whose daemon folder this is" }
+      else { Write-Host "bench quiet (w8190): what a bench turn paused under that root was not resumed; the next daemon resumes it, or run: node $d\\app\\machine\\quietRelease.ts <root> --daemon-stopped" }
+    }
+    if (-not $root) { continue }
+    $root = [IO.Path]::GetFullPath($root)
+    if ($done.ContainsKey($root.TrimEnd('\\').ToLowerInvariant())) { continue }
+    $done[$root.TrimEnd('\\').ToLowerInvariant()] = $true
+    $bq = Join-Path $root 'daemon\\bench.queue'
+    $orphans = @(Get-ChildItem -LiteralPath (Join-Path $bq 'quiet.orphans') -Filter '*.json' -ErrorAction SilentlyContinue)
+    if (-not (Test-Path -LiteralPath (Join-Path $bq 'quiet.json')) -and -not $orphans.Count) { continue }
+    $txt = [string](Get-Content -LiteralPath $sup -Raw -ErrorAction SilentlyContinue)
+    $n = [regex]::Match($txt, '(?m)^\\$node = ''(.*)''\\s*$')
+    $a = [regex]::Match($txt, '(?m)^\\$argv = ''([^'']*)'' \\+')
+    if (-not $n.Success) { Write-Host "bench quiet (w8143): no node named in $sup, so what a turn paused was not resumed; the next daemon resumes it"; continue }
+    $node = $n.Groups[1].Value.Replace("''", "'")
+    $flags = $(if ($a.Success) { $a.Groups[1].Value } else { '' })
+    $logs = Join-Path $d 'logs'
+    try {
+      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + ($root -replace '(\\\\+)$', '$1$1') + '" --daemon-stopped') -WorkingDirectory (Join-Path $d 'app') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
+      # the handle read now, or ExitCode is empty once it ended (Start-Process -PassThru; measured on BEAST)
+      $null = $p.Handle
+      if (-not $p.WaitForExit(${QUIET_RELEASE_WAIT_MS})) { try { $p.Kill() } catch { }; Write-Host "bench quiet (w8143): the resume of what a turn paused took over ${QUIET_RELEASE_WAIT_MS / 1000} s and was ended; see logs\\quiet-release.log" }
+      elseif ($p.ExitCode -ne 0) { Write-Host "bench quiet (w8143): some processes a turn paused could not be resumed (exit $($p.ExitCode)); they stay listed for the next daemon; see logs\\quiet-release.log" }
+    } catch { Write-Host "bench quiet (w8143): could not run the resume of what a turn paused: $($_.Exception.Message)" }
+  }
+}
 function Stop-FFDaemon([switch]$Agents) {
   $task = Get-ScheduledTask -TaskName '${task}' -ErrorAction SilentlyContinue
   if ($task) { $null = $task | Disable-ScheduledTask -ErrorAction SilentlyContinue; $task | Stop-ScheduledTask -ErrorAction SilentlyContinue }
@@ -298,8 +396,16 @@ function Stop-FFDaemon([switch]$Agents) {
   if ($Agents) { $marks += $hosts }
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
   $keeperRuns = @(Get-FFKeeperRuns)
-  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' $keeperRuns # w6367: a long run's keeper outlives the daemon's restart, like an agent host
-  if ($script:FFKeeperUnlisted.Count) { Write-Host "long runs (warn, w7687): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') spared, though no live long-runs record names them; the stronger rule (not on yet) would end them with the daemon" }
+  $keeperRule = Get-FFKeeperRule
+  $keeperWhy = ''
+  if ($script:FFKeeperRunsUnread) { $keeperRule = 'warn'; Write-Host "long runs (w7724): the long-runs folder could not be listed, so no keeper is ended for want of a record" }
+  elseif ($script:FFKeeperRunsNone -and $keeperRule -eq 'enforce') { $keeperRule = 'warn'; $keeperWhy = ' (no long-runs folder in the daemon folders, so enforce falls back to warn)' }
+  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' $keeperRuns $keeperRule @(Get-FFKeeperDirs) # w6367: a long run's keeper outlives the daemon's restart, like an agent host
+  if ($script:FFKeeperUnlisted.Count) {
+    if ($keeperRule -eq 'enforce') { Write-Host "long runs (enforce, w7724): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') ended with the daemon: no live long-runs record names them (FF_KEEPER_RULE=warn spares them)" }
+    else { Write-Host "long runs (warn, w7687): keeper pid(s) $($script:FFKeeperUnlisted -join ', ') spared, though no live long-runs record names them$keeperWhy; enforce (w7724) would end them with the daemon" }
+  }
+  if ($script:FFKeeperForeign.Count) { Write-Host "long runs (w7724): keeper pid(s) $($script:FFKeeperForeign -join ', ') spared: no live record of this daemon names them, and they name no long-runs folder of this daemon (another install's, or started before w7724)" }
   # w7382: each process in the set is followed as the one the list saw (its id AND its start), never by id alone: an agent ends
   # with its host (node puts a plain child in a job that ends it when its parent goes), so its id is free before the kill
   # reaches it, and Windows reuses ids (w906). By id alone a newcomer that drew one would be killed, or waited on and named.
@@ -316,6 +422,7 @@ function Stop-FFDaemon([switch]$Agents) {
   # Asked only after every step that can hang in WMI (w6784) has returned: a hang before it leaves the old daemon up (w6866).
   $stopAt = Request-FFSupervisorStop 'a stop, update or unload of the daemon (Stop-FFDaemon)'
   Wait-FFSupervisorStop $stopAt
+  Invoke-FFQuietRelease
   if ($task) { $null = $task | Enable-ScheduledTask -ErrorAction SilentlyContinue }
   # A survivor would answer beside the daemon started next (w1918: three daemons on LothLaptop): fail, naming it, instead.
   # w6784: except one that took its TerminateProcess and is still there 15 s later: it is stuck mid-exit in the kernel and runs
@@ -1319,12 +1426,38 @@ const b64 = (s: string, enc: 'utf8' | 'utf8bom') => (enc === 'utf8bom' ? Buffer.
  * PowerShell reads a non-ASCII path right), register the task and run it.
  * Prints `started=True` or `started=False` (nobody is logged on: it starts at the next logon).
  */
+/**
+ * w7724 (review w7769): a deploy that moves the daemon's folder (previousAppDir) carries the long runs' records
+ * (<dir>/long-runs/lr-*.json) from the other daemon folders into the new one, once the old daemon is stopped, so the next
+ * stop, which reads the new folder only, still finds the night it must spare, and the new daemon adopts it (adoptSurvivors).
+ * A record of the same name already there is kept. A record that cannot be moved is said and left (that stop then warns or
+ * ends the keeper, as for any unlisted one).
+ */
+export const MOVE_KEEPER_RUNS = `function Move-FFKeeperRuns([string]$To, $From) {
+  $dest = Join-Path $To 'long-runs'
+  foreach ($d in @($From)) {
+    $src = Join-Path $d 'long-runs'
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $src -Filter 'lr-*.json' -File -ErrorAction SilentlyContinue)) {
+      $t = Join-Path $dest $f.Name
+      if (Test-Path -LiteralPath $t) { continue }
+      try {
+        $null = New-Item -ItemType Directory -Path $dest -Force -ErrorAction Stop
+        Move-Item -LiteralPath $f.FullName -Destination $t -ErrorAction Stop
+        Write-Host "long runs (w7724): carried $($f.Name) from $src to $dest"
+      } catch { Write-Host "long runs (w7724): could not carry $($f.Name) from $($src): $($_.Exception.Message)" }
+    }
+  }
+}`;
+
 export function installScript(o: { sid: string; home: string; config: string; node: string; flag: boolean; appDir?: string; previousAppDir?: string; service?: WinService }): string {
   const TASK = taskName(o.service);
   return `${head({ appDir: o.appDir, previous: o.previousAppDir, service: o.service })}
 $app = Join-Path $F 'app'; $old = Join-Path $F 'app.old'; $new = Join-Path $F 'app.new'
 if (-not (Test-Path -LiteralPath $new)) { throw 'the new code is missing (app.new)' }
 $null = Stop-FFDaemon
+${MOVE_KEEPER_RUNS}
+Move-FFKeeperRuns $F $FFDirs
 function Move-Retry($from, $to) {
   for ($i = 0; ; $i++) {
     try { Move-Item -LiteralPath $from -Destination $to -Force; return } catch { if ($i -ge 10) { throw "could not move $from to $($to): $($_.Exception.Message) (a process still has a file open there)" }; Start-Sleep 1 }

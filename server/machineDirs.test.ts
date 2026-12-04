@@ -164,3 +164,35 @@ test('machine dirs (Unity, Mac): the Hub-chosen install folder and Hub-listed .a
   assert.equal(editorBinary(REPO, hit('/Volumes/Other/U19/Unity.app/Contents/MacOS/Unity'), read, '/Users/b', 'darwin', {}), '/Volumes/Other/U19/Unity.app/Contents/MacOS/Unity');
   assert.equal(editorBinary(REPO, hit('/Applications/Unity/Hub/Editor/6000.3.19f1/Unity.app/Contents/MacOS/Unity'), read, '/Users/b', 'darwin', {}), '/Applications/Unity/Hub/Editor/6000.3.19f1/Unity.app/Contents/MacOS/Unity', 'the defaults still count');
 });
+
+test('w8143 finding 1: Stop-FFDaemon resumes what a bench turn paused once the daemon and its supervisor are gone, with the supervisor node', () => {
+  const s = win.stopScript(false, 'F:\\ffw\\daemon');
+  const stop = s.slice(s.indexOf('function Stop-FFDaemon'));
+  const waited = stop.indexOf('Wait-FFSupervisorStop $stopAt');
+  const released = stop.indexOf('Invoke-FFQuietRelease');
+  assert.ok(waited > 0 && released > waited, 'after the daemon and its supervisor ended: no daemon of ours runs beside it');
+  assert.ok(released < stop.indexOf('Enable-ScheduledTask'), 'and before the task can start a daemon again');
+  assert.ok(s.includes('app\\machine\\quietRelease.ts'), 'the release script in the daemon folder app');
+  assert.ok(s.includes(`WaitForExit(${win.QUIET_RELEASE_WAIT_MS})`));
+  // the node and flags it reads are the lines the supervisor script writes (PowerShell's regexes, as JavaScript)
+  const ps = /\[regex\]::Match\(\$txt, '((?:[^']|'')*)'\)/g;
+  const [node, argv] = [...s.matchAll(ps)].map((m) => new RegExp(m[1].replaceAll("''", "'").replace('(?m)', ''), 'm'));
+  const exe = "F:\\ffw\\daemon\\node-v24.22.1\\no'de.exe";
+  const sup = win.supervisorScript(exe, true);
+  assert.equal(node.exec(sup)?.[1].replaceAll("''", "'"), exe);
+  assert.equal(argv.exec(sup)?.[1], '--experimental-strip-types --disable-warning=ExperimentalWarning');
+  // w8182 finding A: quiet.json is under the root daemon.json names, wherever the daemon's own folder is
+  const fn = s.slice(s.indexOf('function Invoke-FFQuietRelease'), s.indexOf('function Stop-FFDaemon'));
+  assert.ok(fn.includes("$dj = Join-Path $d 'daemon.json'") && fn.includes(').root)'));
+  // w8190 finding D: the folder name gives a root only when daemon.json could not be read, and that is said
+  const unread = fn.indexOf('if ($err) {');
+  assert.ok(unread > 0 && fn.indexOf('Split-Path') > unread, 'no guess of the root from the folder name while daemon.json reads');
+  assert.ok(fn.includes('could not be read ($err)') && fn.includes('Start-Sleep -Seconds 1'), 'read again, then said');
+  assert.ok(fn.includes("Join-Path $root 'daemon\\bench.queue'"));
+  assert.ok(fn.includes('--daemon-stopped'), 'w8182 finding B: every daemon has ended, so its lock is taken over');
+  // the nit: a drive root's trailing backslash would escape the closing quote ("V:\" reaching node as V:")
+  const dbl = /\(\$root -replace '([^']+)', '([^']+)'\)/.exec(fn);
+  assert.ok(dbl);
+  assert.equal('V:\\'.replace(new RegExp(dbl[1]), dbl[2]), 'V:\\\\');
+  assert.equal('D:\\ffw'.replace(new RegExp(dbl[1]), dbl[2]), 'D:\\ffw');
+});

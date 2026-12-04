@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { DROPPED_ENV, KEEPER_MARK, KEEPER_SCRIPT, adoptSurvivors, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
+import { DROPPED_ENV, KEEPER_MARK, KEEPER_RUNS_TAG, KEEPER_SCRIPT, adoptSurvivors, exitFileOf, keeperArgs, readExitCode, keeperScript, startKeeperReal, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
 import { RpcRefused } from './daemonRpc.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -170,6 +170,33 @@ test('planOf: only sanctioned names, a sandbox worker, nightly only for a nightl
   assert.equal(p.limitS, MAX_RUN_S);
   // The keeper starts with the daemon's basics only: nothing the worker chose (NODE_OPTIONS), nothing of the daemon's own.
   assert.deepEqual(p.keeperEnv, { SystemRoot: 'C:/Windows', PATH: 'C:/Windows' });
+  // The keeper names this daemon's long-runs folder, so a stop knows it as this install's (w7724, review w7784): without it
+  // enforce would end none of this install's unlisted keepers.
+  assert.equal(p.runsDir, w.d.dir);
+  const args = keeperArgs(p);
+  assert.equal(args[0], '-e');
+  assert.ok(args[1].startsWith(`/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}${w.d.dir}*/`), args[1].slice(0, 200));
+  // w8185: and writes its exit code to fd 3, the exit file beside its record
+  assert.deepEqual(args.slice(2), [p.exe, p.cwd, JSON.stringify(p.argv), String(MAX_RUN_S), '3']);
+});
+
+test('the daemon\'s real keeper start passes keeperArgs, so the keeper it starts names its long-runs folder (w7724, review w7784)', async () => {
+  const runsDir = path.join(os.tmpdir(), 'ff daemon', 'long-runs');
+  const plan: LongRunPlan = { name: 'nightly', exe: 'bash.exe', argv: ['night.sh'], cwd: os.tmpdir(), env: {}, keeperEnv: Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined)), limitS: MAX_RUN_S, runsDir };
+  let seen: { cmd: string; args: readonly string[] } | undefined;
+  // Record what startKeeperReal spawns, then start a stand-in that idles instead of the keeper itself.
+  const fake = ((cmd: string, args: readonly string[], opts: Parameters<typeof spawn>[2]) => {
+    seen = { cmd, args };
+    return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], opts);
+  }) as unknown as typeof spawn;
+  const k = await startKeeperReal('node-here', plan, fake);
+  try {
+    assert.equal(seen?.cmd, 'node-here');
+    assert.deepEqual(seen?.args, keeperArgs(plan));
+    assert.ok(seen!.args[1].startsWith(`/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}${runsDir}*/`), seen!.args[1].slice(0, 200));
+  } finally {
+    process.kill(k.pid);
+  }
 });
 
 test('planOf nightly: the script must be a file of the sandbox itself (no link out)', async (t) => {
@@ -377,10 +404,16 @@ test('the keeper\'s command line carries KEEPER_MARK, which Stop-FFDaemon spares
   assert.ok(KEEPER_SCRIPT.startsWith(`/*${KEEPER_MARK}*/`));
 });
 
+test('the keeper names its long-runs folder right after the mark, so a stop enforces only on its own install\'s keepers (w7724, review w7775)', () => {
+  const lr = 'D:\\work\\ffw daemon\\long-runs';
+  assert.equal(keeperScript(lr), `/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}${lr}*/${KEEPER_SCRIPT.slice(`/*${KEEPER_MARK}*/`.length)}`);
+  for (const bad of [undefined, '', 'D:\\a*/x', 'D:\\a"b', 'D:\\a\nb']) assert.equal(keeperScript(bad), KEEPER_SCRIPT, `no folder named for ${JSON.stringify(bad)}`);
+});
+
 /** The real keeper: `input` is written to its stdin, then stdin closes. */
 function keeper(args: string[], input?: string, limitS = 60, cwd = os.tmpdir()): Promise<number | null> {
   return new Promise((resolve) => {
-    const c = spawn(process.execPath, ['-e', KEEPER_SCRIPT, process.execPath, cwd, JSON.stringify(args), String(limitS)], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const c = spawn(process.execPath, ['-e', keeperScript(path.join(os.tmpdir(), 'ff daemon', 'long-runs')), process.execPath, cwd, JSON.stringify(args), String(limitS)], { stdio: ['pipe', 'ignore', 'ignore'] });
     c.on('exit', (code) => resolve(code));
     if (input !== undefined) c.stdin.end(input);
   });
@@ -478,4 +511,111 @@ test('machine_update long_runs: its text says on needs a person\'s go and warn a
   assert.match(line, /Send on only with a person's go \(lothsahn's lockout rule; docs\/worker-fence\.md 'Long runs'\); warn and off need none\./);
   const doc = fs.readFileSync(new URL('../docs/worker-fence.md', import.meta.url), 'utf8');
   assert.match(doc, /`on` starts the run\. Send it only with a person's go \(lothsahn's lockout rule\)\./);
+});
+
+/** The real keeper with an exit file on fd 3 (w8185), as startKeeperReal hands it one. */
+function keeperWithExitFile(file: string, args: string[], input: string, limitS = 60, plant = ''): Promise<number | null> {
+  return new Promise((resolve) => {
+    const fd = fs.openSync(file, 'w');
+    // review w8198: a process holding a duplicate of the handle may have written into it first
+    if (plant) fs.writeSync(fd, plant, 0);
+    const c = spawn(process.execPath, ['-e', KEEPER_SCRIPT, process.execPath, os.tmpdir(), JSON.stringify(args), String(limitS), '3'], { stdio: ['pipe', 'ignore', 'ignore', fd] });
+    fs.closeSync(fd);
+    c.on('exit', (code) => resolve(code));
+    c.stdin!.end(input);
+  });
+}
+
+test('the keeper writes the code it exits with to its exit file, its limit and stop included, and nothing before go (w8185)', async (t) => {
+  const dir = tmpDir('keeper-exit-', t);
+  const f = (n: string) => path.join(dir, `${n}.exit`);
+  assert.equal(await keeperWithExitFile(f('run'), ['-e', 'process.exit(7)'], go()), 7);
+  assert.equal(readExitCode(f('run')), 7);
+  assert.equal(await keeperWithExitFile(f('limit'), ['-e', 'setTimeout(()=>{},60000)'], go(), 1), 124);
+  assert.equal(readExitCode(f('limit')), 124);
+  assert.equal(await keeperWithExitFile(f('stop'), ['-e', 'setTimeout(()=>{},60000)'], `${go()}stop\n`), 143);
+  assert.equal(readExitCode(f('stop')), 143);
+  assert.equal(await keeperWithExitFile(f('nogo'), ['-e', 'process.exit(7)'], ''), 2);
+  assert.equal(fs.readFileSync(f('nogo'), 'utf8'), '', 'no run started: nothing written');
+  assert.equal(readExitCode(f('nogo')), undefined);
+  // review w8198: what another holder of the handle wrote first is replaced whole, not left behind the code
+  assert.equal(await keeperWithExitFile(f('plant'), ['-e', 'process.exit(0)'], go(), 60, '777777'), 0);
+  assert.equal(fs.readFileSync(f('plant'), 'utf8'), '0');
+});
+
+test('keeperArgs and planOf: the exit file sits beside the record and the keeper is told to write fd 3 (w8185)', async () => {
+  const w = world();
+  const plan = planOf(w.d, night, { name: 'nightly', args: ['a'], envFile: w.envFile({ A: '1' }) }, 'lr-x');
+  assert.equal(plan.exitFile, exitFileOf(w.d.dir, 'lr-x'));
+  assert.equal(path.basename(plan.exitFile!), 'lr-x.exit');
+  assert.deepEqual(keeperArgs(plan).slice(-1), ['3']);
+  assert.equal(keeperArgs({ ...plan, exitFile: undefined }).length, 6, 'no exit file: no sixth argument');
+});
+
+test('a run that outlives a daemon restart: the next daemon logs its real exit code from the file its keeper wrote (w8185)', async (t) => {
+  const dir = tmpDir('longrun-restart-', t);
+  const runs = path.join(dir, 'long-runs');
+  const out = path.join(dir, 'first.json');
+  // The first daemon: a process of its own that starts a real keeper (startKeeperReal, the daemon's own start), sends go,
+  // writes the run's record as runs/start does, and exits while the run still runs: the daemon restart.
+  const first = path.join(dir, 'first.mts');
+  const mod = new URL('./longRuns.ts', import.meta.url).href;
+  fs.writeFileSync(
+    first,
+    [
+      `import fs from 'node:fs'; import path from 'node:path';`,
+      `import { startKeeperReal, exitFileOf, MAX_RUN_S } from ${JSON.stringify(mod)};`,
+      `const runs = ${JSON.stringify(runs)}; const id = 'lr-restart';`,
+      `const env = Object.fromEntries(Object.entries(process.env).filter((e) => e[1] !== undefined));`,
+      `const plan = { name: 'nightly', exe: process.execPath, argv: ['-e', 'setTimeout(()=>process.exit(7),3000)'], cwd: runs, env, keeperEnv: env, limitS: MAX_RUN_S, runsDir: runs, exitFile: exitFileOf(runs, id) };`,
+      `const k = await startKeeperReal(process.execPath, plan);`,
+      `k.go(env);`,
+      `fs.writeFileSync(path.join(runs, id + '.json'), JSON.stringify({ id, name: 'nightly', session: 's', sandbox: 'sb1', pid: k.pid, startedAt: new Date().toISOString(), job: true }));`,
+      `fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({ pid: k.pid }));`,
+      `process.exit(0);`,
+    ].join('\n'),
+  );
+  fs.mkdirSync(runs, { recursive: true });
+  const code = await new Promise<number | null>((resolve) => spawn(process.execPath, [first], { stdio: 'ignore' }).on('exit', resolve));
+  assert.equal(code, 0, 'the first daemon exited');
+  const { pid } = JSON.parse(fs.readFileSync(out, 'utf8')) as { pid: number };
+  const alive = (p: number) => {
+    try {
+      process.kill(p, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  assert.ok(alive(pid), 'the keeper outlived the daemon that started it');
+  // The next daemon adopts it and watches it to its end.
+  const lines: string[] = [];
+  const stop = adoptSurvivors({ dir: runs, alive, log: (l) => lines.push(l) }, 100);
+  t.after(stop);
+  assert.match(lines[0] ?? '', /lr-restart \(nightly\) of sb1 survived the daemon's start/);
+  const t0 = Date.now();
+  while (lines.length < 2 && Date.now() - t0 < 20_000) await new Promise((r) => setTimeout(r, 100));
+  assert.match(lines[1] ?? '', /lr-restart \(nightly\) of sb1 ended: keeper pid \d+ gone, exit 7, as its exit file says \(its keeper writes it/);
+  assert.deepEqual(fs.readdirSync(runs), [], 'record and exit file removed');
+});
+
+test('adoptSurvivors: an empty exit file says the keeper was ended from outside; a run that ended with no daemon is logged at start (w8185)', async () => {
+  const w = world();
+  fs.mkdirSync(w.d.dir, { recursive: true });
+  const rec = (id: string, pid: number) => fs.writeFileSync(path.join(w.d.dir, `${id}.json`), JSON.stringify({ id, name: 'nightly', pid, sandbox: 'sb1', startedAt: new Date().toISOString() }));
+  rec('lr-killed', 7);
+  fs.writeFileSync(exitFileOf(w.d.dir, 'lr-killed'), '');
+  rec('lr-down', 8); // ended while no daemon ran: its keeper wrote 0
+  fs.writeFileSync(exitFileOf(w.d.dir, 'lr-down'), '0');
+  let up = true;
+  const lines: string[] = [];
+  const stop = adoptSurvivors({ dir: w.d.dir, alive: (pid) => pid === 7 && up, log: (l) => lines.push(l) }, 5);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /lr-killed \(nightly\) of sb1 survived/);
+  assert.match(lines[1], /lr-down \(nightly\) of sb1 ended while no daemon watched it: exit 0, as its exit file says \(its keeper writes it/);
+  up = false;
+  await new Promise((r) => setTimeout(r, 30));
+  stop();
+  assert.match(lines[2], /lr-killed \(nightly\) of sb1 ended: keeper pid 7 gone, exit code unknown: its exit file holds no code, so its keeper most likely was ended from outside/);
+  assert.deepEqual(fs.readdirSync(w.d.dir), []);
 });

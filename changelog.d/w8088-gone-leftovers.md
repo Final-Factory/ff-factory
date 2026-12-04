@@ -1,0 +1,1 @@
+- Slot caches (w8088, review w8184): a leftover `.ff-gone-` folder whose remove fails or runs out of time now waits an hour and is named in the daemon's log, and leftovers go after the gone sandboxes, so one can no longer stop the rest silently. The stuck-lane line names three more steps correctly.

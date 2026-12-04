@@ -563,7 +563,8 @@ Rejected: one shared `CARGO_TARGET_DIR` for all slots. Cargo 1.94 locks the buil
 build directory", measured: a second `cargo check` waited for the first), branches overwrite each other's units, and the
 Windows Firewall rules name each slot's own `target/.../ffu-server.exe` (w5442). sccache: each target still keeps its own
 copy of every artifact, so it frees no disk; it does not cache incremental crates; and its server is one more process to
-leave behind.
+leave behind. (sccache is now used for the compile cache nonetheless, w7864: not for disk, for time. Slots run it with their
+own server per slot and an idle timeout, so none is left behind; see [The compile cache](#the-compile-cache-w7864).)
 
 ## FFU runners' job folders and the integrity label (w5499)
 
@@ -676,8 +677,10 @@ What the design takes from them:
 - **A warm slot saves minutes per worker.** A warm target needs 0.6 to 92 s for a build near main, against 221 s cold.
   The wait grows with how far the slot's last build was from yours, which is why `take` prefers a slot last used on your
   branch.
-- **sccache is out.** It got 0 Rust cache hits in all three runs, including the identical source in a new target. Only
-  the C/C++ build-script compiles hit (74 of 416). A cold target with the warm cache took 215 s, against 221 s without it.
+- **sccache was out, in 2026-11 (history; reversed by w7864, see [The compile cache](#the-compile-cache-w7864)).** With
+  v0.19.0 it got 0 Rust cache hits in all three runs, including the identical source in a new target. Only the C/C++
+  build-script compiles hit (74 of 416). A cold target with the warm cache took 215 s, against 221 s without it. The
+  later measurement with v0.20.1 (it fixed the hashing of `CARGO_TARGET_DIR` that v0.19 did) found hits: see below.
 - **One target per slot, not one shared target.** A shared target worked: the two concurrent builds finished, and
   switching between its branches was cheap (40 s and 4 s). But one target serving several branches grew to 21.4 GB after
   three switches. The cap would then trim it constantly, and every build on it waits behind cargo's lock. The lock
@@ -690,6 +693,244 @@ The Mac leg (the same script, `measure-portable.sh`) was handed up as its own re
 lothsahn asked for ffu caches "just like the unity linux builds, saving them in the same folder (but possibly with
 different names)". The names here (`ffu-sandboxes/`, rule `ffu-slot-target`) are for workers' machines only and do not
 collide with that cache.
+
+## The compile cache (w7864)
+
+lothsahn, 2026-12-03: "Only CI builds of merged main may write; everything else only reads." The ffu CI builds on the
+workers' machines are cold in a fresh target (417 s measured on BEAST); with a warm sccache v0.20.1 cache the same build took
+273 to 306 s, and the cache holds about 620 MB per commit. So the machines now carry sccache and a local cache folder, and a
+cache server on the home LAN (the FFBox `ffcompilecache`, built in the ffbox repo) fills the second level when it is
+reachable. Workers off that LAN build as they did before.
+
+- **The program.** `worker.ts tools` (the install, the update and every tools rollout) places sccache 0.20.1 at
+  `<root>/tools/sccache-0.20.1/` (`server/agentSccache.ts`, pin and SHA-256 per OS and architecture in
+  `server/sccachePin.ts`), the way it places the uv and gh. On Windows it is Medium (a Low worker can read and run it and
+  cannot replace it: `MEDIUM_TOOLS`), whatever `sharedLock` says. **On macOS and Linux only the shared lock keeps a worker
+  from replacing it** (`SHARED_LOCK_TOOLS`), and only while `sharedLock` is in effect `on`: with it off (the default), `warn`,
+  or an `on` the daemon holds to warn at its start (the "Known limit" below), a fenced worker can replace the folder and its
+  stamp. The installed copy is never run by the installer, and a stamp over the whole folder (`tools/sccache-0.20.1.json`)
+  says it is the pinned one. A failed install says `WARNING: sccache: ...` and blocks nothing: the machine builds
+  without the cache.
+  **The archive is unpacked and run only in the daemon's folder** (w8105): it goes to `<appDir>/tools/sccache-0.20.1/` (the
+  daemon's folder, `<root>/daemon`, which no fenced worker writes), staged inside `<appDir>/tools`, run once with `--version`
+  there, renamed into place and stamped `{version, archive, exe}` (the exe's SHA-256). `<root>/tools/sccache-0.20.1` is then a
+  plain copy of that one (regular files only, each copied with `COPYFILE_EXCL`, chmod through an `O_NOFOLLOW` descriptor checked
+  with `fstat`), never untarred or run there; a swapped or restamped `tools/` copy is copied over again at the next run. Every
+  delete in this flow is checked to be absolute and inside its `tools` folder first.
+- **The local level** is `<root>/cache/sccache`, one folder for each instance's worker root (BEAST runs three, so three folders, each filled by that instance's runners and read by that instance's slots; they share ports, not entries), always under the root (never C:). **Only the CI
+  runners write it** (the builds of merged main, whose `rust-cache` action runs sccache read-write): the folder is locked like
+  the cache seeds (`machine/sharedLockPaths.ts` `SHARED_LOCK_CACHE_DIRS`, so no worker child of `cache`) **only with
+  `sharedLock` on, which is off by default**; with it on,
+  a sandbox worker cannot write it on Windows (Medium label, the whole folder), macOS (Seatbelt `deny file-write*`) or Linux
+  (Landlock `--except sccache`); `worker.ts tools` makes it. A slot's sccache is READ_ONLY on top of that. What
+  the lock does not do, by design: on Mac and Linux the workers and the runners are the same OS user, and the fences confine
+  the worker's process tree and not the runners (the runners are started by launchd, systemd or the daemon, outside any
+  fence), so only a process in a fence is kept out. Under `sharedLock` off or warn nothing keeps a worker out of the folder
+  but the READ_ONLY setting the slot lines carry.
+  **Its trust level is the machine's user, not merged main** (w8107): the folder and a slot's READ_ONLY reads of it are one
+  same-machine trust level. A pull request job's code (its `build.rs`, proc-macros and tests) runs on the runner as the same
+  OS user, unfenced, so it can write files into `cache/sccache` directly, whatever sccache's own mode is, and a slot then
+  reads an entry such a job planted as a hit; so can a fenced worker on any OS while `sharedLock` is not in effect `on`
+  (on Windows the folder is Low again then). The LAN cache server takes only a push-to-main job's uploads (the ci-actions
+  `rust-cache` action), but what such a job uploads is only as trustworthy as the machine's user: a same-user process,
+  a pull request job's code included, can plant entries in that job's own folder while it runs (it writes
+  `cache/sccache` directly; the loopback and program limits below are further routes for fenced workers). So "only merged main writes" holds for which jobs write, not against same-user code on the machine.
+- **The setting** is daemon.json `compileCache` (machine.json's `daemon` section, [machine-config.md](machine-config.md)):
+  `{ "url": "http://<lan address>:<port>", "gb": 10, "off": false, "cargoEnv": { "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+  "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-Wl,--compress-debug-sections=zlib" } }` (`cargoEnv` here is
+  the default, both keys of `COMPILE_CACHE_CI_CARGO_ENV`, the same on every OS and architecture).
+  `url` is the LAN cache server, absent for none, and is
+  never built in. `gb` is the cap the runners' servers are given, default 10 (a slot's server is given a cap far above it,
+  below). `cargoEnv` is the CARGO_* the slots export besides their own (the next paragraph; the default is CI's check job's, the same on every
+  platform, `ciCargoEnv` in `machine/compileCache.ts`). `off: true` turns the cache off and clears what the runners were given. The same on every OS. The daemon reads
+  daemon.json live (once a minute) and logs a value it cannot use, once.
+- **Server ports** (`machine/compileCachePorts.ts`). Every runner and every slot has its own sccache server, so its own port,
+  and a computer can run several FF Factory instances (BEAST runs three) that share one port space. A port is given once,
+  the lowest free one of 4300 to 4999 except 4369 (Erlang's epmd, which RabbitMQ or CouchDB on the machine may run), and written in a registry file inside the worker install, never in the account's home
+  (that is C: on Windows): `<outermost worker root>/cache/sccache-ports/ports.json`, under a lock file (`ports.json.lock`) beside it, in a folder of its own that the shared lock covers (`SHARED_LOCK_CACHE_DIRS`, like `cache/sccache`): a fenced worker can write a file directly in `cache` on macOS (Seatbelt denies the locked paths and no literal for `cache`) and on Linux (Landlock opens the children of `cache` that are not locked), so it could write a port into the registry or take its lock. It is not inside `cache/sccache`, which sccache reads as its disk cache and where a file it never reads is the first it evicts. The outermost root is found
+  by walking up from the instance's worker root while the parent, or past an instance's container folder the grandparent,
+  is itself a worker root (a `root.json` or a `daemon` folder, as `machine/runnerOwner.ts` recognises instances); BEAST's
+  `F:\ffw`, `F:\ffw\ben-factory\worker` and `F:\ffw\math-factory\worker` so share `F:\ffw\cache\sccache-ports\ports.json`, and a
+  lone root has its own. The same rule on every OS; `FF_SCCACHE_PORTS_FILE` names another file, **only one inside the worker root** (this instance's or the outermost): any other path is refused (the daemon logs it once and no port is given), since the daemon locks and renames files there. It is never renumbered, so a runner that is stopped keeps its port
+  and a runner that comes or goes moves nobody's. The keys are `runner:<the runner's folder>` and
+  `slot:<the instance's worker root>:slotN`, so slot N of two instances are two ports. Only daemons write the file; a
+  sandboxed worker's slot ports reach `ffu-slot take` in its environment (`FF_SCCACHE_SLOT_PORTS`, `1:4701,2:4702`). A file
+  that cannot be read as a registry is put aside (`.bad-<time>`); a full pool, a lock held longer than 3 s (500 ms on the daemon's own path: the registry is synchronous, its wait holds the daemon's event loop, and a live holder has the lock for a read and a rename, so a key not given in that time answers the port last known for it, else none, and the next call asks again) or an unwritable
+  folder gives no port, and that runner or slot builds without the cache; a read that fails for a moment (a sharing violation while another daemon renames the file in) answers the port this daemon last read for the key, never none, and a runner with no port to be given keeps the `FF_SCCACHE_PORT` it has (only `off` clears it). Nothing is removed from the file; a runner that is
+  deleted keeps its entry (there are 699 ports). **Two installs on one machine that are not nested** (separate worker roots, each its own
+  outermost) each get their own registry, from 4300 up, and so the same ports, and `FF_SCCACHE_PORTS_FILE` cannot join them (it is confined to the worker root): their runners and slots can clash on a port. A port some other program already listens on, or another install's server, is not known to the registry: the slot's
+  `take` finds that out when the server cannot be started or is not its own (below), and the build runs without the cache. A lock file dated ahead of the clock (more than 5 s) is a dead process's, like one older than 15 s: it is taken over, not waited on for good.
+- **The runners** (the machine's CI runners) get the cache from **a file in their work folder**, not from their environment: the
+  daemon writes `<work folder>/.ff-compile-cache.env` for each of its runners that serves ffu, and only when the runner's folder and its resolved work folder are both inside the worker root (a runner elsewhere, or an absolute or `..` `workFolder` out of the root, is skipped with one log line and its file is neither written nor removed; `machine/runnerCacheFile.ts`; the work folder is the
+  `workFolder` of the runner's own `.runner`, resolved against the runner's folder, `_work` when it names none: inside a job
+  that is `dirname(RUNNER_TEMP)`). It holds `KEY=value` lines, only `FF_COMPILE_CACHE_URL` (when `url` is set),
+  `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` (the program: the daemon's own checked copy `<appDir>/tools/sccache-0.20.1`, never `<root>/tools`', which a fenced worker can swap and restamp on macOS and Linux; no file at all until an update places it, w8117) and `FF_SCCACHE_PORT` (the port of the runner's own
+  sccache server, its registry entry), a name with no value left out. The `rust-cache` action in Final-Factory/ci-actions
+  (`scripts/rust-cache.sh`) reads it at the start of each job, never sources it, takes those five names only, and sets each one
+  only when the job's environment does not already have it, so an explicit environment or an action input wins. The file is
+  written through a temp file and a rename in the same folder, **only when its content changes**, once a minute; it is deleted
+  when the cache is off or the sccache is not placed (its stamp does not check), so a job never finds a program that is not
+  there. **Nothing is restarted for it, and nothing is put in the runner's `.env`, service or plist** (an earlier design did,
+  and every variant of it either missed a restart or made a second one): a runner reads the file at the start of each job, so a
+  change reaches its next job, and a port the registry could not give yet (its lock was held) appears in the file when it is
+  given. A runner that is not configured (no `.runner`) gets no file. A write that fails is logged once for that runner and
+  tried again at the next look. **A stale file is removed** (w8107): the daemon remembers, in memory, the files it wrote or
+  found as they should be at the last look, and at each look removes a remembered one that no runner wants now: its runner
+  left the runner list, stops serving ffu, has no `.runner` any more, or names another work folder (one line each in the
+  daemon's log; a removal that fails is said once and tried again at the next look). A look whose runner lister fails
+  (throws) removes nothing; but the listers swallow their own failures: macOS and Linux answer an empty list when they cannot
+  read their LaunchAgents or units folder and skip a runner they cannot read, and Windows lists the running listeners and
+  `<root>/ffu-runners/*` (a folder it cannot read adds none, and a runner outside `ffu-runners` whose listener is down is not
+  listed). Then the runner's file is removed and written again at the next look that lists it (its jobs meanwhile build
+  without the cache). The same holds when a runner's `.runner` or the install's `root.json` cannot be read for a moment:
+  the runner counts as not serving ffu (the ownership answer is kept up to 10 minutes), its file is removed and written again
+  once it reads. On Windows a path is compared without case. A file is removed by its path, whatever it holds by then. A file an earlier daemon process wrote, for a runner that left
+  before this daemon's first look, is not remembered and stays; so does a file this daemon never wrote (a runner outside the root, above).
+- **The slots** get the cache from `ffu-slot take` (and `where`, and the daemon's lease): `take` starts the slot's sccache
+  server itself, with the slot's environment, and prints the lines below only when the server on the slot's port is this
+  slot's. A `take` stops a server it finds on the port first and starts one (the start has a hard cap of 4 s, then the program
+  is killed), except the same holder's own working one: a stamp in the slot's temp folder (`server-holder`) names the session
+  that started the running server, and a re-take by that session, which finds the server answering as this slot's, leaves it
+  (a re-take in the middle of a build would kill the compiles in flight). `where` never stops one and writes no stamp;
+  `release` and a sweep stop it, best effort. It then asks the server `--show-stats --stats-format=json` (2 s): the answer must
+  show a live server (`effective_cache_mode` "ReadOnly"; the program prints empty stats with exit 0, mode null, when no server
+  is there, so the exit status says nothing), the pinned version 0.20.1 and the slot's place. On the local level alone the
+  place is `cache_location`, `Local disk: "<SCCACHE_DIR>"`. With the remote level `cache_location` is only
+  "Multi-level (2 levels)", which names no folder, so the identity is the server's `basedirs` (the program adds a trailing
+  slash to each) against the slot's `SCCACHE_BASEDIRS`, its own checkout and CARGO_HOME. Anything else is no server: a READ_WRITE
+  one on the port (a runner's, which a local process pointed at) is refused. If the server cannot be had with the remote level, a take
+  stops it and tries once more with the local level alone, and says so; only when that fails too is there no cache. The server
+  gets its own temp folder, `<root>/ffu-sandboxes/slot<N>/sccache-tmp` (`TMPDIR`, `TMP` and `TEMP` of the server alone, not
+  exported to the build): it outlives the session that started it, and the agent's session folder it would inherit is deleted
+  when the session ends, so the next holder's builds failed "Failed to create temp dir". A port held by a listener that never
+  answers cannot hang a take: every wait has a cap (the probe 6 s, a check of the server 2 s, a stop 3 s, a start 4 s), so a take is
+  done within 28 s at the very worst (the probe, then two tries of 2 + 3 + 4 + 2 s, the second only with the remote level) and a `where`, which stops nothing, within 18 s (the probe and two tries of 4 + 2 s); a take with no cache server is 11 s at most. Then it prints no sccache line and one warning on
+  stderr, and the build is a plain build. The lines: `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=1000000G`,
+  `SCCACHE_LOCAL_RW_MODE=READ_ONLY`, `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME, joined with `;` on Windows and
+  `:` elsewhere), `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600`, `SCCACHE_ALLOW_INCREMENTAL=1` and
+  `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (a server's own I/O error does not fail the build). A slot never
+  writes, on either level. The cap is not the configured `gb`: a READ_ONLY server whose cap is below the folder's size tries
+  to make room at its start and panics when it cannot delete (sccache's `lru_mod.rs` `make_space`), and the runners fill the
+  folder up to their cap, so the slot's is far above any folder (measured with 0.20.1: a READ_ONLY server on a folder it
+  cannot write, with this cap, starts and hits; the panic itself was not reproduced on a small folder). `ALLOW_INCREMENTAL`:
+  `take` exports `CARGO_INCREMENTAL=0`, but the slot's docs tell a worker to export 1 for a quick edit loop, and sccache then
+  refuses every compile (exit 1, "incremental compilation is prohibited") unless it is allowed; with it a `CARGO_INCREMENTAL=1`
+  build succeeds, but **hits need `CARGO_INCREMENTAL=0`** (measured with 0.20.1: `CARGO_INCREMENTAL` is one of the hashed `CARGO_*`, so a registry dependency that CI filled with 0 misses from a slot with 1, 0 hits and 1 miss against 2 hits and 0 misses with 0; the workspace crates are "Non-cacheable: incremental" at 1). A worker that exports 1 for an edit loop gets no hits from the shared cache for that shell. **The remote level**
+  follows when `url` is set and two probes, one try each and no retry, pass: `<url>/v1/health` within 1 s, and a GET of
+  `<url>/cache/<prefix>/.sccache_check` within 2 s (2xx or 404 is a working store; `<prefix>` is `Final-Factory_ffu`, the
+  repository with `/` as `_`, what the runners' `rust-cache.sh` writes under, or the slot would never hit its entries). **The remote level is
+  in a conf file, not in the environment**: `take` writes `<root>/ffu-sandboxes/slot<N>/sccache-tmp/sccache.toml` (atomically, only
+  when it differs) and prints `SCCACHE_CONF=<that file>`. With the level it holds `[cache.webdav]` (`endpoint = "<url>/cache"`, no
+  trailing slash: sccache adds its own; `key_prefix = "Final-Factory_ffu"`, `rw_mode = "READ_ONLY"`, `disable_create_dir = true`)
+  and `[cache.multilevel]` (`chain = ["disk", "webdav"]`, `write_error_policy = "ignore"`); without it the file is a comment. The
+  disk level and everything else still come from the `SCCACHE_*` lines. Two variables sccache reads only from the environment go
+  with the level: `SCCACHE_SKIP_CACHE_CHECK=true` and `SCCACHE_CACHE_READ_TIMEOUT_SECS=2`. They are for a stalled server: sccache 0.20.1 GETs `<prefix>/.sccache_check`
+  after every miss, READ_ONLY too and with no timeout, which would hang the build, so its own check is off (the probe stands in,
+  once) and a read is given 2 s (every miss pays it once on a server that accepts and never answers: measured, a five-crate
+  chain took 25.6 s with 5 s, 0.76 s healthy and 0.22 s with no cache). A server that does not answer leaves the local level alone and `take` says so on stderr. If the local folder is missing or unreadable, the program is
+  not there, or the slot has no port, `take` adds none of it (a wrapper that cannot open its cache or reach its server fails
+  the build) and prints one warning; in every such case the output is one `unset RUSTC_WRAPPER`
+  line naming every `SCCACHE_*` name and the `cargoEnv` names, so a shell that took before keeps no wrapper, port or
+  variable of the earlier take; where the compile cache is not configured at all (no sccache placed, no folder, no url) the
+  output is empty: a slot with no cache has nothing of an earlier take to clear, and a `take` is not to print a line for a feature a machine does not have. The server ends by itself after 10 idle minutes.
+- **CI's CARGO_\* (`cargoEnv`).** sccache 0.20.1 hashes every `CARGO_*` variable of a build into its key (src/compiler/rust.rs:
+  all of them except `CARGO_MAKEFLAGS`, `CARGO_REGISTRIES_*`, `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and `CARGO_ENCODED_RUSTFLAGS`;
+  values are stripped of the base dirs), so a slot hits CI's entries only when its CARGO_* equal CI's. ffu's `ci.yml` `check`
+  job sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
+  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--compress-debug-sections=zlib"` at job level, so every leg
+  has both (the flag only acts on a Linux x86_64 target, but sccache hashes the variable wherever it is set); it also sets
+  `CARGO_TERM_COLOR`, which sccache **does** hash. A slot does not export it (a worker's terminal is its own), so a slot's key
+  matches CI's only once ffu's `CARGO_TERM_COLOR` is dropped (ffu #1639); until that is merged a CI entry and a slot's differ
+  on it and the slot misses. `take` exports `cargoEnv` after the cache lines, **only when the cache is on**, and the default is
+  exactly the two above on every platform: `ciCargoEnv()` in `machine/compileCache.ts` (`COMPILE_CACHE_CI_CARGO_ENV`).
+  (`compileCache.cargoEnv` in daemon.json replaces it, as a machine whose CI differs must; a name that is not `CARGO_*`, one
+  `take` sets itself, `CARGO_HOME`, `CARGO_INCREMENTAL`, `CARGO_TARGET_DIR`, or one sccache does not hash is left out and
+  logged once). The daemon gives its agents the setting as `FF_COMPILE_CACHE_CARGO_ENV` (JSON, only with the cache on). The
+  rest of the shared set is `CARGO_INCREMENTAL=0` (`take`'s own) and `CARGO_HOME`: the slot's own (`<root>/cache/cargo`, or
+  its lease's) and a base dir of the slot's server, so its value is stripped to the same text as CI's (the ci-actions
+  rust-cache action exports `CARGO_HOME` and lists it in its base dirs too). A test fills with
+  CI's environment from one folder and hits from a slot's in another (real sccache, `FF_TEST_SCCACHE`), and misses when
+  `CARGO_PROFILE_DEV_DEBUG` is left out.
+- **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
+  miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
+  started the server. So every 5 s, while any slot's server has the remote level (read from the server's own
+  `--show-stats`, which starts nothing on 0.20.1), the daemon asks `<url>/v1/health` (connect 1 s, 2 s in all) and, when that is 2xx, the store behind it, a GET of
+  `<url>/cache/Final-Factory_ffu/.sccache_check` (the request sccache's own check makes; the same 1 s and 2 s): any HTTP code from
+  the store counts as answering (a 404 is a store that works), only a timeout or a refusal fails, since a health endpoint can be
+  up while the store behind it stalls. All of it is asynchronous (execFile with timeouts, fs.promises): the daemon's event loop is never held. After **two failures in a
+  row** it takes the remote level from each such slot: it rewrites the slot's conf file with no remote level (atomically), stops the slot's server
+  (`--stop-server`), leaves `remote-tripped` in the slot's `sccache-tmp` and logs one line for the trip; builds in flight on that
+  server fail their request and `SCCACHE_IGNORE_SERVER_IO_ERROR` runs them plainly. **The program the daemon runs is only its own copy** (w8105): `<appDir>/tools/sccache-0.20.1`, never `FF_SCCACHE`'s
+  `<root>/tools` one, which a fenced worker on macOS or Linux could swap; it runs it inside the player fence
+  (`machine/playerFence.ts`, nothing opened to writes) with PATH, the home and temp variables and `SCCACHE_SERVER_PORT` only
+  (`SystemRoot` too on Windows, where the fence is none). Until an update places that copy, or where the fence cannot run, the
+  breaker is off, with one log line. The daemon's slot sweep gets none of the `FF_SCCACHE*` / `FF_COMPILE_CACHE_*` variables
+  either. **The daemon never starts a server**: it is not
+  inside the fence that agents and their builds run in (Seatbelt, Landlock, the low-integrity launcher), and a server it started
+  would run the slot's rustc and proc-macros outside it. The slot's next server is started by its own client, the build's sccache or
+  `ffu-slot take` / `where`, inside the fence, and it reads `SCCACHE_CONF`, so it comes up with the local level alone, whatever
+  else the shell exports; a test runs the real program through that and a source scan makes sure the daemon passes `--start-server` nowhere. The remote level comes back **only at the next `take` after the cache server answers
+  again**: it finds the marker, writes the conf file with the level, restarts the server and removes the marker (with the cache server still down
+  the local-only server is kept and the marker stays). `where` never stops or starts a server for it, since the server may be
+  mid-compile: while the marker stands `where` prints the local level alone, which is what the server it finds has. A server
+  that came up with the remote level again (a conf file rewritten by a `take` that found the cache server up, then the server
+  stalling again) is taken from again at the next look. A server with no remote level, one that is not the slot's (a runner's, READ_WRITE) and a slot with no
+  server are not looked at, and no health check is made while none has the remote level.
+- **The loopback route, closed (w8066).** sccache 0.20.1 runs whatever compiler path a client names, with the server's
+  own rights, so a fenced worker must reach no server that runs outside its fence. Before w8066 it could: the fences left
+  loopback open (measured on m3: a fenced shell connected to a listener on pool port 4555), a CI runner's server sat on a
+  pool port named in `<runner work>/.ff-compile-cache.env`, and every agent, fenced or not, had the slots' ports.
+  - **Slot servers listen on their holder's own UNIX socket on macOS and Linux**, not a port (`compileCache.ts`
+    `slotServerAddr`, `SCCACHE_SERVER_UDS`): on macOS the path `<root>/sccache-sock/<tag>/<hash of the slot's temp
+    folder>.sock`, on Linux the abstract name `ffw-sccache-<hash of the slot's temp folder>-<tag>`; `<tag>` is the first 12
+    hex digits of the SHA-256 of the holder's `FF_SESSION_ID`, the hash 12 hex digits of SHA-256. On macOS the daemon makes
+    `<root>/sccache-sock` (mode 0700) at its start, outside every folder workers write (it is not in `openChildren`), and
+    `take` makes the holder's `<tag>` folder in it. Seatbelt refuses writes, hard links (`file-link`, checked on the
+    link's source) and socket connections in the whole `sccache-sock` folder, then gives the holder's own `<tag>` folder
+    back (`workerFence.ts` `sccacheRules`). The socket's folder matters, not only its path: the first layout
+    (`<slot>/sccache-tmp/srv-<tag>.sock`, with a rule on the socket's name) sat in `ffu-sandboxes`, which every worker
+    writes, so a worker could hard-link the socket, or rename it or its folder, to a name the rule did not match and
+    connect (review w8167). Names in another holder's folder can be listed; a name gives no route in. Stale `<tag>`
+    folders are not swept yet (a few bytes each). Landlock gives fenced agents `--scope-abstract-unix` (ABI 6+), so an abstract
+    socket made outside the agent's own domain is refused, and their `DISPLAY` is rewritten to its path form for X.
+    A new holder does not stop a previous holder's server; it ends at its 600 s idle timeout. Windows keeps a port per slot
+    (`FF_SCCACHE_SLOT_PORTS`).
+  - **On a machine that fences its workers, only fenced agents get the compile cache** (`compileCacheReach`): a standing
+    agent outside the fence gets no `FF_SCCACHE` and no ports, so no slot server runs unfenced.
+  - **The runners' ports are denied to fenced processes**: 4226 (sccache's default) and 4300-4999 but 4369 (epmd), by
+    Seatbelt rules on macOS and `ff-landlock.py --deny-tcp` (Landlock ABI 4+) in every write-lock rule on Linux. Where a
+    fence cannot deny them the daemon writes no runner cache file, so runners build uncached (`runnerCacheSafe`):
+    Windows with `workerIntegrity: "low"` (Low integrity has no port rule) and Linux with `writeLock` on a kernel below
+    Landlock ABI 4. The port rule names ports, not addresses: it refuses those ports on every host, a remote one too
+    (a fenced worker cannot reach `example.com:4433` or `:4443`), and every loopback form (`127.0.0.1`, `0.0.0.0`, `::1`;
+    all three are in the live test). TCP Fast Open (`sendto` with `MSG_FASTOPEN`) connects without `connect(2)`;
+    the Linux live test sends it to a pool port and asserts it is refused.
+  - **Tests**: `server/w8066SccacheFence.test.ts`. The whole macOS profile is compiled by libsandbox on every Mac run (inside
+    a fenced worker too; m3, 2026-12-03); the kernel's refusals run on CI's macOS runner (worker-update.yml), since a fenced
+    worker cannot nest `sandbox-exec`, and on Linux where the kernel has ABI 4. The macOS live test connects to
+    another holder's socket directly, through a symlink, through a hard link made in a slot folder, and after renaming
+    that holder's folder and the whole `sccache-sock` folder, and each is refused.
+  The runners' servers are READ_WRITE only for a push to main, and then write only into the job's own folder (ci-actions#2),
+  which the runner publishes after the job.
+- **Known limit: the program, with `sharedLock` not in effect `on`** (w8107). On macOS and Linux a fenced worker can write
+  `tools/sccache-0.20.1/` and its stamp `tools/sccache-0.20.1.json` while `sharedLock` is off (the default), `warn`, or `on`
+  held to warn (the daemon decides once at its start; [worker-fence.md](worker-fence.md) "Per-slot fence"). It can then put a
+  program of its own there with a stamp that matches it, and every runner's job (a push to main's included) runs that program,
+  outside any fence, as the runner's rustc wrapper (`FF_SCCACHE` in its `.ff-compile-cache.env`); so does a slot's `take`,
+  inside the taker's fence. Until w8105 (the daemon side) merges, the daemon's breaker runs it too, unfenced, with the
+  daemon's environment (`--show-stats` while `url` is set, `--stop-server` on a trip). Under `on` the folder is locked; the stamp file beside it is not in
+  the lock list, but rewriting it alone only makes the stamp check fail, which turns the cache off. On Windows the folder is
+  Medium under every setting. Note on the **player fence** (`machine/playerFence.ts`, the one the daemon's timed-run players
+  run in, w5564): it limits writes (and, on Linux with Landlock ABI 6 or later, signals), not reads or the network, so a program run inside it can still
+  read what a worker's read fence denies and send it to any address. It is no answer to a replaced program.
+- **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME
+  shared by the two checkouts gave hits across them with or without `SCCACHE_BASEDIRS`; with a CARGO_HOME of its own for
+  each checkout there were no hits even with both listed, so `BASEDIRS` had no effect that could be seen. Slots share one
+  CARGO_HOME, `<root>/cache/cargo`; under `ffuSlotLease` (w5616) each slot has its own CARGO_HOME, and then a registry crate's
+  path differs per slot and, as measured above, is not hit (the CARGO_HOME variable's own value is stripped of the base dirs
+  and hashes the same). **A slot never writes, so slots do not
+  hit one another's entries: what a slot hits is what the CI runners filled**, which is why its CARGO_* must equal CI's (above). A build that
+  gets no hit builds as it did. The Windows form of `SCCACHE_BASEDIRS` (forward slashes, `;`) has not been run on a Windows machine, and nothing here has been run on Linux or Windows.
 
 ## Windows Firewall: ffu-server (w5442)
 

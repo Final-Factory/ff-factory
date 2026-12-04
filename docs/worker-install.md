@@ -779,6 +779,17 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   are not walked: the update reads the owner of their folders (each child, and each `cache/slots/<sandbox>` and its tool
   folders) by SID in one PowerShell, and gives a folder whole only where it is not the user's. On LothDesktop the walk
   of `V:\ffw\cache` had covered 7.2 million entries, all owned right.
+  **One process for the trees with links (w8156).** givePlan splits every folder holding a link into one icacls per entry,
+  and each slot home (`claude/ff-slots/<slot>`) holds a `projects` junction. On LothDesktop that was about 1,700 icacls
+  processes at 2 to 3 a second: 686 s of a rerun that had nothing to change. `giveRootSteps` now walks the worker Claude
+  folder as one tree, plus every lone entry givePlan names beside a link, in one Windows PowerShell (scripts/worker/ownerWalk.ts).
+  That walk skips every reparse point (it neither gives nor enters a junction or symlink, the same rule as givePlan),
+  reads only each entry's owner, and writes the owner only where it is another account's, with SeRestorePrivilege. It
+  writes no access list. It says progress every 5 s and its time at the end. What it could not read or give, it names (an
+  entry it could not read or give is given alone, a folder it could not list whole, always through givePlan); if it does
+  not finish, every step it had goes through icacls (givePlan) as before.
+  Folders free of links stay one `icacls /setowner /T` each (icacls is as fast there), with a progress line at most every 10 s between them.
+  Measured on BEAST, on a copy of 54 slot homes (27,810 files): old route 39.8 s then 24.2 s, the walk 2.6 s then 0.7 s.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
   (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
@@ -1136,6 +1147,19 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    hashing the copy is about 600 MB), else the ones on PATH, so the drift check covers them. A failure prints
    `WARNING: Agent Rust:`, leaves what was there and changes nothing else. Mac and Linux: tools.sh `ff_place_rust` (the table
    above).
+8c. Every OS: puts the pinned sccache 0.20.1 at `<root>/tools/sccache-0.20.1` (`sccache.exe` on Windows) and makes the local compile
+   cache folder `<root>/cache/sccache` (w7864, `server/agentSccache.ts`, pins in `server/sccachePin.ts`). Placed as step 8a places the
+   uv and gh (a stage of this run's own, the pinned SHA-256, run once from the stage, a whole-folder stamp, a Windows label check,
+   Medium on Windows: `sccache-0.20.1` is in `MEDIUM_TOOLS`; on Mac and Linux only `SHARED_LOCK_TOOLS` keeps a worker from replacing
+   it, while `sharedLock` is in effect `on`, w8107), but on Mac and Linux too (musl builds on Linux). A failure prints
+   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. Once the stamp checks the daemon writes
+   `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, the daemon's own copy `<appDir>/tools/sccache-0.20.1` once it is placed, never `<root>/tools`' (w8117), `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
+   `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
+   default `_work`; only for ffu runners inside the worker root, whose work folder is inside it too), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
+   touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
+   server and adds its lines, read-only. `cache/sccache` is locked like the seeds (with `sharedLock` on): of FF Factory's own processes only the CI runners (and `worker.ts tools`) write it, and
+   same-user code on the machine can too (its trust limits: [ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864), w8107). daemon.json
+   `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules
@@ -1454,6 +1478,17 @@ rule to the tailnet") it allowed every address, so on BEAST anything on its LAN 
 ### The Dev Drive (w900)
 
 Each storage step of `devdrive.ps1` (attach, initialise, partition, format, letter) says what it starts, runs in a job of its own with a time limit (2 minutes, 10 for the format) and says it is still on it every 30 s; the installer prints those lines as they come, and a line a minute while none does (w1993: on desktop-coosego the install sat silent after the size line, one core busy and the disk idle, its output held until the script ended). The partition gets its letter only after it is formatted, so Explorer never asks "You need to format the disk". A run cut off while formatting leaves a partition with no file system and no `devdrive.json`: the next run formats it, on the letter it has. A play-only machine makes no Dev Drive.
+
+**The drive root's grant runs only when it is missing (w8156).** Each elevated run gives the daemon's user full control of
+the drive's root (`icacls <X>:\ /grant *<SID>:(OI)(CI)F`). Windows then re-applies the inherited ACL to every entry on the
+drive, on one thread and with no progress: on LothDesktop that was 332 GB and about 7.2 million entries, on every elevated
+rerun (ops worker's measure, 2026-12-04). `Test-FullControlAce` (scripts/privileged/devdrive-lib.ps1) now reads the root's
+ACL first. It skips the grant only when that exact explicit ACE is there: an Allow for that SID with FullControl,
+`ContainerInherit, ObjectInherit` and no propagation flags. In every other case (inherited only, Modify, folders only,
+inherit-only, another account, an unreadable ACL) it grants as before, with a timer. The check never removes anything.
+**Recovery:** if the ACE goes missing, the next elevated installer rerun grants it again. By hand, as an administrator:
+`icacls V:\ /grant *<SID>:(OI)(CI)F` (the user's SID from `whoami /user`). The daemon's user owns every entry the update
+gives it, and an owner can always rewrite its own ACL, so a missing ACE cannot lock it out of its files.
 
 **TL;DR:** A new Windows install makes a **Dev Drive** in its root: a dynamically expanding VHDX, `<root>\devdrive.vhdx`,
 formatted ReFS as a Dev Drive and mounted at **the first free drive letter from V: down to A:**. The sandboxes and the

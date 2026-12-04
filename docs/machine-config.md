@@ -341,7 +341,10 @@ its value. The machine's credential stays in `<root>\secrets`, and the vault sta
 
 - `daemon`: daemon.json's chosen keys (`CONFIG_DAEMON_KEYS`). These are the feature switches (`FEATURE_KEYS`, which the
   baseline already compares) and the per-machine choices `sandboxIdleStopMinutes`, `sessionSweep`, `cleanup`,
-  `hostGuard`, `voice` and `ownRunners`. A key left out is unset in daemon.json.
+  `hostGuard`, `voice`, `ownRunners` and `compileCache` (w7864: `{ "url": "http://host:port", "gb": 10, "off": true, "cargoEnv": { "CARGO_PROFILE_DEV_DEBUG": "line-tables-only", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-Wl,--compress-debug-sections=zlib" } }`, the `cargoEnv` shown being the default: a `cargoEnv` given replaces it whole, so one that leaves a key out misses CI's entries;
+  all four optional: the machine's LAN compile cache server, its local disk cap, a switch for no compile cache at all and the CARGO_* the slots export
+  with the cache on, which must equal CI's (the default is ffu's `ci.yml` check job's, the same on every platform: `CARGO_PROFILE_DEV_DEBUG` and `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`; sccache also hashes CI's `CARGO_TERM_COLOR`, so parity needs ffu #1639, which drops it); see
+  `docs/ffu-sandboxes.md` "The compile cache"). A key left out is unset in daemon.json.
   `leftovers: false` here is that machine's choice (no leftover reaper) and is carried as it is. It does not make the
   install a test install: root.json's `testInstall: false`, which an install without `--no-cleanup` writes and its updates
   keep, rules that out (`isTestInstall`, w7042). A root from before the marker goes by daemon.json's `leftovers` alone, and

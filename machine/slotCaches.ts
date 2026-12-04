@@ -250,6 +250,8 @@ export interface SlotCachesDeps {
   goneMs?: number;
   /** w8088: how long one tick may spend removing gone sandboxes' folders (default PRUNE_BUDGET_MS). */
   pruneBudgetMs?: number;
+  /** w8088: how long a tick runs before it logs where it is (default STUCK_MS). */
+  stuckMs?: number;
   /**
    * w8088: `uv cache prune` of one folder (a slot's uv clone): the bytes it freed, or the error. uv waits by itself while
    * another uv process uses that cache, and removes only what no environment or wheel pointer names. Missing: not pruned.
@@ -286,6 +288,13 @@ export const HOLDS_MS = 90_000;
 export const GONE_MS = 24 * 3600_000;
 /** w8088: how long one tick spends removing gone sandboxes' folders before it leaves the rest for the next tick. */
 export const PRUNE_BUDGET_MS = 5 * 60_000;
+/**
+ * w8088: a tick that has run this long logs where it is, hourly (on LothDesktop the tick after a restart held 70 minutes
+ * and more with no write and no log line, every later tick returning at once behind it).
+ */
+export const STUCK_MS = 60 * 60_000;
+/** w8144: the file in a slot folder that keeps when its uv clone was last pruned (ms since the epoch). */
+export const UV_PRUNED = ".ff-uv-pruned";
 /** w8088: a gone sandbox's folder is renamed to this prefix first, so no half-removed folder keeps its sandbox's name. */
 export const GONE_PREFIX = ".ff-gone-";
 /** w8088: how often each listed slot's uv clone gets `uv cache prune` (measured: 3.1 of 4.0 GB of a day-old clone went). */
@@ -538,7 +547,19 @@ export async function mergeBack(
  * copy on a disk without clones never holds the daemon's other work.
  */
 export class SlotCaches {
+  /** The clones' lane: pass (one sandbox's clone or refresh), the uv prunes, the seeds' bound, and ensure. */
   private busy = false;
+  /**
+   * w8088: the gone sandboxes' lane (pruneGone), apart from busy, so a refresh that runs long, or whose copy or remove
+   * never answers, no longer holds the removal of folders that no sandbox uses. The two lanes touch different folders:
+   * pass, ensure and the uv prunes only listed sandboxes' folders, pruneGone only folders of sandboxes neither listed nor
+   * on disk; both may add entries to a seed, each by a rename or a link that never replaces one.
+   */
+  private pruning = false;
+  /** w8088: when the clones' lane took busy, and the step it is at, for the line of a tick that has run STUCK_MS. */
+  private busySince = 0;
+  private step = "";
+  private stuckSaidAt = -Infinity;
   private d: SlotCachesDeps;
   /** Sandboxes whose last clone had a failed cache, and when tick may try them again (w6284). */
   private retryAt = new Map<string, number>();
@@ -568,10 +589,16 @@ export class SlotCaches {
   private retryAsked = false;
 
   async tick(): Promise<string | undefined> {
-    if (this.busy) return undefined;
     // w8088: under off no slot folder is made or named, but those made under warn or on still go once their sandbox does.
     if (this.d.setting === "off") return this.offTick();
-    this.busy = true;
+    // w8088: the two lanes side by side; a lane still running from an earlier tick is left to finish (the gone lane is
+    // started first, so its list read goes out before the pass's).
+    const [pruned, line] = await Promise.all([this.goneLane(), this.busy ? this.stuckLine() : this.clonesLane()]);
+    return [line, pruned].filter(Boolean).join("; ") || undefined;
+  }
+
+  private async clonesLane(): Promise<string | undefined> {
+    this.take("the pool's sandboxes");
     try {
       let line = await this.pass();
       while (this.retryAsked) {
@@ -579,15 +606,48 @@ export class SlotCaches {
         this.retryAt.clear();
         line = (await this.pass()) ?? line;
       }
-      // w8088: then the folders of sandboxes the pool no longer lists, from a list read now (review w8126 2: the pass's
-      // clones may have taken minutes, and light ids come back), none when it failed; uv prunes only in idle slots.
+      // w8088: uv prunes only in idle slots, from a list read now (the pass's clones may have taken minutes).
+      this.step = "the uv prunes and the seeds' bound";
       const now = await this.readSandboxes();
-      const pruned = now ? await this.pruneGone(new Set(now.map((s) => s.id))) : undefined;
       if (now) this.pruneUvClones(new Set(now.filter((s) => s.idle).map((s) => s.id)));
       const seeds = await this.boundSeeds();
-      return [line, pruned, seeds].filter(Boolean).join("; ") || undefined;
+      return [line, seeds].filter(Boolean).join("; ") || undefined;
     } finally {
       this.busy = false;
+    }
+  }
+
+  /** The clones' lane taken (tick or ensure), at `step`. */
+  private take(step: string): void {
+    this.busy = true;
+    this.busySince = this.now();
+    this.step = step;
+    this.stuckSaidAt = -Infinity;
+  }
+
+  /**
+   * w8088: a tick that found the clones' lane still taken STUCK_MS after it was: logged hourly with its step, since nothing
+   * else shows it (the copies and removes it waits on log nothing until they end).
+   */
+  private stuckLine(): string | undefined {
+    const t = this.now();
+    const ran = t - this.busySince;
+    if (ran < (this.d.stuckMs ?? STUCK_MS) || t - this.stuckSaidAt < 3600_000) return undefined;
+    this.stuckSaidAt = t;
+    const l = `slot caches: the clones' lane has run ${Math.round(ran / 60_000)} min (since ${new Date(this.busySince).toISOString()}), at ${this.step || "an unnamed step"}; no clone is made or refreshed until it ends, gone sandboxes' folders still go (w8088)`;
+    this.d.log(l);
+    return l;
+  }
+
+  /** w8088: the folders of sandboxes neither listed nor on disk, from a list read now (none when that read fails). */
+  private async goneLane(): Promise<string | undefined> {
+    if (this.pruning) return undefined;
+    this.pruning = true;
+    try {
+      const all = await this.readSandboxes();
+      return all ? await this.pruneGone(new Set(all.map((s) => s.id))) : undefined;
+    } finally {
+      this.pruning = false;
     }
   }
 
@@ -604,13 +664,7 @@ export class SlotCaches {
   /** Under off: only the folders of gone sandboxes, from a fresh read of the pool (none when it fails). */
   private async offTick(): Promise<string | undefined> {
     if (!fs.existsSync(slotCachesRoot(this.d.root))) return undefined;
-    this.busy = true;
-    try {
-      const all = await this.readSandboxes();
-      return all ? await this.pruneGone(new Set(all.map((s) => s.id))) : undefined;
-    } finally {
-      this.busy = false;
-    }
+    return this.goneLane();
   }
 
   /** Whether the sandbox `id` is still on disk (stillThere); a throw counts as there. */
@@ -622,9 +676,35 @@ export class SlotCaches {
     }
   }
 
-  private ensureWaiting = 0;
+  /** w8144 2: `id`'s uv clone is being pruned now (names compared without case, as the pool's are). */
+  private pruningUv(id: string): boolean {
+    return !!this.uvPruning && this.uvPruning.toLowerCase() === id.toLowerCase();
+  }
   private uvRunning?: Promise<void>;
+  /** w8144 2: the sandbox whose uv clone `uvRunning` prunes; pass() and pruneGone leave it alone meanwhile. */
+  private uvPruning?: string;
   private uvPrunedAt = new Map<string, number>();
+  /**
+   * w8144 1: when a slot's uv clone was last pruned, kept on disk (`UV_PRUNED` in its slot folder) so a daemon restart (each
+   * deploy) does not prune every idle slot again and drop its cached environments. A missing, unreadable or future time is
+   * no time.
+   */
+  private uvPrunedOnDisk(id: string): number | undefined {
+    try {
+      const t = Number(fs.readFileSync(path.join(slotCacheDir(this.d.root, id), UV_PRUNED), "utf8").trim());
+      return Number.isFinite(t) && t > 0 && t <= this.now() ? t : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  private keepUvPruned(id: string, at: number): void {
+    const dir = slotCacheDir(this.d.root, id);
+    try {
+      if (plainDirAt(dir, this.d.root, path.relative(this.d.root, dir))) writeFileSafe(path.join(dir, UV_PRUNED), String(at));
+    } catch (e) {
+      this.d.log(`slot caches: ${id}: keeping its uv prune time: ${(e as Error).message} (w8144)`);
+    }
+  }
   /**
    * w8088: a listed slot's uv clone grows all day (each environment it builds unpacks wheels into archive-v0; measured
    * 2026-12-04 on LothDesktop: 8.5 GB in slot4's against 2.4 GB in the seed), and the refresh that replaces it waits for an
@@ -642,20 +722,29 @@ export class SlotCaches {
     const now = this.now();
     for (const id of ids) {
       const dir = path.join(slotCacheDir(root, id), "uv");
-      const since = this.uvPrunedAt.get(id) ?? readMarker(slotCacheDir(root, id))?.made ?? 0;
+      // Counted from the last prune (this run's, else the one kept on disk) or the clone, whichever is later.
+      const since = Math.max(
+        this.uvPrunedAt.get(id) ?? this.uvPrunedOnDisk(id) ?? 0,
+        readMarker(slotCacheDir(root, id))?.made ?? 0,
+      );
       if (now - since < UV_SLOT_PRUNE_MS || !fs.existsSync(dir)) continue;
       if (!plainDirAt(dir, root, path.relative(root, dir))) continue;
       this.uvPrunedAt.set(id, now);
+      this.uvPruning = id;
       this.uvRunning = run(dir)
         .then(({ bytes, error }) => {
           if (error) {
             this.uvPrunedAt.set(id, now - UV_SLOT_PRUNE_MS + RETRY_MS);
             this.d.log(`slot caches: uv cache prune of ${id}'s clone: ${error.slice(0, 200)}; tried again in ${RETRY_MS / 60_000} min (w8088)`);
-          } else this.d.log(`slot caches: uv cache prune of ${id}'s clone: freed ${((bytes ?? 0) / 2 ** 30).toFixed(2)} GB (w8088)`);
+          } else {
+            this.keepUvPruned(id, now);
+            this.d.log(`slot caches: uv cache prune of ${id}'s clone: freed ${((bytes ?? 0) / 2 ** 30).toFixed(2)} GB (w8088)`);
+          }
         })
         .catch(() => undefined)
         .finally(() => {
           this.uvRunning = undefined;
+          this.uvPruning = undefined;
         });
       return this.uvRunning;
     }
@@ -725,22 +814,18 @@ export class SlotCaches {
   async ensure(sandbox: string, waitMs = 5 * 60_000): Promise<string | undefined> {
     if (this.d.setting === "off" || !okSandboxId(sandbox)) return undefined;
     const until = this.now() + waitMs;
-    this.ensureWaiting++;
-    try {
-      while (this.busy) {
-        if (this.now() > until) throw new Error(`a tick still ran after ${Math.round(waitMs / 1000)} s; ${sandbox} is cloned at a later tick`);
-        await new Promise((r) => setTimeout(r, 250));
-      }
-    } finally {
-      this.ensureWaiting--;
+    while (this.busy) {
+      if (this.now() > until) throw new Error(`a tick still ran after ${Math.round(waitMs / 1000)} s; ${sandbox} is cloned at a later tick`);
+      await new Promise((r) => setTimeout(r, 250));
     }
-    this.busy = true;
+    this.take(`ensure ${sandbox}`);
     try {
       const dir = slotCacheDir(this.d.root, sandbox);
       const due =
         missingSlotCaches(this.d.root, sandbox).length > 0 ||
         this.now() - (readMarker(dir)?.made ?? 0) > (this.d.refreshMs ?? REFRESH_MS);
-      if (!due) return undefined;
+      // review w8154 (c): never while its uv clone is being pruned (pass picks it up at a later tick)
+      if (!due || this.pruningUv(sandbox)) return undefined;
       const any = this.seeds().some((t) => fs.existsSync(path.join(dir, t.dir)));
       return await this.attempt(sandbox, any, until);
     } finally {
@@ -766,8 +851,8 @@ export class SlotCaches {
    * it downloaded that the seed lacks goes back to the seed from there (mergeBack, as a refresh does), so removing it never
    * makes the next slot download again; then it is removed (a link inside it is removed as a link: rd /s /q and rm -rf
    * never follow one). A leftover .ff-gone- folder (a daemon stopped mid-remove) is removed at the next tick. At most
-   * PRUNE_BUDGET_MS a tick, and the loop stops when a light folder's ensure waits for the tick. A sandbox listed again later
-   * gets a new clone from the seed (pass, ensure).
+   * PRUNE_BUDGET_MS a tick, in a lane of its own (goneLane: no clone, refresh or ensure waits for it, nor it for them). A
+   * sandbox listed again later gets a new clone from the seed (pass, ensure).
    */
   async pruneGone(known: Set<string>): Promise<string | undefined> {
     if (known.size === 0) return undefined;
@@ -784,8 +869,7 @@ export class SlotCaches {
     }
     const lower = new Set([...known].map((s) => s.toLowerCase()));
     const t0 = this.now();
-    // review w8126: a light folder's ensure waiting behind this tick stops it too (it gives up after LIGHT_CLONE_WAIT_MS)
-    const over = () => this.ensureWaiting > 0 || this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS);
+    const over = () => this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS);
     const removed: string[] = [];
     const failed: string[] = [];
     let entries: fs.Dirent[];
@@ -793,13 +877,6 @@ export class SlotCaches {
       entries = fs.readdirSync(slots, { withFileTypes: true });
     } catch {
       return undefined;
-    }
-    // A remove the daemon did not finish (it stopped or the remove failed): the folder is no sandbox's any more.
-    for (const e of entries) {
-      if (!e.name.startsWith(GONE_PREFIX) || over()) continue;
-      const p = path.join(slots, e.name);
-      if (isLink(p) || !e.isDirectory()) continue;
-      await this.d.removeTree(p).catch(() => undefined);
     }
     let waiting = 0;
     for (const e of entries) {
@@ -809,7 +886,7 @@ export class SlotCaches {
       if (over()) break;
       const dir = path.join(slots, id);
       if (isLink(dir) || !e.isDirectory()) continue;
-      if (this.stillThere(id)) continue;
+      if (this.stillThere(id) || this.pruningUv(id)) continue;
       if (this.now() - lastTouched(dir) < (this.d.goneMs ?? GONE_MS)) {
         waiting++;
         continue;
@@ -825,8 +902,8 @@ export class SlotCaches {
           const own = path.join(away, t.dir);
           const seed = path.join(seedRoot, t.dir);
           if (!t.merge || isLink(own) || !fs.existsSync(own)) continue;
-          fs.mkdirSync(seed, { recursive: true });
-          if (plainDirAt(seed, seedRoot, t.dir))
+          // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
+          if (plainDirsTo(seedRoot, t.dir))
             merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(away, ".ff-merge"), this.d.lockIn);
         }
         await this.d.removeTree(away);
@@ -838,6 +915,24 @@ export class SlotCaches {
         failed.push(`${id} (${(err as Error).message.split("\n")[0].slice(0, 200)})`);
       }
     }
+    // A remove the daemon did not finish (it stopped, the remove failed or ran out of time): the folder is no sandbox's any
+    // more. After the gone sandboxes, and each one that fails waits RETRY_MS and is named (review w8184 1): one leftover
+    // whose remove always runs out of time would otherwise spend every tick's budget first and stop the rest, unlogged.
+    for (const e of entries) {
+      if (!e.name.startsWith(GONE_PREFIX)) continue;
+      if ((this.goneRetryAt.get(e.name) ?? -Infinity) > this.now()) continue;
+      if (over()) break;
+      const p = path.join(slots, e.name);
+      if (isLink(p) || !e.isDirectory()) continue;
+      try {
+        await this.d.removeTree(p);
+        if (fs.existsSync(p)) throw new Error(`still there after removing it`);
+        this.goneRetryAt.delete(e.name);
+      } catch (err) {
+        this.goneRetryAt.set(e.name, this.now() + RETRY_MS);
+        failed.push(`the leftover ${e.name} (${(err as Error).message.split("\n")[0].slice(0, 200)})`);
+      }
+    }
     if (!removed.length && !failed.length) return undefined;
     const line = `slot caches: removed the folders of ${removed.length} sandbox${removed.length === 1 ? "" : "es"} the pool no longer lists, each untouched for ${Math.round((this.d.goneMs ?? GONE_MS) / 3600_000)} h${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}${waiting ? `; ${waiting} more wait until they are that old` : ""} (w8088)`;
     this.d.log(line);
@@ -846,6 +941,7 @@ export class SlotCaches {
 
   /** One sandbox at most: the first that lacks a cache, else the first idle one due its refresh. */
   private async pass(): Promise<string | undefined> {
+    this.step = "the pool's sandboxes";
     try {
       const all = (
         await within(Promise.resolve(this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes")
@@ -860,16 +956,23 @@ export class SlotCaches {
       const none =
         lacking.find((s) => !readMarker(slotCacheDir(this.d.root, s.id))) ??
         lacking[0];
-      if (none) return await this.attempt(none.id, false);
+      if (none) {
+        this.step = `cloning ${none.id}`;
+        return await this.attempt(none.id, false);
+      }
       const old = all.find(
         (s) =>
           s.idle &&
           due(s.id) &&
+          !this.pruningUv(s.id) &&
           this.now() -
             (readMarker(slotCacheDir(this.d.root, s.id))?.made ?? 0) >
             (this.d.refreshMs ?? REFRESH_MS),
       );
-      if (old) return await this.attempt(old.id, true);
+      if (old) {
+        this.step = `refreshing ${old.id}`;
+        return await this.attempt(old.id, true);
+      }
       return undefined;
     } catch (e) {
       const l = `slot caches: ${(e as Error).message}`;
@@ -919,8 +1022,9 @@ export class SlotCaches {
       const own = path.join(dir, t.dir);
       const seed = path.join(seedRoot, t.dir);
       if (refresh && t.merge && fs.existsSync(own)) {
-        fs.mkdirSync(seed, { recursive: true });
-        if (plainDirAt(seed, seedRoot, t.dir))
+        // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
+        this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
+        if (plainDirsTo(seedRoot, t.dir))
           merged += await mergeBack(
             own,
             seed,
@@ -946,6 +1050,7 @@ export class SlotCaches {
         `.ff-old-${path.basename(own)}`,
       );
       try {
+        this.step = `${sandbox}: removing what an earlier ${t.dir} clone left`;
         for (const p of [fresh, gone])
           if (fs.existsSync(p)) await this.d.removeTree(p);
         fs.mkdirSync(path.dirname(own), { recursive: true });
@@ -953,12 +1058,14 @@ export class SlotCaches {
           // Review w6374: like the merge-back above, never through a link a worker planted under off or warn.
           if (!plainDirAt(seed, seedRoot, t.dir))
             throw new Error(`${seed} is a link or junction, or lies below one; not cloned from (w6374)`);
+          this.step = `${sandbox}: copying the ${t.dir} seed`;
           await this.d.copy(seed, fresh, { links: "keep" });
         }
         else fs.mkdirSync(fresh, { recursive: true });
         // Review w6394: a folder that is there now and was not to be replaced (a first clone: a worker made it while this
         // copied), or that a worker may be writing in (ensure's create answered), is kept: the copy goes, never the folder.
         if (fs.existsSync(own) && (!refresh || (until !== undefined && this.now() > until))) {
+          this.step = `${sandbox}: dropping its fresh ${t.dir} copy (a folder is there it must keep)`;
           await this.d.removeTree(fresh);
           left.push(t.dir);
           tools.push(t.dir);
@@ -966,6 +1073,7 @@ export class SlotCaches {
         }
         if (fs.existsSync(own)) fs.renameSync(own, gone);
         fs.renameSync(fresh, own);
+        this.step = `${sandbox}: removing its old ${t.dir} clone`;
         if (fs.existsSync(gone)) await this.d.removeTree(gone);
         tools.push(t.dir);
         madeNow.push(t.dir);
@@ -973,6 +1081,7 @@ export class SlotCaches {
         failed.push(
           `${t.dir} (${(e as Error).message.split("\n")[0].slice(0, 200)})`,
         );
+        this.step = `${sandbox}: cleaning up after its failed ${t.dir} clone`;
         if (fs.existsSync(fresh))
           await this.d.removeTree(fresh).catch(() => undefined);
         if (!fs.existsSync(own) && fs.existsSync(gone))

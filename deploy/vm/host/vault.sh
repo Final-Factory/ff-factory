@@ -371,7 +371,7 @@ vault_sync() {
   # Entries whose file is gone are removed. A scan that found no token file at all while the vault holds vault-* or host-*
   # entries is not trusted (a folder that moved, a script that does not know a layout: w744 removed a whole pool this way):
   # nothing is removed then, unless `fff-vm vault-sync --prune` says so.
-  local -a held=() extras=()
+  local -a held=() extras=() unremoved=()
   local listed d
   for d in "$VAULT_EXTRA"/*/; do
     [ -f "${d}value" ] && extras+=("$(basename "$d")")
@@ -400,7 +400,15 @@ vault_sync() {
     for name in "${held[@]+"${held[@]}"}"; do
       [[ " ${synced[*]:-} ${extras[*]:-} " == *" $name "* ]] && continue
       if [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]]; then
-        vssh "sudo fffctl vault remove $name" >/dev/null && log "vault: removed $name (its file is gone from $VAULT_PEOPLE; the copy from the VM found it deleted here on purpose)" && gone+=("$name")
+        if vssh "sudo fffctl vault remove $name" >/dev/null; then
+          log "vault: removed $name (its file is gone from $VAULT_PEOPLE; the copy from the VM found it deleted here on purpose)"
+          gone+=("$name")
+        else
+          # Said and kept (w8145): its name stays in vault-synced, so the next sync tries the removal again.
+          warn "vault: could not remove $name from the VM (the error above says why); it stays until the next sync"
+          kept+=("$name")
+          rc=1
+        fi
       else
         kept+=("$name")
       fi
@@ -410,7 +418,17 @@ vault_sync() {
     # The removed names leave vault-synced (the rest of it stays as the last full sync wrote it): the same name added in the VM
     # again later is then copied here, not taken for a deletion.
     if [ ${#gone[@]} -gt 0 ] && [ -f "$VAULT_SEEN" ]; then
-      (umask 077 && { grep -vxF -f <(printf '%s\n' "${gone[@]}") "$VAULT_SEEN" || true; } >"$VAULT_SEEN.tmp") && mv -f "$VAULT_SEEN.tmp" "$VAULT_SEEN"
+      # grep exits 1 when no line is left (every name removed: an empty list is right) and 2 on an error: then the file is kept
+      # as it was (w8145), never replaced by an empty or cut one.
+      local st=0
+      (umask 077 && grep -vxF -f <(printf '%s\n' "${gone[@]}") "$VAULT_SEEN" >"$VAULT_SEEN.tmp") || st=$?
+      if [ "$st" -le 1 ]; then
+        mv -f "$VAULT_SEEN.tmp" "$VAULT_SEEN"
+      else
+        rm -f "$VAULT_SEEN.tmp"
+        warn "vault: could not rewrite $VAULT_SEEN; it is kept as it was (if the VM adds ${gone[*]} back before the next full sync, the copy takes them for a deletion again)"
+        rc=1
+      fi
     fi
   else
     for name in "${held[@]}"; do
@@ -420,21 +438,32 @@ vault_sync() {
       # holds another token (the file was changed meanwhile): its file now feeds the new entry, so it goes.
       if [ -n "${legacy[$name]:-}" ]; then
         if [[ " ${held[*]} " == *" ${legacy[$name]} "* ]]; then
-          vssh "sudo fffctl vault remove $name" >/dev/null && log "vault: removed $name (its file now feeds ${legacy[$name]})"
+          if vssh "sudo fffctl vault remove $name" >/dev/null; then
+            log "vault: removed $name (its file now feeds ${legacy[$name]})"
+          else
+            warn "vault: could not remove $name from the VM (the error above says why); it stays until the next sync"
+            rc=1
+          fi
         else
           warn "vault: $name stays: its new name ${legacy[$name]} is not in the vault yet (the portal needs fffctl update for the rename); run the sync again after it"
           rc=1
         fi
         continue
       fi
-      vssh "sudo fffctl vault remove $name" >/dev/null && log "vault: removed $name (its file is gone from $VAULT_PEOPLE)"
+      if vssh "sudo fffctl vault remove $name" >/dev/null; then
+        log "vault: removed $name (its file is gone from $VAULT_PEOPLE)"
+      else
+        warn "vault: could not remove $name from the VM (the error above says why); it stays until the next sync"
+        unremoved+=("$name") # still in vault-synced: the next copy takes it for a deletion, not for an entry to copy back
+        rc=1
+      fi
     done
   fi
   # The names that have a file now: the next pull leaves an entry out when its file is removed (it is a deletion), and copies one
   # that is not on the list (it was added in the VM).
   # (Not after a scan that found no file at all: that list would say every entry was removed on purpose.)
   if [ "$pulled" = 0 ] && [ "$distrust" = 0 ]; then
-    (umask 077 && printf '%s\n' "${synced[@]+"${synced[@]}"}" >"$VAULT_SEEN.tmp") && mv -f "$VAULT_SEEN.tmp" "$VAULT_SEEN"
+    (umask 077 && printf '%s\n' "${synced[@]+"${synced[@]}"}" "${unremoved[@]+"${unremoved[@]}"}" >"$VAULT_SEEN.tmp") && mv -f "$VAULT_SEEN.tmp" "$VAULT_SEEN"
   fi
   vault_key_copy || rc=1
   return "$rc"

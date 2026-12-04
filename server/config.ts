@@ -404,7 +404,7 @@ export interface Config {
   /**
    * w8067 (server/junctionRmWarn.ts): a Windows worker's Bash `rm -r` of a folder that holds a junction or other link (Git Bash's
    * rm deletes through a junction into its target). "on" (unset) refuses it in the PreToolUse guard and names
-   * `cmd //c "rd /s /q ..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's
+   * `cmd //c rd //s //q "..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's
    * process starts, so a change reaches each worker at its next turn.
    */
   junctionRmFence?: 'warn' | 'on';
@@ -452,8 +452,8 @@ export interface Config {
    */
   timing?: { unavailableIdleMinutes?: number; unavailableBusyMinutes?: number };
   masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string; branches?: string[] };
-  /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default. */
-  ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string };
+  /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default; culpritWorkflow, ffu's culprit.yml (w8162), is read beside it. */
+  ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string; culpritWorkflow?: string };
   /**
    * The per-test history (w4922, server/testHistory.ts, docs/test-history.md): CI's test artifacts of repo
    * (Final-Factory/FinalFactory) and, since w7904, ffu's `ffu-test-results-*` artifacts of Final-Factory/ffu (ffuRepo '' reads

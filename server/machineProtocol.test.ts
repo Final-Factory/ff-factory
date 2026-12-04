@@ -232,7 +232,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w7957 (no bump): `mode` ("warn" | "enforce") on `portal_ssh` and an optional `mode` on `portal_ssh_audit`; additive.
 // w8067 (no bump): `junctionRmFence` ('warn' | 'on') on the launch spec's guard, optional; an older daemon ignores it (its
 // workers only warn, as in w6266), and an older portal never sends it (absent: warn).
-const DECIDED = { protocol: 9, fingerprint: '16062f83fb1259a7' };
+// w8091 (no bump): `disk_usage_now` (portal to daemon) and `disk_usage_result` (daemon to portal), both new; an older daemon
+// has no case for disk_usage_now and drops it (the portal's disk_usage tool times out after 30 s and says the daemon is
+// older), and an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '43464a0bf7c4c409' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

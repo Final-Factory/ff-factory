@@ -1083,8 +1083,18 @@ again later is copied, not taken for a deletion. Three cases still remove nothin
 - an extra (`vault-extra/<name>/`) is never removed, and one whose `meta` is not a vault entry's grants is not restored into
   a rebuilt VM (`meta is not a vault entry's grants (<field>)`): its host copy is kept as it is.
 
+*A remove the VM refuses is said and retried* (w8145, from w8128's review). On every path the sync warns `could not remove
+<name> from the VM`, exits 1, and keeps the name in `vault-synced`, so the next copy again takes the entry for a deletion
+(not for one to copy back) and the next sync removes it. After a failed copy the name is also listed among the kept. If
+`vault-synced` cannot be rewritten (its `grep` errors), the old file is kept as it was, never emptied, and that is said.
+
+*A limit of `vault-synced`* (existing, not changed): it tells a deletion from a VM-only entry by name alone. When a host file
+is deleted and the same name is created again in the VM before any sync runs, the next copy takes the new entry for that
+deletion and the sync removes it. Put the new token in the host file instead, or sync once between the two steps.
+
 Tests: `deploy/vm/test/fff-vault-sync.test.sh` (an entry the VM lists but the copy skipped, one it could not fetch, a
-malformed extra's `meta`, a name re-added in the VM after its removal, and the no-file scan with a failed copy).
+malformed extra's `meta`, a name re-added in the VM after its removal, the no-file scan with a failed copy, a remove the VM
+refuses on both paths, and a `vault-synced` rewrite whose `grep` errors).
 
 ### 12.3 Security
 
