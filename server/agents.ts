@@ -523,7 +523,7 @@ const DISK_WINDOWS = ` On a Windows computer, disk work (a clean-up, a low-disk 
  * Git Bash's rm -rf deleted a junction's target whole and then failed on the junction; rd, Remove-Item and Node's fs.rm
  * removed the junction and kept the target (measured on BEAST in w6252 and on LothDesktop in w6264).
  */
-const DISK_RD_WINDOWS = ` On Windows a folder goes with \`cmd //c "rd /s /q $(cygpath -w "$TMPDIR/<name>")"\` (in PowerShell \`Remove-Item -LiteralPath "$env:TEMP\\<name>" -Recurse -Force\`), never \`rm -r\`: Git Bash's \`rm -rf\` goes through a junction inside it (one \`mklink /J\` made, or a tool such as pnpm) and deletes the folder the junction points at, then fails on the junction itself; \`rd\` and Remove-Item remove the junction and keep its target (measured). \`rm -f\` of files is fine.`;
+const DISK_RD_WINDOWS = ` On Windows a folder goes with \`cmd //c rd //s //q "$(cygpath -w "$TMPDIR/<name>")"\` (in PowerShell \`Remove-Item -LiteralPath "$env:TEMP\\<name>" -Recurse -Force\`), never \`rm -r\`: Git Bash's \`rm -rf\` goes through a junction inside it (one \`mklink /J\` made, or a tool such as pnpm) and deletes the folder the junction points at, then fails on the junction itself; \`rd\` and Remove-Item remove the junction and keep its target (measured). \`rm -f\` of files is fine.`;
 /** Disk space's macOS and Linux sentence: a Windows worker's brief leaves it out (w2002). */
 const DISK_UNIX = ` On macOS and Linux, outside the folder you only measure and report.`;
 

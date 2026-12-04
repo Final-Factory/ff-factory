@@ -287,6 +287,8 @@ export const GONE_MS = 24 * 3600_000;
 /** w8088: how long one tick spends removing gone sandboxes' folders before it leaves the rest for the next tick. */
 export const PRUNE_BUDGET_MS = 5 * 60_000;
 /** w8088: a gone sandbox's folder is renamed to this prefix first, so no half-removed folder keeps its sandbox's name. */
+/** w8144: the file in a slot folder that keeps when its uv clone was last pruned (ms since the epoch). */
+export const UV_PRUNED = ".ff-uv-pruned";
 export const GONE_PREFIX = ".ff-gone-";
 /** w8088: how often each listed slot's uv clone gets `uv cache prune` (measured: 3.1 of 4.0 GB of a day-old clone went). */
 export const UV_SLOT_PRUNE_MS = 24 * 3600_000;
@@ -623,8 +625,35 @@ export class SlotCaches {
   }
 
   private ensureWaiting = 0;
+  /** w8144 2: `id`'s uv clone is being pruned now (names compared without case, as the pool's are). */
+  private pruningUv(id: string): boolean {
+    return !!this.uvPruning && this.uvPruning.toLowerCase() === id.toLowerCase();
+  }
   private uvRunning?: Promise<void>;
+  /** w8144 2: the sandbox whose uv clone `uvRunning` prunes; pass() and pruneGone leave it alone meanwhile. */
+  private uvPruning?: string;
   private uvPrunedAt = new Map<string, number>();
+  /**
+   * w8144 1: when a slot's uv clone was last pruned, kept on disk (`UV_PRUNED` in its slot folder) so a daemon restart (each
+   * deploy) does not prune every idle slot again and drop its cached environments. A missing, unreadable or future time is
+   * no time.
+   */
+  private uvPrunedOnDisk(id: string): number | undefined {
+    try {
+      const t = Number(fs.readFileSync(path.join(slotCacheDir(this.d.root, id), UV_PRUNED), "utf8").trim());
+      return Number.isFinite(t) && t > 0 && t <= this.now() ? t : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  private keepUvPruned(id: string, at: number): void {
+    const dir = slotCacheDir(this.d.root, id);
+    try {
+      if (plainDirAt(dir, this.d.root, path.relative(this.d.root, dir))) writeFileSafe(path.join(dir, UV_PRUNED), String(at));
+    } catch (e) {
+      this.d.log(`slot caches: ${id}: keeping its uv prune time: ${(e as Error).message} (w8144)`);
+    }
+  }
   /**
    * w8088: a listed slot's uv clone grows all day (each environment it builds unpacks wheels into archive-v0; measured
    * 2026-12-04 on LothDesktop: 8.5 GB in slot4's against 2.4 GB in the seed), and the refresh that replaces it waits for an
@@ -642,20 +671,29 @@ export class SlotCaches {
     const now = this.now();
     for (const id of ids) {
       const dir = path.join(slotCacheDir(root, id), "uv");
-      const since = this.uvPrunedAt.get(id) ?? readMarker(slotCacheDir(root, id))?.made ?? 0;
+      // Counted from the last prune (this run's, else the one kept on disk) or the clone, whichever is later.
+      const since = Math.max(
+        this.uvPrunedAt.get(id) ?? this.uvPrunedOnDisk(id) ?? 0,
+        readMarker(slotCacheDir(root, id))?.made ?? 0,
+      );
       if (now - since < UV_SLOT_PRUNE_MS || !fs.existsSync(dir)) continue;
       if (!plainDirAt(dir, root, path.relative(root, dir))) continue;
       this.uvPrunedAt.set(id, now);
+      this.uvPruning = id;
       this.uvRunning = run(dir)
         .then(({ bytes, error }) => {
           if (error) {
             this.uvPrunedAt.set(id, now - UV_SLOT_PRUNE_MS + RETRY_MS);
             this.d.log(`slot caches: uv cache prune of ${id}'s clone: ${error.slice(0, 200)}; tried again in ${RETRY_MS / 60_000} min (w8088)`);
-          } else this.d.log(`slot caches: uv cache prune of ${id}'s clone: freed ${((bytes ?? 0) / 2 ** 30).toFixed(2)} GB (w8088)`);
+          } else {
+            this.keepUvPruned(id, now);
+            this.d.log(`slot caches: uv cache prune of ${id}'s clone: freed ${((bytes ?? 0) / 2 ** 30).toFixed(2)} GB (w8088)`);
+          }
         })
         .catch(() => undefined)
         .finally(() => {
           this.uvRunning = undefined;
+          this.uvPruning = undefined;
         });
       return this.uvRunning;
     }
@@ -809,7 +847,7 @@ export class SlotCaches {
       if (over()) break;
       const dir = path.join(slots, id);
       if (isLink(dir) || !e.isDirectory()) continue;
-      if (this.stillThere(id)) continue;
+      if (this.stillThere(id) || this.pruningUv(id)) continue;
       if (this.now() - lastTouched(dir) < (this.d.goneMs ?? GONE_MS)) {
         waiting++;
         continue;
@@ -825,8 +863,8 @@ export class SlotCaches {
           const own = path.join(away, t.dir);
           const seed = path.join(seedRoot, t.dir);
           if (!t.merge || isLink(own) || !fs.existsSync(own)) continue;
-          fs.mkdirSync(seed, { recursive: true });
-          if (plainDirAt(seed, seedRoot, t.dir))
+          // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
+          if (plainDirsTo(seedRoot, t.dir))
             merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(away, ".ff-merge"), this.d.lockIn);
         }
         await this.d.removeTree(away);
@@ -865,6 +903,7 @@ export class SlotCaches {
         (s) =>
           s.idle &&
           due(s.id) &&
+          !this.pruningUv(s.id) &&
           this.now() -
             (readMarker(slotCacheDir(this.d.root, s.id))?.made ?? 0) >
             (this.d.refreshMs ?? REFRESH_MS),
@@ -919,8 +958,8 @@ export class SlotCaches {
       const own = path.join(dir, t.dir);
       const seed = path.join(seedRoot, t.dir);
       if (refresh && t.merge && fs.existsSync(own)) {
-        fs.mkdirSync(seed, { recursive: true });
-        if (plainDirAt(seed, seedRoot, t.dir))
+        // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
+        if (plainDirsTo(seedRoot, t.dir))
           merged += await mergeBack(
             own,
             seed,

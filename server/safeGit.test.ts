@@ -49,7 +49,7 @@ function sources(): string[] {
  */
 const NOT_GIT: Record<string, string> = {
   'machine/diskUsage.ts|cmd': "ionice by full path (/usr/bin/ionice or /bin/ionice), `ionice -c 3 -p <pid>` on the disk breakdown's walker (realWalk, w8091)",
-  'machine/compileCacheBreaker.ts|exe': 'the pinned sccache (<root>/tools/sccache-0.20.1), asked only --show-stats --stats-format=json of a slot\'s own server (w7864)',
+  'machine/compileCacheBreaker.ts|l.cmd': "the daemon's own sccache (<appDir>/tools/sccache-0.20.1), or the player fence's wrapper around it, asked only --show-stats --stats-format=json or --stop-server of a slot's own server (runDaemonSccache, w7864, w8105)",
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
   'machine/daemon.ts|runnerEnvCmd': 'plutil, launchctl and powershell.exe for the macOS and Windows CI runners (machine/runnerEnv.ts, w5999)',
   'scripts/worker/unixTools.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedNode, w6919)",
@@ -106,6 +106,7 @@ const NOT_GIT: Record<string, string> = {
   'server/publicGit.ts|cmd': 'gh and curl',
   'server/voice.ts|c.python': 'python',
   'server/machineDeployWin.ts|cmd': 'powershell or ssh',
+  'scripts/worker/ownerWalk.ts|cmd': "Windows PowerShell (machineDeployWin's scriptCommand(LOCAL)) for the installer's owner walk (w8156)",
   'server/deadMounts.ts|cmd': 'umount',
   'scripts/worker/codeHeal.ts|cmd': 'powershell or bash (the link job and the installer heal, w7121)',
   'server/updateLockRemote.ts|s.cmd': 'ssh, or PowerShell here (the update lock holder of the ssh deploy, w7143)',

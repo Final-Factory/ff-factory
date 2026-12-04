@@ -11,7 +11,9 @@
  * (worker.ts), on every OS.
  */
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { macControlScript } from '../../server/machineDeploy.ts';
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
@@ -59,9 +61,41 @@ export const shell = (cmd: string, args: string[], input?: string) =>
     p.stdin.end(input ?? '');
   });
 
+/**
+ * w7724: the longest -EncodedCommand this sends. Windows refuses a command line over 32,767 characters (spawn ENAMETOOLONG),
+ * and the base64 of UTF-16 is 8/3 of the script's length: rollbackScript and the restart's controlScript had grown to about
+ * 12,000 characters each (32,676 encoded on main, 2026-12-02), so the w7724 kill-set lines put them over, and a link job's
+ * put-back failed on CI. A longer script runs from a file instead.
+ */
+export const MAX_ENCODED = 30_000;
+
+/** The PowerShell arguments for a script: -EncodedCommand when short enough, else -File of the file `file()` writes it to. */
+export function psArgs(text: string, file: () => string): string[] {
+  const head = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
+  const encoded = Buffer.from(text, 'utf16le').toString('base64');
+  return encoded.length <= MAX_ENCODED ? [...head, '-EncodedCommand', encoded] : [...head, '-File', file()];
+}
+
 /** Run a PowerShell (Windows) or bash (elsewhere) script; throws with its tail when it fails. */
 export async function script(what: string, platform: NodeJS.Platform, text: string): Promise<string> {
-  const r = platform === 'win32' ? await shell('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')]) : await shell('bash', ['-s'], text);
+  let file: string | undefined;
+  let r: { code: number; out: string };
+  try {
+    r =
+      platform === 'win32'
+        ? await shell(
+            'powershell.exe',
+            psArgs(text, () => {
+              file = path.join(os.tmpdir(), `ff-script-${process.pid}-${crypto.randomBytes(6).toString('hex')}.ps1`);
+              // with a BOM, as Windows PowerShell 5.1 reads a file without one in the ANSI code page
+              fs.writeFileSync(file, '﻿' + text, 'utf8');
+              return file;
+            }),
+          )
+        : await shell('bash', ['-s'], text);
+  } finally {
+    if (file) fs.rmSync(file, { force: true });
+  }
   if (r.code !== 0) throw new Error(`${what} failed (${r.code}): ${r.out.trim().slice(-400)}`);
   return r.out;
 }

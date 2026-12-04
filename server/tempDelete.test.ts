@@ -293,3 +293,12 @@ test('w4338: a named folder that leads out of the temp folder through a link is 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('w8083: the worker prompt\'s rd form gets the same answer as the form it replaced (Claude Code asks about neither in bypass mode)', () => {
+  // Claude Code's dangerous-rm check is about rm: a `cmd //c rd` ran with no question in a bypass-mode worker session
+  // (measured in w8083). Neither form is a plain delete this file answers, so the change adds no question in any mode.
+  const old = 'cmd //c "rd /s /q $(cygpath -w "$TMPDIR/a b")"';
+  const now = 'cmd //c rd //s //q "$(cygpath -w "$TMPDIR/a b")"';
+  assert.deepEqual(tempOnlyDelete(now, win).ok, tempOnlyDelete(old, win).ok);
+  assert.deepEqual(tempDeletesWithin(now, win).ok, tempDeletesWithin(old, win).ok);
+});

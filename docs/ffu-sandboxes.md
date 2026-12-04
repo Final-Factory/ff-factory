@@ -708,6 +708,12 @@ reachable. Workers off that LAN build as they did before.
   it: `MEDIUM_TOOLS`, `SHARED_LOCK_TOOLS`), the installed copy is never run by the installer, and a stamp over the whole
   folder says it is the pinned one. A failed install says `WARNING: sccache: ...` and blocks nothing: the machine builds
   without the cache.
+  **The archive is unpacked and run only in the daemon's folder** (w8105): it goes to `<appDir>/tools/sccache-0.20.1/` (the
+  daemon's folder, `<root>/daemon`, which no fenced worker writes), staged inside `<appDir>/tools`, run once with `--version`
+  there, renamed into place and stamped `{version, archive, exe}` (the exe's SHA-256). `<root>/tools/sccache-0.20.1` is then a
+  plain copy of that one (regular files only, each copied with `COPYFILE_EXCL`, chmod through an `O_NOFOLLOW` descriptor checked
+  with `fstat`), never untarred or run there; a swapped or restamped `tools/` copy is copied over again at the next run. Every
+  delete in this flow is checked to be absolute and inside its `tools` folder first.
 - **The local level** is `<root>/cache/sccache`, one folder for each instance's worker root (BEAST runs three, so three folders, each filled by that instance's runners and read by that instance's slots; they share ports, not entries), always under the root (never C:). **Only the CI
   runners write it** (the builds of merged main, whose `rust-cache` action runs sccache read-write): the folder is locked like
   the cache seeds (`machine/sharedLockPaths.ts` `SHARED_LOCK_CACHE_DIRS`, so no worker child of `cache`) **only with
@@ -831,7 +837,12 @@ reachable. Workers off that LAN build as they did before.
   up while the store behind it stalls. All of it is asynchronous (execFile with timeouts, fs.promises): the daemon's event loop is never held. After **two failures in a
   row** it takes the remote level from each such slot: it rewrites the slot's conf file with no remote level (atomically), stops the slot's server
   (`--stop-server`), leaves `remote-tripped` in the slot's `sccache-tmp` and logs one line for the trip; builds in flight on that
-  server fail their request and `SCCACHE_IGNORE_SERVER_IO_ERROR` runs them plainly. **The daemon never starts a server**: it is not
+  server fail their request and `SCCACHE_IGNORE_SERVER_IO_ERROR` runs them plainly. **The program the daemon runs is only its own copy** (w8105): `<appDir>/tools/sccache-0.20.1`, never `FF_SCCACHE`'s
+  `<root>/tools` one, which a fenced worker on macOS or Linux could swap; it runs it inside the player fence
+  (`machine/playerFence.ts`, nothing opened to writes) with PATH, the home and temp variables and `SCCACHE_SERVER_PORT` only
+  (`SystemRoot` too on Windows, where the fence is none). Until an update places that copy, or where the fence cannot run, the
+  breaker is off, with one log line. The daemon's slot sweep gets none of the `FF_SCCACHE*` / `FF_COMPILE_CACHE_*` variables
+  either. **The daemon never starts a server**: it is not
   inside the fence that agents and their builds run in (Seatbelt, Landlock, the low-integrity launcher), and a server it started
   would run the slot's rustc and proc-macros outside it. The slot's next server is started by its own client, the build's sccache or
   `ffu-slot take` / `where`, inside the fence, and it reads `SCCACHE_CONF`, so it comes up with the local level alone, whatever
