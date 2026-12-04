@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
 import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
-import { pinnedGh, pinnedRust, pinnedUv } from './sharedCaches.ts';
+import { pinnedAgy, pinnedGh, pinnedRust, pinnedUv } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { pinnedAgentPython } from '../server/agentPython.ts';
@@ -156,6 +156,8 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
     bash: [gitDir && o.root ? path.join(agentGitDir(o.root), 'bin', 'bash.exe') : 'bash', ['--version']],
     // w7004 step 4: the pinned gh agents and the daemon run, once it is placed (sharedCaches.ts pinnedGh), else PATH's.
     gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
+    // w8014: the pinned Antigravity CLI agents run, once it is placed (sharedCaches.ts pinnedAgy), else PATH's.
+    agy: [(o.root || o.appDir ? pinnedAgy(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'agy', ['--version']],
     python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
     // w7004 step 6: the python agents run, the pinned one once it is placed (server/agentPython.ts pinnedAgentPython), else
     // PATH's by its absolute path; a Microsoft Store alias is never run (it opens the Store), and its value says so.

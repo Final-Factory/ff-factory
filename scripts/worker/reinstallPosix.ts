@@ -12,10 +12,10 @@ import { DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from '../../server/gitLfsPin.ts';
 import { DAEMON_RUST_FOLDER } from '../../server/rustPin.ts';
-import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../../server/uvGhPin.ts';
+import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../../server/uvGhPin.ts';
 
 /** What stays in the daemon folder across a reinstall: the pinned node, Python, git-lfs, uv, gh and rust and their archives (tools.sh), so no download again. */
-export const KEEP_IN_DAEMON = [DAEMON_NODE_FOLDER, 'node-package', DAEMON_PYTHON_FOLDER, 'python-package', DAEMON_GIT_LFS_FOLDER, 'git-lfs-package', DAEMON_UV_FOLDER, 'uv-package', DAEMON_GH_FOLDER, 'gh-package', DAEMON_RUST_FOLDER];
+export const KEEP_IN_DAEMON = [DAEMON_NODE_FOLDER, 'node-package', DAEMON_PYTHON_FOLDER, 'python-package', DAEMON_GIT_LFS_FOLDER, 'git-lfs-package', DAEMON_UV_FOLDER, 'uv-package', DAEMON_GH_FOLDER, 'gh-package', DAEMON_AGY_FOLDER, 'agy-package', DAEMON_RUST_FOLDER];
 
 export interface InPlaceAside {
   root: string;

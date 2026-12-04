@@ -104,7 +104,7 @@ test("every worker's brief carries it: a sandbox on a machine (w510: the portal 
     assert.ok(brief.includes(MERGE_RULES), `${name}: merge your own pull request`);
     // The game repo's trunk: a PR into master the worker merges; the trunk rules themselves are CLAUDE.md's.
     assert.match(brief, /ff-pr push --base master/, `${name}: ff-pr opens the PR into master`);
-    assert.match(brief, /git fetch origin && git merge origin\/master/, `${name}: merge origin/master, never rebase a pushed branch`);
+    assert.match(brief, /only when `git merge-tree --write-tree HEAD origin\/master` exits 1 \(a conflict\) `git merge origin\/master`/, `${name}: merge origin/master only on a conflict, never rebase a pushed branch`);
     assert.match(brief, /gh pr create --base master.*gh pr merge <n> --merge/, `${name}: open a PR into master, merge it`);
     assert.match(brief, /Never force-push anywhere/, `${name}: never force-push`);
     assert.ok(!/origin\/develop|HEAD:develop|rebase origin/.test(brief), `${name}: no develop flow left`);

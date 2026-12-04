@@ -13,6 +13,11 @@
   or from a clone of ff-factory:
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1
 
+  Every run writes its whole output, with no credential in it, to <root>\logs\install-<time>-<random>.log (the newest 30
+  are kept; a run refused before the root holds an install writes it to the temp folder as ff-worker-install-*.log) and
+  prints that path last (w8016). Run at a person's PowerShell prompt it leaves the window open and puts its exit code in
+  $LASTEXITCODE; run with -File, -Command, -NonInteractive or from a pipe, it exits with that code as before.
+
 .PARAMETER CredentialFile
   A file holding the credential, for an unattended run (tests). Without it the credential is asked for, hidden.
 
@@ -276,6 +281,111 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# --- how the run ends, and its log (w8016, docs/worker-install.md "The installer's log")
+# Run the documented way, `& ([scriptblock]::Create((irm .../install.ps1))) -Update ...` (or `irm ... | iex`) at a
+# person's PowerShell prompt, an `exit` ends that whole PowerShell and closes its window with the report in it (LothLaptop,
+# w8016; measured on BEAST: a -NoExit window's scriptblock `exit 3` closed the window). So every way out goes through
+# Stop-Install, which unwinds to the end of this script; there it exits with the code where the host ends anyway (a
+# script file: -File, `& .\install.ps1`; a `powershell -Command`/-EncodedCommand/-NonInteractive run: the portal's
+# ssh rollout, the ops worker, CI read that exit code) and at a prompt that lives on sets $global:LASTEXITCODE and returns.
+# Everything it prints, node's worker.ts output included, also goes to a log under <root>\logs (until a root holds an
+# install: the temp folder), whose path it prints at the end. The machine credential is never printed or logged.
+$ffRun = @{ Code = $null; Log = $null; Pending = (New-Object System.Collections.Generic.List[string]); Header = '' }
+function Stop-Install([int]$code) { $ffRun.Code = $code; throw 'ff-install-stop' }
+function Write-Log([string]$text) {
+    # A credential-looking token never reaches the file, whatever printed it.
+    $text = $text -replace 'ffm_[A-Za-z0-9_\-]+', 'ffm_(hidden)'
+    if (-not $ffRun.Log) { $ffRun.Pending.Add($text); return }
+    try { [IO.File]::AppendAllText($ffRun.Log, "$text`r`n", (New-Object Text.UTF8Encoding $true)) } catch { $null = $_ }
+}
+function Say([string]$text) { Write-Host $text; Write-Log $text }
+function Get-TempBase { if ($env:TEMP) { $env:TEMP } elseif ($env:TMPDIR) { $env:TMPDIR } else { [IO.Path]::GetTempPath() } }
+# A new file of its own each run (a random part and CreateNew: never one that is already there), the oldest trimmed.
+function New-RunLog([string]$dir, [string]$prefix) {
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $file = Join-Path $dir ("$prefix-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([guid]::NewGuid().ToString('N').Substring(0, 6)).log")
+    $s = New-Object IO.FileStream($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write); $s.Dispose()
+    Get-ChildItem -LiteralPath $dir -Filter "$prefix-*.log" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip 30 | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    $file
+}
+# Where this run's log goes: <root>\logs once the root holds an install (not for -Reinstall, which empties and moves the
+# root while it runs), else the temp folder; Close-RunLog moves a temp log into the root's logs once there is an install.
+function Open-RunLog {
+    if ($ffRun.Log) { return }
+    try {
+        if ($Root -and -not $Reinstall -and (Test-Path -LiteralPath (Join-Path $Root 'root.json'))) { $ffRun.Log = New-RunLog (Join-Path $Root 'logs') 'install' }
+        else { $ffRun.Log = New-RunLog (Get-TempBase) 'ff-worker-install' }
+    } catch {
+        Write-Host "(This run's output is not logged: $($_.Exception.Message))"
+        $ffRun.Log = $null; return
+    }
+    $pending = @($ffRun.Pending); $ffRun.Pending.Clear()
+    Write-Log $ffRun.Header
+    foreach ($line in $pending) { Write-Log $line }
+}
+function Close-RunLog {
+    Open-RunLog
+    if (-not $ffRun.Log) { return }
+    $logs = $(if ($Root) { Join-Path $Root 'logs' } else { '' })
+    if ($logs -and (Split-Path -Parent $ffRun.Log) -ne $logs -and (Test-Path -LiteralPath (Join-Path $Root 'root.json'))) {
+        try {
+            $to = New-RunLog $logs 'install'
+            Copy-Item -LiteralPath $ffRun.Log -Destination $to -Force
+            Remove-Item -LiteralPath $ffRun.Log -Force -ErrorAction SilentlyContinue
+            $ffRun.Log = $to
+        } catch { $null = $_ }
+    }
+    Write-Host "This run's full output (no secrets in it): $($ffRun.Log)"
+}
+# node worker.ts, its stdout and stderr shown as they come and logged; its exit code returned.
+function Invoke-WorkerTs($stdin, [string[]]$a) {
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $enc = $null
+    try { $enc = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { $enc = $null }
+    try {
+        $global:LASTEXITCODE = $null
+        $stdin | & $node.Path @a 2>&1 | ForEach-Object {
+            if ($_ -is [Management.Automation.ErrorRecord]) {
+                $m = $_.Exception.Message
+                Say $(if ($m -eq 'System.Management.Automation.RemoteException') { '' } else { $m })
+            } else { Say ([string]$_) }
+        }
+        # node that did not start sets no exit code: a failure, never a 0.
+        $(if ($null -eq $global:LASTEXITCODE) { 1 } else { $global:LASTEXITCODE })
+    } finally {
+        if ($enc) { try { [Console]::OutputEncoding = $enc } catch { $null = $_ } }
+        $ErrorActionPreference = $eap
+    }
+}
+# 'exit' where the host ends with this script anyway, so its exit code is the run's; 'return' at a prompt that lives on.
+# $hostArgs: the host's command line ([Environment]::GetCommandLineArgs()); $fromFile: run as a script file.
+function Get-EndMode([string[]]$hostArgs, [bool]$fromFile, [bool]$inputRedirected) {
+    if ($fromFile) { return 'exit' }
+    $valued = @('executionpolicy', 'windowstyle', 'version', 'psconsolefile', 'inputformat', 'outputformat', 'configurationname', 'workingdirectory', 'settingsfile', 'custompipename')
+    $noExit = $false
+    for ($i = 1; $i -lt $hostArgs.Count; $i++) {
+        $a = [string]$hostArgs[$i]
+        if ($a -eq '-') { return $(if ($noExit) { 'return' } else { 'exit' }) }
+        if ($a -match '^[-/](.+)$') {
+            $n = $Matches[1].ToLower()
+            if ($n.Length -ge 3 -and 'noexit'.StartsWith($n)) { $noExit = $true; continue }
+            if ($n.Length -ge 4 -and 'noninteractive'.StartsWith($n)) { return 'exit' }
+            if ($n -eq 'ec' -or 'command'.StartsWith($n) -or 'encodedcommand'.StartsWith($n) -or 'file'.StartsWith($n)) { return $(if ($noExit) { 'return' } else { 'exit' }) }
+            if (@($valued | Where-Object { $_.StartsWith($n) }).Count) { $i++ }
+            continue
+        }
+        # A bare word: Windows PowerShell runs it as the command (pwsh as the file); the host ends after it.
+        return $(if ($noExit) { 'return' } else { 'exit' })
+    }
+    if ($inputRedirected) { return 'exit' }
+    'return'
+}
+
+try {
+$ffRun.Header = "$(Get-Date -Format o) install.ps1 $(if ($Reinstall) { '-Reinstall' } elseif ($Tools) { '-Tools' } elseif ($Update) { '-Update' } else { 'install' }) (PowerShell $($PSVersionTable.PSVersion), as $([Environment]::UserName) on $([Environment]::MachineName)): $(($PSBoundParameters.GetEnumerator() | Sort-Object Key | ForEach-Object { if ($_.Value -is [switch]) { "-$($_.Key)" } else { "-$($_.Key) $($_.Value)" } }) -join ' ')"
+if ($Root) { Open-RunLog }
+
 # An ssh session's PATH may lack Git for Windows and Node.js (w629): add the standard folders that exist, after what is
 # there. This run's PATH only; the daemon's task runs in the user's own logon environment.
 foreach ($d in @((Join-Path $env:ProgramFiles 'Git\cmd'), (Join-Path $env:ProgramFiles 'Git\mingw64\bin'), (Join-Path $env:ProgramFiles 'nodejs'))) {
@@ -292,22 +402,22 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 # such a clone. An update (or -Owner) gives what it makes back to the task's user (icacls /setowner, as the portal's ssh
 # deploy does), so it may run elevated: an administrator's ssh session always is (BEAST, w613).
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -and -not $Update -and -not $Tools -and -not $Reinstall -and -not $Owner) {
-    Write-Host 'Run this from a normal PowerShell, not as administrator: the one step that needs admin rights (the firewall rules) asks for them itself.'
-    exit 2
+    Say 'Run this from a normal PowerShell, not as administrator: the one step that needs admin rights (the firewall rules) asks for them itself.'
+    Stop-Install 2
 }
 
 if ($Reinstall) {
-    if (-not $Root) { Write-Host '-Reinstall needs -Root (the root of the install to make again).'; exit 2 }
-    if (-not (Test-Path -LiteralPath (Join-Path $Root 'root.json'))) { Write-Host "$Root holds no worker install to make again (no root.json)."; exit 2 }
+    if (-not $Root) { Say '-Reinstall needs -Root (the root of the install to make again).'; Stop-Install 2 }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'root.json'))) { Say "$Root holds no worker install to make again (no root.json)."; Stop-Install 2 }
 } elseif ($Update -or $Tools) {
     # Asks nothing (an ssh session has no console to answer in): the install that is there says everything else.
-    if (-not $Root) { Write-Host '-Update and -Tools need -Root (the root of the install to update).'; exit 2 }
+    if (-not $Root) { Say '-Update and -Tools need -Root (the root of the install to update).'; Stop-Install 2 }
     # A root that moved onto its Dev Drive (w1070) left moved.json in the folder it was installed into, and a move stopped
     # part way its journal: worker.ts follows both.
-    if (-not (Test-Path -LiteralPath (Join-Path $Root 'root.json')) -and -not (Test-Path -LiteralPath (Join-Path $Root 'moved.json')) -and -not (Test-Path -LiteralPath (Join-Path $Root 'root-move.json'))) { Write-Host "$Root holds no worker install (no root.json): install it first, without -Update."; exit 2 }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'root.json')) -and -not (Test-Path -LiteralPath (Join-Path $Root 'moved.json')) -and -not (Test-Path -LiteralPath (Join-Path $Root 'root-move.json'))) { Say "$Root holds no worker install (no root.json): install it first, without -Update."; Stop-Install 2 }
 } else {
 # --- the questions, all at the start
-Write-Host 'FF Factory worker install. Everything this machine''s worker uses goes in one folder (the root).'
+Say 'FF Factory worker install. Everything this machine''s worker uses goes in one folder (the root).'
 if (-not $Root) { $Root = Ask 'Root folder (any empty or new folder on a fast drive with 200+ GB free, e.g. D:\ffw)' '' }
 if (-not $PortalUrl) { $PortalUrl = Ask 'Portal URL' 'https://' }
 if (-not $MaxSandboxes) { $MaxSandboxes = [int](Ask 'Sandboxes at once' '3') }
@@ -320,7 +430,8 @@ if ($CredentialFile) {
     $secure = Read-Host 'Machine credential from the portal (ffm_..., hidden)' -AsSecureString
     $credential = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
 }
-if (-not $Root -or -not $PortalUrl -or -not $credential) { Write-Host 'The root, the portal URL and the credential are all needed.'; exit 2 }
+if (-not $Root -or -not $PortalUrl -or -not $credential) { Say 'The root, the portal URL and the credential are all needed.'; Stop-Install 2 }
+Open-RunLog
 }
 
 # --- the tools this script itself needs: node 22.6+ and git 2.48+ (the rest is checked by worker.ts)
@@ -336,17 +447,17 @@ function Find-Node {
     if ($best) { [pscustomobject]@{ Path = $best; Version = $bestv } }
 }
 function Offer-Winget([string]$what, [string]$id) {
-    Write-Host "$what is needed."
+    Say "$what is needed."
     # Only a person's explicit "y" installs anything: an unattended run (no console, -CredentialFile) never does.
     $interactive = [Environment]::UserInteractive -and -not $CredentialFile -and -not [Console]::IsInputRedirected
     if ($interactive -and (Ask "Install it now with winget ($id)? [y/N]" 'N') -match '^[Yy]') {
         winget install --id $id -e --accept-source-agreements --accept-package-agreements
-        if ($LASTEXITCODE -eq 0) { Write-Host 'Installed. Open a new PowerShell (so the PATH has it) and run this installer again.' }
-        else { Write-Host "winget could not install it (exit $LASTEXITCODE). Install it with: winget install --id $id -e" }
+        if ($LASTEXITCODE -eq 0) { Say 'Installed. Open a new PowerShell (so the PATH has it) and run this installer again.' }
+        else { Say "winget could not install it (exit $LASTEXITCODE). Install it with: winget install --id $id -e" }
     } else {
-        Write-Host "Install it with: winget install --id $id -e   then run this installer again."
+        Say "Install it with: winget install --id $id -e   then run this installer again."
     }
-    exit 2
+    Stop-Install 2
 }
 $node = Find-Node
 if (-not $node -or $node.Version -lt [version]'22.6') { Offer-Winget 'Node.js 22.6 or newer' 'OpenJS.NodeJS.LTS' }
@@ -361,7 +472,7 @@ if (-not $gitv -or $gitv -lt [version]'2.48') { Offer-Winget "git 2.48 or newer 
 $Ref = $Ref.Trim()
 $pinned = $Ref -match '^[0-9a-fA-F]{40}$'
 if ($pinned) { $Ref = $Ref.ToLower() }
-elseif ($Ref -match '^[0-9a-fA-F]{7,39}$') { Write-Host "-Ref $Ref looks like a short commit id: pass the full 40-character id (or a branch name). Nothing was changed."; exit 2 }
+elseif ($Ref -match '^[0-9a-fA-F]{7,39}$') { Say "-Ref $Ref looks like a short commit id: pass the full 40-character id (or a branch name). Nothing was changed."; Stop-Install 2 }
 $temp = $null
 if (-not $Source -and $PSScriptRoot) {
     $here = Resolve-Path (Join-Path $PSScriptRoot '..\..') -ErrorAction SilentlyContinue
@@ -376,18 +487,18 @@ if (-not $Source) {
         git init --quiet $temp
         if ($LASTEXITCODE -eq 0) { git -C $temp -c credential.helper= -c credential.interactive=never fetch --quiet --depth 1 --no-tags https://github.com/Final-Factory/ff-factory.git $Ref }
         if ($LASTEXITCODE -eq 0) { git -C $temp -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD }
-        if ($LASTEXITCODE -ne 0) { Write-Host "Could not download ff-factory at commit $Ref (an anonymous git fetch of that commit failed): nothing was changed."; exit 2 }
+        if ($LASTEXITCODE -ne 0) { Say "Could not download ff-factory at commit $Ref (an anonymous git fetch of that commit failed): nothing was changed."; Stop-Install 2 }
     } else {
         git -c credential.helper= -c credential.interactive=never clone --quiet --depth 1 --branch $Ref https://github.com/Final-Factory/ff-factory.git $temp
-        if ($LASTEXITCODE -ne 0) { Write-Host 'Could not download the installer (git clone ff-factory failed).'; exit 2 }
+        if ($LASTEXITCODE -ne 0) { Say 'Could not download the installer (git clone ff-factory failed).'; Stop-Install 2 }
     }
     $Source = $temp
 }
 if ($pinned) {
     # The code that runs must be the commit asked for, to the id, wherever it came from; else nothing is changed.
     $head = (git -C $Source rev-parse HEAD | Out-String).Trim().ToLower()
-    if ($head -ne $Ref) { Write-Host "-Ref $Ref, but the installer's checkout ($Source) is at $(if ($head) { $head } else { 'no commit git can read' }): refusing, nothing was changed."; exit 2 }
-    Write-Host "The installer and the daemon code: ff-factory $Ref (pinned, -Ref)."
+    if ($head -ne $Ref) { Say "-Ref $Ref, but the installer's checkout ($Source) is at $(if ($head) { $head } else { 'no commit git can read' }): refusing, nothing was changed."; Stop-Install 2 }
+    Say "The installer and the daemon code: ff-factory $Ref (pinned, -Ref)."
 }
 
 $flags = @('--disable-warning=ExperimentalWarning')
@@ -402,24 +513,22 @@ if ($Reinstall) {
     if ($DevDriveMaxGB) { $argv += @('--dev-drive-max-gb', $DevDriveMaxGB) }
     if ($DevDriveSkip) { $argv += @('--dev-drive-skip', $DevDriveSkip) }
     try {
-        $null | & $node.Path @argv
-        $code = $LASTEXITCODE
+        $code = Invoke-WorkerTs $null $argv
     } finally {
         if ($temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    exit $code
+    Stop-Install $code
 }
 if ($Tools) {
     # The latest agent tools (final-factory-agents' plugins) for Claude Code on this PC (w1476): stops nothing.
     $argv = $flags + @((Join-Path $Source 'scripts\worker\worker.ts'), 'tools', '--root', $Root)
     if ($Owner) { $argv += @('--owner', $Owner) }
     try {
-        $null | & $node.Path @argv
-        $code = $LASTEXITCODE
+        $code = Invoke-WorkerTs $null $argv
     } finally {
         if ($temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    exit $code
+    Stop-Install $code
 }
 if ($Update) {
     $argv = $flags + @((Join-Path $Source 'scripts\worker\worker.ts'), 'update', '--root', $Root)
@@ -470,12 +579,11 @@ if ($Update) {
     # A local checkout given with -Source is the daemon code too: no download at all.
     if ($Source -and -not $temp) { $argv += @('--source', $Source) }
     try {
-        $null | & $node.Path @argv
-        $code = $LASTEXITCODE
+        $code = Invoke-WorkerTs $null $argv
     } finally {
         if ($temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    exit $code
+    Stop-Install $code
 }
 $argv = $flags + @((Join-Path $Source 'scripts\worker\worker.ts'), 'install', '--root', $Root, '--portal-url', $PortalUrl,
     '--max-sandboxes', $MaxSandboxes, '--max-agents-per-sandbox', $MaxAgentsPerSandbox, '--max-unity', $MaxUnity,
@@ -506,10 +614,23 @@ if ($MoveToDevDrive) { $argv += '--move-to-dev-drive' }
 if ($DevDriveMaxGB) { $argv += @('--dev-drive-max-gb', $DevDriveMaxGB) }
 if ($DevDriveSkip) { $argv += @('--dev-drive-skip', $DevDriveSkip) }
 try {
-    $credential | & $node.Path @argv
-    $code = $LASTEXITCODE
+    $code = Invoke-WorkerTs $credential $argv
 } finally {
     $credential = $null
     if ($temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
 }
-exit $code
+Stop-Install $code
+} catch {
+    if ($null -eq $ffRun.Code) {
+        # An error no step caught: shown and logged, and the run fails (as an uncaught error did before w8016).
+        Say "FAILED: $($_.Exception.Message)"
+        Write-Log "$($_.InvocationInfo.PositionMessage)"
+        $ffRun.Code = 1
+    }
+} finally {
+    # Also after Ctrl+C (the w8031 review): the log is closed and its path printed.
+    Close-RunLog
+}
+if ((Get-EndMode ([Environment]::GetCommandLineArgs()) ([bool]$MyInvocation.MyCommand.Path) ([Console]::IsInputRedirected)) -eq 'exit') { exit $ffRun.Code }
+# A person's PowerShell prompt (w8016): the window and the report stay; $LASTEXITCODE holds the code.
+$global:LASTEXITCODE = $ffRun.Code

@@ -949,6 +949,11 @@ not caught by the guard; the read log (above) shows it. The PATH barrier (above)
 Before this, a fenced Mac worker read everything in the owner's home outside the root: measured on m5 (2026-11-25), a
 fenced worker's `env -u GH_TOKEN gh auth status` said "Logged in to github.com account bryding (keyring)".
 
+A live check of these paths from a fenced worker names the owner's home in full (`/Users/<owner>/.ssh`), never `~` or
+`$HOME`: a worker's `HOME` is its own `<root>/home/workers/<slot>`, so `~/.config/gh` there is the worker's own gh folder,
+which is open by design (measured on m3, w6347, 2026-12-03: `~/.config/gh` opened, `/Users/benryding/.config/gh` was
+refused with EPERM).
+
 - **What is closed** (machine/ownerSecrets.ts `ownerSecretPaths`, `ownerReadDenied`): the gh login's folder
   (`GH_CONFIG_DIR` or `~/.config/gh`), `~/.ssh`, every browser profile (Chrome, Edge, Brave, Chromium, Firefox, Opera,
   Arc, Vivaldi, Safari and `~/Library/Cookies`), and the login keychain (`~/Library/Keychains`; Linux
@@ -1211,6 +1216,40 @@ deletion up and an orchestrator had to find a machine with a working gh login (w
 
 Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `server/protectedBranches.ts`. Tests:
 `server/branchDelete.test.ts`.
+
+## rm -r over a folder holding a junction: refused on Windows (w6266 warned, w8067 refuses)
+
+On Windows, Git Bash's `rm -rf` on a folder that holds a junction deletes the folder the junction points at, then fails on
+the junction (w6252, w6264, measured). A junction made in a worker session stores its target as `\??\Global\X:\...`, which
+lstat calls a plain folder; a folder entry's `isSymbolicLink()` calls it a link. The worker prompt says to delete a folder
+with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`) is the backstop:
+- before a Bash command with `rm -r`, `rm -rf` or `rm --recursive` runs, it reads the folders it names (`$TMPDIR`, `$TMP`,
+  `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
+  substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
+  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Not read (the command
+  runs): a `bash -c` nested inside another one's double quotes (`\"`), and a `cd` in a subshell carries on past its `)`;
+- it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000
+  entries or 200 ms), reading each folder entry by entry so a huge flat folder stops at the budget too;
+- a link found: **refused**, naming `` cmd //c rd //s //q "<winpath>" `` and Remove-Item (config `junctionRmFence` "on",
+  unset). The path is quoted outside cmd's own string: w8074's review measured that `cmd //c "rd /s /q <path>"` reads a
+  path with a space as two folders and deleted the wrong one. A tree holding a real symlink (`lstatLink=true`), which
+  Git Bash's `rm` would only unlink, is refused too: rare (0 in the warn week), and `rd` deletes it just as well;
+- a walk that runs out of budget: the command runs, with a note to use `rd` if the folder may hold a junction (a measured
+  full walk of a 7,901-entry node_modules took 124 to 553 ms on LothDesktop, too slow to finish in the hook);
+- one line per command to daemon.log and the portal log (the `junctionRm` signal):
+  `junction rm (w8067, refused|warn): <session> hit target="…" link="…" lstatLink=<bool> unfinished target="…"`.
+
+The w6266 warn week (2026-11-27 to 12-04, LothDesktop and BEAST) logged 0 real hits, 0 likely false positives and 1
+unfinished walk (a node_modules).
+
+**The recovery switch, which needs nobody at the machine:** config `junctionRmFence`, an owner's key (`set_app_config` or
+the portal's settings).
+- `"on"` (unset) refuses.
+- `"warn"` only warns and lets the command run, as in w6266.
+
+The portal sends the mode in each worker's launch spec, so a change reaches a worker at its next turn. A daemon older than
+w8067 ignores the field and only warns. A scan that throws lets the command run, and the refusal names the `rd` command to
+run instead.
 
 ## Per-slot fence (w5616, stage 3 of w5544, macOS and Linux)
 

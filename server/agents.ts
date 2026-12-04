@@ -2442,7 +2442,13 @@ export class Agents {
     const prHeads = new Map<string, PrHealth | undefined>();
     for (const raw of prs) {
       const m = /^\s*ci:\s*/i.exec(raw);
-      const ref = m ? prRefOf(raw.slice(m[0].length)) : undefined;
+      // w8060: a merge wait's pull request is read too, so a wait on the worker's own PR merging is refused (workerBlocked).
+      if (!m) {
+        const own = prRefOf(raw);
+        if (own && !prHeads.has(own)) prHeads.set(own, await this.readPrHealth(own));
+        continue;
+      }
+      const ref = prRefOf(raw.slice(m[0].length));
       if (!ref) continue;
       const problem = await this.ciWaitProblem(ref, head, arming);
       prHeads.set(ref, problem?.pr);
@@ -7083,7 +7089,7 @@ When what remains is only waiting for another request to close or a pull request
 You cannot file a request. Briefs for new requests (a design approved to build in stages, a follow-up a person asked for) go to \`mcp__machine__hand_up_requests\`, one item each: your requester's orchestrator files them, and your DONE closes the request once they are filed or dropped. To wait on one, end with \`wNNN: still open: blocked on the follow-up I handed up\`: once it is filed you are Blocked on it and resumed, with its id, when it closes (at once, with its outcome, if it closed already); read_work shows your follow-ups' ids and states. Never write "I couldn't file" or "someone needs to file" instead.
 
 ${project.integration === 'pull-request' ? `## Waiting on CI
-When what remains is CI on your pull request (you merge it on green, or fix it on red: Your pull requests below), do not poll it with \`wake_me\` or \`gh pr checks\`/\`gh run view\` calls: a poll sits up to a whole interval after the checks finish, holding a sandbox, and each call re-reads your whole context. Commit, then run \`ff-pr push\` (the first time with \`--base <branch> --title "<title>" --body-file <file>\`): in one call it merges origin/<base> in (it stops and names the files on a conflict), pushes, opens the PR, and checks the push landed (a push that silently failed leaves no CI to wait for), then prints the \`head\` and \`prs\` to wait with; on exit 1 fix what it names instead of waiting. Stop your Unity editor if nothing of yours needs it (\`mcp__machine__unity\` stop), then call \`mcp__machine__blocked_on\` with that \`head\` and \`prs: ["ci:<owner/repo>#<n>"]\` (the \`ci:\` prefix waits for its checks to finish, green or red, not for its merge) and what, and end your turn with a \`wNNN: still open: blocked on CI on <PR>\` line. FF Factory reads the checks every 2 minutes and resumes you within about 4 minutes of them finishing, green or red; then \`ff-pr merge\` merges on green (\`--match-head-commit\`) or names the red run to read (\`gh run view <run> --log-failed\`) and fix; \`ff-pr status\` reads without merging. Where \`ff-pr\` is missing, do those steps with git and gh, comparing \`git rev-parse HEAD\` with \`gh pr view <n> --json headRefOid,mergeable\`. Meanwhile, with your editor stopped, no batch run in flight and your work pushed, your sandbox takes other work: you are placed again on your branch when you resume, back in it if it is still free, else in another on this ${mac} (the message says where).
+When what remains is CI on your pull request (you merge it on green, or fix it on red: Your pull requests below), do not poll it with \`wake_me\` or \`gh pr checks\`/\`gh run view\` calls: a poll sits up to a whole interval after the checks finish, holding a sandbox, and each call re-reads your whole context. Commit, then run \`ff-pr push\` (the first time with \`--base <branch> --title "<title>" --body-file <file>\`): in one call it merges origin/<base> in only when the branch conflicts with it (it stops and names the files; never merge it in just to refresh CI or before merging: the PR's run already tests the merge with the base, and the base's batch catches the rest), pushes, opens the PR, and checks the push landed (a push that silently failed leaves no CI to wait for), then prints the \`head\` and \`prs\` to wait with; on exit 1 fix what it names instead of waiting. Stop your Unity editor if nothing of yours needs it (\`mcp__machine__unity\` stop), then call \`mcp__machine__blocked_on\` with that \`head\` and \`prs: ["ci:<owner/repo>#<n>"]\` (the \`ci:\` prefix waits for its checks to finish, green or red, not for its merge) and what, and end your turn with a \`wNNN: still open: blocked on CI on <PR>\` line. FF Factory reads the checks every 2 minutes and resumes you within about 4 minutes of them finishing, green or red; then \`ff-pr merge\` merges on green (\`--match-head-commit\`) or names the red run to read (\`gh run view <run> --log-failed\`) and fix; \`ff-pr status\` reads without merging. Where \`ff-pr\` is missing, do those steps with git and gh, comparing \`git rev-parse HEAD\` with \`gh pr view <n> --json headRefOid,mergeable\`. Meanwhile, with your editor stopped, no batch run in flight and your work pushed, your sandbox takes other work: you are placed again on your branch when you resume, back in it if it is still free, else in another on this ${mac} (the message says where).
 ` : ''}
 ## Coming back later
 Plain \`sleep\` in the shell and the Monitor tool do NOT bring you back once your turn ends. To come back later (an import, a build, a test run; CI on your own PR is "Waiting on CI" above), call \`mcp__machine__wake_me\` with minutes and a note, then end your turn. Do not poll in the foreground for more than a few minutes. A check-in more than ${RELEASE_AFTER_MS / 60_000} minutes away lets your sandbox take other work while you are stopped, if your worktree is clean (everything committed, no untracked files; your branch stays yours): you may then resume in another sandbox on this ${mac}, on your branch, and that message says where. Keep the check-in within ${RELEASE_AFTER_MS / 60_000} minutes when your editor or a run in it must stay untouched.
@@ -7095,7 +7101,7 @@ Plain \`sleep\` in the shell and the Monitor tool do NOT bring you back once you
 ${publicIdentityLine(this.cfg)}${light ? `In this light folder your repository is your own clone: branch, commit, push and open its pull request there with git and gh (\`ff-pr\` in that clone), never on the ${project.name} main clone.
 ` : ''}To change branches${light ? ` of a game sandbox (never yours here)` : ''}, ALWAYS call \`mcp__machine__switch_branch\`, never \`git switch\` / \`git checkout <branch>\` yourself; it is refused while the editor runs (stop it first) or a nightly or unity-slot batch build holds the sandbox. \`git checkout -- <path>\` and \`git restore\` for files are fine.
 A remote feature branch you no longer need (a probe, a diagnostic branch, a closed PR's) you delete yourself, on any repo: \`git push origin --delete <branch>\` or \`gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>\`. The guard refuses master, main and release branches; never ask the orchestrator to delete a feature branch for you.
-${light ? '' : project.integration === 'pull-request' ? `The user wants work landing on the game repo's \`master\` often, through pull requests. Commit on \`${branch}\` as you reach good checkpoints. When a piece is done and verified (compiles, tests pass, per the repo's CLAUDE.md), \`ff-pr push --base master --title ... --body-file ...\` merges origin/master in, pushes your branch, opens its PR into master and checks the push landed ("Waiting on CI" above); without ff-pr: \`git fetch origin && git merge origin/master\`, re-verify if the merge pulled in changes, \`git push -u origin ${branch}\`, \`gh pr create --base master\`. Merge it once its verification is done and CI is green (\`ff-pr merge\`, or \`gh pr merge <n> --merge\`). The trunk rules are CLAUDE.md's "\`master\` is the one trunk" (no direct push to master, never rebase a pushed branch, never develop) and "Unfinished content goes behind a feature toggle". Never force-push anywhere.` : `Commit on \`${branch}\` as you reach good checkpoints. This project takes no pull requests and runs no CI: how finished work lands is in "This deployment" below. Never force-push anywhere.`}
+${light ? '' : project.integration === 'pull-request' ? `The user wants work landing on the game repo's \`master\` often, through pull requests. Commit on \`${branch}\` as you reach good checkpoints. When a piece is done and verified (compiles, tests pass, per the repo's CLAUDE.md), \`ff-pr push --base master --title ... --body-file ...\` merges origin/master in only when your branch conflicts with it, pushes your branch, opens its PR into master and checks the push landed ("Waiting on CI" above); without ff-pr: \`git fetch origin\`, and only when \`git merge-tree --write-tree HEAD origin/master\` exits 1 (a conflict) \`git merge origin/master\`, resolve and re-verify; then \`git push -u origin ${branch}\`, \`gh pr create --base master\`. Merge it once its verification is done and CI is green (\`ff-pr merge\`, or \`gh pr merge <n> --merge\`). The trunk rules are CLAUDE.md's "\`master\` is the one trunk" (no direct push to master, never rebase a pushed branch, never develop) and "Unfinished content goes behind a feature toggle". Never force-push anywhere.` : `Commit on \`${branch}\` as you reach good checkpoints. This project takes no pull requests and runs no CI: how finished work lands is in "This deployment" below. Never force-push anywhere.`}
 
 ${attachmentRules('mcp__machine__fetch_attachment')}
 
@@ -7258,6 +7264,8 @@ A report is for a person who asked for one, and people want very few. File one w
         tmpWriteFence: this.cfg.tmpWriteFence ?? 'on',
         // w5920: a slotless worker's cargo build of ffu outside its slots is refused (config ffuSlotFence "warn" is the recovery switch).
         ffuSlotFence: this.cfg.ffuSlotFence ?? 'on',
+        // w8067: a Windows worker's rm -r of a folder holding a junction is refused (config junctionRmFence "warn" is the recovery switch).
+        junctionRmFence: this.cfg.junctionRmFence ?? 'on',
         // w3670: it reads the daemon's logs and other non-secret files in that protected folder (server/daemonReads.ts).
         daemonReads: { dir: appDirOf(m), ...(m.root ? { root: m.root } : {}) },
         // w936: a request of this worker's was granted work in the machine's main clone (an older daemon ignores it).
@@ -8889,7 +8897,7 @@ ${w.repo ?? ''}
                 item = `; recorded in the ledger as ${id}`;
               }
               const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
-              const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: each merges origin/main before pushing and the later pull request resolves the conflicts.` : '';
+              const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: the later pull request merges origin/main in and resolves the conflicts (only on a conflict).` : '';
               const lightNote = movedFrom ? ` It is in a new light agent folder, not in ${movedFrom} (not free): ${w ? `${w.id} needs` : 'work without a request needs'} an agent slot only${w ? ` (${needsHow(w)})` : ''}, so it has no editor, no slot player and no game tree there (w5924, w6931). If it needs them, stop_agent it, mark it needs game (decide_work seat "game") and start it in a FREE game sandbox.` : '';
               return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${this.cfg.defaultModel}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
             };
@@ -10559,6 +10567,24 @@ ${w.repo ?? ''}
         wrap(async (a) => o.conditionalDecisions(chat(), a)),
       ),
       tool(
+        'ci_hold',
+        "A repo-wide CI hold (w7945): \"PR CI on <repo> waits for PRs X, Y, Z merging\", when a person has queued PR CI cancelled on purpose so some pull requests go first. Set it BEFORE the runs are cancelled: a worker woken by a cancel before the hold is told only to look for a message, then re-run once. Set it with repo, prs, request (the open request it serves; it lifts when that closes) and why (the person's words); only for an owner: a personal orchestrator for its owner in a turn they started (or with `words`, their earlier message quoted verbatim), the dispatcher only in a turn that owner started by writing to it, with no relayed message joined (`for`). At once every worker whose whole wait is CI in that repo (but CI on the hold's own PRs, and the request it serves) waits for those PRs instead, its pending check-ins are cancelled, and a worker in a turn is told once not to re-run its CI; a stopped worker is not woken. A held wait is still read: one that passes, fails or conflicts is given back at once and wakes its worker as ever. A CI wait set there later runs as usual, and is held only if its runs end cancelled. The workers of the hold's own PRs and request are told to re-run theirs at once. When every PR has merged (or closed), when lifted, or after 24 h, each held request gets its CI wait back, one a minute, and its worker is woken once: when its re-run finishes, or after 15 minutes with none, to re-run it once itself. `lift` (an id such as \"w7942.h1\") lifts one; without arguments it lists the holds.",
+        {
+          repo: z.string().optional().describe('The repo whose PR CI waits, "owner/repo", e.g. "Final-Factory/ffu".'),
+          prs: z.array(z.number().int().positive()).max(20).optional().describe('The pull request numbers in that repo that go first, e.g. [1605, 1606, 1607].'),
+          request: z.string().optional().describe('The open request the hold serves, e.g. "w7942".'),
+          why: z.string().optional().describe("Why, in the person's words."),
+          for: z.string().optional().describe('The dispatcher only: the person whose decision the hold (or the lift) is.'),
+          words: z.string().optional().describe("A personal orchestrator outside its person's own turn: their words that asked for it, verbatim from their message."),
+          lift: z.string().optional().describe('The id of a hold to lift, e.g. "w7942.h1".'),
+        },
+        wrap(async (a) => {
+          const said = o.ciHold(chat(), a);
+          this.blockerWatch?.kick();
+          return said;
+        }),
+      ),
+      tool(
         'clear_crash_hold',
         "Clear a crash hold your person said yes to (w3740): after a machine went offline mid-turn under a request's game player or timed leg, FF Factory holds that request's player launches on that machine (the guard refuses them) until a person clears it. `request`, `machine` and `words`, your person's yes verbatim from their message, in a turn of theirs; without arguments it lists the holds. Ask the machine's person first, with what the runs so far did to it; never clear one on your own judgment.",
         {
@@ -10805,7 +10831,14 @@ ${w.repo ?? ''}
             if (!v.ok) throw new Error(v.problem);
             if ('optedOut' in v && w) o.noteOnRequest(w.id, `decide_work ask without previews, though ${w.id} has review media (no_previews, w2478): "${v.optedOut}"`);
           }
-          const out = o.decide({ ...a, action: a.action as (typeof DECISIONS)[number] | undefined, ...(checked && 'asks' in checked ? { asks: checked.asks } : {}) });
+          // w8065: a block's pull requests as GitHub reads them, so its own-PR check reads their Request and Part of lines.
+          const prHeads = new Map<string, PrHealth | undefined>();
+          if (a.action === 'block')
+            for (const b of [...(a.blockers ?? []), ...(a.blocker ? [a.blocker] : [])]) {
+              const ref = b?.kind === 'pr' && b.ref ? prRefOf(b.ref) : undefined;
+              if (ref && !prHeads.has(ref)) prHeads.set(ref, await this.readPrHealth(ref));
+            }
+          const out = o.decide({ ...a, action: a.action as (typeof DECISIONS)[number] | undefined, ...(checked && 'asks' in checked ? { asks: checked.asks } : {}), ...(prHeads.size ? { prHeads } : {}) });
           if (a.action === 'block') this.blockerWatch?.kick();
           if (linkTitle) for (const sid of a.session_ids ?? []) this.sessions.setTitle(sid.trim(), linkTitle);
           return withWarnings(out, checked && 'warnings' in checked ? checked.warnings : []);

@@ -46,7 +46,7 @@ import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.ts';
-import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
+import { ensureAgentAgy, ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
@@ -1263,19 +1263,168 @@ export { unityEditors };
 /** Give paths made by an elevated run to `owner` (Windows; `recursive`: every file under them). Exported for migrate.ts. */
 export async function giveTo(owner: string, paths: string[], recursive = true) {
   if (!isWin) return;
-  for (const p of paths.filter((x) => fs.existsSync(x))) await must(`giving ${p} to ${owner}`, 'icacls', [p, '/setowner', owner, ...(recursive ? ['/T'] : []), '/C', '/Q']);
+  for (const p of paths) for (const g of givePlan(p, recursive)) await must(`giving ${g.path} to ${owner}`, 'icacls', giveArgs(g, owner));
+}
+
+/** w8015: the icacls arguments for one step of givePlan (/T only on a folder the plan found free of links). Exported for its test. */
+export const giveArgs = (g: { path: string; recursive: boolean }, owner: string) => [g.path, '/setowner', owner, ...(g.recursive ? ['/T'] : []), '/C', '/Q'];
+
+/**
+ * w8015: what to run icacls on to give `p` (and, `recursive`, everything under it) without its /T ever walking more than that.
+ * Measured on BEAST (icacls of Windows 11 26200): `icacls <file> /setowner X /T` gives every file of that name in the whole
+ * tree under the file's folder (each loose file in the root cost a walk of the root, hours on LothDesktop), through
+ * junctions too, and so does a missing file's name (exit 0); a folder's /T goes through a junction, /L or not. So a file is
+ * given alone, a link is not given (nor walked), and a folder is walked here first: a folder with no link anywhere under it
+ * is one /T; one with a link is given alone and its entries one by one, the links left out. Nothing when `p` is gone.
+ * Exported for its test.
+ */
+export function givePlan(p: string, recursive = true): { path: string; recursive: boolean }[] {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return []; // gone (or a link lstat cannot read, review w7023): nothing to give
+  }
+  if (st.isSymbolicLink() || isLink(p)) return [];
+  if (!st.isDirectory() || !recursive) return [{ path: p, recursive: false }];
+  return giveTree(p);
+}
+
+function giveTree(dir: string): { path: string; recursive: boolean }[] {
+  let es: fs.Dirent[];
+  try {
+    es = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [{ path: dir, recursive: true }]; // not readable here: given as before w8015
+  }
+  // A Dirent is a link for every reparse point (junctions, symlinks), read from the listing itself: no lstat per file.
+  let split = false;
+  const files: string[] = [];
+  const subs: { path: string; recursive: boolean }[][] = [];
+  for (const e of es) {
+    const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) split = true;
+    else if (e.isDirectory()) {
+      const s = giveTree(p);
+      if (s.length !== 1 || !s[0].recursive) split = true;
+      subs.push(s);
+    } else files.push(p);
+  }
+  if (!split) return [{ path: dir, recursive: true }];
+  return [{ path: dir, recursive: false }, ...files.map((f) => ({ path: f, recursive: false })), ...subs.flat()];
 }
 
 /** Everything in the root to `owner`, but the sandboxes' own trees: a sandbox moved in by a rename keeps its owner. */
 async function giveRoot(l: Layout, owner: string) {
-  await giveTo(owner, [l.root, l.sandboxes], false);
+  for (const g of giveRootList(l)) await giveTo(owner, [g.path], g.recursive);
+}
+
+/**
+ * What giveRoot hands to giveTo, in order (each then goes through givePlan). Exported for its test (w8045 review w8048:
+ * both layouts, the daemon's folder in the root or in a Dev Drive root's host folder, never walk a retired app copy).
+ */
+export function giveRootList(l: Pick<Layout, 'root' | 'sandboxes' | 'daemon' | 'secrets'>): { path: string; recursive: boolean }[] {
+  const out: { path: string; recursive: boolean }[] = [{ path: l.root, recursive: false }, { path: l.sandboxes, recursive: false }];
   // A root on its Dev Drive keeps the daemon's folder and the credential in the host folder (w1070): those too.
-  if (path.dirname(l.daemon) !== l.root) await giveTo(owner, [l.daemon, l.secrets]);
+  const daemonInRoot = path.resolve(path.dirname(l.daemon)) === path.resolve(l.root);
+  if (!daemonInRoot) out.push({ path: l.secrets, recursive: true }, ...daemonGiveList(l.daemon));
   // Not through the Dev Drive's junctions (w900: that is the sandboxes' and the seed's whole trees), nor the attached VHDX.
   const skip = (e: string) => e === 'sandboxes' || e === 'devdrive.vhdx' || isLink(path.join(l.root, e));
   const entries = fs.readdirSync(l.root).filter((e) => !skip(e));
-  await giveTo(owner, entries.filter((e) => e !== path.basename(workerClaudeDir(l.root))).map((e) => path.join(l.root, e)));
-  for (const g of entries.includes(path.basename(workerClaudeDir(l.root))) ? giveList(workerClaudeDir(l.root), [SLOT_HOMES_CHILD, '*']) : []) await giveTo(owner, [g.path], g.recursive);
+  // w8045: the daemon's folder without its retired app copies (daemonGiveList).
+  const daemonName = daemonInRoot ? path.basename(l.daemon) : undefined;
+  const claudeName = path.basename(workerClaudeDir(l.root));
+  for (const e of entries) if (e !== claudeName && e !== daemonName) out.push({ path: path.join(l.root, e), recursive: true });
+  if (daemonName && entries.includes(daemonName)) out.push(...daemonGiveList(l.daemon));
+  if (entries.includes(claudeName)) out.push(...giveList(workerClaudeDir(l.root), [SLOT_HOMES_CHILD, '*']));
+  return out;
+}
+
+/**
+ * w8045: a daemon app copy no daemon runs: `app.old-<stamp>` (installScript's aside when app.old could not be removed, a
+ * file still open), `app.failed` (a rolled-back update's code), `app.broken*` (one set aside by hand). `app.old` itself is
+ * the rollback's code. Every app copy was given to the owner while it was `app`, so none is given again: on LothDesktop
+ * 160 `app.old-*` copies (about 1.3 million files) made giveRoot's icacls walk of the daemon folder take hours.
+ */
+export const RETIRED_APP = /^app\.(?:old|failed|broken)(?:[-.].*)?$/i;
+
+/** w8045: what giveRoot gives in the daemon's folder: the folder itself (no /T), then each entry but the retired app copies, a whole tree. Exported for its test. */
+export function daemonGiveList(daemon: string): { path: string; recursive: boolean }[] {
+  let es: string[];
+  try {
+    es = fs.readdirSync(daemon);
+  } catch {
+    // Not listable here: the folder alone, never its /T (that walks every retired copy again; review w8048).
+    return fs.existsSync(daemon) ? [{ path: daemon, recursive: false }] : [];
+  }
+  return [{ path: daemon, recursive: false }, ...es.filter((e) => !RETIRED_APP.test(e)).map((e) => ({ path: path.join(daemon, e), recursive: true }))];
+}
+
+/**
+ * w8045: the retired app copies an update keeps, newest first (2): installScript sets `app.old` aside as `app.old-<stamp>`
+ * when a file in it is still open, and nothing removed those, 160 on LothDesktop. Nothing reads them (a rollback uses
+ * app.old and app.failed only, codeHeal.ts, linkJob.ts, machineDeployWin.ts rollbackScript), so they are kept only to
+ * look at what was left open; app.old and app.failed are never pruned.
+ */
+export const KEEP_RETIRED_APPS = 2;
+
+/**
+ * w8045: the prunable copies in `daemon` past the newest `keep`, oldest first: `app.old-*` and `app.broken*`, no link.
+ * Newest by the `yyyyMMddHHmmss` stamp installScript puts in the name (review w8048: a copy a prune left half-removed has
+ * a new modified time, so mtime would keep it as one of the newest); a copy with no stamp (app.broken*, a hand-made one)
+ * counts as older than every stamped one, its modified time only ordering those among themselves. Exported for its test.
+ */
+export function retiredAppsToPrune(daemon: string, keep = KEEP_RETIRED_APPS): string[] {
+  let es: fs.Dirent[];
+  try {
+    es = fs.readdirSync(daemon, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found: { p: string; s: string; t: number }[] = [];
+  for (const e of es) {
+    if (!e.isDirectory() || e.isSymbolicLink() || !/^app\.(?:old-.+|broken.*)$/i.test(e.name)) continue;
+    const p = path.join(daemon, e.name);
+    try {
+      found.push({ p, s: /^app\.old-(\d{14})$/i.exec(e.name)?.[1] ?? '', t: fs.lstatSync(p).mtimeMs });
+    } catch {
+      /* gone meanwhile */
+    }
+  }
+  const newest = (a: (typeof found)[0], b: (typeof found)[0]) => (a.s !== b.s ? (a.s < b.s ? 1 : -1) : b.t - a.t || (a.p < b.p ? 1 : -1));
+  return found.sort(newest).slice(keep).reverse().map((x) => x.p);
+}
+
+/**
+ * w8045: how long one update prunes (review w8048): it runs inside the portal's ssh install run (machineRollout.ts installMs,
+ * 15 minutes) before the daemon is seen online, and a first prune of LothDesktop's 160 copies may take longer than that
+ * on its disk. Oldest first; what is left goes at the next update.
+ */
+export const PRUNE_BUDGET_MS = 90_000;
+
+/** w8045: remove the retired app copies past the newest KEEP_RETIRED_APPS, oldest first, for at most `budgetMs`; one that cannot go (a file open) is left and named. */
+export function pruneRetiredApps(daemon: string, out: (s: string) => void = say, budgetMs = PRUNE_BUDGET_MS, now: () => number = Date.now): void {
+  const drop = retiredAppsToPrune(daemon);
+  if (!drop.length) return;
+  const end = now() + budgetMs;
+  const left: string[] = [];
+  let removed = 0;
+  let i = 0;
+  for (; i < drop.length && now() < end; i++) {
+    try {
+      fs.rmSync(drop[i], { recursive: true, force: true, maxRetries: 2 });
+      removed++;
+    } catch {
+      left.push(path.basename(drop[i]));
+    }
+  }
+  const later = drop.length - i;
+  out(
+    `Removed ${removed} retired daemon app copies (app.old-*, app.broken*), keeping the newest ${KEEP_RETIRED_APPS} (w8045)` +
+      (left.length ? `; ${left.length} could not go yet (a file still open): ${left.slice(0, 5).join(', ')}${left.length > 5 ? ', ...' : ''}` : '') +
+      (later ? `; ${later} left for the next update (this one prunes for ${Math.round(budgetMs / 1000)} s)` : '') +
+      '.',
+  );
 }
 
 /**
@@ -2425,6 +2574,9 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
 
   // The portal's ssh, its second half (w568): this machine's host keys pinned there, and its ssh tried.
   if (o.ssh !== false) await registerPortalSsh(o);
+  // w8045: after the ssh key step; at most PRUNE_BUDGET_MS of the portal's 15-minute ssh run (review w8048), oldest
+  // first: what a long pile leaves goes at the next update.
+  pruneRetiredApps(l.daemon);
   // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
   // declined prompt still exits 0); an update says it at its end, after the restart.
   if (!o.update) await helperBaselineReport(l, m, 'warn');
@@ -3660,8 +3812,8 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
-  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts) and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
-  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
+  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), w8014: Google's Antigravity CLI (agy) the same way, and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
+  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentAgy(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
   // w7864: the pinned sccache (server/agentSccache.ts, every OS) and its local cache folder, for the ffu builds' shared compile cache; a WARNING when it cannot be placed, and builds run without the cache.
