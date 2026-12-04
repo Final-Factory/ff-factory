@@ -86,6 +86,14 @@ export interface SlotCacheTool {
   lateClone?: true;
   /** Not on this OS. */
   platforms?: NodeJS.Platform[];
+  /**
+   * w8088: what bounds the seed's size. "entries": past SEED_CAP_BYTES its oldest entries (by when they reached the seed,
+   * none younger than SEED_KEEP_MS) go, down to SEED_PRUNE_TO of the cap: a missing one is only downloaded again. "uv": `uv
+   * cache prune` keeps it (sharedCaches.ts UvCachePruner, daily) and each slot's clone (SlotCaches.pruneUvClones). "warn":
+   * an entry's loss is no plain download (a Playwright browser goes only with `playwright install`), so past the cap the
+   * daily line says so and nothing goes. A tool with no merge rule never grows its seed.
+   */
+  bound?: "entries" | "uv" | "warn";
 }
 
 /**
@@ -105,6 +113,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
   {
     dir: "uv",
     env: "UV_CACHE_DIR",
+    bound: "uv",
     merge: {
       dirs: [{ top: /^archive-v\d+$/, depth: 1 }],
       files: [/^wheels-v\d+$/],
@@ -114,14 +123,17 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     dir: "pip",
     env: "PIP_CACHE_DIR",
     merge: { files: [/^http(-v\d+)?$/, /^wheels$/] },
+    bound: "entries",
   },
-  { dir: "npm", env: "npm_config_cache", merge: { files: [/^_cacache$/] } },
+  // npm: an index entry whose content is gone, or content no index names, is a miss and fetched again (cacache checks integrity)
+  { dir: "npm", env: "npm_config_cache", merge: { files: [/^_cacache$/] }, bound: "entries" },
   {
     dir: path.join("nuget", "packages"),
     env: "NUGET_PACKAGES",
     merge: { dirs: [{ top: /^[^.]/, depth: 1, done: ".nupkg.metadata" }] },
+    bound: "entries",
   },
-  { dir: "upm", env: "UPM_CACHE_ROOT", merge: { files: [/^(?!.*\.lock$)./] } },
+  { dir: "upm", env: "UPM_CACHE_ROOT", merge: { files: [/^(?!.*\.lock$)./] }, bound: "entries" },
   { dir: "dotnet", env: "DOTNET_CLI_HOME", lateClone: true },
   {
     dir: "ms-playwright",
@@ -129,6 +141,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     merge: {
       dirs: [{ top: /^[^.]/, depth: 0, done: "INSTALLATION_COMPLETE" }],
     },
+    bound: "warn",
   },
   { dir: "cargo", env: "CARGO_HOME", lateClone: true },
 ];
@@ -233,6 +246,17 @@ export interface SlotCachesDeps {
   refreshMs?: number;
   /** How long tick waits for `sandboxes` before it gives up for this tick (default SANDBOXES_MS). */
   sandboxesMs?: number;
+  /** w8088: how long a gone sandbox's folder must be untouched before it goes (default GONE_MS). */
+  goneMs?: number;
+  /** w8088: how long one tick may spend removing gone sandboxes' folders (default PRUNE_BUDGET_MS). */
+  pruneBudgetMs?: number;
+  /**
+   * w8088: `uv cache prune` of one folder (a slot's uv clone): the bytes it freed, or the error. uv waits by itself while
+   * another uv process uses that cache, and removes only what no environment or wheel pointer names. Missing: not pruned.
+   */
+  pruneUv?: (dir: string) => Promise<{ bytes?: number; error?: string }>;
+  /** w8088: the size a seed with a bound keeps under (default SEED_CAP_BYTES). */
+  seedCapBytes?: number;
 }
 
 export const REFRESH_MS = 24 * 3600_000;
@@ -247,6 +271,66 @@ export const QUIET_MS = 60_000;
 export const SANDBOXES_MS = 120_000;
 /** How long the idle check waits for what holds the trees (machine/unitySlots.ts holds; its Windows listing may take 60 s). */
 export const HOLDS_MS = 90_000;
+/**
+ * w8088: the cache folder of a sandbox the pool no longer lists (a light agent folder that was deleted) goes once nothing in
+ * it changed for this long. Nothing can use it meanwhile (a sandbox's environment names only its own folder), so the wait
+ * only covers a folder whose sandbox is being made or listed late; a day is far past any of those.
+ */
+export const GONE_MS = 24 * 3600_000;
+/** w8088: how long one tick spends removing gone sandboxes' folders before it leaves the rest for the next tick. */
+export const PRUNE_BUDGET_MS = 5 * 60_000;
+/** w8088: a gone sandbox's folder is renamed to this prefix first, so no half-removed folder keeps its sandbox's name. */
+export const GONE_PREFIX = ".ff-gone-";
+/** w8088: how often each listed slot's uv clone gets `uv cache prune` (measured: 3.1 of 4.0 GB of a day-old clone went). */
+export const UV_SLOT_PRUNE_MS = 24 * 3600_000;
+/** w8088: how often the seeds' sizes are read and bounded. */
+export const SEED_CHECK_MS = 24 * 3600_000;
+/** w8088: a seed with a bound stays under this (measured 2026-12-04 on LothDesktop: the largest, uv, 2.4 GB; npm 0.8 GB). */
+export const SEED_CAP_BYTES = 5 * 2 ** 30;
+/** w8088: a seed over its cap is trimmed down to this share of it, so the next day does not trim again. */
+export const SEED_PRUNE_TO = 0.8;
+/** w8088: an entry younger than this never goes from a seed, whatever its size: the slots cloned lately rely on it. */
+export const SEED_KEEP_MS = 30 * 24 * 3600_000;
+
+/**
+ * w8088: the newest change in a slot's cache folder, two levels down (the folder, each cache in it and their first level),
+ * from lstat so a link is never followed. mtime only: a change of rights (the installer's ownership pass, w8082) is no use. A tool writes its entries there (uv's archive-v0, npm's _cacache, cargo's registry),
+ * so a folder in use shows it; a gone sandbox's folder only ages. An entry that cannot be read counts as changed now (kept).
+ */
+export function lastTouched(dir: string, depth = 2): number {
+  let newest = 0;
+  // Review of w8088: Node 24.22.1 on Windows answers lstat of a junction as a plain folder (measured on LothDesktop's ReFS
+  // V:); readdir's entries and isLink (realpath) see it. So a folder is gone into only when readdir called it a folder.
+  const walk = (p: string, d: number) => {
+    try {
+      newest = Math.max(newest, fs.lstatSync(p).mtimeMs);
+    } catch {
+      newest = Infinity;
+      return;
+    }
+    if (d === 0) return;
+    let es: fs.Dirent[];
+    try {
+      es = fs.readdirSync(p, { withFileTypes: true });
+    } catch {
+      newest = Infinity;
+      return;
+    }
+    for (const e of es) {
+      const q = path.join(p, e.name);
+      if (e.isDirectory() && !e.isSymbolicLink()) walk(q, d - 1);
+      else walk(q, 0);
+    }
+  };
+  if (isLink(dir)) return Infinity;
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return fs.lstatSync(dir).mtimeMs;
+  } catch {
+    return Infinity;
+  }
+  walk(dir, depth);
+  return newest;
+}
 
 /** `p`, or a rejection naming `what` once `ms` pass with no answer. */
 export function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -337,6 +421,39 @@ export function mergeEntries(
     walk(top.name);
   }
   return out;
+}
+
+/** An entry's bytes (a folder's files, never through a link) and its own mtime. */
+export function entrySize(p: string): { bytes: number; mtime: number } {
+  let bytes = 0;
+  let mtime = 0;
+  try {
+    const st = fs.lstatSync(p);
+    mtime = st.mtimeMs;
+    if (!st.isDirectory() || isLink(p)) return { bytes: st.isFile() ? st.size : 0, mtime };
+  } catch {
+    return { bytes, mtime: Number.MAX_SAFE_INTEGER };
+  }
+  const walk = (d: string) => {
+    let list: fs.Dirent[];
+    try {
+      list = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of list) {
+      const q = path.join(d, e.name);
+      if (e.isDirectory() && !e.isSymbolicLink()) walk(q);
+      else if (e.isFile())
+        try {
+          bytes += fs.lstatSync(q).size;
+        } catch {
+          // gone meanwhile
+        }
+    }
+  };
+  walk(p);
+  return { bytes, mtime };
 }
 
 /**
@@ -444,7 +561,9 @@ export class SlotCaches {
   private retryAsked = false;
 
   async tick(): Promise<string | undefined> {
-    if (this.d.setting === "off" || this.busy) return undefined;
+    if (this.busy) return undefined;
+    // w8088: under off no slot folder is made or named, but those made under warn or on still go once their sandbox does.
+    if (this.d.setting === "off") return this.offTick();
     this.busy = true;
     try {
       let line = await this.pass();
@@ -453,10 +572,116 @@ export class SlotCaches {
         this.retryAt.clear();
         line = (await this.pass()) ?? line;
       }
-      return line;
+      // w8088: then the folders of sandboxes the pool no longer lists, from the list this tick read (none when it failed).
+      const known = this.known;
+      this.known = undefined;
+      const pruned = known ? await this.pruneGone(known) : undefined;
+      if (known) this.pruneUvClones(known);
+      const seeds = this.boundSeeds();
+      return [line, pruned, seeds].filter(Boolean).join("; ") || undefined;
     } finally {
       this.busy = false;
     }
+  }
+
+  /** Under off: only the folders of gone sandboxes, from a fresh read of the pool (none when it fails). */
+  private async offTick(): Promise<string | undefined> {
+    if (!fs.existsSync(slotCachesRoot(this.d.root))) return undefined;
+    this.busy = true;
+    try {
+      const all = await within(Promise.resolve(this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes");
+      return await this.pruneGone(new Set(all.filter((s) => okSandboxId(s.id)).map((s) => s.id)));
+    } catch {
+      return undefined;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private uvRunning?: Promise<void>;
+  private uvPrunedAt = new Map<string, number>();
+  /**
+   * w8088: a listed slot's uv clone grows all day (each environment it builds unpacks wheels into archive-v0; measured
+   * 2026-12-04 on LothDesktop: 8.5 GB in slot4's against 2.4 GB in the seed), and the refresh that replaces it waits for an
+   * idle sandbox. So each one gets `uv cache prune` once per UV_SLOT_PRUNE_MS, counted from its last prune or its clone:
+   * uv removes only entries no environment or wheel pointer of that cache names, and waits while a uv process uses it, so
+   * no warm environment goes cold. One at a time, in the background (a prune that waits for a busy cache holds no tick); a
+   * failed one is tried again after RETRY_MS. Never through a link: the clone must be a plain folder from the root down.
+   */
+  pruneUvClones(known: Set<string>): Promise<void> | undefined {
+    const run = this.d.pruneUv;
+    if (!run || this.uvRunning) return this.uvRunning;
+    const root = this.d.root;
+    const now = this.now();
+    for (const id of known) {
+      const dir = path.join(slotCacheDir(root, id), "uv");
+      const since = this.uvPrunedAt.get(id) ?? readMarker(slotCacheDir(root, id))?.made ?? 0;
+      if (now - since < UV_SLOT_PRUNE_MS || !fs.existsSync(dir)) continue;
+      if (!plainDirAt(dir, root, path.relative(root, dir))) continue;
+      this.uvPrunedAt.set(id, now);
+      this.uvRunning = run(dir)
+        .then(({ bytes, error }) => {
+          if (error) {
+            this.uvPrunedAt.set(id, now - UV_SLOT_PRUNE_MS + RETRY_MS);
+            this.d.log(`slot caches: uv cache prune of ${id}'s clone: ${error.slice(0, 200)}; tried again in ${RETRY_MS / 60_000} min (w8088)`);
+          } else this.d.log(`slot caches: uv cache prune of ${id}'s clone: freed ${((bytes ?? 0) / 2 ** 30).toFixed(2)} GB (w8088)`);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.uvRunning = undefined;
+        });
+      return this.uvRunning;
+    }
+    return undefined;
+  }
+
+  private seedsCheckedAt = -Infinity;
+  /**
+   * w8088: once per SEED_CHECK_MS, each seed's size against its cap (SlotCacheTool.bound). An "entries" seed over the cap
+   * loses its oldest entries (by mtime: when the entry reached the seed, as merge-back never rewrites one) down to
+   * SEED_PRUNE_TO of the cap, never one younger than SEED_KEEP_MS; a slot that needs a removed one downloads it and gives it
+   * back at its next refresh. A "warn" seed over the cap is only said. A seed below a link is left alone. Runs inside the
+   * tick (the daemon's own write to the seeds, as merge-back is).
+   */
+  boundSeeds(): string | undefined {
+    const now = this.now();
+    if (now - this.seedsCheckedAt < SEED_CHECK_MS) return undefined;
+    this.seedsCheckedAt = now;
+    const cap = this.d.seedCapBytes ?? SEED_CAP_BYTES;
+    const gb = (b: number) => `${(b / 2 ** 30).toFixed(2)} GB`;
+    const seedRoot = sharedCacheDir(this.d.root);
+    const said: string[] = [];
+    for (const t of this.seeds()) {
+      if (!t.merge || !t.bound || t.bound === "uv") continue;
+      const seed = path.join(seedRoot, t.dir);
+      if (!fs.existsSync(seed) || !plainDirAt(seed, seedRoot, t.dir)) continue;
+      const entries = mergeEntries(seed, t.merge, Number.MAX_SAFE_INTEGER, 0).map((e) => ({ ...e, ...entrySize(path.join(seed, e.rel)) }));
+      let total = entries.reduce((a, e) => a + e.bytes, 0);
+      if (total <= cap) continue;
+      if (t.bound === "warn") {
+        said.push(`${t.dir} is ${gb(total)}, over its ${gb(cap)} cap; its entries are not removed (a lost one is no plain download)`);
+        continue;
+      }
+      const was = total;
+      let gone = 0;
+      for (const e of entries.sort((a, b) => a.mtime - b.mtime)) {
+        if (total <= cap * SEED_PRUNE_TO || now - e.mtime < SEED_KEEP_MS) break;
+        const p = path.join(seed, e.rel);
+        try {
+          if (isLink(p)) continue;
+          fs.rmSync(p, { recursive: e.dir, force: true });
+          total -= e.bytes;
+          gone++;
+        } catch {
+          // the next day tries again
+        }
+      }
+      said.push(`${t.dir} was ${gb(was)}, over its ${gb(cap)} cap: removed its ${gone} oldest entr${gone === 1 ? "y" : "ies"}, now ${gb(total)}${total > cap ? ` (the rest is younger than ${SEED_KEEP_MS / 86_400_000} days)` : ""}`);
+    }
+    if (!said.length) return undefined;
+    const line = `slot caches: seeds: ${said.join("; ")} (w8088)`;
+    this.d.log(line);
+    return line;
   }
 
   /**
@@ -488,12 +713,102 @@ export class SlotCaches {
     }
   }
 
+  /** w8088: the sandboxes this tick's pass read from the pool; undefined when that read failed. */
+  private known?: Set<string>;
+  /** w8088: gone sandboxes whose prune failed, and when it may be tried again (RETRY_MS), so one stuck folder logs hourly. */
+  private goneRetryAt = new Map<string, number>();
+
+  /**
+   * w8088 (lothsahn: "Shouldn't that cache clean up?"): remove the cache folder of each sandbox the pool no longer lists.
+   * Light agent folders come and go (agent1 ... agent51 on LothDesktop), and nothing removed their clones: each held a whole
+   * copy of the seeds and its own cargo home. A folder goes only when:
+   * - the pool answered this tick with at least one sandbox (an empty or failed answer removes nothing);
+   * - its name is no sandbox the pool lists (compared without case, so a doubt keeps it);
+   * - it is a plain folder (never a link or junction, and never through one: cache/slots itself must be plain too);
+   * - nothing in it, two levels down, changed for GONE_MS.
+   * What it downloaded that the seed lacks goes back to the seed first (mergeBack, as a refresh does), so removing it never
+   * makes the next slot download again; then it is renamed to .ff-gone-<id>-<time> and removed (a link inside it is removed
+   * as a link: rd /s /q and rm -rf never follow one). A leftover .ff-gone- folder (a daemon stopped mid-remove) is removed at
+   * the next tick. At most PRUNE_BUDGET_MS a tick. A sandbox listed again later gets a new clone from the seed (pass, ensure).
+   */
+  async pruneGone(known: Set<string>): Promise<string | undefined> {
+    if (known.size === 0) return undefined;
+    const root = this.d.root;
+    const slots = slotCachesRoot(root);
+    if (!fs.existsSync(slots)) return undefined;
+    if (!plainDirAt(slots, root, path.relative(root, slots))) {
+      const l = `slot caches: ${slots} is a link or junction, or lies below one; gone sandboxes' folders are left alone (w8088)`;
+      if ((this.goneRetryAt.get("") ?? -Infinity) <= this.now()) {
+        this.goneRetryAt.set("", this.now() + RETRY_MS);
+        this.d.log(l);
+      }
+      return l;
+    }
+    const lower = new Set([...known].map((s) => s.toLowerCase()));
+    const t0 = this.now();
+    const over = () => this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS);
+    const removed: string[] = [];
+    const failed: string[] = [];
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(slots, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    // A remove the daemon did not finish (it stopped or the remove failed): the folder is no sandbox's any more.
+    for (const e of entries) {
+      if (!e.name.startsWith(GONE_PREFIX) || over()) continue;
+      const p = path.join(slots, e.name);
+      if (isLink(p) || !e.isDirectory()) continue;
+      await this.d.removeTree(p).catch(() => undefined);
+    }
+    let waiting = 0;
+    for (const e of entries) {
+      const id = e.name;
+      if (!okSandboxId(id) || id.startsWith(".") || lower.has(id.toLowerCase())) continue;
+      if ((this.goneRetryAt.get(id) ?? -Infinity) > this.now()) continue;
+      if (over()) break;
+      const dir = path.join(slots, id);
+      if (isLink(dir) || !e.isDirectory()) continue;
+      if (this.now() - lastTouched(dir) < (this.d.goneMs ?? GONE_MS)) {
+        waiting++;
+        continue;
+      }
+      try {
+        let merged = 0;
+        const seedRoot = sharedCacheDir(root);
+        for (const t of this.seeds()) {
+          const own = path.join(dir, t.dir);
+          const seed = path.join(seedRoot, t.dir);
+          if (!t.merge || isLink(own) || !fs.existsSync(own)) continue;
+          fs.mkdirSync(seed, { recursive: true });
+          if (plainDirAt(seed, seedRoot, t.dir))
+            merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(dir, ".ff-merge"), this.d.lockIn);
+        }
+        const away = path.join(slots, `${GONE_PREFIX}${id}-${this.now()}`);
+        fs.renameSync(dir, away);
+        await this.d.removeTree(away);
+        if (fs.existsSync(away)) throw new Error(`${away} is still there after removing it`);
+        this.goneRetryAt.delete(id);
+        removed.push(merged ? `${id} (${merged} new entr${merged === 1 ? "y" : "ies"} merged back first)` : id);
+      } catch (err) {
+        this.goneRetryAt.set(id, this.now() + RETRY_MS);
+        failed.push(`${id} (${(err as Error).message.split("\n")[0].slice(0, 200)})`);
+      }
+    }
+    if (!removed.length && !failed.length) return undefined;
+    const line = `slot caches: removed the folders of ${removed.length} sandbox${removed.length === 1 ? "" : "es"} the pool no longer lists, each untouched for ${Math.round((this.d.goneMs ?? GONE_MS) / 3600_000)} h${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}${waiting ? `; ${waiting} more wait until they are that old` : ""} (w8088)`;
+    this.d.log(line);
+    return line;
+  }
+
   /** One sandbox at most: the first that lacks a cache, else the first idle one due its refresh. */
   private async pass(): Promise<string | undefined> {
     try {
       const all = (
         await within(Promise.resolve(this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes")
       ).filter((s) => okSandboxId(s.id));
+      this.known = new Set(all.map((s) => s.id));
       // First the sandboxes with no clone or a part of one, idle or not (a clone of a seed nobody else writes is safe while
       // a worker runs: its own folder is made beside, renamed in, and named in the environment only from its next run on).
       // Counted cache by cache (w6284); no clone at all goes first, and one that just failed waits RETRY_MS or retryNow.
