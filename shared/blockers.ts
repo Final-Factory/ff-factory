@@ -159,6 +159,24 @@ export function ownPrMerge(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedIn
   return ownsPr(w, ref, h) || (!!h?.headRef && !h.requests?.length && branchCarriesRequest(h.headRef, w.id));
 }
 
+/**
+ * w8065: whose leg of request `w` pull request `ref` is, for a wait by its worker `waiter`: `mine` when its head is the
+ * waiter's own sandbox branch, `other` when another worker on `w` with work left has it open (its head is that worker's
+ * sandbox branch, that worker waits on its CI, or that worker is mid-turn on `w` while the head is not the waiter's), else
+ * undefined (no leg tells: ownPrMerge decides by the request). Ownership by the request alone made leg B of a fan-out unable
+ * to wait on leg A's pull request merging, and cleared such a wait with "merge it yourself" (w8062's review of #1921).
+ */
+export type PrLeg = 'mine' | 'other' | undefined;
+
+/**
+ * w8065: ownPrMerge for one worker of the request: the request's own pull request is the waiter's unless another leg has it
+ * open (PrLeg `other`). Being on the waiter's sandbox branch alone never makes it the waiter's: a reviewer whose sandbox sits
+ * on another request's branch may wait on that PR merging.
+ */
+export function ownPrMergeBy(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef'> | undefined, leg: PrLeg): boolean {
+  return leg !== 'other' && ownPrMerge(w, ref, h);
+}
+
 /** w8060: the refusal blocked_on answers for a wait on the caller's own pull request merging. */
 export function ownPrMergeRefusal(ref: string, w: string): string {
   return (
@@ -405,6 +423,8 @@ export interface BlockerFacts {
   github?: { open: GithubIncidentRef[]; resolvedAt?: number };
   /** w907: a pull request's head and mergeability; undefined when it cannot be read. */
   prHealth?: (ref: string) => PrHealth | undefined;
+  /** w8065: whose leg of the request a pull request is, for a wait set by worker `waiter` (PrLeg); absent: by the request. */
+  prLeg?: (w: WorkItem, waiter: string, ref: string, h: PrHealth) => PrLeg;
   /** w829: since when (ms) a pull request's checks could not be read, and why; undefined while they can be. */
   ciUnreadable?: (ref: string) => { since: number; why: string; rateLimited?: boolean } | undefined;
   /** A pull request's state (w754, the pr blocker): open, merged, or closed without merging; undefined when unknown. */
@@ -639,7 +659,10 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       if (h?.state === 'open' && h.conflict && ownsPr(waiter ? f.work(waiter) : undefined, b.ref, h)) return { state: 'clear', why: conflictText(b.ref, h.conflict.base) };
       // w8060: a wait on the waiting request's own pull request merging (set before blocked_on refused one) waits on nothing
       // but its own worker: it clears, so a compound gate whose other parts cleared resumes that worker (gatesCleared).
-      if (h?.state === 'open' && ownPrMerge(waiter ? f.work(waiter) : undefined, b.ref, h))
+      // w8065: leg B of a fan-out waiting on leg A's pull request is a real wait: by the setter's leg, not the request.
+      const ww = waiter ? f.work(waiter) : undefined;
+      const setter = gateSetter(b);
+      if (h?.state === 'open' && ownPrMergeBy(ww, b.ref, h, ww && setter && b.ref ? f.prLeg?.(ww, setter, b.ref, h) : undefined))
         return { state: 'clear', why: `${b.ref} is ${waiter}'s own pull request, which nothing merges but its worker (w8060): wait on its CI (ci:${b.ref}) and merge it yourself on green` };
       return late(p?.text ?? `PR ${b.ref} is open`);
     }
