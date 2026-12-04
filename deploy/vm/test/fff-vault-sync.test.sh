@@ -438,11 +438,59 @@ evil=$(printf 'vault-../../x\tclaude\t-\tben\towner\tworkers\t*\t%s\tabcd\t0\n' 
 evil+=$(printf '\nvault-ben-2\tclaude\t-\t../../etc\towner\tworkers\t*\t%s\tabcd\t0' "$fp12")
 evil+=$(printf '\nvault-ben-3\tclaude\t-\tben\towner\tworkers; touch /tmp/pwned\t*\t%s\tabcd\t0' "$fp12")
 evil+=$(printf '\nvault-ben-4\tclaude\t-\tben\towner\tworkers\t*; id\t%s\tabcd\t0' "$fp12")
+evil+=$(printf '\nvault-ben-5\tclaude\t-\tben\towner\treleases;id\t*\t%s\tabcd\t0' "$fp12")
+evil+=$(printf '\nvault-ben-6\tgemini\t-\tben\towner\tworkers\t../x\t%s\tabcd\t0' "$fp12")
 out=$(FAKE_MANIFEST_EXTRA=$evil pull); secret=$out; noleak "$good"
 [ "$(find "$T/etc/secrets" -type f | sort | sed "s|$T/etc/secrets/||" | paste -sd' ' -)" = "people/ben/claude-tokens/1 vault.key" ] || fail "hostile manifest: files exist that should not: $(find "$T/etc/secrets" -type f | sort | paste -sd' ' -)"
 [ ! -e "$T/etc/secrets/x" ] && [ ! -e /tmp/pwned ] || fail "hostile manifest: something outside the secrets folder was written"
-[ "$(printf '%s' "$out" | grep -c 'is not shaped like a vault entry')" = 4 ] || fail "hostile manifest: the four bad lines are not each said: $out"
+[ "$(printf '%s' "$out" | grep -c 'is not shaped like a vault entry')" = 6 ] || fail "hostile manifest: the six bad lines are not each said: $out"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-5: its roles field does not match)' || fail "hostile manifest: the field that failed is not named: $out"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-6: its machines field does not match)' || fail "hostile manifest: ../ in the machines is not refused by name: $out"
 ok "a listing from the VM is checked before any of it becomes a path or a command: a path in a name or an owner, a command in the grants are skipped"
+
+# ---------------------------------------------------------------- w8078: a Steam build-account entry (role releases) and a gemini key
+# lothsahn's case on Loth2400, 2026-12-04: vault-ben-2's file was deleted on purpose, and the VM also holds lothsahn-steam (kind env,
+# FFSTEAM_PASSWORD, role releases since w5551), which the host's shape check refused, so the copy "failed" and nothing was removed.
+fresh
+b1=$(tok); b2=$(tok); steam=$(rnd 24); gem="AIza$(rnd 35)"
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add lothsahn-steam env lothsahn "$steam" FFSTEAM_PASSWORD anyone releases beast,lothdesktop
+vm_add vault-ben-gemini gemini ben "$gem" "" owner workers,standing '*'
+out=$(standalone); secret=$out; noleak "$b1" "$b2" "$steam" "$gem"
+printf '%s' "$out" | matches 'not shaped like a vault entry' && fail "releases/gemini: still refused: $out"
+[ "$(names)" = "lothsahn-steam vault-ben-1 vault-ben-gemini" ] || fail "releases/gemini: the vault holds $(names), not the steam and gemini entries without vault-ben-2: $out"
+[ "$(cat "$X/lothsahn-steam/value")" = "$steam" ] && [ "$(cat "$X/vault-ben-gemini/value")" = "$gem" ] || fail "releases/gemini: not copied to vault-extra"
+[ "$(cat "$X/lothsahn-steam/meta")" = "$(printf 'kind=env\nenv=FFSTEAM_PASSWORD\nowner=lothsahn\nshare=anyone\nroles=releases\nmachines=beast,lothdesktop')" ] || fail "releases: meta: $(cat "$X/lothsahn-steam/meta")"
+printf '%s' "$out" | matches -F 'removed vault-ben-2' || fail "releases/gemini: the deleted entry was not removed: $out"
+# recovery: a rebuilt VM gets both back, the role and the kind kept
+rm -f "$FAKE/vault/lothsahn-steam" "$FAKE/values/lothsahn-steam" "$FAKE/meta/lothsahn-steam" "$FAKE/vault/vault-ben-gemini" "$FAKE/values/vault-ben-gemini" "$FAKE/meta/vault-ben-gemini"
+out=$(standalone); secret=$out; noleak "$b1" "$steam" "$gem"
+[ "$(names)" = "lothsahn-steam vault-ben-1 vault-ben-gemini" ] || fail "rebuild: the vault holds $(names): $out"
+[ "$(vm_value lothsahn-steam)" = "$steam" ] && [ "$(cat "$FAKE/meta/lothsahn-steam")" = "env|FFSTEAM_PASSWORD|lothsahn|anyone|releases|beast,lothdesktop" ] || fail "rebuild: lothsahn-steam came back as: $(cat "$FAKE/meta/lothsahn-steam")"
+[ "$(vm_value vault-ben-gemini)" = "$gem" ] && [ "$(cut -d'|' -f1 "$FAKE/meta/vault-ben-gemini")" = gemini ] || fail "rebuild: vault-ben-gemini came back as: $(cat "$FAKE/meta/vault-ben-gemini")"
+ok "an entry with role releases (the Steam build account) and a gemini key are copied as extras, do not block a deliberate removal, and come back into a rebuilt VM"
+
+# One entry still malformed: nothing is removed yet (the rule stands), the field is named, and the warn-only line names what a
+# narrower rule would remove: the entry deleted here on purpose, never the VM-only one nor the skipped one.
+fresh
+b1=$(tok); b2=$(tok); b3=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-3 claude ben "$b3"
+fp12=$(printf %s "$b3" | sha256sum | cut -c1-12)
+bad=$(printf 'vault-ben-9\tclaude\t-\tben\towner\twizards\t*\t%s\tabcd\t0' "$fp12")
+out=$(FAKE_MANIFEST_EXTRA=$bad standalone); secret=$out; noleak "$b1" "$b2" "$b3"
+[ "$(calls removed)" = 0 ] && [ -f "$FAKE/vault/vault-ben-2" ] || fail "a skipped entry: something was removed: $out"
+printf '%s' "$out" | matches -F 'skipped (vault-ben-9: its roles field does not match)' || fail "a skipped entry: the field is not named: $out"
+printf '%s' "$out" | matches 'nothing was removed from the VM' || fail "a skipped entry: no warning that nothing was removed: $out"
+printf '%s' "$out" | matches -F 'not removed (warn-only, w8078): vault-ben-2: deleted here on purpose' || fail "a skipped entry: the warn-only line does not name vault-ben-2 alone: $out"
+[ -f "$(people_file ben/claude-tokens/3)" ] || fail "a skipped entry: the VM-only entry was not copied"
+ok "one entry still not shaped like an entry: nothing removed, its failing field named, and the warn-only line names only the entry deleted here on purpose"
 
 # ---------------------------------------------------------------- w749: the nightly's copy is in fff-vm, before the VM stops
 awk '/^cmd_nightly\(\) \{/ {n = 1} n && /nightly_vault_copy$/ {c = NR} n && /prepare-shutdown/ {p = NR} END {exit !(c && p && c < p)}' "$H/fff-vm" || fail "fff-vm nightly does not copy the vault entries before it drains and stops the VM"

@@ -1056,6 +1056,22 @@ have before any of it becomes a path or part of a command (a `../` in a name or 
 said); fetches one value at a time with `fffctl vault export <name>`, straight into a 0600 file; checks its fingerprint
 against the listing and its shape against its kind; and only then links it into place.
 
+*The patterns are the portal's own kinds and roles* (w8078, `vault_shape_problems` in `deploy/vm/host/vault.sh`): kinds
+`claude`, `github`, `env` and `gemini` (the manifest leaves `github-app` out), roles any of `workers`, `standing` and
+`releases`. Until w8078 the host knew only `workers,standing` and `claude|github|env`, so a Steam build-account entry
+(`FFSTEAM_PASSWORD`, role `releases` since w5551) was "not shaped like a vault entry" on every sync. Being skipped, it made
+the copy count as failed, and that blocked every removal (lothsahn's `lothsahn-steam` on Loth2400, 2026-12-04). Each pattern still
+allows only letters, digits and `.` `_` `-` (and `,` `*` in the lists), so a `../`, a `;` or a space is refused as before. The
+warning now names the field that failed, never its value: `skipped (lothsahn-steam: its roles field does not match)`. A
+`gemini` value is checked like the portal checks it (`AIza` and 35 characters) and kept in `vault-extra/`.
+
+*A skipped entry still blocks every removal; narrowing that is warn-only for now* (w8078). When the copy skipped or could not
+fetch an entry, the sync removes nothing, as before, and also logs `not removed (warn-only, w8078): <names>: deleted here on
+purpose`. Those names are the entries the narrower rule would still remove: the copy itself classed them as deleted here on
+purpose (the last full sync had a file for them in `vault-synced` and the file is gone). That rule is safe because it can never
+take an entry that only the VM has: such an entry is not in `vault-synced`, and a skipped or unfetched one never reaches that
+classification. Switching it on is a separate change that waits for lothsahn's go.
+
 ### 12.3 Security
 
 - **Root to root, over what is already there.** `fffctl vault export` is the one command that prints a value. It refuses a
