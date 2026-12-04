@@ -163,6 +163,21 @@ export function compileCacheEnv(
 }
 
 /**
+ * The pairs a CI runner's file is written from (w8117): compileCacheEnv's, with FF_SCCACHE the daemon's own checked copy
+ * (`own`: daemonOwnSccache, `<appDir>/tools/sccache-0.20.1`), never `<root>/tools/sccache-0.20.1`. A fenced worker on macOS and
+ * Linux can write that folder, and a runner job runs the program it is given outside every fence, read-write on the shared
+ * cache the slots read. The runners run as the daemon's own user (docs/ffu-sandboxes.md), so they can read `<appDir>`. While
+ * the own copy is not placed: no pairs, so no file, and the runners build without the cache. The cleared pairs of `off` and
+ * an empty list pass as they are; the slots keep compileCacheEnv's, checked whole by pinnedSccacheReady.
+ */
+export function runnerPairs(pairs: [string, string][], own: () => string | undefined): [string, string][] {
+  if (!pairs.some(([k, v]) => k === 'FF_SCCACHE' && v)) return pairs;
+  const exe = own();
+  if (!exe) return [];
+  return pairs.map(([k, v]) => (k === 'FF_SCCACHE' ? [k, exe] : [k, v]));
+}
+
+/**
  * compileCacheEnv's pairs plus this runner's FF_SCCACHE_PORT (empty when the pairs are the cleared ones of `off`; left out when
  * no port could be given, so the runner's own stays); no pairs, no port. The port is the runner folder's entry of the machine's registry, allocated on first use.
  */
@@ -349,23 +364,6 @@ function runCaptured(exe: string, args: string[], env: Record<string, string>, m
   }
 }
 
-/**
- * runCapped without blocking the caller (the daemon's breaker stops a server with it; `take` is a process of its own and runs the
- * sync ones): killed at `ms`, no pipe held open.
- */
-function runCappedAsync(exe: string, args: string[], env: Record<string, string>, ms: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    try {
-      const c = spawn(exe, args, { env: serverEnv(env), windowsHide: true, stdio: 'ignore' });
-      const t = setTimeout(() => c.kill('SIGKILL'), ms);
-      c.once('error', () => (clearTimeout(t), resolve(false)));
-      c.once('exit', (code) => (clearTimeout(t), resolve(code === 0)));
-    } catch {
-      resolve(false);
-    }
-  });
-}
-
 /** The pinned program's version, which a server must be to be this slot's (server/sccachePin.ts). */
 const SERVER_VERSION = '0.20.1';
 
@@ -419,11 +417,6 @@ function slotServerVerdict(out: string | undefined, env: Record<string, string>,
 export function startSccacheServer(exe: string, env: Record<string, string>, ms = COMPILE_CACHE_START_MS): boolean {
   runCapped(exe, ['--start-server'], env, ms);
   return slotServerOk(exe, env, Math.min(ms, 2000));
-}
-
-/** stopSccacheServer without blocking the caller. */
-export async function stopSccacheServerAsync(exe: string, at: SlotServerAddr, ms = 3000): Promise<void> {
-  await runCappedAsync(exe, ['--stop-server'], Object.fromEntries(addrPairs(at)), ms);
 }
 
 /** Stops the server at `at` (capped; best effort: nothing runs there, or it does not stop, is no error). */

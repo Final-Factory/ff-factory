@@ -452,8 +452,8 @@ export interface Config {
    */
   timing?: { unavailableIdleMinutes?: number; unavailableBusyMinutes?: number };
   masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string; branches?: string[] };
-  /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default. */
-  ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string };
+  /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default; culpritWorkflow, ffu's culprit.yml (w8162), is read beside it. */
+  ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string; culpritWorkflow?: string };
   /**
    * The per-test history (w4922, server/testHistory.ts, docs/test-history.md): CI's test artifacts of repo
    * (Final-Factory/FinalFactory) and, since w7904, ffu's `ffu-test-results-*` artifacts of Final-Factory/ffu (ffuRepo '' reads

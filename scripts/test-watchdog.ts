@@ -55,13 +55,20 @@ export function runsFile(cmd: string, f: InflightTest): boolean {
 
 /**
  * Each test file still running, and under it its tests still running; a file with none has a process that does not exit.
+ * `coverage`: the run has --experimental-test-coverage, so its runner merges coverage after its last file (w8173).
  * With `live` (the processes under the run were listed), a file whose process has ended is no longer running: node reports
  * each file's results only after every file before it in its sorted list, so a long file holds the ones after it as
  * "running" (w7031: run 46284224327 listed 1214 tests, and one file, server/supervisorWin.test.ts, was running). Those are
  * counted on one line, after the files that run.
  */
-export function inflightLines(tests: InflightTest[], now: number, live?: (f: InflightTest) => boolean): string[] {
-  if (!tests.length) return ['no test is running (the runner itself, or a test file that never started, holds the run)'];
+export function inflightLines(tests: InflightTest[], now: number, live?: (f: InflightTest) => boolean, coverage = false): string[] {
+  const RUNNER_TAIL = runnerTail(coverage);
+  if (!tests.length)
+    return [
+      live
+        ? `no test is running and every test file has ended: node's runner itself is past its last file. ${RUNNER_TAIL}`
+        : 'no test is running (the runner itself, or a test file that never started, holds the run)',
+    ];
   const age = (t: InflightTest) => `running for ${Math.round((now - t.since) / 1000)} s`;
   const files = tests.filter(isFileEntry).sort((a, b) => a.since - b.since);
   const fileOf = (t: InflightTest) => files.find((f) => f.file === t.file);
@@ -74,7 +81,7 @@ export function inflightLines(tests: InflightTest[], now: number, live?: (f: Inf
     out.push(`${f.name}: ${age(f)}${note}${mine.length ? '' : '; its tests are done and its process has not exited (an open handle: a socket, a timer, a child process)'}`);
     for (const t of mine) out.push(`  ${'  '.repeat(t.nesting)}${t.name}: ${age(t)}`);
   }
-  if (live && !out.length) out.push('no test file has a process left (the runner itself holds the run)');
+  if (live && !out.length) out.push(`no test file has a process left: node's runner itself is past its last file. ${RUNNER_TAIL}`);
   if (ended.length) {
     const held = inside.filter((t) => ended.includes(fileOf(t)!)).length;
     out.push(
@@ -83,6 +90,17 @@ export function inflightLines(tests: InflightTest[], now: number, live?: (f: Inf
   }
   for (const t of inside.filter((t) => !fileOf(t))) out.push(`${t.name}${t.file ? ` (${t.file})` : ''}: ${age(t)}`);
   return out;
+}
+
+/**
+ * What node's runner does after its last test file (w8173). Four CI runs (2026-12-02 to 12-04) stopped this way 5-6 s
+ * after their last test line, with no test process left; the run was slow, not hung: with --experimental-test-coverage the
+ * runner merges every file's coverage after the last file ends, 20 s alone on 4 CPUs (measured), against 4 s without.
+ */
+export function runnerTail(coverage: boolean): string {
+  return coverage
+    ? "It merges every file's coverage and prints the results it held back, then exits: a run cut off here was still finishing (too slow for its deadline), not hung (w8173)."
+    : 'It prints the results it held back and exits, in seconds (no coverage to merge in this run): a run cut off here was most likely still finishing, too slow for its deadline (w8173).';
 }
 
 /**
@@ -200,7 +218,7 @@ async function main(argv: string[]) {
     if (said) return;
     said = true;
     const live = procs && ((f: InflightTest) => procs.some((p) => runsFile(p.cmd, f)));
-    const lines = [head ?? `WATCHDOG: the run is still going after ${Math.round((at - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(atDeadline, at, live).map((l) => `  ${l}`)];
+    const lines = [head ?? `WATCHDOG: the run is still going after ${Math.round((at - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(atDeadline, at, live, cmd.includes('--experimental-test-coverage')).map((l) => `  ${l}`)];
     if (procs) lines.push('Processes under it:', ...procs.map((p) => `  ${p.pid} (parent ${p.ppid}) ${p.cmd.length > 400 ? `${p.cmd.slice(0, 200)} … ${p.cmd.slice(-200)}` : p.cmd}`));
     else lines.push(noList);
     console.error(lines.join('\n'));

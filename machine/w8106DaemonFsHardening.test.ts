@@ -134,7 +134,7 @@ function breaker(t: { after: (f: () => void) => void }) {
   fs.mkdirSync(path.join(root, 'ffu-slots', 'slot1'), { recursive: true });
   fs.mkdirSync(outside);
   const logs: string[] = [];
-  const d = realBreakerDeps({ root, sccache: () => path.join(base, 'no-such-sccache'), dir: () => base, url: () => 'http://c:1', slots: () => [], log: (l) => void logs.push(l) });
+  const d = realBreakerDeps({ root, fence: () => ({ kind: 'none' }), sccache: () => path.join(base, 'no-such-sccache'), dir: () => base, url: () => 'http://c:1', slots: () => [], log: (l) => void logs.push(l) });
   return { base, root, outside, logs, d };
 }
 
