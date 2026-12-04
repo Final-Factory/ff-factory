@@ -322,7 +322,9 @@ export function structuredRmTargets(cmd: string, ctx: JunctionRmContext, depth =
           const inner = args.map(shellString).join(' ');
           for (const t of rmRecursiveTargets(inner, { ...ctx, cwd }, depth + 1)) out.push(t); // no spread: 120k+ args throw (review w8141)
           // w8083: a `cd` in eval's string changes this shell's folder; where to is not followed, so it is forgotten.
-          if (/(?:^|[;&|(\n{]|\b(?:then|do|else)\s)\s*(?:cd|pushd|popd)(?:$|\s)/.test(inner)) cwd = undefined;
+          // No `\s*` after the class: it matched the `\n` the class did, so each newline of a long run rescanned the rest
+          // (review w8146: 200,000 newlines took 37 s). A newline starts its own match instead.
+          if (/(?:^|[;&|(\n{]|\b(?:then|do|else)\s)[ \t\r]*(?:cd|pushd|popd)(?:$|\s)/.test(inner)) cwd = undefined;
           break judge;
         }
         if (verb === 'cd' || verb === 'pushd') {

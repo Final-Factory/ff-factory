@@ -1244,7 +1244,8 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
   backquote, `$'…'` or substitution the line never closes (`${x:-(}`); a bracket that closes nothing or the other
   kind. Main's folders are walked first, in main's order, and the structured reading's after them (review w8124: the
   budget is shared by the whole command), and both readings run before the budget's clock starts, in time linear in
-  the line (review w8132: reading a 140 KB line spent main's 200 ms), and a throw in the structured reading leaves
+  the line (review w8132: reading a 140 KB line spent main's 200 ms; review w8146: the `eval` branch's `cd` check took
+  37 s on 200,000 newlines), and a throw in the structured reading leaves
   main's alone (review w8141: 80,000 targets in an `eval` threw a RangeError that lost main's), so the guard reaches every folder main reached
   within that budget (a fuzz test checks the set, junction tests the order and a long line); the structured reading adds the
   folders bash really deletes in where main guessed wrong, and main's false refusals stay (`(cd x && git log | head);

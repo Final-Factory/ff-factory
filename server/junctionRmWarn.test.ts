@@ -382,6 +382,28 @@ test('w8083 (review w8132): a long one-line prefix neither spends the walk\'s ti
   }
 });
 
+test('w8083 (review w8146): an eval of 200,000 newlines is read in linear time, and a cd after newlines and spaces is still seen', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    for (const gap of ['\n'.repeat(200_000), '\n '.repeat(100_000)]) {
+      const cmd = `eval "${gap}rm -rf tree"`;
+      const t0 = Date.now();
+      const got = rmRecursiveTargets(cmd, { cwd: t.root });
+      const ms = Date.now() - t0;
+      // About 300 ms on LothDesktop; quadratic, the same 200,000 newlines took over 30 s (review w8146: 37 s).
+      assert.ok(ms < 3000, `${JSON.stringify(gap.slice(0, 2))} × ${gap.length}: read in ${ms} ms`);
+      assert.deepEqual(got, [t.tree]);
+      assert.equal(junctionRmScan(cmd, { cwd: t.root }).found[0]?.link, t.junction);
+    }
+  } finally {
+    t.done();
+  }
+  // The cd check still sees a cd after blank lines and indentation, and forgets the folder.
+  const x = (c: string) => (structuredRmTargets(c, ctx) ?? []).some((p) => /[\\/]x$/.test(p));
+  for (const c of ['eval "\n\n  cd b\nrm -rf a"; rm -rf x', 'eval "if true; then\n\t cd b; fi"; rm -rf x']) assert.equal(x(c), false, c);
+  assert.equal(x('eval "echo hi"; rm -rf x'), true, 'no cd in the eval: x is read in this folder');
+});
+
 test('w8083 (review w8141): an eval of 80,000 rm targets still finds main\'s junction (no RangeError from a spread push)', { skip: !win && 'mklink /J is Windows only' }, () => {
   const t = junctionTree();
   try {
