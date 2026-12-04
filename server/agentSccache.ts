@@ -52,6 +52,8 @@ export type AgentSccacheDeps = AgentUvGhDeps & {
    * run only there (`<appDir>/tools`), and the daemon's compile cache breaker runs only the copy placed there (w8105).
    */
   daemonDir: string;
+  /** fs.renameSync unless a test stands in a Windows lock (w8196). */
+  rename?: (from: string, to: string) => void;
 };
 
 /** `sccache 0.20.1` is what `--version` prints. */
@@ -116,9 +118,46 @@ export function daemonSccacheReady(daemonDir: string, platform: NodeJS.Platform 
 }
 
 /**
+ * Renames the folder `from` to `to`, a new name beside it. On Windows a folder that holds a running program cannot be renamed,
+ * while the program itself can (w8196): then `to` is made and the entries are moved into it one by one, and `from` removed.
+ * Throws with every entry moved back if that fails too, so the folder is as it was.
+ */
+function moveFolder(from: string, to: string, rename: (a: string, b: string) => void): void {
+  try {
+    rename(from, to);
+    return;
+  } catch (e) {
+    if (isLink(from) || !fs.lstatSync(from).isDirectory()) throw e;
+  }
+  fs.mkdirSync(to);
+  const moved: string[] = [];
+  try {
+    for (const name of fs.readdirSync(from)) {
+      rename(path.join(from, name), path.join(to, name));
+      moved.push(name);
+    }
+    fs.rmdirSync(from);
+  } catch (e) {
+    for (const name of moved.reverse()) {
+      try {
+        rename(path.join(to, name), path.join(from, name));
+      } catch {
+        // stays in `to`, which the next run's tidyLeftovers removes
+      }
+    }
+    try {
+      fs.rmdirSync(to);
+    } catch {
+      // not empty: left for tidyLeftovers
+    }
+    throw e;
+  }
+}
+
+/**
  * The daemon's private copy from archive bytes already checked against the pin: written, unpacked and run (`--version`) in a
- * stage of this run's own inside `<appDir>/tools`, renamed into place, and stamped `{version, archive, exe}` with an
- * exclusive create. The stamp goes first, so a copy half replaced is never ready. Throws on any failure (its stage removed).
+ * stage of this run's own inside `<appDir>/tools`, renamed into place after the old copy is set aside (w8196), and stamped
+ * `{version, archive, exe}` with an exclusive create. A copy half replaced is never ready: its stamp names other bytes. Throws on any failure (its stage removed).
  */
 async function placeDaemonCopy(daemonDir: string, bytes: Buffer, want: string, inner: string, d: AgentSccacheDeps, run: number): Promise<void> {
   const l = daemonSccacheLayout(daemonDir, d.platform);
@@ -144,10 +183,26 @@ async function placeDaemonCopy(daemonDir: string, bytes: Buffer, want: string, i
     const got = v.code === 0 ? says(v.stdout) : undefined;
     if (got !== PINNED_SCCACHE.version) throw new Error(`the unpacked sccache says ${got ?? 'nothing'}, not ${PINNED_SCCACHE.version}`);
     const digest = sha256Of(exe);
+    const rename = d.rename ?? fs.renameSync;
+    // w8196: the old copy is set aside, never removed in place, so a program a runner still runs cannot stop the new one going
+    // in; until the new stamp is written the old stamp names a program that is not there, or not these bytes, so none is ready
+    const old = fs.existsSync(l.dir) || isLink(l.dir) ? path.join(l.tools, `sccache.old-${run}`) : undefined;
+    if (old) moveFolder(l.dir, old, rename);
+    try {
+      rename(unpacked, l.dir);
+    } catch (e) {
+      if (old) moveFolder(old, l.dir, rename);
+      throw e;
+    }
     rmInside(l.tools, l.stamp, { force: true });
-    rmInside(l.tools, l.dir);
-    fs.renameSync(unpacked, l.dir);
     fs.writeFileSync(l.stamp, `${JSON.stringify({ version: PINNED_SCCACHE.version, archive: want, exe: digest })}\n`, { flag: 'wx' });
+    if (old) {
+      try {
+        rmInside(l.tools, old);
+      } catch {
+        // a program still running there: left for tidyLeftovers once it has ended
+      }
+    }
   } finally {
     try {
       rmInside(l.tools, stage);
