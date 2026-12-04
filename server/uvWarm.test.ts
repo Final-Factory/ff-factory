@@ -373,12 +373,29 @@ test('w8101 (r422 findings 1 and 6): on macOS and Linux the copy and the prune r
   assert.match(mac.argv[1], /\/Users\/u\/ffw\/cache\/uv/, 'the cache is the one folder it adds');
   assert.deepEqual(mac.argv.slice(2), ['/usr/local/bin/node', '-e', 'x', 'a', 'b']);
   const lin = uvWriterArgv('linux', { linuxLock: ['--rw', '/home/u/ffw/sb'] }, '/usr/bin/uv', ['cache', 'prune'], '/home/u/ffw/cache/uv');
-  assert.deepEqual(lin, { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/home/u/ffw/sb', '--rw-nofollow', '/home/u/ffw/cache/uv', '--', '/usr/bin/uv', 'cache', 'prune'] });
-  // r423 M1: the extra grant is never a plain --rw, which ff-landlock.py opens following a link a worker swapped in.
-  assert.ok(!lin.argv.slice(lin.argv.indexOf('/home/u/ffw/sb') + 1).includes('--rw'));
-  const ll = fs.readFileSync(path.join(path.dirname(FF_LANDLOCK), path.basename(FF_LANDLOCK)), 'utf8');
-  assert.match(ll, /elif a == '--rw-nofollow':[\s\S]*?nofollow_rw\.append/);
-  assert.match(ll, /os\.O_NOFOLLOW if p in nofollow[\s\S]*?not landed_at\(fd, p\)/);
+  assert.deepEqual(lin, { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/home/u/ffw/sb', '--', '/usr/bin/uv', 'cache', 'prune'] });
+  // r423 M1, r424: no grant is added on Linux. ff-landlock.py opens one by path, so a folder above it a worker swapped for
+  // a link moves it to the link's target (--rw at any part, --rw-nofollow above the last one). The workers' own lock
+  // already opens every uv cache they write: checked here with the real lock arguments for each shared-lock setting.
+  const { writeLockArgs } = await import('../machine/writeLock.ts');
+  const root = path.resolve('/home/u/ffw');
+  for (const sharedLock of [false, true]) {
+    const lock = writeLockArgs({ root, home: '/home/u', sharedLock } as Parameters<typeof writeLockArgs>[0]);
+    for (const dir of [path.join(root, 'cache', 'slots', 'agent1', 'uv'), path.join(root, 'cache', 'uv')]) {
+      const w = uvWriterArgv('linux', { linuxLock: lock }, '/usr/bin/uv', ['--no-config', 'cache', 'prune', '--cache-dir', dir], dir);
+      assert.deepEqual(w.argv.slice(0, w.argv.indexOf('--')), [FF_LANDLOCK, ...lock], `warn/off and on (${sharedLock}): nothing beyond the workers' lock for ${dir}`);
+    }
+    const cache = path.join(root, 'cache');
+    const pairs = lock.flatMap((a, i) => (i + 1 < lock.length ? [[a, lock[i + 1]]] : []));
+    if (!sharedLock) assert.ok(pairs.some(([a, b]) => a === '--rw' && b === cache), 'warn and off: the lock opens <root>/cache whole');
+    else {
+      assert.ok(pairs.some(([a, b]) => a === '--rw-children' && b === cache), 'on: the lock opens <root>/cache child by child');
+      const i = lock.findIndex((a, k) => a === '--rw-children' && lock[k + 1] === cache);
+      const excepts: string[] = [];
+      for (let k = i + 2; lock[k] === '--except'; k += 2) excepts.push(lock[k + 1]);
+      assert.ok(!excepts.includes('slots') && excepts.includes('uv'), `on: slots stay open to workers, the shared uv does not (${excepts})`);
+    }
+  }
   assert.deepEqual(uvWriterArgv('linux', {}, 'uv', ['x'], '/c'), { cmd: 'uv', argv: ['x'] }, 'no lock there: workers are not fenced from the daemon either');
 });
 
@@ -409,12 +426,24 @@ test('w8101 (r422 finding 2): the warm folder is closed to other accounts and re
     const calls: string[][] = [];
     const run = async (c: string, a: string[]) => { calls.push([c, ...a]); return {}; };
     assert.equal(await lockUvWarmDir(dir, run, 'PC\\daemon'), undefined);
-    if (process.platform === 'win32') assert.deepEqual(calls, [['icacls', dir, '/setowner', 'PC\\daemon', '/T', '/Q'], ['icacls', dir, '/reset', '/T', '/Q'], ['icacls', dir, '/inheritance:r', '/grant:r', 'PC\\daemon:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q'], ['icacls', dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]);
+    // r424: the folder is closed before what is inside is reset, and that through `dir\*` (the folder keeps its rules).
+    const all = path.join(dir, '*');
+    if (process.platform === 'win32') assert.deepEqual(calls, [['icacls', dir, '/setowner', 'PC\\daemon', '/Q'], ['icacls', dir, '/inheritance:r', '/grant:r', 'PC\\daemon:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q'], ['icacls', all, '/setowner', 'PC\\daemon', '/T', '/Q'], ['icacls', all, '/reset', '/T', '/Q'], ['icacls', dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]);
     else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
     const link = path.join(tmp, 'linked');
     fs.symlinkSync(dir, link, 'junction');
     assert.match((await lockUvWarmDir(link, run, 'PC\\daemon'))!, /is a link/);
-    assert.equal(calls.length, process.platform === 'win32' ? 4 : 0, 'a link is never given rights');
+    assert.equal(calls.length, process.platform === 'win32' ? 5 : 0, 'a link is never given rights');
+    if (process.platform === 'win32') {
+      // r424: icacls /T would go through a junction inside (measured), so one there stops it before anything inside is reset.
+      const out = path.join(tmp, 'outside');
+      fs.mkdirSync(path.join(dir, 'cache', 'sub'), { recursive: true });
+      fs.mkdirSync(out);
+      fs.symlinkSync(out, path.join(dir, 'cache', 'sub', 'jn'), 'junction');
+      calls.length = 0;
+      assert.match((await lockUvWarmDir(dir, run, 'PC\\daemon'))!, /jn inside .* is a link or junction/);
+      assert.deepEqual(calls.map((c) => c[1]), [dir, dir], 'only the folder itself was closed');
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

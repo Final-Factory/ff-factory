@@ -710,15 +710,18 @@ export type UvRunAs = (cmd: string, argv: string[]) => Promise<{ cmd: string; ar
 /**
  * The fenced command for macOS and Linux (Windows runs a Low copy of the program instead, made by the daemon): the
  * workers' Seatbelt fence with `dir` writable and its read rules off (the copy reads the daemon's own cache; nothing it
- * reads leaves the machine), or ff-landlock.py's write lock with `dir` writable. With no fence or lock there, the
- * workers are not fenced from the daemon's files either, and it runs as is.
+ * reads leaves the machine), or ff-landlock.py's write lock as the workers have it, with no grant added (r424): it
+ * already opens every uv cache a worker writes (`<root>/cache` whole under off and warn; under on, its children but
+ * the shared `cache/uv`, which runs as the daemon), and an added grant is opened by path, so a folder above `dir` a
+ * worker swapped for a link moved it to the link's target (`--rw` r423 M1, `--rw-nofollow` above the last part r424).
+ * With no fence or lock there, the workers are not fenced from the daemon's files either, and it runs as is.
  */
 export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence; linuxLock?: string[] }, cmd: string, argv: string[], dir: string): { cmd: string; argv: string[] } {
   if (platform === 'darwin' && w.fence) {
     const [c, ...a] = fencedArgv({ ...w.fence, readOff: true, extraWritable: [...(w.fence.extraWritable ?? []), dir] }, cmd, argv);
     return { cmd: c, argv: a };
   }
-  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--rw-nofollow', dir, '--', cmd, ...argv] };
+  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--', cmd, ...argv] };
   return { cmd, argv };
 }
 
@@ -839,13 +842,37 @@ export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string
     return undefined;
   }
   if (!account) return `no account to give ${dir} to`;
-  // r423 m2: first this account owns everything inside and every explicit right there goes (/reset: only what is
-  // inherited), so nothing another account made or granted in an older uv-warm keeps a way in. Then the folder keeps only
-  // the account and SYSTEM, which icacls hands down to what is inside (measured on LothDesktop: a file with an explicit
-  // Everyone:F was left with SYSTEM and the account), and an explicit Medium label keeps Low out whatever the parent's is.
-  for (const argv of [[dir, '/setowner', account, '/T', '/Q'], [dir, '/reset', '/T', '/Q'], [dir, '/inheritance:r', '/grant:r', `${account}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F', '/Q'], [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]) {
+  // First the folder: this account owns it and it keeps only the account and SYSTEM, with no inherited rights (r424: no
+  // window with the parent's rights back on). Then what is inside, through `dir\*` so the folder keeps its own rules:
+  // this account owns all of it and every explicit right there goes (/reset), so nothing another account made or granted
+  // in an older uv-warm keeps a way in (r423 m2; measured on LothDesktop: a file with an explicit Everyone:F was left with
+  // SYSTEM and the account). icacls /T goes through a junction, /L or not (measured on LothDesktop: a file at the
+  // junction's target was reset too), so a link inside is refused first; a warm's uv cache holds none (6,862 entries,
+  // measured). Last, an explicit Medium label keeps Low out whatever the parent's label is.
+  const closeDir = [[dir, '/setowner', account, '/Q'], [dir, '/inheritance:r', '/grant:r', `${account}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F', '/Q']];
+  const inside = [[path.join(dir, '*'), '/setowner', account, '/T', '/Q'], [path.join(dir, '*'), '/reset', '/T', '/Q'], [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']];
+  for (const argv of closeDir) {
     const r = await run('icacls', argv);
     if (r.error) return `icacls ${dir}: ${r.error.trim().slice(0, 200)}`;
+  }
+  const link = linkInside(dir);
+  if (link) return `${link} inside ${dir} is a link or junction`;
+  for (const argv of inside) {
+    const r = await run('icacls', argv);
+    if (r.error) return `icacls ${dir}: ${r.error.trim().slice(0, 200)}`;
+  }
+  return undefined;
+}
+
+/** The first link or junction below `dir` (Dirents: lstat misses a Windows junction), else undefined. */
+function linkInside(dir: string): string | undefined {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) return p;
+    if (e.isDirectory()) {
+      const l = linkInside(p);
+      if (l) return l;
+    }
   }
   return undefined;
 }

@@ -5478,10 +5478,11 @@ export class Daemon {
   /**
    * w8101 (r422 findings 1 and 6): a write into the uv cache `dir` with the rights of the workers who write it, for the
    * warm's copy and the daily prune. The workers' cache (cache/uv) while the shared lock leaves it to them: a Low copy of
-   * the program on Windows (refused when none can be made), the workers' fence on macOS, their write lock on Linux. Any
-   * named cache (cache-medium/uv, written by this account at Medium, whose rights are the daemon's) or cache/uv with the
-   * shared lock on (closed to workers) runs as the daemon; any other folder with the workers' rights (r423 m1). `workersWrite`: `dir` is a worker's own folder whatever the
-   * lock (a slot's uv clone, w8088's daily prune).
+   * the program on Windows (refused when none can be made), the workers' fence on macOS, their write lock (no grant
+   * added, r424) on Linux. The two named caches run as the daemon: cache-medium/uv (written by this account at Medium,
+   * whose rights are the daemon's), and cache/uv with the shared lock on (closed to workers). Any other folder gets the
+   * workers' rights (r423 m1). `workersWrite`: `dir` is a worker's own folder whatever the lock (a slot's uv clone,
+   * w8088's daily prune).
    */
   private uvRunAs(dir: string, workersWrite = false): UvRunAs {
     return async (cmd, argv) => {
