@@ -100,6 +100,20 @@ test('w6484: runFfuSlotSweep runs the script with sweep and no session, and says
   assert.equal((await runFfuSlotSweep({ root: dir, factsFile: 'x', max: 3, script })).ok, false);
 });
 
+test('w8105: the daemon\'s sweep gets none of the compile cache\'s variables: it would run the worker root\'s tools/ sccache, unfenced, to stop a freed slot\'s server', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8105-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, 'env.mjs');
+  fs.writeFileSync(script, "process.stdout.write(Object.keys(process.env).filter((k) => /^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)).join(','));\n");
+  const names = ['FF_SCCACHE', 'FF_SCCACHE_SLOT_PORTS', 'FF_COMPILE_CACHE_DIR', 'ff_compile_cache_url'];
+  const prev = names.map((k) => [k, process.env[k]] as const);
+  t.after(() => prev.forEach(([k, v]) => (v === undefined ? delete process.env[k] : (process.env[k] = v))));
+  for (const k of names) process.env[k] = '/w/tools/sccache-0.20.1/sccache';
+  const r = await runFfuSlotSweep({ root: dir, factsFile: 'x', max: 4, script });
+  assert.equal(r.ok, true, r.out);
+  assert.equal(r.out, '');
+});
+
 test('w6484: the daemon sweep has no kill timer: killed inside the slots lock it would leave the lock held and its git running (w6495)', async (t) => {
   assert.equal(FFU_SLOT_SWEEP_KILL_MS, 0);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w6484-'));

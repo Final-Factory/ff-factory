@@ -858,8 +858,27 @@ master batch, the revert is done already: what is left is landing the fix again.
   and that run was routed) and `would revert` (a dry run of the script).
 - **Once.** Each run attempt is handled once, kept in `<dataDir>/ffu-postmerge.json`, and the mark on the request's log
   stops a second tell. No baseline on a first start (the culprit job is new); a run finished more than 48 hours ago is never
-  acted on. `ffuPostMerge.enabled` (default true), `ffuPostMerge.repo` (`Final-Factory/ffu`) and `ffuPostMerge.workflow`
-  (`ci.yml`) in config.json; a dry run polls nothing. The verdict format is ffu's: a change there (w4923) needs one here.
+  acted on. `ffuPostMerge.enabled` (default true), `ffuPostMerge.repo` (`Final-Factory/ffu`), `ffuPostMerge.workflow`
+  (`ci.yml`) and `ffuPostMerge.culpritWorkflow` (`culprit.yml`, w8162) in config.json; a dry run polls nothing. The
+  verdict format is ffu's: a change there (w4923) needs one here.
+- **culprit.yml (w8162).** lothsahn: "Make ffu main's automatic revert fast." ffu's `culprit` job moved out of `ci.yml`
+  into `culprit.yml`, outside ci.yml's concurrency group on `main` (a bisect of up to 6 hours held the next batch), in two
+  stages: an early run, dispatched as soon as `check (Linux)`, `check-oracle` and `check-release` are done with one red,
+  beside the Windows test leg; and a late run when the ci.yml run finishes, for what is left. The watch reads ci.yml's newest
+  runs each look, and culprit.yml's only while a culprit may be due, and at least every 30 minutes besides (a run a person starts by
+  hand). Due means: once after a start; ci.yml's read failed; culprit.yml's last list still had a run going or one not
+  yet routed; or the due window a red ci.yml run on `main` opened is still open, until 14 hours after it started and 9
+  after it last moved. That window is kept in `culpritDueUntil` in the state file, so it survives a restart and the red
+  run leaving the list (w8176's review). A green main costs one runs read a look plus two culprit.yml reads an hour. Both
+  lists are read 100 runs a call: 30 covered only 4 h 26 min of ffu's runs on 2026-12-04, less than one batch. A read of one workflow that fails leaves the other's runs routed. The job named `culprit`
+  is read in either. A PR named by both stages opens one revert (once per culprit, above).
+- **Red notice (w8162).** On the first red leg of a ci.yml run on `main` (failure, timed out, or cancelled after it had a
+  runner), while the run is in progress or within an hour of its end, the ops people (`OPS_PEOPLE`; else the system payer)
+  get one `[ffu main RED] ffu main is red: run … failed <legs>, the first at HH:MMZ …` per run attempt (kept in
+  `noticed`, the last 100), long before a culprit is named: until the revert, every merge lands on a red main. The
+  culprit hold does not mute it; `ffuPostMerge.enabled` false does. GitHub budget (w8172's review): a run's jobs are
+  read again only when its `updatedAt` moves, never for a green, skipped, queued or older run, and no more once it is
+  noticed; a failed read is tried at the next look. A send that throws is logged and never drops ci.yml's runs.
 
 ## The nightly run
 

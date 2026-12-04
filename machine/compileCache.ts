@@ -306,23 +306,6 @@ function runCaptured(exe: string, args: string[], env: Record<string, string>, m
   }
 }
 
-/**
- * runCapped without blocking the caller (the daemon's breaker stops a server with it; `take` is a process of its own and runs the
- * sync ones): killed at `ms`, no pipe held open.
- */
-function runCappedAsync(exe: string, args: string[], env: Record<string, string>, ms: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    try {
-      const c = spawn(exe, args, { env: { ...process.env, ...env }, windowsHide: true, stdio: 'ignore' });
-      const t = setTimeout(() => c.kill('SIGKILL'), ms);
-      c.once('error', () => (clearTimeout(t), resolve(false)));
-      c.once('exit', (code) => (clearTimeout(t), resolve(code === 0)));
-    } catch {
-      resolve(false);
-    }
-  });
-}
-
 /** The pinned program's version, which a server must be to be this slot's (server/sccachePin.ts). */
 const SERVER_VERSION = '0.20.1';
 
@@ -376,11 +359,6 @@ function slotServerVerdict(out: string | undefined, env: Record<string, string>,
 export function startSccacheServer(exe: string, env: Record<string, string>, ms = COMPILE_CACHE_START_MS): boolean {
   runCapped(exe, ['--start-server'], env, ms);
   return slotServerOk(exe, env, Math.min(ms, 2000));
-}
-
-/** stopSccacheServer without blocking the caller. */
-export async function stopSccacheServerAsync(exe: string, port: number, ms = 3000): Promise<void> {
-  await runCappedAsync(exe, ['--stop-server'], { SCCACHE_SERVER_PORT: String(port) }, ms);
 }
 
 /** Stops the server on `port` (capped; best effort: nothing runs there, or it does not stop, is no error). */

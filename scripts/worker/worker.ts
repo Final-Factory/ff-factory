@@ -63,6 +63,7 @@ import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNo
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, strictIn, strictSaid, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
+import { ownerWalk } from './ownerWalk.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
 import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
@@ -1316,13 +1317,60 @@ function giveTree(dir: string): { path: string; recursive: boolean }[] {
 
 /** Everything in the root to `owner`, but the sandboxes' own trees: a sandbox moved in by a rename keeps its owner. */
 async function giveRoot(l: Layout, owner: string) {
+  if (!isWin) return; // giveTo gives only on Windows: an install elsewhere runs as the user (w513)
+  const t0 = Date.now();
+  const secs = (t: number) => `${Math.round((Date.now() - t) / 1000)} s`;
+  say(`Ownership: giving ${l.root} to ${owner}...`);
   const list = giveRootList(l);
   // w8082: the daemon-only trees' sampled folders are given (a whole tree) only where one is not the owner's already.
   const asked = list.filter((g) => g.ifNotOwned).map((g) => g.path);
-  const wrong = new Set(asked.length && isWin ? await notOwnedBy(owner, asked) : asked);
-  const t0 = Date.now();
-  for (const g of list) if (!g.ifNotOwned || wrong.has(g.path)) await giveTo(owner, [g.path], g.recursive);
-  if (asked.length) say(`Ownership (w8082): ${asked.length - wrong.size} of ${asked.length} folders of ${DAEMON_ONLY_TREES.join(', ')} are ${owner}'s already and were not walked${wrong.size ? `; ${wrong.size} given whole: ${[...wrong].slice(0, 5).map((p) => path.relative(l.root, p)).join(', ')}${wrong.size > 5 ? ', ...' : ''}` : ''} (${Math.round((Date.now() - t0) / 1000)} s).`);
+  const wrong = new Set(asked.length ? await notOwnedBy(owner, asked) : asked);
+  if (asked.length) say(`Ownership (w8082): ${asked.length - wrong.size} of ${asked.length} folders of ${DAEMON_ONLY_TREES.join(', ')} are ${owner}'s already and are not walked${wrong.size ? `; ${wrong.size} given whole: ${[...wrong].slice(0, 5).map((p) => path.relative(l.root, p)).join(', ')}${wrong.size > 5 ? ', ...' : ''}` : ''} (${secs(t0)}).`);
+  const { walk, icacls } = giveRootSteps(l, list.filter((g) => !g.ifNotOwned || wrong.has(g.path)));
+  // w8156: the slot homes as whole trees and every lone entry beside a link, in one process (ownerWalk.ts).
+  const t1 = Date.now();
+  const r = await ownerWalk(owner, walk, (line) => say(`  ownership: ${line}`));
+  if (r.ok) {
+    say(`Ownership (w8156): ${r.checked.toLocaleString('en-US')} entries of the slot homes and beside links read in one walk, ${r.given} given${r.failed.length ? `, ${r.failed.length} it could not read or give, given by icacls: ${r.failed.slice(0, 3).map((f) => f.path).join(', ')}${r.failed.length > 3 ? ', ...' : ''}` : ''} (${secs(t1)}).`);
+    // Review w8163: an entry it could not read or give alone, a folder it could not list whole (givePlan: never through a link).
+    for (const f of r.failed) await giveTo(owner, [f.path], f.recursive);
+  } else {
+    say(`Ownership (w8156): the one-process walk did not finish (${r.detail ?? 'no detail'}); giving its ${walk.length} steps by icacls, as before w8156.`);
+    for (const g of walk) await giveTo(owner, [g.path], g.recursive);
+  }
+  // The rest: folders with no link under them, one icacls /T each (icacls walks those faster than a read of each owner).
+  const t2 = Date.now();
+  let last = t2;
+  for (const [i, g] of icacls.entries()) {
+    await must(`giving ${g.path} to ${owner}`, 'icacls', giveArgs(g, owner));
+    if (Date.now() - last > 10_000) (last = Date.now()), say(`  ownership: ${i + 1} of ${icacls.length} folders given by icacls /T (${secs(t2)}; now ${path.relative(l.root, g.path) || g.path})`);
+  }
+  say(`Ownership: done in ${secs(t0)} (${icacls.length} folders by icacls /T in ${secs(t2)}).`);
+}
+
+/**
+ * w8156: giveRoot's steps (each item through givePlan) split by how they are given: `walk` goes to the one-process owner walk
+ * (ownerWalk.ts): the worker Claude folder (the slot homes) as one whole tree, and every lone entry givePlan names beside a
+ * link (one icacls process each before w8156); `icacls`: a folder with no link under it, one `/T` each. Exported for its test.
+ */
+export function giveRootSteps(l: Pick<Layout, 'root'>, list: { path: string; recursive: boolean }[]): { walk: { path: string; recursive: boolean }[]; icacls: { path: string; recursive: boolean }[] } {
+  const claude = workerClaudeDir(l.root);
+  const inClaude = (p: string) => {
+    const r = path.relative(claude, p);
+    return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+  };
+  const walk: { path: string; recursive: boolean }[] = [];
+  const icacls: { path: string; recursive: boolean }[] = [];
+  let claudeWalked = false;
+  for (const g of list) {
+    if (inClaude(g.path)) {
+      if (!claudeWalked && !isLink(claude)) walk.push({ path: claude, recursive: true });
+      claudeWalked = true;
+      continue;
+    }
+    for (const s of givePlan(g.path, g.recursive)) (s.recursive ? icacls : walk).push(s);
+  }
+  return { walk, icacls };
 }
 
 /**
@@ -3889,7 +3937,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
   // w7864: the pinned sccache (server/agentSccache.ts, every OS) and its local cache folder, for the ffu builds' shared compile cache; a WARNING when it cannot be placed, and builds run without the cache.
-  const scc = await ensureAgentSccache(l.root, { exec, say, platform: process.platform });
+  const scc = await ensureAgentSccache(l.root, { exec, say, platform: process.platform, daemonDir: l.daemon });
   if (owner) {
     // The folder only (never /T: its files are the CI runners', up to the cache's cap).
     const own = [...(scc?.status === 'installed' ? [scc.dir] : [])];
