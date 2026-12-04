@@ -1226,8 +1226,14 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
 - before a Bash command with `rm -r`, `rm -rf` or `rm --recursive` runs, it reads the folders it names (`$TMPDIR`, `$TMP`,
   `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
   substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
-  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Not read (the command
-  runs): a `bash -c` nested inside another one's double quotes (`\"`), and a `cd` in a subshell carries on past its `)`;
+  `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Since w8083 a `cd`
+  inside `( … )` ends at its `)` and one in a pipeline stage does not carry on (bash runs both in a subshell), and a `)`
+  with no `(` (a `case` pattern) forgets the folder, so a relative path after it is not judged. Not read (the command
+  runs, nothing is refused; w8074's and w8080's reviews): `eval` nested more than 3 deep, an `rm` in a `case … in a) rm
+  …` branch, inside `$( … )` or backquotes, after `xargs`, and a `bash -c` nested inside another one's double quotes
+  (`\"`: the word splitter closes the quote there). A `cd` inside `eval` forgets the folder after it;
+- a drive's root as the target (`rm -rf V:/`) gets no `rd` command (its quoted `"V:\"` would read as an escaped quote in
+  bash): the refusal says to delete only the folders on it you made;
 - it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000
   entries or 200 ms), reading each folder entry by entry so a huge flat folder stops at the budget too;
 - a link found: **refused**, naming `` cmd //c rd //s //q "<winpath>" `` and Remove-Item (config `junctionRmFence` "on",

@@ -201,6 +201,55 @@ test('w8074: the rd command a refusal names, run in Git Bash, deletes only the f
   }
 });
 
+test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, and an unmatched ) forgets the folder', () => {
+  const sb = (x: string) => 'V:\\ffw\\sandboxes\\sb1\\' + x;
+  for (const [c, want] of [
+    ['( cd X ); rm -rf j', [sb('j')]],
+    ['(cd X) && rm -rf j', [sb('j')]],
+    ['(cd X; rm -rf a); rm -rf b', [sb('X\\a'), sb('b')]],
+    ['((cd X); rm -rf a); rm -rf b', [sb('a'), sb('b')]],
+    ['( cd X ); cd Y; rm -rf j', [sb('Y\\j')]],
+    ['{ cd X; }; rm -rf j', [sb('X\\j')]],
+    ['cd X | cat; rm -rf j', [sb('j')]],
+    ['echo "a)"; rm -rf j', [sb('j')]],
+    // A ) with no ( (a case pattern): the folder is not known, so nothing relative is judged.
+    ['x); rm -rf j; rm -rf /v/ffw/tmp/k', ['V:\\ffw\\tmp\\k']],
+    // A cd in eval's string changes this shell's folder: forgotten, not guessed.
+    ['eval "cd X"; rm -rf j', []],
+    ['eval "rm -rf a"; rm -rf j', [sb('a'), sb('j')]],
+  ] as [string, string[]][])
+    assert.deepEqual(rmRecursiveTargets(c, ctx), want, c);
+});
+
+test('w8083: a drive root as the target gets no rd command, whose quoted backslash bash would read as \\"', () => {
+  const found = [{ target: 'V:\\', link: 'V:\\j', lstatLink: false }];
+  for (const text of [junctionRmRefusal(found), junctionRmMessage(found), junctionRmUnfinishedNote(['V:\\'])]) {
+    assert.match(text, /drive's root|the folders on it you made/, text);
+    assert.doesNotMatch(text, /"V:\\"/, text);
+  }
+  assert.match(junctionRmRefusal([{ target: 'V:\\ffw\\tmp\\x', link: 'V:\\ffw\\tmp\\x\\j', lstatLink: false }]), /cmd \/\/c rd \/\/s \/\/q "V:\\ffw\\tmp\\x"/);
+});
+
+test('w8083: the worker prompt\'s rd form, run in Git Bash, deletes only the folder with a space in its name and keeps the target', { skip: !gitBash && 'needs Git Bash that starts, on Windows' }, async () => {
+  const { diskHygiene } = await import('./agents.ts');
+  const form = /`(cmd \/\/c rd [^`]+)`/.exec(diskHygiene('win32'))![1];
+  assert.equal(form, 'cmd //c rd //s //q "$(cygpath -w "$TMPDIR/<name>")"');
+  const t = junctionTree();
+  try {
+    const spaced = path.join(t.root, 'a b');
+    fs.mkdirSync(path.join(t.root, 'a'));
+    fs.writeFileSync(path.join(t.root, 'a', 'keep.txt'), 'keep');
+    fs.mkdirSync(spaced);
+    execFileSync('cmd.exe', ['/c', 'mklink', '/J', path.join(spaced, 'j'), t.target], { stdio: 'ignore' });
+    execFileSync(gitBash!, ['-c', form.replace('<name>', 'a b')], { stdio: 'ignore', env: { ...process.env, TMPDIR: t.root.replace(/\\/g, '/') } });
+    assert.ok(!fs.existsSync(spaced), 'the named folder is gone');
+    assert.ok(fs.existsSync(path.join(t.root, 'a', 'keep.txt')), 'the sibling without the space is kept');
+    assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), "the junction's target is kept");
+  } finally {
+    t.done();
+  }
+});
+
 test('w6266: a refusal wins over the warning, and the warning is off where it is not asked for', async () => {
   const lines: string[] = [];
   const g = sandboxGuard({ sandboxId: 'sb1', sandboxPath: 'C:/ffsb/sb1', protectedPaths: ['C:/Users/dev/games/MyGame'], prBase: () => undefined, evidence: () => undefined, junctionRmWarn: true, log: (l) => lines.push(l) });
