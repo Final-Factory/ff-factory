@@ -99,6 +99,19 @@ export function tree(dir: string): { files: Record<string, string>; linked: stri
   return { files, linked };
 }
 
+/**
+ * fs.rmSync with a guard: `target` must be absolute and strictly inside the absolute `base` (`<appDir>/tools` or
+ * `<root>/tools`), or it throws and removes nothing. An earlier draft spelled these paths with path.win32 on a POSIX host,
+ * got `.` from dirname and removed its own working folder (w8105): every removal here goes through this.
+ */
+export function rmInside(base: string, target: string, opts: fs.RmOptions = { recursive: true, force: true }): void {
+  const rel = path.relative(base, target);
+  if (!path.isAbsolute(base) || !path.isAbsolute(target) || !rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`refused to remove ${JSON.stringify(target)}: not an absolute path inside ${JSON.stringify(base)}`);
+  }
+  fs.rmSync(target, opts);
+}
+
 /** A stage or a put-aside copy this old is a crashed run's (w7041 review N2, N3), never one in flight. */
 export const LEFTOVER_MS = 60 * 60_000;
 
@@ -123,7 +136,7 @@ export function tidyLeftovers(tools: string, name: string, now: number): void {
     try {
       const at = timed.exec(e)?.[1];
       const when = at !== undefined ? Number(at) : fixed.test(e) ? fs.statSync(p).mtimeMs : undefined;
-      if (when !== undefined && Math.abs(now - when) >= LEFTOVER_MS) fs.rmSync(p, { recursive: true, force: true });
+      if (when !== undefined && Math.abs(now - when) >= LEFTOVER_MS) rmInside(tools, p);
     } catch {
       // one in use stays for the next run
     }

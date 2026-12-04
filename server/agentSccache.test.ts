@@ -354,6 +354,22 @@ test('w8105: a link planted at tools/sccache-0.20.1 is moved aside, never writte
   assert.deepEqual(fs.readdirSync(outside), ['keep'], 'nothing was copied through the link or removed behind it');
 });
 
+test('w8105 (w8114 review): the tools/ copy is staged in the daemon\'s own tools folder, so a link a worker plants at a stage name in <root>/tools is never written through', async () => {
+  if (process.platform === 'win32') return;
+  const root = tmp();
+  await ensure(root, fake().d);
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  const now = 1_900_000_000_000;
+  fs.symlinkSync(outside, path.join(root, 'tools', `sccache-${SCCACHE_VERSION}.part-${now}`));
+  fs.writeFileSync(path.join(agentSccacheDir(root), 'sccache'), 'swapped');
+  const f = fake();
+  assert.equal((await ensure(root, { ...f.d, now: () => now }))?.status, 'installed', f.said.join('\n'));
+  assert.deepEqual(fs.readdirSync(outside), [], 'nothing copied through the planted link');
+  assert.equal(fs.readFileSync(path.join(agentSccacheDir(root), 'sccache'), 'utf8'), `sccache ${SCCACHE_VERSION}`);
+  assert.deepEqual(fs.readdirSync(path.join(daemonOf(root), 'tools')).filter((e) => e.includes('.part')), [], 'the daemon-side stage was renamed into place');
+});
+
 test('w8105: rmInside removes only an absolute path strictly inside its absolute base, and a relative daemon folder places nothing', async () => {
   const root = tmp();
   const base = path.join(root, 'tools');

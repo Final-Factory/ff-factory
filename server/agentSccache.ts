@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes } from './agentGit.ts';
-import { labelsProblem, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
+import { labelsProblem, rmInside, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
+
+export { rmInside };
 import { PINNED_SCCACHE, SCCACHE_FOLDER } from './sccachePin.ts';
 import type { PinnedTarget } from './uvGhPin.ts';
 
@@ -63,19 +65,6 @@ export function daemonSccacheLayout(daemonDir: string, platform: NodeJS.Platform
   const tools = path.join(daemonDir, 'tools');
   const dir = path.join(tools, SCCACHE_FOLDER);
   return { tools, dir, exe: path.join(dir, platform === 'win32' ? 'sccache.exe' : 'sccache'), stamp: path.join(tools, `${SCCACHE_FOLDER}.json`) };
-}
-
-/**
- * fs.rmSync with a guard: `target` must be absolute and strictly inside the absolute `base` (`<appDir>/tools` or
- * `<root>/tools`), or it throws and removes nothing. An earlier draft spelled these paths with path.win32 on a POSIX host,
- * got `.` from dirname and removed its own working folder (w8105): every removal here goes through this.
- */
-export function rmInside(base: string, target: string, opts: fs.RmOptions = { recursive: true, force: true }): void {
-  const rel = path.relative(base, target);
-  if (!path.isAbsolute(base) || !path.isAbsolute(target) || !rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`refused to remove ${JSON.stringify(target)}: not an absolute path inside ${JSON.stringify(base)}`);
-  }
-  fs.rmSync(target, opts);
 }
 
 const sha256Of = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -169,7 +158,7 @@ async function placeDaemonCopy(daemonDir: string, bytes: Buffer, want: string, i
 
 /**
  * `<root>/tools/sccache-0.20.1` as a plain copy of the daemon's private one: its regular files copied (COPYFILE_EXCL) into a
- * fresh stage in `<root>/tools`, the program made executable through a handle that follows no link, the stage renamed into
+ * fresh stage in `<appDir>/tools` (no worker can swap it for a link mid-copy; the same volume, both under the root), the program made executable through a handle that follows no link, the stage renamed into
  * place, and the stamp written from the daemon's copy's own digests. Nothing is unpacked or run under `<root>/tools`, which
  * a fenced worker may write on macOS and Linux. Returns the folder put aside, if any, for the caller to remove.
  */
@@ -222,8 +211,9 @@ export async function ensureAgentSccache(root: string, d: AgentSccacheDeps): Pro
   const want = d.sha256 ?? asset.sha256;
   const tools = path.dirname(dir);
   const run = (d.now ?? Date.now)();
-  const stage = path.join(tools, `sccache-${PINNED_SCCACHE.version}.part-${run}`);
   const own = daemonSccacheLayout(d.daemonDir, d.platform);
+  // the tools/ copy is staged in the daemon's own tools folder, which no worker writes (w8114 review), and renamed across
+  const stage = path.join(own.tools, `sccache-${PINNED_SCCACHE.version}_tools.part-${run}`);
   try {
     // The local level first, so a machine whose download fails still has the folder the next run finds.
     fs.mkdirSync(sccacheCacheDir(root), { recursive: true });
@@ -266,7 +256,7 @@ export async function ensureAgentSccache(root: string, d: AgentSccacheDeps): Pro
   } catch (e) {
     // Nothing here may throw: what cannot be removed stays for tidyLeftovers.
     try {
-      rmInside(tools, stage);
+      rmInside(own.tools, stage);
     } catch {
       // left for the next run's tidy
     }
