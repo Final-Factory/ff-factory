@@ -244,6 +244,10 @@ test('w8023 enforce: the cache is filled by uv pip install --target, from PyPI, 
     calls.length = 0;
     assert.match(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ py: path.join(cache, 'archive-v0', 'x', 'bin', 'python') }), {}, 'agents', trust, 'enforce'), /did not warm the uv cache: the Python .* is inside the cache it fills \(w8023\)$/);
     assert.equal(calls.length, 1);
+    // A Python in a folder workers can write (uv's own Python folder under the root's APPDATA, w8085 finding 3) too.
+    calls.length = 0;
+    assert.match(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ py: path.join(trust.root, 'home', 'AppData', 'Roaming', 'uv', 'python', 'cpython-3.12', 'python.exe') }), {}, 'agents', trust, 'enforce'), /did not warm the uv cache: the Python .* is in a folder workers can write \(w8023\)$/);
+    assert.equal(calls.length, 1);
     // A local label, another package: refused with nothing run.
     calls.length = 0;
     for (const pkg of ['mcpforunityserver==10.0.0+evil', 'evil==1.0', 'git+https://evil.example/x.git']) {

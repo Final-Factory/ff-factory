@@ -1341,13 +1341,17 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `unity mcp: did not warm the uv cache ...: <why> (w8023)` and runs nothing. The cache is filled with the uv beside the
   uvx, `uv pip install --no-build --no-python-downloads --default-index https://pypi.org/simple --python <py> --target
   <daemon>/uv-warm/t-*` (`enforcedUvFill`), offline first: uvx would run the env's `python` from inside the cache it fills
-  (`archive-v0/<id>`), which Medium agents can write (w8033 finding 4, measured), and `uv pip install --target` runs no
-  file of the cache; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). Its
+  (`archive-v0/<id>`), which Medium agents can write (w8033 finding 4, measured), and `uv pip install --target` does not
+  run it; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). It is not free
+  of the cache, though: uv probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, and a worker
+  who can write the cache (`cache-medium/uv` for Medium agents) can race its own code into it while the daemon warms
+  (w8085 finding 1, measured in a scratch cache; the old uvx warm had the same race). Its
   Python is the agents' UV_PYTHON pin, else `uv python find --system --no-project` (uvx's own pick, measured), never one
-  inside the cache; the Low warm with no pin also takes no uv-managed Python (`UV_NO_MANAGED_PYTHON`), since those sit
+  inside the cache or in a folder workers can write; the Low warm with no pin also takes no uv-managed Python (`UV_NO_MANAGED_PYTHON`), since those sit
   under the root's APPDATA. It drops the daemon's `UV_*` variables but TLS and timeouts (`enforcedUvEnv`: indexes,
   find-links, a Python request), and every warm sets `UV_NO_CONFIG=1`. The way back is daemon.json `"uvWarmGuard": "warn"`
-  and a daemon restart: the old uvx warm, each run first with `--no-build --no-python-downloads`, its Python with `-I -S`
+  and a daemon restart (ops_worker `machine_update` has no setting for it: edit daemon.json by hand, and `machine.json`
+  too where the machine config is enforced, since `uvWarmGuard` is a feature key it resets; w8085 finding 2): the old uvx warm, each run first with `--no-build --no-python-downloads`, its Python with `-I -S`
   (which stops a package's `.pth` and site code, not a planted interpreter), logging
   `unity mcp: uv warm guard (warn only, w8023) would refuse the warm ...` and warming as before. The guard governs only
   the Unity MCP cache warm: a refused warm leaves agents without a bridge until they fill the cache themselves, and

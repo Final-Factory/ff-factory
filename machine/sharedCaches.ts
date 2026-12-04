@@ -610,9 +610,11 @@ export function uvBesideUvx(uvx: string): string {
  * finding 7). w8033 finding 4: uvx runs the env's `python` from inside the cache it fills (`archive-v0/<id>`), which
  * Medium agents can write; this runs `uv pip install --target <a fresh folder of the daemon's>` instead, which fills the
  * same wheel and index cache the agents' `uvx --offline` then installs from (measured on LothDesktop, uv 0.13.10: 72
- * packages, 92 MB, the agents' run then started offline) and runs no file of the cache. Its interpreter is the agents'
- * own: their UV_PYTHON pin, else what `uv python find --system` names (uvx's own pick, measured the same), never one inside
- * the cache. No plain fallback: what uv refuses is refused, and a network fault costs one run, not two (w8033 finding 2).
+ * packages, 92 MB, the agents' run then started offline) and does not run the env's `python`. It is NOT free of the cache:
+ * uv probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp<random>/python/` (w8085 finding 1, raced and won
+ * in a scratch cache), so a worker who can write the cache can still race code into the daemon here; left to a follow-up.
+ * Its interpreter is the agents' own: their UV_PYTHON pin, else what `uv python find --system` names (uvx's own pick,
+ * measured the same), never one inside the cache or in a folder workers can write (w8085 finding 3). No plain fallback: what uv refuses is refused, and a network fault costs one run, not two (w8033 finding 2).
  */
 async function enforcedUvFill(command: string, online: string[], cacheDir: string, run: (bin: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ out?: string; error?: string }>, agentEnv: Record<string, string>, tag: string, forWhom: string, oneLine: (e: string) => string, pinned: boolean, lowEnv: boolean, trust?: { root: string; appDir: string }): Promise<string> {
   const refuse = (why: string) => `unity mcp: did not warm the uv cache${tag}: ${why} (w8023)`;
@@ -631,6 +633,8 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
     if (!py) return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: uv found no Python${lowNoPin ? ' outside uv-managed ones' : ''}: ${oneLine(found.error ?? 'no output')}`;
   }
   if (inFolderLoose(cacheDir, py)) return refuse(`the Python ${py} is inside the cache it fills`);
+  if (trust && workerWritable(py, trust.root, trust.appDir)) return refuse(`the Python ${py} is in a folder workers can write`);
+  if (trust && workerWritable(py, trust.root, trust.appDir)) return refuse(`the Python ${py} is in a folder workers can write`);
   const install = async (offline: boolean) => {
     const parent = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
     fs.mkdirSync(parent, { recursive: true });
