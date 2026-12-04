@@ -12,16 +12,16 @@ import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from '../../server/gitLfsPin.ts';
 import { DAEMON_RUST_FOLDER } from '../../server/rustPin.ts';
-import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../../server/uvGhPin.ts';
+import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../../server/uvGhPin.ts';
 
 /** <root>/daemon/node-<version>. */
 export function pinnedNodeDir(root: string): string {
   return path.join(root, 'daemon', DAEMON_NODE_FOLDER);
 }
 
-/** What tools.sh leaves in a root's daemon folder before any install: the pinned node, Python (w6923), git-lfs, uv, gh or rust (w7004), its archive, a stage or an old copy. */
+/** What tools.sh leaves in a root's daemon folder before any install: the pinned node, Python (w6923), git-lfs, uv, gh or rust (w7004), agy (w8014), its archive, a stage or an old copy. */
 const esc = (s: string) => s.replace(/\./g, '\\.');
-const TOOLS_ENTRY = new RegExp(`^((${esc(DAEMON_NODE_FOLDER)}|${esc(DAEMON_PYTHON_FOLDER)}|${esc(DAEMON_GIT_LFS_FOLDER)}|${esc(DAEMON_UV_FOLDER)}|${esc(DAEMON_GH_FOLDER)}|${esc(DAEMON_RUST_FOLDER)})(\\.old-\\d+|-\\d+\\.part)?|node-package|python-package|git-lfs-package|uv-package|gh-package)$`);
+const TOOLS_ENTRY = new RegExp(`^((${esc(DAEMON_NODE_FOLDER)}|${esc(DAEMON_PYTHON_FOLDER)}|${esc(DAEMON_GIT_LFS_FOLDER)}|${esc(DAEMON_UV_FOLDER)}|${esc(DAEMON_GH_FOLDER)}|${esc(DAEMON_AGY_FOLDER)}|${esc(DAEMON_RUST_FOLDER)})(\\.old-\\d+|-\\d+\\.part)?|node-package|python-package|git-lfs-package|uv-package|gh-package|agy-package)$`);
 
 /**
  * Whether the root holds only what tools.sh placed ahead of a first install (the pinned node in daemon/), so the install

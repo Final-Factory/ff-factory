@@ -42,7 +42,7 @@
 # into a folder of other files, which worker.ts refuses). Tests: FF_TOOLS_NODE_BASE is a local folder holding the tarball
 # instead of https://nodejs.org/dist/<version>, and FF_TOOLS_NODE_ASSET="<tarball> <sha256>" replaces the pin;
 # FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python, FF_TOOLS_LFS_BASE and FF_TOOLS_LFS_ASSET for git-lfs,
-# FF_TOOLS_UV_BASE and FF_TOOLS_UV_ASSET for uv, FF_TOOLS_GH_BASE and FF_TOOLS_GH_ASSET for gh, FF_TOOLS_RUSTUP_BASE (a local
+# FF_TOOLS_UV_BASE and FF_TOOLS_UV_ASSET for uv, FF_TOOLS_GH_BASE and FF_TOOLS_GH_ASSET for gh, FF_TOOLS_AGY_BASE and FF_TOOLS_AGY_ASSET for agy (w8014), FF_TOOLS_RUSTUP_BASE (a local
 # folder holding <triple>/rustup-init) and FF_TOOLS_RUSTUP_ASSET="<triple> <sha256>" for rustup.
 
 FF_NODE_VERSION=v24.22.1
@@ -120,6 +120,22 @@ ff_gh_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer wi
   esac
 }
 ff_gh_dir() { printf '%s/daemon/gh-%s' "${1%/}" "$FF_GH_VERSION"; }
+FF_AGY_VERSION=1.5.23
+# Google's Antigravity CLI 1.5.23 (w8014; github.com/google-antigravity/antigravity-cli/releases/download/1.5.23;
+# server/uvGhPin.ts PINNED_AGY), each digest GitHub's own for the asset, read and checked against downloads 2026-12-03. Each
+# holds one program, antigravity, at its top; it is placed as bin/agy (the name Google's own install.sh gives it). Override:
+# FF_TOOLS_AGY_ASSET="<archive> <sha256>" (tests).
+ff_agy_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)}
+  if [ -n "${FF_TOOLS_AGY_ASSET:-}" ]; then echo "$FF_TOOLS_AGY_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "agy_cli_mac_arm64.tar.gz 98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407" ;;
+    Darwin/x86_64) echo "agy_cli_mac_x64.tar.gz c71caa59a73d76a3fe06062dfed8ed3772366f76716d70f3933aadc109a7650f" ;;
+    Linux/x86_64) echo "agy_cli_linux_x64.tar.gz c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c" ;;
+    Linux/aarch64 | Linux/arm64) echo "agy_cli_linux_arm64.tar.gz ddfafac9ff4370d5d47b62ce941c54489c2baa3d9dfce941807abe98102e9bd9" ;;
+  esac
+}
+ff_agy_dir() { printf '%s/daemon/agy-%s' "${1%/}" "$FF_AGY_VERSION"; }
 FF_RUSTUP_VERSION=1.29.3
 FF_RUST_TOOLCHAIN=1.94.0
 # rustup-init 1.29.3 (static.rust-lang.org/rustup/archive/1.29.3/<triple>/rustup-init; server/rustPin.ts PINNED_RUSTUP, the same
@@ -263,8 +279,8 @@ ff_pinned_prune() { # label dir version [grace]
   done
 }
 
-ff_place_pinned_tool() {
-  local label=$1 dir=$2 pkg=$3 archive=$4 sha=$5 url=$6 inner=$7 check=$8 version=$9
+ff_place_pinned_tool() { # label dir pkg archive sha url inner check version [arrange: a function given the unpacked folder, run before the check]
+  local label=$1 dir=$2 pkg=$3 archive=$4 sha=$5 url=$6 inner=$7 check=$8 version=$9 arrange=${10:-}
   local stamp="$dir/.ff-pinned" now stage kept got f places=1
   if [ "${FF_TOOLS_DRY:-0}" = 1 ] || [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then places=0; fi
   if [ "$places" = 1 ]; then ff_pinned_tidy "$label" "$dir" "$pkg" "$version"; fi
@@ -295,6 +311,11 @@ ff_place_pinned_tool() {
   esac ||
     { rm -rf "$stage"; ff_say "WARNING: $label: could not unpack $kept; the computer's own is used, and the next update tries again."; return 1; }
   local unpacked="$stage/$inner"
+  if [ -n "$arrange" ] && ! "$arrange" "$unpacked"; then
+    rm -rf "$stage"
+    ff_say "WARNING: $label: the unpacked $archive is not laid out as expected; the computer's own is used, and the next update tries again."
+    return 1
+  fi
   if ! got=$("$check" "$unpacked" 2>/dev/null); then
     rm -rf "$stage"
     ff_say "WARNING: $label: the unpacked copy says ${got:-nothing}, not $version; the computer's own is used, and the next update tries again."
@@ -407,6 +428,26 @@ ff_place_gh() { # root
 }
 
 ff_agent_python_dir() { printf '%s/daemon/agent-python-%s' "${1%/}" "$FF_PYTHON_VERSION"; }
+ff_check_agy() { # dir -> prints its version; 0 if it is the pinned one
+  local v
+  v=$("$1/bin/agy" --version 2>/dev/null | sed -n 's|^v\{0,1\}\([0-9][0-9.]*\).*|\1|p' | head -n 1) || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_AGY_VERSION" ]
+}
+ff_arrange_agy() { # unpacked -> its antigravity moved to bin/agy
+  [ -f "$1/antigravity" ] && mkdir -p "$1/bin" && mv "$1/antigravity" "$1/bin/agy" && chmod 755 "$1/bin/agy"
+}
+# Google's pinned Antigravity CLI in ROOT (w8014): 0 with it at <dir>/bin/agy, 1 when it is not there. The daemon puts <dir>/bin
+# on agents' PATH (machine/sharedCaches.ts pinnedAgy); nothing runs it but the agent or person who types agy.
+ff_place_agy() { # root
+  local root=${1%/} asset archive sha base
+  asset=$(ff_agy_asset)
+  [ -n "$asset" ] || { ff_say "Pinned agy: none for $(uname -s) $(uname -m); none is placed."; return 1; }
+  archive=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_AGY_BASE:-https://github.com/google-antigravity/antigravity-cli/releases/download/$FF_AGY_VERSION}
+  ff_place_pinned_tool 'Pinned agy' "$(ff_agy_dir "$root")" "$root/daemon/agy-package" "$archive" "$sha" "$base/$archive" '' ff_check_agy "$FF_AGY_VERSION" ff_arrange_agy
+}
+
 ff_check_agent_python() { # dir -> prints its version; 0 if it is the pinned one with ssl, sqlite3 and uv's EXTERNALLY-MANAGED
   local v
   v=$("$1/bin/python3" -I -c 'import ssl, sqlite3, sys, sysconfig, os; assert os.path.isfile(os.path.join(sysconfig.get_paths()["stdlib"], "EXTERNALLY-MANAGED")); print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null) || v=''
@@ -560,6 +601,7 @@ ff_place_pinned() { # root
   ff_place_lfs "$1" || true
   ff_place_uv "$1" || true
   ff_place_gh "$1" || true
+  ff_place_agy "$1" || true
   ff_place_agent_python "$1" || true
   ff_place_rust "$1" || true
 }
@@ -609,6 +651,8 @@ ff_tools() { # root
   # uv and gh (w7004 step 2): placed, never put on PATH, and a failure only warns (ff_place_pinned_tool says why).
   ff_place_uv "$root" || true
   ff_place_gh "$root" || true
+  # Google's Antigravity CLI (w8014): placed, on agents' PATH by the daemon, never on the daemon's; a failure only warns.
+  ff_place_agy "$root" || true
   # The agents' python (w7004 step 6), through the pinned uv just placed: on agents' PATH, never the daemon's; a failure only warns.
   ff_place_agent_python "$root" || true
   # rustup and the Rust toolchain (w7004): placed on every machine, on no PATH; the baseline reads its rustc and cargo. A failure only warns.
