@@ -129,7 +129,7 @@ test('w5717: given its children, tools turns Medium, each child folder but node 
   for (const c of passing) assert.ok(!w.dirs.includes(path.join(tools, c)) && !w.medium.includes(path.join(tools, c)), `${c} is left to inherit Medium`);
   for (const c of alike) assert.ok(w.dirs.includes(path.join(tools, c)), `${c} is labelled Low`);
   assert.deepEqual(t.medium, [tools, ...MEDIUM_TOOLS.map((c) => path.join(tools, c))]);
-  assert.deepEqual(MEDIUM_TOOLS, ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'agy'], 'w6101: shims left MEDIUM_TOOLS; the old folder is kept Medium only while it is there; w7004: the placed uv and gh joined it, and step 6 the agents\' python; w7864: the sccache Medium runners run; w8273: the placed agy');
+  assert.deepEqual(MEDIUM_TOOLS, ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'agy', 'git-session'], 'w6101: shims left MEDIUM_TOOLS; the old folder is kept Medium only while it is there; w7004: the placed uv and gh joined it, and step 6 the agents\' python; w7864: the sccache Medium runners run; w8273: the placed agy; w8269: the session Gits (server/sessionGit.ts)');
   // Without the list (a daemon from before w5717 never passes one): the old layout.
   const old = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('tools'), exists: () => true });
   assert.ok(old.dirs.includes(tools));

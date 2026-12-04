@@ -309,9 +309,10 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
  * placed uv and gh, which Low agents read and run: server/agentUvGh.ts; w7004 the pinned rustup and Rust toolchain: server/agentRust.ts;
  * w7864 the pinned sccache the Medium runners and Low slots run: server/agentSccache.ts, its folder named by sccachePin.ts SCCACHE_FOLDER, checked equal by a test;
  * w8273 the pinned Antigravity CLI, server/agentUvGh.ts: w8014 placed it without a place here, so the fence labelled it Low and every
- * update's label check put it there again, a 250 MB swap whose put-aside copy a running agy.exe keeps from being removed).
+ * update's label check put it there again, a 250 MB swap whose put-aside copy a running agy.exe keeps from being removed;
+ * w8269 git-session, each Low session's own Git, made by the daemon, whose junctions a worker must not be able to swap: server/sessionGit.ts).
  */
-export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'agy'];
+export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'agy', 'git-session'];
 
 /**
  * w6101: `<root>/tools/shims`, the Windows shims folder from w5838 until the move to `<root>/tools-medium/shims`. Out of

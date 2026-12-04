@@ -346,6 +346,18 @@ const GIT_WRITE_SUBS = new Set(['init', 'commit', 'add', 'checkout', 'switch', '
 /** git worktree add's options that take the next word as their value. */
 const GIT_WORKTREE_VALUE = new Set(['-b', '-B', '--reason', '--orphan']);
 
+/** git's subcommand after its global options, and whether -C named the folder it runs in (w8269). */
+function gitSubcommand(w: string[]): { name: string; dashC: boolean } | undefined {
+  let dashC = false;
+  for (let k = 0; k < w.length; k++) {
+    const x = w[k];
+    if (!x.startsWith('-')) return { name: x.toLowerCase(), dashC };
+    if (x === '-C') dashC = true;
+    if (GIT_GLOBAL_VALUE.has(x)) k++;
+  }
+  return undefined;
+}
+
 /**
  * The paths a git command writes: `git clone URL DIR` (and --separate-git-dir), `git worktree add [-b new] DIR`, `git init DIR`,
  * and `git -C DIR <a writing subcommand>` (w6040). Global options (`-c k=v`, `-C DIR`, `--git-dir=X`) come before the
@@ -518,6 +530,12 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
           continue;
         }
         for (const { raw, how } of writtenBy(verb, args)) judge(raw, how);
+        // w8269: `cd /tmp/ff && git switch -c x` writes the repository it runs in, as `git -C /tmp/ff switch` does (w6040):
+        // on LothDesktop, 2026-12-04, that ran in another session's clone. Judged only when no -C (gitWrites took that).
+        if (verb === 'git' && dir) {
+          const sub = gitSubcommand(args.map(unquote));
+          if (sub && !sub.dashC && GIT_WRITE_SUBS.has(sub.name)) judge(dir, `cd + git ${sub.name}`);
+        }
       }
     }
   };
