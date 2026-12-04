@@ -145,7 +145,7 @@ import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
-import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheBreaker.ts';
+import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, realBreakerDeps } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -1615,8 +1615,12 @@ export class Daemon {
     if (real && cfg.root) {
       const root = cfg.root;
       const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
+      // w8105: FF_SCCACHE (the tools/ copy) only says the cache is on; the program run is the daemon's own, fenced
+      const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line));
+      let breakerFence: PlayerFence | undefined;
       this.compileBreaker = new CacheBreaker(realBreakerDeps({
-        sccache: () => env('FF_SCCACHE'),
+        sccache: () => (env('FF_SCCACHE') ? own() : undefined),
+        fence: () => (breakerFence ??= playerFenceFor()),
         dir: () => env('FF_COMPILE_CACHE_DIR'),
         url: () => env('FF_COMPILE_CACHE_URL'),
         slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
