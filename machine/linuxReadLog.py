@@ -7,7 +7,8 @@
 #
 #   python3 linuxReadLog.py --serve --uid <daemon uid> --unit <daemon unit> [--socket <path>]
 #                                                                             the root systemd unit's way (ffw-readlog.service)
-#   python3 linuxReadLog.py --stdio --uid <uid>                               the same lines on stdin and stdout (root tests)
+#   python3 linuxReadLog.py --stdio --uid <uid> [--late-ms <n>]               the same lines on stdin and stdout (root tests;
+#                                                                             --late-ms waits n ms before each batch's proc events)
 #   python3 linuxReadLog.py --selftest                                        the pid rules against a made-up process table
 #
 # --serve listens on /run/ffw-readlog/readlog.sock (its folder root's, 0755, made by systemd's RuntimeDirectory=; the socket
@@ -657,7 +658,7 @@ class Out:
             self.dead = True
 
 
-def run(infd, outfd, uid, srv=None, take=None):
+def run(infd, outfd, uid, srv=None, take=None, late=0.0):
     """One client's run, until its input ends. Returns (why it ended, None). With srv (serve), each client that connects
     meanwhile is refused (take(srv, busy=True)): one that passed the peer check never replaces the live one (w7106 L1), and a
     daemon that restarts gets in once its old connection closes, which its exit does by itself."""
@@ -714,6 +715,10 @@ def run(infd, outfd, uid, srv=None, take=None):
                 except BlockingIOError:
                     n = 0
                 batch = list(fan.events(memoryview(buf)[:n]))
+            if late and batch:
+                # --late-ms (root tests only, w8178): a loaded machine's late loop, so a short program has exited and been
+                # reaped before its fork and exec are handled
+                time.sleep(late)
             # after the read, so every fork that came before an open in it is known (the fork is said before the child runs)
             evs, lost = pc.drain()
             if lost:
@@ -1092,9 +1097,13 @@ def main(argv):
         return serve(uid, args['--unit'], sock)
     if argv[:1] == ['--stdio'] and uid >= 0:
         os.set_blocking(1, True)
-        run(0, 1, uid)
+        try:
+            late = min(max(int(args.get('--late-ms', '0')), 0), 5000) / 1000
+        except ValueError:
+            late = 0.0
+        run(0, 1, uid, late=late)
         return 0
-    print('usage: linuxReadLog.py --serve --uid <uid> --unit <unit> [--socket <path>] | --stdio --uid <uid> | --selftest', file=sys.stderr)
+    print('usage: linuxReadLog.py --serve --uid <uid> --unit <unit> [--socket <path>] | --stdio --uid <uid> [--late-ms <n>] | --selftest', file=sys.stderr)
     return 2
 
 
