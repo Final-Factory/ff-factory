@@ -281,7 +281,7 @@ test('readUnixHelpers: a Mac or Linux install is read from the machine: the slot
     throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
   };
   const at = (over: Record<string, string>, sshd: boolean | 'throw') =>
-    readUnixHelpers({ root: '/r', pairs: 2, platform: 'darwin', home, read: (f) => (f in over ? over[f] : read(f)), sshd: async () => (sshd === 'throw' ? Promise.reject(new Error('x')) : sshd) });
+    readUnixHelpers({ root: '/r', pairs: 2, platform: 'darwin', home, read: (f) => (f in over ? over[f] : read(f)), sshd: async () => (sshd === 'throw' ? Promise.reject(new Error('x')) : sshd), gamePorts: () => undefined });
   assert.deepEqual(await at({}, true), { 'install.slotFile': 'ok', 'install.portalSsh': 'ok' });
   assert.deepEqual(helperDrift(await at({}, true)), []);
   // Remote Login off: never turned on, so no key is ok.
