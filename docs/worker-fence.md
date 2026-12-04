@@ -205,7 +205,8 @@ worker:
     stops the old daemon with -Agents, so it has no live night to carry.
   - **The way back to warn:** edit the machine's daemon.json by hand and add `"FF_KEEPER_RULE": "warn"` to its `env`
     object, or set `FF_KEEPER_RULE=warn` in the environment of the process that runs the stop. No machine_update setting
-    carries it. Later installs keep daemon.json's env. An update's stop reads the daemon.json already on the machine,
+    carries it. A worker-root update (worker.ts install or update) keeps daemon.json's env; a portal Windows machine
+    deploy rewrites daemon.json without it, so set warn again after one (review w7792). An update's stop reads the daemon.json already on the machine,
     before the update writes its own, so the switch applies from the next stop after the edit. Every keeper is then
     spared, and the unlisted ones are named, as #1847 did.
   - **With -Agents** (a stop or an uninstall), every keeper ends, as before.

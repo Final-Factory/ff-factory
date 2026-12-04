@@ -272,7 +272,8 @@ function Get-FFKeeperDirs {
 }
 # w7724: enforce ends an unlisted keeper with the daemon. The way back is warn: FF_KEEPER_RULE=warn in this process's
 # environment, or in the "env" of daemon.json in a daemon folder, edited by hand (no machine_update setting carries it;
-# later installs keep daemon.json's env). An update's stop reads the daemon.json already there, before the update writes
+# a worker-root update keeps daemon.json's env, but a portal Windows machine deploy rewrites daemon.json without it, so
+# set warn again after one (review w7792)). An update's stop reads the daemon.json already there, before the update writes
 # its own. Anything else, or none, is enforce.
 function Get-FFKeeperRule {
   if ([string]$env:FF_KEEPER_RULE -eq 'warn') { return 'warn' }
