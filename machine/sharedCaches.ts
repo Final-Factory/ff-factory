@@ -686,7 +686,13 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
     try {
       return await run(uv, ['pip', 'install', ...(offline ? ['--offline'] : []), ...UV_WARM_GUARD_ARGS, '--default-index', UV_WARM_INDEX, '--python', py!, '--target', target, '--quiet', req], env);
     } finally {
-      fs.rmSync(target, { recursive: true, force: true });
+      // w8101: on LothDesktop a file in it was still open just after uv ended (EPERM, 2026-12-04T15:06:25), and the throw
+      // lost the warm. Retried; a folder left in the daemon's own warm folder costs only its files.
+      try {
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      } catch {
+        // left in warmDir
+      }
     }
   };
   let filled = false;

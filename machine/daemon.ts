@@ -855,6 +855,8 @@ export const MCP_REFRESH_HUNG_MS = 60_000;
 const HOST_COMMANDS_EXIT_CAP_MS = 30_000;
 /** w5615: how often the clone keeper looks for a sandbox whose caches to make, merge back or refresh. */
 const SLOT_CACHES_EVERY_MS = 10 * 60_000;
+/** w8101: how long making the workers' `cache/uv` anew waits for a slot cache clone in progress (its copy times out at 30 minutes). */
+const UV_FRESH_WAIT_MS = 35 * 60_000;
 /** w8088: how long one remove in a slot cache folder may run (a copy's limit is the same, machine/daemon.ts workerCopy). */
 const SLOT_REMOVE_TIMEOUT_MS = 30 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
@@ -5290,11 +5292,14 @@ export class Daemon {
       this.sharedLockMemo = asked === 'on' && blockers.length ? 'warn' : asked;
       const line = sharedLockLine(asked, blockers);
       if (line) log(line);
-      if (this.sharedLockMemo !== 'off' && this.cfg.root) this.stopSharedWatch = watchShared(sharedLockedFolders(this.cfg.root), (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
+      if (this.sharedLockMemo !== 'off') this.startSharedWatch();
     }
     return this.sharedLockMemo;
   }
   private stopSharedWatch?: () => void;
+  private startSharedWatch(): void {
+    if (this.cfg.root) this.stopSharedWatch = watchShared(sharedLockedFolders(this.cfg.root), (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
+  }
   private stopSlotFenceWatch?: () => void;
   /**
    * w5616: daemon.json `slotFence` at the daemon's start (machine/slotFence.ts). "warn", and "on" until the enforcing fence
@@ -5673,12 +5678,27 @@ export class Daemon {
   private uvFreshTree(dir: string): Promise<string | undefined> {
     if (this.uvFresh?.dir === dir) return Promise.resolve(undefined);
     this.uvFreshBusy ??= (async () => {
-      const r = await uvFreshCache(dir, {
-        // Review w8213: the id from the handle that made it, never from a later open a worker could race.
-        make: (d) => makeLabelledDir(d),
-        remove: (old) => noFollowDelete(old),
-        log,
-      });
+      // w8101: on Windows a folder cannot be renamed aside while a file or folder under it is open (measured: a watch on
+      // a subfolder makes the rename EPERM). The shared watch holds one on each of cache/uv's top folders, and a slot
+      // cache clone holds each file it copies, so every make anew refused on LothDesktop (daemon.log 2026-12-04, 13:36 to
+      // 15:07). So it runs with the watch closed (it only logs; the Medium label is what refuses) and in the slot caches'
+      // lanes, and the watch is started again on the new folder.
+      const fresh = async () => {
+        const stopped = this.stopSharedWatch;
+        stopped?.();
+        this.stopSharedWatch = undefined;
+        try {
+          return await uvFreshCache(dir, {
+            // Review w8213: the id from the handle that made it, never from a later open a worker could race.
+            make: (d) => makeLabelledDir(d),
+            remove: (old) => noFollowDelete(old),
+            log,
+          });
+        } finally {
+          if (stopped) this.startSharedWatch();
+        }
+      };
+      const r = this.slotCaches ? await this.slotCaches.exclusive(`making ${dir} anew`, UV_FRESH_WAIT_MS, fresh) : await fresh();
       if ('refuse' in r) return r.refuse;
       this.uvFresh = { dir, id: r.id };
       log(`uv warm: ${dir} made anew by this daemon with the shared lock on, Medium from birth (w8101, reviews w8203 and w8212)`);

@@ -1389,7 +1389,11 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   can move it aside meanwhile, EBUSY measured on LothDesktop; a junction there is refused) and runs only when the held
   folder's id is the one made (else it is forgotten and made anew at the next run). Under the shared lock sandbox agents
   run uv from their own clones (`cache/slots/<sandbox>/uv`), so only the daemon opens `cache/uv`; a move Windows refuses
-  (a file still open inside: EPERM, measured on LothDesktop) refuses the run, tried again at the next warm. The old trees
+  (a file still open inside: EPERM, measured on LothDesktop) refuses the run, tried again at the next warm. The daemon's
+  own handles were such files at first (w8101, after #1940 every start refused on LothDesktop): the shared-lock watch
+  (`watchShared`) holds each top folder of `cache/uv` open, and a slot cache clone each file it copies. So the move runs
+  with that watch closed (it only logs; the Medium label refuses) and started again on the new folder, inside the slot
+  caches' lanes (`SlotCaches.exclusive`, which waits up to 35 minutes for a clone in progress). The old trees
   are deleted in the background by `noFollowDelete` (machine/noFollowDelete.ts), which opens each entry by name relative
   to its folder's own handle without following reparse points, so a junction made mid-way is deleted as itself.
   `cache/uv` must then read a Medium label of its own
