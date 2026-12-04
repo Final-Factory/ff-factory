@@ -18,7 +18,9 @@ import path from 'node:path';
  * w8107 (w7864 review 12): the daemon remembers, in memory, the files it wrote or found as they should be at the last look. A
  * remembered file that no runner wants at this look is removed: its runner left the list, stopped serving ffu, is no configured
  * runner any more, or names another work folder. A file an earlier daemon process wrote, and one that was never this daemon's (a
- * runner elsewhere, a stale file it never wrote), is not found this way and stays. Nothing is removed when the list cannot be had.
+ * runner elsewhere, a stale file it never wrote), is not found this way and stays. Nothing is removed when the lister throws; a
+ * lister that answers an empty list for a folder it cannot read (macOS, Linux) has the files removed, and they are written again at
+ * the next look that lists the runners. On win32 a path is compared without case (the runner list may spell a folder either way).
  */
 
 export const RUNNER_CACHE_FILE = '.ff-compile-cache.env';
@@ -91,8 +93,8 @@ export function writeAtomic(file: string, text: string): void {
 /** Keeps each runner's `.ff-compile-cache.env` as the daemon's compile cache setting says: written when its content changes, deleted when there is no cache. Never restarts anything. */
 export class RunnerCacheFiles {
   private said = new Set<string>();
-  /** The files written, or found as they should be, at the last look, each with the runner folder it is for (w8107). */
-  private written = new Map<string, string>();
+  /** The files written, or found as they should be, at the last look (by `this.key`), each with the runner folder it is for (w8107). */
+  private written = new Map<string, { file: string; runner: string }>();
   private busy = false;
   private readonly d: RunnerCacheFilesDeps;
   constructor(d: RunnerCacheFilesDeps) {
@@ -108,7 +110,7 @@ export class RunnerCacheFiles {
       const write = this.d.write ?? writeAtomic;
       const remove = this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true }));
       const runners = await this.d.runners();
-      /** The files this look keeps: a remembered file not in here is stale once the look is done. */
+      /** The files this look keeps (by `this.key`): a remembered file not in here is stale once the look is done. */
       const kept = new Set<string>();
       for (const r of runners) {
         const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !this.d.serves(r.root) ? 'it does not serve ffu' : undefined;
@@ -132,18 +134,18 @@ export class RunnerCacheFiles {
               remove(file);
               this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
             }
-            this.written.delete(file);
+            this.written.delete(this.key(file));
           } else {
-            kept.add(file);
+            kept.add(this.key(file));
             if (have !== want) {
               write(file, want);
               this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
             }
-            this.written.set(file, r.root);
+            this.written.set(this.key(file), { file, runner: r.root });
           }
           this.said.delete(r.root);
         } catch (e) {
-          kept.add(file); // a write that failed this look is tried again at the next, not taken for stale
+          kept.add(this.key(file)); // a write that failed this look is tried again at the next, not taken for stale
           if (!this.said.has(r.root)) {
             this.said.add(r.root);
             this.d.log(`compile cache: could not update ${file}: ${(e as Error).message} (w7864)`);
@@ -161,10 +163,15 @@ export class RunnerCacheFiles {
     }
   }
 
+  /** A file's key in `written` and `kept`: case-folded on win32, where `C:\\X` and `c:\\x` are one file. */
+  private key(file: string): string {
+    return this.d.platform === 'win32' ? file.toLowerCase() : file;
+  }
+
   /** w8107: removes each remembered file this look did not keep (its runner left the list, no longer serves ffu, or moved its work folder). */
   private dropStale(kept: Set<string>, read: (file: string) => string | undefined, remove: (file: string) => void): void {
-    for (const [file, runner] of [...this.written]) {
-      if (kept.has(file)) continue;
+    for (const [k, { file, runner }] of [...this.written]) {
+      if (kept.has(k)) continue;
       const key = `stale ${file}`;
       try {
         // only a path inside the worker root, which every remembered one was when it was written
@@ -172,7 +179,7 @@ export class RunnerCacheFiles {
           remove(file);
           this.d.log(`compile cache: removed ${file}: ${runner} is no longer a runner of this daemon that serves ffu there (w8107)`);
         }
-        this.written.delete(file);
+        this.written.delete(k);
         this.said.delete(key);
       } catch (e) {
         // kept in memory: tried again at the next look

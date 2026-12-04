@@ -1733,6 +1733,84 @@ test('RunnerCacheFiles (w8107): nothing is removed when the runner list cannot b
   assert.ok(!fs.existsSync(file), 'tried again at the next look');
 });
 
+test('RunnerCacheFiles (w8107): a look that fails for a runner (its pairs, or the rewrite) is tried again, never taken for a stale file', async (t) => {
+  const base = tmpDir('w8107-rewrite-', t);
+  const r = path.join(base, 'ffu-runners', 'a');
+  fs.mkdirSync(r, { recursive: true });
+  fs.writeFileSync(path.join(r, '.runner'), '{}');
+  const file = path.join(r, '_work', RUNNER_CACHE_FILE);
+  let gb = '10';
+  let fail = false;
+  let pairsFail = false;
+  let removes = 0;
+  const logs: string[] = [];
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: base,
+    runners: () => [{ root: r }],
+    env: () => {
+      if (pairsFail) throw new Error('registry busy');
+      return [['FF_SCCACHE', '/s/sccache'], ['FF_COMPILE_CACHE_GB', gb]];
+    },
+    write: (f, text) => {
+      if (fail) throw new Error('locked');
+      writeAtomic(f, text);
+    },
+    remove: (f) => (removes++, fs.rmSync(f, { force: true })),
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  gb = '20';
+  fail = true;
+  await files.tick();
+  await files.tick();
+  assert.equal(removes, 0, 'the runner still wants its file: a failed rewrite removes nothing');
+  assert.ok(fs.existsSync(file));
+  assert.ok(!logs.some((l) => /removed|stale/.test(l)), 'no stale line');
+  // the pairs cannot be had this look (the port registry threw): the runner is still listed, its file stays
+  fail = false;
+  pairsFail = true;
+  await files.tick();
+  assert.equal(removes, 0, 'a runner whose look threw is not taken for stale');
+  assert.ok(fs.existsSync(file));
+  pairsFail = false;
+  await files.tick();
+  assert.match(fs.readFileSync(file, 'utf8'), /FF_COMPILE_CACHE_GB=20/);
+});
+
+test('RunnerCacheFiles (w8107): on win32 a runner folder spelled with another case is the same runner, its file not taken for stale', async () => {
+  // an in-memory win32 machine: the runner list spells the folder as the listener's command line does, then as readdir does
+  const disk = new Map<string, string>();
+  const k = (f: string) => f.toLowerCase();
+  disk.set(k('C:\\ffw\\ffu-runners\\a\\.runner'), '{}');
+  let spelled = 'C:\\ffw\\ffu-runners\\a';
+  let listed = true;
+  let removes = 0;
+  const logs: string[] = [];
+  const files = new RunnerCacheFiles({
+    platform: 'win32',
+    root: 'C:\\ffw',
+    runners: () => (listed ? [{ root: spelled }] : []),
+    env: () => [['FF_SCCACHE', 'C:\\ffw\\tools\\sccache-0.20.1\\sccache.exe']],
+    read: (f) => disk.get(k(f)),
+    write: (f, text) => void disk.set(k(f), text),
+    remove: (f) => (removes++, void disk.delete(k(f))),
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  const file = k('C:\\ffw\\ffu-runners\\a\\_work\\.ff-compile-cache.env');
+  assert.ok(disk.has(file));
+  spelled = 'c:\\FFW\\ffu-runners\\A';
+  await files.tick();
+  assert.equal(removes, 0, 'one file however it is spelled');
+  assert.ok(disk.has(file));
+  listed = false;
+  await files.tick();
+  assert.equal(removes, 1, 'the runner left the list: removed');
+  assert.ok(!disk.has(file));
+});
+
 test('RunnerCacheFiles (w7864 review 11): a file a job planted or changed is rewritten from disk, every look', async (t) => {
   const w = rootedRunners(t);
   const r = w.mk(path.join(w.root, 'ffu-runners', 'a'));
