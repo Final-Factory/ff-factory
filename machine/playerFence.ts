@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { probeFence } from './fenceProbe.ts';
 import { FF_LANDLOCK } from './writeLock.ts';
-import { SANDBOX_EXEC } from '../server/workerFence.ts';
+import { PREF_RULES, SANDBOX_EXEC } from '../server/workerFence.ts';
 
 export type PlayerFence =
   | { kind: 'none' }
@@ -75,6 +75,14 @@ const lit = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
  * The player's Seatbelt profile: every file write refused, except its folders, the device nodes, and the per-user Darwin
  * temp and cache folders (Metal's shader cache and CoreServices write there with no setting; the same exception as the
  * worker fence, server/workerFence.ts).
+ *
+ * w8111: and every preference write through cfprefsd (PREF_RULES). Unity's PlayerPrefs on macOS are CFPreferences, which
+ * cfprefsd writes outside the player's process, so the file deny never sees them, and CFFIXED_USER_HOME does not move them:
+ * a fenced player of w5605 on m3, with HOME, CFFIXED_USER_HOME and FF_PLAYER_HOME in its run folder, still changed the
+ * person's ~/Library/Preferences/com.Never-Games.finalfactory.plist (2508 to 2509 bytes) and made no plist in its own home.
+ * cfprefsd lets a write through when the client may write preferences or the plist's own file; with the file deny above
+ * this rule refuses it (measured on m5 for the worker fence, w5659: `defaults write` of a new domain refused, no plist made;
+ * a Unity under it ran with cfprefsd rejecting 66 EditorPrefs and PlayerPrefs writes, silently). Reads stay open.
  */
 export function playerSeatbeltProfile(f: { darwinTemp: string; darwinCache: string }, writable: string[]): string {
   return [
@@ -85,6 +93,7 @@ export function playerSeatbeltProfile(f: { darwinTemp: string; darwinCache: stri
     '  (literal "/dev/random") (literal "/dev/urandom") (regex #"^/dev/fd/[0-9]+$"))',
     `(allow file-write* (subpath ${lit(f.darwinTemp)}) (subpath ${lit(f.darwinCache)}))`,
     ...(writable.length ? ['(allow file-write*', ...writable.map((p) => `  (subpath ${lit(p)})`), ')'] : []),
+    ...PREF_RULES,
   ].join('\n');
 }
 

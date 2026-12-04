@@ -404,7 +404,7 @@ export interface Config {
   /**
    * w8067 (server/junctionRmWarn.ts): a Windows worker's Bash `rm -r` of a folder that holds a junction or other link (Git Bash's
    * rm deletes through a junction into its target). "on" (unset) refuses it in the PreToolUse guard and names
-   * `cmd //c "rd /s /q ..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's
+   * `cmd //c rd //s //q "..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's
    * process starts, so a change reaches each worker at its next turn.
    */
   junctionRmFence?: 'warn' | 'on';

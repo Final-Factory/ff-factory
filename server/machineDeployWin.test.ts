@@ -122,12 +122,16 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     { ProcessId: 976, ParentProcessId: 860, Name: 'services.exe', CommandLine: '', At: 1791615602 },
     { ProcessId: 6316, ParentProcessId: 976, Name: 'Runner.Worker.exe', CommandLine: 'Runner.Worker.exe spawnclient', At: 1791655140 },
   ];
+  // The kill set skips its own $PID: a CI runner's PowerShell drew 760 once and the walk left out 760 and 764 (run
+  // 47291872392, w8083). The ids go to PowerShell shifted past any real one, and come back as written here.
+  const SHIFT = 1_000_000_000; // inside the script's [int], far past any process id Windows hands out
+  const shifted = procs.map((p) => ({ ...p, ProcessId: p.ProcessId + SHIFT, ParentProcessId: p.ParentProcessId + SHIFT }));
   const run = (agents: boolean) => {
     const script = `${win.KILL_SET}
 $procs = ConvertFrom-Json $env:FF_PROCS
 $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
 (Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}') -join ','`;
-    return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs) }, encoding: 'utf8' }).trim();
+    return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(shifted) }, encoding: 'utf8' }).trim().split(',').filter(Boolean).map((id) => Number(id) - SHIFT).join(',');
   };
   assert.equal(run(false), '748,760,786,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
   assert.equal(run(true), '748,780,784,760,770,786,782,764', 'a stop with -Agents takes the host and the long runs\' keepers too, but no node whose mark is out of place or in other case (790, 792)');

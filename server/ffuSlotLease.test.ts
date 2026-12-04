@@ -231,6 +231,26 @@ test("w5616: a brokered take writes the daemon's slot with the worker's own line
   assert.match(lost.d.said.join(''), /ffu-slot where/, 'a lost answer says how to find the slot it may have given');
 });
 
+test("w7864: the daemon's run of ffu-slot gets none of the compile cache's variables, whatever the daemon's own environment says", async (t) => {
+  const dir = tmp(t, 'w7864-child');
+  const script = path.join(dir, 'fake-ffu-slot.mjs');
+  fs.writeFileSync(
+    script,
+    `const e = Object.keys(process.env).filter((n) => /^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(n));\n` +
+      `process.stderr.write(JSON.stringify({ cache: e, keep: process.env.FF_KEEP_ME ?? null }));\n` +
+      `process.stdout.write("export FFU_SLOT='slot1'\\n");\n`,
+  );
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  });
+  Object.assign(process.env, { FF_SCCACHE: '/s/sccache', FF_SCCACHE_PORT: '4400', FF_SCCACHE_SLOT_PORTS: '1:4701', FF_COMPILE_CACHE_URL: 'http://h:1', FF_COMPILE_CACHE_DIR: '/c', FF_COMPILE_CACHE_GB: '5', FF_COMPILE_CACHE_CARGO_ENV: '{}', FF_KEEP_ME: 'yes' });
+  const a = await runFfuSlotBrokered({ root: dir, factsFile: path.join(dir, 'facts.json'), max: 3, session: 'aaaa1111', argv: ['take'], script });
+  assert.equal(a.code, 0);
+  assert.deepEqual(JSON.parse(a.say), { cache: [], keep: 'yes' });
+});
+
 test("w5616: the daemon's run of ffu-slot gets the caller's session and the lease's 'run', never the daemon's rpc token, a Medium mark or a pinned Rust", async (t) => {
   const dir = tmp(t, 'w5616-child');
   const script = path.join(dir, 'fake-ffu-slot.mjs');
@@ -260,8 +280,8 @@ test("w5616: the daemon's run of ffu-slot gets the caller's session and the leas
   assert.equal(slotOfEnvLines("export FFU_SLOT='../x'\n"), undefined);
 });
 
-/** Review w7827 note: the end-to-end test's own run limit, and the watchdog sleeps it left (pgrep, Mac and Linux). */
-const E2E_RUN_LIMIT_MS = 1_234_567;
+/** Review w7827 note: the end-to-end test's own run limit (random per run, so a concurrent copy's sleeps never match this one's pattern), and the watchdog sleeps it left (pgrep, Mac and Linux). */
+const E2E_RUN_LIMIT_MS = 1_000_000 + Math.floor(Math.random() * 9_000_000);
 function e2eSleeps(): number[] {
   if (process.platform === 'win32') return [];
   const out = String(spawnSync('pgrep', ['-f', `^sleep ${E2E_RUN_LIMIT_MS / 1000}$`], { encoding: 'utf8' }).stdout ?? '');
@@ -289,7 +309,7 @@ test("w5616: a worker's release goes through the daemon's ffu/slot end to end (t
         sharedWrite: (f) => f(),
         seed: async () => '',
         log: () => {},
-        // Review w7827 note: a limit of its own, so the watchdog's sleep is `sleep 1234.567` and the test can find it (a
+        // Review w7827 note: a limit of its own, so the watchdog's sleep is `sleep <limit>` and the test can find it (a
         // regression left two 46-minute sleeps behind on the reviewer's machine), check it went, and end any left.
         run: (o) => (calls.push({ session: o.session, argv: o.argv }), runFfuSlotBrokered({ ...o, max: 2, runLimitMs: E2E_RUN_LIMIT_MS })),
       }),

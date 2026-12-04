@@ -100,6 +100,21 @@ export interface RunInfo {
   /** A local run's fingerprint: each path that differs from its base, with its blob hash or "deleted". */
   changes?: Record<string, string> | null;
   url?: string;
+  /**
+   * w8158: an ffu record file read from a CI artifact. A file is one run wherever it is found: a Windows runner kept earlier
+   * jobs' records in its upload folder, and later artifacts carried them again. The artifact that wrote it (the oldest that
+   * holds it) is the one kept.
+   */
+  ciFile?: { file: string; artifact: number };
+}
+
+/** w8158: what dedupeCiFiles removed: runs counted again from a record file already counted, and their failures. */
+export interface CiFileDedupe {
+  files: number;
+  dropped: number;
+  failures: number;
+  /** Dropped runs whose passes could not be taken out of test_days (every copy a master batch's, which keeps only failures). */
+  inexact: number;
 }
 
 /**
@@ -359,6 +374,7 @@ CREATE TABLE IF NOT EXISTS coverage(class TEXT NOT NULL, type TEXT NOT NULL, PRI
 CREATE INDEX IF NOT EXISTS coverage_type ON coverage(type);
 CREATE TABLE IF NOT EXISTS run_starts(key TEXT PRIMARY KEY, sessions TEXT, requests TEXT, tagged TEXT NOT NULL, at TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_seen(artifact_id INTEGER PRIMARY KEY, status TEXT, tries INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ci_files(file TEXT PRIMARY KEY, run_id INTEGER NOT NULL, artifact INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS relabel_log(
   batch TEXT NOT NULL, failure_id INTEGER NOT NULL, test TEXT NOT NULL, old_label TEXT, old_reason TEXT, old_by TEXT, old_at TEXT,
   new_label TEXT NOT NULL, new_reason TEXT NOT NULL, at TEXT NOT NULL, reverted_at TEXT, PRIMARY KEY(batch, failure_id)) WITHOUT ROWID;
@@ -417,7 +433,8 @@ export interface NextPass {
 export type WriterJob =
   | { op: 'addRun'; run: RunInfo; tests: readonly TestCase[] }
   | { op: 'addNunit'; run: RunInfo; xmlFile: string }
-  | { op: 'prune'; keepDays: number };
+  | { op: 'prune'; keepDays: number }
+  | { op: 'dedupeCiFiles' };
 export type WriterAsk = { id: number; now: number } & WriterJob;
 export type WriterAnswer = { id: number; result?: unknown; error?: string };
 
@@ -594,6 +611,11 @@ export class TestHistory {
       // Again inside the lock: another connection may have recorded it since.
       const again = this.db.prepare('SELECT id FROM runs WHERE key = ?').get(run.key) as Row | undefined;
       if (again) return { runId: Number(again.id), added: false };
+      if (run.ciFile) {
+        const had = this.db.prepare('SELECT run_id, artifact FROM ci_files WHERE file = ?').get(run.ciFile.file) as Row | undefined;
+        if (had && Number(had.artifact) <= run.ciFile.artifact) return { runId: Number(had.run_id), added: false };
+        if (had) this.dropRun(Number(had.run_id), this.resultsOf(tests));
+      }
       const passed = tests.filter((t) => t.outcome === 'pass').length;
       const failed = tests.filter((t) => t.outcome === 'fail').length;
       const skipped = tests.length - passed - failed;
@@ -633,8 +655,88 @@ export class TestHistory {
         if (t.outcome === 'pass' || t.outcome === 'fail') addDay.run(day, run.source, id, t.outcome === 'pass' ? 1 : 0, t.outcome === 'fail' ? 1 : 0, t.ms, t.ms);
         if (t.outcome === 'fail') addFailure.run(runId, id, t.message ?? null);
       }
+      if (run.ciFile) this.db.prepare('INSERT OR REPLACE INTO ci_files(file, run_id, artifact) VALUES(?,?,?)').run(run.ciFile.file, runId, run.ciFile.artifact);
       return { runId, added: true };
     });
+  }
+
+  /** A record's cases as stored rows (test ids of tests already known; the rest were never counted). */
+  private resultsOf(tests: readonly TestCase[]): { test_id: number; outcome: string; ms: number }[] {
+    const idOf = this.db.prepare('SELECT id FROM tests WHERE name = ?');
+    return tests.flatMap((t) => {
+      const r = idOf.get(t.name) as Row | undefined;
+      return r ? [{ test_id: Number(r.id), outcome: t.outcome, ms: t.ms }] : [];
+    });
+  }
+
+  /**
+   * w8158: take one run out again, inside a transaction: its counts out of test_days (by the cases given: the same record's
+   * every case), its failures, results and row. Answers how many failures went with it.
+   */
+  private dropRun(runId: number, cases: readonly { test_id: number; outcome: string; ms: number }[]): number {
+    const run = this.db.prepare('SELECT source, finished FROM runs WHERE id = ?').get(runId) as Row | undefined;
+    if (!run) return 0;
+    const day = String(run.finished).slice(0, 10);
+    const source = String(run.source);
+    const sub = this.db.prepare(
+      `UPDATE test_days SET runs = runs - 1, passes = passes - ?, fails = fails - ?, total_ms = max(0, total_ms - ?)
+       WHERE day = ? AND source = ? AND test_id = ?`,
+    );
+    for (const c of cases) {
+      if (c.outcome !== 'pass' && c.outcome !== 'fail') continue;
+      sub.run(c.outcome === 'pass' ? 1 : 0, c.outcome === 'fail' ? 1 : 0, c.ms, day, source, c.test_id);
+    }
+    this.db.prepare('DELETE FROM test_days WHERE day = ? AND source = ? AND runs <= 0').run(day, source);
+    const failures = Number(this.db.prepare('DELETE FROM failures WHERE run_id = ?').run(runId).changes);
+    this.db.prepare('DELETE FROM results WHERE run_id = ?').run(runId);
+    this.db.prepare('DELETE FROM runs WHERE id = ?').run(runId);
+    this.db.prepare('DELETE FROM ci_files WHERE run_id = ?').run(runId);
+    return failures;
+  }
+
+  /**
+   * w8158, once per database: the ffu CI runs recorded before ci_files, grouped by record file. The oldest artifact's copy is
+   * kept and noted in ci_files; every later copy is dropped, its counts taken out of test_days by the whole record, read
+   * from a copy that kept every case (a master batch keeps only its failures in results).
+   */
+  dedupeCiFiles(): CiFileDedupe | undefined {
+    if (this.meta('ci_files_deduped')) return undefined;
+    return this.tx(() => {
+      const out: CiFileDedupe = { files: 0, dropped: 0, failures: 0, inexact: 0 };
+      const groups = new Map<string, { id: number; artifact: number; source: string }[]>();
+      for (const r of this.db.prepare("SELECT id, key, source FROM runs WHERE key LIKE 'gh:%:%.json'").all() as Row[]) {
+        const m = /^gh:(\d+):(.+\.json)$/.exec(String(r.key));
+        if (!m) continue;
+        const g = groups.get(m[2]!) ?? [];
+        g.push({ id: Number(r.id), artifact: Number(m[1]), source: String(r.source) });
+        groups.set(m[2]!, g);
+      }
+      const rows = this.db.prepare('SELECT test_id, outcome, ms FROM results WHERE run_id = ?');
+      const note = this.db.prepare('INSERT OR REPLACE INTO ci_files(file, run_id, artifact) VALUES(?,?,?)');
+      for (const [file, g] of groups) {
+        g.sort((a, b) => a.artifact - b.artifact);
+        const keep = g[0]!;
+        if (g.length > 1) {
+          out.files++;
+          const whole = g.find((c) => c.source !== 'master-batch');
+          const cases = whole ? (rows.all(whole.id) as Row[]).map((c) => ({ test_id: Number(c.test_id), outcome: String(c.outcome), ms: Number(c.ms) })) : undefined;
+          for (const d of g.slice(1)) {
+            const own = cases ?? (rows.all(d.id) as Row[]).map((c) => ({ test_id: Number(c.test_id), outcome: String(c.outcome), ms: Number(c.ms) }));
+            if (!cases && d.source === 'master-batch') out.inexact++;
+            out.failures += this.dropRun(d.id, own);
+            out.dropped++;
+          }
+        }
+        note.run(file, keep.id, keep.artifact);
+      }
+      this.setMeta('ci_files_deduped', new Date(this.now()).toISOString());
+      return out;
+    });
+  }
+
+  /** dedupeCiFiles in the writer thread (it rewrites about a million results rows' rollups once). */
+  dedupeCiFilesApart(): Promise<CiFileDedupe | undefined> {
+    return this.ask<CiFileDedupe | undefined>({ op: 'dedupeCiFiles' });
   }
 
   /**

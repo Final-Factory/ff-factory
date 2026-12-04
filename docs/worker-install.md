@@ -774,6 +774,11 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   portal's ssh deploy does). It refuses when the task runs as another user than the session's. The install's guard
   against elevated runs stays: its purpose is that files an elevated shell makes belong to Administrators and the
   daemon's non-elevated git then refuses the clone. Giving them back to the task's user is what removes that risk.
+  What it walks (w8015, w8045, w8082): a loose file is given without `/T`, a link never, the daemon's retired app copies
+  never; `cache` and `cache-medium`, which only the daemon's LeastPrivilege task and its workers write (as that user),
+  are not walked: the update reads the owner of their folders (each child, and each `cache/slots/<sandbox>` and its tool
+  folders) by SID in one PowerShell, and gives a folder whole only where it is not the user's. On LothDesktop the walk
+  of `V:\ffw\cache` had covered 7.2 million entries, all owned right.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
   (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
@@ -1131,6 +1136,17 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    hashing the copy is about 600 MB), else the ones on PATH, so the drift check covers them. A failure prints
    `WARNING: Agent Rust:`, leaves what was there and changes nothing else. Mac and Linux: tools.sh `ff_place_rust` (the table
    above).
+8c. Every OS: puts the pinned sccache 0.20.1 at `<root>/tools/sccache-0.20.1` (`sccache.exe` on Windows) and makes the local compile
+   cache folder `<root>/cache/sccache` (w7864, `server/agentSccache.ts`, pins in `server/sccachePin.ts`). Placed as step 8a places the
+   uv and gh (a stage of this run's own, the pinned SHA-256, run once from the stage, a whole-folder stamp, a Windows label check,
+   Medium: `sccache-0.20.1` is in `MEDIUM_TOOLS` and `SHARED_LOCK_TOOLS`), but on Mac and Linux too (musl builds on Linux). A failure prints
+   `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. Once the stamp checks the daemon writes
+   `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
+   `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
+   default `_work`; only for ffu runners inside the worker root, whose work folder is inside it too), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
+   touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
+   server and adds its lines, read-only. `cache/sccache` is locked like the seeds: only the CI runners write it. daemon.json
+   `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

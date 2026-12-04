@@ -1,0 +1,606 @@
+import fs from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
+import { runnerPortKey, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
+
+/**
+ * The shared Rust compile cache of the ffu builds (w7864, docs/ffu-sandboxes.md "The compile cache"): sccache with a local
+ * disk level at `<root>/cache/sccache` and, when a LAN cache server is configured and answers, a WebDAV level behind it.
+ * Only CI builds of merged main write; every other build only reads (lothsahn's rule), so the slots here are READ_ONLY on both
+ * levels, always.
+ *
+ * daemon.json `compileCache` (machine.json's daemon section) is the one setting: `url` the LAN cache server (absent: no remote
+ * level), `gb` the local disk cap (default 10), `off` no cache at all. The same code runs on every OS; the address is never
+ * built in, so a second server on another network is a config change.
+ *
+ * Two halves meet in this file: the environment the CI runners and the daemon's agents are given (compileCacheEnv: the four
+ * FF_* names the ci-actions `rust-cache` action reads), and the lines `ffu-slot take` adds for a sandbox slot (compileCacheLines).
+ */
+
+export const COMPILE_CACHE_DEFAULT_GB = 10;
+/** The names the runners' environment carries; the ci-actions rust-cache action reads them. */
+export const COMPILE_CACHE_ENV = ['FF_SCCACHE', 'FF_COMPILE_CACHE_DIR', 'FF_COMPILE_CACHE_GB', 'FF_COMPILE_CACHE_URL'] as const;
+/** What `take` says to sccache's key prefix: one per repository, so two repositories never share or overwrite a key. */
+export const COMPILE_CACHE_KEY_PREFIX = 'Final-Factory_ffu';
+// Ports (machine/compileCachePorts.ts): a CI runner's sccache server port is FF_SCCACHE_PORT and a slot's is its entry of
+// FF_SCCACHE_SLOT_PORTS, both allocated once from a machine-wide registry, so no two runners or slots of the computer, whichever
+// FF Factory instance they belong to, share one, and none moves when a runner comes or goes.
+/**
+ * What a slot's sccache says its disk cache may hold. A READ_ONLY server never evicts, but one whose cap is below the folder's
+ * size tries to make room at its start and panics when it cannot delete (sccache's lru_mod.rs make_space), and the folder is
+ * the runners', written by others up to their own cap and not deletable here. So the slot's cap is far above anything that
+ * folder can reach (daemon.json's gb is at most 100000): 1000000G, measured to start and hit on a folder it cannot write.
+ */
+export const SLOT_CACHE_SIZE = '1000000G';
+/** `take` gives the server this long to start (and, when a server answers already, this long to answer): the whole take stays quick whatever is on the port. */
+export const COMPILE_CACHE_START_MS = 4000;
+/** `take` waits this long for the server's /v1/health, once, and COMPILE_CACHE_CHECK_MS for the store's .sccache_check: a slot never waits on a cache that is not there. */
+export const COMPILE_CACHE_PROBE_MS = 1000;
+export const COMPILE_CACHE_CHECK_MS = 2000;
+/**
+ * What sccache's WebDAV client waits for a cache read (it has no timeout of its own, and a stalled server would hold a compile).
+ * Every miss pays it once on a server that accepts and never answers (measured: a 5-crate chain 25.6 s with 5 s, against 0.76 s
+ * healthy), so it is short, and the daemon's breaker (machine/compileCacheBreaker.ts) takes the remote level away from slot servers
+ * after two failed health checks.
+ */
+export const COMPILE_CACHE_READ_TIMEOUT_SECS = '2';
+
+/**
+ * The CARGO_* variables of ffu's ci.yml `check` job env that sccache 0.20.1 hashes into every rust key (src/compiler/rust.rs: all of
+ * `CARGO_*` except CARGO_MAKEFLAGS, CARGO_REGISTRIES_*, CARGO_TARGET_DIR, CARGO_BUILD_* and CARGO_ENCODED_RUSTFLAGS), as the slots'
+ * builds must also have them to hit CI's entries: a slot's builds that differ in one never hit. Both are job-level env, so every leg
+ * of the matrix has them (Windows too; gate-gpu as well), and the linker flag is the same on every platform: it only acts on a
+ * Linux x86_64 target and is harmless elsewhere, but it is in the key everywhere (measured: a reader without it got 0 hits from
+ * entries written with it). The shared set is exactly these, CARGO_HOME (the same folder or a base dir: its value is stripped of
+ * the base dirs) and CARGO_INCREMENTAL (the workflow env has 0; `take` sets 0, and a worker that exports 1 misses every dependency
+ * crate: measured). daemon.json `compileCache.cargoEnv` replaces them: it must equal the CARGO_* env of ffu's ci.yml check job.
+ * CARGO_TERM_COLOR is in CI's env too and sccache hashes it as well: ffu's #1639 drops it from the workflow, and until that is
+ * merged a slot cannot match the CI entries written with it (it is not exported here: a worker's terminal is its own).
+ */
+export const COMPILE_CACHE_CI_CARGO_ENV: Readonly<Record<string, string>> = {
+  CARGO_PROFILE_DEV_DEBUG: 'line-tables-only',
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-Wl,--compress-debug-sections=zlib',
+};
+
+/** Every name the default has (what an `unset` clears). */
+export const COMPILE_CACHE_CI_CARGO_NAMES: readonly string[] = Object.keys(COMPILE_CACHE_CI_CARGO_ENV);
+
+/** The default cargoEnv: a copy of CI's env (the same on every platform). */
+export const ciCargoEnv = (): Record<string, string> => ({ ...COMPILE_CACHE_CI_CARGO_ENV });
+
+/** Whether sccache 0.20.1 leaves this variable out of a rust key (see COMPILE_CACHE_CI_CARGO_ENV); every other CARGO_* is hashed. */
+export const cargoVarUnhashed = (name: string): boolean =>
+  name === 'CARGO_MAKEFLAGS' || name === 'CARGO_TARGET_DIR' || name === 'CARGO_ENCODED_RUSTFLAGS' || name.startsWith('CARGO_REGISTRIES_') || name.startsWith('CARGO_BUILD_');
+
+/** The CARGO_* names `take` sets itself (the slot's own checkout, target and home), which cargoEnv may not name. */
+const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DIR']);
+
+/** What sccache's server of a slot is told, in every set of lines (the names `unset` after a take that sets none of them). */
+export const SLOT_SCCACHE_NAMES = [
+  'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_SERVER_PORT', 'SCCACHE_IDLE_TIMEOUT',
+  'SCCACHE_ALLOW_INCREMENTAL', 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CONF', 'SCCACHE_SKIP_CACHE_CHECK',
+  'SCCACHE_CACHE_READ_TIMEOUT_SECS',
+] as const;
+
+/**
+ * daemon.json `compileCache.cargoEnv`: the CARGO_* variables the slots export besides their own, an object of name to value.
+ * Absent: ciCargoEnv(). A name that is not CARGO_*, one `take` sets itself or one sccache does not hash is left
+ * out and said (`problem`), as is a value that is not one line of text. Never throws.
+ */
+export function compileCacheCargoEnv(raw: unknown): { env: Record<string, string>; problem?: string } {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const c = o.cargoEnv;
+  if (c === undefined || c === null) return { env: ciCargoEnv() };
+  if (typeof c !== 'object' || Array.isArray(c)) return { env: ciCargoEnv(), problem: 'cargoEnv is not an object (the default is used)' };
+  const env: Record<string, string> = {};
+  const problems: string[] = [];
+  for (const [k, v] of Object.entries(c as Record<string, unknown>)) {
+    if (!/^CARGO_[A-Z0-9_]+$/.test(k)) problems.push(`cargoEnv name ${JSON.stringify(k)} is not a CARGO_* variable`);
+    else if (CARGO_TAKEN.has(k) || cargoVarUnhashed(k)) problems.push(`cargoEnv ${k} is set by take or not part of sccache's key`);
+    else if (typeof v !== 'string' || /[\0\r\n]/.test(v)) problems.push(`cargoEnv ${k} is not one line of text`);
+    else env[k] = v;
+  }
+  return { env, ...(problems.length ? { problem: problems.join('; ') } : {}) };
+}
+
+export interface CompileCacheSetting {
+  /** The LAN cache server, `http://host:port`, with no trailing slash; undefined: no remote level. */
+  url?: string;
+  /** The local disk cap in GB (at least 1). */
+  gb: number;
+  off: boolean;
+}
+
+/**
+ * daemon.json's `compileCache`, read as it is: anything it does not make sense of is left out, never guessed at (an address
+ * that is not an http(s) URL is no address), and `problem` says what was left out for the daemon's log. Never throws.
+ */
+export function compileCacheSetting(raw: unknown): CompileCacheSetting & { problem?: string } {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const problems: string[] = [];
+  if (raw !== undefined && raw !== null && o !== raw) problems.push('compileCache is not an object');
+  let url: string | undefined;
+  if (o.url !== undefined && o.url !== null && o.url !== '') {
+    const u = typeof o.url === 'string' ? o.url.trim().replace(/\/+$/, '') : '';
+    if (/^https?:\/\/[^\s/?#'"`$\\]+$/i.test(u)) url = u;
+    else problems.push(`url ${JSON.stringify(o.url)} is not an http(s) address of the form http://host:port`);
+  }
+  let gb = COMPILE_CACHE_DEFAULT_GB;
+  if (o.gb !== undefined && o.gb !== null) {
+    if (typeof o.gb === 'number' && Number.isFinite(o.gb) && o.gb >= 1 && o.gb <= 100_000) gb = Math.floor(o.gb);
+    else problems.push(`gb ${JSON.stringify(o.gb)} is not a number of at least 1 (the default ${COMPILE_CACHE_DEFAULT_GB} is used)`);
+  }
+  return { ...(url ? { url } : {}), gb, off: o.off === true, ...(problems.length ? { problem: problems.join('; ') } : {}) };
+}
+
+/**
+ * The environment the CI runners and the daemon's agents carry (the four COMPILE_CACHE_ENV names), as pairs: the installed
+ * sccache's path, the local folder, its cap and the server's address (empty when none). `off` gives the four names empty, so a
+ * machine switched off loses what it had. Nothing at all while the sccache is not placed (its stamp does not check), so a
+ * machine that has no cache changes no runner. Never throws.
+ */
+export function compileCacheEnv(
+  root: string | undefined,
+  raw: unknown,
+  platform: NodeJS.Platform = process.platform,
+  d: { ready?: (root: string) => { ok: boolean; why: string }; why?: (why: string) => void } = {},
+): [string, string][] {
+  if (!root) return [];
+  const s = compileCacheSetting(raw);
+  if (s.problem) d.why?.(`compileCache: ${s.problem}`);
+  const cargo = compileCacheCargoEnv(raw);
+  if (cargo.problem) d.why?.(`compileCache: ${cargo.problem}`);
+  if (s.off) return COMPILE_CACHE_ENV.map((k) => [k, '']);
+  const r = (d.ready ?? ((x: string) => pinnedSccacheReady(x, platform)))(root);
+  if (!r.ok) {
+    d.why?.(`no sccache: ${r.why}`);
+    return [];
+  }
+  const l = sccacheLayout(root, platform);
+  return [['FF_SCCACHE', l.exe], ['FF_COMPILE_CACHE_DIR', l.cache], ['FF_COMPILE_CACHE_GB', String(s.gb)], ['FF_COMPILE_CACHE_URL', s.url ?? '']];
+}
+
+/**
+ * compileCacheEnv's pairs plus this runner's FF_SCCACHE_PORT (empty when the pairs are the cleared ones of `off`; left out when
+ * no port could be given, so the runner's own stays); no pairs, no port. The port is the runner folder's entry of the machine's registry, allocated on first use.
+ */
+export function withRunnerPort(pairs: [string, string][], root: string, ports: PortRegistry, platform: NodeJS.Platform = process.platform): [string, string][] {
+  if (!pairs.length) return pairs;
+  const on = pairs.some(([k, v]) => k === 'FF_SCCACHE' && v);
+  const port = on ? ports.port(runnerPortKey(root, platform)) : undefined;
+  // no port to give (the registry cannot be read or is full): the runner keeps the one it has, rather than being told none
+  return port === undefined && on ? pairs : [...pairs, ['FF_SCCACHE_PORT', port === undefined ? '' : String(port)]];
+}
+
+/** The slots' ports as the agents' environment carries them (FF_SCCACHE_SLOT_PORTS): `1:4701,2:4702`, a slot without one left out. */
+export function slotPortsText(workerRoot: string, ids: readonly number[], ports: PortRegistry, platform: NodeJS.Platform = process.platform): string {
+  return ids.flatMap((n) => {
+    const p = ports.port(slotPortKey(workerRoot, `slot${n}`, platform));
+    return p === undefined ? [] : [`${n}:${p}`];
+  }).join(',');
+}
+
+/** What a process was given of it (FF_SCCACHE, FF_COMPILE_CACHE_*): empty or absent names are unset. */
+export interface SlotCacheEnv {
+  sccache?: string;
+  dir?: string;
+  gb?: number;
+  url?: string;
+  /** The slots' server ports by slot number (FF_SCCACHE_SLOT_PORTS). */
+  ports?: Record<string, number>;
+  /** The CARGO_* the slots export for CI's keys (FF_COMPILE_CACHE_CARGO_ENV, JSON; compileCacheCargoEnv); absent: ciCargoEnv. */
+  cargoEnv?: Record<string, string>;
+}
+
+/** The name the daemon gives its agents the setting `cargoEnv` in (a JSON object): not a runner's, which the rust-cache action reads no such thing from. */
+export const COMPILE_CACHE_CARGO_ENV_VAR = 'FF_COMPILE_CACHE_CARGO_ENV';
+
+export function slotCacheEnv(env: NodeJS.ProcessEnv): SlotCacheEnv {
+  const gb = Number(env.FF_COMPILE_CACHE_GB);
+  const slotPorts: Record<string, number> = {};
+  for (const m of (env.FF_SCCACHE_SLOT_PORTS ?? '').matchAll(/(?:^|,)\s*(\d+):(\d+)\s*(?=,|$)/g)) {
+    const port = Number(m[2]);
+    if (port >= 1 && port <= 65535) slotPorts[m[1]!] = port;
+  }
+  let cargoEnv: Record<string, string> | undefined;
+  if (env[COMPILE_CACHE_CARGO_ENV_VAR]) {
+    try {
+      cargoEnv = compileCacheCargoEnv({ cargoEnv: JSON.parse(env[COMPILE_CACHE_CARGO_ENV_VAR]!) }).env;
+    } catch {
+      // not JSON: the default
+    }
+  }
+  return {
+    ...(env.FF_SCCACHE ? { sccache: env.FF_SCCACHE } : {}),
+    ...(env.FF_COMPILE_CACHE_DIR ? { dir: env.FF_COMPILE_CACHE_DIR } : {}),
+    ...(Number.isFinite(gb) && gb >= 1 ? { gb: Math.floor(gb) } : {}),
+    ...(env.FF_COMPILE_CACHE_URL ? { url: env.FF_COMPILE_CACHE_URL } : {}),
+    ...(Object.keys(slotPorts).length ? { ports: slotPorts } : {}),
+    ...(cargoEnv ? { cargoEnv } : {}),
+  };
+}
+
+/**
+ * The remote level's start-time probe, one try each, no retry (what ci-actions' rust-cache.sh does): `<url>/v1/health` within
+ * `ms` (2xx), then a GET of `<url>/cache/<prefix>/.sccache_check` within `checkMs`, the file sccache itself reads to check a
+ * WebDAV level (2xx or 404 is a working store). The slot's sccache runs with its own check of the level switched off (it runs
+ * again after every miss, with no timeout), so this stands in for it, once. A real process of node's own, so `take` stays synchronous.
+ */
+export function probeCacheServer(url: string, ms = COMPILE_CACHE_PROBE_MS, checkMs = COMPILE_CACHE_CHECK_MS, prefix = COMPILE_CACHE_KEY_PREFIX): boolean {
+  try {
+    const script = `const get = (p, ms) => fetch(process.argv[1] + p, { signal: AbortSignal.timeout(ms) }).then((r) => r.status);
+get('/v1/health', ${ms}).then((s) => (s >= 200 && s < 300 ? get('/cache/' + process.argv[2] + '/.sccache_check', ${checkMs}) : 0)).then((s) => process.exit((s >= 200 && s < 300) || s === 404 ? 0 : 1), () => process.exit(1));`;
+    const r = spawnSync(process.execPath, ['-e', script, url, prefix], { timeout: ms + checkMs + 3000, windowsHide: true, stdio: 'ignore' });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `dir` is a folder this process can read. */
+export const readableDir = (dir: string): boolean => {
+  try {
+    fs.accessSync(dir, fs.constants.R_OK);
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+export interface CompileCacheLinesInput {
+  /** The slot's id (`slot3`): its number picks its port among env.ports. */
+  slot: string;
+  /** The slot's checkout, and the CARGO_HOME it builds with, as written in the other exports ('/'-separated). */
+  checkout: string;
+  cargoHome?: string;
+  platform: NodeJS.Platform;
+  env: SlotCacheEnv;
+  /** Tests: another probe, folder check, program check and server start. */
+  probe?: (url: string) => boolean;
+  dirOk?: (dir: string) => boolean;
+  sccacheOk?: (exe: string) => boolean;
+  start?: (exe: string, env: Record<string, string>) => boolean;
+  stop?: (exe: string, port: number) => void;
+  mkdir?: (dir: string) => void;
+  /**
+   * The slot's own temp folder for its server (the server's TMPDIR, TMP and TEMP): inside the worker root, so it outlives the
+   * session. The server outlives the session that started it, and the temp folder it inherited from that session (the agent's
+   * own, deleted when it ends) is gone for the next holder's builds ("Failed to create temp dir").
+   */
+  tmp?: string;
+  /**
+   * A `take`: a server on the slot's port is stopped first and a fresh one started, unless it is the same holder's own working
+   * one (not `where`, which a build may be running under and which never stops one).
+   */
+  fresh?: boolean;
+  /** The session taking the slot: a server it started itself, in the slot's temp folder, stays up across its re-takes. */
+  holder?: string;
+  /** Tests: another identity check of a server already up (default slotServerOk). */
+  check?: (env: Record<string, string>) => boolean;
+  say: (s: string) => void;
+}
+
+const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const fwd = (p: string) => p.replace(/\\/g, '/');
+
+/**
+ * A hard cap on one run of the sccache program: killed (not asked) at `ms`, no pipe held open for the server it leaves
+ * running (`ignore`), so a server that never answers costs the cap and no more.
+ */
+function runCapped(exe: string, args: string[], env: Record<string, string>, ms: number): boolean {
+  try {
+    const r = spawnSync(exe, args, { env: { ...process.env, ...env }, timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: 'ignore' });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** One run of the sccache program, capped as runCapped, with what it printed on stdout (undefined: it failed, timed out or could not run). */
+function runCaptured(exe: string, args: string[], env: Record<string, string>, ms: number): string | undefined {
+  try {
+    const r = spawnSync(exe, args, { env: { ...process.env, ...env }, timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', maxBuffer: 1 << 20 });
+    return r.status === 0 && typeof r.stdout === 'string' ? r.stdout : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * runCapped without blocking the caller (the daemon's breaker stops a server with it; `take` is a process of its own and runs the
+ * sync ones): killed at `ms`, no pipe held open.
+ */
+function runCappedAsync(exe: string, args: string[], env: Record<string, string>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const c = spawn(exe, args, { env: { ...process.env, ...env }, windowsHide: true, stdio: 'ignore' });
+      const t = setTimeout(() => c.kill('SIGKILL'), ms);
+      c.once('error', () => (clearTimeout(t), resolve(false)));
+      c.once('exit', (code) => (clearTimeout(t), resolve(code === 0)));
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+/** The pinned program's version, which a server must be to be this slot's (server/sccachePin.ts). */
+const SERVER_VERSION = '0.20.1';
+
+/** A path as sccache spells it (a Windows path in `cache_location` with its backslashes doubled, `basedirs` with a trailing slash) and as SCCACHE_DIR and SCCACHE_BASEDIRS do, to compare. */
+const spell = (x: string, platform: NodeJS.Platform) => {
+  const k = x.replace(/\\+/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
+  return platform === 'win32' ? k.toLowerCase() : k;
+};
+const sameDir = (a: string, b: string, platform: NodeJS.Platform) => spell(a, platform) === spell(b, platform);
+
+/** Whether the server's `basedirs` are the slot's SCCACHE_BASEDIRS (its checkout and CARGO_HOME, so one slot's and no other's). */
+function sameBasedirs(got: unknown, want: string | undefined, platform: NodeJS.Platform): boolean {
+  if (!want || !Array.isArray(got) || !got.every((x) => typeof x === 'string')) return false;
+  const w = want.split(platform === 'win32' ? ';' : ':').filter(Boolean).map((x) => spell(x, platform)).sort();
+  const g = (got as string[]).map((x) => spell(x, platform)).sort();
+  return w.length > 0 && w.length === g.length && w.every((x, k) => x === g[k]);
+}
+
+/**
+ * Whether the server on the port in `env` is this slot's: `--show-stats --stats-format=json` answered with a live server
+ * (effective_cache_mode "ReadOnly": it is null when the program found no server and printed empty stats with exit 0), the
+ * pinned version, and its place the slot's. On the local level alone that is cache_location, `Local disk: "<SCCACHE_DIR>"`. With
+ * a remote level (the slot's conf file, SCCACHE_CONF, holds one) cache_location is only "Multi-level (2 levels)", which names no folder, so the
+ * identity is the server's `basedirs` (sccache adds a trailing slash to each) against the slot's SCCACHE_BASEDIRS, its own
+ * checkout. A server of another mode (a runner's READ_WRITE one that a process pointed the port at) or another place is
+ * refused. `ms` caps it. Never throws.
+ */
+export function slotServerOk(exe: string, env: Record<string, string>, ms = 2000, platform: NodeJS.Platform = process.platform): boolean {
+  return slotServerVerdict(runCaptured(exe, ['--show-stats', '--stats-format=json'], env, ms), env, platform);
+}
+
+function slotServerVerdict(out: string | undefined, env: Record<string, string>, platform: NodeJS.Platform): boolean {
+  if (!out) return false;
+  try {
+    const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; version?: unknown; cache_location?: unknown; basedirs?: unknown };
+    if (j.effective_cache_mode !== 'ReadOnly' || j.version !== SERVER_VERSION || typeof j.cache_location !== 'string') return false;
+    if (confHasRemote(env.SCCACHE_CONF)) return /^Multi-level \(\d+ levels\)$/.test(j.cache_location) && sameBasedirs(j.basedirs, env.SCCACHE_BASEDIRS, platform);
+    const at = /"(.*)"/s.exec(j.cache_location)?.[1];
+    return !!env.SCCACHE_DIR && at !== undefined && sameDir(at, env.SCCACHE_DIR, platform);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether an sccache server this slot can use is up on its port, starting it with the slot's environment when none is: the
+ * start (its exit is not the answer: 2 when the port is taken, by the slot's own server of an earlier take or by something
+ * else), then slotServerOk's check of whatever answers there. The start within COMPILE_CACHE_START_MS, the check within 2 s; a
+ * listener that never answers costs the two caps and is said no to. Never throws.
+ */
+export function startSccacheServer(exe: string, env: Record<string, string>, ms = COMPILE_CACHE_START_MS): boolean {
+  runCapped(exe, ['--start-server'], env, ms);
+  return slotServerOk(exe, env, Math.min(ms, 2000));
+}
+
+/** stopSccacheServer without blocking the caller. */
+export async function stopSccacheServerAsync(exe: string, port: number, ms = 3000): Promise<void> {
+  await runCappedAsync(exe, ['--stop-server'], { SCCACHE_SERVER_PORT: String(port) }, ms);
+}
+
+/** Stops the server on `port` (capped; best effort: nothing runs there, or it does not stop, is no error). */
+export function stopSccacheServer(exe: string, port: number, ms = 3000): void {
+  runCapped(exe, ['--stop-server'], { SCCACHE_SERVER_PORT: String(port) }, ms);
+}
+
+/** Stops slot `slot`'s server, when the environment says where it is: `release`, a sweep and a fresh `take` (the next holder starts its own). */
+export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; sccacheOk?: (exe: string) => boolean; stop?: (exe: string, port: number) => void }): void {
+  const n = /^slot(\d+)$/.exec(i.slot)?.[1];
+  const port = n === undefined ? undefined : i.env.ports?.[String(Number(n))];
+  const { sccache } = i.env;
+  if (port === undefined || !sccache || !(i.sccacheOk ?? ((p: string) => fs.existsSync(p)))(sccache)) return;
+  (i.stop ?? stopSccacheServer)(sccache, port);
+}
+
+/** The slot server's local level, as `take` starts it (`basedirs` is SCCACHE_BASEDIRS joined). READ_ONLY, never evicting. */
+export function slotLocalPairs(dir: string, basedirs: string, port: number): [string, string][] {
+  return [
+    ['SCCACHE_DIR', fwd(dir)],
+    ['SCCACHE_CACHE_SIZE', SLOT_CACHE_SIZE],
+    ['SCCACHE_LOCAL_RW_MODE', 'READ_ONLY'],
+    ['SCCACHE_BASEDIRS', basedirs],
+    ['SCCACHE_SERVER_PORT', String(port)],
+    ['SCCACHE_IDLE_TIMEOUT', '600'],
+    ['SCCACHE_ALLOW_INCREMENTAL', '1'],
+    // a build goes on when the server's own I/O fails, as a plain build would
+    ['SCCACHE_IGNORE_SERVER_IO_ERROR', '1'],
+  ];
+}
+
+/** The file in a slot's temp folder the daemon's breaker writes when it took the remote level from the slot's server (compileCacheBreaker.ts). */
+export const REMOTE_TRIPPED_FILE = 'remote-tripped';
+
+/**
+ * The slot's sccache conf file in its temp folder (SCCACHE_CONF): the one place the remote level is configured, so that whoever
+ * starts the slot's server next, `take` or a build's own sccache client from the shell's environment, both inside the slot's fence,
+ * reads what the file says then. The daemon's breaker never starts a server (it is not fenced): it rewrites this file local-only
+ * and stops the server. sccache 0.20.1 rejects a conf file with a name it does not know, and takes the rest (SCCACHE_DIR and the
+ * other variables) from the environment.
+ */
+export const SLOT_CONF_FILE = 'sccache.toml';
+
+/** The conf file with no remote level. */
+export const LOCAL_ONLY_CONF = '# w7864: the slot\'s sccache server uses the local disk level alone (no compile cache server, or the breaker took it away)\n';
+
+/** The conf file with the remote level: READ_ONLY WebDAV at `<url>/cache`, the same key prefix as ci-actions' rust-cache.sh (the runners fill what this reads), after the disk level. */
+export function remoteConf(url: string): string {
+  // the endpoint has no trailing slash (sccache joins its own, and two make every request path /cache//<prefix>/...)
+  return [
+    '[cache.webdav]',
+    `endpoint = ${JSON.stringify(`${url.replace(/\/+$/, '')}/cache`)}`,
+    `key_prefix = ${JSON.stringify(COMPILE_CACHE_KEY_PREFIX)}`,
+    'rw_mode = "READ_ONLY"',
+    'disable_create_dir = true',
+    '',
+    '[cache.multilevel]',
+    'chain = ["disk", "webdav"]',
+    'write_error_policy = "ignore"',
+    '',
+  ].join('\n');
+}
+
+/** Whether the conf file at `file` configures a remote level. */
+function confHasRemote(file: string | undefined): boolean {
+  const t = file ? readText(file) : undefined;
+  return t !== undefined && /^\[cache\.multilevel\]/m.test(t);
+}
+
+/** Writes `text` to `file` through a temp file in its folder and a rename (a server starting meanwhile reads the old file or the new, never half), only when it differs. */
+export function writeConfFile(file: string, text: string): void {
+  if (readText(file) === text) return;
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+/**
+ * The `export` lines `ffu-slot take` adds so a slot's cargo builds go through the compile cache, READ_ONLY on both levels
+ * ("Only CI builds of merged main may write; everything else only reads"): nothing when the sccache is not installed or the cache
+ * is off (the environment says neither), and nothing, with one warning line, when the local folder is missing or unreadable, the
+ * slot has no port, or no server can be had on it (a wrapper that cannot reach its server or open its cache would fail or hang
+ * the build: a build with no RUSTC_WRAPPER is just a plain build). Where the cache is configured (a program, folder or server in
+ * the environment) and it sets nothing up it says `unset` of everything it can set (RUSTC_WRAPPER, SCCACHE_*, the cargoEnv names);
+ * where nothing is configured it prints nothing, as a machine without the cache always did. So a shell that took before and now fails keeps
+ * no wrapper or port of an earlier take. The server is started here, with the lines' environment, so RUSTC_WRAPPER is printed
+ * only when one is up and it is this slot's (startSccacheServer: ReadOnly, the pinned version, the slot's folder). A `take`
+ * leaves the server of its own holder's earlier take as it is (a stamp in the slot's temp folder) when it still answers as the
+ * slot's, and stops any other first; `where` never stops one, except the one the breaker took the remote level from when the
+ * remote server answers again (the marker file), which both start again with the level. The remote level is added only when its
+ * server answers its health check and its store its check file, one try each; a server that is not there leaves the slot on
+ * the local level alone, as before.
+ *
+ * SCCACHE_ALLOW_INCREMENTAL=1: the slot's lines set CARGO_INCREMENTAL=0, but the docs tell a worker to export 1 for a quick
+ * edit loop, and sccache then refuses every compile (exit 1) unless it is told it may carry on with the non-incremental parts.
+ *
+ * The CARGO_* variables of `cargoEnv` (default ciCargoEnv) are exported with the rest, only when the cache is
+ * on: sccache hashes them, so a slot that does not have CI's never hits CI's entries.
+ */
+export function compileCacheLines(i: CompileCacheLinesInput): string[] {
+  const { sccache, dir, url } = i.env;
+  const cargo = i.env.cargoEnv ?? ciCargoEnv();
+  // A machine with no compile cache set (no program, folder or server in the environment: nothing was ever configured here) gets no
+  // line at all, as before w7864; one that has it set and could not use it clears what an earlier take left in the shell.
+  const configured = Boolean(sccache || dir || url);
+  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo))].join(' ')}`];
+  if (!sccache || !dir) return none();
+  const n = /^slot(\d+)$/.exec(i.slot)?.[1];
+  if (n === undefined) return none();
+  if (!(i.sccacheOk ?? ((p: string) => fs.existsSync(p)))(sccache)) {
+    i.say(`ffu-slot: the compile cache is off for this build: no sccache at ${fwd(sccache)}\n`);
+    return none();
+  }
+  if (!(i.dirOk ?? readableDir)(dir)) {
+    i.say(`ffu-slot: WARNING: the compile cache folder ${fwd(dir)} is missing or not readable: this build runs without the compile cache\n`);
+    return none();
+  }
+  const port = i.env.ports?.[String(Number(n))];
+  if (port === undefined) {
+    i.say(`ffu-slot: WARNING: ${i.slot} has no compile cache server port (the daemon gives them to the agents it starts): this build runs without the compile cache\n`);
+    return none();
+  }
+  const sep = i.platform === 'win32' ? ';' : ':';
+  const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), port);
+  // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
+  // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check
+  // with no timeout, runs again after every miss, READ_ONLY too: a stalled server would hang the build, so it is off (the probe
+  // stands in for it, once) and a read is given 2 s.
+  let remote: [string, string][] = [];
+  let remoteUp = false;
+  if (url) {
+    if ((i.probe ?? probeCacheServer)(url)) {
+      remoteUp = true;
+      remote = [
+        ['SCCACHE_SKIP_CACHE_CHECK', 'true'],
+        ['SCCACHE_CACHE_READ_TIMEOUT_SECS', COMPILE_CACHE_READ_TIMEOUT_SECS],
+      ];
+    } else i.say(`ffu-slot: the compile cache server ${url} did not answer: this build uses the local compile cache only\n`);
+  }
+  if (i.tmp) {
+    try {
+      (i.mkdir ?? ((d: string) => void fs.mkdirSync(d, { recursive: true })))(i.tmp);
+    } catch {
+      i.say(`ffu-slot: WARNING: the slot's compile cache temp folder ${fwd(i.tmp)} cannot be made: this build runs without the compile cache\n`);
+      return none();
+    }
+  }
+  const stamp = i.tmp ? `${fwd(i.tmp)}/server-holder` : undefined;
+  const marker = i.tmp ? `${fwd(i.tmp)}/${REMOTE_TRIPPED_FILE}` : undefined;
+  const conf = i.tmp ? `${fwd(i.tmp)}/${SLOT_CONF_FILE}` : undefined;
+  // a conf file needs the folder: with no temp folder (never in a real take) there is no remote level
+  if (!conf) remoteUp = false;
+  // the breaker took the remote level from this slot's server, and the remote server answers again: the server it left is local-only
+  const tripped = marker !== undefined && readText(marker) !== undefined;
+  // `where` leaves a server alone: one mid-compile would lose its compiles to a restart, and a `take` brings the level back. So
+  // while the marker stands it prints the local level alone, which the server it finds there has.
+  if (tripped && !i.fresh) remoteUp = false;
+  if (!remoteUp) remote = [];
+  const rearm = remoteUp && tripped;
+  const stopHere = () => stopSlotServer({ slot: i.slot, env: i.env, ...(i.sccacheOk ? { sccacheOk: i.sccacheOk } : {}), ...(i.stop ? { stop: i.stop } : {}) });
+  // One try with a set of pairs: a take that finds its own holder's server working (its stamp names this holder, in the
+  // slot's permanent temp folder, and it answers as this slot's) leaves it be, since a re-take mid-build would kill the compiles
+  // in flight; any other server on the port is stopped first, and a fresh one started with the slot's environment.
+  const attempt = (pairs: [string, string][], force: boolean, withRemote: boolean): boolean => {
+    const env: Record<string, string> = Object.fromEntries(pairs);
+    if (i.tmp) env.TMPDIR = env.TMP = env.TEMP = i.tmp;
+    if (conf) {
+      try {
+        writeConfFile(conf, withRemote && url ? remoteConf(url) : LOCAL_ONLY_CONF);
+      } catch {
+        return false;
+      }
+    }
+    if (i.fresh || force) {
+      const mine = !force && stamp !== undefined && i.holder !== undefined && readText(stamp) === i.holder;
+      if (mine && (i.check ?? ((e: Record<string, string>) => slotServerOk(sccache, e, 2000, i.platform)))(env)) return true;
+      stopHere();
+    }
+    if (!(i.start ?? startSccacheServer)(sccache, env)) return false;
+    if (i.fresh && stamp !== undefined && i.holder !== undefined) {
+      try {
+        fs.writeFileSync(stamp, i.holder);
+      } catch {
+        // the next take then starts a fresh server: harmless
+      }
+    }
+    return true;
+  };
+  const confPair: [string, string][] = conf ? [['SCCACHE_CONF', conf]] : [];
+  let pairs = [...local, ...confPair, ...remote];
+  let ok = attempt(pairs, rearm, remoteUp);
+  if (ok && rearm && marker) {
+    try {
+      fs.rmSync(marker, { force: true });
+    } catch {
+      // the next take brings the level back again: harmless
+    }
+  }
+  if (!ok && remoteUp) {
+    // a server that is not this slot's with the remote level (or one that would not start with it): the local level alone, once
+    pairs = [...local, ...confPair];
+    i.say(`ffu-slot: the compile cache server ${url} could not be used by this slot's sccache: this build uses the local compile cache only\n`);
+    ok = attempt(pairs, false, false);
+  }
+  if (!ok) {
+    i.say(`ffu-slot: WARNING: no sccache server could be had on port ${port} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);
+    return none();
+  }
+  return [`export RUSTC_WRAPPER=${shq(fwd(sccache))}`, ...[...pairs, ...Object.entries(cargo)].map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`)];
+}
+
+function readText(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
