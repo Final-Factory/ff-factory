@@ -2,10 +2,23 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
-import { isLink, readRegularFile } from '../server/fsLink.ts';
+import { isLink, readRegularFile, REGULAR_READ_CAP } from '../server/fsLink.ts';
 
 /** Times a Windows refusal to make the lock is tried again with no lock name there (a lock being deleted, or a real denial). */
 const REFUSED_UNNAMED_TRIES = 4;
+
+/** w8233: reads of the registry refused while lstat still calls it a regular file, before it is judged unreadable. */
+const READ_TRIES = 3;
+
+/** Whether lstat calls `file` a regular file no bigger than readRegularFile reads (w8233). */
+function isRegularUnderCap(file: string): boolean {
+  try {
+    const st = fs.lstatSync(file);
+    return st.isFile() && st.size <= REGULAR_READ_CAP;
+  } catch {
+    return false;
+  }
+}
 
 /** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose()'s lstat and fstat checks stand alone). */
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
@@ -168,10 +181,19 @@ function readPorts(file: string): { ports: Map<string, number>; bad: boolean; un
   try {
     // w8106 (review 15): a worker may plant a FIFO or a link here (the folder is worker-writable with sharedLock off): it is
     // refused without waiting for a writer, and put aside like a file that is not a registry
-    const r = readRegularFile(file);
+    let r = readRegularFile(file);
+    // w8233: a refusal of a file that lstat still calls a regular file is a swap under the read (a rename landing between the look
+    // and the open: "replaced while it was opened"), or on Windows a realpath that failed for a moment. It is read again, and
+    // then it is unreadable, never bad: a bad registry is moved aside, which handed every port out again from the bottom of the
+    // pool over servers still running (w8216's sixth review, a deterministic probe). A planted link, FIFO or device is not a
+    // regular file to lstat and is still bad (w8106); a regular file over the size cap is too.
+    for (let i = 0; i < READ_TRIES - 1 && 'refused' in r && isRegularUnderCap(file); i++) r = readRegularFile(file);
     if ('missing' in r) return { ports, bad: false, unreadable: false };
-    // a folder there reads as before (EISDIR): no word on what it holds, nothing changed
-    if ('refused' in r) return fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ? { ports, bad: false, unreadable: true } : { ports, bad: true, unreadable: false };
+    if ('refused' in r) {
+      // a folder there reads as before (EISDIR): no word on what it holds, nothing changed
+      if (fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory() || isRegularUnderCap(file)) return { ports, bad: false, unreadable: true };
+      return { ports, bad: true, unreadable: false };
+    }
     text = r.text;
   } catch (e) {
     return { ports, bad: false, unreadable: (e as NodeJS.ErrnoException).code !== 'ENOENT' };
@@ -216,11 +238,26 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     // older than staleMs is a dead process's; so is one dated ahead of the clock (a lock that is never old would hold the registry for good)
     const stale = (mtimeMs: number) => now() - mtimeMs > staleMs || mtimeMs - now() > LOCK_FUTURE_MS;
     const dead = `${lock}.stale-${process.pid}-${now()}-${randomBytes(4).toString('hex')}`;
+    let st: fs.BigIntStats;
     try {
       // lstat, never stat (w8106 review 3): a worker may plant a link at the lock; anything there but a regular file is junk,
       // moved aside and removed, and never linked back (a link of a planted link made a hard link to its target); only a fresh
       // regular file moved aside by a racing waiter is linked back, below
-      const st = fs.lstatSync(lock, { bigint: true });
+      st = fs.lstatSync(lock, { bigint: true });
+    } catch {
+      // w8232: a junction whose target became a file is no entry to lstat (ENOENT on BEAST's ReFS, measured) while its folder
+      // still lists it and making the lock answers EEXIST: the registry was locked for good. isLink calls such a name a link (a
+      // lock being deleted is not listed, measured, so a holder's is never taken for one). rmdir removes the junction without
+      // following it and keeps its target (measured); a regular file made there meanwhile refuses rmdir (ENOENT on Windows, measured; ENOTDIR elsewhere), so a live
+      // lock is never removed by it.
+      try {
+        if (isLink(lock)) fs.rmdirSync(lock);
+      } catch {
+        // not removed: the next try looks again
+      }
+      return; // gone already: the next try makes it
+    }
+    try {
       // w8216: lstat alone judges a fresh lock. isLink's realpath fails while the holder deletes its lock (ENOENT, and EPERM or
       // EBADF on Windows), which took a live lock for a link and moved it: two holders at once, measured giving two keys one port
       // on BEAST (4 of 400 runs of 16 processes on main). Only a regular file is a holder's: a symbolic link is not a file to
