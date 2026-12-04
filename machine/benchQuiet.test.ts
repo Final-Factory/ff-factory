@@ -573,6 +573,13 @@ test('quiet.json lists a process before its suspend, and a suspend with no answe
   assert.deepEqual(ok.file()?.paused, []);
 });
 
+/** Another agent session's environment: on a CI runner the test inherits GITHUB_ACTIONS and RUNNER_TRACKING_ID, which mark a CI job the turn never pauses. */
+function otherSessionEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, FF_SESSION_ID: 'other-real' };
+  for (const k of ['GITHUB_ACTIONS', 'RUNNER_TRACKING_ID', 'FF_FOR_PERSON', 'FF_TIMED_RUN', 'FF_UNITY_MCP']) delete env[k];
+  return env;
+}
+
 test("on Linux a real other session's cargo is stopped during the turn and runs again after it (w7737)", { skip: process.platform !== 'linux' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-'));
   const cargo = path.join(dir, 'cargo');
@@ -580,7 +587,7 @@ test("on Linux a real other session's cargo is stopped during the turn and runs 
   fs.copyFileSync(process.execPath, cargo);
   fs.chmodSync(cargo, 0o755);
   const child = spawn(cargo, ['-e', 'setTimeout(() => {}, 900000)'], {
-    env: { ...process.env, FF_SESSION_ID: 'other-real' },
+    env: otherSessionEnv(),
     stdio: 'ignore',
   });
   const state = () => fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8').split(') ')[1][0];
@@ -637,7 +644,7 @@ test(
     fs.copyFileSync(process.execPath, cargo);
     // w8129: lives longer than the test can take on a loaded machine (184 s measured on LothDesktop); killed in finally
     const child = spawn(cargo, ['-e', 'setTimeout(() => {}, 900000)'], {
-      env: { ...process.env, FF_SESSION_ID: 'other-real' },
+      env: otherSessionEnv(),
       stdio: 'ignore',
     });
     const ps = (script: string) => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' }).trim();
