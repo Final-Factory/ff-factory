@@ -583,7 +583,9 @@ test('w8101 (w8183 must-fix 3, w8192, w8203): on Windows cache/uv runs as the da
   const body = src.slice(src.indexOf('private uvFreshTree('), src.indexOf('private workerCopy('));
   // Once per process, kept in memory only (w8212 must-fix 1): no record on disk, and no dropUvMade left anywhere.
   assert.match(body, /if \(this\.uvFresh\?\.dir === dir\) return Promise\.resolve\(undefined\);/);
-  assert.match(body, /const r = await uvFreshCache\(dir, \{\s+make: \(d\) => makeLabelledDir\(d\),/);
+  assert.match(body, /const r = await uvFreshCache\(dir, \{\s+\/\/ Review w8213:[^\n]*\s+make: \(d\) => makeLabelledDir\(d\),/);
+  // Review w8213: the id is the one makeLabelledDir read from the handle that made the folder, never a later open's.
+  assert.doesNotMatch(body, /holdDir|\bid: async/);
   assert.match(body, /remove: \(old\) => noFollowDelete\(old\),/);
   assert.match(body, /if \('refuse' in r\) return r\.refuse;\s+this\.uvFresh = \{ dir, id: r\.id \};/);
   assert.doesNotMatch(src, /dropUvMade|uvMadeFile|uv-made-by-daemon/);
@@ -592,7 +594,7 @@ test('w8101 (w8183 must-fix 3, w8192, w8203): on Windows cache/uv runs as the da
   assert.match(run, /if \(no\) return \{ refuse: no \};\s+[^]*?const held = await holdDir\(dir\);\s+if \('refuse' in held\) return \{ refuse: [^]*?if \(held\.id !== this\.uvFresh\?\.id\) \{\s+held\.release\(\);\s+this\.uvFresh = undefined;\s+return \{ refuse: [^]*?return \{ cmd, argv, done: held\.release \};/);
 });
 
-test('w8101 (w8203, w8212): uvFreshCache moves the old cache/uv aside, makes a new one with its label, answers its id and deletes every old one in the background', async () => {
+test('w8101 (w8203, w8212, w8213): uvFreshCache moves the old cache/uv aside, makes a new one with its label, answers its id and deletes every old one in the background', async () => {
   const { uvFreshCache } = await import('../machine/sharedCaches.ts');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvfresh-'));
   try {
@@ -605,8 +607,7 @@ test('w8101 (w8203, w8212): uvFreshCache moves the old cache/uv aside, makes a n
     const removed: string[] = [];
     const lines: string[] = [];
     const o = {
-      make: (d: string) => (made.push(d), fs.mkdirSync(d), Promise.resolve(undefined)),
-      id: (d: string) => Promise.resolve({ id: `id-of-${path.basename(d)}-${made.length}` }),
+      make: (d: string) => (made.push(d), fs.mkdirSync(d), Promise.resolve({ id: `id-of-${path.basename(d)}-${made.length}` })),
       remove: (old: string) => (removed.push(old), Promise.resolve(old.endsWith('5') ? 'uv-old-5 was not deleted whole' : undefined)),
       log: (l: string) => {
         lines.push(l);
@@ -625,11 +626,25 @@ test('w8101 (w8203, w8212): uvFreshCache moves the old cache/uv aside, makes a n
     fs.writeFileSync(path.join(tmp, 'uv-made-by-daemon'), 'forged');
     assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 11 }), { id: 'id-of-uv-2' });
     assert.ok(fs.existsSync(path.join(tmp, 'uv-old-11', 'CACHEDIR.TAG')));
-    // Not there: made. A make that fails (a name taken meanwhile), an id that cannot be read, or a move refused: refused.
+    // Not there: made. A make that fails (a name taken meanwhile, an id it could not read) or a move refused: refused.
     fs.rmSync(dir, { recursive: true });
     assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 8 }), { id: 'id-of-uv-3' });
-    assert.match((await uvFreshCache(dir, { ...o, now: () => 9, make: () => Promise.resolve('could not make it (Win32 error 183)') }) as { refuse: string }).refuse, /could not be made with a Medium label \(could not make it \(Win32 error 183\)\)/);
-    assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 10, id: () => Promise.resolve({ refuse: 'a junction' }) }), { refuse: 'a junction' });
+    assert.match((await uvFreshCache(dir, { ...o, now: () => 9, make: () => Promise.resolve({ refuse: 'could not make it (NTSTATUS 0xC0000035)' }) }) as { refuse: string }).refuse, /could not be made with a Medium label \(could not make it \(NTSTATUS 0xC0000035\)\)/);
+    assert.match((await uvFreshCache(dir, { ...o, now: () => 10, make: () => Promise.reject(new Error('spawn failed')) }) as { refuse: string }).refuse, /could not be made with a Medium label \(spawn failed\)/);
+    // Review w8213: the id answered is make's own, never read again after it: a folder swapped in after make (here, at
+    // once) does not change it, so the daemon's per-run hold sees another id and refuses.
+    const swapped = await uvFreshCache(dir, {
+      ...o,
+      now: () => 12,
+      make: async (d: string) => {
+        fs.mkdirSync(d);
+        const id = { id: 'id-of-the-made-one' };
+        fs.renameSync(d, `${d}-gone`);
+        fs.mkdirSync(d);
+        return id;
+      },
+    });
+    assert.deepEqual(swapped, { id: 'id-of-the-made-one' });
     assert.match((await uvFreshCache(dir, { ...o, now: () => 7 }) as { refuse: string }).refuse, /could not be moved aside/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

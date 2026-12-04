@@ -5540,13 +5540,8 @@ export class Daemon {
     if (this.uvFresh?.dir === dir) return Promise.resolve(undefined);
     this.uvFreshBusy ??= (async () => {
       const r = await uvFreshCache(dir, {
+        // Review w8213: the id from the handle that made it, never from a later open a worker could race.
         make: (d) => makeLabelledDir(d),
-        id: async (d) => {
-          const h = await holdDir(d);
-          if ('refuse' in h) return h;
-          h.release();
-          return { id: h.id };
-        },
         remove: (old) => noFollowDelete(old),
         log,
       });

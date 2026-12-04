@@ -852,13 +852,14 @@ export const UV_OLD_NAME = /^uv-old-\d+$/;
  * is moved aside under the same parent as `uv-old-<ms>` (a refused move refuses: a process still has something open in
  * it, EPERM measured on LothDesktop; nothing is deleted in place), and the new one made by `make` with its Medium label in
  * the same call (uvDirWin.ts makeLabelledDir: never inherits whatever `cache` reads then, w8212 must-fix 2a; a name
- * someone took meanwhile refuses). Answers its file id (`id`, uvDirWin.ts holdDir), which every later run checks while it
- * holds the folder open. Every `uv-old-*` there is deleted in the background by `remove` (noFollowDelete: never through a
+ * someone took meanwhile refuses). Answers its file id as `make` read it from the very handle that made the folder (no
+ * moment unheld between making it and reading its id, review w8213), which every later run checks while it holds the
+ * folder open. Every `uv-old-*` there is deleted in the background by `remove` (noFollowDelete: never through a
  * junction a held handle makes mid-way).
  */
 export async function uvFreshCache(
   dir: string,
-  o: { make: (dir: string) => Promise<string | undefined>; id: (dir: string) => Promise<{ id: string } | { refuse: string }>; remove: (old: string) => Promise<string | undefined>; log: (line: string) => void; now?: () => number },
+  o: { make: (dir: string) => Promise<{ id: string } | { refuse: string }>; remove: (old: string) => Promise<string | undefined>; log: (line: string) => void; now?: () => number },
 ): Promise<{ id: string } | { refuse: string }> {
   const parent = path.dirname(dir);
   const old = path.join(parent, `uv-old-${(o.now ?? Date.now)()}`);
@@ -870,9 +871,8 @@ export async function uvFreshCache(
   for (const n of fs.readdirSync(parent).filter((x) => UV_OLD_NAME.test(x))) {
     void o.remove(path.join(parent, n)).then((why) => o.log(why ? `uv warm: ${why} (w8101; tried again at the next daemon start)` : `uv warm: deleted the old ${path.join(parent, n)} (w8101)`));
   }
-  const bad = await o.make(dir).catch((e: Error) => e.message);
-  if (bad) return { refuse: `${dir} could not be made with a Medium label (${bad})` };
-  return o.id(dir);
+  const made = await o.make(dir).catch((e: Error) => ({ refuse: e.message }));
+  return 'refuse' in made ? { refuse: `${dir} could not be made with a Medium label (${made.refuse})` } : { id: made.id };
 }
 
 /**
