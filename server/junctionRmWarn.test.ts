@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmSignalLine, junctionRmUnfinishedNote, flatRmTargets, rmRecursiveTargets, shellString, structuredRmTargets, walkBudget } from './junctionRmWarn.ts';
+import { firstLink, junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmSignalLine, junctionRmUnfinishedNote, flatRmTargets, rmRecursiveTargets, shellString, shellTokens, structuredRmTargets, walkBudget } from './junctionRmWarn.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import { sandboxGuard } from './guard.ts';
@@ -359,6 +359,24 @@ test('w8083 (review w8124): main\'s folders are walked first, so the structured 
     const scan = junctionRmScan(cmd, { cwd: t.root, maxEntries: 100 });
     assert.equal(scan.found[0]?.link, t.junction, 'main found it within this budget, and so must the PR');
     assert.deepEqual(scan.unfinished, [path.join(t.root, 'sub')]);
+  } finally {
+    t.done();
+  }
+});
+
+test('w8083 (review w8132): a long one-line prefix neither spends the walk\'s time nor reads in quadratic time', { skip: !win && 'mklink /J is Windows only' }, () => {
+  const t = junctionTree();
+  try {
+    // 140 KB on one line, each `#` and `(` mid-word: the old wordStart ran a regex over the whole word per character.
+    for (const prefix of ['echo ' + 'a#'.repeat(70_000), 'echo ' + 'a(b)'.repeat(35_000), 'echo ' + '{ x; } '.repeat(20_000)]) {
+      const cmd = `${prefix}; rm -rf tree`;
+      const t0 = Date.now();
+      shellTokens(cmd);
+      const ms = Date.now() - t0;
+      assert.ok(ms < 150, `${prefix.slice(0, 12)}…: read in ${ms} ms`);
+      const scan = junctionRmScan(cmd, { cwd: t.root });
+      assert.equal(scan.found[0]?.link, t.junction, `${prefix.slice(0, 12)}…: main found it, and so must the PR`);
+    }
   } finally {
     t.done();
   }

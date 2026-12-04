@@ -1243,8 +1243,9 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
   read: the word `case` anywhere (its patterns end in a bare `)`, after `then`, `do` or `else` too); a bracket, quote,
   backquote, `$'…'` or substitution the line never closes (`${x:-(}`); a bracket that closes nothing or the other
   kind. Main's folders are walked first, in main's order, and the structured reading's after them (review w8124: the
-  budget is shared by the whole command), so the guard reaches every folder main reached within that budget (a fuzz
-  test checks the set, a junction test the order); the structured reading adds the
+  budget is shared by the whole command), and both readings run before the budget's clock starts, in time linear in
+  the line (review w8132: reading a 140 KB line spent main's 200 ms), so the guard reaches every folder main reached
+  within that budget (a fuzz test checks the set, junction tests the order and a long line); the structured reading adds the
   folders bash really deletes in where main guessed wrong, and main's false refusals stay (`(cd x && git log | head);
   rm -rf y` still walks `x/y`, which bash does not delete, besides `./y`). Not read by either (the command runs,
   nothing is refused; w8074's, w8080's, w8093's, w8109's, w8116's and w8119's reviews): `eval` nested more than 3

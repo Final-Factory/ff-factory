@@ -159,14 +159,32 @@ function closingParen(s: string, i: number): number {
 export function shellTokens(cmd: string): ShellToken[] {
   const out: ShellToken[] = [];
   let buf = '';
+  // buf's last character and whether it holds a word, kept as text is added: reading a long `+=`-built string by index
+  // or regex per `#`, `(` or brace flattens it each time, quadratic on a long line (review w8132: 140 KB went past 200 ms).
+  let last = '';
+  let word = false;
+  const put = (s: string) => {
+    buf += s;
+    last = s[s.length - 1];
+    word ||= /\S/.test(s);
+  };
+  const clear = () => {
+    buf = '';
+    last = '';
+    word = false;
+  };
   let q = '';
   const flush = () => {
     if (buf.trim()) out.push({ k: 'cmd', text: buf.trim() });
-    buf = '';
+    clear();
   };
-  const wordStart = () => buf === '' || /\s$/.test(buf);
+  const wordStart = () => last === '' || /\s/.test(last);
+  /** buf holds no word yet. */
+  const blank = () => !word;
   /** The name of the function whose header `buf` holds, before its body's bracket. */
   const fnName = (): string | undefined => {
+    // A function header is short (`function name ()`): a long buf is none, and is never trimmed per bracket (review w8132).
+    if (buf.length > 512) return undefined;
     const m = FN_HEADER.exec(buf.trim());
     return m ? (m[1] ?? m[2]) : undefined;
   };
@@ -174,40 +192,40 @@ export function shellTokens(cmd: string): ShellToken[] {
     const c = cmd[i];
     const n = cmd[i + 1];
     if (q === "'") {
-      buf += c;
+      put(c);
       if (c === "'") q = '';
       continue;
     }
     if (c === '\\' && i + 1 < cmd.length) {
-      buf += c + n;
+      put(c + n);
       i++;
     } else if ((c === '$' || (q !== '"' && (c === '<' || c === '>' || c === '='))) && n === '(') {
       // Inside double quotes only `$(` substitutes: `"tests fail =("` is text (review w8119 finding 1).
       i = closingParen(cmd, i + 1);
       if (i >= cmd.length) out.push({ k: 'unclosed' });
-      buf += c === '=' ? '=$SUB' : c === '$' ? '$SUB' : ' $SUB';
+      put(c === '=' ? '=$SUB' : c === '$' ? '$SUB' : ' $SUB');
     } else if (c === '$' && n === "'" && q !== '"') {
       // ANSI-C quoting `$'…'`, where `\'` is a quote inside (review w8116 D): one word whose value is not judged.
       for (i += 2; i < cmd.length && cmd[i] !== "'"; i++) if (cmd[i] === '\\') i++;
       if (i >= cmd.length) out.push({ k: 'unclosed' });
-      buf += '$SUB';
+      put('$SUB');
     } else if (c === '`') {
       for (i++; i < cmd.length && cmd[i] !== '`'; i++) if (cmd[i] === '\\') i++;
       if (i >= cmd.length) out.push({ k: 'unclosed' });
-      buf += '$SUB';
+      put('$SUB');
     } else if (q === '"') {
-      buf += c;
+      put(c);
       if (c === '"') q = '';
     } else if (c === '"' || c === "'") {
       q = c;
-      buf += c;
+      put(c);
     } else if (c === '#' && wordStart()) {
       while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++;
     } else if (c === '|' && n !== '|') {
       if (n === '&') i++;
       flush();
       out.push({ k: 'pipe' });
-    } else if (c === '&' && (cmd[i - 1] === '>' || cmd[i - 1] === '<' || n === '>')) buf += c; // 2>&1, &>file
+    } else if (c === '&' && (cmd[i - 1] === '>' || cmd[i - 1] === '<' || n === '>')) put(c); // 2>&1, &>file
     else if (c === ';' || c === '\n' || c === '&' || c === '|') {
       if (n === c || (c === ';' && n === '&')) i++;
       flush();
@@ -216,25 +234,25 @@ export function shellTokens(cmd: string): ShellToken[] {
       // Inside a word (`@(a|b)`, `f()`) or `()`: no subshell; kept as text whole (review w8116 A).
       const e = closingParen(cmd, i);
       if (e >= cmd.length) out.push({ k: 'unclosed' }); // `${x:-(}` (review w8119 finding 2)
-      buf += cmd.slice(i, e + 1);
+      put(cmd.slice(i, e + 1));
       i = e;
     } else if (c === '(' && wordStart()) {
       const fn = fnName();
-      if (fn !== undefined) buf = '';
+      if (fn !== undefined) clear();
       flush();
       out.push(fn !== undefined ? { k: 'open', fn } : { k: 'open' });
     } else if (c === ')') {
       flush();
       out.push({ k: 'close' });
-    } else if (c === '{' && (n === undefined || /\s/.test(n)) && (buf.trim() === '' || fnName() !== undefined)) {
+    } else if (c === '{' && (n === undefined || /\s/.test(n)) && (blank() || fnName() !== undefined)) {
       const fn = fnName();
-      if (fn !== undefined) buf = '';
+      if (fn !== undefined) clear();
       flush();
       out.push(fn !== undefined ? { k: 'gopen', fn } : { k: 'gopen' });
-    } else if (c === '}' && buf.trim() === '' && (n === undefined || /[\s;|&)]/.test(n))) {
+    } else if (c === '}' && blank() && (n === undefined || /[\s;|&)]/.test(n))) {
       flush();
       out.push({ k: 'gclose' });
-    } else buf += c;
+    } else put(c);
   }
   flush();
   if (q) out.push({ k: 'unclosed' });
@@ -533,8 +551,10 @@ export function junctionRmScan(cmd: string, ctx: JunctionRmContext): JunctionRmR
   const res: JunctionRmResult = { found: [], unfinished: [] };
   try {
     if (!/(?:^|[\s;&|(`'"/\\])rm(?:\.exe)?\s/.test(cmd)) return res;
+    // The targets are read before the budget starts: reading a long line must not spend the walk's time (review w8132).
+    const targets = rmRecursiveTargets(cmd, ctx);
     const b = walkBudget(ctx); // w8067: one budget for the whole command
-    for (const target of rmRecursiveTargets(cmd, ctx)) {
+    for (const target of targets) {
       const r = firstLink(target, ctx, b);
       if (r.link) res.found.push({ target, link: r.link, lstatLink: lstatIsLink(r.link) });
       else if (!r.done) res.unfinished.push(target);

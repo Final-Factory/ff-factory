@@ -1,5 +1,6 @@
 - Windows workers: the junction rm guard (w8067) now reads an `rm -r` command two ways and walks every folder either
-  names, the old reading's first (the walk budget is shared), so it never checks fewer folders than before. The old flat reading is kept as it was; a new structured
+  names, the old reading's first (the walk budget is shared), both read before the walk's clock starts and in time
+  linear in the line, so it never checks fewer folders than before. The old flat reading is kept as it was; a new structured
   reading follows the shell: a `cd` made inside `( … )` ends at its `)`; a `cd` in a pipeline stage reaches neither
   the next stage nor the next command, at each subshell level (`ls | (cd a; rm -rf b)` is `a/b`); `$( … )`, `$(( …
   ))`, backquotes, `<( … )`, `>( … )` and `name=( … )` outside double quotes are one word whose `;` and brackets are
