@@ -151,20 +151,29 @@ export const SCCACHE_LIMITS: Required<StampLimits> = { maxEntries: 64, maxDepth:
  * swapped in with its mtime put back still has another ctime and inode), under the same bounded walk as the check. Undefined
  * when the walk is over its limits or anything cannot be looked at: then the full check runs (and refuses what is over).
  */
-function signature(dir: string, stampFile: string): string | undefined {
+function signature(dir: string, stampFile: string, now = Date.now()): string | undefined {
   try {
     const parts: string[] = [];
-    const one = (name: string, st: fs.Stats) => parts.push(`${name}\0${st.mode}\0${st.size}\0${st.mtimeMs}\0${st.ino}\0${st.ctimeMs}\0${st.nlink}`);
+    let newest = 0;
+    const one = (name: string, st: fs.Stats) => {
+      newest = Math.max(newest, st.ctimeMs, st.mtimeMs);
+      parts.push(`${name}\0${st.mode}\0${st.size}\0${st.mtimeMs}\0${st.ino}\0${st.ctimeMs}\0${st.nlink}`);
+    };
     one('<dir>', fs.lstatSync(dir));
     const stampSt = fs.lstatSync(stampFile, { throwIfNoEntry: false });
     parts.push(stampSt ? '' : '<no stamp>');
     if (stampSt) one('<stamp>', stampSt);
     const inv = inventory(dir, SCCACHE_LIMITS, (rel, st) => one(rel, st));
-    return inv.over ? undefined : parts.join('\n');
+    // racily clean (as git's index): a file changed within RACY_MS of the look may be changed again within the same clock tick
+    // of a file system that keeps coarse times, with nothing in its signature to show it; such an answer is not remembered
+    return inv.over || newest > now - RACY_MS ? undefined : parts.join('\n');
   } catch {
     return undefined;
   }
 }
+
+/** A copy changed this recently is hashed at every look (signature). */
+const RACY_MS = 1000;
 
 /** pinnedSccacheReady's answers by root, platform and arch, with the signature each was had at (w8106, review 12). */
 const readyMemo = new Map<string, { sig: string; result: { ok: boolean; why: string } }>();

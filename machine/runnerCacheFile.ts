@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ownFolderUnder, readRegularText, writeFresh } from '../server/fsLink.ts';
+import { inOwnFolder, ownFolderUnder, readRegularText, writeFresh } from '../server/fsLink.ts';
 
 /**
  * w7864: where a CI runner finds the machine's compile cache. The daemon writes one file per runner, `<work folder>/.ff-compile-cache.env`
@@ -69,8 +69,12 @@ export interface RunnerCacheFilesDeps {
   /** Writes through a temp file in the same folder and a rename. */
   write?: (file: string, text: string) => void;
   remove?: (file: string) => void;
-  /** Checks (and with `make`, makes) the work folder as a real folder under the root (ownFolderUnder; tests stand in). */
-  ownFolder?: (root: string, folder: string, opts: { make?: boolean }) => void;
+  /**
+   * Runs the read and the write or removal in the work folder once it is checked (and with `make`, made) as a real folder under
+   * the root, by names in it with no gap for a swap (inOwnFolder; tests stand in). `read`, `write` and `remove` are then handed
+   * the name `at` gives (on macOS and Linux a name relative to the folder).
+   */
+  inFolder?: <T>(root: string, folder: string, opts: { make?: boolean }, fn: (at: (name: string) => string) => T) => T;
   log: (line: string) => void;
 }
 
@@ -100,7 +104,7 @@ export class RunnerCacheFiles {
     this.busy = true;
     try {
       const read = this.d.read ?? readText;
-      const write = this.d.write ?? writeAtomic;
+      const write = this.d.write ?? ((f: string, text: string) => writeFresh(f, text, true));
       const remove = this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true, recursive: false }));
       for (const r of await this.d.runners()) {
         const skip = !insideRoot(this.d.root, r.root, this.d.platform) ? 'its folder is outside the worker root' : this.d.serves && !this.d.serves(r.root) ? 'it does not serve ffu' : undefined;
@@ -120,21 +124,26 @@ export class RunnerCacheFiles {
           const want = runnerCacheText(this.d.env(r.root));
           // w8106 (review 13): a job can write _work, so the work folder must be a real folder of its own under the worker root,
           // no link or junction on the way, before the daemon (outside every fence) reads, writes or removes anything in it
+          let did: 'removed' | 'wrote' | undefined;
           try {
-            (this.d.ownFolder ?? ownFolderUnder)(this.d.root, dir, { make: want !== undefined });
+            did = (this.d.inFolder ?? inOwnFolder)(this.d.root, dir, { make: want !== undefined }, (at) => {
+              const name = at(RUNNER_CACHE_FILE);
+              const have = read(name);
+              if (want === undefined) {
+                if (have === undefined && !presentAt(name)) return undefined;
+                remove(name);
+                return 'removed';
+              }
+              if (have === want) return undefined;
+              write(name, want);
+              return 'wrote';
+            });
           } catch (e) {
             if ((e as NodeJS.ErrnoException).code === 'ENOENT' && want === undefined) continue; // no folder: no file to remove
             throw e;
           }
-          const have = read(file);
-          if (want === undefined) {
-            if (have === undefined && !presentAt(file)) continue;
-            remove(file);
-            this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
-          } else if (have !== want) {
-            write(file, want);
-            this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
-          }
+          if (did === 'removed') this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
+          if (did === 'wrote') this.d.log(`compile cache: wrote ${file} for ${r.root}: its next job reads it (w7864)`);
           this.said.delete(r.root);
         } catch (e) {
           if (!this.said.has(r.root)) {

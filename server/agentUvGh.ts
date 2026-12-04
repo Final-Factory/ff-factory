@@ -162,9 +162,14 @@ export function inventory(dir: string, limits: WalkLimits = {}, visit?: (rel: st
   return { sizes, linked, odd, over };
 }
 
-/** Every regular file under `dir` ('/'-separated, sorted) with its SHA-256 and its size, those with another hard link, and the `odd` entries (inventory), which are left out. */
+/**
+ * Every regular file under `dir` ('/'-separated, sorted) with its SHA-256 and its size, and those with another hard link. Throws
+ * on any `odd` entry (inventory: a link, a junction, a FIFO, a device), which it never follows or hashes: a copy holding one is
+ * never "exactly the stamped files" (w8106 review: a caller comparing only `files` must not pass a planted link).
+ */
 export function tree(dir: string): { files: Record<string, string>; sizes: Record<string, number>; linked: string[]; odd: string[] } {
   const inv = inventory(dir);
+  if (inv.odd.length) throw new Error(`${dir} holds an entry that is not a regular file or a folder (${inv.odd.slice(0, 3).join(', ')}${inv.odd.length > 3 ? ', ...' : ''})`);
   const files: Record<string, string> = {};
   for (const [r, size] of Object.entries(inv.sizes)) files[r] = sha256File(path.join(dir, r), size);
   return { files, sizes: inv.sizes, linked: inv.linked, odd: inv.odd };

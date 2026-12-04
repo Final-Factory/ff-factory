@@ -201,7 +201,7 @@ function kindOf(st: fs.Stats): string {
  * is made (one level, never recursive through a link) and then looked at like the rest. Links above `root` are the root's own
  * and allowed (macOS /var is /private/var).
  */
-export function ownFolderUnder(root: string, folder: string, opts: { make?: boolean } = {}): void {
+export function ownFolderUnder(root: string, folder: string, opts: { make?: boolean } = {}): OwnFolder {
   const win = process.platform === 'win32';
   const fold = (s: string) => (win ? s.toLowerCase() : s);
   const absRoot = path.resolve(root);
@@ -210,17 +210,18 @@ export function ownFolderUnder(root: string, folder: string, opts: { make?: bool
   if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) throw new Error(`${folder} is not inside ${root}`);
   const parts = rel === '' ? [] : rel.split(path.sep);
   let at = absRoot;
+  let st: fs.BigIntStats | undefined;
   for (const part of ['', ...parts]) {
     at = part ? path.join(at, part) : at;
     // the root is the daemon's own (a worker writes under it, never its entry): it may be reached through a link of the machine's
-    let st = part ? fs.lstatSync(at, { throwIfNoEntry: false }) : fs.statSync(at, { throwIfNoEntry: false });
+    st = part ? fs.lstatSync(at, { bigint: true, throwIfNoEntry: false }) : fs.statSync(at, { bigint: true, throwIfNoEntry: false });
     if (!st && part && opts.make) {
       try {
         fs.mkdirSync(at);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       }
-      st = fs.lstatSync(at, { throwIfNoEntry: false });
+      st = fs.lstatSync(at, { bigint: true, throwIfNoEntry: false });
     }
     if (!st) throw Object.assign(new Error(`${at} is not there`), { code: 'ENOENT' });
     if (part && (st.isSymbolicLink() || isLink(at))) throw new Error(`${at} is a link or a junction, not a folder of its own`);
@@ -230,6 +231,52 @@ export function ownFolderUnder(root: string, folder: string, opts: { make?: bool
   const real = fs.realpathSync.native(absFolder);
   const want = parts.length ? path.join(realRoot, ...parts) : realRoot;
   if (fold(real) !== fold(want)) throw new Error(`${folder} is really ${real}, not under ${realRoot}`);
+  return { real: want, dev: st!.dev, ino: st!.ino };
+}
+
+/** The folder ownFolderUnder checked: its real path and the identity its last look saw. */
+export type OwnFolder = { real: string; dev: bigint; ino: bigint };
+
+/**
+ * Runs `fn` on `folder` once ownFolderUnder has checked it, with no gap between the check and what `fn` does there in which a
+ * worker could swap the folder (or one above it) for a link (w8106 review: a check by path and a write by path race; a test
+ * looping the swap got 11 writes out of the root in 3 s). On macOS and Linux the process's working folder is moved onto it
+ * and `fn` is handed names relative to it (`at(name)`), so every call in `fn` opens through the folder's inode, never its
+ * path: once there the working folder must be the very folder checked (dev, ino) and still at its real path under the root
+ * (realpath of `.` is where that inode is now). The working folder is the process's: `fn` must be synchronous (nothing else
+ * runs on the loop meanwhile, and the daemon's other file calls name absolute paths), and it is put back before this returns.
+ * On Windows (a relative name is made absolute from the working folder's path there, so moving it pins nothing) `at` gives the
+ * full path and the folder is checked again after `fn`: a swap in between is caught after the fact, not prevented.
+ */
+export function inOwnFolder<T>(root: string, folder: string, opts: { make?: boolean }, fn: (at: (name: string) => string) => T): T {
+  const want = ownFolderUnder(root, folder, opts);
+  if (process.platform === 'win32') {
+    const out = fn((name) => path.join(folder, name));
+    ownFolderUnder(root, folder);
+    return out;
+  }
+  let prev: string | undefined;
+  try {
+    prev = process.cwd();
+  } catch {
+    // a working folder that was removed: put back on the root
+  }
+  process.chdir(folder);
+  try {
+    const here = fs.statSync('.', { bigint: true });
+    const real = fs.realpathSync.native('.');
+    if (here.dev !== want.dev || here.ino !== want.ino || real !== want.real) throw new Error(`${folder} was swapped while it was checked (it is now ${real})`);
+    return fn((name) => {
+      if (name.includes('/') || name === '..' || name === '.') throw new Error(`${name} is not a plain name in ${folder}`);
+      return name;
+    });
+  } finally {
+    try {
+      process.chdir(prev ?? path.resolve(root));
+    } catch {
+      process.chdir(path.resolve(root));
+    }
+  }
 }
 
 /**

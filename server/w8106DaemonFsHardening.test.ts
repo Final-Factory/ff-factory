@@ -11,8 +11,8 @@ import { portRegistry } from '../machine/compileCachePorts.ts';
 import { RUNNER_CACHE_FILE, RunnerCacheFiles, runnerWorkFolder } from '../machine/runnerCacheFile.ts';
 import { readRegistration } from '../machine/runnerPlace.ts';
 import { SCCACHE_LIMITS, pinnedSccacheReady, sccacheLayout } from './agentSccache.ts';
-import { inventory, sha256File } from './agentUvGh.ts';
-import { openRegular, ownFolderUnder, readRegularFile, writeFresh } from './fsLink.ts';
+import { inventory, sha256File, tree } from './agentUvGh.ts';
+import { inOwnFolder, openRegular, ownFolderUnder, readRegularFile, writeFresh } from './fsLink.ts';
 import { PINNED_SCCACHE } from './sccachePin.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -362,9 +362,16 @@ test('pinnedSccacheReady (review 16): 10,000 empty folders, 100 links or folders
   assert.equal(inventory(c.l.dir, { maxDepth: 11 }).over, false);
 });
 
-test('pinnedSccacheReady (review 12): the program is hashed again only when a name, size, mtime, inode or ctime changed; a program swapped in with its size and mtime put back is still found', { ...posix }, (t) => {
+test('pinnedSccacheReady (review 12): the program is hashed again only when a name, size, mtime, inode or ctime changed; a program swapped in with its size and mtime put back is still found; a copy changed within the last second is not remembered', { ...posix }, async (t) => {
   const c = placedCopy(t);
   if (!c) return t.skip('no pinned sccache for this platform');
+  const fresh = t.mock.method(fs, 'openSync');
+  assert.equal(pinnedSccacheReady(c.root).ok, true);
+  assert.equal(pinnedSccacheReady(c.root).ok, true);
+  const n = fresh.mock.callCount();
+  assert.ok(n > 0 && pinnedSccacheReady(c.root).ok && fresh.mock.callCount() > n, 'racily clean: just written, so hashed at every look');
+  fresh.mock.restore();
+  await new Promise((r) => setTimeout(r, 1100));
   assert.equal(pinnedSccacheReady(c.root).ok, true);
   const opens = t.mock.method(fs, 'openSync');
   assert.equal(pinnedSccacheReady(c.root).ok, true);
@@ -373,10 +380,55 @@ test('pinnedSccacheReady (review 12): the program is hashed again only when a na
   const st = fs.statSync(c.l.exe);
   const evil = c.body.replace('0.20.1', '6.66.6');
   assert.equal(Buffer.byteLength(evil), st.size);
+  await new Promise((r) => setTimeout(r, 1100));
   fs.writeFileSync(c.l.exe, evil);
   fs.utimesSync(c.l.exe, st.atime, st.mtime);
   const r = pinnedSccacheReady(c.root);
   assert.equal(r.ok, false, 'same size and mtime, but another ctime: hashed again and refused');
   assert.match(r.why, /not the ones stamped/);
   assert.ok(opens.mock.callCount() > 0);
+});
+
+test('inOwnFolder (w8106 review): a worker swapping the folder for a link in a tight loop never gets a write out of the root', { ...posix }, async (t) => {
+  const base = tmpDir('w8106-race-', t);
+  const root = path.join(base, 'root');
+  const outside = path.join(base, 'outside');
+  const slot = path.join(root, 'slot');
+  fs.mkdirSync(path.join(slot, 'tmp'), { recursive: true });
+  fs.mkdirSync(outside);
+  // the worker: swaps slot/tmp between a real folder and a link to the outside folder as fast as it can
+  const swapper = String.raw`const fs=require('fs'),p=require('path');const [t,o,stop]=process.argv.slice(1);const r=t+'.real',l=t+'.link';fs.symlinkSync(o,l);
+for(;;){if(fs.existsSync(stop))break;try{fs.renameSync(t,r);fs.renameSync(l,t);fs.renameSync(t,l);fs.renameSync(r,t)}catch{}}`;
+  const stop = path.join(base, 'stop');
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['-e', swapper, path.join(slot, 'tmp'), outside, stop], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  await new Promise((r) => setTimeout(r, 200));
+  const cwd = process.cwd();
+  let wrote = 0;
+  let refused = 0;
+  const until = Date.now() + 2000;
+  while (Date.now() < until) {
+    try {
+      // the breaker's write of the conf, as dropRemote does it
+      inOwnFolder(root, path.join(slot, 'tmp'), {}, (at) => writeFresh(at('sccache.toml'), 'x', true));
+      wrote++;
+    } catch {
+      refused++;
+    }
+    assert.equal(process.cwd(), cwd, 'the working folder is put back every time');
+  }
+  fs.writeFileSync(stop, '');
+  await new Promise((r) => child.on('exit', r));
+  assert.ok(wrote > 0 && refused > 0, `both ways seen (wrote ${wrote}, refused ${refused})`);
+  assert.deepEqual(fs.readdirSync(outside), [], `nothing written outside the root in ${wrote + refused} tries`);
+});
+
+test('tree (w8106 review): a link planted in a placed copy (python, rust, uv, gh) is never left out of the comparison: it throws', { ...posix }, (t) => {
+  const dir = tmpDir('w8106-tree-', t);
+  fs.writeFileSync(path.join(dir, 'python.exe'), 'x');
+  assert.deepEqual(Object.keys(tree(dir).files), ['python.exe']);
+  fs.mkdirSync(path.join(dir, 'Lib'));
+  fs.symlinkSync('/', path.join(dir, 'Lib', 'site-packages'));
+  assert.throws(() => tree(dir), /not a regular file/);
 });
