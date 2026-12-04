@@ -188,3 +188,27 @@ test('w8274: as root the step loads the rules, reads them back, reruns with no d
   assert.equal(count(), 0, 'nothing left');
   for (const f of mac ? [MAC_GAME_PORTS_DIR, MAC_GAME_PORTS_PLIST] : [LINUX_GAME_PORTS_DIR, LINUX_GAME_PORTS_UNIT, LINUX_GAME_PORTS_TIMER]) assert.equal(fs.existsSync(f), false, f);
 });
+
+test('w8274: the daemon\'s code (git archive of server, shared and machine) imports nothing from scripts/', () => {
+  // PR #1983's first worker-update run: helperBaseline.ts imported ../scripts/worker/gamePorts.ts, which the daemon's
+  // app folder does not hold, and no test daemon started on any OS. The read side lives in machine/gamePorts.ts.
+  const repo = path.join(import.meta.dirname, '..', '..');
+  const bad: string[] = [];
+  for (const dir of ['server', 'shared', 'machine']) {
+    for (const f of fs.readdirSync(path.join(repo, dir), { recursive: true }) as string[]) {
+      if (!/\.(ts|js|mjs)$/.test(f) || /\.test\.ts$/.test(f) || f.split(path.sep).includes('node_modules')) continue;
+      const text = fs.readFileSync(path.join(repo, dir, f), 'utf8');
+      if (/(from|import\()\s*['"](\.\.\/)+scripts\//.test(text)) bad.push(`${dir}/${f}`);
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('w8274: the daemon\'s read (no step script) counts any recorded step as current; the installer\'s says stale', async () => {
+  const m = await import('../../machine/gamePorts.ts');
+  const files: Record<string, string> = { [`${m.LINUX_GAME_PORTS_DIR}/version`]: 'old\n' };
+  const read = (p: string) => files[p];
+  const exists = (p: string) => p in files || p === m.LINUX_GAME_PORTS_UNIT || p === m.LINUX_GAME_PORTS_TIMER;
+  assert.equal(m.gamePortsState('linux', undefined, read, exists), 'current');
+  assert.equal(gamePortsState('linux', 'new', read, exists), 'stale');
+});

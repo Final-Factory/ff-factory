@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { agentNodeExe, firewallCheckScript, parseFirewallCheck } from '../server/agentNode.ts';
 import { ffuServerExes } from './ffuSlots.ts';
-import { GAME_PORTS_NONE, GAME_PORTS_OK, readGamePorts } from '../scripts/worker/gamePorts.ts';
+import { GAME_PORTS_NONE, GAME_PORTS_OK, readGamePorts } from './gamePorts.ts';
 
 /**
  * daemon.json `helperHeal` (`machine_update helper_heal`): on (unset) is the heal, an update that finds the machine off
@@ -241,7 +241,7 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
 }
 
 /**
- * w8274: the game ports' line on a Mac or Linux PC, from `install.gamePorts` (scripts/worker/gamePorts.ts): what the pf
+ * w8274: the game ports' line on a Mac or Linux PC, from `install.gamePorts` (machine/gamePorts.ts): what the pf
  * anchor or nftables table holds, always said once it is read (as slotRules and unityRules are on Windows when off), and
  * never drift: before lothsahn's go for the rollout, most machines read "none". Undefined from a daemon that does not read it.
  */
