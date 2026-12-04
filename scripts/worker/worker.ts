@@ -45,6 +45,7 @@ import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { ensureAgentRust } from '../../server/agentRust.ts';
+import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.ts';
 import { ensureAgentAgy, ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
@@ -3934,6 +3935,14 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), w8014: Google's Antigravity CLI (agy) the same way, and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
   for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentAgy(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
+  }
+  // w7864: the pinned sccache (server/agentSccache.ts, every OS) and its local cache folder, for the ffu builds' shared compile cache; a WARNING when it cannot be placed, and builds run without the cache.
+  const scc = await ensureAgentSccache(l.root, { exec, say, platform: process.platform });
+  if (owner) {
+    // The folder only (never /T: its files are the CI runners', up to the cache's cap).
+    const own = [...(scc?.status === 'installed' ? [scc.dir] : [])];
+    await giveTo(owner, own).catch((e) => say(`WARNING: could not give ${own.join(', ')} to ${owner}: ${(e as Error).message}`));
+    await giveTo(owner, [sccacheCacheDir(l.root)], false).catch((e) => say(`WARNING: could not give ${sccacheCacheDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
   // w7004 step 6: the agents' python (server/agentPython.ts), through the pinned uv just placed; a WARNING when it cannot be.
   const py = await ensureAgentPython(l.root, { exec, say, platform: process.platform });

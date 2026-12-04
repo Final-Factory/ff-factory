@@ -35,7 +35,7 @@ export function machineConfigPath(platform: NodeJS.Platform, env: NodeJS.Process
 
 /**
  * The daemon.json keys outside FEATURE_KEYS that are a choice made for one machine, so the config holds them too:
- * timing, the sweeps, the portal host's guard, a GPU machine's voice, a machine's own CI runner folders, and what the
+ * timing, the sweeps, the portal host's guard, a GPU machine's voice, a machine's own CI runner folders, the compile cache's server and size (w7864), and what the
  * installer takes as options or a person set by hand (the daemon's extra environment, the Unity editor folder and
  * executable, the Unity MCP server, the Unity slots mailbox; w6950 review F4). Sizing (`sandboxes`) is the config's
  * portal section (PORTAL_SIZING_KEYS), which daemon.json's copy must match.
@@ -47,6 +47,7 @@ export const DAEMON_CHOICE_KEYS = [
   'hostGuard',
   'voice',
   'ownRunners',
+  'compileCache',
   'env',
   'unityEditorRoot',
   'unityPath',

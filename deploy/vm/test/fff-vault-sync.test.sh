@@ -82,7 +82,11 @@ case "$cmd" in
       echo "added: $name"
     fi
     echo "put $name" >>"$FAKE/calls" ;;
-  'sudo fffctl vault remove '*) name=${cmd##* }; rm -f "$V/$name" "$FAKE/values/$name" "$FAKE/meta/$name"; echo "removed $name" >>"$FAKE/calls"; echo "removed $name" ;;
+  'sudo fffctl vault remove '*)
+    name=${cmd##* }
+    # a remove the VM's portal refuses (w8145)
+    [ "$name" != "${FAKE_REMOVE_FAIL:-}" ] || { echo "vault: could not remove $name (fake)" >&2; exit 1; }
+    rm -f "$V/$name" "$FAKE/values/$name" "$FAKE/meta/$name"; echo "removed $name" >>"$FAKE/calls"; echo "removed $name" ;;
   'sudo sha256sum /etc/fff/vault.key'*) echo "$(sha256sum <"$FAKE/vault.key" | cut -d' ' -f1)  /etc/fff/vault.key" ;;
   'sudo cat /etc/fff/vault.key') cat "$FAKE/vault.key" ;;
   *) echo "fake ssh: $cmd is not faked" >&2; exit 1 ;;
@@ -542,6 +546,63 @@ printf '%s' "$out" | matches -F 'found no token file' || fail "no token file and
 out=$(FAKE_EXPORT_FAIL=vault-ben-4 standalone --prune); secret=$out; noleak "$b1" "$b4" "$b9"
 [ "$(names)" = "vault-ben-4 vault-ben-9" ] || fail "--prune with a failed copy: the vault holds $(names), not the skipped and unfetched ones alone: $out"
 ok "no token file at all and a failed copy: nothing removed; --prune then removes only the entries deleted here on purpose"
+
+# ---------------------------------------------------------------- w8145: a remove the VM refuses, and a vault-synced that cannot be rewritten
+# A whole copy, a remove that fails: said, the exit is 1, the entry stays, and its name stays in vault-synced, so the next copy
+# takes it for a deletion (not for an entry to copy back) and the next sync removes it.
+fresh
+b1=$(tok); b2=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+rc=0; out=$(FAKE_REMOVE_FAIL=vault-ben-2 bash "$H/fff-vm" vault-sync 2>&1) || rc=$?; secret=$out; noleak "$b1" "$b2"
+[ "$rc" != 0 ] || fail "a failed remove: the sync exited 0: $out"
+printf '%s' "$out" | matches -F 'could not remove vault-ben-2 from the VM' || fail "a failed remove: not said: $out"
+if ! { [ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced"; }; then fail "a failed remove: the entry or its vault-synced line is gone: $(cat "$T/etc/secrets/vault-synced")"; fi
+out=$(standalone); secret=$out; noleak "$b1" "$b2"
+[ ! -e "$(people_file ben/claude-tokens/2)" ] && [ "$(names)" = vault-ben-1 ] || fail "after a failed remove: the next sync copied it back or left it: $(names): $out"
+ok "a remove the VM refuses is said (exit 1), the entry kept, and the next sync removes it instead of copying it back"
+
+# The same after a copy that skipped an entry: the failed one is named among the kept, and stays in vault-synced.
+fresh
+b1=$(tok); b2=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+out=$(FAKE_REMOVE_FAIL=vault-ben-2 standalone); secret=$out; noleak "$b1" "$b2" "$b9"
+printf '%s' "$out" | matches -F 'could not remove vault-ben-2 from the VM' || fail "a failed remove after a skipped entry: not said: $out"
+printf '%s' "$out" | matches -F 'kept: vault-ben-2 vault-ben-9' || fail "a failed remove after a skipped entry: not named among the kept: $out"
+if ! { [ -f "$FAKE/vault/vault-ben-2" ] && grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced"; }; then fail "a failed remove after a skipped entry: the entry or its vault-synced line is gone"; fi
+out=$(standalone); secret=$out; noleak "$b1" "$b2" "$b9"
+[ "$(names)" = "vault-ben-1 vault-ben-9" ] || fail "after a failed remove and a skipped entry: the next sync left $(names): $out"
+ok "after a copy that skipped an entry, a refused remove is said and kept, and the next sync removes it"
+
+# vault-synced cannot be rewritten (grep errors, exit 2): it is kept as it was, never emptied, and that is said.
+real_grep=$(command -v grep)
+cat >"$T/bin/grep" <<EOF
+#!/usr/bin/env bash
+# fails like a read error on the vault-synced rewrite only, when asked to
+if [ -n "\${FAKE_GREP_FAIL:-}" ] && [ "\$1" = -vxF ]; then echo "grep: read error (fake)" >&2; exit 2; fi
+exec "$real_grep" "\$@"
+EOF
+chmod +x "$T/bin/grep"
+fresh
+b1=$(tok); b2=$(tok); b9=$(tok)
+put ben claude-tokens/1 "$b1"
+put ben claude-tokens/2 "$b2"
+standalone >/dev/null
+rm "$(people_file ben/claude-tokens/2)"
+vm_add vault-ben-9 claude ben "$b9" "" owner wizards
+seen0=$(cat "$T/etc/secrets/vault-synced")
+out=$(FAKE_GREP_FAIL=1 standalone); secret=$out; noleak "$b1" "$b2" "$b9"
+rm -f "$T/bin/grep"
+printf '%s' "$out" | matches -F 'vault-synced; it is kept as it was' || fail "a grep error: not said: $out"
+[ "$(cat "$T/etc/secrets/vault-synced")" = "$seen0" ] && [ ! -e "$T/etc/secrets/vault-synced.tmp" ] || fail "a grep error: vault-synced changed or a .tmp was left: $(cat "$T/etc/secrets/vault-synced")"
+printf '%s' "$out" | matches -F 'removed vault-ben-2' || fail "a grep error: the removal itself did not happen: $out"
+ok "when vault-synced cannot be rewritten it is kept as it was (never emptied), and that is said"
 
 # vault_restore_extras with an extra whose meta is not a vault entry's grants: that one is not put into the VM (said, by field),
 # the host copy stays as it was, and a good extra beside it is still restored.
