@@ -988,8 +988,9 @@ switch -c ...` ran in another worker's clone). msys shares its mount table per i
 msys-2.0.dll loads from (a junction is resolved; a hard link is not, measured). So the daemon makes each Low session its own
 Git, `<root>\tools\git-session\<session>` (`server/sessionGit.ts`: hard links of `bin`, `cmd` and `usr\bin`, junctions for
 the rest, about 0.25 s and no disk), and with daemon.json `sessionGitBash: "on"` gives it to the session as Claude Code's Git
-Bash and first on PATH: its `/tmp` is then its own `ffa-<session>`. Absent or `"warn"` (the default until an independent
-review) it is made and checked and the daemon logs `session git (w8269, warn): ... maps /tmp to ...`; `"off"` does nothing.
+Bash and first on PATH: its `/tmp` is then its own `ffa-<session>`. That is the default (absent or `"on"`); the daemon logs
+`session git (w8269, on): <session> runs its own Git at ...` once per session, and a WARNING with the shared Git when the
+copy cannot be made. `"warn"` only makes and checks it; `"off"` does nothing.
 The clean-up pass removes a closed session's Git without entering its junctions. macOS and Linux have one `/tmp` per machine
 and no way to give a process another without a mount namespace: TMPDIR is each session's own, and the fence below refuses
 writes in `/tmp`.
