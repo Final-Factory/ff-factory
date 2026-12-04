@@ -2442,7 +2442,13 @@ export class Agents {
     const prHeads = new Map<string, PrHealth | undefined>();
     for (const raw of prs) {
       const m = /^\s*ci:\s*/i.exec(raw);
-      const ref = m ? prRefOf(raw.slice(m[0].length)) : undefined;
+      // w8060: a merge wait's pull request is read too, so a wait on the worker's own PR merging is refused (workerBlocked).
+      if (!m) {
+        const own = prRefOf(raw);
+        if (own && !prHeads.has(own)) prHeads.set(own, await this.readPrHealth(own));
+        continue;
+      }
+      const ref = prRefOf(raw.slice(m[0].length));
       if (!ref) continue;
       const problem = await this.ciWaitProblem(ref, head, arming);
       prHeads.set(ref, problem?.pr);

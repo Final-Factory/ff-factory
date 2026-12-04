@@ -9,7 +9,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMerge, ownPrMergeRefusal, ownsPr, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -5003,6 +5003,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       for (const b of asked) {
         const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w);
         if (problem) throw new Error(problem);
+        // w8060: a pull request linked to the request itself merges by its own worker's hand, never by waiting for it.
+        const own = b.kind === 'pr' && b.ref ? prRefOf(b.ref) : undefined;
+        // A CI wait on it already kept (a merge-on-green gate, keepMergeOnGreen) is the wait that resumes or merges: let it be.
+        if (own && ownsPr(w, own, undefined) && !kept.some((k) => k.kind === 'ci' && k.ref && prRefOf(k.ref)?.toLowerCase() === own.toLowerCase()))
+          throw new Error(`${own} is ${w.id}'s own pull request, so a wait for it to merge never clears (w8060): resume ${w.id}'s worker to merge it on green CI (it waits on ci:${own} itself), or ask the person who must approve or merge it. Nothing was recorded.`);
       }
       // w4925: a pair run that has not started waits for no named computer or hour while computers it may run on have room
       // now (a pair run takes any OS; its mark's own constraints are in roomForWork). w4622 was blocked on "lothlaptop coming
@@ -6938,6 +6943,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const b of asked) {
       const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w, this.store.sessions.get(sessionId));
       if (problem) throw new Error(problem);
+    }
+    // w8060: never a wait on the worker's own pull request merging: nothing merges it but that worker. Its own by the
+    // ledger's link, its Request line or branch (ownPrMerge), or its head being the worker's sandbox branch (mergeOwnerOf).
+    for (const b of asked) {
+      if (b.kind !== 'pr' || !b.ref) continue;
+      const h = a.prHeads?.get(b.ref);
+      if (ownPrMerge(w, b.ref, h) || (h?.headRef && !h.requests?.length && !mergeOwnerProblem(b.ref, h, this.mergeOwnerOf(w, sessionId)))) throw new Error(ownPrMergeRefusal(b.ref, w.id));
     }
     const gates = asked.map((b) => this.makeGate(b, now.toISOString(), `worker ${sessionId}`)).filter((g, i, all) => all.findIndex((x) => sameGate(x, g)) === i);
     const before = gatesOf(w);
