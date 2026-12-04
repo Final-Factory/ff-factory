@@ -851,6 +851,8 @@ export const MCP_REFRESH_HUNG_MS = 60_000;
 const HOST_COMMANDS_EXIT_CAP_MS = 30_000;
 /** w5615: how often the clone keeper looks for a sandbox whose caches to make, merge back or refresh. */
 const SLOT_CACHES_EVERY_MS = 10 * 60_000;
+/** w8088: how long one remove in a slot cache folder may run (a copy's limit is the same, machine/daemon.ts workerCopy). */
+const SLOT_REMOVE_TIMEOUT_MS = 30 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
 const LIGHT_CLONE_WAIT_MS = 45_000;
 /** How often the status reads the ffu slots again (w5912): a git status and a few stats per held slot, in a child process. */
@@ -5500,8 +5502,11 @@ export class Daemon {
                   (sb, holds) => this.liveIn(sb.id) === 0 && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
                 ),
               copy: this.workerCopy(),
+              // w8088: within a time limit, as the copies are (30 min): an rd or rm that never answered would hold its lane for
+              // good (LothDesktop's clones' lane held past an hour, the step not yet known); one cut off leaves its folder,
+              // which pruneGone and make see and try again.
               removeTree: async (dir) => {
-                await removeTree(dir);
+                await removeTree(dir, { run: (cmd, args) => run(cmd, args, { timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) });
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
               // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
