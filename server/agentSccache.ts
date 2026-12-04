@@ -117,12 +117,22 @@ export function daemonSccacheReady(daemonDir: string, platform: NodeJS.Platform 
   }
 }
 
+/** fs.rmdirSync of an empty folder, with rmInside's guard: `target` absolute and strictly inside the absolute `base` (w8105). */
+function rmdirInside(base: string, target: string): void {
+  const rel = path.relative(base, target);
+  if (!path.isAbsolute(base) || !path.isAbsolute(target) || !rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`refused to remove ${JSON.stringify(target)}: not an absolute path inside ${JSON.stringify(base)}`);
+  }
+  fs.rmdirSync(target);
+}
+
 /**
- * Renames the folder `from` to `to`, a new name beside it. On Windows a folder that holds a running program cannot be renamed,
- * while the program itself can (w8196): then `to` is made and the entries are moved into it one by one, and `from` removed.
- * Throws with every entry moved back if that fails too, so the folder is as it was.
+ * Renames the folder `from` to `to`, both inside `base`. Windows refuses to delete a running program (EPERM), so the copy is
+ * moved, never removed in place (w8196). A volume that refuses to rename a folder holding a running program (seen allowed on
+ * ReFS; NTFS not checked) still renames the program itself: then `to` is made, the entries are moved into it one by one, and
+ * `from` removed. Throws with every entry moved back if that fails too, so the folder is as it was.
  */
-function moveFolder(from: string, to: string, rename: (a: string, b: string) => void): void {
+function moveFolder(base: string, from: string, to: string, rename: (a: string, b: string) => void): void {
   try {
     rename(from, to);
     return;
@@ -136,7 +146,7 @@ function moveFolder(from: string, to: string, rename: (a: string, b: string) => 
       rename(path.join(from, name), path.join(to, name));
       moved.push(name);
     }
-    fs.rmdirSync(from);
+    rmdirInside(base, from);
   } catch (e) {
     for (const name of moved.reverse()) {
       try {
@@ -146,7 +156,7 @@ function moveFolder(from: string, to: string, rename: (a: string, b: string) => 
       }
     }
     try {
-      fs.rmdirSync(to);
+      rmdirInside(base, to);
     } catch {
       // not empty: left for tidyLeftovers
     }
@@ -187,11 +197,11 @@ async function placeDaemonCopy(daemonDir: string, bytes: Buffer, want: string, i
     // w8196: the old copy is set aside, never removed in place, so a program a runner still runs cannot stop the new one going
     // in; until the new stamp is written the old stamp names a program that is not there, or not these bytes, so none is ready
     const old = fs.existsSync(l.dir) || isLink(l.dir) ? path.join(l.tools, `sccache.old-${run}`) : undefined;
-    if (old) moveFolder(l.dir, old, rename);
+    if (old) moveFolder(l.tools, l.dir, old, rename);
     try {
       rename(unpacked, l.dir);
     } catch (e) {
-      if (old) moveFolder(old, l.dir, rename);
+      if (old) moveFolder(l.tools, old, l.dir, rename);
       throw e;
     }
     rmInside(l.tools, l.stamp, { force: true });

@@ -259,7 +259,7 @@ test('w8105: the archive is unpacked and run only in a stage inside the daemon\'
   const { d, ran } = fake();
   d.now = () => 7;
   assert.equal((await ensure(root, d))?.status, 'installed');
-  const own = daemonSccacheLayout(daemonOf(root));
+  const own = daemonSccacheLayout(daemonOf(root), 'darwin');
   const exe = fs.readFileSync(own.exe);
   assert.equal(exe.toString(), 'sccache 0.20.1');
   const stamp = JSON.parse(fs.readFileSync(own.stamp, 'utf8')) as Record<string, unknown>;
@@ -294,7 +294,7 @@ test('w8105: daemonSccacheReady refuses a missing stamp, another archive or vers
   const root = tmp();
   await ensure(root, fake().d);
   const dd = daemonOf(root);
-  const own = daemonSccacheLayout(dd);
+  const own = daemonSccacheLayout(dd, 'darwin');
   const ready = () => daemonSccacheReady(dd, 'darwin', 'arm64', sum);
   assert.equal(ready(), true);
   assert.equal(daemonSccacheReady(dd, 'darwin', 'arm64'), false, 'the pinned digest is not the fake one: a new pin turns it off');
@@ -406,9 +406,10 @@ async function placedThenRepinned(o: Opts) {
   return { root, own };
 }
 
-/** A rename as Windows answers it while the folder's program runs: the folder refuses, its entries move. */
-const lockedFolder = (dir: string) => (from: string, to: string) => {
+/** A rename as a volume may answer it while the folder's program runs: the folder refuses, its entries move. Records each rename. */
+const lockedFolder = (dir: string, renamed: string[][]) => (from: string, to: string) => {
   if (from === dir) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}'`), { code: 'EPERM' });
+  renamed.push([from, to]);
   fs.renameSync(from, to);
 };
 
@@ -416,13 +417,15 @@ test('w8196: a daemon copy whose folder is locked by a running program is set as
   const { root, own } = await placedThenRepinned({});
   const next = fake({});
   next.d.now = () => 2;
-  next.d.rename = lockedFolder(own.dir);
+  const renamed: string[][] = [];
+  next.d.rename = lockedFolder(own.dir, renamed);
   fs.writeFileSync(own.exe, 'sccache 0.20.1 (the old one, still running)');
   assert.equal((await ensure(root, next.d))?.status, 'current', next.said.join('\n'));
   assert.ok(next.said.some((l) => l.includes("the daemon's own copy placed")), next.said.join('\n'));
   assert.equal(fs.readFileSync(own.exe, 'utf8'), `sccache ${SCCACHE_VERSION}`, 'the new program is in place');
   assert.equal(daemonSccacheReady(daemonOf(root), 'darwin', 'arm64', sum), true, 'and stamped');
   assert.deepEqual(fs.readdirSync(own.tools).sort(), [SCCACHE_FOLDER, `${SCCACHE_FOLDER}.json`], 'the copy set aside is removed once nothing holds it');
+  assert.ok(renamed.some(([from, to]) => from === own.exe && to === path.join(own.tools, 'sccache.old-2', path.basename(own.exe))), 'the old program was moved aside, not deleted in place');
 });
 
 test('w8196: when not even the program can be moved, the old copy and its stamp stay as they were, and only a WARNING is said', async () => {
