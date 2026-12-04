@@ -421,4 +421,8 @@ test('w8101: every warm and the workers\' cache prune get the daemon\'s uvRunAs 
   assert.ok(calls.length >= 2);
   for (const c of calls) assert.match(c.slice(0, c.indexOf('\n')), /account: currentAccount\(\), copyAs: this\.uvRunAs\(/);
   assert.match(src, /UvCachePruner\(\{ dir: workerUvCacheDir\(cfg\.root\),[^\n]*as: this\.uvRunAs\(workerUvCacheDir\(cfg\.root\)\)/);
+  // w8088's slot clone prune: its uv runs through uvRunAs(dir, true), a refusal runs nothing.
+  const slot = src.slice(src.indexOf('pruneUv: async (dir) => {'), src.indexOf('pruneUv: async (dir) => {') + 700);
+  assert.match(slot, /this\.uvRunAs\(dir, true\)\(uv, /);
+  assert.match(slot, /if \('refuse' in w\) return \{ error: w\.refuse \};\s+const \{ out, error \} = await runQuiet\(w\.cmd, w\.argv,/);
 });

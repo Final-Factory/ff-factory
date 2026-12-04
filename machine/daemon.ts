@@ -187,7 +187,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
@@ -5405,12 +5405,15 @@ export class Daemon {
   }
 
   private slotCachesMemo?: SlotCaches | null;
-  /** w5615: the clone keeper, with the shared lock on or warn and a worker root. */
+  /**
+   * w5615: the clone keeper, with a worker root. w8088: under off too, where it only removes the folders of gone sandboxes
+   * (SlotCaches.tick): a machine that had warn or on keeps its clones otherwise.
+   */
   private get slotCaches(): SlotCaches | undefined {
     if (this.slotCachesMemo === undefined) {
       const root = this.cfg.root;
       this.slotCachesMemo =
-        root && this.sharedLock !== 'off'
+        root
           ? new SlotCaches({
               root,
               setting: this.sharedLock,
@@ -5429,6 +5432,21 @@ export class Daemon {
                 await removeTree(dir);
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
+              // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
+              stillThere: (id) => {
+                const sb = this.sandboxRoot();
+                return [this.light.pathOf(id), this.pool.pathOf(id), sb ? path.join(sb, id) : undefined].some((p) => !!p && fs.existsSync(p));
+              },
+              // w8088: each idle listed slot's uv clone, daily (--no-config: no uv.toml a worker left there is read). w8101
+              // (r422 finding 6): with the rights of the workers who write it, or not at all.
+              pruneUv: async (dir) => {
+                const uv = this.pinnedUvDecision()?.uv ?? findUv();
+                if (!uv) return { error: 'no uv found' };
+                const w = await this.uvRunAs(dir, true)(uv, ['--no-config', 'cache', 'prune', '--cache-dir', dir]);
+                if ('refuse' in w) return { error: w.refuse };
+                const { out, error } = await runQuiet(w.cmd, w.argv, UV_PRUNE_TIMEOUT_MS);
+                return error ? { error } : { bytes: prunedBytes(out) };
+              },
               log: (l) => log(l),
             })
           : null;
@@ -5462,12 +5480,13 @@ export class Daemon {
    * warm's copy and the daily prune. The workers' cache (cache/uv) while the shared lock leaves it to them: a Low copy of
    * the program on Windows (refused when none can be made), the workers' fence on macOS, their write lock on Linux. Any
    * other cache (cache-medium/uv, written by this account at Medium, whose rights are the daemon's) or cache/uv with the
-   * shared lock on (closed to workers) runs as the daemon.
+   * shared lock on (closed to workers) runs as the daemon. `workersWrite`: `dir` is a worker's own folder whatever the
+   * lock (a slot's uv clone, w8088's daily prune).
    */
-  private uvRunAs(dir: string): UvRunAs {
+  private uvRunAs(dir: string, workersWrite = false): UvRunAs {
     return async (cmd, argv) => {
       const root = this.cfg.root;
-      if (!root || path.resolve(dir) !== path.resolve(workerUvCacheDir(root)) || this.sharedLock === 'on') return { cmd, argv };
+      if (!workersWrite && (!root || path.resolve(dir) !== path.resolve(workerUvCacheDir(root)) || this.sharedLock === 'on')) return { cmd, argv };
       if (process.platform === 'win32') {
         if (!lowCopiesWanted(this.cfg, 'win32')) return { cmd, argv };
         const low = await this.lowMakeAsync(cmd);

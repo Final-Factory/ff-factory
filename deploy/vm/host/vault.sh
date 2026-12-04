@@ -173,12 +173,14 @@ vault_fetch() {
 #   - An entry whose name the last sync found a file for, and whose file is gone, was removed here on purpose: not copied back.
 #   - Entries named host-… (before w748) are the sync's to rename. Disabled ones are copied like the rest.
 # Returns 1 when something could not be listed or copied (each said why); 0 otherwise, conflicts included. VAULT_PULL_NEWS gets
-# one line per conflict or failure, for the nightly's alert.
+# one line per conflict or failure, for the nightly's alert. VAULT_PULL_LISTED is 1 once the VM's list was read, and
+# VAULT_PULL_GONE then holds the entries it classed as deleted here on purpose: all vault_sync removes after a copy that failed.
 vault_pull() {
   local manifest line name kind env owner share roles machines fp last4 disabled target hostfp l4 tmp meta pdir rc=0 listed=0
   local copied=0 same=0 conflicts=0 skipped=0 gone=0 kept=0 d bad
   VAULT_PULL_NEWS=""
   VAULT_PULL_GONE=()
+  VAULT_PULL_LISTED=0
   if [ "${DRY_RUN:-0}" = 1 ]; then log "DRY-RUN would copy the VM's vault entries that are not here into $VAULT_PEOPLE and $VAULT_EXTRA"; return 0; fi
   if [ ! -f "$FFF_VM_ETC/ssh/id_ed25519" ]; then log "vault: no ssh key into the VM yet; nothing copied"; return 0; fi
   if ! manifest=$(vssh 'sudo fffctl vault export --manifest' 2>&1); then
@@ -186,6 +188,8 @@ vault_pull() {
     VAULT_PULL_NEWS="the VM's vault entries were not copied (it could not list them)"
     return 1
   fi
+  # The list was read: the copy's "deleted here on purpose" class (VAULT_PULL_GONE) means something from here on (vault_sync).
+  VAULT_PULL_LISTED=1
   vault_dir0700 "$FFF_VM_ETC/secrets"
   tmp=$FFF_VM_ETC/secrets/.pull.$$
   while IFS= read -r line; do
@@ -316,8 +320,9 @@ vault_sync() {
   local -A legacy=() # an entry named as before w748 (host-…) -> the name it has now (vault-…)
   if [ "${DRY_RUN:-0}" = 1 ]; then log "DRY-RUN would sync $VAULT_PEOPLE/*/{claude,github}-token into the VM's vault"; return 0; fi
   vssh 'sudo fffctl vault list --names' >/dev/null 2>&1 || { warn "vault: the VM's portal has no vault yet (sudo fff-vm ssh 'sudo fffctl update' first)"; return 1; }
-  # What only the VM has comes here before anything is removed there (w749). When it could not be copied, nothing is removed below:
-  # an entry added in the VM is missing from the host's files until it is copied, and the sync would take it for one to delete.
+  # What only the VM has comes here before anything is removed there (w749). When some of it could not be copied, only the entries
+  # the copy classed as deleted here on purpose are removed below (w8097), and nothing when the list could not be read: an entry
+  # added in the VM is missing from the host's files until it is copied, and the sync would take it for one to delete.
   vault_pull || pulled=1
   if [ -d "$VAULT_PEOPLE" ]; then
     chmod 0700 "$FFF_VM_ETC/secrets" "$VAULT_PEOPLE"
@@ -376,22 +381,37 @@ vault_sync() {
   for name in $listed; do
     case "$name" in vault-* | host-*) held+=("$name") ;; esac
   done
-  if [ "$pulled" = 1 ]; then
-    warn "vault: nothing was removed from the VM, because its own entries could not be copied here first (the warning above says why); run the sync again after that is fixed"
-    rc=1
-    # Warn-only (w8078): the entries a narrower rule would still remove after a copy that failed for other entries: those the copy
-    # itself found deleted here on purpose (the last sync had a file for them, the file is gone now), so never one only the VM
-    # has, and never one it skipped or could not fetch. Said, not done, until that rule is switched on.
-    local would=()
-    for name in "${held[@]+"${held[@]}"}"; do
-      [[ " ${synced[*]:-} ${extras[*]:-} " == *" $name "* ]] && continue
-      [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]] && would+=("$name")
-    done
-    [ ${#would[@]} -eq 0 ] || log "vault: not removed (warn-only, w8078): ${would[*]}: deleted here on purpose; a sync removes them once the copy from the VM has no skipped entry"
-  elif [ ${#held[@]} -gt 0 ] && [ ${#synced[@]} -eq 0 ] && [ "${VAULT_PRUNE:-0}" != 1 ]; then
+  if [ ${#held[@]} -gt 0 ] && [ ${#synced[@]} -eq 0 ] && [ "${VAULT_PRUNE:-0}" != 1 ]; then
     warn "vault: found no token file under $VAULT_PEOPLE (claude-token, claude-tokens/<name>, github-token) but the vault holds ${held[*]}: removed none. If every person's files are really gone, run: sudo fff-vm vault-sync --prune"
     rc=1
     distrust=1
+  elif [ "$pulled" = 1 ] && [ "${VAULT_PULL_LISTED:-0}" != 1 ]; then
+    # The VM's list could not be read at all: the copy classed nothing, so nothing here can tell a deletion from an entry the
+    # VM added. Nothing is removed.
+    warn "vault: nothing was removed from the VM, because its own entries could not be copied here first (the warning above says why); run the sync again after that is fixed"
+    rc=1
+  elif [ "$pulled" = 1 ]; then
+    # The copy read the list but skipped or could not fetch some entries (w8097, enforcing w8078's warn-only rule on lothsahn's
+    # go, 2026-12-04). Only the entries the copy itself classed as deleted here on purpose go: the last full sync had a file for
+    # them (vault-synced) and the file is gone. That class can never hold an entry only the VM has (it is not in vault-synced),
+    # nor one the copy skipped or could not fetch (a skipped line is dropped before it is classed, and the class is decided
+    # before any fetch). Every other entry the host has no file for stays until a sync whose copy is whole.
+    local -a kept=() gone=()
+    for name in "${held[@]+"${held[@]}"}"; do
+      [[ " ${synced[*]:-} ${extras[*]:-} " == *" $name "* ]] && continue
+      if [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]]; then
+        vssh "sudo fffctl vault remove $name" >/dev/null && log "vault: removed $name (its file is gone from $VAULT_PEOPLE; the copy from the VM found it deleted here on purpose)" && gone+=("$name")
+      else
+        kept+=("$name")
+      fi
+    done
+    warn "vault: the copy from the VM skipped or could not fetch some entries (the warnings above say which): only entries deleted here on purpose were removed; kept: ${kept[*]:-none}; run the sync again after that is fixed"
+    rc=1
+    # The removed names leave vault-synced (the rest of it stays as the last full sync wrote it): the same name added in the VM
+    # again later is then copied here, not taken for a deletion.
+    if [ ${#gone[@]} -gt 0 ] && [ -f "$VAULT_SEEN" ]; then
+      (umask 077 && { grep -vxF -f <(printf '%s\n' "${gone[@]}") "$VAULT_SEEN" || true; } >"$VAULT_SEEN.tmp") && mv -f "$VAULT_SEEN.tmp" "$VAULT_SEEN"
+    fi
   else
     for name in "${held[@]}"; do
       [[ " ${synced[*]} ${extras[*]:-} " == *" $name "* ]] && continue

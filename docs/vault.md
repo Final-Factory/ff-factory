@@ -1065,12 +1065,26 @@ allows only letters, digits and `.` `_` `-` (and `,` `*` in the lists), so a `..
 warning now names the field that failed, never its value: `skipped (lothsahn-steam: its roles field does not match)`. A
 `gemini` value is checked like the portal checks it (`AIza` and 35 characters) and kept in `vault-extra/`.
 
-*A skipped entry still blocks every removal; narrowing that is warn-only for now* (w8078). When the copy skipped or could not
-fetch an entry, the sync removes nothing, as before, and also logs `not removed (warn-only, w8078): <names>: deleted here on
-purpose`. Those names are the entries the narrower rule would still remove: the copy itself classed them as deleted here on
-purpose (the last full sync had a file for them in `vault-synced` and the file is gone). That rule is safe because it can never
-take an entry that only the VM has: such an entry is not in `vault-synced`, and a skipped or unfetched one never reaches that
-classification. Switching it on is a separate change that waits for lothsahn's go.
+*A skipped entry blocks only the removals it could hide* (w8078 warn-only, enforced by w8097 on lothsahn's go of 2026-12-04:
+"Go: enforce it after the test gap is closed and an independent review passes"). When the copy skipped an entry (its shape)
+or could not fetch one, the sync still removes the entries the copy itself classed as deleted here on purpose: the last full
+sync had a file for them (`vault-synced`), the file is gone now, and the VM listed them in a shape the host accepts. It logs
+each as `removed <name> (its file is gone from …; the copy from the VM found it deleted here on purpose)` and then warns
+`the copy from the VM skipped or could not fetch some entries …: only entries deleted here on purpose were removed; kept: <names>`.
+Every other entry stays. This can never take an entry that only the VM has: such an entry is not in `vault-synced`, and a
+skipped or unfetched one never reaches that classification (the copy checks the class before it fetches, and skips a
+malformed line before either). The removed names are also dropped from `vault-synced`, so the same name added in the VM
+again later is copied, not taken for a deletion. Three cases still remove nothing:
+
+- the VM's list could not be read at all (`fffctl vault export --manifest` failed: a portal too old, ssh down): the copy
+  classed nothing, and the sync says `nothing was removed from the VM`;
+- the scan found no token file under `people/` at all while the vault holds `vault-*` entries (w744), with or without a
+  failed copy, unless `--prune` says so; and with a failed copy even `--prune` removes only the deleted-on-purpose ones;
+- an extra (`vault-extra/<name>/`) is never removed, and one whose `meta` is not a vault entry's grants is not restored into
+  a rebuilt VM (`meta is not a vault entry's grants (<field>)`): its host copy is kept as it is.
+
+Tests: `deploy/vm/test/fff-vault-sync.test.sh` (an entry the VM lists but the copy skipped, one it could not fetch, a
+malformed extra's `meta`, a name re-added in the VM after its removal, and the no-file scan with a failed copy).
 
 ### 12.3 Security
 
