@@ -277,8 +277,8 @@ export interface DaemonConfig {
   mediumAgentCaches?: MediumCachesMode;
   /**
    * w8269: each Windows Low worker session's own Git Bash (server/sessionGit.ts), so its /tmp is its own temp folder. Absent
-   * or "warn": the folder is made and checked and the result logged, but the session keeps the shared Git; "on": the session
-   * runs its own Git (the shared one, with a WARNING, when its own cannot be made); "off": nothing.
+   * or "on" (the default, w8269 PR #1984): the session runs its own Git (the shared one, with a WARNING, when its own cannot be
+   * made); "warn": the folder is made and checked and the result logged, but the session keeps the shared Git; "off": nothing.
    */
   sessionGitBash?: SessionGitMode;
   /**
@@ -2657,8 +2657,8 @@ export class Daemon {
 
   /**
    * w8269: the Git a Low session runs (server/sessionGit.ts): its own under "on" (the default), else the shared `git`.
-   * Under "on" it is not probed here: the session's own msys must be the first of its install, and one of the daemon's
-   * integrity that came first would refuse the worker's (w5333, probeSessionTmp). makeSessionGit has checked that its
+   * Under "on" it is not probed here (nothing needs it: the copy is the shared Git's files; w5333: an msys of another
+   * integrity that came first could refuse the worker's, were the labels ever to differ). makeSessionGit has checked that its
    * programs are the shared Git's own files. Under "warn" it is made and its /tmp checked once per session (a synchronous
    * cygpath of about 70-100 ms, measured by the w8269 review), and the line logged says which /tmp it would have had.
    */
