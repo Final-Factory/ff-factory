@@ -184,6 +184,31 @@ worker:
   live run of the caller's own sandbox sooner: the daemon writes "stop" to that keeper's stdin, which only the daemon
   process that started it holds, so a stop never reaches a process that reused the pid (review w6379 finding 7). A run
   from before the daemon's last start can no longer be stopped this way and ends at its limit.
+- **Outlives the daemon only when listed** (w7724; w7687 warned first): a daemon stop or update (Stop-FFDaemon,
+  server/machineDeployWin.ts) spares a keeper only if a live `<appDir>/long-runs/lr-*.json` record names its pid. The
+  record's `startedAt` must fall within 10 minutes after the keeper started, and the record must be under 21 hours old.
+  - **Unlisted keepers:** an unlisted keeper and its night end with the daemon, and the stop prints
+    "long runs (enforce, w7724): keeper pid(s) ... ended".
+  - **Exceptions:** a keeper under 2 minutes old is always spared, since its record is written just after it starts. A
+    long-runs folder that cannot be listed falls back to warn, and so does a stop whose daemon folders have no long-runs
+    folder at all (review w7769).
+  - **Only this install's keepers** (review w7775): the keeper names the long-runs folder it was started for, in a
+    second comment right after the mark (`/*ff-runs:<folder>*/`, machine/longRuns.ts keeperScript). A stop enforces only
+    on a keeper that names the long-runs folder of one of its own daemon folders. A keeper of a second FF Factory
+    install on the same PC (docs/worker-install.md, "A second instance's daemon"), or one started before w7724 that
+    names no folder, is spared under either rule. The stop prints "long runs (w7724): keeper pid(s) ... spared: ... they
+    name no long-runs folder of this daemon".
+  - **A moved daemon folder** (a deploy with previousAppDir): the install moves the `lr-*.json` records from the old
+    folder into the new one once the old daemon is stopped (Move-FFKeeperRuns). The install's own stop has the old
+    folder among its daemon folders, so it treats the old folder's keepers as its own. Later stops, which read the new
+    folder only, find the night's record there and spare the old folder's other keepers as not their own. A migrate
+    stops the old daemon with -Agents, so it has no live night to carry.
+  - **The way back to warn:** edit the machine's daemon.json by hand and add `"FF_KEEPER_RULE": "warn"` to its `env`
+    object, or set `FF_KEEPER_RULE=warn` in the environment of the process that runs the stop. No machine_update setting
+    carries it. Later installs keep daemon.json's env. An update's stop reads the daemon.json already on the machine,
+    before the update writes its own, so the switch applies from the next stop after the edit. Every keeper is then
+    spared, and the unlisted ones are named, as #1847 did.
+  - **With -Agents** (a stop or an uninstall), every keeper ends, as before.
 - **Only one route**, a sandbox worker's only, at most 2 live per sandbox: `nightly` runs the game repo's
   `scripts/nightly/nightly_run.sh` in the caller's own sandbox, as a plain file there (no link out; junctions included, through
   `fs.realpathSync.native`, since the JS realpath leaves a Windows junction unresolved, review w6379 finding 6). It is allowed only for

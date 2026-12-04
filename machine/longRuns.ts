@@ -87,6 +87,23 @@ export const KEEPER_SCRIPT = [
   String.raw`process.stdin.on('data',(d)=>{buf+=d;let n;while((n=buf.indexOf('\n'))>=0){const s=buf.slice(0,n).replace(/\r$/,'');buf=buf.slice(n+1);line(s)}});`,
 ].join('');
 
+/**
+ * What names the install a keeper belongs to (w7724, review w7775 finding 1): a second comment right after the mark,
+ * opening `/*ff-runs:` and naming the long-runs folder. Stop-FFDaemon (server/machineDeployWin.ts) ends an unlisted keeper only when the
+ * folder it names is one of its own daemon folders' long-runs folders: a second FF Factory install on the same PC
+ * (docs/worker-install.md, w14) keeps its own records, so its keepers are never ended for want of a record in ours, and
+ * a keeper that names no folder (started before this) is only warned about. A folder with `*`, `"` or a line break in it
+ * (none is allowed in a Windows path) is not named.
+ */
+export const KEEPER_RUNS_TAG = 'ff-runs:';
+
+/** KEEPER_SCRIPT with its long-runs folder named right after the mark (KEEPER_RUNS_TAG). */
+export function keeperScript(runsDir: string | undefined): string {
+  if (!runsDir || /[*"\r\n]/.test(runsDir)) return KEEPER_SCRIPT;
+  const mark = `/*${KEEPER_MARK}*/`;
+  return `${mark}/*${KEEPER_RUNS_TAG}${runsDir}*/${KEEPER_SCRIPT.slice(mark.length)}`;
+}
+
 /** Variables a long run never carries: what ties a process to its worker for the sweep and the caps' kills. */
 export const DROPPED_ENV = ['FF_SESSION_ID', 'FF_FOR_PERSON', 'FF_TIMED_RUN', 'FF_UNITY_MCP'];
 export const RUN_ENV = 'FF_LONG_RUN';
@@ -126,6 +143,8 @@ export interface LongRunPlan {
   /** The keeper's own environment (the daemon's basics). */
   keeperEnv: Record<string, string>;
   limitS: number;
+  /** The long-runs folder its record goes in, named on the keeper's command line (keeperScript). */
+  runsDir?: string;
 }
 
 export interface Keeper {
@@ -252,7 +271,7 @@ export function planOf(d: LongRunsDeps, c: Caller, b: Record<string, unknown>, i
   const base = d.base ?? process.env;
   const keeperEnv: Record<string, string> = {};
   for (const k of BASICS) if (typeof base[k] === 'string') keeperEnv[k] = base[k] as string;
-  return { name: 'nightly', exe: d.bash() ?? 'bash.exe', argv: [script, ...args], cwd: sandbox, env, keeperEnv, limitS: MAX_RUN_S };
+  return { name: 'nightly', exe: d.bash() ?? 'bash.exe', argv: [script, ...args], cwd: sandbox, env, keeperEnv, limitS: MAX_RUN_S, runsDir: d.dir };
 }
 
 /** The call's own checks (name, a sandbox worker, a nightly session, its args), before any file is read. */
@@ -293,10 +312,17 @@ function blocker(d: LongRunsDeps, platform: NodeJS.Platform): { node?: string; h
   return { node, helper };
 }
 
-/** The keeper, started by the daemon detached (no process of a worker's host), its stdin kept for "go". */
-function startKeeperReal(node: string, plan: LongRunPlan): Promise<Keeper> {
+/** The keeper's node arguments: its script naming the plan's long-runs folder (what Stop-FFDaemon reads to know the keeper
+ * is this install's, w7724), then the run. Exported so a test holds the real start to the tag (review w7784). */
+export function keeperArgs(plan: LongRunPlan): string[] {
+  return ['-e', keeperScript(plan.runsDir), plan.exe, plan.cwd, JSON.stringify(plan.argv), String(plan.limitS)];
+}
+
+/** The keeper, started by the daemon detached (no process of a worker's host), its stdin kept for "go". `spawnFn` is for a
+ * test that holds what the daemon really starts (review w7784). */
+export function startKeeperReal(node: string, plan: LongRunPlan, spawnFn: typeof spawn = spawn): Promise<Keeper> {
   return new Promise((resolve, reject) => {
-    const c = spawn(node, ['-e', KEEPER_SCRIPT, plan.exe, plan.cwd, JSON.stringify(plan.argv), String(plan.limitS)], { cwd: plan.cwd, env: plan.keeperEnv, detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    const c = spawnFn(node, keeperArgs(plan), { cwd: plan.cwd, env: plan.keeperEnv, detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
     c.once('error', reject);
     c.stdin!.on('error', () => undefined);
     const exited: ((code: number | null) => void)[] = [];

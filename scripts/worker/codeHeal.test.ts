@@ -8,8 +8,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { codeState, healable, healBrokenCode, scriptCommand, type script } from './codeHeal.ts';
-import * as win from '../../server/machineDeployWin.ts';
+import { codeState, healable, healBrokenCode, type script } from './codeHeal.ts';
 
 const scratch = (name: string) => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), `w7121-${name}-`));
 
@@ -132,12 +131,34 @@ test("w7121 review: the heal on Linux's code-link layout (w6434): app.old behind
   }
 });
 
-test("w7737: Windows' put-back and restart scripts go on stdin, so their command line stays under 32,767 characters", () => {
-  for (const text of [win.rollbackScript('C:\\ffw\\daemon\\app', { task: 'FFWorker', only: true }), win.controlScript('restart', 'C:\\ffw\\daemon\\app', { task: 'FFWorker', only: true })]) {
-    const c = scriptCommand('win32', text);
-    assert.ok([c.cmd, ...c.args].join(' ').length < 32_767);
-    assert.ok(!c.args.join(' ').includes(Buffer.from(text, 'utf16le').toString('base64').slice(0, 200)));
-    assert.equal(c.input, `${text}${win.END_MARK}`);
+test('w7724: every Windows script the link job and the heal run fits on a command line: a long one goes by -File, not -EncodedCommand', async () => {
+  const win = await import('../../server/machineDeployWin.ts');
+  const { psArgs, MAX_ENCODED } = await import('./codeHeal.ts');
+  const app = 'C:\Users\runneradmin\AppData\Local\FinalFactoryWorker\daemon\app';
+  const scripts: [string, string][] = [
+    ['rollbackScript', win.rollbackScript(app)],
+    ['controlScript restart', win.controlScript('restart', app)],
+    ['controlScript stop', win.controlScript('stop', app)],
+    ['controlScript start', win.controlScript('start', app)],
+    ['uninstallScript', win.uninstallScript(app)],
+  ];
+  for (const [name, text] of scripts) {
+    const args = psArgs(text, () => 'C:\t\ff-script.ps1');
+    const line = ['powershell.exe', ...args].join(' ').length;
+    assert.ok(line < 32_767, `${name}: a ${line}-character command line, over Windows' 32,767 (spawn ENAMETOOLONG, the put-back on CI 2026-12-02)`);
   }
-  assert.deepEqual(scriptCommand('linux', 'echo hi'), { cmd: 'bash', args: ['-s'], input: 'echo hi' });
+  assert.equal(psArgs('x'.repeat(100), () => 'f').at(-2), '-EncodedCommand', 'a short script still goes as -EncodedCommand');
+  assert.deepEqual(psArgs('x'.repeat(Math.ceil((MAX_ENCODED * 3) / 8) + 10), () => 'f').slice(-2), ['-File', 'f'], 'a long one goes by -File');
+});
+
+test('w7724: a long script runs from a file, keeps its non-ASCII text and its exit code, and leaves no file behind', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, async () => {
+  const { script: run, MAX_ENCODED } = await import('./codeHeal.ts');
+  const pad = `# ${'é'.repeat(80)}\n`.repeat(Math.ceil(MAX_ENCODED / 160) + 10);
+  const before = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(`ff-script-${process.pid}-`)));
+  assert.equal((await run('a long script', 'win32', `${pad}$x = 'é'\n"ok $([int][char]$x)"`)).trim(), 'ok 233', 'é read as one character (the file carries its BOM)');
+  await assert.rejects(run('a long failing script', 'win32', `${pad}Write-Output 'half'; exit 7`), /a long failing script failed \(7\): half/);
+  await assert.rejects(run('a long throwing script', 'win32', `${pad}throw 'no good'`), /a long throwing script failed \(1\)/);
+  assert.equal((await run('a short script', 'win32', "'short'")).trim(), 'short');
+  const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(`ff-script-${process.pid}-`) && !before.has(f));
+  assert.deepEqual(after, [], 'each file is deleted once its script ends');
 });
