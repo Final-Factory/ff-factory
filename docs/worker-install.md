@@ -62,6 +62,8 @@ gates for CI runners, Linux only) and w5616's per-slot Claude Code home (ff-fact
   root.json             the install's id, layout version, machine, service name, and every thing outside the root it made
   daemon/               app/ (the daemon's code), src/ (the ff-factory checkout it was installed from), daemon.json (no
                         token), run-daemon.ps1, logs/, agents/ (standing agents), unity-mcp/, state files
+  logs/                 install-<time>-<random>.log: each install, update, reinstall and tools run's whole output, no
+                        credential in it, the newest 30 kept (w8016, "The installer's log" below)
   secrets/              machine-token: the machine's credential, owner-only (Windows ACL: the user and SYSTEM; macOS 0700)
   repo/                 the install's own bare clone of the game repo; every sandbox is a worktree of it
   sandboxes/<name>/     the sandboxes
@@ -709,6 +711,18 @@ bash scripts/worker/install.sh --update --root /Users/Shared/ffw --machine-confi
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw -MachineConfig warn
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw -MachineConfig warn
 ```
+
+**The installer's log and its window** (w8016). Every run of `install.ps1` and `install.sh` (an install, `-Update`,
+`-Reinstall`, `-Tools`) writes its whole output, the daemon code's lines included, to
+`<root>\logs\install-<yyyyMMdd-HHmmss>-<random>.log` (`<root>/logs/...` on a Mac or Linux PC), keeps the newest 30 there,
+and prints that path as its last line: "This run's full output (no secrets in it): <path>". A run refused before the root
+holds an install (no `root.json` yet) writes it to the temp folder as `ff-worker-install-*.log`, and moves it into
+`<root>\logs` if the install got that far. The credential is never written: the installer hands it to the daemon code on
+its stdin, and any `ffm_...` token a line carries is written `ffm_(hidden)`. Run the documented way at a person's
+PowerShell prompt (the `& ([scriptblock]::Create((irm ...)))` line above), the installer no longer closes the window when
+it ends: it returns to the prompt with its exit code in `$LASTEXITCODE`. Run with `-File`, `-Command`, `-EncodedCommand`,
+`-NonInteractive` or from a pipe (the portal's rollout, the ops worker, CI, join.ps1), it still exits with that code, so
+the caller sees it as before. Before w8016 the window closed at the end, and with it the only copy of the output.
 
 Every update typed by hand carries `--machine-config warn` / `-MachineConfig warn` (w7030): only an update over the
 daemon's link puts daemon.json back if it fails, so any other update only reports the machine config
