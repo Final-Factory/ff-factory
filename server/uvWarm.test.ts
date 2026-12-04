@@ -799,3 +799,39 @@ test('w8101: the enforced fills run one after the other, and one that fails does
   assert.equal(await second, 2);
   assert.deepEqual(seen, ['first starts', 'first ends', 'second']);
 });
+
+test('w8101 (w8271, m3): a sandbox\'s own uv clone is filled from the daemon\'s uv cache by the copy alone, after the warm', async () => {
+  const { fillUvClone } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvclone-'));
+  const put = (p: string, s: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+  const own = path.join(tmp, 'own');
+  put(path.join(own, 'archive-v0', 'a', 'mod.py'), 'daemon');
+  put(path.join(own, 'wheels-v8', 'pypi', 'mcpforunityserver', '10.0.0-py3-none-any.msgpack'), 'wheel');
+  const clone = path.join(tmp, 'cache', 'slots', 'agent1', 'uv');
+  fs.mkdirSync(path.join(clone, 'archive-v0'), { recursive: true });
+  const ran: string[][] = [];
+  const as = async (cmd: string, argv: string[]) => (ran.push(argv), { cmd, argv });
+  try {
+    assert.match(await fillUvClone(own, clone, "agent1's agents", { trustedAbove: tmp, as }), /^unity mcp: filled .*agent1.uv with its package for agent1's agents \(2 files, copied from the daemon's uv cache\)$/);
+    assert.equal(fs.readFileSync(path.join(clone, 'wheels-v8', 'pypi', 'mcpforunityserver', '10.0.0-py3-none-any.msgpack'), 'utf8'), 'wheel');
+    assert.equal(ran.length, 1, 'with the rights the caller gave');
+    assert.equal(ran[0][0], '-e', 'the copy script, running nothing of the cache');
+    assert.match(await fillUvClone(own, clone, "agent1's agents", { trustedAbove: tmp, as }), /^unity mcp: its package is in .*agent1.uv for agent1's agents$/);
+    // m5 (w8272): a clone with the wheel entry but not the index entry gets the index, and counts as filled.
+    const m5 = path.join(tmp, 'cache', 'slots', 'agent6', 'uv');
+    put(path.join(m5, 'wheels-v8', 'pypi', 'mcpforunityserver', '10.0.0-py3-none-any.msgpack'), 'wheel');
+    put(path.join(m5, 'archive-v0', 'a', 'mod.py'), 'daemon');
+    put(path.join(own, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv'), 'index');
+    assert.match(await fillUvClone(own, m5, "agent6's agents", { trustedAbove: tmp, as }), /^unity mcp: filled .*agent6.uv with its package for agent6's agents \(1 files, copied/);
+    assert.equal(fs.readFileSync(path.join(m5, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv'), 'utf8'), 'index');
+    assert.match(await fillUvClone(own, clone, "agent1's agents", { trustedAbove: tmp, as: async () => ({ refuse: 'no Low copy' }) }), /^unity mcp: could not fill .* for agent1's agents, so agent1's agents get no Unity MCP bridge offline: .*no Low copy \(w8101\)$/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101 (w8271, m3): after the enforced warm fills cache/uv, the daemon fills each sandbox\'s uv clone with the workers\' rights', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  assert.match(src, /forWhom === 'sandbox agents' && uvWarmGuardOf\(this\.cfg\.uvWarmGuard\) === 'enforce' && \/\^unity mcp: \(filled\|its package is in\) \/\.test/);
+  assert.match(src, /this\.slotCaches\?\.eachUvClone\(\(d, id\) => fillUvClone\(own, d, `\$\{id\}'s agents`, \{ trustedAbove: root, as: this\.uvRunAs\(d, true\) \}\), undefined, oneFillAtATime\)/);
+});

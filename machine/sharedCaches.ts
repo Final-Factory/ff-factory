@@ -674,7 +674,7 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   // fenced workers can write the daemon's folder, and other accounts are shut out of this one (lockUvWarmDir, r422
   // finding 2). Same-account Medium processes can, as they can the daemon's folder and the daemon itself.
   const warmDir = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
-  const own = path.join(warmDir, 'cache');
+  const own = uvWarmOwnCacheIn(warmDir);
   let moved: string | undefined;
   if (trust) {
     const locked = await lockUvWarmDir(warmDir, (c, a) => run(c, a, process.env), trust.account);
@@ -721,8 +721,39 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   } catch (e) {
     return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: copying from the daemon's uv cache ${own}: ${oneLine((e as Error).message)} (w8101)`;
   }
-  if (!copied.files && !copied.dirs && !copied.links) return `unity mcp: its package is in ${cacheDir}${tag}${copied.skipped ? ` (${copied.skipped} links of the daemon's uv cache left out)` : ''}${aside}`;
-  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${copied.links ? `, ${copied.links} of uv's own links` : ''}${copied.skipped ? `, ${copied.skipped} other links left out` : ''}${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)${aside}`;
+  return uvCopyLine(cacheDir, tag, copied, filled) + aside;
+}
+
+/** The fill line of a copy from the daemon's uv cache into `cacheDir` (the shared caches' and the slot clones'). */
+function uvCopyLine(cacheDir: string, tag: string, copied: { files: number; dirs: number; links: number; skipped: number }, downloaded = false): string {
+  if (!copied.files && !copied.dirs && !copied.links) return `unity mcp: its package is in ${cacheDir}${tag}${copied.skipped ? ` (${copied.skipped} links of the daemon's uv cache left out)` : ''}`;
+  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${copied.links ? `, ${copied.links} of uv's own links` : ''}${copied.skipped ? `, ${copied.skipped} other links left out` : ''}${downloaded ? ', downloaded' : ''}, copied from the daemon's uv cache)`;
+}
+
+/** The daemon's own uv cache in its warm folder `warmDir` (enforcedUvFill). */
+const uvWarmOwnCacheIn = (warmDir: string) => path.join(warmDir, 'cache');
+/** The daemon's own uv cache, which every uv run of the enforced warm uses (enforcedUvFill), under its app folder. */
+export const uvWarmOwnCache = (appDir: string) => uvWarmOwnCacheIn(path.join(appDir, 'uv-warm'));
+
+/**
+ * w8101 (w8271, m3 2026-12-04): a sandbox's own uv clone (`cache/slots/<sandbox>/uv`, slotCaches.ts), filled from the
+ * daemon's own uv cache `own` by the same file copy as the workers' `cache/uv` (copyUvCacheEntries, with the rights `as` of
+ * the workers who write the clone), running nothing from it. A clone is made from `cache/uv` only when its sandbox gets one
+ * and again at its daily refresh, which waits for the sandbox to be idle, so the clones made before the warm filled
+ * `cache/uv` lacked the package: m3's agent1 had no mcpforunityserver, and its agents' `uvx --offline` failed. Call it only
+ * after the enforced warm filled `own` (its line said filled or in): with nothing in `own` it would say "in" for nothing.
+ * Run it inside oneFillAtATime (the daemon wraps each clone's turn of eachUvClone in it, taken before the slot caches'
+ * lanes: review w8278 2), so none reads `own` while a fill writes it; it does not take that chain itself.
+ */
+export function fillUvClone(own: string, cloneDir: string, forWhom: string, o: { trustedAbove: string; as: UvRunAs }): Promise<string> {
+  const tag = ` for ${forWhom}`;
+  return (async () => {
+    try {
+      return uvCopyLine(cloneDir, tag, await copyUvCacheEntries(own, cloneDir, o));
+    } catch (e) {
+      return `unity mcp: could not fill ${cloneDir} with its package${tag}, so ${forWhom} get no Unity MCP bridge offline: copying from the daemon's uv cache ${own}: ${(e as Error).message.replace(/\s+/g, ' ').trim().slice(0, 300)} (w8101)`;
+    }
+  })();
 }
 
 /** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */
