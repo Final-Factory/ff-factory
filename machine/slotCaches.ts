@@ -833,6 +833,28 @@ export class SlotCaches {
     }
   }
 
+  /**
+   * w8101: `f` run in the clones' lane, after the tick or ensure in progress ends (up to `waitMs`; then it throws): no clone
+   * reads a seed, and no merge back (a refresh's, or a gone sandbox's in the pruning lane, also held) writes one, while it
+   * runs. The daemon makes the workers' `cache/uv` anew in it: on Windows a folder cannot be renamed while a file or
+   * folder under it is open (measured), and a clone holds each file it copies open.
+   */
+  async exclusive<T>(step: string, waitMs: number, f: () => Promise<T>): Promise<T> {
+    const until = this.now() + waitMs;
+    while (this.busy || this.pruning) {
+      if (this.now() > until) throw new Error(`the slot caches' ${this.busy ? `clones lane was still taken (${this.step || "an unnamed step"})` : "gone sandboxes' lane was still taken"} after ${Math.round(waitMs / 1000)} s`);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    this.take(step);
+    this.pruning = true;
+    try {
+      return await f();
+    } finally {
+      this.busy = false;
+      this.pruning = false;
+    }
+  }
+
   /** w8088: the sandboxes this tick's pass read from the pool; undefined when that read failed. */
   /** w8088: gone sandboxes whose prune failed, and when it may be tried again (RETRY_MS), so one stuck folder logs hourly. */
   private goneRetryAt = new Map<string, number>();

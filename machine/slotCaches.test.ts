@@ -1278,3 +1278,66 @@ test("w5616 (review w7454): only a tool with no merge rule may be a lateClone, a
   for (const x of SLOT_CACHE_TOOLS) if (x.lateClone) assert.equal(x.merge, undefined, `${x.dir}: a merged cache's missing clone must hold "on" off`);
   assert.deepEqual(SLOT_CACHE_TOOLS.filter((x) => x.lateClone).map((x) => x.dir).sort(), ["cargo", "dotnet"]);
 });
+
+test("w8101: exclusive runs after the clone in progress ends, and no clone runs while it does", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const order: string[] = [];
+  const copy: typeof copyTree = async (src, dst) => {
+    order.push(`copy ${path.basename(dst)} starts`);
+    await gate;
+    order.push(`copy ${path.basename(dst)} ends`);
+    return copyTree(src, dst);
+  };
+  const p = pool(t, [], { copy });
+  const first = p.caches.ensure("agent5");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(order.length > 0, "the clone started");
+  const excl = p.caches.exclusive("making cache/uv anew", 60_000, async () => {
+    order.push("exclusive");
+    const during = p.caches.ensure("agent6", 60_000);
+    await new Promise((r) => setTimeout(r, 400));
+    order.push("exclusive ends");
+    return { during };
+  });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(!order.includes("exclusive"), "it waits for the clone");
+  release();
+  await first;
+  const { during } = await excl;
+  assert.match((await during)!, /agent6: made/);
+  assert.deepEqual(order, [
+    "copy .ff-new-uv starts",
+    "copy .ff-new-uv ends",
+    "exclusive",
+    "exclusive ends",
+    "copy .ff-new-uv starts",
+    "copy .ff-new-uv ends",
+  ], "it waits for agent5's clone, and agent6's waits for it");
+});
+
+test("w8101: exclusive gives up after its wait while the clones' lane is still taken", async (t) => {
+  const copy: typeof copyTree = () => new Promise(() => undefined);
+  const p = pool(t, [], { copy });
+  void p.caches.ensure("agent5");
+  await new Promise((r) => setTimeout(r, 50));
+  p.clock.t += 1_000;
+  let ran = false;
+  const r = p.caches.exclusive("x", 500, async () => {
+    ran = true;
+  });
+  p.clock.t += 2_000;
+  await assert.rejects(r, /clones lane was still taken \(agent5: copying the uv seed\) after 1 s/);
+  assert.equal(ran, false);
+});
+
+test("w8101 (Windows): the shared watch's handle on a top folder blocks renaming the locked folder until it stops", { skip: process.platform !== "win32" }, (t) => {
+  const root = tmp(t);
+  const uv = path.join(root, "uv");
+  fs.mkdirSync(path.join(uv, "archive-v0"), { recursive: true });
+  const stop = watchShared([uv], () => undefined);
+  assert.throws(() => fs.renameSync(uv, `${uv}-old-1`), /EPERM/, "NTFS refuses the rename while a folder under it is open");
+  stop();
+  fs.renameSync(uv, `${uv}-old-1`);
+  assert.ok(fs.existsSync(path.join(`${uv}-old-1`, "archive-v0")));
+});

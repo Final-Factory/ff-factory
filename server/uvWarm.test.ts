@@ -608,7 +608,11 @@ test('w8101 (w8183 must-fix 3, w8192, w8203): on Windows cache/uv runs as the da
   const body = src.slice(src.indexOf('private uvFreshTree('), src.indexOf('private workerCopy('));
   // Once per process, kept in memory only (w8212 must-fix 1): no record on disk, and no dropUvMade left anywhere.
   assert.match(body, /if \(this\.uvFresh\?\.dir === dir\) return Promise\.resolve\(undefined\);/);
-  assert.match(body, /const r = await uvFreshCache\(dir, \{\s+\/\/ Review w8213:[^\n]*\s+make: \(d\) => makeLabelledDir\(d\),/);
+  assert.match(body, /return await uvFreshCache\(dir, \{\s+\/\/ Review w8213:[^\n]*\s+make: \(d\) => makeLabelledDir\(d\),/);
+  // w8101: made anew with the shared watch closed (its handles on cache/uv's top folders refuse the rename on Windows) and in
+  // the slot caches' lanes (a clone holds the files it copies), the watch started again whatever the answer.
+  assert.match(body, /stopped\?\.\(\);[^]*?finally \{\s+if \(stopped\) this\.startSharedWatch\(\);/);
+  assert.match(body, /this\.slotCaches\.exclusive\(`making \$\{dir\} anew`, UV_FRESH_WAIT_MS, fresh\)/);
   // Review w8213: the id is the one makeLabelledDir read from the handle that made the folder, never a later open's.
   assert.doesNotMatch(body, /holdDir|\bid: async/);
   assert.match(body, /remove: \(old\) => noFollowDelete\(old\),/);
