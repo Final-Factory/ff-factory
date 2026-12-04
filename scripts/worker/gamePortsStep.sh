@@ -17,8 +17,10 @@
 #   - Linux: the nftables table inet ffw_gameports, made and replaced in one `nft -f` transaction; nothing else in the
 #     ruleset is read or changed (no `flush ruleset`, no ufw, no iptables). A root systemd service loads it at boot and a
 #     timer every hour (an nftables.service restart flushes the whole ruleset, ours with it).
-# Each load is checked before it is applied (pfctl -n, nft -c) and read back after: a load that does not read back as
-# exactly our rules is taken out again (the anchor flushed, the table deleted) and the step fails.
+# Each load is checked before it is applied (pfctl -n, nft -c) and read back after. Any failure once the step has begun
+# (a refused check, a load that does not read back as exactly our rules, a LaunchDaemon or unit that does not start)
+# takes everything of ours out again (remove.sh: the anchor's rules and table flushed, or the table deleted; the loader
+# and its files gone) and the step fails: a machine ends with all of it or none of it.
 # A rerun replaces everything in place: one anchor or table, the same files, no duplicates.
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -99,12 +101,15 @@ load() {
 }
 r=$(load)
 # A boot's own pf load (com.apple.pfctl) may come after ours: load again a little later.
+# (Not when the install's step runs it: `load.sh now`.)
 up=$(( $(date +%s) - $(sysctl -n kern.boottime | sed 's/.*sec = \([0-9]*\).*/\1/') ))
-if [ "$up" -lt 600 ]; then sleep 90; r=$(load); fi
+if [ "${1:-}" != now ] && [ "$up" -lt 600 ]; then sleep 90; r=$(load); fi
 {
   echo "at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "load $r"
   pfctl -s info 2>/dev/null | sed -n 's/^Status: \([A-Za-z]*\).*/pf \1/p'
+  # Our anchor is evaluated only while pf's main ruleset holds Apple's `anchor "com.apple/*"` (a customised pf.conf may not).
+  if pfctl -sr 2>/dev/null | grep -q '^anchor "com.apple/\*"'; then echo "main-anchor yes"; else echo "main-anchor no"; fi
   echo "rules:"
   pfctl -a "$ANCHOR" -sr 2>/dev/null
   echo "tables:"
@@ -183,27 +188,49 @@ readback_ok() {
   fi
 }
 
-# Takes our rules out of pf or nft: our anchor flushed (and our pf reference released), or our table deleted.
-unload() {
-  if [ $OS = mac ]; then
-    pfctl -q -a "$ANCHOR" -F all >/dev/null 2>&1 || true
-    if [ -f "$DIR/token" ]; then
-      tok=$(tr -cd '0-9' <"$DIR/token")
-      [ -n "$tok" ] && pfctl -q -X "$tok" >/dev/null 2>&1 || true
-      rm -f "$DIR/token"
-    fi
-  else
-    if nft list table inet $TABLE >/dev/null 2>&1; then nft delete table inet $TABLE; fi
+# Takes everything of ours out: the loader stopped and gone, our anchor's rules and table flushed and our pf reference
+# released, or our table deleted, and the folder. Written to $DIR/remove.sh too, so an uninstall that could not ask for
+# the password can say one command that is root's own file (`sudo /bin/sh "$DIR/remove.sh"`).
+remover() {
+  cat <<'EOF'
+#!/bin/sh
+# FF Factory's game ports (w8274): takes them out, everything of ours and nothing else. Written by the worker installer's
+# sudo step (scripts/worker/gamePortsStep.sh); run it as root: sudo /bin/sh <this file>.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+case $(uname -s) in
+Darwin)
+  DIR='/Library/Application Support/FFFactoryGamePorts'
+  launchctl bootout system/com.finalfactory.gameports >/dev/null 2>&1 || true
+  rm -f /Library/LaunchDaemons/com.finalfactory.gameports.plist
+  # Our anchor's own rules and tables only (never `-F all`, which may reach pf's global state).
+  pfctl -q -a com.apple/ffw.gameports -F rules >/dev/null 2>&1 || true
+  pfctl -q -a com.apple/ffw.gameports -F Tables >/dev/null 2>&1 || true
+  if [ -f "$DIR/token" ]; then
+    tok=$(tr -cd '0-9' <"$DIR/token")
+    [ -n "$tok" ] && pfctl -q -X "$tok" >/dev/null 2>&1
   fi
+  ;;
+Linux)
+  DIR=/usr/local/libexec/ffw-gameports
+  systemctl disable --now ffw-gameports.timer >/dev/null 2>&1 || true
+  systemctl disable ffw-gameports.service >/dev/null 2>&1 || true
+  if nft list table inet ffw_gameports >/dev/null 2>&1; then nft delete table inet ffw_gameports; fi
+  rm -f /etc/systemd/system/ffw-gameports.service /etc/systemd/system/ffw-gameports.timer
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  ;;
+*) exit 2 ;;
+esac
+if [ -d "$DIR" ] && [ ! -L "$DIR" ]; then rm -rf "$DIR"; fi
+echo "ffw-game-ports: removed"
+EOF
 }
 
-stop_runner() {
-  if [ $OS = mac ]; then
-    launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
-  else
-    systemctl disable --now ffw-gameports.timer >/dev/null 2>&1 || true
-    systemctl disable ffw-gameports.service >/dev/null 2>&1 || true
-  fi
+# A failure once the step has begun: everything of ours out again, then the step fails.
+fail() {
+  /bin/sh -c "$(remover)" ffw-game-ports-remove >/dev/null 2>&1 || true
+  die "$* (everything of the game ports' taken out again; nothing of ours is left)"
 }
 
 action=${1:-}
@@ -224,17 +251,18 @@ add)
   if [ $OS = mac ]; then
     rules_mac | put rules.pf 0644
     loader_mac | put load.sh 0755
-    pfctl -q -n -a "$ANCHOR" -f "$DIR/rules.pf" >/dev/null 2>&1 || die "pf refused the rules (pfctl -n); nothing loaded"
+    pfctl -q -n -a "$ANCHOR" -f "$DIR/rules.pf" >/dev/null 2>&1 || fail "pf refused the rules (pfctl -n)"
   else
     rules_linux | put rules.nft 0644
     loader_linux | put load.sh 0755
-    nft -c -f "$DIR/rules.nft" >/dev/null 2>&1 || die "nft refused the rules (nft -c); nothing loaded"
+    nft -c -f "$DIR/rules.nft" >/dev/null 2>&1 || fail "nft refused the rules (nft -c)"
   fi
+  remover | put remove.sh 0755
   printf '%s\n' "$sha" | put version 0644
-  if ! /bin/sh "$DIR/load.sh" || ! readback_ok; then
-    stop_runner
-    unload
-    die "the rules did not read back as ours after loading; taken out again"
+  /bin/sh "$DIR/load.sh" now || fail "the loader did not load the rules"
+  readback_ok || fail "the rules did not read back as ours after loading"
+  if [ $OS = mac ] && ! pfctl -sr 2>/dev/null | grep -q '^anchor "com.apple/\*"'; then
+    fail "pf's main ruleset has no anchor \"com.apple/*\" (a changed /etc/pf.conf?): our anchor would never be evaluated"
   fi
   if [ $OS = mac ]; then
     cat <<EOF | put .plist 0644
@@ -249,11 +277,11 @@ add)
 </dict>
 </plist>
 EOF
-    plutil -lint "$DIR/.plist" >/dev/null || die "the LaunchDaemon's plist does not lint"
+    plutil -lint "$DIR/.plist" >/dev/null || fail "the LaunchDaemon's plist does not lint"
     launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
     mv -f "$DIR/.plist" "$PLIST.new"
     mv -f "$PLIST.new" "$PLIST"
-    launchctl bootstrap system "$PLIST" || die "launchctl bootstrap $PLIST failed (the rules are loaded; the boot and hourly load is not)"
+    launchctl bootstrap system "$PLIST" || fail "launchctl bootstrap $PLIST failed"
   else
     cat <<EOF >"$UNIT.new"
 [Unit]
@@ -282,25 +310,16 @@ EOF
     chmod 0644 "$UNIT.new" "$TIMER.new"
     mv -f "$UNIT.new" "$UNIT"
     mv -f "$TIMER.new" "$TIMER"
-    systemctl daemon-reload
-    systemctl enable ffw-gameports.service >/dev/null 2>&1 || die "systemctl enable ffw-gameports.service failed"
-    systemctl enable --now ffw-gameports.timer >/dev/null 2>&1 || die "systemctl enable ffw-gameports.timer failed"
+    systemctl daemon-reload || fail "systemctl daemon-reload failed"
+    systemctl enable ffw-gameports.service >/dev/null 2>&1 || fail "systemctl enable ffw-gameports.service failed"
+    systemctl enable --now ffw-gameports.timer >/dev/null 2>&1 || fail "systemctl enable ffw-gameports.timer failed"
   fi
   echo "ffw-game-ports: in: inbound UDP 7777-9999 from the tailnet and loopback only ($([ $OS = mac ] && echo "pf anchor $ANCHOR" || echo "nftables table inet $TABLE"))"
   ;;
 remove)
   [ $# -eq 1 ] || die "usage: remove"
-  stop_runner
-  unload
-  if [ $OS = mac ]; then rm -f "$PLIST"; else
-    rm -f "$UNIT" "$TIMER"
-    systemctl daemon-reload || true
-  fi
-  if [ -e "$DIR" ] || [ -L "$DIR" ]; then
-    safe_dir "$DIR" || die "$DIR is not a folder only root writes: left as it is"
-    rm -rf "$DIR"
-  fi
-  echo "ffw-game-ports: removed"
+  if [ -e "$DIR" ] || [ -L "$DIR" ]; then safe_dir "$DIR" || die "$DIR is not a folder only root writes: left as it is"; fi
+  /bin/sh -c "$(remover)" ffw-game-ports-remove
   ;;
 *)
   die "usage: add <sha256> | remove"

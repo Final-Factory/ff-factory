@@ -66,7 +66,7 @@ import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ownerWalk } from './ownerWalk.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
-import { GAME_PORTS_FIRST, GAME_PORTS_LAST, LINUX_GAME_PORTS_DIR, LINUX_GAME_PORTS_TABLE, MAC_GAME_PORTS_ANCHOR, MAC_GAME_PORTS_DIR, MAC_GAME_PORTS_LABEL, TAILNET, gamePortsOutsideName, gamePortsState, readGamePorts, runGamePortsStep } from './gamePorts.ts';
+import { GAME_PORTS_FIRST, GAME_PORTS_LAST, LINUX_GAME_PORTS_DIR, LINUX_GAME_PORTS_TABLE, MAC_GAME_PORTS_ANCHOR, MAC_GAME_PORTS_DIR, MAC_GAME_PORTS_LABEL, TAILNET, gamePortsOutsideName, gamePortsRemover, gamePortsState, readGamePorts, runGamePortsStep } from './gamePorts.ts';
 import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
@@ -5014,7 +5014,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   if (!isWin && m.outside.some((x) => x.kind === 'game-ports')) {
     const code = process.getuid?.() === 0 || sudoAtTerminal() ? await runGamePortsStep('remove') : -1;
     if (code === 0) say("Removed the game ports' rules.");
-    else say(`WARNING: the game ports' rules were not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}); remove them with: "${process.execPath}" "${path.join(l.src, 'scripts', 'worker', 'worker.ts')}" game-ports --remove --root "${l.root}"`);
+    else say(`WARNING: the game ports' rules were not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}); remove them at a terminal on this computer with: sudo /bin/sh "${gamePortsRemover()}" (root's own file, which outlives this root)`);
   }
   const macInst = readLogInstanceOf(m.service);
   if (isMac && macInst && m.outside.some((x) => x.kind === 'read-log-daemon')) {

@@ -19,6 +19,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Linux and macOS paths, read the same on any OS (a test run on Windows too).
+const pjoin = path.posix.join;
+
 export const GAME_PORTS_STEP_SRC = path.join(import.meta.dirname, 'gamePortsStep.sh');
 export const GAME_PORTS_FIRST = 7777;
 export const GAME_PORTS_LAST = 9999;
@@ -79,7 +82,7 @@ export function gamePortsState(platform: NodeJS.Platform = process.platform, sha
   const dir = gamePortsDir(platform);
   if (!dir) return 'missing';
   const runner = platform === 'darwin' ? [MAC_GAME_PORTS_PLIST] : [LINUX_GAME_PORTS_UNIT, LINUX_GAME_PORTS_TIMER];
-  const version = read(path.join(dir, 'version'))?.trim();
+  const version = read(pjoin(dir, 'version'))?.trim();
   if (version === undefined && !runner.some((f) => exists(f))) return 'missing';
   return version === sha && runner.every((f) => exists(f)) ? 'current' : 'stale';
 }
@@ -89,6 +92,8 @@ export interface GamePortsStatus {
   at?: string;
   load?: string;
   pf?: string;
+  /** macOS: whether pf's main ruleset held Apple's `anchor "com.apple/*"`, through which ours is evaluated (yes or no). */
+  mainAnchor?: string;
   rules: string;
 }
 
@@ -97,8 +102,9 @@ export function parseGamePortsStatus(text: string | undefined): GamePortsStatus 
   const at = /^at (\S+)$/m.exec(text)?.[1];
   const load = /^load (\S+)$/m.exec(text)?.[1];
   const pf = /^pf (\S+)$/m.exec(text)?.[1];
+  const mainAnchor = /^main-anchor (\S+)$/m.exec(text)?.[1];
   const i = text.indexOf('\nrules:\n');
-  return { ...(at ? { at } : {}), ...(load ? { load } : {}), ...(pf ? { pf } : {}), rules: i < 0 ? '' : text.slice(i + 8) };
+  return { ...(at ? { at } : {}), ...(load ? { load } : {}), ...(pf ? { pf } : {}), ...(mainAnchor ? { mainAnchor } : {}), rules: i < 0 ? '' : text.slice(i + 8) };
 }
 
 /** The flag's value when the rules are in and read back: the ok value. */
@@ -118,6 +124,7 @@ export function gamePortsFlag(platform: NodeJS.Platform, state: 'current' | 'sta
   const why: string[] = [];
   if (status.load !== 'ok') why.push(`load ${status.load ?? 'unread'}`);
   if (platform === 'darwin' && status.pf !== 'Enabled') why.push(`pf ${status.pf ?? 'unread'}`);
+  if (platform === 'darwin' && status.mainAnchor !== 'yes') why.push(status.mainAnchor === 'no' ? 'pf\'s main ruleset has no anchor "com.apple/*"' : 'main anchor unread');
   const has = platform === 'darwin' ? status.rules.split('\n').some((l) => l.trim() === MAC_DROP_RULE) : LINUX_DROP_RE.test(status.rules);
   if (!has) why.push('drop rule missing');
   const t = status.at ? Date.parse(status.at) : NaN;
@@ -137,7 +144,13 @@ export function readGamePorts(platform: NodeJS.Platform = process.platform, read
     return 'unread (no step script)';
   }
   const state = gamePortsState(platform, s, read, exists);
-  return gamePortsFlag(platform, state, state === 'missing' ? undefined : parseGamePortsStatus(read(path.join(dir, 'status'))), now);
+  return gamePortsFlag(platform, state, state === 'missing' ? undefined : parseGamePortsStatus(read(pjoin(dir, 'status'))), now);
+}
+
+/** Root's own remover, written by the step beside the rules: `sudo /bin/sh <this>` takes everything of ours out. */
+export function gamePortsRemover(platform: NodeJS.Platform = process.platform): string | undefined {
+  const dir = gamePortsDir(platform);
+  return dir ? pjoin(dir, 'remove.sh') : undefined;
 }
 
 /** What the uninstall removes, as root.json records it (`outside` kind `game-ports`). */

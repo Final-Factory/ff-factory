@@ -1492,7 +1492,8 @@ on every network**.
   `com.apple/ffw.gameports` is evaluated with no change to pf.conf (a macOS update rewrites that file, and a mistake in it
   breaks Apple's own anchors). Root's LaunchDaemon `com.finalfactory.gameports` loads
   `/Library/Application Support/FFFactoryGamePorts/rules.pf` into that anchor at boot, again 90 s later while the Mac is
-  just up (Apple's boot `pfctl -f /etc/pf.conf` reloads the main ruleset), and every hour. pf is enabled only when it is
+  just up (Apple's boot `pfctl -f /etc/pf.conf` reloads the main ruleset; the install's own load does not wait), and
+  every hour. pf is enabled only when it is
   off, with a reference (`pfctl -E`) the uninstall releases (`pfctl -X`). The Application Firewall (socketfilterfw) is a
   separate, per-app socket filter: the step neither reads nor changes it, and pf drops before it is asked.
 - **Linux: an nftables table of its own.** `inet ffw_gameports`, an input chain at priority 0 with policy accept:
@@ -1502,22 +1503,32 @@ on every network**.
   `ffw-gameports.service` loads it (after `nftables.service`) and `ffw-gameports.timer` again at boot and every hour.
 - **Who makes it.** Root, through the installer only (lothsahn: "Installer code only. Nobody edits a firewall by hand."):
   `gamePortsStep.sh`, run by sudo with its text on the command line as the baseline runner's is. It parses the rules
-  first (`pfctl -n`, `nft -c`) and loads nothing on a parse error; after loading it reads them back, and if they do not
-  read back as written it stops the loader and takes them out again.
+  first (`pfctl -n`, `nft -c`), loads them, reads them back and (macOS) checks pf's main ruleset still holds Apple's
+  `anchor "com.apple/*"`. Any failure once it has begun (a refused parse, a read-back that differs, a LaunchDaemon or
+  unit that will not start) takes everything of ours out again, so a machine has all of it or none of it (review w8279).
+  Taking out flushes only our anchor's rules and tables (`pfctl -a com.apple/ffw.gameports -F rules`, `-F Tables`; never
+  `-F all`) or deletes our table.
 - **When.** `install --game-ports`, `update --game-ports` or `worker.ts game-ports --root <root>` at a terminal (sudo asks
   for the password), or as root. Once a machine has them, every install or update with a terminal or as root keeps them
   current; one with no terminal (the daemon's link) says the command and changes nothing. A test install
   (`--no-cleanup`) and a second instance leave them to the main one. **Rollout:** per machine until lothsahn's go; then
   a PR of its own makes it the default.
 - **How it reads.** `list_machines` shows `install.gamePorts` (helperBaseline.ts, not drift): `ok (tailnet only)` from the
-  loader's world-readable `status`; `not loaded (...)` when the last load failed, pf is off, the drop rule is missing or
-  the last load is over three hours old; `none (...)` on a machine that has no rules yet.
+  loader's world-readable `status`; `not loaded (...)` when the last load failed, pf is off, pf's main ruleset lacks
+  `anchor "com.apple/*"` (a changed pf.conf: ours would never be evaluated), the drop rule is missing or the last load
+  is over three hours old; `none (...)` on a machine that has no rules yet.
 - **Tested.** `scripts/worker/gamePorts.test.ts`: the rules and the read-back match, the step names nothing outside its
   anchor or table and never ssh, pf parses the anchor on a Mac. CI's "Game ports as root" job runs the step for real on
   a hosted Ubuntu and macOS runner (sudo with no password, a machine thrown away after): load, read back, rerun with no
   duplicates, and on Linux a network namespace checks a LAN peer's UDP 7777 and 9999 are dropped while the tailnet's UDP
   7777, the LAN's UDP 7776 and TCP 7777 pass; then remove, leaving nothing.
-- **Remove.** `worker.ts game-ports --remove --root <root>` or the uninstall.
+- **Remove.** `worker.ts game-ports --remove --root <root>` or the uninstall. The step also writes root's own
+  `remove.sh` beside the rules; an uninstall with no terminal for sudo says `sudo /bin/sh <dir>/remove.sh`, which still
+  works once the root is gone.
+- **What it does not do.** It goes by source address, not by interface, as the Windows rules do: a packet on the LAN
+  that claims a tailnet source passes. Its reply goes to that tailnet address over Tailscale, not back to the sender, so
+  no UnityTransport connection can be made that way. The interface is not named because it differs: `utunN` (its number
+  changes) on macOS, `tailscale0` (renamable, or none in userspace mode) on Linux.
 
 ### The Dev Drive (w900)
 

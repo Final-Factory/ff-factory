@@ -24,6 +24,7 @@ import {
   gamePortsStep,
   gamePortsStepArgs,
   parseGamePortsStatus,
+  gamePortsRemover,
   readGamePorts,
   runGamePortsStep,
 } from './gamePorts.ts';
@@ -57,9 +58,13 @@ test('w8274: the step holds the rules gamePorts.ts reads back, and the tailnet b
 test('w8274 lockout rule: the step touches nothing outside its own anchor or table, drops only UDP 7777-9999, and never names ssh', () => {
   // Every pfctl call names our anchor, or only reads pf's state, enables it (-E) or releases our own reference (-X token).
   for (const l of CODE.split('\n').filter((x) => /\bpfctl\b/.test(x) && !/command -v pfctl/.test(x))) {
-    assert.ok(/-a "\$ANCHOR"/.test(l) || /pfctl -s info/.test(l) || /pfctl -E/.test(l) || /pfctl -q -X "\$tok"/.test(l), `pfctl outside the anchor: ${l.trim()}`);
+    const ok = /-a "\$ANCHOR"/.test(l) || /-a com\.apple\/ffw\.gameports /.test(l) || /pfctl -s info/.test(l) || /pfctl -E/.test(l) || /pfctl -q -X "\$tok"/.test(l) || /pfctl -sr 2>\/dev\/null \| grep -q '\^anchor "com\.apple\/\\\*"'/.test(l);
+    assert.ok(ok, `pfctl outside the anchor: ${l.trim()}`);
   }
-  assert.doesNotMatch(CODE, /pf\.conf/, 'never loads or edits /etc/pf.conf');
+  assert.doesNotMatch(CODE.replace(/a changed \/etc\/pf\.conf/g, ''), /pf\.conf/, 'never loads or edits /etc/pf.conf');
+  // pf's flushes name our anchor and only its rules and tables (never -F all, which may reach pf's global state).
+  assert.doesNotMatch(CODE, /-F all|-F state|-F Sources|-F info/);
+  assert.deepEqual(CODE.split('\n').filter((l) => /pfctl[^\n]* -F /.test(l)).map((l) => /-F (\w+)/.exec(l)![1]), ['rules', 'Tables']);
   // Every nft call names our table or our rules file (whose only delete is our table).
   for (const l of CODE.split('\n').filter((x) => /\bnft\b/.test(x) && !/command -v nft|nftables/.test(x))) {
     assert.ok(/inet \$TABLE|inet ffw_gameports|"\$DIR\/rules\.nft"|put rules\.nft/.test(l), `nft outside the table: ${l.trim()}`);
@@ -75,9 +80,13 @@ test('w8274 lockout rule: the step touches nothing outside its own anchor or tab
   assert.doesNotMatch(CODE, /\b22\b|sshd|ssh\b|systemsetup|Remote Login/);
   // It runs only as root, checks the rules before loading them, and takes them out when they do not read back.
   assert.match(CODE, /\[ "\$\(id -u\)" = 0 \] \|\| die/);
-  assert.match(CODE, /pfctl -q -n -a "\$ANCHOR" -f "\$DIR\/rules\.pf"[^\n]*\|\| die/);
-  assert.match(CODE, /nft -c -f "\$DIR\/rules\.nft"[^\n]*\|\| die/);
-  assert.match(CODE, /readback_ok; then\n\s*stop_runner\n\s*unload\n\s*die/);
+  assert.match(CODE, /pfctl -q -n -a "\$ANCHOR" -f "\$DIR\/rules\.pf"[^\n]*\|\| fail /);
+  assert.match(CODE, /nft -c -f "\$DIR\/rules\.nft"[^\n]*\|\| fail /);
+  assert.match(CODE, /readback_ok \|\| fail /);
+  // Once begun, every failure takes everything out (fail), never leaves rules or a loader behind (a bare die).
+  const begun = CODE.slice(CODE.indexOf('  printf \'%s\\n\' "$sha" | put version'));
+  assert.ok(begun.length > 100);
+  assert.doesNotMatch(begun.slice(0, begun.indexOf('\nremove)')), /\|\| die\b/);
 });
 
 test('w8274: the step passes shellcheck where it is installed (CI has it)', (t) => {
@@ -106,7 +115,7 @@ test("w8274: sudo's arguments carry the step's text and its SHA-256, nothing the
 test('w8274: the state and the flag read the loader status unelevated', () => {
   const sha = 'a'.repeat(64);
   const now = Date.parse('2026-12-04T12:00:00Z');
-  const macStatus = `at 2026-12-04T11:30:00Z\nload ok\npf Enabled\nrules:\n${MAC_DROP_RULE}\ntables:\nffw_tailnet\n`;
+  const macStatus = `at 2026-12-04T11:30:00Z\nload ok\npf Enabled\nmain-anchor yes\nrules:\n${MAC_DROP_RULE}\ntables:\nffw_tailnet\n`;
   const linStatus = 'at 2026-12-04T11:30:00Z\nload ok\nrules:\ntable inet ffw_gameports {\n\tchain input {\n\t\tudp dport 7777-9999 counter packets 3 bytes 99 drop\n\t}\n}\n';
   const files = (dir: string, status: string, version = sha): Record<string, string> => ({ [`${dir}/version`]: `${version}\n`, [`${dir}/status`]: status });
   const at = (platform: NodeJS.Platform, f: Record<string, string>, present: string[]) => readGamePorts(platform, (p) => f[p], (p) => present.includes(p) || p in f, now, sha);
@@ -121,6 +130,8 @@ test('w8274: the state and the flag read the loader status unelevated', () => {
   assert.equal(at('linux', files(LINUX_GAME_PORTS_DIR, linStatus.replace('load ok', 'load check-failed')), lin), 'not loaded (load check-failed)');
   assert.equal(at('linux', files(LINUX_GAME_PORTS_DIR, linStatus.replace('11:30', '06:00')), lin), 'not loaded (last loaded 2026-12-04T06:00:00Z)');
   assert.equal(at('darwin', files(MAC_GAME_PORTS_DIR, macStatus.replace(MAC_DROP_RULE, '')), mac), 'not loaded (drop rule missing)');
+  // A customised pf.conf without Apple's anchor: ours would never be evaluated.
+  assert.equal(at('darwin', files(MAC_GAME_PORTS_DIR, macStatus.replace('main-anchor yes', 'main-anchor no')), mac), 'not loaded (pf\'s main ruleset has no anchor "com.apple/*")');
   assert.equal(at('linux', { [`${LINUX_GAME_PORTS_DIR}/version`]: sha }, lin), 'unread (no status)');
   // Another version, or the timer gone: stale (the next install or update at a terminal replaces it).
   assert.equal(gamePortsState('linux', sha, (p) => files(LINUX_GAME_PORTS_DIR, linStatus, 'b'.repeat(64))[p], () => true), 'stale');
@@ -144,7 +155,8 @@ const sudo = (cmd: string[]) => spawnSync('/usr/bin/sudo', ['-n', ...cmd], { enc
 test('w8274: as root the step loads the rules, reads them back, reruns with no duplicates, and removes them', { skip: !ROOT_TEST && 'FF_GAMEPORTS_ROOT_TEST=1 on a CI runner only' }, async () => {
   const mac = process.platform === 'darwin';
   const count = () => (mac ? sudo(['/sbin/pfctl', '-a', MAC_GAME_PORTS_ANCHOR, '-sr']).stdout.split('\n').filter((l) => l.trim()).length : sudo(['nft', 'list', 'tables']).stdout.split('\n').filter((l) => l.trim() === 'table inet ffw_gameports').length);
-  const before = mac ? sudo(['/sbin/pfctl', '-sr']).stdout : sudo(['nft', 'list', 'ruleset']).stdout;
+  // nft -s: without counters, which other tables' live traffic moves (review w8279).
+  const before = mac ? sudo(['/sbin/pfctl', '-sr']).stdout : sudo(['nft', '-s', 'list', 'ruleset']).stdout;
   assert.equal(await runGamePortsStep('add', { sudoFlags: ['-n'] }), 0);
   assert.equal(readGamePorts(), GAME_PORTS_OK, 'read back unelevated');
   assert.equal(count(), 1);
@@ -167,8 +179,10 @@ test('w8274: as root the step loads the rules, reads them back, reruns with no d
     assert.deepEqual(r.stdout.trim().split('\n'), ['tcp lan7777', 'udp lan7776', 'udp tail7777'], r.stdout);
     // Every other table is as it was.
     const others = (s: string) => s.split(/\n(?=table )/).filter((t) => !t.startsWith('table inet ffw_gameports')).join('\n').trim();
-    assert.equal(others(sudo(['nft', 'list', 'ruleset']).stdout), others(before));
+    assert.equal(others(sudo(['nft', '-s', 'list', 'ruleset']).stdout), others(before));
   }
+  // The uninstall's own remover (said when it has no terminal) is root's file beside the rules.
+  assert.ok(fs.existsSync(gamePortsRemover()!), 'remove.sh is there');
   assert.equal(await runGamePortsStep('remove', { sudoFlags: ['-n'] }), 0);
   assert.equal(readGamePorts(), GAME_PORTS_NONE);
   assert.equal(count(), 0, 'nothing left');
