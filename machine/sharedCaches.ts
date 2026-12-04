@@ -965,9 +965,9 @@ export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string
     fs.renameSync(fresh, dir);
   } catch (e) {
     fs.rmdirSync(fresh);
-    return { refuse: `${dir}: ${(e as Error).message}`, moved };
+    return { refuse: `${dir}: ${(e as Error).message}`, ...(moved ? { moved } : {}) };
   }
-  return ours() ? { moved } : { refuse: `${dir} is not the folder just made`, moved };
+  return { ...(ours() ? {} : { refuse: `${dir} is not the folder just made` }), ...(moved ? { moved } : {}) };
 }
 
 /** `child` is `dir` or inside it, any case and either slash (a Python inside the cache is refused on every OS). */
