@@ -1561,18 +1561,27 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
 - **Upkeep: the caches stay bounded** (w8088, lothsahn: "keep usage reasonable on all OSes"). Before w8088 nothing removed
   a clone: on 2026-12-04 LothDesktop's `cache/slots` held 55 folders, 298 GB by file sizes in 5.9M files, 29 of them (135
   GB) for light agent folders long gone. The 10-minute tick now also does the following, on every OS (`SlotCaches.tick`):
-  - *Gone sandboxes* (`pruneGone`): a folder under `cache/slots` whose name the pool no longer lists (compared without
-    case), and in which nothing two levels down changed for 24 h (`GONE_MS`), has its new entries merged back into the
-    seeds, is renamed to `.ff-gone-<id>-<t>` and removed. Nothing goes when the pool's answer is empty or failed, a
-    folder is a link or junction, or `cache/slots` is one. At most 5 minutes a tick; a failed remove is tried again in an
-    hour. This also runs with `sharedLock` off, where it is all the tick does, so a machine that used warn or on is still
+  - *Gone sandboxes* (`pruneGone`): a folder under `cache/slots` goes when all of these hold:
+    - the pool no longer lists its name, in a list read just before (names compared without case);
+    - no sandbox of that id is on disk (its light folder, its pool record's path, or `<sandbox root>/<id>`; review w8126:
+      `light.list()` answers `[]` when it cannot read, and a damaged `sandboxes.json` lists nothing);
+    - nothing in it two levels down changed for 24 h (`GONE_MS`).
+
+    Right after those checks it is renamed to `.ff-gone-<id>-<t>`, so a sandbox of that id made later never gets it. Its
+    new entries are then merged back into the seeds from there, and it is removed. Nothing goes when the pool's answer is
+    empty or failed, when a folder is a link or junction, or when `cache/slots` is one. A tick spends at most 5 minutes on
+    this and stops as soon as a new light folder's clone waits for it. A failed remove is tried again in an hour. This also runs with `sharedLock` off, where it is all the tick does, so a machine that used warn or on is still
     cleaned up.
-  - *A listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0` (slot4's
-    held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed). Once a day per slot, counted from its clone
-    or its last prune, the daemon runs `uv --no-config cache prune` on it, one at a time and in the background. uv waits
-    while another uv process uses that cache, and removes only entries that no environment or wheel pointer names, so no
-    warm environment goes cold. Measured on agent18's clone: 98,766 files (3.1 GiB) of 4.0 GB went in 24 s. A failed
-    prune is tried again in an hour.
+  - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
+    (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
+    - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or
+      build), the daemon runs `uv --no-config cache prune` on it, one slot at a time and in the background.
+    - uv waits while another uv process uses that cache. It removes entries that no wheel pointer names, and its cached
+      environments (uvx, `uv run --with`, scripts).
+    - The next run rebuilds those environments from the kept wheels, with no download. A project's own `.venv` is not in
+      the cache and stays.
+    - Measured on agent18's clone: 98,766 files (3.1 GiB) of 4.0 GB went in 24 s.
+    - A failed prune is tried again in an hour.
   - *The seeds* (`boundSeeds`, daily): pip, npm, nuget and upm (`bound: "entries"`) stay under 5 GB each
     (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by the time they reached the seed, down to 80%
     of the cap. An entry younger than 30 days never goes, and a missing entry is only downloaded again. Playwright's browsers

@@ -5432,7 +5432,12 @@ export class Daemon {
                 await removeTree(dir);
               },
               ...(this.sharedLock === 'on' ? { lockIn: (dst: string) => this.lockShared(dst) } : {}),
-              // w8088: each listed slot's uv clone, daily (--no-config: no uv.toml a worker left there is read).
+              // w8088 (review w8126 1): a cache folder whose sandbox is still on disk is never judged gone, whatever the list said
+              stillThere: (id) => {
+                const sb = this.sandboxRoot();
+                return [this.light.pathOf(id), this.pool.pathOf(id), sb ? path.join(sb, id) : undefined].some((p) => !!p && fs.existsSync(p));
+              },
+              // w8088: each idle listed slot's uv clone, daily (--no-config: no uv.toml a worker left there is read).
               pruneUv: async (dir) => {
                 const uv = this.pinnedUvDecision()?.uv ?? findUv();
                 if (!uv) return { error: 'no uv found' };

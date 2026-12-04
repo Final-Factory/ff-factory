@@ -257,6 +257,13 @@ export interface SlotCachesDeps {
   pruneUv?: (dir: string) => Promise<{ bytes?: number; error?: string }>;
   /** w8088: the size a seed with a bound keeps under (default SEED_CAP_BYTES). */
   seedCapBytes?: number;
+  /**
+   * w8088 (review w8126 1): whether a sandbox of this id is still on disk (its light folder, its pool record's path or a
+   * folder of that name in the sandbox root). A gone folder whose sandbox answers true is kept whatever the list said, so a
+   * list that failed in part (light.list() answers [] when it cannot read, a damaged sandboxes.json) removes nothing. A
+   * throw counts as true. Missing: only the list decides (tests).
+   */
+  stillThere?: (id: string) => boolean;
 }
 
 export const REFRESH_MS = 24 * 3600_000;
@@ -572,15 +579,25 @@ export class SlotCaches {
         this.retryAt.clear();
         line = (await this.pass()) ?? line;
       }
-      // w8088: then the folders of sandboxes the pool no longer lists, from the list this tick read (none when it failed).
-      const known = this.known;
-      this.known = undefined;
-      const pruned = known ? await this.pruneGone(known) : undefined;
-      if (known) this.pruneUvClones(known);
-      const seeds = this.boundSeeds();
+      // w8088: then the folders of sandboxes the pool no longer lists, from a list read now (review w8126 2: the pass's
+      // clones may have taken minutes, and light ids come back), none when it failed; uv prunes only in idle slots.
+      const now = await this.readSandboxes();
+      const pruned = now ? await this.pruneGone(new Set(now.map((s) => s.id))) : undefined;
+      if (now) this.pruneUvClones(new Set(now.filter((s) => s.idle).map((s) => s.id)));
+      const seeds = await this.boundSeeds();
       return [line, pruned, seeds].filter(Boolean).join("; ") || undefined;
     } finally {
       this.busy = false;
+    }
+  }
+
+  /** The pool's sandboxes now, or undefined when the read failed or timed out. */
+  private async readSandboxes(): Promise<{ id: string; idle: boolean }[] | undefined> {
+    try {
+      const all = await within(Promise.resolve(this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes");
+      return all.filter((s) => okSandboxId(s.id));
+    } catch {
+      return undefined;
     }
   }
 
@@ -589,31 +606,41 @@ export class SlotCaches {
     if (!fs.existsSync(slotCachesRoot(this.d.root))) return undefined;
     this.busy = true;
     try {
-      const all = await within(Promise.resolve(this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes");
-      return await this.pruneGone(new Set(all.filter((s) => okSandboxId(s.id)).map((s) => s.id)));
-    } catch {
-      return undefined;
+      const all = await this.readSandboxes();
+      return all ? await this.pruneGone(new Set(all.map((s) => s.id))) : undefined;
     } finally {
       this.busy = false;
     }
   }
 
+  /** Whether the sandbox `id` is still on disk (stillThere); a throw counts as there. */
+  private stillThere(id: string): boolean {
+    try {
+      return this.d.stillThere?.(id) ?? false;
+    } catch {
+      return true;
+    }
+  }
+
+  private ensureWaiting = 0;
   private uvRunning?: Promise<void>;
   private uvPrunedAt = new Map<string, number>();
   /**
    * w8088: a listed slot's uv clone grows all day (each environment it builds unpacks wheels into archive-v0; measured
    * 2026-12-04 on LothDesktop: 8.5 GB in slot4's against 2.4 GB in the seed), and the refresh that replaces it waits for an
-   * idle sandbox. So each one gets `uv cache prune` once per UV_SLOT_PRUNE_MS, counted from its last prune or its clone:
-   * uv removes only entries no environment or wheel pointer of that cache names, and waits while a uv process uses it, so
-   * no warm environment goes cold. One at a time, in the background (a prune that waits for a busy cache holds no tick); a
-   * failed one is tried again after RETRY_MS. Never through a link: the clone must be a plain folder from the root down.
+   * idle sandbox. So each idle one (no agent, no editor, no build: `ids` are the idle ones) gets `uv cache prune` once per
+   * UV_SLOT_PRUNE_MS, counted from its last prune or its clone. uv removes entries no wheel pointer names and its cached
+   * environments (uvx, `uv run --with`, scripts: review w8126 3), which the next run builds again from the wheels kept, with
+   * no download; a project's own .venv is not in the cache and stays. uv waits while a uv process uses the cache. One at a
+   * time, in the background (a prune that waits for a busy cache holds no tick); a failed one is tried again after
+   * RETRY_MS. Never through a link: the clone must be a plain folder from the root down.
    */
-  pruneUvClones(known: Set<string>): Promise<void> | undefined {
+  pruneUvClones(ids: Set<string>): Promise<void> | undefined {
     const run = this.d.pruneUv;
     if (!run || this.uvRunning) return this.uvRunning;
     const root = this.d.root;
     const now = this.now();
-    for (const id of known) {
+    for (const id of ids) {
       const dir = path.join(slotCacheDir(root, id), "uv");
       const since = this.uvPrunedAt.get(id) ?? readMarker(slotCacheDir(root, id))?.made ?? 0;
       if (now - since < UV_SLOT_PRUNE_MS || !fs.existsSync(dir)) continue;
@@ -643,7 +670,7 @@ export class SlotCaches {
    * back at its next refresh. A "warn" seed over the cap is only said. A seed below a link is left alone. Runs inside the
    * tick (the daemon's own write to the seeds, as merge-back is).
    */
-  boundSeeds(): string | undefined {
+  async boundSeeds(): Promise<string | undefined> {
     const now = this.now();
     if (now - this.seedsCheckedAt < SEED_CHECK_MS) return undefined;
     this.seedsCheckedAt = now;
@@ -668,8 +695,11 @@ export class SlotCaches {
         if (total <= cap * SEED_PRUNE_TO || now - e.mtime < SEED_KEEP_MS) break;
         const p = path.join(seed, e.rel);
         try {
+          // review w8126: never a link, and a folder entry by removeTree (rd /s /q, rm -rf: never through a link inside)
           if (isLink(p)) continue;
-          fs.rmSync(p, { recursive: e.dir, force: true });
+          if (e.dir) await this.d.removeTree(p);
+          else fs.rmSync(p, { force: true });
+          if (fs.existsSync(p)) continue;
           total -= e.bytes;
           gone++;
         } catch {
@@ -695,9 +725,14 @@ export class SlotCaches {
   async ensure(sandbox: string, waitMs = 5 * 60_000): Promise<string | undefined> {
     if (this.d.setting === "off" || !okSandboxId(sandbox)) return undefined;
     const until = this.now() + waitMs;
-    while (this.busy) {
-      if (this.now() > until) throw new Error(`a tick still ran after ${Math.round(waitMs / 1000)} s; ${sandbox} is cloned at a later tick`);
-      await new Promise((r) => setTimeout(r, 250));
+    this.ensureWaiting++;
+    try {
+      while (this.busy) {
+        if (this.now() > until) throw new Error(`a tick still ran after ${Math.round(waitMs / 1000)} s; ${sandbox} is cloned at a later tick`);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } finally {
+      this.ensureWaiting--;
     }
     this.busy = true;
     try {
@@ -714,7 +749,6 @@ export class SlotCaches {
   }
 
   /** w8088: the sandboxes this tick's pass read from the pool; undefined when that read failed. */
-  private known?: Set<string>;
   /** w8088: gone sandboxes whose prune failed, and when it may be tried again (RETRY_MS), so one stuck folder logs hourly. */
   private goneRetryAt = new Map<string, number>();
 
@@ -722,14 +756,18 @@ export class SlotCaches {
    * w8088 (lothsahn: "Shouldn't that cache clean up?"): remove the cache folder of each sandbox the pool no longer lists.
    * Light agent folders come and go (agent1 ... agent51 on LothDesktop), and nothing removed their clones: each held a whole
    * copy of the seeds and its own cargo home. A folder goes only when:
-   * - the pool answered this tick with at least one sandbox (an empty or failed answer removes nothing);
+   * - the pool answered, read just before (review w8126 2), with at least one sandbox (an empty or failed answer removes
+   *   nothing);
    * - its name is no sandbox the pool lists (compared without case, so a doubt keeps it);
+   * - no sandbox of that id is on disk (stillThere, review w8126 1: a list that failed in part removes nothing);
    * - it is a plain folder (never a link or junction, and never through one: cache/slots itself must be plain too);
    * - nothing in it, two levels down, changed for GONE_MS.
-   * What it downloaded that the seed lacks goes back to the seed first (mergeBack, as a refresh does), so removing it never
-   * makes the next slot download again; then it is renamed to .ff-gone-<id>-<time> and removed (a link inside it is removed
-   * as a link: rd /s /q and rm -rf never follow one). A leftover .ff-gone- folder (a daemon stopped mid-remove) is removed at
-   * the next tick. At most PRUNE_BUDGET_MS a tick. A sandbox listed again later gets a new clone from the seed (pass, ensure).
+   * Right after those checks it is renamed to .ff-gone-<id>-<time>, so a sandbox of that id made later never gets it; what
+   * it downloaded that the seed lacks goes back to the seed from there (mergeBack, as a refresh does), so removing it never
+   * makes the next slot download again; then it is removed (a link inside it is removed as a link: rd /s /q and rm -rf
+   * never follow one). A leftover .ff-gone- folder (a daemon stopped mid-remove) is removed at the next tick. At most
+   * PRUNE_BUDGET_MS a tick, and the loop stops when a light folder's ensure waits for the tick. A sandbox listed again later
+   * gets a new clone from the seed (pass, ensure).
    */
   async pruneGone(known: Set<string>): Promise<string | undefined> {
     if (known.size === 0) return undefined;
@@ -746,7 +784,8 @@ export class SlotCaches {
     }
     const lower = new Set([...known].map((s) => s.toLowerCase()));
     const t0 = this.now();
-    const over = () => this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS);
+    // review w8126: a light folder's ensure waiting behind this tick stops it too (it gives up after LIGHT_CLONE_WAIT_MS)
+    const over = () => this.ensureWaiting > 0 || this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS);
     const removed: string[] = [];
     const failed: string[] = [];
     let entries: fs.Dirent[];
@@ -770,23 +809,26 @@ export class SlotCaches {
       if (over()) break;
       const dir = path.join(slots, id);
       if (isLink(dir) || !e.isDirectory()) continue;
+      if (this.stillThere(id)) continue;
       if (this.now() - lastTouched(dir) < (this.d.goneMs ?? GONE_MS)) {
         waiting++;
         continue;
       }
       try {
+        // review w8126 2: renamed away at once after the checks above, so a sandbox of this id made later gets a folder of
+        // its own (ensure, pass) and never this one; the merge-back reads the renamed folder.
+        const away = path.join(slots, `${GONE_PREFIX}${id}-${this.now()}`);
+        fs.renameSync(dir, away);
         let merged = 0;
         const seedRoot = sharedCacheDir(root);
         for (const t of this.seeds()) {
-          const own = path.join(dir, t.dir);
+          const own = path.join(away, t.dir);
           const seed = path.join(seedRoot, t.dir);
           if (!t.merge || isLink(own) || !fs.existsSync(own)) continue;
           fs.mkdirSync(seed, { recursive: true });
           if (plainDirAt(seed, seedRoot, t.dir))
-            merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(dir, ".ff-merge"), this.d.lockIn);
+            merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(away, ".ff-merge"), this.d.lockIn);
         }
-        const away = path.join(slots, `${GONE_PREFIX}${id}-${this.now()}`);
-        fs.renameSync(dir, away);
         await this.d.removeTree(away);
         if (fs.existsSync(away)) throw new Error(`${away} is still there after removing it`);
         this.goneRetryAt.delete(id);
@@ -808,7 +850,6 @@ export class SlotCaches {
       const all = (
         await within(Promise.resolve(this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes")
       ).filter((s) => okSandboxId(s.id));
-      this.known = new Set(all.map((s) => s.id));
       // First the sandboxes with no clone or a part of one, idle or not (a clone of a seed nobody else writes is safe while
       // a worker runs: its own folder is made beside, renamed in, and named in the environment only from its next run on).
       // Counted cache by cache (w6284); no clone at all goes first, and one that just failed waits RETRY_MS or retryNow.

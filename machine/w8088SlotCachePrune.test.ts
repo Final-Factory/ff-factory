@@ -44,7 +44,7 @@ function age(dir: string, ms: number) {
 function pool(
   t: TestContext,
   ids: string[] | (() => Promise<{ id: string; idle: boolean }[]>),
-  o: { removeTree?: (d: string) => Promise<void>; pruneBudgetMs?: number; now?: () => number } = {},
+  o: { removeTree?: (d: string) => Promise<void>; pruneBudgetMs?: number; now?: () => number; stillThere?: (id: string) => boolean } = {},
 ) {
   const root = tmp(t);
   put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
@@ -64,6 +64,7 @@ function pool(
     log: (l) => log.push(l),
     now: o.now,
     pruneBudgetMs: o.pruneBudgetMs,
+    stillThere: o.stillThere,
   });
   return { root, log, removed, caches };
 }
@@ -318,7 +319,7 @@ test("each listed slot's uv clone gets uv cache prune once a day, one at a time;
   assert.equal(p, undefined);
 });
 
-test("a seed over its cap loses its oldest entries older than 30 days down to 80%; Playwright is only said; once a day", (t) => {
+test("a seed over its cap loses its oldest entries older than 30 days down to 80%; Playwright is only said; once a day", async (t) => {
   const root = tmp(t);
   const now = Date.now();
   const log: string[] = [];
@@ -327,7 +328,7 @@ test("a seed over its cap loses its oldest entries older than 30 days down to 80
     setting: "warn",
     sandboxes: async () => [],
     copy: async () => undefined,
-    removeTree: async () => undefined,
+    removeTree: async (d) => fs.rmSync(d, { recursive: true, force: true }),
     log: (l) => log.push(l),
     now: () => now,
     seedCapBytes: 1000,
@@ -344,19 +345,70 @@ test("a seed over its cap loses its oldest entries older than 30 days down to 80
   const pw = path.join(root, "cache", "ms-playwright", "chromium-1");
   put(path.join(pw, "INSTALLATION_COMPLETE"), "");
   put(path.join(pw, "big"), "y".repeat(2000));
-  const line = c.boundSeeds()!;
+  // a NuGet package folder (a folder entry, by removeTree) over the cap and old goes whole
+  const nu = path.join(root, "cache", "nuget", "packages", "pkg", "1.0.0");
+  put(path.join(nu, ".nupkg.metadata"), "{}");
+  put(path.join(nu, "pkg.nupkg"), "n".repeat(1200));
+  const old = new Date(now - 90 * 86_400_000);
+  fs.utimesSync(nu, old, old);
+  const line = (await c.boundSeeds())!;
+  assert.equal(fs.existsSync(nu), false, "the old package folder went");
+  assert.ok(fs.existsSync(path.join(root, "cache", "nuget", "packages", "pkg")));
   assert.deepEqual(fs.readdirSync(npm).sort(), ["e4", "e5", "e6", "e7"], "the four oldest went: 800 of 1000 left");
   assert.match(line, /npm was 0\.00 GB, over its 0\.00 GB cap: removed its 4 oldest entries/);
   assert.match(line, /ms-playwright is 0\.00 GB, over its 0\.00 GB cap; its entries are not removed/);
   assert.ok(fs.existsSync(path.join(pw, "big")));
-  assert.equal(c.boundSeeds(), undefined, "once a day");
+  assert.equal(await c.boundSeeds(), undefined, "once a day");
   assert.equal(log.length, 1);
 });
 
-test("a seed whose entries are all young stays over its cap, and says so", (t) => {
+test("a seed whose entries are all young stays over its cap, and says so", async (t) => {
   const root = tmp(t);
   const c = new SlotCaches({ root, setting: "warn", sandboxes: async () => [], copy: async () => undefined, removeTree: async () => undefined, log: () => undefined, seedCapBytes: 100 });
   for (let i = 0; i < 3; i++) put(path.join(root, "cache", "upm", `pkg${i}`, "f"), "z".repeat(100));
-  assert.match(c.boundSeeds()!, /upm was .*removed its 0 oldest entries, now .* \(the rest is younger than 30 days\)/);
+  assert.match((await c.boundSeeds())!, /upm was .*removed its 0 oldest entries, now .* \(the rest is younger than 30 days\)/);
   assert.equal(fs.readdirSync(path.join(root, "cache", "upm")).length, 3);
+});
+
+test("review w8126 1: a folder whose sandbox is still on disk stays whatever the list said; a throw keeps it too", async (t) => {
+  const onDisk = new Set(["agent3"]);
+  let boom = false;
+  const p = pool(t, ["slot1"], {
+    stillThere: (id) => {
+      if (boom) throw new Error("cannot read");
+      return onDisk.has(id);
+    },
+  });
+  await settle(p);
+  const kept = clone(p.root, "agent3");
+  const gone = clone(p.root, "agent4");
+  age(kept, 30 * GONE_MS);
+  age(gone, 30 * GONE_MS);
+  await p.caches.tick();
+  assert.ok(fs.existsSync(kept), "agent3's light folder is on disk: a list that missed it (light.list() failed) removes nothing");
+  assert.equal(fs.existsSync(gone), false);
+  boom = true;
+  const other = clone(p.root, "agent5");
+  age(other, 30 * GONE_MS);
+  await p.caches.tick();
+  assert.ok(fs.existsSync(other), "a stillThere that throws keeps it");
+});
+
+test("review w8126: a light folder's ensure waiting behind the tick stops the removal loop", async (t) => {
+  let ensuring: Promise<unknown> | undefined;
+  const p = pool(t, ["slot1"], {
+    now: () => Date.now() + 30 * GONE_MS,
+    removeTree: async (d) => {
+      ensuring ??= p.caches.ensure("slot2", 60_000);
+      await new Promise((r) => setTimeout(r, 300));
+      fs.rmSync(d, { recursive: true, force: true });
+    },
+  });
+  await settle(p);
+  for (const id of ["agent1", "agent2", "agent3"]) clone(p.root, id);
+  await p.caches.tick();
+  const left = fs.readdirSync(slotCachesRoot(p.root)).filter((n) => n.startsWith("agent"));
+  assert.equal(left.length, 2, "one went, then the waiting ensure stopped the loop");
+  await ensuring;
+  assert.ok(fs.existsSync(path.join(slotCacheDir(p.root, "slot2"), MARKER)), "the ensure ran right after");
 });
