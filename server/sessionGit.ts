@@ -21,8 +21,10 @@ import { spawnSync } from 'node:child_process';
  * links need the Git on the same volume, which `<root>\tools\git` always is. The daemon makes it at Medium and it is
  * Medium-only (MEDIUM_TOOLS), so a Low worker cannot add, swap or remove its folders and junctions; the linked files are
  * the shared Git's own files, as writable as they are there. It is removed junction-safe once the session's temp folder is
- * gone (sweepSessionGits, Windows only: a link planted for the folder or its parent is skipped, never followed), and made
- * again when the shared Git under it changed (an update swaps `<root>\tools\git`). Nothing on C: is read or written.
+ * gone (sweepSessionGits, Windows only: a link planted for the folder or its parent is skipped, never followed). It is built in
+ * `<session>.part` and renamed into place once whole. One made from an older shared Git (an update swaps
+ * `<root>\tools\git`; its programs are then other files) is never rebuilt under its session: that session runs the shared
+ * Git, and a new session gets a new one. Nothing on C: is read or written.
  *
  * macOS and Linux: `/tmp` is the system's own folder, one per machine. macOS has no way to give one process another; Linux
  * would need a mount namespace around each worker, which the worker fences (Landlock) do not make. Each session's TMPDIR,
@@ -38,8 +40,10 @@ export type SessionGitMode = 'off' | 'warn' | 'on';
 export const SESSION_GIT_DIR = 'git-session';
 export const sessionGitParent = (root: string) => path.join(root, 'tools', SESSION_GIT_DIR);
 export const sessionGitDir = (root: string, session: string) => path.join(sessionGitParent(root), session);
-/** Written last: a folder without it, or whose `stamp` is not the shared Git's now, is made again. */
+/** Written last, before the folder is renamed into place. */
 const DONE = '.ff-session-git.json';
+/** A session Git is built in `<session>.part` and renamed to `<session>` once whole. */
+const PART = '.part';
 /** Folders whose files are linked, not junctioned: the programs a launcher or msys finds its install from. */
 const LINKED = new Set(['bin', 'cmd', path.join('usr', 'bin')].map((p) => p.toLowerCase()));
 /** Never carried over: Git's own /tmp folder (the usertemp mount covers /tmp). */
@@ -52,6 +56,7 @@ export interface SessionGitFs {
   junction: (target: string, at: string) => void;
   exists: (p: string) => boolean;
   write: (file: string, text: string) => void;
+  rename: (from: string, to: string) => void;
 }
 export const realSessionGitFs: SessionGitFs = {
   readdir: (d) => fs.readdirSync(d, { withFileTypes: true }),
@@ -60,6 +65,7 @@ export const realSessionGitFs: SessionGitFs = {
   junction: (t, at) => fs.symlinkSync(t, at, 'junction'),
   exists: (p) => fs.existsSync(p),
   write: (f, t) => fs.writeFileSync(f, t),
+  rename: (a, b) => fs.renameSync(a, b),
 };
 
 /** Mirror `src` at `dest` as above: links in LINKED folders, junctions for the rest. `rel` is the path below the Git. */
@@ -71,7 +77,8 @@ function mirror(src: string, dest: string, rel: string, f: SessionGitFs): void {
     const to = path.join(dest, e.name);
     const r = rel ? path.join(rel, e.name) : e.name;
     if (!rel && SKIPPED.has(e.name.toLowerCase())) continue;
-    if (f.exists(to)) continue;
+    // w8269 review: the shared Git is Low-writable, so a marker or a link planted in it is never carried over
+    if (e.name.toLowerCase() === DONE || e.isSymbolicLink() || !(e.isDirectory() || e.isFile())) continue;
     if (e.isDirectory()) {
       // a folder that holds a LINKED folder is mirrored too (usr, for usr\bin); every other one is a junction
       const holds = [...LINKED].some((l) => l.startsWith(`${r.toLowerCase()}${path.sep}`));
@@ -91,41 +98,46 @@ export const sessionGitBash = (dir: string) => path.join(dir, 'bin', 'bash.exe')
 export function makeSessionGit(root: string, gitDir: string, session: string, f: SessionGitFs = realSessionGitFs): { dir?: string; error?: string } {
   if (!/^[\w-]+$/.test(session)) return { error: `the session id ${JSON.stringify(session)} is not a folder name` };
   const dir = sessionGitDir(root, session);
+  const part = `${dir}${PART}`;
   try {
-    for (const p of [path.join(root, 'tools'), sessionGitParent(root), dir]) if (isLinkPath(p)) throw new Error(`${p} is a link or junction`);
-    const stamp = gitStamp(gitDir);
-    const done = path.join(dir, DONE);
-    if (f.exists(done) && doneStamp(done) !== stamp) {
-      // the shared Git was updated under it: its junctions name the new one and its links the old programs
-      const left = removeSessionGit(dir);
-      if (left.length) throw new Error(`it was made from an older Git and ${left.length} path(s) of it are in use (first ${left[0]})`);
+    for (const p of [path.join(root, 'tools'), sessionGitParent(root), dir, part]) if (isLinkPath(p)) throw new Error(`${p} is a link or junction`);
+    if (f.exists(path.join(dir, DONE))) {
+      // Made already. Made from an older shared Git (an update swapped <root>\tools\git: its junctions name the new Git and
+      // its links the old programs), it is never rebuilt under a session that may be running it: the session keeps the
+      // shared Git, and the folder goes when the session closes (w8269 review).
+      if (!sameFiles(dir, gitDir)) throw new Error(`it was made from an older ${gitDir}; it is left for the sweep`);
+      return { dir };
     }
-    if (!f.exists(done)) {
-      mirror(gitDir, dir, '', f);
-      for (const need of [sessionGitBash(dir), path.join(dir, 'usr', 'bin', 'msys-2.0.dll'), path.join(dir, 'cmd', 'git.exe')])
-        if (!f.exists(need)) throw new Error(`${need} is missing after making it`);
-      f.write(done, `${JSON.stringify({ source: gitDir, session, stamp })}\n`);
-    }
+    // w8269 review: built in <session>.part and renamed into place once whole, so a half-made folder is never taken as made
+    for (const half of [part, dir])
+      if (f.exists(half)) {
+        const left = removeSessionGit(half);
+        if (left.length) throw new Error(`a half-made ${half} is in use (first ${left[0]})`);
+      }
+    mirror(gitDir, part, '', f);
+    for (const need of [sessionGitBash(part), path.join(part, 'usr', 'bin', 'msys-2.0.dll'), path.join(part, 'cmd', 'git.exe')])
+      if (!f.exists(need)) throw new Error(`${need} is missing after making it`);
+    if (!sameFiles(part, gitDir)) throw new Error(`${part} does not hold the shared Git's own programs after making it`);
+    f.write(path.join(part, DONE), `${JSON.stringify({ source: gitDir, session })}\n`);
+    f.rename(part, dir);
     return { dir };
   } catch (e) {
     return { error: (e as Error).message };
   }
 }
 
-/** What the shared Git is now: its msys-2.0.dll's size and time, which an update of `<root>\tools\git` changes. */
-function gitStamp(gitDir: string): string {
+/** The programs msys and the launchers load: in a session Git each is a hard link of the shared Git's own file. */
+const KEY_FILES = [['usr', 'bin', 'msys-2.0.dll'], ['usr', 'bin', 'bash.exe'], ['bin', 'bash.exe'], ['cmd', 'git.exe']];
+/** Whether `dir`'s key programs are the shared Git's very files (the same file id: an update makes new files). */
+function sameFiles(dir: string, gitDir: string): boolean {
   try {
-    const st = fs.statSync(path.join(gitDir, 'usr', 'bin', 'msys-2.0.dll'));
-    return `${st.size}:${Math.round(st.mtimeMs)}`;
+    return KEY_FILES.every((k) => {
+      const a = fs.statSync(path.join(dir, ...k), { bigint: true });
+      const b = fs.statSync(path.join(gitDir, ...k), { bigint: true });
+      return a.ino === b.ino && a.dev === b.dev;
+    });
   } catch {
-    return '';
-  }
-}
-function doneStamp(file: string): string | undefined {
-  try {
-    return (JSON.parse(fs.readFileSync(file, 'utf8')) as { stamp?: string }).stamp;
-  } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -235,11 +247,13 @@ export function sweepSessionGits(root: string, closed: (session: string) => bool
   }
   for (const e of entries) {
     const n = e.name;
-    if (!/^[\w-]+$/.test(n) || !closed(n)) continue;
+    const id = n.endsWith(PART) ? n.slice(0, -PART.length) : n;
+    if (!/^[\w-]+$/.test(id) || !closed(id)) continue;
     const d = path.join(parent, n);
     let real = false;
     try {
-      real = !isLink(d, e, fs.lstatSync(d)) && fs.lstatSync(d).isDirectory() && !isLinkPath(path.join(d, DONE)) && fs.lstatSync(path.join(d, DONE)).isFile();
+      // a half-made <session>.part has no marker yet: a real folder is enough there
+      real = !isLink(d, e, fs.lstatSync(d)) && fs.lstatSync(d).isDirectory() && (n !== id || (!isLinkPath(path.join(d, DONE)) && fs.lstatSync(path.join(d, DONE)).isFile()));
     } catch {
       real = false;
     }

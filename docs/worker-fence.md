@@ -1180,7 +1180,7 @@ These count as writes:
 - the destination of cp, Copy-Item, rsync or robocopy (`cp -T` is not `-t`), and both ends of a move;
 - a delete, and `find ... -delete` on its roots;
 - an in-place edit: `sed -i`, `perl -pi`;
-- a git command that writes its repository (switch, commit, checkout, reset, ...) after `cd` into a temp folder, as `git -C` there is (w8269);
+- a git command that writes its repository (switch, commit, checkout, reset, ...) after `cd` into a temp folder, as `git -C` there is (w8269; on Windows it does not catch the shared Git Bash `/tmp` of the incident above, which only `sessionGitBash: "on"` fixes);
 - `mktemp` given a folder or template there;
 - an output flag: `-o` of curl and sort, `--output`, `-OutFile`, `-DestinationPath`, `-logFile`, `dd of=`, `unzip -d`,
   `tar -C` on extract, `tar -cf`, ffmpeg's output, `pip --target` or `-t`, `gh run download -D` or `--dir`, a zip or

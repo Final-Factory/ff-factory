@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { makeSessionGit, probeSessionTmp, removeSessionGit, sessionGitBash, sessionGitDir, sweepSessionGits } from './sessionGit.ts';
+import { makeSessionGit, probeSessionTmp, realSessionGitFs, removeSessionGit, sessionGitBash, sessionGitDir, sweepSessionGits } from './sessionGit.ts';
 
 const win = process.platform === 'win32';
 /** The Git this session's Bash comes from (testEnv keeps CLAUDE_CODE_GIT_BASH_PATH): <git>\bin\bash.exe. */
@@ -117,20 +117,67 @@ test('w8269 review: the sweep never follows a link planted for a session Git or 
   }
 });
 
-test('w8269 review: a session Git made from an older shared Git is made again', () => {
+test('w8269 review: a session Git made from an older shared Git is not rebuilt under its session; a new session gets the new Git', () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8269-'));
   try {
     const root = path.join(base, 'root');
     const git = fakeGit(base);
     const d = makeSessionGit(root, git, 'up1').dir!;
     assert.equal(fs.readFileSync(path.join(d, 'usr/bin/msys-2.0.dll'), 'utf8'), 'usr/bin/msys-2.0.dll');
-    // an update replaces the files (a new file, so the old hard link keeps the old program)
+    // an update replaces the files with new ones (same size: only the file id tells), so the old hard link keeps the old program
     const dll = path.join(git, 'usr/bin/msys-2.0.dll');
     fs.rmSync(dll);
-    fs.writeFileSync(dll, 'a newer msys');
-    fs.utimesSync(dll, new Date(), new Date(Date.now() + 60_000));
-    assert.equal(makeSessionGit(root, git, 'up1').dir, d);
-    assert.equal(fs.readFileSync(path.join(d, 'usr/bin/msys-2.0.dll'), 'utf8'), 'a newer msys');
+    fs.writeFileSync(dll, 'usr/bin/msys-2.0.dlL');
+    const again = makeSessionGit(root, git, 'up1');
+    assert.equal(again.dir, undefined);
+    assert.match(again.error ?? '', /older/);
+    assert.equal(fs.readFileSync(path.join(d, 'usr/bin/msys-2.0.dll'), 'utf8'), 'usr/bin/msys-2.0.dll', 'left as it was for its running session');
+    const fresh = makeSessionGit(root, git, 'up2').dir!;
+    assert.equal(fs.readFileSync(path.join(fresh, 'usr/bin/msys-2.0.dll'), 'utf8'), 'usr/bin/msys-2.0.dlL');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('w8269 review: a build that failed half way is never taken as made; the next one is whole', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8269-'));
+  try {
+    const root = path.join(base, 'root');
+    const git = fakeGit(base);
+    let links = 0;
+    const failing = { ...realSessionGitFs, link: (t: string, at: string) => {
+      if (++links === 4) throw new Error('planted failure');
+      fs.linkSync(t, at);
+    } };
+    assert.match(makeSessionGit(root, git, 'half1', failing).error ?? '', /planted failure/);
+    assert.ok(!fs.existsSync(sessionGitDir(root, 'half1')), 'nothing at the session path');
+    assert.ok(fs.existsSync(`${sessionGitDir(root, 'half1')}.part`), 'the half-made build stays in .part');
+    const d = makeSessionGit(root, git, 'half1').dir!;
+    for (const f of ['bin/bash.exe', 'bin/git.exe', 'cmd/git.exe', 'usr/bin/msys-2.0.dll', 'usr/bin/bash.exe', 'usr/bin/cygpath.exe', 'top.txt', 'usr/lib/x', 'etc/fstab'])
+      assert.ok(fs.existsSync(path.join(d, f)), `${f} after the retry`);
+    assert.ok(!fs.existsSync(`${d}.part`));
+    // the sweep removes a closed session's half-made .part too
+    assert.match(makeSessionGit(root, git, 'half2', { ...realSessionGitFs, link: () => { throw new Error('no'); } }).error ?? '', /no/);
+    sweepSessionGits(root, () => true, () => {});
+    assert.ok(!fs.existsSync(`${sessionGitDir(root, 'half2')}.part`));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('w8269 review: a marker or a link planted in the shared Git is not carried into a session Git', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8269-'));
+  try {
+    const root = path.join(base, 'root');
+    const git = fakeGit(base);
+    const victim = path.join(base, 'victim');
+    fs.mkdirSync(victim);
+    fs.writeFileSync(path.join(git, '.ff-session-git.json'), 'planted');
+    fs.symlinkSync(victim, path.join(git, 'dev'), 'junction');
+    const d = makeSessionGit(root, git, 'pl1').dir!;
+    assert.ok(d);
+    assert.equal(fs.readFileSync(path.join(git, '.ff-session-git.json'), 'utf8'), 'planted', 'the marker was written in the session folder, not through a link');
+    assert.ok(!fs.existsSync(path.join(d, 'dev')), 'a planted link is skipped');
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
