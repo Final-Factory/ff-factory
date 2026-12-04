@@ -161,6 +161,21 @@ export function compileCacheEnv(
 }
 
 /**
+ * The pairs a CI runner's file is written from (w8117): compileCacheEnv's, with FF_SCCACHE the daemon's own checked copy
+ * (`own`: daemonOwnSccache, `<appDir>/tools/sccache-0.20.1`), never `<root>/tools/sccache-0.20.1`. A fenced worker on macOS and
+ * Linux can write that folder, and a runner job runs the program it is given outside every fence, read-write on the shared
+ * cache the slots read. The runners run as the daemon's own user (docs/ffu-sandboxes.md), so they can read `<appDir>`. While
+ * the own copy is not placed: no pairs, so no file, and the runners build without the cache. The cleared pairs of `off` and
+ * an empty list pass as they are; the slots keep compileCacheEnv's, checked whole by pinnedSccacheReady.
+ */
+export function runnerPairs(pairs: [string, string][], own: () => string | undefined): [string, string][] {
+  if (!pairs.some(([k, v]) => k === 'FF_SCCACHE' && v)) return pairs;
+  const exe = own();
+  if (!exe) return [];
+  return pairs.map(([k, v]) => (k === 'FF_SCCACHE' ? [k, exe] : [k, v]));
+}
+
+/**
  * compileCacheEnv's pairs plus this runner's FF_SCCACHE_PORT (empty when the pairs are the cleared ones of `off`; left out when
  * no port could be given, so the runner's own stays); no pairs, no port. The port is the runner folder's entry of the machine's registry, allocated on first use.
  */

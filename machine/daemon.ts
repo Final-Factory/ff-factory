@@ -144,7 +144,7 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet } from './benchQuiet.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, slotPortsText, withRunnerPort } from './compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, runnerPairs, slotPortsText, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, realBreakerDeps } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -1745,12 +1745,14 @@ export class Daemon {
       return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
     };
     if (real && cfg.root) {
+      // w8117: a runner is given the daemon's own checked sccache, never <root>/tools' (which a fenced worker can write)
+      const runnerSccache = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: the CI runners get no compile cache until an update places the daemon's own sccache at ${exe} (worker.ts tools); a runner is never given the one under the worker root's tools (w8117)`);
       this.runnerCache = new RunnerCacheFiles({
         platform: process.platform,
         root: cfg.root,
         serves: (root) => isFfuRunner(readRegistration(root)),
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
-        env: (root) => withRunnerPort(compileEnv(), root, compilePorts, process.platform),
+        env: (root) => withRunnerPort(runnerPairs(compileEnv(), runnerSccache), root, compilePorts, process.platform),
         log,
       });
     }

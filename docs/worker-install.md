@@ -1153,7 +1153,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    Medium on Windows: `sccache-0.20.1` is in `MEDIUM_TOOLS`; on Mac and Linux only `SHARED_LOCK_TOOLS` keeps a worker from replacing
    it, while `sharedLock` is in effect `on`, w8107), but on Mac and Linux too (musl builds on Linux). A failure prints
    `WARNING: sccache:` and nothing waits on it: the machine builds without the compile cache. Once the stamp checks the daemon writes
-   `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
+   `<work folder>/.ff-compile-cache.env` for each CI runner (`FF_SCCACHE`, the daemon's own copy `<appDir>/tools/sccache-0.20.1` once it is placed, never `<root>/tools`' (w8117), `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`,
    `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
    default `_work`; only for ffu runners inside the worker root, whose work folder is inside it too), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
    touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
