@@ -42,8 +42,10 @@ const shortTmp = (prefix: string) => {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix)); // a fenced worker writes no /tmp: its own temp folder
   }
 };
-const SOCK = process.platform === 'win32' ? 'C:/w/sccache-sock' : fs.realpathSync(shortTmp('w7864s-'));
-if (process.platform !== 'win32') process.on('exit', () => fs.rmSync(SOCK, { recursive: true, force: true }));
+// w8216: on Windows too a folder of the test's own (the macOS takes below make the holder's folder in it), in the forward-slash
+// spelling compileCachePorts.ts gives it; a made-up C:/w/... path was made on a machine that let it, and warned where it could not.
+const SOCK = fs.realpathSync(shortTmp('w7864s-')).replace(/\\/g, '/');
+process.on('exit', () => fs.rmSync(SOCK, { recursive: true, force: true }));
 
 function lines(o: Partial<CompileCacheLinesInput> = {}) {
   // a remote level lives in a conf file in the slot's temp folder, so a take with a url has one (a real take always does)
@@ -190,7 +192,9 @@ test('take: SCCACHE_ALLOW_INCREMENTAL=1 on the local level, the remote one and i
 /** Whether the conf file the server is started with (env.SCCACHE_CONF) has the remote level. */
 const confRemote = (env: Record<string, string>) => /^\[cache\.multilevel\]/m.test(fs.readFileSync(env.SCCACHE_CONF!, 'utf8'));
 
-const CONF_LINE = (tmp: string | undefined) => `export SCCACHE_CONF='${tmp}/${SLOT_CONF_FILE}'`;
+/** The conf path is spelt with forward slashes on every OS (sccache 0.20.1 on Windows reads it so: w8216 measured it on BEAST). */
+const CONF_PATH = (tmp: string | undefined) => `${tmp?.replace(/\\/g, '/')}/${SLOT_CONF_FILE}`;
+const CONF_LINE = (tmp: string | undefined) => `export SCCACHE_CONF='${CONF_PATH(tmp)}'`;
 
 test('take: a server that answers puts the WebDAV level in the slot\'s conf file (READ_ONLY too, writes failing quietly, the endpoint and key prefix of ci-actions\' rust-cache.sh) and exports SCCACHE_CONF, not the WebDAV variables', () => {
   const { out, probed, started, tmp } = lines({ env: { ...ENV, url: 'http://192.168.1.5:8791' } });
@@ -217,7 +221,7 @@ test('take: a server that answers puts the WebDAV level in the slot\'s conf file
   assert.ok(fs.readdirSync(tmp!).every((n) => !n.endsWith('.tmp')), 'written through a temp file and renamed: none is left');
   const slash = lines({ env: { ...ENV, url: 'http://h:1/' } });
   assert.match(fs.readFileSync(path.join(slash.tmp!, SLOT_CONF_FILE), 'utf8'), /^endpoint = "http:\/\/h:1\/cache"$/m, 'no trailing slash: sccache adds its own');
-  assert.equal(started[0]!.env.SCCACHE_CONF, `${tmp}/${SLOT_CONF_FILE}`, 'the server starts from the same file');
+  assert.equal(started[0]!.env.SCCACHE_CONF, CONF_PATH(tmp), 'the server starts from the same file');
   assert.equal(started[0]!.env.SCCACHE_SKIP_CACHE_CHECK, 'true', 'and without its own check of the level, which runs again after every miss with no timeout');
   assert.equal(started[0]!.env.SCCACHE_CACHE_READ_TIMEOUT_SECS, '2');
   for (const o of [lines(), lines({ env: { ...ENV, url: 'http://h:1' } })]) {
@@ -260,7 +264,7 @@ test('take: a server that does not answer leaves the local level alone and says 
   assert.ok(out.includes(CONF_LINE(tmp)));
   assert.ok(!out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'the file says local only, so a server that a build\'s client starts later has no remote level either');
-  assert.equal(started[0]!.env.SCCACHE_CONF, `${tmp}/${SLOT_CONF_FILE}`);
+  assert.equal(started[0]!.env.SCCACHE_CONF, CONF_PATH(tmp));
   assert.equal(said.length, 1);
   assert.match(said[0]!, /compile cache server http:\/\/10\.0\.0\.9:8791 did not answer: this build uses the local compile cache only/);
 });
@@ -1174,7 +1178,10 @@ test('port registry: several processes allocating at once (real lock): every key
   const all = (await Promise.all(runs)).flat();
   const byKey = new Map<string, Set<number>>();
   for (const [k, p] of all) byKey.set(k, (byKey.get(k) ?? new Set()).add(p));
-  assert.ok([...byKey.values()].every((s) => s.size === 1 && !s.has(undefined as unknown as number)), 'one port per key in every process');
+  // a key given no port comes back null (JSON has no undefined): w8216 found the old `!s.has(undefined)` let two such keys pass
+  // here and fail below as "one port twice", which they were not
+  const missed = [...byKey].filter(([, s]) => s.size !== 1 || ![...s].every((p) => Number.isInteger(p)));
+  assert.deepEqual(missed.map(([k, s]) => [k, [...s]]), [], 'one port per key in every process, never none');
   const ports = [...byKey.values()].map((s) => [...s][0]!);
   assert.equal(new Set(ports).size, ports.length, 'no two keys one port');
   assert.equal(ports.length, 3 + 16);

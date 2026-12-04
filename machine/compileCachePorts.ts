@@ -63,6 +63,15 @@ const LOCK_WAIT_MS = 3000;
  */
 export const DAEMON_LOCK_WAIT_MS = 500;
 const LOCK_STALE_MS = 15_000;
+
+/**
+ * w8216: on Windows a file another process has open cannot be renamed over (the registry's lock-free first read holds `ports.json`
+ * open for a moment), and a lock name being deleted cannot be made again until the last handle closes: both answer EPERM, EACCES
+ * or EBUSY for a few milliseconds. Measured on BEAST: 8 processes allocating at once lost a key's port in about 1 run in 2 that way
+ * (never two keys one port: the failed rename wrote nothing). They are waited out like a held lock; elsewhere they are real errors.
+ */
+const transientOnWindows = (e: unknown, platform: NodeJS.Platform = process.platform) =>
+  platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '');
 /** A lock dated this far ahead of now is not a live process's (the allowance covers a coarse file time). */
 const LOCK_FUTURE_MS = 5_000;
 
@@ -225,8 +234,9 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         fs.closeSync(fs.openSync(lock, 'wx'));
         break;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
-        takeOverStale();
+        const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
+        if (!held && !transientOnWindows(e)) return undefined;
+        if (held) takeOverStale();
         if (now() >= until) return undefined;
         sleep(15);
       }
@@ -257,7 +267,9 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         const first = readPorts(file);
         const had = first.ports.get(key);
         if (had !== undefined) return remember(key, had);
-        if (first.unreadable) return known.get(key);
+        // unreadable for a moment (a sharing violation while a holder renames the file in, w8216): the last known port, else the
+        // locked path reads it again, where nobody renames it, and still writes nothing over a file it cannot read
+        if (first.unreadable && known.has(key)) return known.get(key);
         const made = locked(() => {
           const cur = readPorts(file);
           const again = cur.ports.get(key);
@@ -290,7 +302,17 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
             } finally {
               fs.closeSync(fd);
             }
-            fs.renameSync(tmp, file);
+            // a reader's open handle on Windows refuses the rename for a moment (w8216): tried again until the lock's wait is spent
+            const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
+            for (;;) {
+              try {
+                fs.renameSync(tmp, file);
+                break;
+              } catch (e) {
+                if (!transientOnWindows(e) || now() >= until) throw e;
+                sleep(5);
+              }
+            }
           } catch (e) {
             fs.rmSync(tmp, { force: true });
             throw e;
