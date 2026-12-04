@@ -63,7 +63,11 @@ const keyOf = (d: TestEventData) => `${d.file ?? ''}:${d.line ?? ''}:${d.column 
 
 export function track(running: Map<string, InflightTest>, type: string, d: TestEventData, now: number): boolean {
   if (type === 'test:dequeue') running.set(keyOf(d), { file: d.file, name: d.name, nesting: d.nesting, since: now });
-  else if (type === 'test:pass' || type === 'test:fail') running.delete(keyOf(d));
+  // test:complete, not only pass and fail (w8173): node 24 sends a file's own entry no test:pass, so every file stayed
+  // listed as running from its start to the end of the run (388 of 391 at the end of a run that passed, measured), and
+  // the watchdog named hundreds of "running" files after the last one had ended. test:complete comes when a test ends,
+  // in the order they end; pass and fail come in file order, behind every file before it.
+  else if (type === 'test:pass' || type === 'test:fail' || type === 'test:complete') running.delete(keyOf(d));
   else return false;
   return true;
 }

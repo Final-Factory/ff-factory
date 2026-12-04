@@ -10,8 +10,9 @@
  * sccache-<version>. uv, gh, python and rust are placed in `tools` on Windows only; on Mac and Linux they are paths that do not
  * exist, which neither fence minds (Seatbelt matches paths, and Landlock only skips the names it is given); the sccache is
  * placed on every OS. Also locked (w7864): `cache/sccache`, the compile cache's disk level, which only the CI runners (and
- * `worker.ts tools`) write: a sandbox worker's slot reads it (READ_ONLY sccache) and no worker can poison what the next main
- * build takes as a hit; and `cache/sccache-ports`, the daemons' port registry (a fenced worker could otherwise write a port into
+ * `worker.ts tools`) write: a sandbox worker's slot reads it (READ_ONLY sccache) and, while `sharedLock` is in effect `on`, no fenced
+ * worker writes what the next main build takes as a hit (same-user code that is not fenced, a pull request job's included,
+ * still can: docs/ffu-sandboxes.md, w8107); and `cache/sccache-ports`, the daemons' port registry (a fenced worker could otherwise write a port into
  * it or take its lock: a file directly in `cache` is writable under Seatbelt, which denies the locked paths and no literal for `cache`). It is a locked folder of its own and no seed (nothing is cloned from it). Workers still write
  * cache/slots, cache/uv-tools, cache/uv-bin, cache/xdg and the other tools children; cache/cargo is a seed (w5616), each slot's
  * CARGO_HOME its own clone.

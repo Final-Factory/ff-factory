@@ -3,7 +3,9 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { pinnedOps } from '../server/fsLink.ts';
-import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, stopSccacheServerAsync } from './compileCache.ts';
+import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE } from './compileCache.ts';
+import { fencedPlayer, type PlayerFence } from './playerFence.ts';
+import { daemonSccacheLayout, daemonSccacheReady } from '../server/agentSccache.ts';
 
 /**
  * The compile cache's breaker (w7864; ci-actions' rust-cache.sh has one for the runners). A slot's sccache server with the remote
@@ -19,6 +21,14 @@ import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CO
  * stays down (a server that came up with the remote level again is seen at the next look and taken from again). The remote level
  * comes back only at the next `take` after the cache server answers again (compileCacheLines finds the marker and writes the
  * remote conf). One log line per trip.
+ *
+ * The program it runs (w8105) is only the daemon's private copy, `<appDir>/tools/sccache-0.20.1` (server/agentSccache.ts
+ * daemonSccacheReady: unpacked from the SHA-256-checked archive in the daemon's own folder, which no fenced worker writes),
+ * never `<root>/tools/sccache-0.20.1`, which a fenced worker may replace and restamp on macOS and Linux. It runs it with two
+ * argument lists only (`--show-stats --stats-format=json`, `--stop-server`), inside the player fence (machine/playerFence.ts:
+ * Seatbelt, Landlock) with no folder opened to writes, where that fence runs (Windows: as it is), and with an environment of
+ * PATH, the home and temp variables and SCCACHE_SERVER_PORT only (sccacheRunEnv). Until an update places that copy, or where
+ * the fence cannot run, the breaker is off, with one log line.
  *
  * Everything on this path that waits is asynchronous (execFile/spawn with timeouts): the daemon's event loop is never held. The
  * slot's files are written with a few synchronous calls on a folder checked to be its own (pinnedOps: w8106).
@@ -179,16 +189,83 @@ export function listening(port: number, ms = 300): Promise<boolean> {
 
 const trim = (p: string) => p.replace(/(?<=.)[\\/]+$/, '');
 
+/** The only variables the daemon's sccache runs get from the daemon's environment (w8105); SCCACHE_SERVER_PORT is added. */
+export const SCCACHE_RUN_ENV_NAMES: Readonly<Record<'posix' | 'win32', readonly string[]>> = {
+  posix: ['PATH', 'HOME', 'TMPDIR'],
+  // SystemRoot: a Windows program without it cannot start Winsock, and the client talks to its server over TCP
+  win32: ['PATH', 'SystemRoot', 'USERPROFILE', 'TEMP', 'TMP'],
+};
+
+/** The environment of one sccache run of the daemon's: the names above from `from` (process.env), and the port. */
+export function sccacheRunEnv(port: number, platform: NodeJS.Platform = process.platform, from: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const n of SCCACHE_RUN_ENV_NAMES[platform === 'win32' ? 'win32' : 'posix']) {
+    const v = from[n];
+    if (v !== undefined) env[n] = v;
+  }
+  env.SCCACHE_SERVER_PORT = String(port);
+  return env;
+}
+
+/**
+ * One run of the daemon's sccache with `args` for the server on `port`: inside `fence` with nothing writable (fencedPlayer
+ * with no folders), the minimal environment, killed at `ms`. Its stdout, or undefined when it failed, timed out, or the fence
+ * refused it. Never throws.
+ */
+export function runDaemonSccache(fence: PlayerFence, exe: string, args: string[], port: number, o: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; ms?: number } = {}): Promise<string | undefined> {
+  const l = fencedPlayer(fence, { cmd: exe, args }, []);
+  if ('refused' in l) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    try {
+      execFile(l.cmd, l.args, { env: sccacheRunEnv(port, o.platform, o.env), timeout: o.ms ?? 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+/**
+ * The daemon's own sccache, as the breaker asks for it: the program at `<appDir>/tools/sccache-0.20.1` while
+ * daemonSccacheReady says so, else undefined with one log line for each stretch it is not (an install whose next update has
+ * not placed it yet, or a new pin). No appDir: never.
+ */
+export function daemonOwnSccache(
+  appDir: string | undefined,
+  log: (line: string) => void,
+  ready: (dir: string) => boolean = (dir) => daemonSccacheReady(dir),
+  line: (exe: string) => string = (exe) => `compile cache breaker: off until an update places the daemon's own sccache at ${exe} (worker.ts tools); it never runs the one under the worker root's tools (w8105)`,
+): () => string | undefined {
+  let said = false;
+  return () => {
+    if (appDir && ready(appDir)) {
+      said = false;
+      return daemonSccacheLayout(appDir).exe;
+    }
+    if (!said) {
+      said = true;
+      log(line(appDir ? daemonSccacheLayout(appDir).exe : '<appDir>/tools'));
+    }
+    return undefined;
+  };
+}
+
 /**
  * The deps of the real thing: the slots of a root (`slot1`.. with the ports `ports` has), what runs on a port from the
  * program's own `--show-stats --stats-format=json` (ReadOnly, and the slot's checkout among its base dirs: a foreign server
  * on the port is left alone; sccache 0.20.1 prints empty stats and starts nothing when no server is there), and the drop of the
  * remote level from a conf file and a `--stop-server`. The only arguments the daemon gives the program are those two stats and stop ones: it never starts a server (test: w7864CompileCache).
+ * `sccache` is the daemon's own copy (daemonOwnSccache), never `<root>/tools`'s; each run is runDaemonSccache's, inside `fence`
+ * (an `unavailable` one turns the breaker off, said once).
  */
 export function realBreakerDeps(i: {
   /** The worker root: each slot's temp folder must be a real folder under it (pinnedOps). */
   root: string;
+  /** The daemon's private sccache (daemonOwnSccache), undefined while it is not placed or the cache is off here: nothing is watched. */
   sccache: () => string | undefined;
+  /** The player fence the program runs in (playerFenceFor, probed once by the caller); `none` on Windows. */
+  fence: () => PlayerFence;
+  /** Where PATH, home and temp are read from (process.env). */
+  env?: NodeJS.ProcessEnv;
   dir: () => string | undefined;
   url: () => string | undefined;
   slots: () => BreakerSlot[];
@@ -203,15 +280,26 @@ export function realBreakerDeps(i: {
     i.log(line);
   };
   const same = (a: string, b: string) => (platform === 'win32' ? a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase() : a === b);
+  let fenceSaid = false;
+  const run = (exe: string, args: string[], port: number, ms?: number) => runDaemonSccache(i.fence(), exe, args, port, { platform, ...(i.env ? { env: i.env } : {}), ...(ms ? { ms } : {}) });
   return {
-    url: () => (i.sccache() && i.dir() ? i.url() : undefined),
+    url: () => {
+      if (!i.dir() || !i.sccache()) return undefined;
+      const f = i.fence();
+      if (f.kind === 'unavailable') {
+        if (!fenceSaid) {
+          fenceSaid = true;
+          i.log(`compile cache breaker: off: the player fence cannot run here (${f.why}), and the daemon runs no sccache outside it (w8105)`);
+        }
+        return undefined;
+      }
+      return i.url();
+    },
     slots: i.slots,
     inspect: async (s) => {
       const exe = i.sccache();
       if (!exe || !(await listening(s.port))) return undefined;
-      const out = await new Promise<string | undefined>((resolve) => {
-        execFile(exe, ['--show-stats', '--stats-format=json'], { env: { ...process.env, SCCACHE_SERVER_PORT: String(s.port) }, timeout: 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
-      });
+      const out = await run(exe, ['--show-stats', '--stats-format=json'], s.port);
       if (!out) return undefined;
       try {
         const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; cache_location?: unknown; basedirs?: unknown };
@@ -237,7 +325,7 @@ export function realBreakerDeps(i: {
           sayOnce(s.id, `compile cache: the breaker leaves ${s.id} alone: ${(e as Error).message} (w8106)`);
           return false;
         }
-        await stopSccacheServerAsync(exe, s.port);
+        await run(exe, ['--stop-server'], s.port, 3000);
         // the stop answers before the server's socket is gone
         for (let n = 0; n < 10 && (await listening(s.port)); n++) await new Promise((r) => setTimeout(r, 100));
         if (await listening(s.port)) return false;

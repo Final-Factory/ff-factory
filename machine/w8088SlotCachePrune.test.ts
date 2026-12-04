@@ -394,23 +394,70 @@ test("review w8126 1: a folder whose sandbox is still on disk stays whatever the
   assert.ok(fs.existsSync(other), "a stillThere that throws keeps it");
 });
 
-test("review w8126: a light folder's ensure waiting behind the tick stops the removal loop", async (t) => {
-  let ensuring: Promise<unknown> | undefined;
+test("w8088: a light folder's ensure does not wait for the gone sandboxes' removal, nor the removal for it", async (t) => {
+  let ensured: string | undefined;
+  let during = false;
   const p = pool(t, ["slot1"], {
     now: () => Date.now() + 30 * GONE_MS,
     removeTree: async (d) => {
-      ensuring ??= p.caches.ensure("slot2", 60_000);
-      await new Promise((r) => setTimeout(r, 300));
+      if (path.basename(d).startsWith(GONE_PREFIX) && ensured === undefined) {
+        ensured = (await p.caches.ensure("slot2", 60_000)) ?? "";
+        during = fs.existsSync(d);
+      }
       fs.rmSync(d, { recursive: true, force: true });
     },
   });
   await settle(p);
   for (const id of ["agent1", "agent2", "agent3"]) clone(p.root, id);
   await p.caches.tick();
-  const left = fs.readdirSync(slotCachesRoot(p.root)).filter((n) => n.startsWith("agent"));
-  assert.equal(left.length, 2, "one went, then the waiting ensure stopped the loop");
-  await ensuring;
-  assert.ok(fs.existsSync(path.join(slotCacheDir(p.root, "slot2"), MARKER)), "the ensure ran right after");
+  assert.ok(during, "the ensure ran to its end while a gone folder was still being removed");
+  assert.ok(fs.existsSync(path.join(slotCacheDir(p.root, "slot2"), MARKER)), "the light folder got its clones");
+  const left = fs.readdirSync(slotCachesRoot(p.root)).filter((n) => n.startsWith("agent") || n.startsWith(GONE_PREFIX));
+  assert.deepEqual(left, [], "all three gone folders went in that one tick");
+});
+
+test("w8088: a clone or refresh that never ends holds back neither the gone sandboxes' removal nor a line saying where it is", async (t) => {
+  const root = tmp(t);
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
+  let clock = Date.now();
+  const log: string[] = [];
+  let copies = 0;
+  const caches = new SlotCaches({
+    root,
+    setting: "warn",
+    sandboxes: async () => [{ id: "slot1", idle: false }],
+    // LothDesktop, 2026-12-04: the tick after the restart held for 70 minutes and more, writing nothing and logging nothing
+    // only a clone's copy hangs (a gone folder's merge-back copies too, and goes on)
+    copy: async (src, dst) => {
+      if (!path.basename(dst).startsWith(".ff-new-")) return fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
+      copies++;
+      return new Promise<void>(() => undefined);
+    },
+    removeTree: async (d) => fs.rmSync(d, { recursive: true, force: true }),
+    log: (l) => log.push(l),
+    now: () => clock,
+  });
+  const gone = clone(root, "agent7");
+  age(gone, 2 * GONE_MS);
+  // The first tick's clones' lane never ends; its gone lane does all the same (not awaited: the tick as a whole hangs).
+  void caches.tick();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(copies, 1, "the first tick is stuck in its copy");
+  assert.equal(fs.existsSync(gone), false, "the gone folder went beside the stuck copy");
+  // A later tick: it answers, removes another gone folder, and the stuck lane says where it is once STUCK_MS has passed.
+  const later = clone(root, "agent8");
+  age(later, 2 * GONE_MS);
+  clock += 20 * 60_000;
+  const quiet = await caches.tick();
+  assert.equal(fs.existsSync(later), false, "a later tick removes gone folders while the first still hangs");
+  assert.doesNotMatch(quiet ?? "", /clones' lane has run/, "nothing said before STUCK_MS");
+  clock += 45 * 60_000;
+  const line = await caches.tick();
+  assert.match(line!, /the clones' lane has run 65 min \(since .*\), at slot1: copying the uv seed; no clone is made or refreshed until it ends, gone sandboxes' folders still go \(w8088\)/);
+  clock += 10 * 60_000;
+  assert.equal(await caches.tick(), undefined, "said hourly, not at every tick");
+  assert.equal(copies, 1, "no second clone starts beside the stuck one");
+  assert.equal(log.filter((l) => l.includes("clones' lane has run")).length, 1);
 });
 
 /** w8144: a SlotCaches over `root` whose uv prunes wait for `release`; `idle` says which listed sandboxes are idle. */

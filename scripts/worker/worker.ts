@@ -3937,7 +3937,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
   // w7864: the pinned sccache (server/agentSccache.ts, every OS) and its local cache folder, for the ffu builds' shared compile cache; a WARNING when it cannot be placed, and builds run without the cache.
-  const scc = await ensureAgentSccache(l.root, { exec, say, platform: process.platform });
+  const scc = await ensureAgentSccache(l.root, { exec, say, platform: process.platform, daemonDir: l.daemon });
   if (owner) {
     // The folder only (never /T: its files are the CI runners', up to the cache's cap).
     const own = [...(scc?.status === 'installed' ? [scc.dir] : [])];

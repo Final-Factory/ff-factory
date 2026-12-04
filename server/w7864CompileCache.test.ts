@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import type { PlayerFence } from '../machine/playerFence.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, stopSccacheServerAsync, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -272,9 +273,12 @@ test('take on Windows: the base dirs are joined with ; and every path is written
  * stops it (exit 2 with none). The server answers with its mode (FAKE_CACHE_MODE, default ReadOnly), version (FAKE_VERSION),
  * cache_location (SCCACHE_DIR, or FAKE_LOCATION as the program spells it; with a SCCACHE_CONF file that has a [cache.multilevel] table it is "Multi-level (2 levels)", as the
  * real one says, which names no folder), `basedirs` (SCCACHE_BASEDIRS, each with a trailing slash, as measured) and the TMPDIR it started with, as `tmpdir`.
- * FAKE_MODE `hang`: `--start-server` never returns. FAKE_ARGV_LOG: every run appends its arguments to that file (what the daemon ran).
+ * FAKE_MODE `hang`: `--start-server` never returns. FAKE_ARGV_LOG (or `argvLog`, which outlives the daemon's minimal environment, w8105): every run appends its arguments to that file (what the daemon ran).
  */
-function fakeSccache(dir: string): string {
+/** The fence the stand-in breaker tests run sccache in: none (server/w8105DaemonSccache.test.ts runs it in a fence). */
+const noFence = (): PlayerFence => ({ kind: 'none' });
+
+function fakeSccache(dir: string, o: { argvLog?: string } = {}): string {
   const exe = path.join(dir, 'sccache');
   fs.writeFileSync(
     exe,
@@ -283,7 +287,8 @@ const net = require('node:net');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const port = Number(process.env.SCCACHE_SERVER_PORT);
-if (process.env.FAKE_ARGV_LOG) fs.appendFileSync(process.env.FAKE_ARGV_LOG, process.argv.slice(2).join(' ') + '\\n');
+const argvLog = process.env.FAKE_ARGV_LOG || ${JSON.stringify(o.argvLog ?? '')};
+if (argvLog) fs.appendFileSync(argvLog, process.argv.slice(2).join(' ') + '\\n');
 const ask = (word, then) => {
   const c = net.connect(port, '127.0.0.1', () => c.write(word + '\\n'));
   let got = '';
@@ -1319,7 +1324,7 @@ const chainEnv = (dir: string) => {
 test('realBreakerDeps (stand-in program): a server is the slot\'s with the remote level when it is ReadOnly, holds the slot\'s checkout among its base dirs and says Multi-level; nothing listening, another\'s and a ReadWrite one are not found, and no server is started', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-breaker-', t);
   const exe = fakeSccache(dir);
-  const d = realBreakerDeps({ root: dir, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const d = realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const slot = (port: number, id = 'slot1') => ({ id, port, checkout: `/w/${id}/ffu`, tmp: path.join(dir, `tmp-${id}`) });
   const sccacheChain = chainEnv(dir);
   const remote = await fakeServer(t, exe, { SCCACHE_DIR: dir, ...sccacheChain });
@@ -1332,24 +1337,22 @@ test('realBreakerDeps (stand-in program): a server is the slot\'s with the remot
   const free = await reservePort();
   assert.equal(await d.inspect(slot(free)), undefined);
   assert.equal(await listening(free), false, 'asking started nothing');
-  assert.equal(await realBreakerDeps({ root: dir, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).inspect(slot(remote)), undefined, 'no sccache placed');
+  assert.equal(await realBreakerDeps({ root: dir, fence: noFence, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).inspect(slot(remote)), undefined, 'no sccache placed');
   assert.equal(d.url(), 'http://c:1');
-  assert.equal(realBreakerDeps({ root: dir, sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
+  assert.equal(realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
 });
 
 test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf file local-only, stops the server and leaves the marker, and starts nothing: the daemon never runs --start-server (it is not inside the fence a build is)', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-breaker-', t);
-  const exe = fakeSccache(dir);
   const log = path.join(dir, 'argv.log');
+  const exe = fakeSccache(dir, { argvLog: log });
   const tmp = path.join(dir, 'slot1', 'sccache-tmp');
   fs.mkdirSync(tmp, { recursive: true });
-  const d = realBreakerDeps({ root: dir, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const d = realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const env = { ...chainEnv(tmp), SCCACHE_DIR: dir };
   const port = await fakeServer(t, exe, env);
   const slot = { id: 'slot1', port, checkout: '/w/slot1/ffu', tmp };
-  const prev = process.env.FAKE_ARGV_LOG;
-  process.env.FAKE_ARGV_LOG = log;
-  t.after(() => (prev === undefined ? delete process.env.FAKE_ARGV_LOG : (process.env.FAKE_ARGV_LOG = prev)));
+  fs.writeFileSync(log, '');
   assert.deepEqual(await d.inspect(slot), { remote: true });
   assert.equal(await d.dropRemote(slot), true);
   assert.equal(await listening(port), false, 'the server is stopped, and nothing took its place');
@@ -1368,9 +1371,9 @@ test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf f
   assert.equal(slotServerOk(exe, slotEnv(dir, port, { SCCACHE_CONF: env.SCCACHE_CONF, SCCACHE_BASEDIRS: env.SCCACHE_BASEDIRS })), true);
   // no program placed: nothing is done; a program that cannot be run with nothing listening: the file is local-only and the marker left
   const dead = { id: 'slot2', port: await reservePort(), checkout: '/w/slot2/ffu', tmp: path.join(dir, 'slot2', 'sccache-tmp') };
-  assert.equal(await realBreakerDeps({ root: dir, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).dropRemote(dead), false);
+  assert.equal(await realBreakerDeps({ root: dir, fence: noFence, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).dropRemote(dead), false);
   assert.ok(!fs.existsSync(dead.tmp));
-  const broken = realBreakerDeps({ root: dir, sccache: () => path.join(dir, 'no-such-sccache'), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const broken = realBreakerDeps({ root: dir, fence: noFence, sccache: () => path.join(dir, 'no-such-sccache'), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   assert.equal(await broken.dropRemote(dead), true);
   assert.ok(fs.existsSync(path.join(dead.tmp, REMOTE_TRIPPED_FILE)));
   // a server that does not go: false, the marker not left (the next look tries again)
@@ -1549,7 +1552,7 @@ test('RunnerCacheFiles: the file is deleted when the cache is off or the sccache
   assert.ok(!fs.existsSync(w.file('r1')), 'a file that said the cache is there would send a job to a program that is not');
 });
 
-test('RunnerCacheFiles: the work folder is the runner\'s own (.runner), a folder that is no runner gets nothing, a runner that is gone keeps its file, and a failure is said once and never throws or stops the others', async (t) => {
+test('RunnerCacheFiles: the work folder is the runner\'s own (.runner), a folder that is no runner gets nothing, a runner still listed keeps its file, and a failure is said once and never throws or stops the others', async (t) => {
   const w = runnerFiles(t, { runners: ['r1', 'r2', 'r3'], workFolder: (n) => (n === 'r2' ? 'jobs' : n === 'r3' ? undefined : '_work') });
   fs.rmSync(path.join(w.base, 'r3', '.runner')); // r3: not a configured runner
   fs.writeFileSync(path.join(w.base, 'r1', '_work'), 'a file where the folder goes'); // r1: the folder cannot be made
@@ -1634,6 +1637,174 @@ test('RunnerCacheFiles (w7864 review 11): only a runner that serves ffu is given
   assert.ok(fs.existsSync(path.join(ffu, '_work', RUNNER_CACHE_FILE)));
   assert.ok(!fs.existsSync(path.join(other, '_work')));
   assert.equal(w.logs.filter((l) => l.includes(other) && /does not serve ffu/.test(l)).length, 1);
+});
+
+test('RunnerCacheFiles (w8107): a runner that leaves the list, or stops serving ffu, has its file removed; once, said once', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const b = w.mk(path.join(w.root, 'ffu-runners', 'b'));
+  const c = w.mk(path.join(w.root, 'ffu-runners', 'c'));
+  const file = (r: string) => path.join(r, '_work', RUNNER_CACHE_FILE);
+  let ffu = new Set([a, b, c]);
+  w.setServes((r) => ffu.has(r));
+  w.set([a, b, c]);
+  await w.files.tick();
+  assert.ok([a, b, c].every((r) => fs.existsSync(file(r))));
+  // a leaves the runner list
+  w.set([b, c]);
+  await w.files.tick();
+  assert.ok(!fs.existsSync(file(a)), 'the runner left the list: its file is gone');
+  assert.ok(fs.existsSync(file(b)) && fs.existsSync(file(c)), 'the others keep theirs');
+  // b stays listed and stops serving ffu
+  ffu = new Set([c]);
+  await w.files.tick();
+  assert.ok(!fs.existsSync(file(b)), 'the runner no longer serves ffu: its file is gone');
+  assert.ok(fs.existsSync(file(c)));
+  await w.files.tick();
+  await w.files.tick();
+  const removed = w.logs.filter((l) => /removed .* is no longer a runner of this daemon that serves ffu there \(w8107\)/.test(l));
+  assert.equal(removed.length, 2, 'one line per removal, none on later looks');
+  assert.ok(removed[0]!.includes(file(a)) && removed[1]!.includes(file(b)));
+  // a file planted again where a was is not this daemon's any more: forgotten, left alone
+  fs.writeFileSync(file(a), 'FF_SCCACHE=/planted\n');
+  await w.files.tick();
+  assert.equal(fs.readFileSync(file(a), 'utf8'), 'FF_SCCACHE=/planted\n');
+  // b serves ffu again: it gets its file again
+  ffu = new Set([b, c]);
+  await w.files.tick();
+  assert.ok(fs.existsSync(file(b)));
+});
+
+test('RunnerCacheFiles (w8107): a runner whose work folder moves, or that is no configured runner any more, has its old file removed', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const b = w.mk(path.join(w.root, 'ffu-runners', 'b'));
+  w.set([a, b]);
+  await w.files.tick();
+  assert.ok(fs.existsSync(path.join(a, '_work', RUNNER_CACHE_FILE)) && fs.existsSync(path.join(b, '_work', RUNNER_CACHE_FILE)));
+  fs.writeFileSync(path.join(a, '.runner'), JSON.stringify({ workFolder: 'jobs' }));
+  fs.rmSync(path.join(b, '.runner'));
+  await w.files.tick();
+  assert.ok(!fs.existsSync(path.join(a, '_work', RUNNER_CACHE_FILE)), 'the old work folder\'s file is removed');
+  assert.ok(fs.existsSync(path.join(a, 'jobs', RUNNER_CACHE_FILE)), 'the new one is written');
+  assert.ok(!fs.existsSync(path.join(b, '_work', RUNNER_CACHE_FILE)), 'no .runner: no runner, no file');
+});
+
+test('RunnerCacheFiles (w8107): nothing is removed when the runner list cannot be had, and a removal that fails is said once and tried again', async (t) => {
+  const base = tmpDir('w8107-stale-', t);
+  const r = path.join(base, 'ffu-runners', 'a');
+  fs.mkdirSync(r, { recursive: true });
+  fs.writeFileSync(path.join(r, '.runner'), '{}');
+  const file = path.join(r, '_work', RUNNER_CACHE_FILE);
+  const logs: string[] = [];
+  let list: () => { root: string }[] = () => [{ root: r }];
+  let fail = false;
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: base,
+    runners: () => list(),
+    env: () => [['FF_SCCACHE', '/s/sccache']],
+    remove: (f) => {
+      if (fail) throw new Error('busy');
+      fs.rmSync(f, { force: true });
+    },
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  list = () => {
+    throw new Error('boom');
+  };
+  await files.tick();
+  assert.ok(fs.existsSync(file), 'a list that failed is no runner leaving');
+  list = () => [];
+  fail = true;
+  await files.tick();
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  assert.equal(logs.filter((l) => /could not remove the stale .*: busy \(w8107\)/.test(l)).length, 1, 'said once');
+  fail = false;
+  await files.tick();
+  assert.ok(!fs.existsSync(file), 'tried again at the next look');
+});
+
+test('RunnerCacheFiles (w8107): a look that fails for a runner (its pairs, or the rewrite) is tried again, never taken for a stale file', async (t) => {
+  const base = tmpDir('w8107-rewrite-', t);
+  const r = path.join(base, 'ffu-runners', 'a');
+  fs.mkdirSync(r, { recursive: true });
+  fs.writeFileSync(path.join(r, '.runner'), '{}');
+  const file = path.join(r, '_work', RUNNER_CACHE_FILE);
+  let gb = '10';
+  let fail = false;
+  let pairsFail = false;
+  let removes = 0;
+  const logs: string[] = [];
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: base,
+    runners: () => [{ root: r }],
+    env: () => {
+      if (pairsFail) throw new Error('registry busy');
+      return [['FF_SCCACHE', '/s/sccache'], ['FF_COMPILE_CACHE_GB', gb]];
+    },
+    write: (f, text) => {
+      if (fail) throw new Error('locked');
+      writeAtomic(f, text);
+    },
+    remove: (f) => (removes++, fs.rmSync(f, { force: true })),
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  gb = '20';
+  fail = true;
+  await files.tick();
+  await files.tick();
+  assert.equal(removes, 0, 'the runner still wants its file: a failed rewrite removes nothing');
+  assert.ok(fs.existsSync(file));
+  assert.ok(!logs.some((l) => /removed|stale/.test(l)), 'no stale line');
+  // the pairs cannot be had this look (the port registry threw): the runner is still listed, its file stays
+  fail = false;
+  pairsFail = true;
+  await files.tick();
+  assert.equal(removes, 0, 'a runner whose look threw is not taken for stale');
+  assert.ok(fs.existsSync(file));
+  pairsFail = false;
+  await files.tick();
+  assert.match(fs.readFileSync(file, 'utf8'), /FF_COMPILE_CACHE_GB=20/);
+});
+
+test('RunnerCacheFiles (w8107): on win32 a runner folder spelled with another case is the same runner, its file not taken for stale', async () => {
+  // an in-memory win32 machine: the runner list spells the folder as the listener's command line does, then as readdir does
+  const disk = new Map<string, string>();
+  const k = (f: string) => f.toLowerCase();
+  disk.set(k('C:\\ffw\\ffu-runners\\a\\.runner'), '{}');
+  let spelled = 'C:\\ffw\\ffu-runners\\a';
+  let listed = true;
+  let removes = 0;
+  const logs: string[] = [];
+  const files = new RunnerCacheFiles({
+    platform: 'win32',
+    root: 'C:\\ffw',
+    runners: () => (listed ? [{ root: spelled }] : []),
+    env: () => [['FF_SCCACHE', 'C:\\ffw\\tools\\sccache-0.20.1\\sccache.exe']],
+    read: (f) => disk.get(k(f)),
+    write: (f, text) => void disk.set(k(f), text),
+    remove: (f) => (removes++, void disk.delete(k(f))),
+    ownFolder: () => undefined, // an in-memory disk: every folder is a real one
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  const file = k('C:\\ffw\\ffu-runners\\a\\_work\\.ff-compile-cache.env');
+  assert.ok(disk.has(file));
+  spelled = 'c:\\FFW\\ffu-runners\\A';
+  await files.tick();
+  assert.equal(removes, 0, 'one file however it is spelled');
+  assert.ok(disk.has(file));
+  listed = false;
+  await files.tick();
+  assert.equal(removes, 1, 'the runner left the list: removed');
+  assert.ok(!disk.has(file));
 });
 
 test('RunnerCacheFiles (w7864 review 11): a file a job planted or changed is rewritten from disk, every look', async (t) => {
@@ -1917,7 +2088,7 @@ test('real sccache: a cache server that accepts and never answers: the breaker s
   assert.ok(a.out.includes('export SCCACHE_CACHE_READ_TIMEOUT_SECS=2'), a.out.join('\n'));
   assert.equal(stats().cache_location, 'Multi-level (2 levels)');
   const log: string[] = [];
-  const b = new CacheBreaker(realBreakerDeps({ root: dir, sccache: () => REAL!, dir: () => cache, url: () => stalled, slots: () => [{ id: 'slot1', port, checkout, tmp }], log: (l) => void log.push(l) }));
+  const b = new CacheBreaker(realBreakerDeps({ root: dir, fence: noFence, sccache: () => REAL!, dir: () => cache, url: () => stalled, slots: () => [{ id: 'slot1', port, checkout, tmp }], log: (l) => void log.push(l) }));
   const t0 = Date.now();
   await b.tick();
   assert.equal(b.failures, 1);
@@ -1955,4 +2126,113 @@ test('real sccache: a cache server that accepts and never answers: the breaker s
   assert.equal(fs.readFileSync(path.join(tmp, SLOT_CONF_FILE), 'utf8'), remoteConf(store.url));
   assert.equal(stats().cache_location, 'Multi-level (2 levels)');
   assert.ok(!fs.existsSync(path.join(tmp, REMOTE_TRIPPED_FILE)));
+});
+
+test('RunnerCacheFiles (w8107): a new daemon remembers a file it finds as it should be, so its runner leaving later removes it; one whose runner left before the first look stays', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const b = w.mk(path.join(w.root, 'ffu-runners', 'b'));
+  const file = (r: string) => path.join(r, '_work', RUNNER_CACHE_FILE);
+  w.set([a, b]);
+  await w.files.tick(); // the earlier daemon process writes both
+  const before = [fs.statSync(file(a)).mtimeMs, fs.statSync(file(b)).mtimeMs];
+  let list = [a];
+  const logs: string[] = [];
+  const fresh = new RunnerCacheFiles({
+    platform: process.platform,
+    root: w.root,
+    runners: () => list.map((r) => ({ root: r })),
+    env: () => [['FF_SCCACHE', '/s/sccache'], ['FF_COMPILE_CACHE_DIR', '/c']],
+    log: (l) => void logs.push(l),
+  });
+  await fresh.tick(); // a is listed and its file is already right: nothing written, but remembered
+  assert.equal(fs.statSync(file(a)).mtimeMs, before[0], 'not rewritten');
+  assert.ok(!logs.some((l) => /wrote/.test(l)));
+  assert.ok(fs.existsSync(file(b)), 'b left before this daemon\'s first look: its file is not known and stays');
+  list = [];
+  await fresh.tick();
+  assert.ok(!fs.existsSync(file(a)), 'a leaves the list: the remembered file is removed');
+  assert.ok(fs.existsSync(file(b)));
+  assert.equal(logs.filter((l) => l.includes(file(a)) && /removed/.test(l)).length, 1);
+});
+
+test('RunnerCacheFiles (w8107 with w8106): a stale file is not removed through a work folder a job swapped for a link; said once, the outside file stays', async (t) => {
+  if (process.platform === 'win32') return; // a symlink needs a privilege there; the junction case is w8106's own test
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  w.set([a]);
+  await w.files.tick();
+  const work = path.join(a, '_work');
+  assert.ok(fs.existsSync(path.join(work, RUNNER_CACHE_FILE)));
+  const elsewhere = path.join(w.outside, 'elsewhere');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.writeFileSync(path.join(elsewhere, RUNNER_CACHE_FILE), 'not ours\n');
+  fs.rmSync(work, { recursive: true });
+  fs.symlinkSync(elsewhere, work);
+  w.set([]);
+  await w.files.tick();
+  await w.files.tick();
+  assert.equal(fs.readFileSync(path.join(elsewhere, RUNNER_CACHE_FILE), 'utf8'), 'not ours\n', 'nothing removed through the link');
+  assert.equal(w.logs.filter((l) => /could not remove the stale .* \(w8107\)/.test(l)).length, 1, 'said once');
+  assert.ok(!w.logs.some((l) => /removed .*no longer a runner/.test(l)));
+});
+
+test('RunnerCacheFiles (w8107): a cache-off removal that fails keeps the file remembered, so its runner leaving later still removes it', async (t) => {
+  const base = tmpDir('w8107-offfail-', t);
+  const r = path.join(base, 'ffu-runners', 'a');
+  fs.mkdirSync(r, { recursive: true });
+  fs.writeFileSync(path.join(r, '.runner'), '{}');
+  const file = path.join(r, '_work', RUNNER_CACHE_FILE);
+  let list = [r];
+  let on = true;
+  let fail = false;
+  const logs: string[] = [];
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: base,
+    runners: () => list.map((x) => ({ root: x })),
+    env: () => (on ? [['FF_SCCACHE', '/s/sccache']] : []),
+    write: (f, text) => writeAtomic(f, text),
+    remove: (f) => {
+      if (fail) throw new Error('busy');
+      fs.rmSync(f, { force: true });
+    },
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  on = false;
+  fail = true;
+  await files.tick(); // the cache goes off and the removal fails
+  assert.ok(fs.existsSync(file));
+  list = [];
+  fail = false;
+  await files.tick(); // the runner has left: the remembered file is removed
+  assert.ok(!fs.existsSync(file), 'removed once the runner left');
+  assert.ok(logs.some((l) => /removed .*no longer a runner .*\(w8107\)/.test(l)));
+});
+
+test('RunnerCacheFiles (w8107 with w8106): in production a stale file is removed by pinnedOps in its checked work folder', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const calls: { folder: string; opts: { make?: boolean }; ops: string[] }[] = [];
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: w.root,
+    runners: () => list.map((r) => ({ root: r })),
+    env: () => [['FF_SCCACHE', '/s/sccache']],
+    pinned: async (root, folder, opts, ops) => {
+      calls.push({ folder, opts, ops: ops.map((o) => o.op) });
+      if (ops[0]!.op === 'write') writeAtomic(path.join(folder, RUNNER_CACHE_FILE), (ops[0] as { text: string }).text);
+      else fs.rmSync(path.join(folder, RUNNER_CACHE_FILE), { force: true });
+    },
+    log: () => undefined,
+  });
+  let list = [a];
+  fs.mkdirSync(path.join(a, '_work'), { recursive: true });
+  await files.tick();
+  list = [];
+  await files.tick();
+  assert.deepEqual(calls.at(-1), { folder: path.join(a, '_work'), opts: { make: false }, ops: ['remove'] }, 'the stale removal went through pinnedOps');
+  assert.ok(!fs.existsSync(path.join(a, '_work', RUNNER_CACHE_FILE)));
 });
