@@ -454,7 +454,8 @@ test('w8101 (r422 finding 2, r425): the warm folder is only ever one this accoun
     assert.deepEqual(await lockUvWarmDir(dir, run, 'PC\\daemon'), {});
     assert.ok(fs.statSync(dir).isDirectory());
     if (win) {
-      assert.match(await sddl(dir), /D:PA?I?(\(A;OICI;FA;;;(SY|S-1-5-21-[\d-]+)\)){2}$/);
+      // SDDL writes the built-in Administrator (a CI runner's account) as LA, any other account by its SID.
+      assert.match(await sddl(dir), /D:PA?I?(\(A;OICI;FA;;;(SY|LA|S-1-5-21-[\d-]+)\)){2}$/);
       assert.deepEqual(labels.at(-1), [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']);
     } else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
     // Made by this lock: kept as it is, contents and all.
