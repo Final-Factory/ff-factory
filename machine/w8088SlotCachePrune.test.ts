@@ -201,7 +201,11 @@ test("a remove that fails is tried again an hour later and holds up no other fol
   assert.deepEqual(left.map((n) => n.replace(/-\d+$/, "")), [`${GONE_PREFIX}agent1`], "the old .ff-gone-agent0 went; agent1's waits");
   refuse = false;
   await p.caches.tick();
-  assert.deepEqual(fs.readdirSync(slotCachesRoot(p.root)).sort(), ["slot1"], "the next tick removes the leftover");
+  assert.equal(left.length, 1, "review w8191 A: not at the next tick, the leftover waits its hour");
+  assert.ok(fs.readdirSync(slotCachesRoot(p.root)).includes(left[0]));
+  clock += RETRY_MS;
+  await p.caches.tick();
+  assert.deepEqual(fs.readdirSync(slotCachesRoot(p.root)).sort(), ["slot1"], "the leftover goes once the hour is up");
 });
 
 test("one tick stops removing once its budget is spent; the next goes on", async (t) => {
@@ -607,4 +611,45 @@ test("review w8184 4: a light folder's ensure leaves a slot alone while its uv c
   await pruning;
   assert.ok(await p.c.ensure("slot1"), "refreshed once the prune ended");
   assert.notEqual(JSON.parse(fs.readFileSync(path.join(dir, MARKER), "utf8")).made, 1);
+});
+
+test("review w8191 A: a gone sandbox whose remove runs out of time waits an hour as a leftover too, not one tick", async (t) => {
+  let clock = Date.now() + 30 * GONE_MS;
+  const tries: string[] = [];
+  const p = pool(t, ["slot1"], {
+    now: () => clock,
+    removeTree: async (d) => {
+      if (path.basename(d).startsWith(`${GONE_PREFIX}agent1-`)) {
+        tries.push(d);
+        return; // an rd that ran to its limit and left the folder
+      }
+      fs.rmSync(d, { recursive: true, force: true });
+    },
+  });
+  await settle(p);
+  clone(p.root, "agent1");
+  await p.caches.tick();
+  assert.equal(tries.length, 1);
+  clock += 10 * 60_000;
+  await p.caches.tick();
+  assert.equal(tries.length, 1, "the renamed folder is not tried again at the next tick");
+  clock += RETRY_MS;
+  await p.caches.tick();
+  assert.equal(tries.length, 2, "tried again after the hour");
+});
+
+test("review w8191 B: a leftover .ff-gone- name that is a link or junction, or a file, is never removed or gone into", async (t) => {
+  const p = pool(t, ["slot1"]);
+  await settle(p);
+  const slots = slotCachesRoot(p.root);
+  const outside = tmp(t);
+  put(path.join(outside, "keep", "f"), "keep");
+  fs.symlinkSync(outside, path.join(slots, `${GONE_PREFIX}linked-1`), process.platform === "win32" ? "junction" : "dir");
+  put(path.join(slots, `${GONE_PREFIX}file-1`), "a file");
+  put(path.join(slots, `${GONE_PREFIX}plain-1`, "uv", "f"), "x");
+  await p.caches.tick();
+  assert.deepEqual(p.removed.filter((n) => n.startsWith(GONE_PREFIX)), [`${GONE_PREFIX}plain-1`]);
+  assert.ok(fs.existsSync(path.join(outside, "keep", "f")), "the link's target keeps its files");
+  assert.ok(isLink(path.join(slots, `${GONE_PREFIX}linked-1`)), "the link itself is left");
+  assert.ok(fs.existsSync(path.join(slots, `${GONE_PREFIX}file-1`)), "the file is left");
 });

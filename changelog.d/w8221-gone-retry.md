@@ -1,0 +1,1 @@
+- Slot caches (w8221, review w8191): a gone sandbox's folder whose remove fails or runs out of time now waits its hour under its renamed `.ff-gone-` name too, so it is no longer tried again at the very next tick (up to two hour-long `rd` runs on Windows). A test now guards the leftover loop's link and junction check.

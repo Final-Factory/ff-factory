@@ -891,10 +891,10 @@ export class SlotCaches {
         waiting++;
         continue;
       }
+      // review w8126 2: renamed away at once after the checks above, so a sandbox of this id made later gets a folder of
+      // its own (ensure, pass) and never this one; the merge-back reads the renamed folder.
+      const away = path.join(slots, `${GONE_PREFIX}${id}-${this.now()}`);
       try {
-        // review w8126 2: renamed away at once after the checks above, so a sandbox of this id made later gets a folder of
-        // its own (ensure, pass) and never this one; the merge-back reads the renamed folder.
-        const away = path.join(slots, `${GONE_PREFIX}${id}-${this.now()}`);
         fs.renameSync(dir, away);
         let merged = 0;
         const seedRoot = sharedCacheDir(root);
@@ -912,6 +912,8 @@ export class SlotCaches {
         removed.push(merged ? `${id} (${merged} new entr${merged === 1 ? "y" : "ies"} merged back first)` : id);
       } catch (err) {
         this.goneRetryAt.set(id, this.now() + RETRY_MS);
+        // review w8191 A: once renamed, the next tick sees it as a leftover; it waits the same hour, not one tick
+        if (fs.existsSync(away)) this.goneRetryAt.set(path.basename(away), this.now() + RETRY_MS);
         failed.push(`${id} (${(err as Error).message.split("\n")[0].slice(0, 200)})`);
       }
     }
