@@ -59,9 +59,21 @@ export const shell = (cmd: string, args: string[], input?: string) =>
     p.stdin.end(input ?? '');
   });
 
+/**
+ * The command line and stdin that run a script. On Windows the script goes on stdin through the bootstrap (win.psCommand):
+ * inline as -EncodedCommand the rollback script passed Windows' 32,767-character command line once Stop-FFDaemon grew
+ * (w7737: spawn ENAMETOOLONG, Worker update CI run 47303546358).
+ */
+export function scriptCommand(platform: NodeJS.Platform, text: string): { cmd: string; args: string[]; input: string } {
+  if (platform !== 'win32') return { cmd: 'bash', args: ['-s'], input: text };
+  const [cmd, ...args] = win.psCommand();
+  return { cmd: cmd!, args, input: `${text}${win.END_MARK}` };
+}
+
 /** Run a PowerShell (Windows) or bash (elsewhere) script; throws with its tail when it fails. */
 export async function script(what: string, platform: NodeJS.Platform, text: string): Promise<string> {
-  const r = platform === 'win32' ? await shell('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')]) : await shell('bash', ['-s'], text);
+  const c = scriptCommand(platform, text);
+  const r = await shell(c.cmd, c.args, c.input);
   if (r.code !== 0) throw new Error(`${what} failed (${r.code}): ${r.out.trim().slice(-400)}`);
   return r.out;
 }

@@ -8,7 +8,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { codeState, healable, healBrokenCode, type script } from './codeHeal.ts';
+import { codeState, healable, healBrokenCode, scriptCommand, type script } from './codeHeal.ts';
+import * as win from '../../server/machineDeployWin.ts';
 
 const scratch = (name: string) => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), `w7121-${name}-`));
 
@@ -129,4 +130,14 @@ test("w7121 review: the heal on Linux's code-link layout (w6434): app.old behind
     }
     fs.rmSync(F, { recursive: true, force: true });
   }
+});
+
+test("w7737: Windows' put-back and restart scripts go on stdin, so their command line stays under 32,767 characters", () => {
+  for (const text of [win.rollbackScript('C:\\ffw\\daemon\\app', { task: 'FFWorker', only: true }), win.controlScript('restart', 'C:\\ffw\\daemon\\app', { task: 'FFWorker', only: true })]) {
+    const c = scriptCommand('win32', text);
+    assert.ok([c.cmd, ...c.args].join(' ').length < 32_767);
+    assert.ok(!c.args.join(' ').includes(Buffer.from(text, 'utf16le').toString('base64').slice(0, 200)));
+    assert.equal(c.input, `${text}${win.END_MARK}`);
+  }
+  assert.deepEqual(scriptCommand('linux', 'echo hi'), { cmd: 'bash', args: ['-s'], input: 'echo hi' });
 });
