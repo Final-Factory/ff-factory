@@ -1221,14 +1221,24 @@ test('port registry (w8216): a rename Windows refuses for a moment (a reader has
     }
     assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.tmp-') || f.endsWith('.lock')), [], `${platform}: nothing left`);
   }
-  // the rename's retries share the lock's deadline: a refusal that lasts gives up once the one wait is spent
+  // the rename's retries share the lock's deadline: 150 ms spent waiting for the lock first, then a refusal that lasts gives up
+  // once the one 200 ms wait is spent (a deadline of the rename's own would make it 350)
   const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  let busy = 0;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx' && busy++ < 10) throw Object.assign(new Error('EEXIST: file already exists, open'), { code: 'EEXIST' });
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
   t.mock.method(fs, 'renameSync', ((_a: fs.PathLike, b: fs.PathLike) => {
     throw Object.assign(new Error(`EPERM ${String(b)}`), { code: 'EPERM' });
   }) as typeof fs.renameSync);
   let now = Date.now();
   const start = now;
   assert.equal(portRegistry(file, { platform: 'win32', now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('k'), undefined);
+  t.mock.restoreAll();
+  assert.ok(busy > 10, 'the lock was waited for first');
   assert.ok(now - start <= 200 + 15, `within the one wait (${now - start} ms)`);
 });
 

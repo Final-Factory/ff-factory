@@ -216,7 +216,6 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     // older than staleMs is a dead process's; so is one dated ahead of the clock (a lock that is never old would hold the registry for good)
     const stale = (mtimeMs: number) => now() - mtimeMs > staleMs || mtimeMs - now() > LOCK_FUTURE_MS;
     const dead = `${lock}.stale-${process.pid}-${now()}-${randomBytes(4).toString('hex')}`;
-    let judged: fs.BigIntStats;
     try {
       // lstat, never stat (w8106 review 3): a worker may plant a link at the lock; anything there but a regular file is junk,
       // moved aside and removed, and nothing is ever linked back (a link of a planted link made a hard link to its target)
@@ -226,17 +225,18 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       // on BEAST (4 of 400 runs of 16 processes on main). Only a regular file is a holder's: a symbolic link is not a file to
       // lstat, and a junction is a folder to it (Node 24 on Windows), so either is still junk here.
       if (st.isFile() && !stale(Number(st.mtimeMs))) return;
-      judged = st;
       fs.renameSync(lock, dead);
     } catch {
       return; // gone already: the next try makes it
     }
     // w8216 review 3: two waiters may judge one dead lock. The first moves it and makes its own; the second, stalled between its
-    // look and its rename, then moved the first one's live lock (measured: two keys one port). A regular file that is not the one
-    // judged is put back by a hard link, which never replaces a lock made meanwhile (rename would), then checked to be that file.
+    // look and its rename, then moved the first one's live lock (measured: two keys one port). A fresh regular file is not the
+    // one judged (that was stale or junk), so it is put back by a hard link, which never replaces a lock made meanwhile (rename
+    // would), then checked to be that file. Judged by its date, not its file id: ext4 gives a just-freed inode number to the next
+    // new file, so the live lock can carry the dead one's id (w8216 review 4, Linux CI).
     try {
       const moved = fs.lstatSync(dead, { bigint: true });
-      if (moved.isFile() && (moved.ino !== judged.ino || moved.dev !== judged.dev)) {
+      if (moved.isFile() && !stale(Number(moved.mtimeMs))) {
         try {
           fs.linkSync(dead, lock);
           const back = fs.lstatSync(lock, { bigint: true });

@@ -7,12 +7,12 @@
     also carries a token now, read by lstat, an open that follows no link and fstat, never by realpath: a holder writes,
     moves a bad registry aside and releases only while the lock is still its own, and a lock whose token cannot be written is
     removed at once. When two waiters judge one dead lock, the second could move the first one's new live lock aside (two
-    keys one port, measured by the third review): a moved lock that is not the one judged is now put back by a hard link,
+    keys one port, measured by the third review): a moved lock that is still fresh (judged by its date, as ext4 reuses a freed inode number) is now put back by a hard link,
     which never replaces a lock made meanwhile.
   - On Windows the rename that writes `ports.json` failed with EPERM while another process had the file open for its
     lock-free read, and that key got no port. That rename, and making a lock name that is still being deleted, are now waited
     out within the lock's one wait (Windows only, for EPERM, EACCES and EBUSY). With no lock name there (a lock being
-    deleted is not seen by lstat, measured) the refusal is tried only 4 times, so a folder that refuses new files costs about
+    deleted is not seen by lstat, measured) the refusal is retried only 4 times, so a folder that refuses new files costs about
     60 ms, not the whole wait.
   - The lock's wait now runs on a monotonic clock (performance.now; w8223): a wall clock stepped back no longer stretches
     the daemon's 500 ms wait. Lock mtimes still use the wall clock.
