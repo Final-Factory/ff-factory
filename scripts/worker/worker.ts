@@ -82,6 +82,21 @@ import { READ_LOG_RESOLVE_PS, elevatedTools, readLogTaskReadPs, readLogTaskVerdi
  */
 export const UPDATE_WAIT = { quietMs: 5 * 60_000, maxMs: 40 * 60_000 };
 
+/**
+ * w8201: the wait an update gives this root. A test install (isTestInstall) may shorten quietMs with daemon.json's
+ * `testUpdateQuietMs` (a number of ms, at least TEST_QUIET_FLOOR_MS). link-e2e's update to C, a daemon that exits at its
+ * start, is not seen by the install's own wait, is restarted at once and then waits quietMs before its job puts B back:
+ * 5 min of each leg's 11 on windows-latest, both legs, which put the Windows job at its 30-min limit. Any other root keeps
+ * UPDATE_WAIT whatever its daemon.json says; the value never lengthens the wait. Exported for tests.
+ */
+export const TEST_QUIET_FLOOR_MS = 10_000;
+export function updateWaitFor(m: Pick<Manifest, 'testInstall'> | undefined, config: Record<string, unknown>): { quietMs: number; maxMs: number } {
+  const q = config.testUpdateQuietMs;
+  return isTestInstall(m, config) && typeof q === 'number' && Number.isFinite(q) && q > 0
+    ? { ...UPDATE_WAIT, quietMs: Math.min(Math.max(q, TEST_QUIET_FLOOR_MS), UPDATE_WAIT.quietMs) }
+    : { ...UPDATE_WAIT };
+}
+
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
 export const MIN_GIT: [number, number] = [2, 48];
@@ -3806,7 +3821,8 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   };
   // w7646: a new daemon the portal does not see yet is waited for, never restarted, while its log grows (it is starting: on
   // LothDesktop, 2026-12-02, its slot homes took 26 min at a full CPU, and this restart, three times, began them again).
-  // One that writes nothing for UPDATE_WAIT.quietMs is restarted once, and given that long again.
+  // One that writes nothing for wait.quietMs is restarted once, and given that long again.
+  const wait = updateWaitFor(m, config);
   const busy = daemonLogWatch(path.join(l.logs, 'daemon.log'), Date.now, installStart);
   const t0 = Date.now();
   let restartedAt: number | undefined;
@@ -3820,20 +3836,20 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   let saidBusy = false;
   while (!verdict(view).ok) {
     const waited = Date.now() - t0;
-    if (waited >= UPDATE_WAIT.maxMs) break;
+    if (waited >= wait.maxMs) break;
     if (busy()) {
-      if (!saidBusy && waited >= UPDATE_WAIT.quietMs) {
+      if (!saidBusy && waited >= wait.quietMs) {
         saidBusy = true;
         p.done();
-        say(`The portal does not see the new daemon yet, but it is writing its log (still starting): waiting for it, up to ${Math.round(UPDATE_WAIT.maxMs / 60_000)} min, without restarting it (w7646).`);
+        say(`The portal does not see the new daemon yet, but it is writing its log (still starting): waiting for it, up to ${Math.round(wait.maxMs / 60_000)} min, without restarting it (w7646).`);
       }
-    } else if (waited >= UPDATE_WAIT.quietMs) {
+    } else if (waited >= wait.quietMs) {
       if (restartedAt === undefined) {
         p.done();
-        say(`The portal does not see the new daemon, and its log has not moved for ${Math.round(UPDATE_WAIT.quietMs / 60_000)} min: restarting it once (${serviceNoun(o.service)})...`);
+        say(`The portal does not see the new daemon, and its log has not moved for ${wait.quietMs % 60_000 === 0 ? `${wait.quietMs / 60_000} min` : `${Math.round(wait.quietMs / 1000)} s`}: restarting it once (${serviceNoun(o.service)})...`);
         await restart();
         restartedAt = Date.now();
-      } else if (Date.now() - restartedAt >= UPDATE_WAIT.quietMs) break;
+      } else if (Date.now() - restartedAt >= wait.quietMs) break;
     }
     p.update(`waiting for the portal to see daemon ${code.commit.slice(0, 12)} online (${Math.round(waited / 1000)}s)`);
     await new Promise((r) => setTimeout(r, 2000));

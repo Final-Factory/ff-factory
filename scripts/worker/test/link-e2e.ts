@@ -56,6 +56,8 @@ fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
 fs.mkdirSync(scratch, { recursive: true });
 const root = path.join(scratch, 'root');
 const l = layoutOf(root);
+/** w8201: daemon.json's testUpdateQuietMs for this root (worker.ts updateWaitFor). */
+const TEST_QUIET_MS = 30_000;
 
 // A game repo of its own: no GitHub, no credential.
 const game = path.join(scratch, 'game.git');
@@ -218,7 +220,10 @@ try {
   check(version().startsWith(short(INSTALLED)), `the installed daemon's code is ${short(INSTALLED)}`, version());
   check(await waitFor('the daemon to offer updates over its link', async () => (await linkState()).canLink), 'the daemon offers updates over its link, and the portal sees it');
   const cfgFile = path.join(l.daemon, 'daemon.json');
-  fs.writeFileSync(cfgFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '')), updateOrigin: { url: P, branch: 'main' } }, null, 2));
+  // w8201: testUpdateQuietMs (a test install's only, worker.ts updateWaitFor): the update to C, whose daemon exits at its
+  // start, is restarted once the install's own wait gives up and then waits 30 s of quiet, not 5 min, before its job puts
+  // B back (that wait was 5 of each leg's 11 min on windows-latest). Checked below to survive B's update.
+  fs.writeFileSync(cfgFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '')), updateOrigin: { url: P, branch: 'main' }, testUpdateQuietMs: TEST_QUIET_MS }, null, 2));
 
   // 2. An update to the portal's commit (B), over the link, while another updater (a hand-run installer, LothDesktop's
   // 2026-11-29 overlap) holds the daemon's update lock (w7121): the job waits for it, changing nothing, and the daemon stays up.
@@ -258,6 +263,10 @@ try {
     if (!FROM && process.env.GITHUB_ACTIONS) check(!!saw && /runs at Medium/.test(saw) && /with [1-9]\d* powershell\.exe under it/.test(saw), "the job's supervisor check ran at Medium and counted the supervisor from its task (w6662)", saw ?? '(no line)');
   }
   check(await waitFor("the job's registration to go", async () => !jobRegistered(), 60_000), `the job's ${registration} is removed once reported`);
+
+  // w8201: the update to B carried testUpdateQuietMs, so the update to C below waits 30 s, not 5 min (no timing is checked).
+  const quietAfterB = (JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '')) as { testUpdateQuietMs?: unknown }).testUpdateQuietMs;
+  check(quietAfterB === TEST_QUIET_MS, "daemon.json's testUpdateQuietMs survived the update to B (w8201)", String(quietAfterB));
 
   // 3. An update to a commit whose daemon exits at start (C): the job puts B back by itself.
   const daemonTs = path.join(P, 'machine', 'daemon.ts');
