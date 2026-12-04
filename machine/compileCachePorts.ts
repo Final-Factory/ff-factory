@@ -20,6 +20,27 @@ function isRegularUnderCap(file: string): boolean {
   }
 }
 
+/**
+ * w8234: removes a name that lstat cannot see but its folder lists: on Windows a junction whose target folder is gone (lstat
+ * gives ENOENT, readdir lists it; measured on BEAST). Making a file at such a name follows the junction and makes a folder at its
+ * target, outside the registry's folder, and a rename over it is refused (EPERM), so it is removed first. Only by rmdir: it
+ * removes a junction without following it and refuses a regular file, so a live lock that isLink misjudges under contention
+ * (w8232 review) is never removed. A dangling symbolic link (posix) is seen by lstat and left to the paths that judge it.
+ */
+function clearDangling(p: string): void {
+  try {
+    fs.lstatSync(p);
+    return;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return;
+  }
+  try {
+    if (isLink(p)) fs.rmdirSync(p);
+  } catch {
+    // gone meanwhile, or not a folder or junction: nothing of ours to remove
+  }
+}
+
 /** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose()'s lstat and fstat checks stand alone). */
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
@@ -328,6 +349,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     for (;;) {
       let fd: number;
       try {
+        clearDangling(lock); // w8234: never make the lock through a junction whose target is gone
         fd = fs.openSync(lock, 'wx');
       } catch (e) {
         const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
@@ -338,6 +360,35 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         if (held) takeOverStale();
         if (clock() >= until) return undefined;
         sleep(15);
+        continue;
+      }
+      // w8234: a junction made between that look and the create is followed: what was made is a folder at its target, not the
+      // lock. That folder (empty, made just now) and the junction are removed, and the lock is tried again.
+      let made: fs.Stats | undefined;
+      try {
+        made = fs.fstatSync(fd);
+      } catch {
+        // judged below by the token write
+      }
+      if (made && !made.isFile()) {
+        fs.closeSync(fd);
+        let target: string | undefined;
+        try {
+          target = fs.realpathSync.native(lock);
+        } catch {
+          // the junction is gone already
+        }
+        try {
+          fs.rmdirSync(lock);
+        } catch {
+          // gone meanwhile
+        }
+        try {
+          if (target && path.resolve(target) !== path.resolve(lock)) fs.rmdirSync(target);
+        } catch {
+          // not empty, or gone: left as it is
+        }
+        if (clock() >= until) return undefined;
         continue;
       }
       try {
@@ -447,6 +498,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
             // the check and the rename; that needs this holder stalled past lockStaleMs, or two waiters racing over a dead lock.
             for (;;) {
               if (!ours()) throw new Error(`${lock} was taken over`);
+              clearDangling(file); // w8234: a junction at ports.json whose target is gone refuses the rename (EPERM) every time
               try {
                 fs.renameSync(tmp, file);
                 break;

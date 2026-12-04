@@ -1658,6 +1658,107 @@ test('port registry (w8232 review): a live regular lock that lstat cannot see bu
   assert.equal(fs.readFileSync(lock, 'utf8'), 'live holder', 'the live lock is untouched');
 });
 
+test('port registry (w8234): a link at the lock whose target is gone is removed without following it: nothing made at its target, a port the first time', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  const target = path.join(path.dirname(file), 'gone');
+  if (process.platform === 'win32') {
+    // lstat of such a junction answers ENOENT and making a file there makes a folder at its target (measured on BEAST's ReFS)
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, lock, 'junction');
+    fs.rmdirSync(target);
+  } else fs.symlinkSync(target, lock);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('new');
+  assert.equal(got, POOL_BASE + 1, 'a port the first time');
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
+  assert.ok(!fs.readdirSync(path.dirname(file)).some((f) => f === path.basename(lock) || f.includes('.stale-')), 'the link is gone, none left aside');
+});
+
+test('port registry (w8234): a link at ports.json whose target is gone is removed and the registry begun again: a port, call after call', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const target = path.join(path.dirname(file), 'gone');
+  if (process.platform === 'win32') {
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, file, 'junction');
+    fs.rmdirSync(target);
+  } else fs.symlinkSync(target, file);
+  let now = Date.now();
+  const r = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 });
+  assert.equal(r.port('a'), POOL_BASE);
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('b'), POOL_BASE + 1);
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
+  assert.ok(fs.lstatSync(file).isFile(), 'ports.json is a regular file now');
+});
+
+test('port registry (w8234): the lock is never made at a name lstat cannot see but its folder lists, on any file system', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.mkdirSync(lock);
+  const lstat = fs.lstatSync;
+  // the code's own looks see nothing while a folder is there, as with a dangling junction on ReFS
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const o = a[0] as { bigint?: boolean } | undefined;
+    if (String(p) === lock && (o === undefined || o.bigint) && fs.statSync(lock, { throwIfNoEntry: false })?.isDirectory()) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+    return (lstat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.lstatSync);
+  const open = fs.openSync;
+  let through = 0;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx' && fs.statSync(lock, { throwIfNoEntry: false })?.isDirectory()) through++;
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new');
+  t.mock.restoreAll();
+  assert.equal(through, 0, 'never made through the listed name');
+  assert.equal(got, POOL_BASE + 1);
+});
+
+test('port registry (w8234): a name at ports.json lstat cannot see but its folder lists is removed before the rename, on any file system', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(file, { recursive: true });
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const o = a[0] as { bigint?: boolean } | undefined;
+    if (String(p) === file && (o === undefined || o.bigint) && fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+    return (lstat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.lstatSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k');
+  t.mock.restoreAll();
+  assert.equal(got, POOL_BASE);
+  assert.ok(fs.lstatSync(file).isFile());
+});
+
+test('port registry (w8234): a junction made between the look and the create is undone: its target folder and the junction removed, a port given', { skip: process.platform !== 'win32' && 'a junction is followed by an exclusive create only on Windows (posix refuses it, EEXIST)' }, (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  const target = path.join(path.dirname(file), 'gone');
+  const open = fs.openSync;
+  let planted = 0;
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx' && planted === 0) {
+      planted++;
+      fs.mkdirSync(target);
+      fs.symlinkSync(target, lock, 'junction');
+      fs.rmdirSync(target);
+    }
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('new');
+  t.mock.restoreAll();
+  assert.equal(planted, 1);
+  assert.equal(got, POOL_BASE + 1);
+  assert.ok(!fs.existsSync(target), 'the folder made at the target is removed');
+  assert.ok(!fs.readdirSync(path.dirname(file)).some((f) => f === path.basename(lock) || f.includes('.stale-')), 'no junction left');
+});
+
 test('port registry: several processes allocating at once (real lock): every key one port, no port twice, the same answer in each', async (t) => {
   const dir = tmpDir('w7864-ports-mp-', t);
   const file = path.join(dir, 'p.json');
