@@ -9,9 +9,11 @@
  * editor, after leaving an "allow access" prompt's rule (inbound, from any address, outside the groups) on slot1-1. Then one
  * listening exe (TCP, TCP6 and UDP on every address) runs at slot1-0, slot1-1, the editor's path and a control path with no
  * rule. Each line is PASS or FAIL (exit 1 on any FAIL):
- * 1. every inbound slot and editor rule reads back as LocalSubnet plus the tailnet, the editor's outbound as Any;
+ * 1. every inbound slot and editor rule is two (w8248): the tailnet on every profile, and LocalSubnet on Private and Domain
+ *    only; the editor's outbound reads back as Any;
  * 2. the prompt's any-address rule on slot1-1 is gone;
- * 3. the install's own unelevated check (agentNode.ts firewallCheckScript, as helperBaseline reads it) finds none missing or wide;
+ * 3. the install's own unelevated check (agentNode.ts firewallCheckScript, as helperBaseline reads it) finds none missing,
+ *    wide, or taking the home network on a Public network (w8248);
  * 4. the control drew the prompt's signal (a new rule for its path, Security event 5031, or firewall event 2011), else the
  *    runner cannot show a prompt and the run proves nothing;
  * 5. the slots and the editor drew none: no new rule for their paths, no 5031, no 2011.
@@ -70,21 +72,29 @@ console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -UnityExe ${q(edit
 
 const rulesOf = (exe: string) =>
   ps(`@(Get-NetFirewallApplicationFilter -Program ${q(exe)} -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | ForEach-Object {
-  "$($_.Direction)|$($_.Action)|$((($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { [string]$_ }) -join ',')|$($_.Group)|$($_.DisplayName)" })`)
+  "$($_.Direction)|$($_.Action)|$((($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { [string]$_ }) -join ',')|$($_.Group)|$($_.DisplayName)|$([string]$_.Profile)" })`)
     .split(/\r?\n/)
     .filter(Boolean);
-const HOME = ['100.64.0.0/255.192.0.0', 'LocalSubnet', 'fd7a:115c:a1e0::/48'].sort().join(',');
+// w8248: the tailnet on every profile, the home network on Private and Domain only (a Public network takes the tailnet only).
+const TAILNET = ['100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48'].sort().join(',');
+const addrs = (r: string) => r.split('|')[2].split(',').sort().join(',');
+const prof = (r: string) => r.split('|')[5].split(',').map((x) => x.trim()).sort().join(',');
+// The runner's network type: on a Public one, check 5 shows the tailnet rule alone keeps the prompt away there.
+console.log(`network profiles: ${ps('@(Get-NetConnectionProfile | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join "; "').trim()}`);
 const before = new Map([...slots, editor, control].map((e) => [e, rulesOf(e)]));
 for (const e of [...slots, editor]) {
   const ours = before.get(e)!.filter((r) => r.split('|')[3].endsWith(SUFFIX));
   const inbound = ours.filter((r) => r.startsWith('Inbound|'));
   const outbound = ours.filter((r) => r.startsWith('Outbound|'));
-  check(inbound.length === (e === editor ? 2 : 1) && inbound.every((r) => r.split('|')[2].split(',').sort().join(',') === HOME), `1. ${path.basename(path.dirname(path.dirname(e)))} inbound from the tailnet and LocalSubnet`, inbound.join(' ; '));
+  const tail = inbound.filter((r) => addrs(r) === TAILNET && prof(r) === 'Any');
+  const lan = inbound.filter((r) => addrs(r) === 'LocalSubnet' && prof(r) === 'Domain,Private');
+  const n = e === editor ? 2 : 1;
+  check(inbound.length === 2 * n && tail.length === n && lan.length === n, `1. ${path.basename(path.dirname(path.dirname(e)))} inbound from the tailnet on every profile and LocalSubnet on Private and Domain only`, inbound.join(' ; '));
   if (e === editor) check(outbound.length === 2 && outbound.every((r) => r.split('|')[2] === 'Any'), '1. the editor\'s outbound from any address', outbound.join(' ; '));
 }
-check(!before.get(slots[1])!.some((r) => r.endsWith('|finalfactory')), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
+check(!before.get(slots[1])!.some((r) => r.split('|')[4] === 'finalfactory'), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
 const seen = parseFirewallCheck(ps(firewallCheckScript([...slots, editor], scratch, [], [...slots, editor])));
-check(!!seen && !seen.missing.length && !seen.wide.length, "3. the install's check finds none missing or wide", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, from: seen.from }));
+check(!!seen && !seen.missing.length && !seen.wide.length && !seen.public.length, "3. the install's check finds none missing, wide or on a Public network", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, public: seen.public, from: seen.from }));
 
 const out = ps(`
 $t0 = Get-Date

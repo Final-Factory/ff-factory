@@ -60,6 +60,19 @@ test('helperFlags: a machine as the installer leaves it is ok on every key', () 
   assert.equal(helperBaselineLine('win32', flags), undefined);
 });
 
+test('w8248 warn stage: slot and editor rules that take the home network on a Public network are said, never drift', () => {
+  // Every Windows worker before w8248 (LothLaptop measured in w8249): LocalSubnet with the tailnet, Profile Any.
+  const out = answer({ sshd: 'Running' }).replace('stale=0', [...P.slots, P.unity[0]].map((e) => `public ${e}`).join('\r\n') + '\r\nstale=0');
+  const flags = helperFlags(P, parseHelperBaseline(out), true, 'ok');
+  assert.equal(flags['install.slotRules'], 'ok (home network on public networks 4 of 4)');
+  assert.equal(flags['install.unityRules'], 'ok (home network on public networks 1 of 1)');
+  assert.equal(flags['install.nodeRule'], 'tailnet');
+  assert.deepEqual(helperDrift(flags), [], "the heal asks nobody for it until lothsahn's go for the enforce stage");
+  // An open rule is still said first.
+  const wide = answer({ sshd: 'Running', wide: [P.slots[0]] }).replace('stale=0', `public ${P.slots[0]}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(wide), true, 'ok')['install.slotRules'], 'any address 1 of 4');
+});
+
 test('helperFlags: BEAST, LothDesktop and LothLaptop as measured (w6912, w6915, w6916): the node rule open to any address', () => {
   const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running', wide: [P.node] })), true, 'ok');
   assert.equal(flags['install.nodeRule'], 'any address');
