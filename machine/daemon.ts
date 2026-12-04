@@ -187,7 +187,8 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, dropUvMade, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { noFollowDelete } from './noFollowDelete.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
@@ -5158,6 +5159,8 @@ export class Daemon {
       this.sharedLockMemo = asked === 'on' && blockers.length ? 'warn' : asked;
       const line = sharedLockLine(asked, blockers);
       if (line) log(line);
+      // w8101 (review w8203): Low workers may open cache/uv for write from now on; the next daemon with the lock on makes it anew.
+      if (this.sharedLockMemo !== 'on' && this.cfg.root && process.platform === 'win32') dropUvMade(workerUvCacheDir(this.cfg.root), log);
       if (this.sharedLockMemo !== 'off' && this.cfg.root) this.stopSharedWatch = watchShared(sharedLockedFolders(this.cfg.root), (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
     }
     return this.sharedLockMemo;
@@ -5501,7 +5504,7 @@ export class Daemon {
           fenceState: this.fence.state.state,
           root: root!,
           icacls: (d) => run('icacls', [d], { timeoutMs: 60_000 }),
-          relabel: () => this.uvTreeMedium(dir),
+          fresh: () => this.uvFreshTree(dir),
         });
         return no ? { refuse: no } : { cmd, argv };
       }
@@ -5515,29 +5518,48 @@ export class Daemon {
     };
   }
 
-  private uvTreeMediumDone?: Promise<string | undefined>;
+  private uvFresh?: { dir: string; ino: bigint };
+  private uvFreshBusy?: Promise<string | undefined>;
   /**
-   * Review w8192 hole A: the daemon's own Medium walk of the workers' `cache/uv` (every folder and entry labelled, links
-   * and trick names counted), once per process when it ends clean; a failed one is tried again at the next run. The
-   * shared lock is decided once per process (sharedLock), so nothing at Low writes in the tree after a clean walk.
-   * Measured on LothDesktop: 4,860 folders in V:\ffw\cache\uv, one icacls call each (oneCall).
+   * Review w8203: the workers' `cache/uv` as one a daemon with the shared lock on made itself (uvFreshCache): checked once
+   * per process, and again whenever the folder there is no longer that one (another file id). Labelling an old tree Medium
+   * is not enough: a Low handle opened in it before the lock was on outlives any relabel. The shared lock is decided once
+   * per process (sharedLock), and a process with it off deletes the record first (dropUvMade).
    */
-  private uvTreeMedium(dir: string): Promise<string | undefined> {
-    this.uvTreeMediumDone ??= (async () => {
+  private uvFreshTree(dir: string): Promise<string | undefined> {
+    if (this.uvFresh?.dir === dir) {
+      try {
+        if (fs.statSync(dir, { bigint: true }).ino === this.uvFresh.ino) return Promise.resolve(undefined);
+      } catch {
+        /* gone: made anew below */
+      }
+      this.uvFresh = undefined;
+    }
+    this.uvFreshBusy ??= (async () => {
       const { icaclsOf, labelTree } = await import('../server/transcriptLabels.ts');
-      const found: string[] = [];
-      const odd: string[] = [];
-      const t0 = Date.now();
-      const links = await labelTree(dir, 'medium', icaclsOf((cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 })), currentAccount(), found, odd, { oneCall: true });
-      if (links || odd.length) return `${[...found, ...odd][0]} inside is a link, a junction or a trick name`;
-      log(`uv warm: labelled ${dir} Medium whole in ${Math.round((Date.now() - t0) / 1000)} s (w8101, review w8192)`);
+      const icacls = icaclsOf((cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 }));
+      const r = await uvFreshCache(dir, {
+        label: async (d) => {
+          const found: string[] = [];
+          const odd: string[] = [];
+          const links = await labelTree(d, 'medium', icacls, currentAccount(), found, odd, { oneCall: true });
+          return links || odd.length ? `${[...found, ...odd][0]} inside is a link, a junction or a trick name` : undefined;
+        },
+        remove: (old) => noFollowDelete(old),
+        log,
+      });
+      if ('refuse' in r) return r.refuse;
+      this.uvFresh = { dir, ino: r.ino };
+      log(`uv warm: ${dir} is one a daemon with the shared lock on made, Medium from birth (w8101, review w8203)`);
       return undefined;
-    })().catch((e: Error) => e.message);
-    return this.uvTreeMediumDone.then((r) => {
-      if (r) this.uvTreeMediumDone = undefined;
-      return r;
-    });
+    })()
+      .catch((e: Error) => e.message)
+      .finally(() => {
+        this.uvFreshBusy = undefined;
+      });
+    return this.uvFreshBusy;
   }
+
 
   private workerCopy(): WorkerCopy {
     return workerCopier({

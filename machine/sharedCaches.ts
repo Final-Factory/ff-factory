@@ -774,31 +774,35 @@ export async function uvLinkInside(dir: string): Promise<string | undefined> {
 }
 
 /**
- * Review w8183 must-fix 3 and w8192, Windows: why the daemon may not write or prune `cache/uv` with the shared lock on,
- * else undefined. Any doubt refuses; the warm then says why. With Low workers (lowWanted), all of these must hold:
+ * Review w8183 must-fix 3, w8192 and w8203, Windows: why the daemon may not write or prune `cache/uv` with the shared lock
+ * on, else undefined. Any doubt refuses; the warm then says why. With Low workers (lowWanted), all of these must hold:
  * - the worker fence is on (a failed Low setup still resolves fenceReady);
- * - nothing from `root` down to `dir` is a link, and `dir`'s parent (`cache`) reads an explicit Medium label of its own,
- *   so no Low worker can move `dir` aside and put a junction in its place (w8192 hole B: measured one level down);
- * - `dir` is there and a folder (a Low worker could make a missing one in `cache`);
- * - the whole tree was labelled Medium, every entry and folder, with no link and no trick name in it (`relabel`, the
- *   daemon's own walk, once per process). A Medium label on `dir` alone is not enough: the Low setup labels the top
- *   first and only warns when the walk under it fails, and a worker can make it fail (a deny of WRITE_DAC on its own
- *   folder, w8192 hole A, measured), leaving Low-writable folders inside a top that reads Medium.
- * After that walk no Low process can add a link inside, so no second walk is needed. With workers at Medium there is no
- * label to rely on: nothing inside may be a link (uvLinkInside), as before.
+ * - nothing from `root` down to `dir`'s parent is a link, and the parent (`cache`) reads an explicit Medium label of its
+ *   own, so no Low worker can make anything in it (w8192 hole B);
+ * - `dir` is a folder this daemon process made itself (`fresh`, uvFreshCache): the old one moved aside and a new one made
+ *   under the Medium parent, Medium from birth. Labelling the old tree Medium is not enough (w8192 hole A, w8203):
+ *   Windows checks the label only when a handle is opened, so a Low worker that opened a folder in it while it was
+ *   still Low-writable (the shared lock off, or a failed Low setup) keeps a write or WRITE_OWNER handle across any
+ *   relabel and can turn an emptied folder into a junction later (measured on BEAST by w8203). No Low process can hold a
+ *   handle opened for write in a folder made after the lock was on;
+ * - `dir` then is a folder, no link, and reads a Medium label of its own.
+ * With workers at Medium there is no label to rely on: nothing inside may be a link (uvLinkInside), as before.
  */
 export async function uvSharedWindowsRefusal(
   dir: string,
-  o: { lowWanted: boolean; fenceState: string; root: string; icacls: (dir: string) => Promise<{ code: number | null; stdout: string }>; relabel: () => Promise<string | undefined> },
+  o: { lowWanted: boolean; fenceState: string; root: string; icacls: (dir: string) => Promise<{ code: number | null; stdout: string }>; fresh: () => Promise<string | undefined> },
 ): Promise<string | undefined> {
   const no = (why: string) => `${why}: not run as the daemon (w8101)`;
   if (o.lowWanted) {
     if (o.fenceState !== 'on') return no(`the worker fence is ${o.fenceState}, not on, so Low workers may still write ${dir}`);
     const rel = path.relative(o.root, dir);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return no(`${dir} is not inside ${o.root}`);
-    // Every name from the root down to dir, read from its parent's listing (a Dirent sees a junction; lstat misses one).
+    // Every name from the root down to dir, read from its parent's listing (a Dirent sees a junction; lstat misses one):
+    // the parent's first, then dir's once fresh made it.
+    const names = rel.split(path.sep);
     let at = o.root;
-    for (const name of rel.split(path.sep)) {
+    const walk = (list: string[]) => {
+    for (const name of list) {
       let e: fs.Dirent | undefined;
       try {
         e = fs.readdirSync(at, { withFileTypes: true }).find((x) => x.name.toLowerCase() === name.toLowerCase());
@@ -806,20 +810,96 @@ export async function uvSharedWindowsRefusal(
         return no(`${at} could not be read (${(err as Error).message})`);
       }
       at = path.join(at, name);
-      if (!e) return no(`${at} is not there yet, and a Low worker could make it`);
+      if (!e) return no(`${at} is not there`);
       if (e.isSymbolicLink() || !e.isDirectory()) return no(`${at} is a link, junction or file, not a folder`);
     }
+    return undefined;
+    };
+    const above = walk(names.slice(0, -1));
+    if (above) return above;
     const parent = path.dirname(dir);
     const pr = await o.icacls(parent).catch((e: Error) => ({ code: -1, stdout: e.message }));
     if (pr.code !== 0 || !isExplicitMedium(pr.stdout)) return no(`${parent} does not read a Medium label of its own (${pr.code !== 0 ? `icacls exit ${pr.code}` : 'none'}), so a Low worker could move ${dir} aside`);
-    const whole = await o.relabel().catch((e: Error) => e.message);
-    if (whole) return no(`${dir} could not be labelled Medium whole, so Low workers may still write in it (${whole.slice(0, 300)})`);
+    const anew = await o.fresh().catch((e: Error) => e.message);
+    if (anew) return no(`${dir} could not be made anew by the daemon, so a Low worker may still hold a handle in it (${anew.slice(0, 300)})`);
+    const self = walk(names.slice(-1));
+    if (self) return self;
     const r = await o.icacls(dir).catch((e: Error) => ({ code: -1, stdout: e.message }));
     if (r.code !== 0 || !isExplicitMedium(r.stdout)) return no(`${dir} does not read Medium (${r.code !== 0 ? `icacls exit ${r.code}` : 'no Medium label'}), so Low workers may still write it`);
     return undefined;
   }
   const link = await uvLinkInside(dir).catch((e: Error) => `(could not be read: ${e.message})`);
   return link ? no(`${link} inside ${dir} is a link or junction`) : undefined;
+}
+
+/** The name an old `cache/uv` is moved aside to before it is deleted (uvFreshCache): `<uv>-old-<ms>`. */
+export const UV_OLD_NAME = /^uv-old-\d+$/;
+
+/**
+ * The file beside `cache/uv` that says which `cache/uv` (its file id) a daemon made with the shared lock on (uvFreshCache).
+ * Its folder `cache` reads Medium, so no Low process can make or change it; one can delete it (the root grants delete-child),
+ * which only makes the next daemon make `cache/uv` anew. Every daemon process with the lock not on deletes it at its first
+ * read of the lock, before its Low setup can label anything Low (dropUvMade, w8203).
+ */
+export const uvMadeFile = (dir: string) => path.join(path.dirname(dir), 'uv-made-by-daemon');
+
+/** Deletes uvMadeFile: the lock is not on in this daemon process, so Low workers may open `dir` for write from now on. */
+export function dropUvMade(dir: string, log: (line: string) => void): void {
+  try {
+    fs.unlinkSync(uvMadeFile(dir));
+    log(`uv warm: the shared lock is not on, so ${dir} is to be made anew by the next daemon with it on (w8101, review w8203)`);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') log(`uv warm: ${uvMadeFile(dir)} could not be deleted (${(e as Error).message}); the next daemon with the shared lock on may keep a ${dir} that Low workers wrote (w8101)`);
+  }
+}
+
+/**
+ * Review w8203: `dir` (`cache/uv`) as a folder no Low process can hold a write handle in. Windows checks a label only
+ * when a handle is opened, so a Low worker that opened a folder in it while it was Low-writable (the shared lock off, or
+ * a failed Low setup) keeps that handle across any relabel. Kept when uvMadeFile names its file id: a daemon with the
+ * lock on made it, Medium from birth, and none with the lock off ran since. Else the old folder, link or not, is moved
+ * aside under the same parent as `uv-old-<ms>` (a refused move refuses: a process still has something open in it,
+ * EPERM measured on LothDesktop; nothing is deleted in place), a new one is made and labelled (`label`, an explicit
+ * Medium label) and its file id written to uvMadeFile. Every `uv-old-*` there is deleted in the background by `remove`
+ * (noFollowDelete: never through a junction a held handle makes mid-way). Answers the folder's file id.
+ */
+export async function uvFreshCache(dir: string, o: { label: (dir: string) => Promise<string | undefined>; remove: (old: string) => Promise<string | undefined>; log: (line: string) => void; now?: () => number }): Promise<{ ino: bigint } | { refuse: string }> {
+  const parent = path.dirname(dir);
+  const sweep = () => {
+    for (const n of fs.readdirSync(parent).filter((x) => UV_OLD_NAME.test(x))) {
+      void o.remove(path.join(parent, n)).then((why) => o.log(why ? `uv warm: ${why} (w8101; tried again at the next daemon start)` : `uv warm: deleted the old ${path.join(parent, n)} (w8101)`));
+    }
+  };
+  try {
+    const ino = fs.statSync(dir, { bigint: true }).ino;
+    if (fs.readFileSync(uvMadeFile(dir), 'utf8') === String(ino)) {
+      sweep();
+      return { ino };
+    }
+  } catch {
+    /* no folder or no file: made anew */
+  }
+  const old = path.join(parent, `uv-old-${(o.now ?? Date.now)()}`);
+  try {
+    fs.renameSync(dir, old);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return { refuse: `${dir} could not be moved aside (${(e as Error).message})` };
+  }
+  try {
+    fs.mkdirSync(dir);
+  } catch (e) {
+    return { refuse: `${dir} could not be made (${(e as Error).message})` };
+  }
+  const bad = await o.label(dir).catch((e: Error) => e.message);
+  if (bad) return { refuse: `${dir} could not be labelled Medium (${bad})` };
+  const ino = fs.statSync(dir, { bigint: true }).ino;
+  try {
+    fs.writeFileSync(uvMadeFile(dir), String(ino));
+  } catch (e) {
+    o.log(`uv warm: ${uvMadeFile(dir)} could not be written (${(e as Error).message}); ${dir} is made anew again by the next daemon (w8101)`);
+  }
+  sweep();
+  return { ino };
 }
 
 /**
