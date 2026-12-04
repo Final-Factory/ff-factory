@@ -284,10 +284,13 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
 }
 
 /**
- * w8066: a slot server's socket name in its slot's `sccache-tmp` on macOS (`srv-<tag>.sock`), as a regex source the Seatbelt
- * fence denies (server/workerFence.ts sccacheRules) and, with the tag in place of `[0-9a-f]+`, gives back to its own holder.
+ * w8066 (review w8167): on macOS every slot server's socket is in this folder of the worker root, in a folder of its holder's
+ * own (`<root>/sccache-sock/<tag>/<slot hash>.sock`, compileCache.ts slotServerAddr). The daemon makes it; the Seatbelt fence
+ * closes it to every fenced process but its holder's own folder (server/workerFence.ts sccacheRules), so no worker can name,
+ * link or rename another holder's socket: a rule on a socket's path alone does not hold while its folders are writable.
  */
-export const SLOT_SERVER_SOCKET_RE = '/sccache-tmp/srv-[0-9a-f]+\\.sock$';
+export const SLOT_SOCKET_DIR = 'sccache-sock';
+export const slotSocketRoot = (root: string) => path.join(root, SLOT_SOCKET_DIR);
 
 /** The holder's tag in its slot servers' socket names: 12 hex characters of the SHA-256 of its session id (FF_SESSION_ID). */
 export const slotServerTag = (holder: string) => createHash('sha256').update(holder).digest('hex').slice(0, 12);

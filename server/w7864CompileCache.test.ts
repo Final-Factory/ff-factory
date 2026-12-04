@@ -33,13 +33,24 @@ const OK = { ready: () => ({ ok: true, why: 'stamped' }) };
 /** The ports are the Windows form of a slot's server address; the other OSes' is a socket (the tests of `take` on linux and macOS). */
 const ENV = { sccache: '/w/tools/sccache-0.20.1/sccache', dir: '/w/cache/sccache', gb: 10, ports: { '2': 4702, '3': 4703, '12': 4712 } };
 
+/** macOS slot sockets' folder (compileCachePorts.ts slotSocketRoot) for these tests: short, as a socket path holds 103 bytes. */
+const shortTmp = (prefix: string) => {
+  try {
+    return fs.mkdtempSync(`/tmp/${prefix}`);
+  } catch {
+    return fs.mkdtempSync(path.join(os.tmpdir(), prefix)); // a fenced worker writes no /tmp: its own temp folder
+  }
+};
+const SOCK = process.platform === 'win32' ? 'C:/w/sccache-sock' : fs.realpathSync(shortTmp('w7864s-'));
+if (process.platform !== 'win32') process.on('exit', () => fs.rmSync(SOCK, { recursive: true, force: true }));
+
 function lines(o: Partial<CompileCacheLinesInput> = {}) {
   // a remote level lives in a conf file in the slot's temp folder, so a take with a url has one (a real take always does)
   const tmp = o.tmp ?? ((o.env as { url?: string } | undefined)?.url ? tmpDir('w7864-lines-') : undefined);
   const said: string[] = [];
   const probed: string[] = [];
   const started: { exe: string; env: Record<string, string> }[] = [];
-  const out = compileCacheLines({
+  const out = compileCacheLines({ sock: SOCK,
     slot: 'slot3',
     checkout: '/w/ffu-sandboxes/slot3/ffu',
     cargoHome: '/w/cache/cargo',
@@ -138,22 +149,25 @@ test('take on Linux: the server is an abstract UNIX socket of the holder\'s own 
   }
 });
 
-test('take on macOS: the server is a path socket srv-<tag>.sock in the slot\'s temp folder (SCCACHE_SERVER_UDS), never a port; a path past the 103 bytes sun_path holds is no cache', () => {
+test('take on macOS: the server is a path socket in the holder\'s own folder of the root\'s socket folder (SCCACHE_SERVER_UDS), never a port, and the take makes that folder; a path past the 103 bytes sun_path holds is no cache', () => {
   const tmp = tmpDir('w7864-mac-');
-  const want = `${tmp}/srv-${slotServerTag(HOLDER)}.sock`;
+  const want = slotServerAddr({ platform: 'darwin', tmp, sock: SOCK, holder: HOLDER });
+  assert.ok(want && 'uds' in want);
+  assert.equal(path.posix.dirname(want.uds), `${SOCK}/${slotServerTag(HOLDER)}`);
   const { out, said, started } = lines({ platform: 'darwin', tmp, holder: HOLDER });
   assert.deepEqual(said, []);
-  assert.ok(out.includes(`export SCCACHE_SERVER_UDS='${want}'`), out.join('\n'));
+  assert.ok(out.includes(`export SCCACHE_SERVER_UDS='${want.uds}'`), out.join('\n'));
   assert.ok(!out.some((l) => /SCCACHE_SERVER_PORT/.test(l)), 'no port');
-  assert.equal(started[0]!.env.SCCACHE_SERVER_UDS, want);
+  assert.equal(started[0]!.env.SCCACHE_SERVER_UDS, want.uds);
   assert.equal(started[0]!.env.SCCACHE_SERVER_PORT, undefined);
-  assert.equal(addrText({ uds: want }), `socket ${want}`);
-  const long = `/${'x'.repeat(100)}`;
-  const l = lines({ platform: 'darwin', tmp: long, holder: HOLDER });
+  assert.ok(fs.statSync(path.dirname(want.uds)).isDirectory(), 'the take made the holder\'s socket folder');
+  assert.equal(addrText(want), `socket ${want.uds}`);
+  const long = `/${'x'.repeat(80)}`;
+  const l = lines({ platform: 'darwin', tmp, sock: long, holder: HOLDER });
   assert.deepEqual(l.out, [UNSET]);
   assert.deepEqual(l.started, []);
   assert.match(l.said.join(''), /WARNING: the socket path in \/x+ is longer than 103 bytes: this build runs without the compile cache/);
-  assert.equal(slotServerAddr({ platform: 'darwin', tmp: `/${'x'.repeat(60)}`, holder: HOLDER }) !== undefined, true, 'a path that fits');
+  assert.equal(slotServerAddr({ platform: 'darwin', tmp, sock: `/${'x'.repeat(50)}`, holder: HOLDER }) !== undefined, true, 'a path that fits');
 });
 
 test('take: a slot\'s cap is far above the folder\'s (a READ_ONLY server whose cap is below it panics at start), whatever gb says', () => {
@@ -409,7 +423,7 @@ const HOLDER = 'test-holder';
 async function liveAddr(tmp: string, holder = HOLDER): Promise<{ at: SlotServerAddr; ports: Record<string, number> }> {
   fs.mkdirSync(tmp, { recursive: true });
   const port = process.platform === 'win32' ? await takePort() : undefined;
-  const at = slotServerAddr({ platform: process.platform, port, tmp, holder });
+  const at = slotServerAddr({ platform: process.platform, port, tmp, sock: SOCK, holder });
   assert.ok(at, `a socket address for ${tmp}`);
   return { at, ports: port === undefined ? {} : { '1': port } };
 }
@@ -470,7 +484,7 @@ test('startSccacheServer: a start that gets no server, exit 0 with empty stats (
   fs.mkdirSync(cache);
   const tmp = path.join(dir, 'tmp');
   const live = await liveAddr(tmp);
-  const out = compileCacheLines({ slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports: live.ports }, tmp, holder: HOLDER, say: (m) => void said.push(m), start: (e, env) => startSccacheServer(e, { ...env, FAKE_MODE: 'hang' }, 300) });
+  const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports: live.ports }, tmp, holder: HOLDER, say: (m) => void said.push(m), start: (e, env) => startSccacheServer(e, { ...env, FAKE_MODE: 'hang' }, 300) });
   assert.deepEqual(out, [UNSET]);
   assert.match(said.join(''), /WARNING: no sccache server could be had on (port|socket|abstract socket)/);
 });
@@ -629,7 +643,7 @@ test('take with the slot\'s address held by a listener that never answers: no sc
   await muteAt(t, at);
   const said: string[] = [];
   const t0 = Date.now();
-  const out = compileCacheLines({ slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
+  const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
   assert.deepEqual(out, [UNSET]);
   assert.equal(said.length, 1);
@@ -648,7 +662,7 @@ test('take: the server gets the slot\'s own temp folder, not the taker\'s (an ag
   const env: SlotCacheEnv = { sccache: exe, dir: cache, gb: 10, ports };
   const take = (o: Partial<CompileCacheLinesInput>) => {
     const said: string[] = [];
-    const out = compileCacheLines({ slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env, tmp: slotTmp, holder: HOLDER, say: (m) => void said.push(m), ...o });
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env, tmp: slotTmp, holder: HOLDER, say: (m) => void said.push(m), ...o });
     return { out, said };
   };
   // holder A's session folder is the TMPDIR its take ran with, and it is gone when its session ends
@@ -690,7 +704,7 @@ test('take: the server gets the slot\'s own temp folder, not the taker\'s (an ag
 
 test('take: a temp folder that cannot be made is no cache, warned; the folder is not exported to the build', () => {
   const said: string[] = [];
-  const out = compileCacheLines({ slot: 'slot3', checkout: '/w/ffu-sandboxes/slot3/ffu', platform: 'win32', env: ENV, dirOk: () => true, sccacheOk: () => true, start: () => true, tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => { throw new Error('EACCES'); }, say: (m) => void said.push(m) });
+  const out = compileCacheLines({ sock: SOCK, slot: 'slot3', checkout: '/w/ffu-sandboxes/slot3/ffu', platform: 'win32', env: ENV, dirOk: () => true, sccacheOk: () => true, start: () => true, tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => { throw new Error('EACCES'); }, say: (m) => void said.push(m) });
   assert.deepEqual(out, [UNSET]);
   assert.match(said[0]!, /WARNING: the slot's compile cache temp folder \/w\/ffu-sandboxes\/slot3\/sccache-tmp cannot be made/);
   const own = path.join(tmpDir('w7864-tmpenv-'), 'sccache-tmp');
@@ -710,13 +724,13 @@ test('take stops the slot\'s server first, where does not; release and sweep sto
   stops.length = 0;
   lines({ stop });
   assert.deepEqual(stops, [], 'where');
-  stopSlotServer({ slot: 'slot3', env: ENV, platform: 'win32', sccacheOk: () => true, stop });
+  stopSlotServer({ sock: SOCK, slot: 'slot3', env: ENV, platform: 'win32', sccacheOk: () => true, stop });
   assert.deepEqual(stops, [['/w/tools/sccache-0.20.1/sccache', { port: 4703 }]]);
   stops.length = 0;
-  stopSlotServer({ slot: 'slot9', env: ENV, platform: 'win32', sccacheOk: () => true, stop });
-  stopSlotServer({ slot: 'slot3', env: { dir: '/d' }, platform: 'win32', sccacheOk: () => true, stop });
-  stopSlotServer({ slot: 'slot3', env: ENV, platform: 'win32', sccacheOk: () => false, stop });
-  stopSlotServer({ slot: 'x', env: ENV, platform: 'win32', sccacheOk: () => true, stop });
+  stopSlotServer({ sock: SOCK, slot: 'slot9', env: ENV, platform: 'win32', sccacheOk: () => true, stop });
+  stopSlotServer({ sock: SOCK, slot: 'slot3', env: { dir: '/d' }, platform: 'win32', sccacheOk: () => true, stop });
+  stopSlotServer({ sock: SOCK, slot: 'slot3', env: ENV, platform: 'win32', sccacheOk: () => false, stop });
+  stopSlotServer({ sock: SOCK, slot: 'x', env: ENV, platform: 'win32', sccacheOk: () => true, stop });
   assert.deepEqual(stops, []);
 });
 
@@ -726,22 +740,22 @@ test('release and sweep stop a slot\'s server off Windows at its holder\'s socke
   const stop = (_e: string, at: SlotServerAddr) => void stops.push(at);
   for (const platform of ['linux', 'darwin'] as const) {
     stops.length = 0;
-    const input = { slot: 'slot3', env: ENV, platform, tmp, sccacheOk: () => true, stop };
+    const input = { slot: 'slot3', env: ENV, platform, tmp, sock: SOCK, sccacheOk: () => true, stop };
     stopSlotServer(input);
     assert.deepEqual(stops, [], `${platform}: no holder and no stamp`);
     stopSlotServer({ ...input, holder: 'A' });
-    assert.deepEqual(stops, [slotServerAddr({ platform, tmp, holder: 'A' })!], `${platform}: the holder given`);
+    assert.deepEqual(stops, [slotServerAddr({ platform, tmp, sock: SOCK, holder: 'A' })!], `${platform}: the holder given`);
     assert.ok('uds' in stops[0]!, `${platform}: a socket, not the port`);
     stops.length = 0;
     fs.writeFileSync(path.join(tmp, 'server-holder'), 'B\n');
     stopSlotServer(input);
-    assert.deepEqual(stops, [slotServerAddr({ platform, tmp, holder: 'B' })!], `${platform}: the stamp's holder`);
+    assert.deepEqual(stops, [slotServerAddr({ platform, tmp, sock: SOCK, holder: 'B' })!], `${platform}: the stamp's holder`);
     stopSlotServer({ ...input, holder: 'A' });
-    assert.deepEqual(stops[1], slotServerAddr({ platform, tmp, holder: 'A' }), `${platform}: the holder given over the stamp`);
+    assert.deepEqual(stops[1], slotServerAddr({ platform, tmp, sock: SOCK, holder: 'A' }), `${platform}: the holder given over the stamp`);
     fs.rmSync(path.join(tmp, 'server-holder'));
   }
   stops.length = 0;
-  stopSlotServer({ slot: 'slot3', env: ENV, platform: 'win32', tmp, holder: 'A', sccacheOk: () => true, stop });
+  stopSlotServer({ sock: SOCK, slot: 'slot3', env: ENV, platform: 'win32', tmp, holder: 'A', sccacheOk: () => true, stop });
   assert.deepEqual(stops, [{ port: 4703 }], 'Windows: the port, whoever holds it');
 });
 
@@ -1846,7 +1860,7 @@ test('real sccache: the slot\'s server starts READ_ONLY on a folder it cannot wr
   const { at, ports } = await liveAddr(slotTmp);
   try {
     const said: string[] = [];
-    const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
     assert.deepEqual(said, []);
     assert.equal(out[0], `export RUSTC_WRAPPER='${REAL!.replace(/\\/g, '/')}'`, 'the server came up, so the wrapper is printed');
     for (const l of out.slice(1)) {
@@ -1881,7 +1895,7 @@ test('real sccache: the slot\'s address held by a listener that never answers: t
   await muteAt(t, at);
   const said: string[] = [];
   const t0 = Date.now();
-  const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, say: (s) => void said.push(s) });
+  const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
   assert.deepEqual(out, [UNSET]);
   assert.equal(said.length, 1);
@@ -1903,7 +1917,7 @@ test('real sccache: a server left with a deleted TMPDIR is replaced by the next 
   const base = { SCCACHE_DIR: cache, ...Object.fromEntries(addrPairs(at)), SCCACHE_CACHE_SIZE: '1000000G', SCCACHE_BASEDIRS: dir, CARGO_INCREMENTAL: '0' };
   const take = (fresh: boolean) => {
     const said: string[] = [];
-    const out = compileCacheLines({ slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh, say: (m) => void said.push(m) });
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh, say: (m) => void said.push(m) });
     return { out, said };
   };
   // a READ_WRITE server (a runner's, or one a process started) is on the slot's port
@@ -1939,13 +1953,13 @@ test('real sccache: with a reachable cache server the slot\'s server runs disk,w
   fs.mkdirSync(slotTmp);
   const port = process.platform === 'win32' ? await takePort() : undefined;
   // a holder's server is at the slot's port on Windows (the next holder's take replaces it), elsewhere at a socket of the holder's own
-  const atOf = (holder: string) => slotServerAddr({ platform: process.platform, port, tmp: slotTmp, holder })!;
+  const atOf = (holder: string) => slotServerAddr({ platform: process.platform, port, tmp: slotTmp, sock: SOCK, holder })!;
   t.after(() => void ['A', 'B'].forEach((h) => run(REAL!, ['--stop-server'], atEnv(atOf(h))))); // always the slot's own addresses
   const store = await cacheStandIn(t, 200, 404); // a child process: the probe blocks this one
   const slotEnvOf = (url?: string): SlotCacheEnv => ({ sccache: REAL!, dir: cache, gb: 10, ports: port === undefined ? {} : { '1': port }, ...(url ? { url } : {}) });
   const take = (holder: string, url?: string, checkout = path.join(dir, 'co')) => {
     const said: string[] = [];
-    const out = compileCacheLines({ slot: 'slot1', checkout, cargoHome: path.join(dir, 'cargo'), platform: process.platform, env: slotEnvOf(url), tmp: slotTmp, fresh: true, holder, say: (m) => void said.push(m) });
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout, cargoHome: path.join(dir, 'cargo'), platform: process.platform, env: slotEnvOf(url), tmp: slotTmp, fresh: true, holder, say: (m) => void said.push(m) });
     return { out, said };
   };
   const stats = (holder: string) => {
@@ -2006,7 +2020,7 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
   const { at, ports } = await liveAddr(slotTmp);
   try {
     const said: string[] = [];
-    const out = compileCacheLines({ slot: 'slot1', checkout: slot.co, cargoHome: slot.cargo, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: slot.co, cargoHome: slot.cargo, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
     assert.deepEqual(said, []);
     const env: Record<string, string> = {};
     for (const l of out.slice(1)) {
@@ -2049,7 +2063,7 @@ test('real sccache: a cache server that accepts and never answers: the breaker s
   const checkout = path.join(dir, 'co');
   const lineOf = (url: string, fresh: boolean, holder = 'A', probe: ((u: string) => boolean) | undefined = undefined) => {
     const said: string[] = [];
-    const out = compileCacheLines({ slot: 'slot1', checkout, cargoHome: path.join(dir, 'cargo'), platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports, url }, tmp, fresh, holder, say: (m) => void said.push(m), ...(probe ? { probe } : {}) });
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout, cargoHome: path.join(dir, 'cargo'), platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports, url }, tmp, fresh, holder, say: (m) => void said.push(m), ...(probe ? { probe } : {}) });
     return { out, said };
   };
   const stats = () => {

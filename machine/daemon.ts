@@ -146,7 +146,7 @@ import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunners
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, slotPortsText, slotServerAddr, stampedHolder, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, realBreakerDeps } from './compileCacheBreaker.ts';
-import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
+import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
@@ -1620,6 +1620,14 @@ export class Daemon {
     const compilePorts = this.compilePorts;
     if (real && cfg.root) {
       const root = cfg.root;
+      // w8066 (review w8167): the slot servers' socket folder, which fenced workers cannot write (workerFence.ts sccacheRules)
+      if (process.platform === 'darwin') {
+        try {
+          fs.mkdirSync(slotSocketRoot(root), { recursive: true, mode: 0o700 });
+        } catch (e) {
+          log(`compile cache: the socket folder ${slotSocketRoot(root)} cannot be made, so no slot server starts on macOS (w8066): ${(e as Error).message}`);
+        }
+      }
       const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
       this.compileBreaker = new CacheBreaker(realBreakerDeps({
         sccache: () => env('FF_SCCACHE'),
@@ -1628,7 +1636,7 @@ export class Daemon {
         slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
           // w8066: the port on Windows; elsewhere the socket of the holder the slot's stamp names (the daemon is not fenced: it reaches any)
           const tmp = path.join(slotDir(root, id), 'sccache-tmp');
-          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: compilePorts.port(slotPortKey(root, id)) } : { tmp, holder: stampedHolder(tmp) }) });
+          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: compilePorts.port(slotPortKey(root, id)) } : { tmp, sock: slotSocketRoot(root), holder: stampedHolder(tmp) }) });
           return at === undefined ? [] : [{ id, at, checkout: slotCheckout(root, id), tmp }];
         }),
         log,

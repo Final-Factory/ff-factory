@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
 import { createHash } from 'node:crypto';
@@ -269,6 +270,8 @@ export interface CompileCacheLinesInput {
    * own, deleted when it ends) is gone for the next holder's builds ("Failed to create temp dir").
    */
   tmp?: string;
+  /** macOS: the worker root's socket folder (compileCachePorts.ts slotSocketRoot), where the slot server's socket goes (w8066). */
+  sock?: string;
   /**
    * A `take`: a server on the slot's port is stopped first and a fresh one started, unless it is the same holder's own working
    * one (not `where`, which a build may be running under and which never stops one).
@@ -287,8 +290,9 @@ const fwd = (p: string) => p.replace(/\\/g, '/');
 /**
  * w8066: where a slot's sccache server listens. On Windows its port (the registry's, FF_SCCACHE_SLOT_PORTS): the Low fence has no
  * network rule, so only Low agents run slot servers there (machine/daemon.ts slotEnv). On macOS and Linux a UNIX socket of its
- * holder's own, which the fence leaves its holder alone to reach: on macOS a path socket in the slot's temp folder,
- * `srv-<tag>.sock` (Seatbelt refuses every other holder's, server/workerFence.ts sccacheRules); on Linux an abstract socket, the
+ * holder's own, which the fence leaves its holder alone to reach: on macOS a path socket in the holder's own folder of the root's
+ * socket folder, `<sock>/<tag>/<slot hash>.sock` (Seatbelt closes every other holder's folder, server/workerFence.ts
+ * sccacheRules; compileCachePorts.ts slotSocketRoot); on Linux an abstract socket, the
  * literal `\x00` prefix sccache reads as one, which Landlock's abstract-socket scope refuses to every other domain
  * (machine/writeLock.ts). The TCP ports themselves are refused to fenced processes on both (compileCachePorts.ts fencedDenyTcpPorts).
  */
@@ -297,12 +301,14 @@ export type SlotServerAddr = { port: number } | { uds: string };
 /** The longest path a macOS UNIX socket address holds (sun_path is 104 bytes with its NUL). */
 const MAC_SOCKET_PATH_MAX = 103;
 
-export function slotServerAddr(o: { platform: NodeJS.Platform; port?: number | undefined; tmp?: string | undefined; holder?: string | undefined }): SlotServerAddr | undefined {
+export function slotServerAddr(o: { platform: NodeJS.Platform; port?: number | undefined; tmp?: string | undefined; holder?: string | undefined; sock?: string | undefined }): SlotServerAddr | undefined {
   if (o.platform === 'win32') return o.port === undefined ? undefined : { port: o.port };
   if (!o.tmp || !o.holder) return undefined;
   const tag = slotServerTag(o.holder);
-  if (o.platform === 'linux') return { uds: `\\x00ffw-sccache-${createHash('sha256').update(fwd(o.tmp)).digest('hex').slice(0, 12)}-${tag}` };
-  const p = `${fwd(o.tmp)}/srv-${tag}.sock`;
+  const slot = createHash('sha256').update(fwd(o.tmp)).digest('hex').slice(0, 12);
+  if (o.platform === 'linux') return { uds: `\\x00ffw-sccache-${slot}-${tag}` };
+  if (!o.sock) return undefined;
+  const p = `${fwd(o.sock)}/${tag}/${slot}.sock`;
   return Buffer.byteLength(p) <= MAC_SOCKET_PATH_MAX ? { uds: p } : undefined;
 }
 
@@ -434,9 +440,9 @@ export const stampedHolder = (tmp: string | undefined) => (tmp ? readText(`${fwd
  * Windows the slot's port; elsewhere the socket of the holder the stamp names (`holder` overrides it), which a fenced process
  * reaches only when it is its own: another holder's server ends by its idle timeout (SCCACHE_IDLE_TIMEOUT, 10 minutes).
  */
-export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; platform?: NodeJS.Platform; tmp?: string; holder?: string; sccacheOk?: (exe: string) => boolean; stop?: (exe: string, at: SlotServerAddr) => void }): void {
+export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; platform?: NodeJS.Platform; tmp?: string; sock?: string; holder?: string; sccacheOk?: (exe: string) => boolean; stop?: (exe: string, at: SlotServerAddr) => void }): void {
   const n = /^slot(\d+)$/.exec(i.slot)?.[1];
-  const at = n === undefined ? undefined : slotServerAddr({ platform: i.platform ?? process.platform, port: i.env.ports?.[String(Number(n))], tmp: i.tmp, holder: i.holder ?? stampedHolder(i.tmp) });
+  const at = n === undefined ? undefined : slotServerAddr({ platform: i.platform ?? process.platform, port: i.env.ports?.[String(Number(n))], tmp: i.tmp, sock: i.sock, holder: i.holder ?? stampedHolder(i.tmp) });
   const { sccache } = i.env;
   if (at === undefined || !sccache || !(i.sccacheOk ?? ((p: string) => fs.existsSync(p)))(sccache)) return;
   (i.stop ?? stopSccacheServer)(sccache, at);
@@ -548,11 +554,12 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     i.say(`ffu-slot: WARNING: the compile cache folder ${fwd(dir)} is missing or not readable: this build runs without the compile cache\n`);
     return none();
   }
-  const at = slotServerAddr({ platform: i.platform, port: i.env.ports?.[String(Number(n))], tmp: i.tmp, holder: i.holder });
+  const at = slotServerAddr({ platform: i.platform, port: i.env.ports?.[String(Number(n))], tmp: i.tmp, sock: i.sock, holder: i.holder });
   if (at === undefined) {
     const why = i.platform === 'win32'
       ? `${i.slot} has no compile cache server port (the daemon gives them to the agents it starts)`
-      : !i.holder || !i.tmp ? `${i.slot}'s compile cache server needs the session that takes it (FF_SESSION_ID) and the slot's temp folder` : `the socket path in ${fwd(i.tmp)} is longer than ${MAC_SOCKET_PATH_MAX} bytes`;
+      : !i.holder || !i.tmp ? `${i.slot}'s compile cache server needs the session that takes it (FF_SESSION_ID) and the slot's temp folder`
+      : !i.sock ? `${i.slot}'s compile cache server needs the worker root's socket folder` : `the socket path in ${fwd(i.sock)} is longer than ${MAC_SOCKET_PATH_MAX} bytes`;
     i.say(`ffu-slot: WARNING: ${why}: this build runs without the compile cache\n`);
     return none();
   }
@@ -578,6 +585,15 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
       (i.mkdir ?? ((d: string) => void fs.mkdirSync(d, { recursive: true })))(i.tmp);
     } catch {
       i.say(`ffu-slot: WARNING: the slot's compile cache temp folder ${fwd(i.tmp)} cannot be made: this build runs without the compile cache\n`);
+      return none();
+    }
+  }
+  // macOS: the holder's own folder in the root's socket folder (the daemon makes that one; the fence lets a holder make only its own).
+  if ('uds' in at && !at.uds.startsWith('\\x00')) {
+    try {
+      (i.mkdir ?? ((d: string) => void fs.mkdirSync(d, { recursive: true })))(path.posix.dirname(at.uds));
+    } catch {
+      i.say(`ffu-slot: WARNING: the compile cache socket folder ${path.posix.dirname(at.uds)} cannot be made: this build runs without the compile cache\n`);
       return none();
     }
   }

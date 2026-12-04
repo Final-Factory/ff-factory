@@ -847,10 +847,17 @@ reachable. Workers off that LAN build as they did before.
   loopback open (measured on m3: a fenced shell connected to a listener on pool port 4555), a CI runner's server sat on a
   pool port named in `<runner work>/.ff-compile-cache.env`, and every agent, fenced or not, had the slots' ports.
   - **Slot servers listen on their holder's own UNIX socket on macOS and Linux**, not a port (`compileCache.ts`
-    `slotServerAddr`, `SCCACHE_SERVER_UDS`): on macOS the path `<slot>/sccache-tmp/srv-<tag>.sock`, on Linux the abstract
-    name `ffw-sccache-<hash of the slot's temp folder>-<tag>`; `<tag>` is the first 12 hex digits of the SHA-256 of the
-    holder's `FF_SESSION_ID`. Seatbelt refuses every `srv-*.sock` in an `sccache-tmp` but the holder's own tag
-    (`workerFence.ts` `sccacheRules`); Landlock gives fenced agents `--scope-abstract-unix` (ABI 6+), so an abstract
+    `slotServerAddr`, `SCCACHE_SERVER_UDS`): on macOS the path `<root>/sccache-sock/<tag>/<hash of the slot's temp
+    folder>.sock`, on Linux the abstract name `ffw-sccache-<hash of the slot's temp folder>-<tag>`; `<tag>` is the first 12
+    hex digits of the SHA-256 of the holder's `FF_SESSION_ID`, the hash 12 hex digits of SHA-256. On macOS the daemon makes
+    `<root>/sccache-sock` (mode 0700) at its start, outside every folder workers write (it is not in `openChildren`), and
+    `take` makes the holder's `<tag>` folder in it. Seatbelt refuses writes, hard links (`file-link`, checked on the
+    link's source) and socket connections in the whole `sccache-sock` folder, then gives the holder's own `<tag>` folder
+    back (`workerFence.ts` `sccacheRules`). The socket's folder matters, not only its path: the first layout
+    (`<slot>/sccache-tmp/srv-<tag>.sock`, with a rule on the socket's name) sat in `ffu-sandboxes`, which every worker
+    writes, so a worker could hard-link the socket, or rename it or its folder, to a name the rule did not match and
+    connect (review w8167). Names in another holder's folder can be listed; a name gives no route in. Stale `<tag>`
+    folders are not swept yet (a few bytes each). Landlock gives fenced agents `--scope-abstract-unix` (ABI 6+), so an abstract
     socket made outside the agent's own domain is refused, and their `DISPLAY` is rewritten to its path form for X.
     A new holder does not stop a previous holder's server; it ends at its 600 s idle timeout. Windows keeps a port per slot
     (`FF_SCCACHE_SLOT_PORTS`).
@@ -860,10 +867,15 @@ reachable. Workers off that LAN build as they did before.
     Seatbelt rules on macOS and `ff-landlock.py --deny-tcp` (Landlock ABI 4+) in every write-lock rule on Linux. Where a
     fence cannot deny them the daemon writes no runner cache file, so runners build uncached (`runnerCacheSafe`):
     Windows with `workerIntegrity: "low"` (Low integrity has no port rule) and Linux with `writeLock` on a kernel below
-    Landlock ABI 4.
+    Landlock ABI 4. The port rule names ports, not addresses: it refuses those ports on every host, a remote one too
+    (a fenced worker cannot reach `example.com:4433` or `:4443`), and every loopback form (`127.0.0.1`, `0.0.0.0`, `::1`;
+    all three are in the live test). TCP Fast Open (`sendto` with `MSG_FASTOPEN`) connects without `connect(2)`;
+    the Linux live test sends it to a pool port and asserts it is refused.
   - **Tests**: `server/w8066SccacheFence.test.ts`. The whole macOS profile is compiled by libsandbox on every Mac run (inside
     a fenced worker too; m3, 2026-12-03); the kernel's refusals run on CI's macOS runner (worker-update.yml), since a fenced
-    worker cannot nest `sandbox-exec`, and on Linux where the kernel has ABI 4.
+    worker cannot nest `sandbox-exec`, and on Linux where the kernel has ABI 4. The macOS live test connects to
+    another holder's socket directly, through a symlink, through a hard link made in a slot folder, and after renaming
+    that holder's folder and the whole `sccache-sock` folder, and each is refused.
   The runners' servers are READ_WRITE only for a push to main, and then write only into the job's own folder (ci-actions#2),
   which the runner publishes after the job.
 - **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME

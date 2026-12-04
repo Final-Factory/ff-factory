@@ -54,6 +54,7 @@ import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPin
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { type SlotCacheEnv, type SlotServerAddr, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
+import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
@@ -336,6 +337,7 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh
     ...(c.stop ? { stop: c.stop } : {}),
     ...(c.mkdir ? { mkdir: c.mkdir } : {}),
     tmp: path.join(slotDir(d.root, id), 'sccache-tmp'),
+    sock: slotSocketRoot(d.root),
     holder: d.session,
     fresh,
     say: d.say,
@@ -346,7 +348,7 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh
 export function stopCacheServers(d: FfuSlotDeps, ids: readonly string[]): void {
   if (!d.cache) return;
   const c = d.cache;
-  for (const slot of ids) stopSlotServer({ slot, env: c.env, platform: c.platform ?? process.platform, tmp: path.join(slotDir(d.root, slot), 'sccache-tmp'), ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}), ...(c.stop ? { stop: c.stop } : {}) });
+  for (const slot of ids) stopSlotServer({ slot, env: c.env, platform: c.platform ?? process.platform, tmp: path.join(slotDir(d.root, slot), 'sccache-tmp'), sock: slotSocketRoot(d.root), ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}), ...(c.stop ? { stop: c.stop } : {}) });
 }
 
 export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {
