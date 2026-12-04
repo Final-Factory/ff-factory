@@ -187,8 +187,9 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, dropUvMade, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
+import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
@@ -5159,8 +5160,6 @@ export class Daemon {
       this.sharedLockMemo = asked === 'on' && blockers.length ? 'warn' : asked;
       const line = sharedLockLine(asked, blockers);
       if (line) log(line);
-      // w8101 (review w8203): Low workers may open cache/uv for write from now on; the next daemon with the lock on makes it anew.
-      if (this.sharedLockMemo !== 'on' && this.cfg.root && process.platform === 'win32') dropUvMade(workerUvCacheDir(this.cfg.root), log);
       if (this.sharedLockMemo !== 'off' && this.cfg.root) this.stopSharedWatch = watchShared(sharedLockedFolders(this.cfg.root), (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
     }
     return this.sharedLockMemo;
@@ -5506,7 +5505,17 @@ export class Daemon {
           icacls: (d) => run('icacls', [d], { timeoutMs: 60_000 }),
           fresh: () => this.uvFreshTree(dir),
         });
-        return no ? { refuse: no } : { cmd, argv };
+        if (no) return { refuse: no };
+        // Review w8212 must-fix 2b: cache/uv held open (no delete sharing) for the whole run, and the one held must be the
+        // one this process made: a Low worker that relabels cache cannot swap it for its own mid-way.
+        const held = await holdDir(dir);
+        if ('refuse' in held) return { refuse: `${held.refuse}: not run as the daemon (w8101)` };
+        if (held.id !== this.uvFresh?.id) {
+          held.release();
+          this.uvFresh = undefined;
+          return { refuse: `${dir} is not the folder this daemon made (file id ${held.id}), so it is made anew at the next run: not run as the daemon (w8101)` };
+        }
+        return { cmd, argv, done: held.release };
       }
       if (asDaemon) return { cmd, argv };
       if (process.platform === 'win32') {
@@ -5518,39 +5527,32 @@ export class Daemon {
     };
   }
 
-  private uvFresh?: { dir: string; ino: bigint };
+  private uvFresh?: { dir: string; id: string };
   private uvFreshBusy?: Promise<string | undefined>;
   /**
-   * Review w8203: the workers' `cache/uv` as one a daemon with the shared lock on made itself (uvFreshCache): checked once
-   * per process, and again whenever the folder there is no longer that one (another file id). Labelling an old tree Medium
-   * is not enough: a Low handle opened in it before the lock was on outlives any relabel. The shared lock is decided once
-   * per process (sharedLock), and a process with it off deletes the record first (dropUvMade).
+   * Reviews w8203 and w8212: the workers' `cache/uv` made anew by this daemon process (uvFreshCache), once, at the first
+   * run that writes it as the daemon; its file id is kept in memory only (nothing on disk a Low worker could forge or pin)
+   * and checked by every run while it holds the folder open (uvRunAs). A run that finds another folder there forgets it,
+   * so the next run makes it anew. The shared lock is decided once per process (sharedLock), so a process with it on has
+   * had it on since before it made the folder.
    */
   private uvFreshTree(dir: string): Promise<string | undefined> {
-    if (this.uvFresh?.dir === dir) {
-      try {
-        if (fs.statSync(dir, { bigint: true }).ino === this.uvFresh.ino) return Promise.resolve(undefined);
-      } catch {
-        /* gone: made anew below */
-      }
-      this.uvFresh = undefined;
-    }
+    if (this.uvFresh?.dir === dir) return Promise.resolve(undefined);
     this.uvFreshBusy ??= (async () => {
-      const { icaclsOf, labelTree } = await import('../server/transcriptLabels.ts');
-      const icacls = icaclsOf((cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 }));
       const r = await uvFreshCache(dir, {
-        label: async (d) => {
-          const found: string[] = [];
-          const odd: string[] = [];
-          const links = await labelTree(d, 'medium', icacls, currentAccount(), found, odd, { oneCall: true });
-          return links || odd.length ? `${[...found, ...odd][0]} inside is a link, a junction or a trick name` : undefined;
+        make: (d) => makeLabelledDir(d),
+        id: async (d) => {
+          const h = await holdDir(d);
+          if ('refuse' in h) return h;
+          h.release();
+          return { id: h.id };
         },
         remove: (old) => noFollowDelete(old),
         log,
       });
       if ('refuse' in r) return r.refuse;
-      this.uvFresh = { dir, ino: r.ino };
-      log(`uv warm: ${dir} is one a daemon with the shared lock on made, Medium from birth (w8101, review w8203)`);
+      this.uvFresh = { dir, id: r.id };
+      log(`uv warm: ${dir} made anew by this daemon with the shared lock on, Medium from birth (w8101, reviews w8203 and w8212)`);
       return undefined;
     })()
       .catch((e: Error) => e.message)
@@ -5559,7 +5561,6 @@ export class Daemon {
       });
     return this.uvFreshBusy;
   }
-
 
   private workerCopy(): WorkerCopy {
     return workerCopier({

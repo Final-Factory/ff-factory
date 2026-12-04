@@ -1370,18 +1370,25 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   would, never as the daemon (macOS: the fence without the shared lock's rules; Linux: ff-landlock.py with `/dev` and
   `<root>/cache` writable). On Windows they run as the daemon only with the worker fence on (a failed
   setup still ends its wait), no link or junction on the way from the root down to `cache`, `cache` reading a Medium
-  label of its own (so no Low worker can make anything in it), and `cache/uv` a folder a daemon with the lock on made
-  itself (`uvFreshCache`, review w8203). Labelling an old tree Medium is not enough: Windows checks a label only when a
-  handle is opened, so a Low worker that opened a folder in it while it was Low-writable (the lock off, or a failed Low
-  setup) keeps a write handle across any relabel and can make an emptied folder a junction later (measured on BEAST by
-  w8203). So the daemon moves the old `cache/uv` aside as `cache/uv-old-<ms>`, makes a new one, Medium from birth, labels
-  it Medium explicitly and writes its file id to `cache/uv-made-by-daemon`; later daemons with the lock on keep a
-  `cache/uv` whose id that file names, and every daemon with the lock not on deletes it before its Low setup runs. A
-  move Windows refuses (any file still open inside, a running uvx tool's included: EPERM, measured on LothDesktop)
-  refuses the run, tried again at the next warm. The old trees are deleted in the background by `noFollowDelete`
-  (machine/noFollowDelete.ts), which opens each entry by name relative to its folder's own handle without following
-  reparse points, so a junction made mid-way is deleted as itself. `cache/uv` must then read a Medium label of its own
-  (`uvSharedWindowsRefusal`, reviews w8183, w8192 and w8203). With workers at Medium they are
+  label of its own (a check of the moment only: see below), and `cache/uv` a folder this daemon process made itself
+  (`uvFreshCache`, reviews w8203 and w8212). Labelling an old tree Medium is not enough: Windows checks a label only
+  when a handle is opened, so a Low worker that opened a folder in it while it was Low-writable (the lock off, or a
+  failed Low setup) keeps a write handle across any relabel and can make an emptied folder a junction later (measured on
+  BEAST by w8203). Nor is a record on disk: `cache` is Low-writable while the lock is off, so a worker could forge one
+  or hold it open so it cannot be deleted (w8212 must-fix 1). So once per daemon process, at its first such run, the
+  daemon moves the old `cache/uv` aside as `cache/uv-old-<ms>` and makes a new one with its Medium label in the same
+  call (CreateDirectoryW with the label in its security descriptor, `machine/uvDirWin.ts` `makeLabelledDir`), so it
+  never inherits whatever `cache` reads at that moment; it keeps the folder's file id in memory only. A worker that has
+  held a WRITE_OWNER handle on `cache` since the lock was off can put a Low label back on `cache` (w8212 must-fix 2), so
+  every run (the copy, the prune) holds `cache/uv` open without delete sharing for its whole length (`holdDir`: nothing
+  can move it aside meanwhile, EBUSY measured on LothDesktop; a junction there is refused) and runs only when the held
+  folder's id is the one made (else it is forgotten and made anew at the next run). Under the shared lock sandbox agents
+  run uv from their own clones (`cache/slots/<sandbox>/uv`), so only the daemon opens `cache/uv`; a move Windows refuses
+  (a file still open inside: EPERM, measured on LothDesktop) refuses the run, tried again at the next warm. The old trees
+  are deleted in the background by `noFollowDelete` (machine/noFollowDelete.ts), which opens each entry by name relative
+  to its folder's own handle without following reparse points, so a junction made mid-way is deleted as itself.
+  `cache/uv` must then read a Medium label of its own
+  (`uvSharedWindowsRefusal`, reviews w8183, w8192, w8203 and w8212). With workers at Medium they are
   refused when a link or junction is inside it (`uvLinkInside`; the agents' cache on LothDesktop held none, 18,437
   entries walked in 14 s, measured). Other accounts with Modify on the root (Authenticated Users on LothDesktop) could
   still race a daemon run there, as they could replace the pinned uv under `<root>/tools` it runs. The copy reads each folder's names from its Dirents (lstat misses a Windows junction) and stops at a

@@ -414,6 +414,18 @@ test('w8101 (r422 finding 6): the prune of the workers\' cache runs with their r
     assert.equal(await q.maybe(false), undefined);
     assert.equal(ran.length, 1, 'refused: not run as the daemon instead');
     assert.match(lines.at(-1)!, /no Low copy of uv/);
+    // w8212: the daemon's hold on cache/uv (done) ends once the prune has run, failed or not; so does the copy's.
+    let released = 0;
+    const r = new UvCachePruner({ dir, uv: () => '/bin/uv', run: async () => { throw new Error('boom'); }, log: (l) => lines.push(l), as: async (c, a) => ({ cmd: c, argv: a, done: () => released++ }) });
+    await r.maybe(false)?.catch(() => undefined);
+    assert.equal(released, 1);
+    const { copyUvCacheEntries } = await import('../machine/sharedCaches.ts');
+    const from = path.join(dir, 'from');
+    fs.mkdirSync(from);
+    await assert.rejects(copyUvCacheEntries(from, path.join(dir, 'to'), { as: async () => ({ cmd: process.execPath, argv: ['-e', 'process.exit(4)'], done: () => released++ }) }), /the copy failed/);
+    assert.equal(released, 2);
+    await copyUvCacheEntries(from, path.join(dir, 'to'), { as: async (c, a) => ({ cmd: c, argv: a, done: () => released++ }) });
+    assert.equal(released, 3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -507,7 +519,7 @@ test('w8101 (r425 sweep): cache/uv with the shared lock on runs as a worker lock
   const body = src.slice(src.indexOf('private uvRunAs('), src.indexOf('private workerCopy('));
   assert.match(body, /if \(process\.platform !== 'win32'\) return uvSharedOnArgv\(/);
   assert.match(body, /await this\.fenceReady;\s+const no = await uvSharedWindowsRefusal\(dir, \{\s+lowWanted: lowCopiesWanted\(this\.cfg, 'win32'\),\s+fenceState: this\.fence\.state\.state,\s+root: root!,\s+icacls: .*\s+fresh: \(\) => this\.uvFreshTree\(dir\),/);
-  assert.match(body, /return no \? \{ refuse: no \} : \{ cmd, argv \};/);
+  assert.match(body, /if \(no\) return \{ refuse: no \};/);
   assert.ok(body.indexOf('uvSharedOnArgv(') < body.indexOf('if (asDaemon) return { cmd, argv };'), 'before the plain daemon run');
 });
 
@@ -569,62 +581,55 @@ test('w8101 (w8183 must-fix 3, w8192, w8203): on Windows cache/uv runs as the da
   // The daemon's wiring: the fence state, the root, and a cache/uv it made itself, kept while its file id is the same.
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
   const body = src.slice(src.indexOf('private uvFreshTree('), src.indexOf('private workerCopy('));
-  assert.match(body, /if \(fs\.statSync\(dir, \{ bigint: true \}\)\.ino === this\.uvFresh\.ino\) return Promise\.resolve\(undefined\);/);
-  assert.match(body, /const r = await uvFreshCache\(dir, \{/);
-  assert.match(body, /labelTree\(d, 'medium', icacls, currentAccount\(\), found, odd, \{ oneCall: true \}\)/);
+  // Once per process, kept in memory only (w8212 must-fix 1): no record on disk, and no dropUvMade left anywhere.
+  assert.match(body, /if \(this\.uvFresh\?\.dir === dir\) return Promise\.resolve\(undefined\);/);
+  assert.match(body, /const r = await uvFreshCache\(dir, \{\s+make: \(d\) => makeLabelledDir\(d\),/);
   assert.match(body, /remove: \(old\) => noFollowDelete\(old\),/);
-  assert.match(body, /if \('refuse' in r\) return r\.refuse;\s+this\.uvFresh = \{ dir, ino: r\.ino \};/);
-  // Before the Low setup reads the lock (lowTargets' sharedLock), a process with it not on deletes the record.
-  assert.match(src, /if \(this\.sharedLockMemo !== 'on' && this\.cfg\.root && process\.platform === 'win32'\) dropUvMade\(workerUvCacheDir\(this\.cfg\.root\), log\);/);
+  assert.match(body, /if \('refuse' in r\) return r\.refuse;\s+this\.uvFresh = \{ dir, id: r\.id \};/);
+  assert.doesNotMatch(src, /dropUvMade|uvMadeFile|uv-made-by-daemon/);
+  // Every run holds cache/uv open and checks it is the one made (w8212 must-fix 2b); another one is forgotten and refused.
+  const run = src.slice(src.indexOf('private uvRunAs('), src.indexOf('private uvFresh?:'));
+  assert.match(run, /if \(no\) return \{ refuse: no \};\s+[^]*?const held = await holdDir\(dir\);\s+if \('refuse' in held\) return \{ refuse: [^]*?if \(held\.id !== this\.uvFresh\?\.id\) \{\s+held\.release\(\);\s+this\.uvFresh = undefined;\s+return \{ refuse: [^]*?return \{ cmd, argv, done: held\.release \};/);
 });
 
-test('w8101 (w8203): uvFreshCache moves the old cache/uv aside, makes and labels a new one, records it, keeps it while recorded and deletes every old one in the background', async () => {
-  const { uvFreshCache, uvMadeFile, dropUvMade } = await import('../machine/sharedCaches.ts');
+test('w8101 (w8203, w8212): uvFreshCache moves the old cache/uv aside, makes a new one with its label, answers its id and deletes every old one in the background', async () => {
+  const { uvFreshCache } = await import('../machine/sharedCaches.ts');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvfresh-'));
   try {
     const dir = path.join(tmp, 'uv');
     fs.mkdirSync(path.join(dir, 'archive-v0', 'a'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'archive-v0', 'a', 'f'), 'x');
-    const before = fs.statSync(dir, { bigint: true }).ino;
     fs.mkdirSync(path.join(tmp, 'uv-old-5'));
     fs.mkdirSync(path.join(tmp, 'uv-tools'));
-    const labelled: string[] = [];
+    const made: string[] = [];
     const removed: string[] = [];
     const lines: string[] = [];
     const o = {
-      label: (d: string) => (labelled.push(d), Promise.resolve(undefined)),
+      make: (d: string) => (made.push(d), fs.mkdirSync(d), Promise.resolve(undefined)),
+      id: (d: string) => Promise.resolve({ id: `id-of-${path.basename(d)}-${made.length}` }),
       remove: (old: string) => (removed.push(old), Promise.resolve(old.endsWith('5') ? 'uv-old-5 was not deleted whole' : undefined)),
-      log: (l: string) => lines.push(l),
+      log: (l: string) => {
+        lines.push(l);
+      },
       now: () => 7,
     };
-    const r = await uvFreshCache(dir, o);
-    assert.ok('ino' in r && r.ino !== before, 'a new folder');
+    assert.deepEqual(await uvFreshCache(dir, o), { id: 'id-of-uv-1' });
     assert.deepEqual(fs.readdirSync(dir), []);
     assert.equal(fs.readFileSync(path.join(tmp, 'uv-old-7', 'archive-v0', 'a', 'f'), 'utf8'), 'x');
-    assert.deepEqual(labelled, [dir]);
+    assert.deepEqual(made, [dir]);
     assert.deepEqual(removed.sort(), [path.join(tmp, 'uv-old-5'), path.join(tmp, 'uv-old-7')]);
     await new Promise((res) => setImmediate(res));
     assert.equal(lines.filter((l) => /not deleted whole.*tried again/.test(l)).length, 1);
-    // Recorded: the next daemon process keeps it, nothing moved or labelled (a daemon with the lock on made it).
-    assert.equal(fs.readFileSync(uvMadeFile(dir), 'utf8'), String((r as { ino: bigint }).ino));
+    // No record: every call makes it anew (the daemon calls it once per process), whatever a worker left beside it.
     fs.writeFileSync(path.join(dir, 'CACHEDIR.TAG'), 'x');
-    labelled.length = 0;
-    assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 11 }), r);
-    assert.deepEqual([labelled, fs.existsSync(path.join(tmp, 'uv-old-11'))], [[], false]);
-    // A daemon with the lock not on deletes the record: the next one makes it anew. A record of another folder: anew too.
-    dropUvMade(dir, (l) => lines.push(l));
-    assert.equal(fs.existsSync(uvMadeFile(dir)), false);
-    dropUvMade(dir, (l) => lines.push(l));
-    const r2 = await uvFreshCache(dir, { ...o, now: () => 12 });
-    assert.ok('ino' in r2 && r2.ino !== (r as { ino: bigint }).ino && fs.existsSync(path.join(tmp, 'uv-old-12', 'CACHEDIR.TAG')));
-    fs.writeFileSync(uvMadeFile(dir), '123');
-    assert.ok(fs.existsSync(path.join(tmp, 'uv-old-13')) === false && 'ino' in (await uvFreshCache(dir, { ...o, now: () => 13 })) && fs.existsSync(path.join(tmp, 'uv-old-13')));
-    // Not there: made. A label that fails, or a name taken: refused.
+    fs.writeFileSync(path.join(tmp, 'uv-made-by-daemon'), 'forged');
+    assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 11 }), { id: 'id-of-uv-2' });
+    assert.ok(fs.existsSync(path.join(tmp, 'uv-old-11', 'CACHEDIR.TAG')));
+    // Not there: made. A make that fails (a name taken meanwhile), an id that cannot be read, or a move refused: refused.
     fs.rmSync(dir, { recursive: true });
-    assert.ok('ino' in (await uvFreshCache(dir, { ...o, now: () => 8 })));
-    fs.rmSync(uvMadeFile(dir));
-    assert.match((await uvFreshCache(dir, { ...o, now: () => 9, label: () => Promise.resolve('icacls exit 5') }) as { refuse: string }).refuse, /could not be labelled Medium \(icacls exit 5\)/);
-    assert.equal(fs.existsSync(uvMadeFile(dir)), false);
+    assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 8 }), { id: 'id-of-uv-3' });
+    assert.match((await uvFreshCache(dir, { ...o, now: () => 9, make: () => Promise.resolve('could not make it (Win32 error 183)') }) as { refuse: string }).refuse, /could not be made with a Medium label \(could not make it \(Win32 error 183\)\)/);
+    assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 10, id: () => Promise.resolve({ refuse: 'a junction' }) }), { refuse: 'a junction' });
     assert.match((await uvFreshCache(dir, { ...o, now: () => 7 }) as { refuse: string }).refuse, /could not be moved aside/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
