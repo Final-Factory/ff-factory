@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -1277,12 +1277,12 @@ test('port registry (w8216): a rename Windows refuses for a moment (a reader has
   // once the one 200 ms wait is spent (a deadline of the rename's own would make it 350)
   const { file } = reg(t);
   const lock = `${file}.lock`;
-  const open = fs.openSync;
+  const link = fs.linkSync;
   let busy = 0;
-  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
-    if (String(p) === lock && a[0] === 'wx' && busy++ < 10) throw Object.assign(new Error('EEXIST: file already exists, open'), { code: 'EEXIST' });
-    return (open as (...x: unknown[]) => number)(p, ...a);
-  }) as typeof fs.openSync);
+  t.mock.method(fs, 'linkSync', ((s: fs.PathLike, p: fs.PathLike) => {
+    if (String(p) === lock && busy++ < 10) throw Object.assign(new Error('EEXIST: file already exists, link'), { code: 'EEXIST' });
+    return link(s, p);
+  }) as typeof fs.linkSync);
   t.mock.method(fs, 'renameSync', ((_a: fs.PathLike, b: fs.PathLike) => {
     throw Object.assign(new Error(`EPERM ${String(b)}`), { code: 'EPERM' });
   }) as typeof fs.renameSync);
@@ -1303,7 +1303,7 @@ test('port registry (w8216 review): a lock whose token cannot be written is remo
   const lockFds = new Set<number>();
   t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
     const fd = (open as (...x: unknown[]) => number)(p, ...a);
-    if (String(p) === lock) lockFds.add(fd);
+    if (String(p).startsWith(`${lock}.new-`)) lockFds.add(fd); // w8234: the token is written under the call's own name, then linked
     return fd;
   }) as typeof fs.openSync);
   t.mock.method(fs, 'writeSync', ((fd: number, ...a: unknown[]) => {
@@ -1356,21 +1356,21 @@ test('port registry (w8216): making the lock Windows refuses for a moment (a loc
   for (const platform of ['win32', 'linux', 'darwin'] as const) {
     const { file } = reg(t);
     const lock = `${file}.lock`;
-    const open = fs.openSync;
+    const link = fs.linkSync;
     let refused = 0;
     // the name is there while it is refused (a lock being deleted), gone once the refusals end
     fs.writeFileSync(lock, 'being deleted');
-    t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    t.mock.method(fs, 'linkSync', ((s: fs.PathLike, p: fs.PathLike) => {
       if (String(p) === lock && refused === 2) {
         refused++;
         fs.rmSync(lock, { force: true });
       }
       if (String(p) === lock && refused < 2) {
         refused++;
-        throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' });
+        throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' });
       }
-      return (open as (...x: unknown[]) => number)(p, ...a);
-    }) as typeof fs.openSync);
+      return link(s, p);
+    }) as typeof fs.linkSync);
     let now = Date.now();
     const got = portRegistry(file, { platform, now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('k');
     t.mock.restoreAll();
@@ -1384,16 +1384,15 @@ test('port registry (w8216 review): a holder whose lock was taken over never mov
   fs.writeFileSync(file, 'not json');
   const lock = `${file}.lock`;
   // another process takes the lock over right after this one made it (it reads the file under the lock next)
-  const write = fs.writeSync;
-  t.mock.method(fs, 'writeSync', ((fd: number, ...a: unknown[]) => {
-    const n = (write as (...x: unknown[]) => number)(fd, ...a);
-    if (fs.existsSync(lock) && fs.fstatSync(fd).ino === fs.statSync(lock).ino) {
+  const link = fs.linkSync;
+  t.mock.method(fs, 'linkSync', ((s: fs.PathLike, p: fs.PathLike) => {
+    link(s, p);
+    if (String(p) === lock) {
       t.mock.restoreAll();
       fs.rmSync(lock);
       fs.writeFileSync(lock, 'the new holder');
     }
-    return n;
-  }) as typeof fs.writeSync);
+  }) as typeof fs.linkSync);
   assert.equal(portRegistry(file).port('k'), undefined);
   t.mock.restoreAll();
   assert.equal(fs.readFileSync(file, 'utf8'), 'not json', 'left where it is');
@@ -1430,11 +1429,11 @@ test('port registry (w8216 review 3): a live lock moved aside by a waiter that j
 test('port registry (w8223): the lock wait runs on a monotonic clock: a wall clock stepped back never stretches it', (t) => {
   const { file } = reg(t);
   const lock = `${file}.lock`;
-  const open = fs.openSync;
-  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
-    if (String(p) === lock && a[0] === 'wx') throw Object.assign(new Error('EEXIST: file already exists, open'), { code: 'EEXIST' });
-    return (open as (...x: unknown[]) => number)(p, ...a);
-  }) as typeof fs.openSync);
+  const link = fs.linkSync;
+  t.mock.method(fs, 'linkSync', ((s: fs.PathLike, p: fs.PathLike) => {
+    if (String(p) === lock) throw Object.assign(new Error('EEXIST: file already exists, link'), { code: 'EEXIST' });
+    return link(s, p);
+  }) as typeof fs.linkSync);
   // injected: the wall clock goes back an hour at every wait, the monotonic one forward by the wait
   let wall = Date.now();
   let mono = 0;
@@ -1464,11 +1463,11 @@ test('port registry (w8223): the lock wait runs on a monotonic clock: a wall clo
 test('port registry (w8216 review 3): a Windows refusal to make the lock with no lock there is tried only a few times, never the whole wait', (t) => {
   const { file } = reg(t);
   const lock = `${file}.lock`;
-  const open = fs.openSync;
-  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
-    if (String(p) === lock && a[0] === 'wx') throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' });
-    return (open as (...x: unknown[]) => number)(p, ...a);
-  }) as typeof fs.openSync);
+  const link = fs.linkSync;
+  t.mock.method(fs, 'linkSync', ((s: fs.PathLike, p: fs.PathLike) => {
+    if (String(p) === lock) throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' });
+    return link(s, p);
+  }) as typeof fs.linkSync);
   const waits: number[] = [];
   let now = Date.now();
   assert.equal(portRegistry(file, { platform: 'win32', now: () => now, sleep: (ms) => (waits.push(ms), void (now += ms)), lockWaitMs: 500 }).port('k'), undefined);
@@ -1572,15 +1571,15 @@ test('port registry (w8216 review 6): a Windows refusal to make the lock while a
   const { file } = reg(t);
   const lock = `${file}.lock`;
   fs.writeFileSync(lock, 'a live holder');
-  const open = fs.openSync;
+  const link = fs.linkSync;
   let refused = 0;
-  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
-    if (String(p) === lock && a[0] === 'wx') {
-      if (++refused <= 8) throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' });
+  t.mock.method(fs, 'linkSync', ((s: fs.PathLike, p: fs.PathLike) => {
+    if (String(p) === lock) {
+      if (++refused <= 8) throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' });
       fs.rmSync(lock, { force: true });
     }
-    return (open as (...x: unknown[]) => number)(p, ...a);
-  }) as typeof fs.openSync);
+    return link(s, p);
+  }) as typeof fs.linkSync);
   let now = Date.now();
   const got = portRegistry(file, { platform: 'win32', now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 500 }).port('k');
   t.mock.restoreAll();
@@ -1656,6 +1655,272 @@ test('port registry (w8232 review): a live regular lock that lstat cannot see bu
   assert.equal(got, undefined);
   assert.ok(looks > 0, 'the code looked at the lock through the mock');
   assert.equal(fs.readFileSync(lock, 'utf8'), 'live holder', 'the live lock is untouched');
+});
+
+test('port registry (w8234): a link at the lock whose target is gone is removed without following it: nothing made at its target, a port the first time', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  const target = path.join(path.dirname(file), 'gone');
+  if (process.platform === 'win32') {
+    // lstat of such a junction answers ENOENT and making a file there makes a folder at its target (measured on BEAST's ReFS)
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, lock, 'junction');
+    fs.rmdirSync(target);
+  } else fs.symlinkSync(target, lock);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('new');
+  assert.equal(got, POOL_BASE + 1, 'a port the first time');
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
+  assert.ok(!fs.readdirSync(path.dirname(file)).some((f) => f === path.basename(lock) || f.includes('.stale-')), 'the link is gone, none left aside');
+});
+
+test('port registry (w8234): a link at ports.json whose target is gone is removed and the registry begun again: a port, call after call', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const target = path.join(path.dirname(file), 'gone');
+  if (process.platform === 'win32') {
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, file, 'junction');
+    fs.rmdirSync(target);
+  } else fs.symlinkSync(target, file);
+  let now = Date.now();
+  const r = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 });
+  assert.equal(r.port('a'), POOL_BASE);
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('b'), POOL_BASE + 1);
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
+  assert.ok(fs.lstatSync(file).isFile(), 'ports.json is a regular file now');
+});
+
+/** For the rest of test `t`, the real empty folder at `name` looks like a junction whose target is gone: on a Dev Drive (ReFS)
+ * the code's own lstat finds no entry while its folder lists it, and stat finds no target (measured on BEAST). */
+function danglingAt(t: TestContext, name: string): void {
+  const lstat = fs.lstatSync;
+  const stat = fs.statSync;
+  const isDir = () => (stat as (...x: unknown[]) => fs.Stats | undefined)(name, { throwIfNoEntry: false })?.isDirectory();
+  const enoent = () => Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    const o = a[0] as { bigint?: boolean } | undefined;
+    if (String(p) === name && (o === undefined || o.bigint) && isDir()) throw enoent();
+    return (lstat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.lstatSync);
+  t.mock.method(fs, 'statSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === name && a[0] === undefined && isDir()) throw enoent();
+    return (stat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.statSync);
+}
+
+test('port registry (w8234): the lock is never made at a name lstat cannot see but its folder lists, on any file system', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.mkdirSync(lock);
+  danglingAt(t, lock);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('new');
+  t.mock.restoreAll();
+  assert.ok(!fs.existsSync(lock) || fs.readdirSync(lock).length === 0, 'nothing made in the listed name');
+  assert.equal(got, POOL_BASE + 1);
+});
+
+test('port registry (w8234): a name at ports.json lstat cannot see but its folder lists is removed under the lock, on any file system', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(file, { recursive: true });
+  danglingAt(t, file);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k');
+  t.mock.restoreAll();
+  assert.equal(got, POOL_BASE);
+  assert.ok(fs.lstatSync(file).isFile());
+});
+
+test('port registry (w8234): a junction at ports.json that lstat calls a folder (NTFS, a Low-integrity worker\'s) whose target is gone is removed, on any file system', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(file, { recursive: true });
+  const stat = fs.statSync;
+  const real = fs.realpathSync.native;
+  const isDir = () => (stat as (...x: unknown[]) => fs.Stats | undefined)(file, { throwIfNoEntry: false })?.isDirectory();
+  // lstat answers a folder (the real one); realpath and stat find no target, as for a dangling junction (fsLink.ts isLink)
+  t.mock.method(fs, 'statSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === file && a[0] === undefined && isDir()) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+    return (stat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.statSync);
+  t.mock.method(fs.realpathSync, 'native', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === file && isDir()) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+    return (real as (...x: unknown[]) => string)(p, ...a);
+  }) as typeof fs.realpathSync.native);
+  let now = Date.now();
+  const r = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 });
+  const got = r.port('k');
+  t.mock.restoreAll();
+  assert.equal(got, POOL_BASE);
+  assert.ok(fs.lstatSync(file).isFile());
+});
+
+test('port registry (w8234): a real empty folder at ports.json is never removed (it reads as unreadable, as before)', (t) => {
+  const { file } = reg(t);
+  fs.mkdirSync(file, { recursive: true });
+  let now = Date.now();
+  assert.equal(portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k'), undefined);
+  assert.ok(fs.lstatSync(file).isDirectory(), 'kept');
+});
+
+/** Plants a link at the lock the moment before this call first makes it (by `openSync(lock, 'wx')` before w8234's review 2, by
+ * `linkSync(own, lock)` since): one whose target is gone, or one at a folder of someone else's. Returns how many were planted. */
+function plantAtCreate(t: TestContext, lock: string, target: string, dangling: boolean): () => number {
+  const open = fs.openSync;
+  const link = fs.linkSync;
+  let planted = 0;
+  const plant = () => {
+    if (planted > 0) return;
+    planted++;
+    if (dangling) fs.mkdirSync(target);
+    fs.symlinkSync(target, lock, process.platform === 'win32' ? 'junction' : 'dir');
+    if (dangling) fs.rmdirSync(target);
+  };
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === lock && a[0] === 'wx') plant();
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  t.mock.method(fs, 'linkSync', ((s: fs.PathLike, p: fs.PathLike) => {
+    if (String(p) === lock) plant();
+    return link(s, p);
+  }) as typeof fs.linkSync);
+  return () => planted;
+}
+
+test('port registry (w8234 review 2): a link planted at the lock the moment before it is made is never made through: nothing at its target, a port', (t) => {
+  for (const dangling of [true, false]) {
+    const { r, file } = reg(t);
+    assert.equal(r.port('has'), POOL_BASE);
+    const lock = `${file}.lock`;
+    const target = path.join(path.dirname(file), dangling ? 'gone' : 'victim');
+    if (!dangling) {
+      fs.mkdirSync(target);
+      fs.writeFileSync(path.join(target, 'keep'), 'keep');
+    }
+    const planted = plantAtCreate(t, lock, target, dangling);
+    let now = Date.now();
+    const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 200 }).port('new');
+    t.mock.restoreAll();
+    assert.equal(planted(), 1, 'the link was planted');
+    if (dangling) {
+      assert.ok(!fs.existsSync(target), 'nothing made at the target');
+      assert.equal(got, POOL_BASE + 1, 'a dangling link is removed and the lock made');
+    } else {
+      assert.deepEqual(fs.readdirSync(target), ['keep'], 'nothing made in the folder it points at');
+      assert.equal(fs.readFileSync(path.join(target, 'keep'), 'utf8'), 'keep');
+    }
+    assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('.new-')), [], 'no own name left');
+  }
+});
+
+test('port registry (w8234 review 3): a link planted at ports.json after the clear under the lock, at the rename, is cleared before the next try: a port', (t) => {
+  // The lock keeps other daemons out, not a worker who can write in the folder: such a link refuses the rename (EPERM on
+  // Windows) until the rename loop's own clear removes it. On posix the rename replaces the link anyway.
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const target = path.join(path.dirname(file), 'gone');
+  const rename = fs.renameSync;
+  let planted = 0;
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (String(b) === file && String(a).includes('.tmp-') && planted === 0) {
+      planted++;
+      fs.rmSync(file);
+      fs.mkdirSync(target);
+      fs.symlinkSync(target, file, process.platform === 'win32' ? 'junction' : 'dir');
+      fs.rmdirSync(target);
+    }
+    return rename(a, b);
+  }) as typeof fs.renameSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 300 }).port('new');
+  t.mock.restoreAll();
+  assert.equal(planted, 1, 'the link was planted');
+  assert.equal(got, POOL_BASE + 1);
+  assert.ok(fs.lstatSync(file).isFile(), 'ports.json is the new registry');
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
+});
+
+/** isLink(name) says a link (its realpath fails) and stat(name) fails while name is a live regular file: how they misjudge a
+ * lock or a registry under contention (w8232 review), which a removal by anything but rmdir would remove (w8234 review 2). */
+function misjudged(t: TestContext, name: string): void {
+  const stat = fs.statSync;
+  const real = fs.realpathSync.native;
+  const enoent = () => Object.assign(new Error('ENOENT: no such file or directory (mocked)'), { code: 'ENOENT' });
+  t.mock.method(fs, 'statSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === name && a[0] === undefined) throw enoent();
+    return (stat as (...x: unknown[]) => unknown)(p, ...a);
+  }) as typeof fs.statSync);
+  t.mock.method(fs.realpathSync, 'native', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === name) throw enoent();
+    return (real as (...x: unknown[]) => string)(p, ...a);
+  }) as typeof fs.realpathSync.native);
+}
+
+test('port registry (w8234 review 2): a live lock that isLink and stat misjudge is never removed', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, 'live holder');
+  misjudged(t, lock);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k');
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(lock) ? fs.readFileSync(lock, 'utf8') : '(removed)', 'live holder', 'the live lock is untouched');
+  assert.equal(got, undefined, 'the other holder has the lock');
+});
+
+test('port registry (w8234 review 2): a live registry that isLink and stat misjudge is never removed: no port given twice', (t) => {
+  const { file } = reg(t);
+  fs.writeFileSync(file, `${JSON.stringify({ ports: { a: POOL_BASE, b: POOL_BASE + 1 } }, null, 1)}
+`);
+  misjudged(t, file);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k');
+  t.mock.restoreAll();
+  // on Windows readRegularFile asks realpath, so the registry is unreadable (no port); elsewhere it reads and k gets the next
+  assert.ok(got === undefined || got === POOL_BASE + 2, `never a port another key holds (got ${got})`);
+  const ports = (JSON.parse(fs.readFileSync(file, 'utf8')) as { ports: Record<string, number> }).ports;
+  assert.equal(ports.a, POOL_BASE, 'the live registry is kept');
+  assert.equal(ports.b, POOL_BASE + 1);
+});
+
+test('port registry (w8234 review 3): the own name of the lock and the temp name of the registry carry a random part no worker can plant at first', (t) => {
+  const { file } = reg(t);
+  const lock = `${file}.lock`;
+  const open = fs.openSync;
+  const own: string[] = [];
+  const tmp: string[] = [];
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (a[0] === 'wx' && String(p).startsWith(`${lock}.new-`)) own.push(String(p).slice(lock.length));
+    if (a[0] === 'wx' && String(p).startsWith(`${file}.tmp-`)) tmp.push(String(p).slice(file.length));
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
+  const now = Date.now();
+  const r = portRegistry(file, { now: () => now });
+  assert.equal(r.port('a'), POOL_BASE);
+  assert.equal(r.port('b'), POOL_BASE + 1);
+  t.mock.restoreAll();
+  assert.equal(own.length, 2);
+  for (const n of own) assert.match(n, new RegExp(`^\\.new-${process.pid}-[0-9a-f]{16}-\\d+$`));
+  assert.notEqual(own[0]!.replace(/-\d+$/, ''), own[1]!.replace(/-\d+$/, ''), 'a new random part each call');
+  assert.equal(tmp.length, 2);
+  for (const n of tmp) assert.match(n, new RegExp(`^\\.tmp-${process.pid}-${now}-[0-9a-f]{12}$`));
+  assert.notEqual(tmp[0], tmp[1], 'the same time, still another name');
+});
+
+test('port registry (w8234 review 3): a link planted at the temp name of the registry a worker can work out (pid and time) is never written through', (t) => {
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const now = Date.now();
+  const target = path.join(path.dirname(file), 'gone');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, `${file}.tmp-${process.pid}-${now}`, process.platform === 'win32' ? 'junction' : 'dir');
+  fs.rmdirSync(target);
+  const got = portRegistry(file, { now: () => now, lockWaitMs: 200 }).port('new');
+  assert.equal(got, POOL_BASE + 1);
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
 });
 
 test('port registry: several processes allocating at once (real lock): every key one port, no port twice, the same answer in each', async (t) => {

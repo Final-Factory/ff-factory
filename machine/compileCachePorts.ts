@@ -20,6 +20,30 @@ function isRegularUnderCap(file: string): boolean {
   }
 }
 
+/**
+ * w8234: removes a link at the registry whose target is gone, without following it. On a Dev Drive (ReFS) such a junction is no
+ * entry to lstat while its folder lists it (measured on BEAST); on NTFS lstat sees it as a link or, made by a Low-integrity
+ * worker, as a folder (fsLink.ts isLink). A rename over it is refused (EPERM), and read as a folder the registry is unreadable,
+ * so no new key got a port, for good. Only by rmdir: it removes a junction without following it and refuses a regular file, so
+ * a live registry that isLink and stat misjudge under contention is never removed (a test mocks that). A dangling symbolic link
+ * on posix is refused by rmdir too (ENOTDIR) and left to readPorts, which moves it aside as not a registry. The lock needs no
+ * such look: it is made by a hard link, which never follows one (below).
+ */
+function clearDangling(p: string): void {
+  try {
+    if (!isLink(p)) return;
+    fs.statSync(p);
+    return; // its target is there: judged by the paths that look at it
+  } catch {
+    // the target is gone (or the name is): a dangling link, or nothing
+  }
+  try {
+    fs.rmdirSync(p);
+  } catch {
+    // gone meanwhile, a file, or a posix symbolic link: nothing removed
+  }
+}
+
 /** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose()'s lstat and fstat checks stand alone). */
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
@@ -330,10 +354,33 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       }
     };
     let refusedUnnamed = 0;
-    for (;;) {
-      let fd: number;
+    // w8234 (review 2): the lock is made under a name of this call's own and hard-linked into place. A link is never followed at
+    // its new name: a junction or a symbolic link there, dangling or not, answers EEXIST like a lock (measured on BEAST's ReFS),
+    // so nothing is ever made through one, with no window between a look and the create; a dangling one is then removed
+    // by takeOverStale's rmdir (w8232). The own name carries the random token
+    // and the attempt, so no worker can plant a link there first. The token is in it before the link, so the lock is never
+    // empty. Hard links are on NTFS, ReFS, APFS and ext4; a folder whose file system refuses them gives no port (fails toward
+    // no cache, like a folder that refuses new files).
+    for (let attempt = 0; ; attempt++) {
+      const own = `${lock}.new-${token}-${attempt}`;
       try {
-        fd = fs.openSync(lock, 'wx');
+        const fd = fs.openSync(own, 'wx');
+        try {
+          fs.writeSync(fd, token);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // a full disk, an I/O error or a folder that refuses new files: no lock this call, and nothing left behind
+        try {
+          fs.rmSync(own, { force: true });
+        } catch {
+          // a leftover under this call's own name only
+        }
+        return undefined;
+      }
+      try {
+        fs.linkSync(own, lock);
       } catch (e) {
         const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
         // A Windows refusal is waited out while a lock is there. A lock being deleted is neither lstat'd nor listed (measured on
@@ -344,21 +391,12 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         if (clock() >= until) return undefined;
         sleep(15);
         continue;
-      }
-      try {
+      } finally {
         try {
-          fs.writeSync(fd, token);
-        } finally {
-          fs.closeSync(fd);
-        }
-      } catch {
-        // a full disk or an I/O error: the lock was made by this call a moment ago, so it is removed, never left for lockStaleMs
-        try {
-          fs.rmSync(lock, { force: true });
+          fs.rmSync(own, { force: true });
         } catch {
-          // a stale lock is taken over after lockStaleMs
+          // a leftover under this call's own name only: the lock is the other name
         }
-        return undefined;
       }
       break;
     }
@@ -415,6 +453,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         // locked path reads it again, where nobody renames it, and still writes nothing over a file it cannot read
         if (first.unreadable && known.has(key)) return known.get(key);
         const made = locked((ours, until) => {
+          clearDangling(file); // w8234: a junction there whose target is gone reads as a folder on NTFS (unreadable for good)
           const cur = readPorts(file);
           const again = cur.ports.get(key);
           if (again !== undefined) return again;
@@ -437,7 +476,8 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
           }
           if (port === undefined) return undefined;
           cur.ports.set(key, port);
-          const tmp = `${file}.tmp-${process.pid}-${now()}`;
+          // a random part: a name a worker can guess could be a junction planted before this create (w8234 review 2)
+          const tmp = `${file}.tmp-${process.pid}-${now()}-${randomBytes(6).toString('hex')}`;
           try {
             // on disk before the rename: a power cut must not leave the new name over an empty file
             const fd = fs.openSync(tmp, 'wx');
@@ -451,6 +491,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
             // Not written under a lock found taken over at the check (a missed port this time). A takeover can still land between
             // the check and the rename; that needs this holder stalled past lockStaleMs, or two waiters racing over a dead lock.
             for (;;) {
+              clearDangling(file); // w8234: a junction at ports.json whose target is gone refuses the rename (EPERM) every time
               if (!ours()) throw new Error(`${lock} was taken over`);
               try {
                 fs.renameSync(tmp, file);
