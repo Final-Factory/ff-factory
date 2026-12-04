@@ -146,7 +146,7 @@ import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunners
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
-import { moveOps, placeStateStore } from './runnerMove.ts';
+import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
@@ -1650,6 +1650,20 @@ export class Daemon {
         opsRunner: (root) => isOpsRunner(root),
         owns: (root) => owners.mine(root, 'runner env'),
         healMode: () => runnerEnvHealMode(cfg),
+        // w8040: Windows starts a registered runner found with no listener again (macOS: launchd's KeepAlive does)
+        ...(envPlatform === 'win32'
+          ? {
+              reviveMode: () => runnerEnvHealMode(cfg),
+              agentName: (root: string) => readRegistration(root)?.agentName,
+              moving: (root: string) => {
+                if (!cfg.root) return false;
+                const st = readJsonFile<PlaceState>(placeStateFileOf(cfg.root));
+                return (Array.isArray(st?.moves) ? st.moves : []).some(
+                  (m) => m.phase !== 'done' && m.phase !== 'failed' && (sameRoot(m.from, root, 'win32') || sameRoot(m.to, root, 'win32')),
+                );
+              },
+            }
+          : {}),
         // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
         hookRestartMode: () => ciHookRestartMode(cfg, real),
         hookEnv: (root) => readHookEnv(root),
