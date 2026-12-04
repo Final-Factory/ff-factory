@@ -1572,8 +1572,14 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     Right after those checks it is renamed to `.ff-gone-<id>-<t>`, so a sandbox of that id made later never gets it. Its
     new entries are then merged back into the seeds from there, and it is removed. Nothing goes when the pool's answer is
     empty or failed, when a folder is a link or junction, or when `cache/slots` is one. A tick spends at most 5 minutes on
-    this and stops as soon as a new light folder's clone waits for it. A failed remove is tried again in an hour. This also runs with `sharedLock` off, where it is all the tick does, so a machine that used warn or on is still
-    cleaned up.
+    this. A failed remove is tried again in an hour. This also runs with `sharedLock` off, where it is all the tick does,
+    so a machine that used warn or on is still cleaned up.
+    - It runs in a lane of its own, beside the clones' lane (clones, refreshes, a light folder's clone, the uv prunes and
+      the seeds' bound), so neither waits for the other. On LothDesktop on 2026-12-04 the tick after a restart held the
+      one lane for over 70 minutes, writing and logging nothing, and no gone folder went meanwhile.
+    - A clones' lane still running an hour after it started is logged hourly with the step it is at ("the clones' lane
+      has run 65 min ..., at agent12: copying the uv seed"). The daemon's removes in slot folders stop after 30 minutes,
+      as its copies do.
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or
@@ -1584,11 +1590,11 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       the cache and stays.
     - Measured on agent18's clone: 98,766 files (3.1 GiB) of 4.0 GB went in 24 s.
     - The time of a slot's last prune is kept in `.ff-uv-pruned` in its slot folder, so a daemon restart does not prune
-      again (w8144). A refresh never runs on a slot while its prune does.
+      again (w8144). Neither a refresh nor a light folder's clone runs on a slot while its prune does.
     - A failed prune is tried again in an hour.
   - *The seeds* (`boundSeeds`, daily): pip, npm, nuget and upm (`bound: "entries"`) stay under 5 GB each
-    (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by when they were last written in a slot (the copy keeps file times), down to 80%
-    of the cap. An entry younger than 30 days never goes, and a missing entry is only downloaded again. Playwright's browsers
+    (`SEED_CAP_BYTES`). Above that, a seed's oldest entries go, oldest first by when they were last written in a slot
+    (the copy keeps file times), down to 80% of the cap. An entry younger than 30 days never goes, and a missing entry is only downloaded again. Playwright's browsers
     (`"warn"`) are only reported over the cap, because a missing browser needs `playwright install` rather than a download.
     uv's seed has its own daily `uv cache prune` (`UvCachePruner`). cargo's seed never grows (w5616). Measured on
     2026-12-04: uv 2.4 GB, ms-playwright 0.9, npm 0.8, cargo 0.8, upm 0.05.
