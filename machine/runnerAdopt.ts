@@ -41,6 +41,7 @@ import { agentPythonDir, pinnedAgentPythonReady } from '../server/agentPython.ts
 import { run as runAsync } from '../server/proc.ts';
 import { folderChainProblem, pickEnv, realFolderFs, runnerStageCheck, type Exec, type FolderFs } from './lowIntegrity.ts';
 import { csHelperAsync, type CscRun } from './csHelper.ts';
+import { readRegularFile } from '../server/fsLink.ts';
 
 /** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
 export const ADOPT_SCRIPT = {
@@ -616,13 +617,17 @@ function isInside(p: string, dir: string): boolean {
   return a === b || a.startsWith(`${b}/`);
 }
 
-/** Whether the runner listening from `root` is <name>: its folder is named so, or its .runner's agentName is <name>. */
+/**
+ * Whether the runner listening from `root` is <name>: its folder is named so, or its .runner's agentName is <name>. `.runner`
+ * is read as a regular file of at most 64 KB (w8241): a job can write the runner's folder, so a FIFO there is never waited on
+ * and a link is never followed; either answers false.
+ */
 export function runsAs(root: string, name: string): boolean {
   if (path.basename(root.replace(/[\\/]+$/, '')).toLowerCase() === name) return true;
   try {
-    const file = path.join(root, '.runner');
-    if (fs.statSync(file).size > 64 * 1024) return false; // a registration is a few hundred bytes
-    const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as { agentName?: unknown };
+    const r = readRegularFile(path.join(root, '.runner'), 64 * 1024); // a registration is a few hundred bytes
+    if (!('text' in r)) return false;
+    const j = JSON.parse(r.text.replace(/^\uFEFF/, '')) as { agentName?: unknown };
     return typeof j.agentName === 'string' && j.agentName.toLowerCase() === name;
   } catch {
     return false;
