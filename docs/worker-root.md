@@ -1635,7 +1635,7 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   (not recursive), one daemon log line per entry an hour: `shared lock (warn): <path> changed and the daemon did not write it`.
 - **What `on` adds** (the enforce PR, w5615): the seeds `cache/uv`, `pip`, `npm`, `nuget/packages`, `upm`, `dotnet`,
   `ms-playwright`, then `players`, `seed` and `tools/node`, `low` and `unity-low` (and, w7864, `cache/sccache`, the compile
-  cache's disk level, which is no seed: of FF Factory's processes only the CI runners write it (same-user code on the machine can too, w8107), `cache/sccache-ports`, the port registry the daemons write, and `tools/sccache-0.20.1`) become read-only to sandbox workers
+  cache's disk level, which is no seed: of FF Factory's processes only the CI runners (and `worker.ts tools`) write it (same-user code on the machine can too, w8107), `cache/sccache-ports`, the port registry the daemons write, and `tools/sccache-0.20.1`) become read-only to sandbox workers
   (machine/sharedLockPaths.ts `sharedLockRel`, one list for the three fences). `on` with a sandbox that lacks a clone holds
   to `warn` for that daemon run and logs why (`sharedLockBlockers`); every check below reads the effective mode.
   - **Windows** (machine/lowIntegrity.ts `lowTargets`, `sharedLockLabels`): each locked folder gets a Medium No-Write-Up
