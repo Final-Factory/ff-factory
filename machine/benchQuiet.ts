@@ -261,17 +261,40 @@ export function quietResumedOrCap(released: Promise<void>, capMs = 60_000): Prom
   });
 }
 
-/** w8112 finding D: a daemon yielding to a newer one exits after minMs and once what it paused is resumed (capped). */
-export function exitAfterQuiet(released: Promise<void>, exit: () => void, minMs = 500, capMs = 60_000): Promise<void> {
-  return Promise.all([new Promise((r) => setTimeout(r, minMs)), quietResumedOrCap(released, capMs)]).then(() => exit());
+/** A Windows suspend's PowerShell is killed at 120 s (quietSignal.ts): a wait for it to settle gives up later than that. */
+export const SUSPEND_SETTLE_CAP_MS = 180_000;
+
+/**
+ * w8112 finding D: a daemon yielding to a newer one exits after minMs and once what it paused is resumed (capped at capMs).
+ * w8129 finding I: and only once no suspend of its own is in flight (settled; capped at SUSPEND_SETTLE_CAP_MS), so none can
+ * land after the next daemon took the lock and resumed what quiet.json lists.
+ */
+export function exitAfterQuiet(
+  released: Promise<void>,
+  exit: () => void,
+  minMs = 500,
+  capMs = 60_000,
+  settled: () => Promise<void> = () => Promise.resolve(),
+  settleCapMs = SUSPEND_SETTLE_CAP_MS,
+): Promise<void> {
+  return Promise.all([new Promise((r) => setTimeout(r, minMs)), quietResumedOrCap(released, capMs)])
+    .then(() => quietResumedOrCap(settled(), settleCapMs))
+    .then(() => exit());
 }
 
+/**
+ * quiet.json, or undefined when there is none. w8129 finding J: only ENOENT means "nothing paused"; any other error (EBUSY,
+ * EPERM, a file that does not parse) throws, and the tick that read it changes nothing.
+ */
 export function readQuietFile(root: string): QuietState | undefined {
+  let text: string;
   try {
-    return JSON.parse(fs.readFileSync(quietFile(root), 'utf8')) as QuietState;
-  } catch {
-    return undefined;
+    text = fs.readFileSync(quietFile(root), 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
   }
+  return JSON.parse(text) as QuietState;
 }
 
 /** Written whole (rename); errors are logged, never thrown. False when it could not be written (w8112 finding C). */
@@ -302,6 +325,7 @@ export interface BenchQuietDeps {
   /** Suspend (resume false) or resume these processes, each checked to be the one meant (quietSignal.ts); any mode resumes. */
   signal?: QuietSignal;
   /** quiet.json, read on every tick in every mode (merged by key) and written on every change. */
+  /** quiet.json; undefined when there is none, and throws when it could not be read (w8129 finding J). */
   read?(): QuietState | undefined;
   /** Only the daemon holding it quiets this machine (w8122 finding G); none: this daemon always does (tests). */
   lock?: QuietLock;
@@ -330,6 +354,13 @@ export class BenchQuiet {
   private loaded = false;
   /** whether "another daemon quiets this machine" was said since this one last held the lock */
   private lockSaid = false;
+  /** w8129 finding J: the last read of quiet.json failed, so nothing is written or paused until one works */
+  private readFailed = false;
+  private readSaid = -Infinity;
+  /** w8129 finding I: suspended after this daemon lost the lock and not yet confirmed resumed; tried again every tick */
+  private orphans = new Map<string, QuietPaused>();
+  /** The suspend in flight, if any: a daemon exits only once it settled (its PowerShell is killed at 120 s). */
+  private suspending: Promise<void> | undefined;
   private readonly d: BenchQuietDeps;
   constructor(d: BenchQuietDeps) {
     this.d = d;
@@ -344,9 +375,16 @@ export class BenchQuiet {
     return [...this.paused.values()];
   }
 
+  /** Resolves once no suspend is in flight (w8129 finding I: a daemon never exits with one that could still land). */
+  suspendsSettled(): Promise<void> {
+    return this.suspending ?? Promise.resolve();
+  }
+
   private save(): boolean {
     // w8122 finding G: a daemon that lost the lock never overwrites the holder's quiet.json
     if (this.d.lock && !this.d.lock.held()) return false;
+    // w8129 finding J: one that could not read it would drop what another daemon wrote there
+    if (this.readFailed) return false;
     return (
       this.d.write?.({
         ticket: this.pausedTicket,
@@ -361,20 +399,32 @@ export class BenchQuiet {
    * w8122 finding G: only with the lock, and on every tick, merged by key: an entry another daemon wrote is never lost. False
    * while another daemon holds the lock: this one then holds nothing (what it had is in quiet.json for the holder).
    */
-  private sync(): boolean {
+  private sync(): 'ok' | 'nolock' | 'unread' {
     if (this.d.lock && !this.d.lock.take()) {
       if (!this.lockSaid) this.d.log('bench quiet: another daemon of this machine holds quiet.lock; this one pauses nothing (w8122)');
       this.lockSaid = true;
       this.paused.clear();
       this.first.clear();
       this.loaded = false;
-      return false;
+      return 'nolock';
     }
     this.lockSaid = false;
-    const st = this.d.read?.();
+    let st: QuietState | undefined;
+    try {
+      st = this.d.read?.();
+      this.readFailed = false;
+    } catch (e) {
+      // w8129 finding J: an unreadable quiet.json is not an empty one; this tick keeps what it knows and changes nothing
+      this.readFailed = true;
+      if (this.now() - this.readSaid >= 60_000) {
+        this.readSaid = this.now();
+        this.d.log(`bench quiet: quiet.json could not be read: ${(e as Error).message} (nothing paused or written until it can; said once a minute)`);
+      }
+      return 'unread';
+    }
     if (!st) {
       this.loaded = true;
-      return true;
+      return 'ok';
     }
     let added = 0;
     if (!this.paused.size) this.pausedTicket = st.ticket;
@@ -389,7 +439,7 @@ export class BenchQuiet {
         `bench quiet: ${st.ticket}: ${added} process(es) ${this.loaded ? 'listed in quiet.json by another daemon' : 'paused before the daemon started'}`,
       );
     this.loaded = true;
-    return true;
+    return 'ok';
   }
 
   /** quietSignal for these entries; a call that threw answers "failed" for each (it may have signalled some). */
@@ -453,7 +503,10 @@ export class BenchQuiet {
   async release(why = 'the daemon stopped'): Promise<void> {
     this.stopped = true;
     await this.busy;
-    if (!this.sync()) return;
+    await this.resumeOrphans();
+    const s = this.sync();
+    if (s === 'nolock') return;
+    // an unreadable quiet.json: what this daemon knows is still resumed (resume() then writes nothing)
     if (this.paused.size) await this.resume([...this.paused.keys()], why);
     // the next daemon takes the lock, and with it whatever could not be resumed
     this.d.lock?.drop();
@@ -470,9 +523,29 @@ export class BenchQuiet {
     }
   }
 
+  /** w8129 finding I: resume what this daemon suspended after it lost the lock; what fails is tried again next tick. */
+  private async resumeOrphans(add: QuietPaused[] = []): Promise<void> {
+    for (const q of add) this.orphans.set(keyOf(q), q);
+    if (!this.orphans.size) return;
+    const list = [...this.orphans.values()];
+    const res = await this.signal(list, true);
+    const back: QuietPaused[] = [];
+    for (const q of list) {
+      const r = res.get(q.pid);
+      if (r?.status === 'done' || r?.status === 'gone') {
+        this.orphans.delete(keyOf(q));
+        if (r.status === 'done') back.push(q);
+      }
+    }
+    if (back.length) this.d.log(`bench quiet: resumed ${back.length} process(es) suspended after another daemon took quiet.lock (w8129): ${listOf(back)}`);
+    if (this.orphans.size && add.length)
+      this.d.log(`bench quiet: could not yet resume ${this.orphans.size} process(es) suspended after quiet.lock was lost; tried again every tick (w8129)`);
+  }
+
   private async step(): Promise<void> {
     try {
-      if (!this.sync()) return;
+      await this.resumeOrphans();
+      if (this.sync() !== 'ok') return;
       if (this.d.mode === 'off' && !this.paused.size) return;
       const enforce = this.d.mode === 'enforce' && !!this.d.signal;
       const h = this.d.mode === 'off' ? undefined : this.d.holder();
@@ -557,7 +630,26 @@ export class BenchQuiet {
         this.d.log(`bench quiet: ${h.ticket}: quiet.json could not be written, so nothing is paused (w8112)`);
         return;
       }
-      const res = await this.signal(list, false);
+      const pending = this.signal(list, false);
+      this.suspending = pending.then(
+        () => undefined,
+        () => undefined,
+      );
+      let res: Map<number, QuietResult>;
+      try {
+        res = await pending;
+      } finally {
+        this.suspending = undefined;
+      }
+      if (this.d.lock && !this.d.lock.held()) {
+        // w8129 finding I: another daemon took the lock while the suspend ran, and may have resumed and dropped these
+        // already: this one resumes them at once and keeps trying until that is confirmed
+        for (const q of list) this.paused.delete(keyOf(q));
+        const back = list.filter((q) => res.get(q.pid)?.status !== 'gone').map((q) => ({ ...q, ...(res.get(q.pid)?.id ? { id: res.get(q.pid)!.id } : {}) }));
+        this.d.log(`bench quiet: ${h.ticket}: quiet.lock was taken over during a suspend; resuming ${back.length} process(es) at once (w8129)`);
+        await this.resumeOrphans(back);
+        return;
+      }
       const done: QuietPaused[] = [];
       for (const q of list) {
         const r = res.get(q.pid);

@@ -141,7 +141,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchQuiet, exitAfterQuiet, fileQuietLock, quietResumedOrCap, readQuietFile, writeQuietFile, type QuietState } from './benchQuiet.ts';
+import { BenchQuiet, exitAfterQuiet, fileQuietLock, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
@@ -1182,7 +1182,8 @@ export class Daemon {
 
   /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
   quietResumed(capMs = 60_000): Promise<void> {
-    return quietResumedOrCap(this.quietReleased, capMs);
+    // w8129 finding I: and no suspend still in flight that could land after the next daemon resumed what quiet.json lists
+    return quietResumedOrCap(this.quietReleased, capMs).then(() => quietResumedOrCap(this.benchQuiet.suspendsSettled(), SUSPEND_SETTLE_CAP_MS));
   }
 
   /**
@@ -1196,7 +1197,7 @@ export class Daemon {
     this.send({ type: 'sandbox_event', text });
     this.shutdown();
     // w8112 finding D: it exits once what the bench turn paused is resumed too (capped), not after a bare 500 ms
-    void exitAfterQuiet(this.quietReleased, () => process.exit(DAEMON_YIELD_EXIT));
+    void exitAfterQuiet(this.quietReleased, () => process.exit(DAEMON_YIELD_EXIT), 500, 60_000, () => this.benchQuiet.suspendsSettled());
   }
   /** The activity pause as the tray last set it, until the portal's machines.activityPause says the same (w1574). */
   private trayActivity?: { enabled: boolean; idleMinutes: number };
