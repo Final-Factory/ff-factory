@@ -121,7 +121,7 @@ test('live (macOS): under "on" Seatbelt refuses a rename of cache, cache/nuget a
   assert.deepEqual(on.stdout.trim().split('\n'), ['uv refused', 'mv-cache refused', 'mv-nuget refused', 'mv-uv refused', 'mv-tools refused', 'slots ok', 'tools-git ok']);
 });
 
-test('the compile cache folder is locked like the seeds under "on" (Seatbelt denies writes there) and written under off: only the CI runners write it', { skip: process.platform === 'win32' && 'a Seatbelt profile names POSIX paths: fenceFor has none for a Windows root' }, (t) => {
+test('the compile cache folder is locked like the seeds under "on" (Seatbelt denies writes there) and written under off: only the CI runners write it', { skip: process.platform !== 'darwin' && 'fenceFor needs sandbox-exec, which only macOS has' }, (t) => {
   const root = tmp(t);
   fs.mkdirSync(path.join(root, 'cache', 'sccache'), { recursive: true });
   const real = fs.realpathSync(root);
