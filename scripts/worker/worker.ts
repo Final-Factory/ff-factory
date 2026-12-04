@@ -15,7 +15,7 @@
 //   tools       publish the latest agent tools (final-factory-agents' plugins) on this computer: FF Factory's own checkout in
 //               <root>/tools brought to origin/master, then its registerAgents.sh (w1476, server/agentTools.ts).
 //
-// The machine credential (the `ffm_<id>_â€¦` token the portal issued for this machine) is read from stdin, kept only in
+// The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
@@ -227,7 +227,7 @@ export function credentialId(token: string): string | undefined {
   return /^ffm_([a-z0-9-]+)_[A-Za-z0-9_-]{40,}$/.exec(token.trim())?.[1];
 }
 
-/** "2.48.1.windows.1" â†’ [2, 48]; undefined when it is not git's version line. Exported for tests. */
+/** "2.48.1.windows.1" → [2, 48]; undefined when it is not git's version line. Exported for tests. */
 export function gitVersion(out: string): [number, number] | undefined {
   const m = /git version (\d+)\.(\d+)/.exec(out);
   return m ? [Number(m[1]), Number(m[2])] : undefined;
@@ -1330,8 +1330,9 @@ async function giveRoot(l: Layout, owner: string) {
   const t1 = Date.now();
   const r = await ownerWalk(owner, walk, (line) => say(`  ownership: ${line}`));
   if (r.ok) {
-    say(`Ownership (w8156): ${r.checked.toLocaleString('en-US')} entries of the slot homes and beside links read in one walk, ${r.given} given${r.failed.length ? `, ${r.failed.length} it could not read or give, given by icacls: ${r.failed.slice(0, 3).join(', ')}${r.failed.length > 3 ? ', ...' : ''}` : ''} (${secs(t1)}).`);
-    for (const p of r.failed) await giveTo(owner, [p], true);
+    say(`Ownership (w8156): ${r.checked.toLocaleString('en-US')} entries of the slot homes and beside links read in one walk, ${r.given} given${r.failed.length ? `, ${r.failed.length} it could not read or give, given by icacls: ${r.failed.slice(0, 3).map((f) => f.path).join(', ')}${r.failed.length > 3 ? ', ...' : ''}` : ''} (${secs(t1)}).`);
+    // Review w8163: an entry it could not read or give alone, a folder it could not list whole (givePlan: never through a link).
+    for (const f of r.failed) await giveTo(owner, [f.path], f.recursive);
   } else {
     say(`Ownership (w8156): the one-process walk did not finish (${r.detail ?? 'no detail'}); giving its ${walk.length} steps by icacls, as before w8156.`);
     for (const g of walk) await giveTo(owner, [g.path], g.recursive);
@@ -1680,7 +1681,7 @@ async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, en
 /** An ask at or below the drive's maximum takes back a grow an earlier update asked for and the daemon has not done (w2748). */
 function cancelDevDriveGrow(host: string, askedGB: number, haveGB: number) {
   const file = devDriveFile(host);
-  const st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^ï»¿/, '')) as Record<string, unknown>;
+  const st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')) as Record<string, unknown>;
   // maxGB: the update's own reading of the VHDX, as wantDevDriveGrow writes it (w1947).
   const next = cancelledGrow({ ...st, maxGB: haveGB }, askedGB);
   if (!next) return;
@@ -3426,7 +3427,7 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
 
 /** Windows: the user the daemon's task runs as (its principal), as icacls takes it (a SID as *S-1-...), or undefined. */
 /**
- * w7080: the SID of an --owner account (`*S-1-â€¦`, a bare SID, or an account name translated on Windows), so the machine
+ * w7080: the SID of an --owner account (`*S-1-…`, a bare SID, or an account name translated on Windows), so the machine
  * config's owner check trusts the file the run gives that account (w7002 re-review P1-A); [] when there is none or it
  * does not translate (the check then names that owner, which is what it did before). Exported for tests.
  */
@@ -4873,7 +4874,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   for (const r of risks) {
     say(`\nSandbox ${r.sandbox}:`);
     for (const c of r.unpushed) say(`- unpushed commit ${c}`);
-    if (r.dirty.length) say(`- ${r.dirty.length} uncommitted file(s): ${r.dirty.slice(0, 8).join(', ')}${r.dirty.length > 8 ? ', â€¦' : ''}`);
+    if (r.dirty.length) say(`- ${r.dirty.length} uncommitted file(s): ${r.dirty.slice(0, 8).join(', ')}${r.dirty.length > 8 ? ', …' : ''}`);
   }
   if ((busy.length || risks.length) && !o.force) {
     say('\nNot uninstalling: the work above would be lost. Push it or let the agents finish, then run this again, or pass --force to discard it.');

@@ -337,3 +337,19 @@ function Test-FullControlAce([string]$Path, [string]$Sid) {
   } catch { }
   return $false
 }
+
+# w8156: give $Sid full control of a drive's root ((OI)(CI)F), only when the root lacks that exact ACE (Test-FullControlAce).
+# A grant makes Windows re-apply the inherited ACL to every entry on the drive, on one thread and with no progress
+# (LothDesktop: 332 GB, minutes on each elevated run). The check only ever skips a grant: it never removes or narrows an ACE,
+# and a root that lost the ACE gets it again on the next elevated run. Writes what it did, one line each; throws when icacls fails.
+function Grant-DriveRootFullControl([string]$Root, [string]$Sid) {
+  if (Test-FullControlAce $Root $Sid) {
+    "$Sid has full control of $Root already (w8156: not granted again)"
+    return
+  }
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  "giving $Sid full control of $Root (Windows applies it to every file on the drive: minutes on a full drive, with no progress)..."
+  icacls $Root /grant "*${Sid}:(OI)(CI)F" /Q | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls $Root failed ($LASTEXITCODE)" }
+  "gave $Sid full control of $Root ($([int]$t.Elapsed.TotalSeconds) s)"
+}

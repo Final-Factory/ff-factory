@@ -785,8 +785,9 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   folder as one tree, plus every lone entry givePlan names beside a link, in one Windows PowerShell (scripts/worker/ownerWalk.ts).
   That walk skips every reparse point (it neither gives nor enters a junction or symlink, the same rule as givePlan),
   reads only each entry's owner, and writes the owner only where it is another account's, with SeRestorePrivilege. It
-  writes no access list. It says progress every 5 s and its time at the end. What it could not read or give, it names,
-  and those go through icacls as before; if it does not finish, every step it had goes through icacls as before.
+  writes no access list. It says progress every 5 s and its time at the end. What it could not read or give, it names (an
+  entry it could not read or give is given alone, a folder it could not list whole, always through givePlan); if it does
+  not finish, every step it had goes through icacls (givePlan) as before.
   Folders free of links stay one `icacls /setowner /T` each (icacls is as fast there), with a progress line at most every 10 s between them.
   Measured on BEAST, on a copy of 54 slot homes (27,810 files): old route 39.8 s then 24.2 s, the walk 2.6 s then 0.7 s.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that

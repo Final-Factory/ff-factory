@@ -12,7 +12,8 @@
  * owner only where it is another account's, with SeRestorePrivilege enabled (what icacls /setowner uses; an elevated
  * administrator holds it). It writes the owner section and nothing else: no access list, no label, no inheritance.
  *
- * Whatever it could not read or give it names (FAIL lines), and the caller gives those through givePlan's icacls route;
+ * Whatever it could not read or give it names (FAIL lines: T a folder it could not list, O an entry it could not read or
+ * give), and the caller gives those through givePlan's icacls route, a whole tree only for T;
  * if the walk itself fails (no DONE line with the count of steps), the caller gives every step by that route, as before.
  */
 import { spawn } from 'node:child_process';
@@ -43,7 +44,8 @@ public static class FfOwnerWalk {
   public static long Checked, Given;
   public static List<string> Failed = new List<string>();
   static Stopwatch clock = Stopwatch.StartNew(); static long nextSay = 5000;
-  static void Fail(string p, Exception e) { Failed.Add(p + "\t" + e.GetType().Name + ": " + e.Message.Replace("\r", " ").Replace("\n", " ")); }
+  // tree: a folder whose listing failed (given whole, through givePlan); else that entry alone (review w8163).
+  static void Fail(string p, bool tree, Exception e) { Failed.Add((tree ? "T" : "O") + "\t" + p + "\t" + e.GetType().Name + ": " + e.Message.Replace("\r", " ").Replace("\n", " ")); }
   // One entry: read its owner; write it only when it is another account's (or none).
   static void One(FileSystemInfo e, SecurityIdentifier sid, bool dryRun) {
     try {
@@ -55,7 +57,7 @@ public static class FfOwnerWalk {
       if (dryRun) return;
       s.SetOwner(sid);
       if (d != null) d.SetAccessControl((DirectorySecurity)s); else ((FileInfo)e).SetAccessControl((FileSecurity)s);
-    } catch (Exception x) { Fail(e.FullName, x); }
+    } catch (Exception x) { Fail(e.FullName, false, x); }
     if (clock.ElapsedMilliseconds >= nextSay) { nextSay = clock.ElapsedMilliseconds + 5000; Console.Out.WriteLine("PROGRESS " + Checked + " " + Given + " " + Failed.Count + " " + clock.ElapsedMilliseconds); Console.Out.Flush(); }
   }
   // A tree: its root, then everything under it depth first; a reparse point (junction, symlink, a root that is one) is skipped whole.
@@ -69,14 +71,14 @@ public static class FfOwnerWalk {
     while (todo.Count > 0) {
       DirectoryInfo dir = todo.Pop();
       IEnumerable<FileSystemInfo> es;
-      try { es = dir.EnumerateFileSystemInfos(); } catch (Exception x) { Fail(dir.FullName, x); continue; }
+      try { es = dir.EnumerateFileSystemInfos(); } catch (Exception x) { Fail(dir.FullName, true, x); continue; }
       try {
         foreach (FileSystemInfo e in es) {
           if ((e.Attributes & FileAttributes.ReparsePoint) != 0) continue;
           One(e, sid, dryRun);
           DirectoryInfo sub = e as DirectoryInfo; if (sub != null) todo.Push(sub);
         }
-      } catch (Exception x) { Fail(dir.FullName, x); }
+      } catch (Exception x) { Fail(dir.FullName, true, x); }
     }
   }
 }
@@ -99,8 +101,8 @@ export interface OwnerWalk {
   ok: boolean;
   checked: number;
   given: number;
-  /** What it could not read or give: give each the old way. */
-  failed: string[];
+  /** What it could not read or give: give each the old way, a whole tree (through givePlan) only where its listing failed. */
+  failed: { path: string; recursive: boolean }[];
   priv: string;
   ms: number;
   detail?: string;
@@ -110,7 +112,7 @@ export interface OwnerWalk {
 export function parseOwnerWalk(out: string, steps: number): Omit<OwnerWalk, 'ms'> {
   const lines = out.split(/\r?\n/);
   const done = lines.map((x) => /^DONE (\d+) (\d+) (\d+) (\d+)\s*$/.exec(x)).find(Boolean);
-  const failed = lines.filter((x) => x.startsWith('FAIL ')).map((x) => x.slice(5).split('\t')[0]);
+  const failed = lines.filter((x) => x.startsWith('FAIL ')).map((x) => ({ path: x.slice(7).split('\t')[0], recursive: x[5] === 'T' }));
   const priv = lines.find((x) => x.startsWith('PRIV '))?.slice(5).trim() ?? '';
   if (!done || Number(done[1]) !== steps || Number(done[4]) !== failed.length) return { ok: false, checked: 0, given: 0, failed: [], priv, detail: lines.slice(-4).join(' | ') };
   return { ok: true, checked: Number(done[2]), given: Number(done[3]), failed, priv };

@@ -27,12 +27,18 @@ const scratch = (t: { after: (f: () => void) => void }) => {
   t.after(() => fs.rmSync(d, { recursive: true, force: true }));
   return d;
 };
+/** Each path's security descriptor as SDDL (owner, group, access list and its flags), read by Windows PowerShell. */
+const sddl = (paths: string[]): string[] =>
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$input | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }'], { input: paths.join('\n'), encoding: 'utf8' })
+    .trim()
+    .split(/\r?\n/);
 
 test('w8156: parseOwnerWalk takes a walk as finished only with a DONE line for every step and every FAIL line it counted', () => {
-  const out = 'PRIV enabled\r\nPROGRESS 5 0 0 5000\r\nFAIL C:\\r\\a\tUnauthorizedAccessException: denied\r\nDONE 3 10 2 1\r\n';
-  assert.deepEqual(parseOwnerWalk(out, 3), { ok: true, checked: 10, given: 2, failed: ['C:\\r\\a'], priv: 'enabled' });
+  const out = 'PRIV enabled\r\nPROGRESS 5 0 0 5000\r\nFAIL O\tC:\\r\\a\tUnauthorizedAccessException: denied\r\nFAIL T\tC:\\r\\d\tIOException: listing\r\nDONE 3 10 2 2\r\n';
+  // Review w8163: an entry it could not read or give is given alone; only a folder it could not list is given whole.
+  assert.deepEqual(parseOwnerWalk(out, 3), { ok: true, checked: 10, given: 2, failed: [{ path: 'C:\\r\\a', recursive: false }, { path: 'C:\\r\\d', recursive: true }], priv: 'enabled' });
   assert.equal(parseOwnerWalk(out, 4).ok, false, 'a step it did not walk');
-  assert.equal(parseOwnerWalk(out.replace('DONE 3 10 2 1', 'DONE 3 10 2 2'), 3).ok, false, 'a FAIL line lost on the way');
+  assert.equal(parseOwnerWalk(out.replace('DONE 3 10 2 2', 'DONE 3 10 2 3'), 3).ok, false, 'a FAIL line lost on the way');
   assert.equal(parseOwnerWalk('PRIV enabled\nFAIL x\ty', 3).ok, false, 'cut off before DONE');
   assert.equal(parseOwnerWalk('', 0).ok, false, 'nothing at all');
 });
@@ -118,12 +124,23 @@ test('w8156: ownerWalk gives an Administrators-owned file in the tree back, and 
   fs.symlinkSync(outside, path.join(tree, 'link'), LINK);
   for (const p of [b, x]) execFileSync('icacls', [p, '/setowner', '*S-1-5-32-544', '/Q']);
   assert.deepEqual(await notOwnedBy(ME, [b, x]), [b, x]);
+  // Review w8163: every entry's whole descriptor (owner, group, access list, flags), before and after.
+  const all = [tree, path.join(tree, 'sub'), b, outside, x];
+  const before = sddl(all);
   const r = await ownerWalk(ME, [{ path: tree, recursive: true }], () => {});
   assert.deepEqual({ ok: r.ok, given: r.given, failed: r.failed, priv: r.priv }, { ok: true, given: 1, failed: [], priv: 'enabled' }, JSON.stringify(r));
   assert.deepEqual(await notOwnedBy(ME, [b, x]), [x], 'b is mine again; x, behind the junction, was never touched');
+  const after = sddl(all);
+  const noOwner = (d: string) => d.replace(/^O:[^:]*?(?=G:|D:|S:)/, '');
+  for (const [i, p] of all.entries()) {
+    if (p === b) {
+      assert.notEqual(after[i], before[i], 'b has a new owner');
+      assert.equal(noOwner(after[i]), noOwner(before[i]), `${p}: only the owner changed`);
+    } else assert.equal(after[i], before[i], `${p}: nothing changed`);
+  }
 });
 
-test("w8156: Test-FullControlAce is true only for the ACE devdrive.ps1 grants; when it is missing the grant runs and puts it back", { skip: !isWin }, (t) => {
+test("w8156: devdrive.ps1's root grant (Grant-DriveRootFullControl) is skipped only when its exact ACE is there, and puts it back when it is missing", { skip: !isWin }, (t) => {
   const d = scratch(t);
   const lib = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'privileged', 'devdrive-lib.ps1');
   const ps1 = path.join(d, 'ace.ps1');
@@ -135,17 +152,29 @@ $d = '${dir}'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function Grant([string]$spec) { icacls $d /grant "*\${sid}:$spec" /Q | Out-Null; if ($LASTEXITCODE) { throw "icacls $spec $LASTEXITCODE" } }
 function Drop { icacls $d /remove:g "*$sid" /Q | Out-Null }
-'inherited only ' + (Test-FullControlAce $d $sid)
-Grant '(OI)(CI)F'; 'granted ' + (Test-FullControlAce $d $sid)
-'another account ' + (Test-FullControlAce $d 'S-1-5-18')
+# devdrive.ps1's own step: 'granted' when it ran icacls, 'skipped' when the ACE was there.
+function Run { $o = @(Grant-DriveRootFullControl $d $sid); if ($o[-1] -match 'already') { 'skipped' } elseif ($o[-1] -match '^gave ') { 'granted' } else { 'odd: ' + ($o -join ' | ') } }
+function Has { [string](Test-FullControlAce $d $sid) }
+'inherited only ' + (Has) + ' ' + (Run) + ' ' + (Has)
+'run again ' + (Run) + ' ' + (Has)
+'another account ' + (Test-FullControlAce $d 'S-1-5-21-1111111111-2222222222-3333333333-1001')
 'missing path ' + (Test-FullControlAce (Join-Path $d 'gone') $sid)
-Drop; Grant '(OI)(CI)M'; 'modify ' + (Test-FullControlAce $d $sid)
-Drop; Grant '(CI)F'; 'folders only ' + (Test-FullControlAce $d $sid)
-Drop; Grant '(OI)(CI)(IO)F'; 'inherit only ' + (Test-FullControlAce $d $sid)
-Drop; 'removed ' + (Test-FullControlAce $d $sid)
-if (-not (Test-FullControlAce $d $sid)) { Grant '(OI)(CI)F' }
-'recovered ' + (Test-FullControlAce $d $sid)
+Drop; Grant '(OI)(CI)M'; 'modify ' + (Has) + ' ' + (Run) + ' ' + (Has)
+Drop; Grant '(CI)F'; 'folders only ' + (Has) + ' ' + (Run) + ' ' + (Has)
+Drop; Grant '(OI)(CI)(IO)F'; 'inherit only ' + (Has) + ' ' + (Run) + ' ' + (Has)
+Drop; 'removed ' + (Has) + ' ' + (Run) + ' ' + (Has)
 `);
   const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1], { encoding: 'utf8' });
-  assert.deepEqual(out.trim().split(/\r?\n/), ['inherited only False', 'granted True', 'another account False', 'missing path False', 'modify False', 'folders only False', 'inherit only False', 'removed False', 'recovered True']);
+  // Review w8163: the step devdrive.ps1 runs, not a copy of its check: it grants exactly when the ACE is missing, and puts it back.
+  assert.deepEqual(out.trim().split(/\r?\n/), [
+    'inherited only False granted True',
+    'run again skipped True',
+    'another account False',
+    'missing path False',
+    'modify False granted True',
+    'folders only False granted True',
+    'inherit only False granted True',
+    'removed False granted True',
+  ]);
+  assert.match(fs.readFileSync(path.join(path.dirname(lib), '..', 'worker', 'devdrive.ps1'), 'utf8'), /Grant-DriveRootFullControl "\$\{Letter\}:\\" \$UserSid/, 'devdrive.ps1 runs that step for the drive root');
 });
