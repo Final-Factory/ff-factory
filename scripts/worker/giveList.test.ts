@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { giveArgs, giveList, givePlan } from './worker.ts';
+import { KEEP_RETIRED_APPS, RETIRED_APP, daemonGiveList, giveArgs, giveList, givePlan, pruneRetiredApps, retiredAppsToPrune } from './worker.ts';
 import { refsDanglingLstat } from '../../server/testRefs.ts';
 
 const LINK = process.platform === 'win32' ? 'junction' : 'dir';
@@ -66,4 +66,53 @@ test('w8015: a file is given without /T (its /T walks the whole tree for its nam
   assert.deepEqual(rel(givePlan(path.join(r, 'linked'))), [], 'a link: not given, not walked');
   assert.deepEqual(rel(givePlan(path.join(r, 'gone.log'))), [], 'a missing file: nothing (its /T would walk the tree, exit 0)');
   assert.deepEqual(rel(givePlan(path.join(r, 'tmp'))), ['tmp', 'tmp/quiet /T', 'tmp/run', 'tmp/run/deep /T', 'tmp/run/log.txt'], 'around the link, never through it');
+});
+
+test("w8045: giveRoot's daemon folder leaves out the retired app copies, and an update prunes all but the newest two", (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'give-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const daemon = path.join(root, 'ffw', 'daemon');
+  const names = ['app', 'app.old', 'app.failed', 'app.broken-w7090', 'app.new', 'agents', 'logs'];
+  const stamps = ['20261012010101', '20261101010101', '20261127010101', '20261128010101'];
+  for (const n of [...names, ...stamps.map((s) => `app.old-${s}`)]) fs.mkdirSync(path.join(daemon, n, 'machine'), { recursive: true });
+  fs.writeFileSync(path.join(daemon, 'daemon.json'), '{}');
+  fs.writeFileSync(path.join(daemon, 'run-daemon.ps1.old'), '');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'keep.txt'), '1');
+  fs.symlinkSync(outside, path.join(daemon, 'app.old-29990101010101'), LINK);
+  // Ages: the stamps' order, the hand-made broken copy oldest.
+  const age = (n: string, daysAgo: number) => fs.utimesSync(path.join(daemon, n), new Date(Date.now() - daysAgo * 86400_000), new Date(Date.now() - daysAgo * 86400_000));
+  stamps.forEach((s, i) => age(`app.old-${s}`, 10 - i));
+  age('app.broken-w7090', 30);
+
+  for (const n of ['app.old', 'app.OLD-20261012010101', 'app.failed', 'app.broken', 'app.broken-w7090']) assert.ok(RETIRED_APP.test(n), n);
+  for (const n of ['app', 'app.new', 'apple', 'app.older', 'agents', 'daemon.json', 'run-daemon.ps1.old']) assert.ok(!RETIRED_APP.test(n), n);
+
+  const given = daemonGiveList(daemon).map((g) => `${path.relative(root, g.path).split(path.sep).join('/')}${g.recursive ? ' /T' : ''}`).sort();
+  assert.deepEqual(given, ['ffw/daemon', 'ffw/daemon/agents /T', 'ffw/daemon/app /T', 'ffw/daemon/app.new /T', 'ffw/daemon/daemon.json /T', 'ffw/daemon/logs /T', 'ffw/daemon/run-daemon.ps1.old /T'], 'the folder itself without /T, so no walk reaches a retired copy');
+  // What icacls then runs: no step names or walks a retired copy (givePlan gives the files without /T).
+  const steps = daemonGiveList(daemon).flatMap((g) => givePlan(g.path, g.recursive));
+  assert.ok(steps.every((g) => !RETIRED_APP.test(path.basename(g.path)) || !g.path.startsWith(daemon + path.sep)), JSON.stringify(steps));
+  assert.deepEqual(steps.filter((g) => g.recursive && g.path === daemon), []);
+
+  assert.equal(KEEP_RETIRED_APPS, 2);
+  const drop = retiredAppsToPrune(daemon).map((p) => path.basename(p)).sort();
+  assert.deepEqual(drop, ['app.broken-w7090', 'app.old-20261012010101', 'app.old-20261101010101'], 'the newest two app.old-* stay; app.old, app.failed and the link are never pruned');
+  const said: string[] = [];
+  pruneRetiredApps(daemon, (s) => said.push(s));
+  assert.deepEqual(fs.readdirSync(daemon).sort(), ['agents', 'app', 'app.failed', 'app.new', 'app.old', 'app.old-20261127010101', 'app.old-20261128010101', 'app.old-29990101010101', 'daemon.json', 'logs', 'run-daemon.ps1.old']);
+  assert.ok(fs.existsSync(path.join(outside, 'keep.txt')), 'nothing through a link');
+  assert.match(said.join('\n'), /Removed 3 retired daemon app copies/);
+  said.length = 0;
+  pruneRetiredApps(daemon, (s) => said.push(s));
+  assert.deepEqual(said, [], 'a second update has nothing to prune and says nothing');
+});
+
+test('w8045: the retired-copy checks read Windows paths (a root on D: under work) by name only', () => {
+  const p = path.win32;
+  const d = 'D:\work\ffw\daemon';
+  const kept = ['app', 'agents', 'daemon.json'].map((e) => p.join(d, e));
+  const all = [...kept, ...['app.old', 'app.old-20261128010101', 'app.failed', 'app.broken-w7090'].map((e) => p.join(d, e))];
+  assert.deepEqual(all.filter((x) => !RETIRED_APP.test(p.basename(x))), kept);
 });
