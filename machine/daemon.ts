@@ -3201,8 +3201,8 @@ export class Daemon {
     this.timers.push(
       setTimeout(() => {
         diskUsageTick();
-        this.timers.push(setInterval(diskUsageTick, 5 * 60_000));
-      }, 10 * 60_000),
+        this.timers.push(setInterval(diskUsageTick, 5 * 60_000).unref());
+      }, 10 * 60_000).unref(), // never what keeps a process alive
     );
     // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
     this.timers.push(setInterval(loopLabel('timer ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
