@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { agentRustToolchainBin, pinnedRustReady } from '../server/agentRust.ts';
-import { agentGhDir, agentUvDir, pinnedGhReady, pinnedUvReady } from '../server/agentUvGh.ts';
+import { agentAgyDir, agentGhDir, agentUvDir, pinnedAgyReady, pinnedGhReady, pinnedUvReady } from '../server/agentUvGh.ts';
 import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from '../server/rustPin.ts';
-import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 
 /**
  * The machine's shared caches inside the worker install folder (w5281). Before it, every `uv run --with pillow ...` the
@@ -360,6 +360,39 @@ export function pinnedGh(
   });
   const gh = path.join(appDir, DAEMON_GH_FOLDER, 'bin', 'gh');
   return isFile(gh) ? gh : no(`no file at ${gh}`);
+}
+
+/**
+ * w8014: Google's pinned Antigravity CLI, whose folder the daemon puts on agents' PATH, as pinnedGh: Windows
+ * `<root>\tools\agy\bin\agy.exe` only when pinnedAgyReady's whole-tree stamp checks, Mac and Linux
+ * `<daemon folder>/agy-<version>/bin/agy` (tools.sh ff_agy_dir) when it is a file; else undefined, and `why` says why. The
+ * daemon never runs it. Never throws.
+ */
+export function pinnedAgy(
+  root: string | undefined,
+  appDir: string,
+  platform: NodeJS.Platform = process.platform,
+  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+): string | undefined {
+  const no = (why: string) => {
+    d.why?.(why);
+    return undefined;
+  };
+  if (platform === 'win32') {
+    if (!root) return no('no worker root');
+    const r = (d.ready ?? ((x: string) => pinnedAgyReady(x)))(root);
+    return r.ok ? path.win32.join(agentAgyDir(root), 'bin', 'agy.exe') : no(r.why);
+  }
+  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned agy ${PINNED_AGY.version} for ${platform}`);
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  const agy = path.join(appDir, DAEMON_AGY_FOLDER, 'bin', 'agy');
+  return isFile(agy) ? agy : no(`no file at ${agy}`);
 }
 
 /**

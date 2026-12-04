@@ -949,6 +949,11 @@ not caught by the guard; the read log (above) shows it. The PATH barrier (above)
 Before this, a fenced Mac worker read everything in the owner's home outside the root: measured on m5 (2026-11-25), a
 fenced worker's `env -u GH_TOKEN gh auth status` said "Logged in to github.com account bryding (keyring)".
 
+A live check of these paths from a fenced worker names the owner's home in full (`/Users/<owner>/.ssh`), never `~` or
+`$HOME`: a worker's `HOME` is its own `<root>/home/workers/<slot>`, so `~/.config/gh` there is the worker's own gh folder,
+which is open by design (measured on m3, w6347, 2026-12-03: `~/.config/gh` opened, `/Users/benryding/.config/gh` was
+refused with EPERM).
+
 - **What is closed** (machine/ownerSecrets.ts `ownerSecretPaths`, `ownerReadDenied`): the gh login's folder
   (`GH_CONFIG_DIR` or `~/.config/gh`), `~/.ssh`, every browser profile (Chrome, Edge, Brave, Chromium, Firefox, Opera,
   Arc, Vivaldi, Safari and `~/Library/Cookies`), and the login keychain (`~/Library/Keychains`; Linux

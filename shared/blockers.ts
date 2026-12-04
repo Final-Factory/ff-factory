@@ -78,6 +78,19 @@ export const CI_UNREADABLE_MS = 15 * 60_000;
 export const CI_NO_RUN_MS = 10 * 60_000;
 
 /**
+ * w7945: after a repo-wide CI hold clears, how long a CI wait it gave back holds on a reading whose runs were all cancelled
+ * (the hold's own cancel) before its worker is woken to re-run them once. The owner who cancelled them re-runs them
+ * ("then re-run them", lothsahn on 2026-12-03); 15 minutes is the brief's figure (w7945).
+ */
+export const CI_RERUN_WAIT_MS = 15 * 60_000;
+/** w7945: minutes a cancelled job ran on a runner to count as a possible time-limit hang (server/blockerWatch.ts CANCEL_RAN_MS). */
+export const CANCEL_RAN_MIN = 5;
+/** w7945: how a reading that may be a time-limit hang (ranLong) ends its text: "…cancelled, not failed (ci)" + this. */
+export const ranLongNote = (ref: string) => `; CI on ${ref} may have hit its time limit (a job or check ran ${CANCEL_RAN_MIN} min or more before the cancel, or its jobs or times could not be read)`;
+/** The pull requests whose CI a gate-clearing reason says ended in such a cancel. */
+export const RAN_LONG_RE = /; CI on (\S+#\d+) may have hit its time limit/g;
+
+/**
  * How long after a gate cleared the sweep looks again (w1094; lothsahn: "any ci: gate whose checks finished more than 5
  * minutes ago and whose worker hasn't been resumed is resumed, and logged loudly"): at a request still Blocked on CI that
  * finished, and at a worker resumed that has not taken the message.
@@ -307,8 +320,9 @@ export function gatesName(gates: readonly WorkBlocker[], now: number = Date.now(
 }
 
 /** Whether two gates are the same wait (the later one replaces the earlier when a request is blocked again, w754). A lock's holder is part of it; a pr gate's holder (w6446) is not. */
-export const sameGate = (a: Pick<WorkBlocker, 'kind' | 'ref' | 'holder'>, b: Pick<WorkBlocker, 'kind' | 'ref' | 'holder'>) =>
-  a.kind === b.kind && (a.ref ?? '').toLowerCase() === (b.ref ?? '').toLowerCase() && (a.kind !== 'lock' || (a.holder ?? '').toLowerCase() === (b.holder ?? '').toLowerCase());
+// A CI hold's stand-in (w7945, `ciHold`) is never the same gate as a real wait on the same pull request.
+export const sameGate = (a: Pick<WorkBlocker, 'kind' | 'ref' | 'holder' | 'ciHold'>, b: Pick<WorkBlocker, 'kind' | 'ref' | 'holder' | 'ciHold'>) =>
+  a.kind === b.kind && (a.ref ?? '').toLowerCase() === (b.ref ?? '').toLowerCase() && (a.kind !== 'lock' || (a.holder ?? '').toLowerCase() === (b.holder ?? '').toLowerCase()) && (a.ciHold ?? '') === (b.ciHold ?? '');
 
 /** The most gates one request may have. */
 export const MAX_GATES = 6;
@@ -356,7 +370,7 @@ export interface BlockerFacts {
   nightlyAt?: number;
   /** A pull request's checks: done (none still running, or it merged or closed) and a line saying how. */
   /** w3786: `head`, the commit the gate waits on, when it names one; the reading's `head` is the commit it is of. */
-  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string } | undefined;
+  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string; cancelled?: true; ranLong?: true } | undefined;
   /**
    * w7760: GitHub's status page (server/githubStatus.ts): its open Actions or Webhooks incidents, and when this portal last
    * saw one end; undefined when unknown (not read, unreachable), and a ci wait then behaves as without it (fail open).
@@ -535,6 +549,20 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // times in 90 s by a reading of the old head 3514881 ("3 of 4 workflow runs failed") while its own runs were queued.
       const stale = !!b.head && !!read?.head && !sameCommit(read.head, b.head);
       const c = stale ? { done: false, text: `CI on ${b.ref} at ${b.head!.slice(0, 7)} is not read yet (the last reading is of ${read!.head!.slice(0, 7)})` } : read;
+      // w7945: cancelled runs on a pull request that conflicts with its base: the conflict is the news (a re-run cannot help;
+      // a merge of the base and a push can), with or without a hold.
+      const hc = b.ref ? f.prHealth?.(b.ref) : undefined;
+      if (c?.done && c.cancelled && hc?.state === 'open' && hc.conflict) return { state: 'clear', why: conflictText(b.ref, hc.conflict.base) };
+      // w7945: a wait a repo-wide CI hold gave back waits CI_RERUN_WAIT_MS for its cancelled runs to be re-run, then wakes its
+      // worker to re-run them once; any other finish (a re-run's, green or red) wakes it as ever, told of the hold.
+      if (c?.done && b.afterHold) {
+        const after = f.now - (Date.parse(b.afterHold.at) || at);
+        // A cancel after a job ran long on a runner may be a time-limit hang (the owner's re-run hung): it is not waited out.
+        if (c.cancelled && c.ranLong) return { state: 'clear', why: `${c.text} (${b.afterHold.text}). If its log says it hit its time limit, it hung, and that is yours to fix; otherwise re-run its cancelled runs once (if one still shows in progress, wait for it to end first: gh run watch <run>) and block on its CI again` };
+        if (c.cancelled && after < CI_RERUN_WAIT_MS) return { state: 'open', why: `${b.afterHold.text}; waiting for ${prLabel(b.ref)}'s cancelled runs to be re-run (its worker is woken to re-run them once if none starts by ${utc(new Date((Date.parse(b.afterHold.at) || at) + CI_RERUN_WAIT_MS).toISOString(), f.now)})` };
+        if (c.cancelled) return { state: 'clear', why: `${b.afterHold.text}. ${c.text}, and no run of it started in the ${CI_RERUN_WAIT_MS / 60_000} min since the hold gave this wait back: re-run its cancelled runs once (gh run list --commit <head>, then gh run rerun <run>; if one still shows in progress, wait for it to end first: gh run watch <run>), then block on its CI again. A job that hit its time limit reads cancelled too: if its log says so, it hung, and that is yours to fix first` };
+        return { state: 'clear', why: `${c.text} (${b.afterHold.text})` };
+      }
       if (c?.done) return { state: 'clear', why: c.text };
       // w829: checks FF Factory cannot read do not hold the request in silence: after CI_UNREADABLE_MS its worker looks.
       // The clock starts at the later of the first failed read and this block, so a request blocked again on the same
@@ -572,6 +600,9 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
     }
     case 'pr': {
       const p = b.ref ? f.pr?.(b.ref) : undefined;
+      // w7945: a gate a repo-wide CI hold set never clears by itself: the hold's clearing (every PR merged or closed, lifted,
+      // lapsed) gives back the CI wait it set aside, staggered (Orchestrators.ciHoldsPass).
+      if (b.ciHold) return { state: 'open', why: `${p?.text ?? `PR ${b.ref} is open`} (CI hold ${b.ciHold})` };
       if (p?.state === 'merged') return { state: 'clear', why: p.text };
       if (p?.state === 'closed') return { state: 'decide', why: `${p.text} without delivering ${b.what}` };
       // w907: a PR its own worker waits on cannot merge while it conflicts: the worker is woken to merge the base in.

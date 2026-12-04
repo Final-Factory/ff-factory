@@ -10559,6 +10559,24 @@ ${w.repo ?? ''}
         wrap(async (a) => o.conditionalDecisions(chat(), a)),
       ),
       tool(
+        'ci_hold',
+        "A repo-wide CI hold (w7945): \"PR CI on <repo> waits for PRs X, Y, Z merging\", when a person has queued PR CI cancelled on purpose so some pull requests go first. Set it BEFORE the runs are cancelled: a worker woken by a cancel before the hold is told only to look for a message, then re-run once. Set it with repo, prs, request (the open request it serves; it lifts when that closes) and why (the person's words); only for an owner: a personal orchestrator for its owner in a turn they started (or with `words`, their earlier message quoted verbatim), the dispatcher only in a turn that owner started by writing to it, with no relayed message joined (`for`). At once every worker whose whole wait is CI in that repo (but CI on the hold's own PRs, and the request it serves) waits for those PRs instead, its pending check-ins are cancelled, and a worker in a turn is told once not to re-run its CI; a stopped worker is not woken. A held wait is still read: one that passes, fails or conflicts is given back at once and wakes its worker as ever. A CI wait set there later runs as usual, and is held only if its runs end cancelled. The workers of the hold's own PRs and request are told to re-run theirs at once. When every PR has merged (or closed), when lifted, or after 24 h, each held request gets its CI wait back, one a minute, and its worker is woken once: when its re-run finishes, or after 15 minutes with none, to re-run it once itself. `lift` (an id such as \"w7942.h1\") lifts one; without arguments it lists the holds.",
+        {
+          repo: z.string().optional().describe('The repo whose PR CI waits, "owner/repo", e.g. "Final-Factory/ffu".'),
+          prs: z.array(z.number().int().positive()).max(20).optional().describe('The pull request numbers in that repo that go first, e.g. [1605, 1606, 1607].'),
+          request: z.string().optional().describe('The open request the hold serves, e.g. "w7942".'),
+          why: z.string().optional().describe("Why, in the person's words."),
+          for: z.string().optional().describe('The dispatcher only: the person whose decision the hold (or the lift) is.'),
+          words: z.string().optional().describe("A personal orchestrator outside its person's own turn: their words that asked for it, verbatim from their message."),
+          lift: z.string().optional().describe('The id of a hold to lift, e.g. "w7942.h1".'),
+        },
+        wrap(async (a) => {
+          const said = o.ciHold(chat(), a);
+          this.blockerWatch?.kick();
+          return said;
+        }),
+      ),
+      tool(
         'clear_crash_hold',
         "Clear a crash hold your person said yes to (w3740): after a machine went offline mid-turn under a request's game player or timed leg, FF Factory holds that request's player launches on that machine (the guard refuses them) until a person clears it. `request`, `machine` and `words`, your person's yes verbatim from their message, in a turn of theirs; without arguments it lists the holds. Ask the machine's person first, with what the runs so far did to it; never clear one on your own judgment.",
         {
