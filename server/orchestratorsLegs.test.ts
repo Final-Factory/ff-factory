@@ -941,10 +941,16 @@ test('w2457: a stopped worker whose report says it waits on an FF Factory change
   assert.equal((await watch.tick()).has('w1'), false, 'a report from before the deploy that woke it');
   assert.equal(w.blocked, undefined);
   // Before this change the line recorded nothing: w1 idle with no wait, w3 Blocked on its report. That dead wait is flagged
-  // once, 30 minutes on, in w3's log.
+  // in w3's log once per report of w1's worker (the one before the deploy, and the one read since), 30 minutes on.
+  const flags = () => store.work.get('w3')!.log.filter((l) => /flagged \(w2457\): w1, which it waits on, has nothing to wake it/.test(l)).length;
+  assert.equal(flags(), 2);
+  // w8226: its activity mark moving with no new report is the same state: not flagged again (w8014 was, six times).
   Object.assign(info, { lastActivityAt: new Date(clock - 31 * 60_000).toISOString() });
+  assert.equal((await watch.tick()).has('w3'), false, 'once per report');
+  // A new report that still leaves w1 with nothing to wake it is flagged once more, 30 minutes on.
+  Object.assign(info, { lastResult: 'w1: still open: tidying up', lastResultAt: new Date(clock - 31 * 60_000).toISOString() });
   assert.match((await watch.tick()).get('w3') ?? '', /^flagged: w1, which it waits on, has nothing to wake it: its worker \w+ stopped 31 min ago/);
-  assert.match(store.work.get('w3')!.log.at(-1)!, /flagged \(w2457\): w1, which it waits on, has nothing to wake it/);
+  assert.equal(flags(), 3);
   assert.equal((await watch.tick()).has('w3'), false, 'once');
   // Not a wait on CI or a pull request in the ff-factory repo, nor a line about FF Factory that waits on nothing.
   assert.equal(portalWaitIn('w1: still open: blocked on CI on Final-Factory/ff-factory#743'), false);

@@ -29,7 +29,7 @@ import { evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceV
 import { pairDelivers, partOfIdsIn, reportDelivers, requestIdsIn, stillOpenIn } from './ledgerRules.ts';
 import { isOpen } from './work.ts';
 import { GAME_REPO } from './pairRuns.ts';
-import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
+import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitIn, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
@@ -180,7 +180,6 @@ export class BlockerWatch {
   private readonly ranLongSeen = new Map<string, number>();
   /** w1094: requests the sweep has said are still Blocked on finished CI ("<id>@<ref>"), so it says each once. */
   private readonly swept = new Set<string>();
-  private readonly deadFlagged = new Set<string>();
   /** w829: pull requests whose checks could not be read: since when, why, and when that was last logged. */
   private readonly ciFailing = new Map<string, Failing>();
   private readonly healthSeen = new Map<string, { at: number; state?: PrHealth }>();
@@ -330,10 +329,12 @@ export class BlockerWatch {
 
   /**
    * w2457: a request Blocked on another request (its finishing or its report) whose worker is stopped with nothing to wake
-   * it for DEAD_WAIT_MS: no gate of its own, no check-in, no message on its way, no person asked, and no background task
-   * still running (w7861: comesBackByItself, the ledger's own Working between turns). w2446 waited on w2434's
-   * report while w2434's worker sat idle waiting on w2446's fix, which no gate named. Flagged once per stop of that worker
-   * (Orchestrators.flagDeadWait), never cleared here: a person or the dispatcher decides which side moves.
+   * it for DEAD_WAIT_MS: no gate of its own, no check-in, no message on its way, no person asked (personWakes), and no
+   * background task still running (w7861: comesBackByItself, the ledger's own Working between turns). w2446 waited on
+   * w2434's report while w2434's worker sat idle waiting on w2446's fix, which no gate named. Flagged once per state of the
+   * blocker (its worker and that worker's last report, w8226), kept on the waiting request (deadWaitFlagged) so a portal
+   * restart does not say it again (Orchestrators.flagDeadWait), never cleared here: a person or the dispatcher decides
+   * which side moves.
    */
   flagDeadWaits(): [string, string][] {
     const flag = this.d.orchestrators.flagDeadWait?.bind(this.d.orchestrators);
@@ -349,17 +350,40 @@ export class BlockerWatch {
         const s = sid ? this.d.store.sessions.get(sid) : undefined;
         // w7861: nor while it comes back by itself, as the ledger's Working says ("f31fffee between turns: Wait for an ffu
         // slot in the background"): a live background task (w7838's slot wait) wakes it with its notice when it ends.
-        if (!s || !STOPPED.has(s.status) || s.queuedSend || s.waitingOn || this.d.queued?.(s.id) || this.d.checkInPending?.(s.id) || comesBackByItself(s, now)) continue;
+        if (!s || !STOPPED.has(s.status) || s.queuedSend || this.d.queued?.(s.id) || this.d.checkInPending?.(s.id) || comesBackByItself(s, now)) continue;
+        // w8226: nor while a person is asked on it: their answer resumes its worker.
+        if (this.personWakes(t, s)) continue;
         const since = Date.parse(s.lastActivityAt) || 0;
-        const key = `${w.id}>${t.id}@${since}`;
-        if (!since || now - since < DEAD_WAIT_MS || this.deadFlagged.has(key)) continue;
-        this.deadFlagged.add(key);
+        if (!since || now - since < DEAD_WAIT_MS) continue;
+        // w8226: w8014 was flagged six times on one stop of w8013's worker (2026-12-04, 30 to 121 min): the in-memory key
+        // was lost on each portal restart, and its lastActivityAt moved with no new turn. The blocker's state is its worker
+        // and the end of that worker's last turn.
+        const key = `${t.id}:${s.id}@${reportAt(s)}`;
+        if (w.deadWaitFlagged?.[t.id] === key) continue;
+        w.deadWaitFlagged = { ...w.deadWaitFlagged, [t.id]: key };
         const why = `${t.id}, which it waits on, has nothing to wake it: its worker ${s.id} stopped ${Math.round((now - since) / 60_000)} min ago with no wait of its own, no check-in and no message on its way. Resume ${t.id}'s worker, or unblock ${w.id}`;
         flag(w.id, why);
         out.push([w.id, `flagged: ${why}`]);
       }
     }
     return out;
+  }
+
+  /**
+   * w8226: what of a person's wakes request `t`'s stopped worker `s`, or undefined: its waiting_on_person declaration, an
+   * open [needs you] on `t`, the dispatcher's decide_work ask or a design question on `t`, an open ask_person card about `t`
+   * on any orchestrator, or the "still open:" line of its last report waiting on a person (w691's backstop, the ledger's
+   * own Waiting on input). The person's answer resumes that worker, so the wait on `t` is not dead.
+   */
+  private personWakes(t: WorkItem, s: SessionInfo): string | undefined {
+    if (s.waitingOn) return `its worker waits on ${s.waitingOn.who}`;
+    if (t.needsYou && !t.needsYou.answered) return `its [needs you] to ${t.needsYou.who.join(', ')}`;
+    if (t.question) return 'the dispatcher\'s question';
+    if (t.flag) return `its ${t.flag.kind} question`;
+    for (const o of this.d.store.sessions.values()) if (o.openAsks?.some((a) => a.request?.toLowerCase() === t.id)) return `${o.id}'s ask_person card`;
+    const people = [t.requestedBy, ...t.requesters].flatMap((r) => (r ? [r.displayName, r.userId] : []));
+    if (personWaitIn(s.lastResult, t.id, people)) return 'its worker\'s report waits on a person';
+    return undefined;
   }
 
   /** Look now (a request was just blocked, or something it may wait on changed). */
