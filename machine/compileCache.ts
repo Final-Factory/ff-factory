@@ -455,8 +455,10 @@ export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr
     ['SCCACHE_IGNORE_SERVER_IO_ERROR', '1'],
     // w8218: no preprocessor (direct) mode. sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, and
     // a Low-fenced worker (BEAST) may not create a folder in the Medium-labelled machine cache: every C/C++ compile (meshopt's
-    // cc-rs step) failed with a cache error. Every platform, not only Windows: a READ_ONLY slot writes nothing in the machine
-    // folder by design, and the C/C++ object keys are the preprocessed-output ones either way, so the runners' entries still hit.
+    // cc-rs step) failed with a cache error. The price: direct mode changes the C/C++ object key (gcc/clang preprocess with -P,
+    // MSVC with -EP, only when it is off), and the runners keep it on, so a slot misses the runners' C/C++ objects and compiles
+    // those few files itself (22 for meshopt, measured by w8090); Rust is unaffected. Every OS alike: a READ_ONLY slot never
+    // writes in the machine folder by design.
     ['SCCACHE_DIRECT', 'false'],
   ];
 }

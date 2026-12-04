@@ -810,8 +810,9 @@ reachable. Workers off that LAN build as they did before.
   `:` elsewhere), `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600`, `SCCACHE_ALLOW_INCREMENTAL=1` and
   `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (a server's own I/O error does not fail the build) and `SCCACHE_DIRECT=false` (w8218: no
   preprocessor cache mode for C/C++; sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, which a
-  Low-fenced worker may not do in the Medium-labelled machine folder on Windows, so every C/C++ compile failed with a cache error;
-  the object keys are the same either way, so the runners' entries still hit). A slot never
+  Low-fenced worker may not do in the Medium-labelled machine folder on Windows, so every C/C++ compile failed with a cache error.
+  The mode changes the C/C++ object key and the runners keep it on, so a slot never hits the runners' C/C++ objects: it compiles
+  ffu's few C/C++ files (meshopt's 22) itself, and its Rust hits are unchanged). A slot never
   writes, on either level. The cap is not the configured `gb`: a READ_ONLY server whose cap is below the folder's size tries
   to make room at its start and panics when it cannot delete (sccache's `lru_mod.rs` `make_space`), and the runners fill the
   folder up to their cap, so the slot's is far above any folder (measured with 0.20.1: a READ_ONLY server on a folder it
