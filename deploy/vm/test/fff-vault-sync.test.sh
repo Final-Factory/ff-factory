@@ -513,7 +513,7 @@ printf '%s' "$out" | matches -F 'would not export vault-ben-4' || fail "listed b
 [ -f "$FAKE/vault/vault-ben-9" ] && [ -f "$FAKE/vault/vault-ben-4" ] || fail "listed but skipped or not fetched: removed from the VM: $out"
 [ "$(calls removed)" = 1 ] && [ "$(names)" = "vault-ben-1 vault-ben-4 vault-ben-9" ] || fail "listed but skipped or not fetched: the vault holds $(names), not all but vault-ben-2: $out"
 printf '%s' "$out" | matches -F 'only entries deleted here on purpose were removed; kept: vault-ben-4 vault-ben-9' || fail "listed but skipped or not fetched: the kept ones are not named: $out"
-! grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced" && grep -qxF vault-ben-1 "$T/etc/secrets/vault-synced" || fail "the removed name is still in vault-synced (or the rest of it was lost): $(cat "$T/etc/secrets/vault-synced")"
+if grep -qxF vault-ben-2 "$T/etc/secrets/vault-synced" || ! grep -qxF vault-ben-1 "$T/etc/secrets/vault-synced"; then fail "the removed name is still in vault-synced (or the rest of it was lost): $(cat "$T/etc/secrets/vault-synced")"; fi
 ok "an entry the VM lists that the copy skipped or could not fetch is never removed; only the one deleted here on purpose goes"
 # The same name added in the VM again afterwards (a new token for ben's slot 2): copied here as new, never taken for a deletion.
 b2b=$(tok)
