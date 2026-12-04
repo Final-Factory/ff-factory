@@ -1332,13 +1332,25 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `~/.claude.json` as `uvx --from mcpforunityserver==10.0.0 mcp-for-unity`, with no `--offline`; the daemon warmed only
   `--offline` servers and said nothing, so m3's `cache-medium/uv` never existed. Any `uvx --from <pkg>` server is warmed now,
   and a server that cannot be warmed logs `unity mcp: not warming the uv cache ...` once per cache at start.
-- **The warm's guard, warn only for now** (w8023, from w8009's review of #1911). The warm runs at the daemon's level, and
-  its `--from` may come from `<root>/claude/.claude.json`, which workers can write: a source package's build code would run
-  as the daemon, and with no usable Python uv would download one outside the named cache (for Low agents, under the root's
-  APPDATA). Each run now goes first with `--no-build --no-python-downloads` (`UV_WARM_GUARD_ARGS`), its Python with
-  `-I -S`, and the package must be `mcpforunityserver` pinned to one version (`uvWarmSourceProblem`). In `warn` mode a
-  run only the plain form passes, or another package, logs `unity mcp: uv warm guard (warn only, w8023) would refuse the
-  warm ...` and is warmed as before; a failure of both runs (no network) logs no such line. `enforce` refuses them.
+- **The warm's guard** (w8023, from w8009's review of #1911 and w8033's of #1917). The warm runs at the daemon's level,
+  and its `--from` may come from `<root>/claude/.claude.json`, which workers can write: a source package's build code would
+  run as the daemon, and with no usable Python uv would download one outside the named cache (for Low agents, under the
+  root's APPDATA). Enforced since the second step (daemon.json `uvWarmGuard`, unset or `"enforce"`): the package must be
+  `mcpforunityserver` pinned to one version with no `+local` label (`uvWarmRequirement`), or the warm logs
+  `unity mcp: did not warm the uv cache ...: <why> (w8023)` and runs nothing. The cache is filled with the uv beside the
+  uvx, `uv pip install --no-build --no-python-downloads --default-index https://pypi.org/simple --python <py> --target
+  <daemon>/uv-warm/t-*` (`enforcedUvFill`), offline first: uvx would run the env's `python` from inside the cache it fills
+  (`archive-v0/<id>`), which Medium agents can write (w8033 finding 4, measured), and `uv pip install --target` runs no
+  file of the cache; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). Its
+  Python is the agents' UV_PYTHON pin, else `uv python find --system --no-project` (uvx's own pick, measured), never one
+  inside the cache; the Low warm with no pin also takes no uv-managed Python (`UV_NO_MANAGED_PYTHON`), since those sit
+  under the root's APPDATA. It drops the daemon's `UV_*` variables but TLS and timeouts (`enforcedUvEnv`: indexes,
+  find-links, a Python request), and every warm sets `UV_NO_CONFIG=1`. The way back is daemon.json `"uvWarmGuard": "warn"`
+  and a daemon restart: the old uvx warm, each run first with `--no-build --no-python-downloads`, its Python with `-I -S`
+  (which stops a package's `.pth` and site code, not a planted interpreter), logging
+  `unity mcp: uv warm guard (warn only, w8023) would refuse the warm ...` and warming as before. The guard governs only
+  the Unity MCP cache warm: a refused warm leaves agents without a bridge until they fill the cache themselves, and
+  touches no daemon update, login or other agent work.
 - **uv's Python and the missing Low folders** (w5403 on LothLaptop, fixed by w6947). With no managed Python under the Low APPDATA, uv fell back to the Microsoft Store `python.exe` alias, which fails under the moved home of the scoped Unity MCP server (`Broken Python trampoline`, exit 2): no bridge. The server now gets `UV_PYTHON` set to the daemon's pinned Python. And `lowTargets` labelled only the `WORKER_CHILDREN` that already existed, so on LothLaptop `gamedata` and `player-cache` were missing and a Low worker could not create them under the Medium root (the player's data folder and `build_player.sh`'s cache were refused); the daemon now creates them and labels them Low.
 - **`AppData\LocalLow` is writable at Low by Windows' design**, so the fence does not stop a player writing there. The
   game's own data goes to `FF_GAME_DATA_DIR` (w5297), but Unity's native writes are not checked.
