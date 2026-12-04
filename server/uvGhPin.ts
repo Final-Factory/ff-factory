@@ -64,3 +64,26 @@ export const PINNED_GH: PinnedTool = {
 /** Their folder names in a Mac or Linux root's daemon folder (tools.sh ff_uv_dir, ff_gh_dir). */
 export const DAEMON_UV_FOLDER = `uv-${PINNED_UV.version}`;
 export const DAEMON_GH_FOLDER = `gh-${PINNED_GH.version}`;
+
+/**
+ * Google's Antigravity CLI (`agy`) 1.5.23 (w8014): the release archives of github.com/google-antigravity/antigravity-cli,
+ * each digest read from GitHub's own asset digest for the release on 2026-12-03 and the Linux x64, Mac arm64 and Windows x64
+ * archives downloaded, hashed and listed then. Each holds one program at its top, `antigravity` (`antigravity.exe` on
+ * Windows); Google's own installer (antigravity.google/cli/install.sh) copies it to `agy`, and so do we, at `bin/agy`
+ * (`bin\agy.exe`). Mac and Linux: tools.sh at <root>/daemon/agy-<v>; Windows: agentUvGh.ts at <root>\tools\agy. The CLI
+ * updates itself in the background where it can write its own file: the installer puts the pinned one back at each update.
+ */
+export const PINNED_AGY: PinnedTool = {
+  version: '1.5.23',
+  base: 'https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.23',
+  assets: {
+    'darwin-arm64': { file: 'agy_cli_mac_arm64.tar.gz', sha256: '98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407', inner: '' },
+    'darwin-x64': { file: 'agy_cli_mac_x64.tar.gz', sha256: 'c71caa59a73d76a3fe06062dfed8ed3772366f76716d70f3933aadc109a7650f', inner: '' },
+    'linux-x64': { file: 'agy_cli_linux_x64.tar.gz', sha256: 'c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c', inner: '' },
+    'linux-arm64': { file: 'agy_cli_linux_arm64.tar.gz', sha256: 'ddfafac9ff4370d5d47b62ce941c54489c2baa3d9dfce941807abe98102e9bd9', inner: '' },
+    'win32-x64': { file: 'agy_cli_windows_x64.zip', sha256: 'f5980634f1ffcc7aa34866be57464ba2e5541a3540320b24d45175f869957b15', inner: '' },
+  },
+};
+
+/** Its folder in a Mac or Linux root's daemon folder (tools.sh ff_agy_dir). */
+export const DAEMON_AGY_FOLDER = `agy-${PINNED_AGY.version}`;

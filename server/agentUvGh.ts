@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
 import { labelProblem, readProblem } from './agentNode.ts';
-import { PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
 
 /**
  * The uv and gh on a Windows worker root (w7004 step 2, docs/worker-install.md "The agent tools"): `<root>\tools\uv`
@@ -30,22 +30,44 @@ export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'plat
 /** What one of the two tools is on Windows. */
 interface Spec {
   /** The folder's name in `<root>\tools`, and the stamp's (`<name>.json`). */
-  name: 'uv' | 'gh';
+  name: 'uv' | 'gh' | 'agy';
   label: string;
   pin: PinnedTool;
   /** The programs, relative to the folder: each is hashed into the stamp; the first says the version. */
   exes: string[];
   /** The version a `--version` line says, or undefined. */
   says: (stdout: string) => string | undefined;
+  /** Lays the unpacked archive out as `exes` name it, before anything is checked or run (agy: antigravity.exe to bin\agy.exe). */
+  arrange?: (unpacked: string) => void;
+  /** What the placed line says it is for. */
+  use?: string;
 }
 
 const UV: Spec = { name: 'uv', label: 'Agent uv', pin: PINNED_UV, exes: ['uv.exe', 'uvx.exe'], says: (s) => /^uv (\S+)/.exec(s.trim())?.[1] };
 const GH: Spec = { name: 'gh', label: 'Agent gh', pin: PINNED_GH, exes: [path.join('bin', 'gh.exe')], says: (s) => /^gh version (\S+)/.exec(s.trim())?.[1] };
+/**
+ * Google's Antigravity CLI (w8014): the zip holds antigravity.exe alone, which Google's installer names agy.exe, so it is
+ * moved to bin\agy.exe (its own folder, so PATH gets that and nothing else). `--version` prints the bare version.
+ */
+const AGY: Spec = {
+  name: 'agy',
+  label: 'Agent agy',
+  pin: PINNED_AGY,
+  exes: [path.join('bin', 'agy.exe')],
+  says: (s) => /^v?(\d[\w.]*)$/.exec(s.trim())?.[1],
+  arrange: (u) => {
+    fs.mkdirSync(path.join(u, 'bin'), { recursive: true });
+    fs.renameSync(path.join(u, 'antigravity.exe'), path.join(u, 'bin', 'agy.exe'));
+  },
+  use: 'on agents\' PATH, w8014',
+};
 
 export const agentUvDir = (root: string) => path.join(root, 'tools', 'uv');
 export const agentGhDir = (root: string) => path.join(root, 'tools', 'gh');
 export const agentUvStamp = (root: string) => path.join(root, 'tools', 'uv.json');
 export const agentGhStamp = (root: string) => path.join(root, 'tools', 'gh.json');
+export const agentAgyDir = (root: string) => path.join(root, 'tools', 'agy');
+export const agentAgyStamp = (root: string) => path.join(root, 'tools', 'agy.json');
 
 /** What a placement leaves: where the tool is, and whether this run put it there. */
 export type AgentUvGhResult = { dir: string; status: 'current' | 'installed' };
@@ -189,6 +211,13 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     const x = await d.exec(tar, ['-xf', zip, '-C', unpacked], { timeoutMs: 10 * 60_000 });
     if (x.code !== 0) throw new Error(`the ${s.name} archive did not unpack: ${(x.stderr || x.stdout).trim().slice(-300)}`);
     fs.rmSync(zip, { force: true });
+    if (s.arrange) {
+      try {
+        s.arrange(unpacked);
+      } catch (e) {
+        throw new Error(`the unpacked ${s.name} archive is not laid out as expected: ${(e as Error).message}`);
+      }
+    }
     const missing = s.exes.find((e) => !fs.existsSync(path.join(unpacked, e)));
     if (missing) throw new Error(`the unpacked archive holds no ${missing}`);
     // Only the copy this run unpacked is run, in its own folder, never the installed one (w5717).
@@ -209,7 +238,7 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
     fs.rmSync(stage, { recursive: true, force: true });
     if (old) fs.rmSync(old, { recursive: true, force: true });
-    d.say(`${s.label}: ${s.pin.version} placed at ${dir} (${s.name === 'uv' ? 'the daemon runs it once its stamp checks, w7004 step 3b' : 'not used yet, w7004'}).`);
+    d.say(`${s.label}: ${s.pin.version} placed at ${dir} (${s.use ?? (s.name === 'uv' ? 'the daemon runs it once its stamp checks, w7004 step 3b' : 'not used yet, w7004')}).`);
     return { dir, status: 'installed' };
   } catch (e) {
     // Nothing here may throw (ensureAgentUv and ensureAgentGh never do, w7047 review): what cannot be removed stays for tidyLeftovers.
@@ -243,6 +272,9 @@ export const ensureAgentUv = (root: string, d: AgentUvGhDeps): Promise<AgentUvGh
 /** Put the pinned gh at `<root>\tools\gh` (bin\gh.exe), unless it is there already. Windows only; never throws. */
 export const ensureAgentGh = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, GH);
 
+/** Put Google's pinned Antigravity CLI at `<root>\tools\agy` (bin\agy.exe), unless it is there already (w8014). Windows only; never throws. */
+export const ensureAgentAgy = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, AGY);
+
 /**
  * Whether the uv at `<root>\tools\uv` is the pinned one right now, for the daemon to run it (w7004 step 3b, machine/sharedCaches.ts
  * pinnedUv): the stamp check `ensure` starts from, with the archive digest it would compute (`arch` is process.arch by
@@ -265,3 +297,6 @@ function ready(spec: Spec, dir: string, stamp: string, arch: string): { ok: bool
     return { ok: false, why: `its stamp could not be checked (${(e as Error).message})` };
   }
 }
+
+/** The same for the agy at `<root>\tools\agy` (w8014, machine/sharedCaches.ts pinnedAgy). Never throws. */
+export const pinnedAgyReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(AGY, agentAgyDir(root), agentAgyStamp(root), arch);
