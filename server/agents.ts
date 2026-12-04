@@ -7264,6 +7264,8 @@ A report is for a person who asked for one, and people want very few. File one w
         tmpWriteFence: this.cfg.tmpWriteFence ?? 'on',
         // w5920: a slotless worker's cargo build of ffu outside its slots is refused (config ffuSlotFence "warn" is the recovery switch).
         ffuSlotFence: this.cfg.ffuSlotFence ?? 'on',
+        // w8067: a Windows worker's rm -r of a folder holding a junction is refused (config junctionRmFence "warn" is the recovery switch).
+        junctionRmFence: this.cfg.junctionRmFence ?? 'on',
         // w3670: it reads the daemon's logs and other non-secret files in that protected folder (server/daemonReads.ts).
         daemonReads: { dir: appDirOf(m), ...(m.root ? { root: m.root } : {}) },
         // w936: a request of this worker's was granted work in the machine's main clone (an older daemon ignores it).
