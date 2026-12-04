@@ -94,6 +94,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/tray.ts|build.exe': 'the tray app',
   'machine/leftovers.ts|prog': "a program a worker launches for a person (the worker's own command)",
   'machine/sharedCaches.ts|bin': 'uv and cargo cache tools',
+  'machine/sharedCaches.ts|cmd': 'node running UV_COPY_SCRIPT, or that node under python3 ff-landlock.py or sandbox-exec as a worker would (uvCopyTree, w8101)',
   'server/agentPython.ts|uv': 'the pinned uv, installing the agents\' python (w7004 step 6)',
   'machine/ghApp.ts|gh': 'gh',
   'machine/unitySlots.ts|run.cmd': "a worker's own batch command (unity-slot run)",

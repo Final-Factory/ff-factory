@@ -1344,10 +1344,63 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   uvx, `uv pip install --no-build --no-python-downloads --default-index https://pypi.org/simple --python <py> --target
   <daemon>/uv-warm/t-*` (`enforcedUvFill`), offline first: uvx would run the env's `python` from inside the cache it fills
   (`archive-v0/<id>`), which Medium agents can write (w8033 finding 4, measured), and `uv pip install --target` does not
-  run it; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). It is not free
-  of the cache, though: uv probes its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, and a worker
-  who can write the cache (`cache-medium/uv` for Medium agents) can race its own code into it while the daemon warms
-  (w8085 finding 1, measured in a scratch cache; the old uvx warm had the same race). Its
+  run it; the agents' `uvx --offline` installs from the same wheels (measured on LothDesktop, uv 0.13.10). uv also probes
+  its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, which a worker who can write the cache
+  (`cache-medium/uv` for Medium agents) could swap while the daemon warms (w8085 finding 1, raced and won in a scratch
+  cache). So since w8101 every uv run of the warm uses the daemon's own cache, `<daemon>/uv-warm/cache` (kept between
+  warms, shared by the Medium and Low warms). `<daemon>/uv-warm` is only ever a folder the daemon made closed
+  (`lockUvWarmDir`, r422 finding 2, r425): on Windows protected, with rules for the daemon's account and SYSTEM only,
+  made with those rights in one step (`Directory.CreateDirectory(path, DirectorySecurity)` in PowerShell 5.1), then
+  labelled Medium (on LothDesktop D:\ hands Authenticated Users Modify down to the daemon's folder); on macOS and Linux
+  owned by the daemon's account with mode 700, made by mkdtemp and renamed into place. A folder that is already so is
+  kept; any other (an older one, one with another account's rule on it, a link or a file) is moved aside untouched as
+  `uv-warm.old-<time>-<id>`, named in the warm's line, and left there: the daemon never resets the rights of a tree
+  another account may still change (an explicit rule on the folder itself survived `/inheritance:r /grant:r`, r425 M1,
+  and `icacls /T` goes through a junction, measured). Same-account Medium processes can still write it, as they can the
+  daemon's folder and the daemon itself: that is the boundary. The warm
+  then copies its `archive-v*`, `wheels-v*` and `simple-v*` entries into the agents' cache (`copyUvCacheEntries`; uvx
+  `--offline` needs exactly those three, measured), running nothing from it. The copy is a process of its own
+  (`node -e UV_COPY_SCRIPT`) run with the rights of the workers who write that cache (`uvRunAs` in daemon.ts): for the
+  workers' cache while the shared lock leaves it to them, a Low copy of node on Windows (refused when none can be made),
+  the workers' Seatbelt fence on macOS, their Landlock write lock on Linux. A check-then-write copy as the daemon could
+  be sent outside the cache by a folder a worker swaps for a junction mid-copy, writes and deletes both (r422 finding 1,
+  reproduced); with the workers' rights such a race wins nothing they could not write themselves (and a Low process
+  cannot even make a junction into a folder it cannot write: EPERM, measured on LothDesktop). `cache-medium/uv` is
+  copied as the daemon: its writers are this account at Medium, whose rights are the daemon's. The workers' cache with
+  the shared lock on (r425's sweep, `uvSharedOnArgv`): on macOS and Linux workers started before the switch keep the
+  fence or lock they started with, which writes all of `<root>/cache`, so the copy and the prune run as such a worker
+  would, never as the daemon (macOS: the fence without the shared lock's rules; Linux: ff-landlock.py with `/dev` and
+  `<root>/cache` writable). On Windows they run as the daemon only with the worker fence on (a failed
+  setup still ends its wait), no link or junction on the way from the root down to `cache`, `cache` reading a Medium
+  label of its own (a check of the moment only: see below), and `cache/uv` a folder this daemon process made itself
+  (`uvFreshCache`, reviews w8203 and w8212). Labelling an old tree Medium is not enough: Windows checks a label only
+  when a handle is opened, so a Low worker that opened a folder in it while it was Low-writable (the lock off, or a
+  failed Low setup) keeps a write handle across any relabel and can make an emptied folder a junction later (measured on
+  BEAST by w8203). Nor is a record on disk: `cache` is Low-writable while the lock is off, so a worker could forge one
+  or hold it open so it cannot be deleted (w8212 must-fix 1). So once per daemon process, at its first such run, the
+  daemon moves the old `cache/uv` aside as `cache/uv-old-<ms>` and makes a new one with its Medium label in the same
+  call (NtCreateFile FILE_CREATE with the label in its security descriptor, `machine/uvDirWin.ts` `makeLabelledDir`), so
+  it never inherits whatever `cache` reads at that moment, and a name already taken (a worker's folder or junction) is
+  refused, never opened. It reads the folder's file id from the handle that made it, opened without delete sharing, and
+  keeps that id in memory only: a folder made and then opened again to read its id could be swapped in between (review
+  w8213, reproduced on BEAST). A worker that has
+  held a WRITE_OWNER handle on `cache` since the lock was off can put a Low label back on `cache` (w8212 must-fix 2), so
+  every run (the copy, the prune) holds `cache/uv` open without delete sharing for its whole length (`holdDir`: nothing
+  can move it aside meanwhile, EBUSY measured on LothDesktop; a junction there is refused) and runs only when the held
+  folder's id is the one made (else it is forgotten and made anew at the next run). Under the shared lock sandbox agents
+  run uv from their own clones (`cache/slots/<sandbox>/uv`), so only the daemon opens `cache/uv`; a move Windows refuses
+  (a file still open inside: EPERM, measured on LothDesktop) refuses the run, tried again at the next warm. The old trees
+  are deleted in the background by `noFollowDelete` (machine/noFollowDelete.ts), which opens each entry by name relative
+  to its folder's own handle without following reparse points, so a junction made mid-way is deleted as itself.
+  `cache/uv` must then read a Medium label of its own
+  (`uvSharedWindowsRefusal`, reviews w8183, w8192, w8203, w8212 and w8213). With workers at Medium they are
+  refused when a link or junction is inside it (`uvLinkInside`; the agents' cache on LothDesktop held none, 18,437
+  entries walked in 14 s, measured). Other accounts with Modify on the root (Authenticated Users on LothDesktop) could
+  still race a daemon run there, as they could replace the pinned uv under `<root>/tools` it runs. The copy reads each folder's names from its Dirents (lstat misses a Windows junction) and stops at a
+  link, keeps an archive folder already there and replaces an index or wheel entry that differs, comparing an existing
+  file only once it is opened non-blocking and is a regular file of the same size (r422 finding 5), and is ended after
+  20 minutes: `unity mcp: filled <cache> with its package for <who> (<n> files, copied from the
+  daemon's uv cache)`, or `... its package is in <cache>` when nothing was missing. Its
   Python is the agents' UV_PYTHON pin, else `uv python find --system --no-project` (uvx's own pick, measured), never one
   inside the cache or in a folder workers can write; the Low warm with no pin also takes no uv-managed Python (`UV_NO_MANAGED_PYTHON`), since those sit
   under the root's APPDATA. It drops the daemon's `UV_*` variables but TLS and timeouts (`enforcedUvEnv`: indexes,
@@ -1355,7 +1408,9 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   and a daemon restart (ops_worker `machine_update` has no setting for it: edit daemon.json by hand, and `machine.json`
   too where the machine config is enforced, since `uvWarmGuard` is a feature key it resets; w8085 finding 2): the old uvx warm, each run first with `--no-build --no-python-downloads`, its Python with `-I -S`
   (which stops a package's `.pth` and site code, not a planted interpreter), logging
-  `unity mcp: uv warm guard (warn only, w8023) would refuse the warm ...` and warming as before. The guard governs only
+  `unity mcp: uv warm guard (warn only, w8023) would refuse the warm ...` and warming as before. The warn route keeps
+  w8085 finding 1's race (its uvx runs in the agents' cache, as before w8023): it is the way back if the enforced warm
+  breaks, so it does not depend on the private cache or the copy (w8101). The guard governs only
   the Unity MCP cache warm: a refused warm leaves agents without a bridge until they fill the cache themselves, and
   touches no daemon update, login or other agent work.
 - **uv's Python and the missing Low folders** (w5403 on LothLaptop, fixed by w6947). With no managed Python under the Low APPDATA, uv fell back to the Microsoft Store `python.exe` alias, which fails under the moved home of the scoped Unity MCP server (`Broken Python trampoline`, exit 2): no bridge. The server now gets `UV_PYTHON` set to the daemon's pinned Python. And `lowTargets` labelled only the `WORKER_CHILDREN` that already existed, so on LothLaptop `gamedata` and `player-cache` were missing and a Low worker could not create them under the Medium root (the player's data folder and `build_player.sh`'s cache were refused); the daemon now creates them and labels them Low.
@@ -1585,7 +1640,9 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or
-      build), the daemon runs `uv --no-config cache prune` on it, one slot at a time and in the background.
+      build), the daemon runs `uv --no-config cache prune` on it, one slot at a time and in the background, with the
+      rights of the workers who write it (a Low copy of uv on Windows, refused when none can be made; their fence on macOS,
+      their write lock on Linux; w8101, r422 finding 6).
     - uv waits while another uv process uses that cache. It removes entries that no wheel pointer names, and its cached
       environments (uvx, `uv run --with`, scripts).
     - The next run rebuilds those environments from the kept wheels, with no download. A project's own `.venv` is not in

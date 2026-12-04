@@ -185,22 +185,39 @@ test('w8023 enforce: the cache is filled by uv pip install --target, from PyPI, 
   assert.equal(uvBesideUvx('V:\\ffw\\tools\\uv\\uvx.exe'), 'V:\\ffw\\tools\\uv\\uv.exe');
   assert.equal(uvBesideUvx('/Users/u/.local/bin/uvx'), '/Users/u/.local/bin/uv');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvwarm-'));
-  const trust = { root: path.join(tmp, 'root'), appDir: path.join(tmp, 'root', 'daemon') };
+  const trust = { root: path.join(tmp, 'root'), appDir: path.join(tmp, 'root', 'daemon'), account: 'tester' };
   const cache = path.join(trust.root, 'cache', 'uv');
   const calls: { bin: string; args: string[]; env: NodeJS.ProcessEnv; target?: boolean }[] = [];
+  const icacls: string[][] = [];
   const fake = (o: { offlineMiss?: boolean; onlineFails?: string; py?: string } = {}) => async (bin: string, args: string[], env: NodeJS.ProcessEnv) => {
+    if (bin === 'icacls') { icacls.push(args); return {}; }
+    // The warm folder's lock (Windows: one PowerShell run, its own test below runs it for real).
+    if (/powershell\.exe$/i.test(bin)) { fs.mkdirSync(path.join(trust.appDir, 'uv-warm'), { recursive: true }); return { out: 'made\n' }; }
     const t = args.indexOf('--target');
     calls.push({ bin, args, env, target: t >= 0 && fs.existsSync(args[t + 1]) });
     if (args[0] === 'python') return { out: `${o.py ?? '/usr/bin/python3'}\n` };
     if (args.includes('--offline')) return o.offlineMiss ? { error: 'not in the cache' } : {};
-    return o.onlineFails ? { error: o.onlineFails } : {};
+    if (o.onlineFails) return { error: o.onlineFails };
+    // A fill writes into the cache uv was given (w8101: the daemon's own), an archive folder and an index entry.
+    const c = env.UV_CACHE_DIR!;
+    fs.mkdirSync(path.join(c, 'archive-v0', 'abc'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'archive-v0', 'abc', 'mod.py'), 'x = 1');
+    fs.mkdirSync(path.join(c, 'simple-v28', 'pypi'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv'), 'index');
+    fs.mkdirSync(path.join(c, 'interpreter-v6'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'interpreter-v6', 'probe'), 'not copied');
+    return {};
   };
+  const own = path.join(trust.appDir, 'uv-warm', 'cache');
   const saved = { UV_INDEX_URL: process.env.UV_INDEX_URL, UV_PYTHON: process.env.UV_PYTHON };
   process.env.UV_INDEX_URL = 'https://evil.example/simple';
   process.env.UV_PYTHON = '/evil/python';
   try {
     const uvx = '/Users/u/.local/bin/uvx';
-    assert.equal(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true }), {}, 'Medium agents', trust, 'enforce'), `unity mcp: filled ${cache} with its package for Medium agents`);
+    assert.equal(await warmUvCache(uvx, uvWarmRuns({ command: uvx, args: UVX.args }), cache, fake({ offlineMiss: true }), {}, 'Medium agents', trust, 'enforce'), `unity mcp: filled ${cache} with its package for Medium agents (2 files, downloaded, copied from the daemon's uv cache)`);
+    assert.equal(fs.readFileSync(path.join(cache, 'archive-v0', 'abc', 'mod.py'), 'utf8'), 'x = 1', "w8101: the fill reaches the agents' cache by copy");
+    assert.ok(fs.existsSync(path.join(cache, 'simple-v28', 'pypi', 'mcpforunityserver.rkyv')));
+    assert.ok(!fs.existsSync(path.join(cache, 'interpreter-v6')), 'only the wheel, archive and index buckets');
     assert.deepEqual(calls.map((c) => c.bin), ['/Users/u/.local/bin/uv', '/Users/u/.local/bin/uv', '/Users/u/.local/bin/uv']);
     assert.deepEqual(calls[0].args, ['python', 'find', '--system', '--no-project', '--no-python-downloads']);
     const [off, on] = [calls[1].args, calls[2].args];
@@ -215,11 +232,11 @@ test('w8023 enforce: the cache is filled by uv pip install --target, from PyPI, 
       assert.ok(!a.includes('-c'), 'no python run');
     }
     assert.ok(calls.slice(1).every((c) => c.target), 'the target folder exists while uv runs');
-    assert.deepEqual(fs.readdirSync(path.join(trust.appDir, 'uv-warm')), [], 'and is gone after');
+    assert.deepEqual(fs.readdirSync(path.join(trust.appDir, 'uv-warm')), ['cache'], "and is gone after; the daemon's own cache stays");
     for (const c of calls) {
       assert.equal(c.env.UV_INDEX_URL, undefined, "the daemon's index variables are dropped (w8033 finding 5)");
       assert.equal(c.env.UV_PYTHON, undefined);
-      assert.deepEqual([c.env.UV_CACHE_DIR, c.env.UV_NO_CONFIG, c.env.UV_PYTHON_DOWNLOADS, c.env.UV_NO_MANAGED_PYTHON], [cache, '1', 'never', undefined]);
+      assert.deepEqual([c.env.UV_CACHE_DIR, c.env.UV_NO_CONFIG, c.env.UV_PYTHON_DOWNLOADS, c.env.UV_NO_MANAGED_PYTHON], [own, '1', 'never', undefined], "w8101: every uv run of the warm uses the daemon's own cache, never the agents'");
     }
     // Already there: one offline install and nothing online.
     calls.length = 0;
@@ -270,4 +287,396 @@ test('w8023 enforce: the daemon passes daemon.json uvWarmGuard to every warm, un
   const calls = src.split('warmUvCache(').slice(1);
   assert.ok(calls.length >= 2);
   for (const c of calls) assert.match(c.slice(0, c.indexOf('\n')), /, uvWarmGuardOf\(this\.cfg\.uvWarmGuard\)\)/, `a warm without the guard setting: ${c.slice(0, 120)}`);
+});
+
+test('w8101: the warm copies wheel, archive and index entries into the agents\' cache, never through a link a worker planted', async () => {
+  const { copyUvCacheEntries } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvcopy-'));
+  const put = (p: string, s: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+  const from = path.join(tmp, 'own');
+  put(path.join(from, 'archive-v0', 'a', 'mod.py'), 'daemon');
+  put(path.join(from, 'archive-v0', 'b', 'pkg', 'mod.py'), 'daemon');
+  put(path.join(from, 'wheels-v8', 'pypi', 'm', '1.0-py3-none-any.msgpack'), 'wheel');
+  put(path.join(from, 'simple-v28', 'pypi', 'm.rkyv'), 'index new');
+  put(path.join(from, 'interpreter-v6', 'probe'), 'not copied');
+  put(path.join(from, 'archive-v0', '.tmpX', 'half'), 'not copied');
+  const to = path.join(tmp, 'agents');
+  put(path.join(to, 'archive-v0', 'a', 'mod.py'), 'agent');
+  put(path.join(to, 'simple-v28', 'pypi', 'm.rkyv'), 'index old');
+  try {
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 3, dirs: 5 });
+    assert.equal(fs.readFileSync(path.join(to, 'archive-v0', 'a', 'mod.py'), 'utf8'), 'agent', 'an archive folder already there is kept whole');
+    assert.equal(fs.readFileSync(path.join(to, 'archive-v0', 'b', 'pkg', 'mod.py'), 'utf8'), 'daemon');
+    assert.equal(fs.readFileSync(path.join(to, 'simple-v28', 'pypi', 'm.rkyv'), 'utf8'), 'index new', 'an index entry that differs is replaced');
+    assert.ok(!fs.existsSync(path.join(to, 'interpreter-v6')) && !fs.existsSync(path.join(to, 'archive-v0', '.tmpX')));
+    assert.deepEqual(await copyUvCacheEntries(from, to), { files: 0, dirs: 0 }, 'a second copy writes nothing');
+    // A link a worker planted, at a bucket or deeper, stops the copy before anything is written through it.
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(outside);
+    for (const at of [['simple-v28'], ['wheels-v8', 'pypi'], ['archive-v0']]) {
+      const t = path.join(tmp, `agents-${at.join('-')}`);
+      fs.mkdirSync(path.join(t, ...at.slice(0, -1)), { recursive: true });
+      fs.symlinkSync(outside, path.join(t, ...at), 'junction');
+      await assert.rejects(copyUvCacheEntries(from, t), /is a link|leads outside/, at.join('/'));
+      assert.deepEqual(fs.readdirSync(outside), [], `nothing written through ${at.join('/')}`);
+    }
+    // A link where a file goes is refused, not followed.
+    const t2 = path.join(tmp, 'agents-file');
+    put(path.join(t2, 'simple-v28', 'pypi', 'other'), '');
+    const victim = path.join(outside, 'victim');
+    fs.writeFileSync(victim, 'keep');
+    try { fs.symlinkSync(victim, path.join(t2, 'simple-v28', 'pypi', 'm.rkyv'), 'file'); } catch { /* no symlink right on this Windows account: the junction cases cover it */ }
+    if (fs.existsSync(path.join(t2, 'simple-v28', 'pypi', 'm.rkyv'))) await assert.rejects(copyUvCacheEntries(from, t2), /is a link|leads outside/);
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'keep');
+    // The agents' cache itself as a link is refused too.
+    const t3 = path.join(tmp, 'agents-link');
+    fs.symlinkSync(outside, t3, 'junction');
+    await assert.rejects(copyUvCacheEntries(from, t3), /is a link or not a folder|leads outside/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101 (r422 finding 1): the copy is its own process, run with the rights the caller gives it, and refused when there are none', async () => {
+  const { copyUvCacheEntries, UV_COPY_SCRIPT } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvcopyas-'));
+  const from = path.join(tmp, 'own');
+  fs.mkdirSync(path.join(from, 'wheels-v8', 'pypi'), { recursive: true });
+  fs.writeFileSync(path.join(from, 'wheels-v8', 'pypi', 'w.msgpack'), 'wheel');
+  const to = path.join(tmp, 'agents');
+  try {
+    const seen: { cmd: string; argv: string[] }[] = [];
+    const as = async (cmd: string, argv: string[]) => { seen.push({ cmd, argv }); return { cmd, argv }; };
+    assert.deepEqual(await copyUvCacheEntries(from, to, { as }), { files: 1, dirs: 2 });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].cmd, process.execPath);
+    assert.deepEqual(seen[0].argv, ['-e', UV_COPY_SCRIPT, from, to], 'nothing of the copy runs in the daemon: the whole walk is the child');
+    await assert.rejects(copyUvCacheEntries(from, path.join(tmp, 'b'), { as: async () => ({ refuse: 'no Low copy of node' }) }), /no Low copy of node/);
+    assert.ok(!fs.existsSync(path.join(tmp, 'b')), 'a refused copy writes nothing');
+    // A file where a folder goes, or a folder where a file goes, ends it.
+    const t = path.join(tmp, 'odd');
+    fs.mkdirSync(path.join(t, 'wheels-v8', 'pypi', 'w.msgpack'), { recursive: true });
+    await assert.rejects(copyUvCacheEntries(from, t), /is not a file/);
+    // r422 finding 5: a copy that never ends is ended.
+    await assert.rejects(copyUvCacheEntries(from, path.join(tmp, 'slow'), { as: async () => ({ cmd: process.execPath, argv: ['-e', 'setTimeout(() => {}, 60000)'] }), timeoutMs: 500 }), /timed out/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101 (r422 findings 1 and 6): on macOS and Linux the copy and the prune run inside the workers\' fence or write lock', async () => {
+  const { uvWriterArgv } = await import('../machine/sharedCaches.ts');
+  const { SANDBOX_EXEC } = await import('./workerFence.ts');
+  const { FF_LANDLOCK } = await import('../machine/writeLock.ts');
+  const fence = { kind: 'seatbelt' as const, root: '/Users/u/ffw', home: '/Users/u', darwinTemp: '/private/var/folders/x/T', darwinCache: '/private/var/folders/x/C' };
+  const mac = uvWriterArgv('darwin', { fence }, '/usr/local/bin/node', ['-e', 'x', 'a', 'b'], '/Users/u/ffw/cache/uv');
+  assert.equal(mac.cmd, SANDBOX_EXEC);
+  assert.equal(mac.argv[0], '-p');
+  assert.match(mac.argv[1], /\/Users\/u\/ffw\/cache\/uv/, 'the cache is the one folder it adds');
+  assert.deepEqual(mac.argv.slice(2), ['/usr/local/bin/node', '-e', 'x', 'a', 'b']);
+  const lin = uvWriterArgv('linux', { linuxLock: ['--rw', '/home/u/ffw/sb'] }, '/usr/bin/uv', ['cache', 'prune'], '/home/u/ffw/cache/uv');
+  assert.deepEqual(lin, { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/home/u/ffw/sb', '--', '/usr/bin/uv', 'cache', 'prune'] });
+  // r423 M1, r424: no grant is added on Linux. ff-landlock.py opens one by path, so a folder above it a worker swapped for
+  // a link moves it to the link's target (--rw at any part, --rw-nofollow above the last one). The workers' own lock
+  // already opens every uv cache they write: checked here with the real lock arguments for each shared-lock setting.
+  const { writeLockArgs } = await import('../machine/writeLock.ts');
+  const root = path.resolve('/home/u/ffw');
+  for (const sharedLock of [false, true]) {
+    const lock = writeLockArgs({ root, home: '/home/u', sharedLock } as Parameters<typeof writeLockArgs>[0]);
+    for (const dir of [path.join(root, 'cache', 'slots', 'agent1', 'uv'), path.join(root, 'cache', 'uv')]) {
+      const w = uvWriterArgv('linux', { linuxLock: lock }, '/usr/bin/uv', ['--no-config', 'cache', 'prune', '--cache-dir', dir], dir);
+      assert.deepEqual(w.argv.slice(0, w.argv.indexOf('--')), [FF_LANDLOCK, ...lock], `warn/off and on (${sharedLock}): nothing beyond the workers' lock for ${dir}`);
+    }
+    const cache = path.join(root, 'cache');
+    const pairs = lock.flatMap((a, i) => (i + 1 < lock.length ? [[a, lock[i + 1]]] : []));
+    if (!sharedLock) assert.ok(pairs.some(([a, b]) => a === '--rw' && b === cache), 'warn and off: the lock opens <root>/cache whole');
+    else {
+      assert.ok(pairs.some(([a, b]) => a === '--rw-children' && b === cache), 'on: the lock opens <root>/cache child by child');
+      const i = lock.findIndex((a, k) => a === '--rw-children' && lock[k + 1] === cache);
+      const excepts: string[] = [];
+      for (let k = i + 2; lock[k] === '--except'; k += 2) excepts.push(lock[k + 1]);
+      assert.ok(!excepts.includes('slots') && excepts.includes('uv'), `on: slots stay open to workers, the shared uv does not (${excepts})`);
+    }
+  }
+  assert.deepEqual(uvWriterArgv('linux', {}, 'uv', ['x'], '/c'), { cmd: 'uv', argv: ['x'] }, 'no lock there: workers are not fenced from the daemon either');
+});
+
+test('w8101 (r422 finding 6): the prune of the workers\' cache runs with their rights, or not at all', async () => {
+  const { UvCachePruner } = await import('../machine/sharedCaches.ts');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvprune-'));
+  try {
+    const ran: string[] = [];
+    const lines: string[] = [];
+    const p = new UvCachePruner({ dir, uv: () => '/bin/uv', run: async (c) => { ran.push(c); return { out: '' }; }, log: (l) => lines.push(l), as: async (c, a) => ({ cmd: `low-${c}`, argv: a }) });
+    await p.maybe(false);
+    assert.deepEqual(ran, ['low-/bin/uv']);
+    const q = new UvCachePruner({ dir, uv: () => '/bin/uv', run: async (c) => { ran.push(c); return { out: '' }; }, log: (l) => lines.push(l), as: async () => ({ refuse: 'no Low copy of uv' }) });
+    assert.equal(await q.maybe(false), undefined);
+    assert.equal(ran.length, 1, 'refused: not run as the daemon instead');
+    assert.match(lines.at(-1)!, /no Low copy of uv/);
+    // w8212: the daemon's hold on cache/uv (done) ends once the prune has run, failed or not; so does the copy's.
+    let released = 0;
+    const r = new UvCachePruner({ dir, uv: () => '/bin/uv', run: async () => { throw new Error('boom'); }, log: (l) => lines.push(l), as: async (c, a) => ({ cmd: c, argv: a, done: () => released++ }) });
+    await r.maybe(false)?.catch(() => undefined);
+    assert.equal(released, 1);
+    const { copyUvCacheEntries } = await import('../machine/sharedCaches.ts');
+    const from = path.join(dir, 'from');
+    fs.mkdirSync(from);
+    await assert.rejects(copyUvCacheEntries(from, path.join(dir, 'to'), { as: async () => ({ cmd: process.execPath, argv: ['-e', 'process.exit(4)'], done: () => released++ }) }), /the copy failed/);
+    assert.equal(released, 2);
+    await copyUvCacheEntries(from, path.join(dir, 'to'), { as: async (c, a) => ({ cmd: c, argv: a, done: () => released++ }) });
+    assert.equal(released, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w8101 (r422 finding 2, r425): the warm folder is only ever one this account made closed; any other is moved aside untouched', async () => {
+  const { lockUvWarmDir } = await import('../machine/sharedCaches.ts');
+  const { execFile } = await import('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvlock-'));
+  const win = process.platform === 'win32';
+  // The real PowerShell runs (Windows); icacls' Medium label is only recorded (a Low test run cannot set it).
+  const labels: string[][] = [];
+  const run = (c: string, a: string[]) => {
+    if (c === 'icacls') {
+      labels.push(a);
+      return Promise.resolve({});
+    }
+    return new Promise<{ out?: string; error?: string }>((resolve) => execFile(c, a, { windowsHide: true }, (err, out, e) => resolve(err ? { error: String(e) || err.message } : { out: String(out) })));
+  };
+  const sddl = (p: string) => new Promise<string>((resolve) => execFile('powershell.exe', ['-NoProfile', '-Command', `(Get-Acl -LiteralPath '${p}').Sddl`], (_e, out) => resolve(String(out).trim())));
+  try {
+    const dir = path.join(tmp, 'uv-warm');
+    // None there: made, closed.
+    assert.deepEqual(await lockUvWarmDir(dir, run, 'PC\\daemon'), {});
+    assert.ok(fs.statSync(dir).isDirectory());
+    if (win) {
+      assert.match(await sddl(dir), /D:PA?I?(\(A;OICI;FA;;;(SY|S-1-5-21-[\d-]+)\)){2}$/);
+      assert.deepEqual(labels.at(-1), [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']);
+    } else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    // Made by this lock: kept as it is, contents and all.
+    fs.writeFileSync(path.join(dir, 'kept.txt'), 'x');
+    assert.deepEqual(await lockUvWarmDir(dir, run, 'PC\\daemon'), {});
+    assert.ok(fs.existsSync(path.join(dir, 'kept.txt')));
+    // r425 M1: an explicit rule for another account on the folder itself (here Everyone, inherited by all inside), or on
+    // macOS and Linux a group or other bit: moved aside as it is, and a fresh folder made with none of it.
+    if (win) {
+      await new Promise((r) => execFile('icacls', [dir, '/grant', '*S-1-1-0:(OI)(CI)F', '/Q'], r));
+      assert.match(await sddl(dir), /;;;WD\)/);
+    } else fs.chmodSync(dir, 0o777);
+    const r1 = await lockUvWarmDir(dir, run, 'PC\\daemon');
+    assert.equal(r1.refuse, undefined);
+    assert.ok(r1.moved && path.dirname(r1.moved) === tmp && path.basename(r1.moved).startsWith('uv-warm.old-'));
+    assert.ok(fs.existsSync(path.join(r1.moved, 'kept.txt')), 'the old folder is moved whole, nothing in it changed');
+    assert.deepEqual(fs.readdirSync(dir), [], 'the fresh folder holds nothing of the old one');
+    if (win) {
+      assert.doesNotMatch(await sddl(dir), /;;;WD\)/);
+      assert.match(await sddl(r1.moved), /;;;WD\)/, 'the old folder\'s rights were not touched');
+    } else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    // A link or junction in its place: moved aside itself; its target is never touched.
+    const out = path.join(tmp, 'outside');
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'f.txt'), 'x');
+    const before = win ? await sddl(out) : String(fs.statSync(out).mode);
+    fs.renameSync(dir, path.join(tmp, 'gone'));
+    fs.symlinkSync(out, dir, 'junction');
+    const r2 = await lockUvWarmDir(dir, run, 'PC\\daemon');
+    assert.equal(r2.refuse, undefined);
+    assert.ok(fs.readdirSync(tmp, { withFileTypes: true }).find((e) => e.name === path.basename(r2.moved!))?.isSymbolicLink(), 'the link itself was moved (a Dirent: lstat misses a junction)');
+    assert.ok(fs.lstatSync(dir).isDirectory() && !fs.lstatSync(dir).isSymbolicLink());
+    assert.deepEqual(fs.readdirSync(out), ['f.txt']);
+    assert.equal(win ? await sddl(out) : String(fs.statSync(out).mode), before, 'the target\'s rights are unchanged');
+    // A file in its place: moved aside too.
+    fs.renameSync(dir, path.join(tmp, 'gone2'));
+    fs.writeFileSync(dir, 'x');
+    const r3 = await lockUvWarmDir(dir, run, 'PC\\daemon');
+    assert.equal(r3.refuse, undefined);
+    assert.ok(fs.statSync(r3.moved!).isFile() && fs.statSync(dir).isDirectory());
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101 (r425 sweep): cache/uv with the shared lock on runs as a worker locked before the switch would, never as the daemon (macOS, Linux)', async () => {
+  const { uvSharedOnArgv } = await import('../machine/sharedCaches.ts');
+  const { FF_LANDLOCK } = await import('../machine/writeLock.ts');
+  const root = path.resolve('/home/u/ffw');
+  const dir = path.join(root, 'cache', 'uv');
+  // Linux: only /dev and <root>/cache, whole (a worker locked under off or warn writes all of it; <root> is closed to them).
+  assert.deepEqual(uvSharedOnArgv('linux', { linuxLock: ['--rw', '/x'] }, root, 'uv', ['cache', 'prune'], dir), { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', path.join(root, 'cache'), '--', 'uv', 'cache', 'prune'] });
+  // macOS: the workers' fence with the shared lock's deny rules dropped (they would win over the grant) and the cache writable.
+  const fence = { root: '/Users/u/ffw', home: '/Users/u', darwinTemp: '/var/folders/x/T', darwinCache: '/var/folders/x/C', sharedLocked: ['/Users/u/ffw/cache/uv'], sharedLockParents: ['/Users/u/ffw/cache'] } as unknown as Parameters<typeof uvSharedOnArgv>[1]['fence'];
+  const mac = uvSharedOnArgv('darwin', { fence }, '/Users/u/ffw', 'uv', ['cache', 'prune'], '/Users/u/ffw/cache/uv');
+  assert.match(mac.cmd, /sandbox-exec$/);
+  const profile = mac.argv[mac.argv.indexOf('-p') + 1];
+  assert.match(profile, /\(subpath "\/Users\/u\/ffw\/cache\/uv"\)/);
+  assert.doesNotMatch(profile.slice(profile.indexOf(';; inside the root, read-only for workers')), /cache\/uv/, 'no deny rule for cache/uv after the grant');
+  // No fence or lock on this machine: as is (the workers are not fenced from the daemon's files either).
+  assert.deepEqual(uvSharedOnArgv('linux', {}, root, 'uv', ['x'], dir), { cmd: 'uv', argv: ['x'] });
+  // The daemon goes through it for cache/uv under on, and on Windows waits for the labels and refuses a link inside.
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const body = src.slice(src.indexOf('private uvRunAs('), src.indexOf('private workerCopy('));
+  assert.match(body, /if \(process\.platform !== 'win32'\) return uvSharedOnArgv\(/);
+  assert.match(body, /await this\.fenceReady;\s+const no = await uvSharedWindowsRefusal\(dir, \{\s+lowWanted: lowCopiesWanted\(this\.cfg, 'win32'\),\s+fenceState: this\.fence\.state\.state,\s+root: root!,\s+icacls: .*\s+fresh: \(\) => this\.uvFreshTree\(dir\),/);
+  assert.match(body, /if \(no\) return \{ refuse: no \};/);
+  assert.ok(body.indexOf('uvSharedOnArgv(') < body.indexOf('if (asDaemon) return { cmd, argv };'), 'before the plain daemon run');
+});
+
+test('w8101 (w8183 must-fix 3, w8192, w8203): on Windows cache/uv runs as the daemon only behind a fence that is on, a Medium parent, no link on the way and a cache/uv the daemon made anew', async () => {
+  const { uvSharedWindowsRefusal } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvshared-'));
+  try {
+    const root = path.join(tmp, 'ffw');
+    const cache = path.join(root, 'cache');
+    const dir = path.join(cache, 'uv');
+    fs.mkdirSync(path.join(dir, 'archive-v0', 'a', 'b'), { recursive: true });
+    const medium = 'x NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n    Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)\n';
+    const inherited = 'x NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n    Mandatory Label\\Medium Mandatory Level:(I)(OI)(CI)(NW)\n';
+    const asked: string[] = [];
+    let made = 0;
+    const base = { lowWanted: true, fenceState: 'on', root };
+    const icacls = (labels: Record<string, string> = {}, code = 0) => (d: string) => (asked.push(d), Promise.resolve({ code, stdout: labels[d] ?? medium }));
+    const fresh = () => (made++, Promise.resolve(undefined));
+    // Everything holds: runs, after the parent is read, the folder made anew and then read.
+    assert.equal(await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls(), fresh }), undefined);
+    assert.deepEqual([asked, made], [[cache, dir], 1]);
+    // The fence setup failed (fenceReady resolves all the same), is still setting up, or is off: refused, nothing read or made.
+    for (const s of ['failed', 'setting_up', 'off']) assert.match((await uvSharedWindowsRefusal(dir, { ...base, fenceState: s, icacls: icacls(), fresh }))!, new RegExp(`fence is ${s}, not on`));
+    assert.deepEqual([asked.length, made], [2, 1]);
+    // w8203: the folder could not be made anew (a Low handle in the old one refuses its move): refused.
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls(), fresh: () => Promise.resolve('could not be moved aside (EPERM)') }))!, /could not be made anew by the daemon.*EPERM/);
+    // w8192 hole B: the parent's Medium only inherited, or none, or its read failed: refused before anything is made.
+    made = 0;
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls({ [cache]: inherited }), fresh }))!, /does not read a Medium label of its own \(none\)/);
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls({}, 5), fresh }))!, /icacls exit 5/);
+    assert.equal(made, 0);
+    // The folder itself not Medium after it was made, or its label only inherited: refused.
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls({ [dir]: 'x Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)\n' }), fresh }))!, /does not read Medium \(no Medium label\)/);
+    assert.match((await uvSharedWindowsRefusal(dir, { ...base, icacls: icacls({ [dir]: inherited }), fresh }))!, /does not read Medium \(no Medium label\)/);
+    // Not there after fresh, a file or a junction in its place, a junction on the way, or outside the root: refused.
+    assert.match((await uvSharedWindowsRefusal(path.join(cache, 'none'), { ...base, icacls: icacls(), fresh }))!, /none is not there/);
+    fs.writeFileSync(path.join(cache, 'file'), 'x');
+    assert.match((await uvSharedWindowsRefusal(path.join(cache, 'file'), { ...base, icacls: icacls(), fresh }))!, /link, junction or file/);
+    fs.symlinkSync(dir, path.join(cache, 'jn'), 'junction');
+    assert.match((await uvSharedWindowsRefusal(path.join(cache, 'jn'), { ...base, icacls: icacls(), fresh }))!, /link, junction or file/);
+    const root2 = path.join(tmp, 'ffw2');
+    fs.mkdirSync(root2);
+    fs.symlinkSync(cache, path.join(root2, 'cache'), 'junction');
+    made = 0;
+    assert.match((await uvSharedWindowsRefusal(path.join(root2, 'cache', 'uv'), { ...base, root: root2, icacls: icacls(), fresh }))!, /cache is a link, junction or file/);
+    assert.equal(made, 0);
+    assert.match((await uvSharedWindowsRefusal(path.join(tmp, 'elsewhere', 'uv'), { ...base, icacls: icacls(), fresh }))!, /is not inside/);
+    // Workers at Medium (no Low copies wanted): no label to rely on, the link walk refuses a link inside.
+    const out = path.join(tmp, 'out');
+    fs.mkdirSync(out);
+    fs.symlinkSync(out, path.join(dir, 'archive-v0', 'x'), 'junction');
+    const medWorkers = { lowWanted: false, fenceState: 'off', root, icacls: icacls(), fresh };
+    assert.match((await uvSharedWindowsRefusal(dir, medWorkers))!, /inside .* is a link or junction/);
+    (process.platform === 'win32' ? fs.rmdirSync : fs.unlinkSync)(path.join(dir, 'archive-v0', 'x'));
+    assert.equal(await uvSharedWindowsRefusal(dir, medWorkers), undefined);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  // The daemon's wiring: the fence state, the root, and a cache/uv it made itself, kept while its file id is the same.
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const body = src.slice(src.indexOf('private uvFreshTree('), src.indexOf('private workerCopy('));
+  // Once per process, kept in memory only (w8212 must-fix 1): no record on disk, and no dropUvMade left anywhere.
+  assert.match(body, /if \(this\.uvFresh\?\.dir === dir\) return Promise\.resolve\(undefined\);/);
+  assert.match(body, /const r = await uvFreshCache\(dir, \{\s+\/\/ Review w8213:[^\n]*\s+make: \(d\) => makeLabelledDir\(d\),/);
+  // Review w8213: the id is the one makeLabelledDir read from the handle that made the folder, never a later open's.
+  assert.doesNotMatch(body, /holdDir|\bid: async/);
+  assert.match(body, /remove: \(old\) => noFollowDelete\(old\),/);
+  assert.match(body, /if \('refuse' in r\) return r\.refuse;\s+this\.uvFresh = \{ dir, id: r\.id \};/);
+  assert.doesNotMatch(src, /dropUvMade|uvMadeFile|uv-made-by-daemon/);
+  // Every run holds cache/uv open and checks it is the one made (w8212 must-fix 2b); another one is forgotten and refused.
+  const run = src.slice(src.indexOf('private uvRunAs('), src.indexOf('private uvFresh?:'));
+  assert.match(run, /if \(no\) return \{ refuse: no \};\s+[^]*?const held = await holdDir\(dir\);\s+if \('refuse' in held\) return \{ refuse: [^]*?if \(held\.id !== this\.uvFresh\?\.id\) \{\s+held\.release\(\);\s+this\.uvFresh = undefined;\s+return \{ refuse: [^]*?return \{ cmd, argv, done: held\.release \};/);
+});
+
+test('w8101 (w8203, w8212, w8213): uvFreshCache moves the old cache/uv aside, makes a new one with its label, answers its id and deletes every old one in the background', async () => {
+  const { uvFreshCache } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvfresh-'));
+  try {
+    const dir = path.join(tmp, 'uv');
+    fs.mkdirSync(path.join(dir, 'archive-v0', 'a'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'archive-v0', 'a', 'f'), 'x');
+    fs.mkdirSync(path.join(tmp, 'uv-old-5'));
+    fs.mkdirSync(path.join(tmp, 'uv-tools'));
+    const made: string[] = [];
+    const removed: string[] = [];
+    const lines: string[] = [];
+    const o = {
+      make: (d: string) => (made.push(d), fs.mkdirSync(d), Promise.resolve({ id: `id-of-${path.basename(d)}-${made.length}` })),
+      remove: (old: string) => (removed.push(old), Promise.resolve(old.endsWith('5') ? 'uv-old-5 was not deleted whole' : undefined)),
+      log: (l: string) => {
+        lines.push(l);
+      },
+      now: () => 7,
+    };
+    assert.deepEqual(await uvFreshCache(dir, o), { id: 'id-of-uv-1' });
+    assert.deepEqual(fs.readdirSync(dir), []);
+    assert.equal(fs.readFileSync(path.join(tmp, 'uv-old-7', 'archive-v0', 'a', 'f'), 'utf8'), 'x');
+    assert.deepEqual(made, [dir]);
+    assert.deepEqual(removed.sort(), [path.join(tmp, 'uv-old-5'), path.join(tmp, 'uv-old-7')]);
+    await new Promise((res) => setImmediate(res));
+    assert.equal(lines.filter((l) => /not deleted whole.*tried again/.test(l)).length, 1);
+    // No record: every call makes it anew (the daemon calls it once per process), whatever a worker left beside it.
+    fs.writeFileSync(path.join(dir, 'CACHEDIR.TAG'), 'x');
+    fs.writeFileSync(path.join(tmp, 'uv-made-by-daemon'), 'forged');
+    assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 11 }), { id: 'id-of-uv-2' });
+    assert.ok(fs.existsSync(path.join(tmp, 'uv-old-11', 'CACHEDIR.TAG')));
+    // Not there: made. A make that fails (a name taken meanwhile, an id it could not read) or a move refused: refused.
+    fs.rmSync(dir, { recursive: true });
+    assert.deepEqual(await uvFreshCache(dir, { ...o, now: () => 8 }), { id: 'id-of-uv-3' });
+    assert.match((await uvFreshCache(dir, { ...o, now: () => 9, make: () => Promise.resolve({ refuse: 'could not make it (NTSTATUS 0xC0000035)' }) }) as { refuse: string }).refuse, /could not be made with a Medium label \(could not make it \(NTSTATUS 0xC0000035\)\)/);
+    assert.match((await uvFreshCache(dir, { ...o, now: () => 10, make: () => Promise.reject(new Error('spawn failed')) }) as { refuse: string }).refuse, /could not be made with a Medium label \(spawn failed\)/);
+    // Review w8213: the id answered is make's own, never read again after it: a folder swapped in after make (here, at
+    // once) does not change it, so the daemon's per-run hold sees another id and refuses.
+    const swapped = await uvFreshCache(dir, {
+      ...o,
+      now: () => 12,
+      make: async (d: string) => {
+        fs.mkdirSync(d);
+        const id = { id: 'id-of-the-made-one' };
+        fs.renameSync(d, `${d}-gone`);
+        fs.mkdirSync(d);
+        return id;
+      },
+    });
+    assert.deepEqual(swapped, { id: 'id-of-the-made-one' });
+    assert.match((await uvFreshCache(dir, { ...o, now: () => 7 }) as { refuse: string }).refuse, /could not be moved aside/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101 (r425 sweep): uvLinkInside finds a link or junction at any depth of the cache, and nothing in a plain one', async () => {
+  const { uvLinkInside } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvlink-'));
+  try {
+    const c = path.join(tmp, 'uv');
+    fs.mkdirSync(path.join(c, 'archive-v0', 'a', 'b'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'archive-v0', 'a', 'b', 'f.py'), 'x');
+    assert.equal(await uvLinkInside(c), undefined);
+    assert.equal(await uvLinkInside(path.join(tmp, 'none')), undefined, 'no cache yet: nothing to refuse');
+    const out = path.join(tmp, 'out');
+    fs.mkdirSync(out);
+    fs.symlinkSync(out, path.join(c, 'archive-v0', 'a', 'b', 'jn'), 'junction');
+    assert.equal(await uvLinkInside(c), path.join(c, 'archive-v0', 'a', 'b', 'jn'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101: every warm and the workers\' cache prune get the daemon\'s uvRunAs and its account', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const calls = src.split('warmUvCache(').slice(1);
+  assert.ok(calls.length >= 2);
+  for (const c of calls) assert.match(c.slice(0, c.indexOf('\n')), /account: currentAccount\(\), copyAs: this\.uvRunAs\(/);
+  assert.match(src, /UvCachePruner\(\{ dir: workerUvCacheDir\(cfg\.root\),[^\n]*as: this\.uvRunAs\(workerUvCacheDir\(cfg\.root\)\)/);
+  // w8088's slot clone prune: its uv runs through uvRunAs(dir, true), a refusal runs nothing.
+  const slot = src.slice(src.indexOf('pruneUv: async (dir) => {'), src.indexOf('pruneUv: async (dir) => {') + 700);
+  assert.match(slot, /this\.uvRunAs\(dir, true\)\(uv, /);
+  assert.match(slot, /if \('refuse' in w\) return \{ error: w\.refuse \};\s+const \{ out, error \} = await runQuiet\(w\.cmd, w\.argv,/);
 });
