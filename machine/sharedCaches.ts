@@ -987,6 +987,7 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
  * renamed into place (refused when something took the name meanwhile). Prints `kept` or `made <the old one's new name>`.
  */
 export const UV_WARM_LOCK_PS = String.raw`$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $d = '@DIR@'
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
 function Ours([string]$p) {
@@ -1015,6 +1016,12 @@ if (-not (Ours $d)) { throw "$d is not the folder just made" }
 "made $old"
 `;
 
+/** PowerShell's own error text out of what it wrote (a CLIXML stream's `Error` strings, else the text), at most 300 characters. */
+export function uvPsError(text: string): string {
+  const parts = [...text.matchAll(/<S S="Error">([^<]*)<\/S>/g)].map((m) => m[1].replace(/_x000D__x000A_/g, ' '));
+  return (parts.length ? parts.join('') : text.replace(/#< CLIXML|<Objs[^]*?<\/Objs>/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 300) || 'no answer';
+}
+
 /** The PowerShell 5.1 of this Windows, by its full path (never one on a PATH a worker could reach). */
 const windowsPowerShell = () => path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
@@ -1039,8 +1046,12 @@ export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string
     if (!account) return { refuse: `no account to give ${dir} to` };
     const script = UV_WARM_LOCK_PS.replace('@DIR@', () => dir.replace(/'/g, "''"));
     const r = await run(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]);
-    const said = (r.out ?? '').trim().split(/\r?\n/).pop()?.trim() ?? '';
-    if (r.error || !/^(kept|made\b)/.test(said)) return { refuse: `${dir}: ${(r.error ?? (said || 'no answer')).trim().slice(0, 200)}` };
+    // The answer is its last `kept` or `made` line, not its last line: runQuietEnv puts stderr after stdout, and PowerShell
+    // 5.1 writes a CLIXML progress record there ("Preparing modules for first use") when its output is not a console. On
+    // LothDesktop that record was read as the answer and every warm refused (be5e1b62, daemon.log 2026-12-04T13:36).
+    const lines = (r.out ?? '').split(/\r?\n/).map((l) => l.trim());
+    const said = lines.filter((l) => /^(kept|made\b)/.test(l)).pop();
+    if (r.error || !said) return { refuse: `${dir}: ${uvPsError(r.error ?? (lines.filter(Boolean).pop() || 'no answer'))}` };
     const l = await run('icacls', [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']);
     if (l.error) return { refuse: `icacls ${dir}: ${l.error.trim().slice(0, 200)}` };
     const old = said.slice('made'.length).trim();
