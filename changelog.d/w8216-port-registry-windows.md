@@ -1,5 +1,5 @@
-- **The compile cache's port registry no longer gives two keys one sccache port, and no longer drops a port on Windows when
-  several processes allocate at once** (w8216, found by w8090 on BEAST). Two bugs in `machine/compileCachePorts.ts`:
+- **The compile cache's port registry no longer gives two keys one sccache port in normal running (narrowed, not closed,
+  after a holder crashes), and no longer drops a port on Windows when several processes allocate at once** (w8216, found by w8090 on BEAST). Two bugs in `machine/compileCachePorts.ts`:
   - The stale-lock takeover judged a fresh lock by `isLink`, whose realpath fails while the holder is deleting its lock (on
     every OS; measured on Windows). A live lock was then moved aside, two processes held the registry at once, and two keys
     could get the same port: two slots or runners on one sccache server. It is fixed by judging a fresh lock by lstat alone
@@ -19,7 +19,7 @@
 
   Measured on BEAST with 16 processes over 400 runs: main gave a port to two keys in 4 runs and missed keys in 357; with the
   fix, 400 of 400 runs were clean (no shared port, no missed key), and 200 of 200 at the daemon's 500 ms wait. With a crashed holder's stale lock planted before
-  each run, no port was shared in 530 runs, but about 14% of runs left one key without a port (main: 1 shared in 100).
+  each run, no port was shared in 530 runs, but about 14% of runs left one key without a port (main, 100 runs: 1 shared, 4 with a missed key).
   `w7864CompileCache.test.ts` now passes on Windows too. Its conf-path and macOS socket-folder expectations follow what the
   code writes (measured: sccache 0.20.1 on Windows reads the forward-slash SCCACHE_CONF), and its multi-process test reports
   a missed port as a missed port, not as one port twice. Tests: `w7864CompileCache.test.ts`.

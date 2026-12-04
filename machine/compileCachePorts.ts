@@ -7,7 +7,7 @@ import { isLink, readRegularFile } from '../server/fsLink.ts';
 /** Times a Windows refusal to make the lock is tried again with no lock name there (a lock being deleted, or a real denial). */
 const REFUSED_UNNAMED_TRIES = 4;
 
-/** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose' lstat and fstat checks stand alone). */
+/** O_NOFOLLOW and O_NONBLOCK where the platform has them (0 on Windows, where whose()'s lstat and fstat checks stand alone). */
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
 
@@ -218,7 +218,8 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     const dead = `${lock}.stale-${process.pid}-${now()}-${randomBytes(4).toString('hex')}`;
     try {
       // lstat, never stat (w8106 review 3): a worker may plant a link at the lock; anything there but a regular file is junk,
-      // moved aside and removed, and nothing is ever linked back (a link of a planted link made a hard link to its target)
+      // moved aside and removed, and never linked back (a link of a planted link made a hard link to its target); only a fresh
+      // regular file moved aside by a racing waiter is linked back, below
       const st = fs.lstatSync(lock, { bigint: true });
       // w8216: lstat alone judges a fresh lock. isLink's realpath fails while the holder deletes its lock (ENOENT, and EPERM or
       // EBADF on Windows), which took a live lock for a link and moved it: two holders at once, measured giving two keys one port
