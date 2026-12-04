@@ -1815,6 +1815,33 @@ test('port registry (w8234 review 2): a link planted at the lock the moment befo
   }
 });
 
+test('port registry (w8234 review 3): a link planted at ports.json after the clear under the lock, at the rename, is cleared before the next try: a port', (t) => {
+  // The lock keeps other daemons out, not a worker who can write in the folder: such a link refuses the rename (EPERM on
+  // Windows) until the rename loop's own clear removes it. On posix the rename replaces the link anyway.
+  const { r, file } = reg(t);
+  assert.equal(r.port('has'), POOL_BASE);
+  const target = path.join(path.dirname(file), 'gone');
+  const rename = fs.renameSync;
+  let planted = 0;
+  t.mock.method(fs, 'renameSync', ((a: fs.PathLike, b: fs.PathLike) => {
+    if (String(b) === file && String(a).includes('.tmp-') && planted === 0) {
+      planted++;
+      fs.rmSync(file);
+      fs.mkdirSync(target);
+      fs.symlinkSync(target, file, process.platform === 'win32' ? 'junction' : 'dir');
+      fs.rmdirSync(target);
+    }
+    return rename(a, b);
+  }) as typeof fs.renameSync);
+  let now = Date.now();
+  const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 300 }).port('new');
+  t.mock.restoreAll();
+  assert.equal(planted, 1, 'the link was planted');
+  assert.equal(got, POOL_BASE + 1);
+  assert.ok(fs.lstatSync(file).isFile(), 'ports.json is the new registry');
+  assert.ok(!fs.existsSync(target), 'nothing made at the target');
+});
+
 /** isLink(name) says a link (its realpath fails) and stat(name) fails while name is a live regular file: how they misjudge a
  * lock or a registry under contention (w8232 review), which a removal by anything but rmdir would remove (w8234 review 2). */
 function misjudged(t: TestContext, name: string): void {
