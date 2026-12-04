@@ -370,20 +370,16 @@ export class BlockerWatch {
   }
 
   /**
-   * w8226: what of a person's wakes request `t`'s stopped worker `s`, or undefined: its waiting_on_person declaration, an
+   * w8226: whether a person's answer wakes request `t`'s stopped worker `s`: its waiting_on_person declaration, an
    * open [needs you] on `t`, the dispatcher's decide_work ask or a design question on `t`, an open ask_person card about `t`
    * on any orchestrator, or the "still open:" line of its last report waiting on a person (w691's backstop, the ledger's
    * own Waiting on input). The person's answer resumes that worker, so the wait on `t` is not dead.
    */
-  private personWakes(t: WorkItem, s: SessionInfo): string | undefined {
-    if (s.waitingOn) return `its worker waits on ${s.waitingOn.who}`;
-    if (t.needsYou && !t.needsYou.answered) return `its [needs you] to ${t.needsYou.who.join(', ')}`;
-    if (t.question) return 'the dispatcher\'s question';
-    if (t.flag) return `its ${t.flag.kind} question`;
-    for (const o of this.d.store.sessions.values()) if (o.openAsks?.some((a) => a.request?.toLowerCase() === t.id)) return `${o.id}'s ask_person card`;
+  private personWakes(t: WorkItem, s: SessionInfo): boolean {
+    if (s.waitingOn || (t.needsYou && !t.needsYou.answered) || t.question || t.flag) return true;
+    for (const o of this.d.store.sessions.values()) if (o.openAsks?.some((a) => a.request?.toLowerCase() === t.id)) return true;
     const people = [t.requestedBy, ...t.requesters].flatMap((r) => (r ? [r.displayName, r.userId] : []));
-    if (personWaitIn(s.lastResult, t.id, people)) return 'its worker\'s report waits on a person';
-    return undefined;
+    return !!personWaitIn(s.lastResult, t.id, people);
   }
 
   /** Look now (a request was just blocked, or something it may wait on changed). */

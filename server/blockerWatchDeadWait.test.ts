@@ -105,6 +105,8 @@ test('w8226: each wake source alone keeps the wait from being flagged', () => {
     ['an open ask_person card about it', { others: [card] }],
     ['a waiting_on_person declaration', { worker: { waitingOn: { who: 'Ben', what: 'create a Gemini API key', at } } }],
     ['an open decide_work ask', { blocker: { question: { text: 'Is the Gemini key still wanted?', at } } }],
+    ['a design question on it', { blocker: { flag: { kind: 'design', text: 'Which Google sign-in?', at, for: [BEN] } } }],
+    ['an error the ledger cleanup escalated on it', { blocker: { flag: { kind: 'error', text: 'Its PR check failed', at, for: [BEN] } } }],
   ];
   for (const [what, opts] of cases) assert.deepEqual(gemini(opts).watch.flagDeadWaits(), [], what);
 });
