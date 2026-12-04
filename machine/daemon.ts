@@ -187,7 +187,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvLinkInside, uvSharedOnArgv, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
@@ -5491,6 +5491,15 @@ export class Daemon {
       // folder gets the workers' rights.
       const key = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
       const asDaemon = !workersWrite && !!root && (key(dir) === key(mediumUvCacheDir(root)) || (key(dir) === key(workerUvCacheDir(root)) && this.sharedLock === 'on'));
+      if (asDaemon && key(dir) === key(workerUvCacheDir(root!))) {
+        // r425's sweep: cache/uv with the shared lock on. Windows: only once the fence setup has labelled it Medium, and
+        // with no link inside. macOS and Linux: as a worker started before the switch would (uvSharedOnArgv).
+        if (process.platform !== 'win32') return uvSharedOnArgv(process.platform, { fence: this.workerFence, linuxLock: this.writeLock }, root!, cmd, argv, dir);
+        await this.fenceReady;
+        const link = await uvLinkInside(dir).catch((e: Error) => `(could not be read: ${e.message})`);
+        if (link) return { refuse: `${link} inside ${dir} is a link or junction: not run as the daemon (w8101)` };
+        return { cmd, argv };
+      }
       if (asDaemon) return { cmd, argv };
       if (process.platform === 'win32') {
         if (!lowCopiesWanted(this.cfg, 'win32')) return { cmd, argv };

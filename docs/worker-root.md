@@ -1346,10 +1346,16 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   its Python with a script it writes under `<UV_CACHE_DIR>/.tmp*/python/`, which a worker who can write the cache
   (`cache-medium/uv` for Medium agents) could swap while the daemon warms (w8085 finding 1, raced and won in a scratch
   cache). So since w8101 every uv run of the warm uses the daemon's own cache, `<daemon>/uv-warm/cache` (kept between
-  warms, shared by the Medium and Low warms). `<daemon>/uv-warm` is closed to all but the daemon's account and SYSTEM,
-  with no inherited rights and a Medium label (`lockUvWarmDir`; on LothDesktop D:\ hands Authenticated Users Modify down
-  to the daemon's folder, r422 finding 2), and refused if it is a link; mode 700 on macOS and Linux. Same-account Medium
-  processes can still write it, as they can the daemon's folder and the daemon itself: that is the boundary. The warm
+  warms, shared by the Medium and Low warms). `<daemon>/uv-warm` is only ever a folder the daemon made closed
+  (`lockUvWarmDir`, r422 finding 2, r425): on Windows protected, with rules for the daemon's account and SYSTEM only,
+  made with those rights in one step (`Directory.CreateDirectory(path, DirectorySecurity)` in PowerShell 5.1), then
+  labelled Medium (on LothDesktop D:\ hands Authenticated Users Modify down to the daemon's folder); on macOS and Linux
+  owned by the daemon's account with mode 700, made by mkdtemp and renamed into place. A folder that is already so is
+  kept; any other (an older one, one with another account's rule on it, a link or a file) is moved aside untouched as
+  `uv-warm.old-<time>-<id>`, named in the warm's line, and left there: the daemon never resets the rights of a tree
+  another account may still change (an explicit rule on the folder itself survived `/inheritance:r /grant:r`, r425 M1,
+  and `icacls /T` goes through a junction, measured). Same-account Medium processes can still write it, as they can the
+  daemon's folder and the daemon itself: that is the boundary. The warm
   then copies its `archive-v*`, `wheels-v*` and `simple-v*` entries into the agents' cache (`copyUvCacheEntries`; uvx
   `--offline` needs exactly those three, measured), running nothing from it. The copy is a process of its own
   (`node -e UV_COPY_SCRIPT`) run with the rights of the workers who write that cache (`uvRunAs` in daemon.ts): for the
@@ -1357,10 +1363,15 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   the workers' Seatbelt fence on macOS, their Landlock write lock on Linux. A check-then-write copy as the daemon could
   be sent outside the cache by a folder a worker swaps for a junction mid-copy, writes and deletes both (r422 finding 1,
   reproduced); with the workers' rights such a race wins nothing they could not write themselves (and a Low process
-  cannot even make a junction into a folder it cannot write: EPERM, measured on LothDesktop). `cache-medium/uv`, and
-  the workers' cache with the shared lock on, are copied as the daemon: their writers are this account at Medium,
-  whose rights are the daemon's, and other accounts on the PC (Authenticated Users Modify on LothDesktop), which could
-  still race it. The copy reads each folder's names from its Dirents (lstat misses a Windows junction) and stops at a
+  cannot even make a junction into a folder it cannot write: EPERM, measured on LothDesktop). `cache-medium/uv` is
+  copied as the daemon: its writers are this account at Medium, whose rights are the daemon's. The workers' cache with
+  the shared lock on (r425's sweep, `uvSharedOnArgv`): on macOS and Linux workers started before the switch keep the
+  fence or lock they started with, which writes all of `<root>/cache`, so the copy and the prune run as such a worker
+  would, never as the daemon (macOS: the fence without the shared lock's rules; Linux: ff-landlock.py with `/dev` and
+  `<root>/cache` writable). On Windows they run as the daemon once the fence setup has labelled it Medium, and are
+  refused when a link or junction is inside it (`uvLinkInside`; the agents' cache on LothDesktop held none, 18,437
+  entries walked in 14 s, measured). Other accounts with Modify on the root (Authenticated Users on LothDesktop) could
+  still race a daemon run there, as they could replace the pinned uv under `<root>/tools` it runs. The copy reads each folder's names from its Dirents (lstat misses a Windows junction) and stops at a
   link, keeps an archive folder already there and replaces an index or wheel entry that differs, comparing an existing
   file only once it is opened non-blocking and is a regular file of the same size (r422 finding 5), and is ended after
   20 minutes: `unity mcp: filled <cache> with its package for <who> (<n> files, copied from the

@@ -656,11 +656,15 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   // finding 2). Same-account Medium processes can, as they can the daemon's folder and the daemon itself.
   const warmDir = trust ? path.join(trust.appDir, 'uv-warm') : path.join(path.dirname(cacheDir), 'uv-warm');
   const own = path.join(warmDir, 'cache');
-  fs.mkdirSync(warmDir, { recursive: true });
+  let moved: string | undefined;
   if (trust) {
     const locked = await lockUvWarmDir(warmDir, (c, a) => run(c, a, process.env), trust.account);
-    if (locked) return refuse(`its own cache folder: ${locked}`);
+    if (locked.refuse) return refuse(`its own cache folder: ${locked.refuse}`);
+    moved = locked.moved;
+  } else {
+    fs.mkdirSync(warmDir, { recursive: true });
   }
+  const aside = moved ? `; an earlier ${warmDir} that was not closed is left at ${moved}` : '';
   fs.mkdirSync(own, { recursive: true });
   const env = enforcedUvEnv(process.env, agentEnv, own, lowNoPin);
   let py: string | undefined = agentEnv.UV_PYTHON;
@@ -692,8 +696,8 @@ async function enforcedUvFill(command: string, online: string[], cacheDir: strin
   } catch (e) {
     return `unity mcp: could not fill ${cacheDir} with its package${tag}, so ${forWhom} here get no Unity MCP bridge: copying from the daemon's uv cache ${own}: ${oneLine((e as Error).message)} (w8101)`;
   }
-  if (!copied.files && !copied.dirs) return `unity mcp: its package is in ${cacheDir}${tag}`;
-  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)`;
+  if (!copied.files && !copied.dirs) return `unity mcp: its package is in ${cacheDir}${tag}${aside}`;
+  return `unity mcp: filled ${cacheDir} with its package${tag} (${copied.files} files${filled ? ', downloaded' : ''}, copied from the daemon's uv cache)${aside}`;
 }
 
 /** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */
@@ -723,6 +727,49 @@ export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence
   }
   if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--', cmd, ...argv] };
   return { cmd, argv };
+}
+
+/**
+ * r425's sweep: the workers' cache `cache/uv` with the shared lock on, on macOS and Linux. Workers started before the
+ * switch keep the fence or lock they started with (Seatbelt and Landlock rules are fixed for a process's life), which
+ * writes all of `<root>/cache`, so they could still swap a folder there for a link while the daemon writes or prunes it.
+ * So it runs as such a worker would, never as the daemon: macOS, the workers' fence without the shared lock's rules (it
+ * matches real paths, so a link leads only where that fence writes); Linux, ff-landlock.py with `/dev` and
+ * `<root>/cache` writable (granted by path, but `<root>` is closed to every worker, so `cache` cannot be swapped; a link
+ * inside leads only below it). With no fence or lock there, the workers are not fenced from the daemon's files either.
+ */
+export function uvSharedOnArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence; linuxLock?: string[] }, root: string, cmd: string, argv: string[], dir: string): { cmd: string; argv: string[] } {
+  if (platform === 'darwin' && w.fence) return uvWriterArgv(platform, { fence: { ...w.fence, sharedLocked: undefined, sharedLockParents: undefined } }, cmd, argv, dir);
+  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', sharedCacheDir(root), '--', cmd, ...argv] };
+  return { cmd, argv };
+}
+
+/**
+ * r425's sweep, Windows: the first link or junction below `dir`, else undefined (Dirents: lstat misses a junction).
+ * Before the daemon writes or prunes `cache/uv` with the shared lock on, which Low workers could write before the switch:
+ * a junction they planted then could only point where Low writes (Windows refuses one into a folder they cannot write,
+ * measured EPERM), but a symbolic link (Developer Mode) is not so bound, and uv's cache on Windows holds no link (0 of
+ * 6,862 entries of a warm, measured), so one there refuses the run.
+ */
+export async function uvLinkInside(dir: string): Promise<string | undefined> {
+  let d: fs.Dir;
+  try {
+    d = await fs.promises.opendir(dir);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
+  }
+  const sub: string[] = [];
+  for await (const e of d) {
+    const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) return p;
+    if (e.isDirectory()) sub.push(p);
+  }
+  for (const p of sub) {
+    const l = await uvLinkInside(p);
+    if (l) return l;
+  }
+  return undefined;
 }
 
 /**
@@ -829,52 +876,98 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
 }
 
 /**
- * w8101 (r422 finding 2): the daemon's warm folder `<appDir>/uv-warm` closed to everyone but this account and SYSTEM (no
- * inherited rights: on LothDesktop D:\ hands Authenticated Users Modify down to the daemon's folder) and labelled Medium,
- * refused if it is a link; this account owns all inside, with no explicit rights left there. On macOS and Linux, mode 700. Same-account Medium processes can still write it, as they can the daemon's folder
- * and the daemon itself: that is the boundary. Undefined when done, else why not.
+ * The Windows half of lockUvWarmDir, one PowerShell 5.1 run (.NET Framework: `Directory.CreateDirectory(path,
+ * DirectorySecurity)` makes the folder with its rights in one step). `ours`: a real folder (no reparse point) this account
+ * owns, protected (nothing inherited), with only allow rules for this account and SYSTEM. Kept when it is; else moved aside
+ * as it is (Rename-Item moves a junction itself) and a fresh one made under a random name, checked ours and empty, and
+ * renamed into place (refused when something took the name meanwhile). Prints `kept` or `made <the old one's new name>`.
  */
-export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string[]) => Promise<{ error?: string }>, account?: string): Promise<string | undefined> {
-  const e = fs.readdirSync(path.dirname(dir), { withFileTypes: true }).find((x) => x.name === path.basename(dir));
-  if (!e || e.isSymbolicLink() || !e.isDirectory()) return `${dir} is a link or not a folder`;
-  if (process.platform !== 'win32') {
-    fs.chmodSync(dir, 0o700);
-    return undefined;
+export const UV_WARM_LOCK_PS = String.raw`$ErrorActionPreference = 'Stop'
+$d = '@DIR@'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+function Ours([string]$p) {
+  $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+  if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+  $a = $i.GetAccessControl('Owner, Access')
+  if (-not $a.AreAccessRulesProtected -or -not $me.Equals($a.GetOwner([Security.Principal.SecurityIdentifier]))) { return $false }
+  foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($r.AccessControlType -ne 'Allow' -or $r.IsInherited -or -not ($me.Equals($r.IdentityReference) -or $r.IdentityReference.Value -eq 'S-1-5-18')) { return $false }
   }
-  if (!account) return `no account to give ${dir} to`;
-  // First the folder: this account owns it and it keeps only the account and SYSTEM, with no inherited rights (r424: no
-  // window with the parent's rights back on). Then what is inside, through `dir\*` so the folder keeps its own rules:
-  // this account owns all of it and every explicit right there goes (/reset), so nothing another account made or granted
-  // in an older uv-warm keeps a way in (r423 m2; measured on LothDesktop: a file with an explicit Everyone:F was left with
-  // SYSTEM and the account). icacls /T goes through a junction, /L or not (measured on LothDesktop: a file at the
-  // junction's target was reset too), so a link inside is refused first; a warm's uv cache holds none (6,862 entries,
-  // measured). Last, an explicit Medium label keeps Low out whatever the parent's label is.
-  const closeDir = [[dir, '/setowner', account, '/Q'], [dir, '/inheritance:r', '/grant:r', `${account}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F', '/Q']];
-  const inside = [[path.join(dir, '*'), '/setowner', account, '/T', '/Q'], [path.join(dir, '*'), '/reset', '/T', '/Q'], [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']];
-  for (const argv of closeDir) {
-    const r = await run('icacls', argv);
-    if (r.error) return `icacls ${dir}: ${r.error.trim().slice(0, 200)}`;
-  }
-  const link = linkInside(dir);
-  if (link) return `${link} inside ${dir} is a link or junction`;
-  for (const argv of inside) {
-    const r = await run('icacls', argv);
-    if (r.error) return `icacls ${dir}: ${r.error.trim().slice(0, 200)}`;
-  }
-  return undefined;
+  return $true
 }
+if (Ours $d) { 'kept'; exit 0 }
+$old = ''
+if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
+  $old = (Split-Path -Leaf $d) + '.old-' + (Get-Date -Format yyyyMMddHHmmss) + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+  Rename-Item -LiteralPath $d -NewName $old
+}
+$n = $d + '.new-' + [guid]::NewGuid().ToString('N')
+$s = New-Object Security.AccessControl.DirectorySecurity
+$s.SetSecurityDescriptorSddlForm("O:$($me.Value)D:PAI(A;OICI;FA;;;$($me.Value))(A;OICI;FA;;;SY)")
+$null = [IO.Directory]::CreateDirectory($n, $s)
+if (-not (Ours $n) -or @(Get-ChildItem -LiteralPath $n -Force).Count) { throw "$n was not made as asked" }
+Rename-Item -LiteralPath $n -NewName (Split-Path -Leaf $d)
+if (-not (Ours $d)) { throw "$d is not the folder just made" }
+"made $old"
+`;
 
-/** The first link or junction below `dir` (Dirents: lstat misses a Windows junction), else undefined. */
-function linkInside(dir: string): string | undefined {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isSymbolicLink()) return p;
-    if (e.isDirectory()) {
-      const l = linkInside(p);
-      if (l) return l;
-    }
+/** The PowerShell 5.1 of this Windows, by its full path (never one on a PATH a worker could reach). */
+const windowsPowerShell = () => path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+
+/**
+ * w8101 (r422 finding 2, r425): the daemon's warm folder `<appDir>/uv-warm`, so that only this account (and SYSTEM) has
+ * ever been able to write what is in it. A folder that is already so is kept (it was made so by an earlier warm, and
+ * nobody else could get in since); any other, a link included, is moved aside untouched and a fresh one made, so the
+ * daemon never changes the rights of a tree another account may still hold. r423-r424 reset an old folder's rights in
+ * place: an explicit rule on the folder itself survived `/inheritance:r /grant:r` (r425 M1), and `icacls /T` goes through
+ * a junction planted meanwhile (measured on LothDesktop). Windows: protected, only this account and SYSTEM (D:\ hands
+ * Authenticated Users Modify down to the daemon's folder on LothDesktop), made with those rights in one step
+ * (UV_WARM_LOCK_PS), then an explicit Medium label. macOS and Linux: owned by this account, mode 700, made by mkdtemp and
+ * renamed into place. The old folder is left where it was moved (its name in `moved`): deleting a tree another account
+ * may still change would be the same race. Same-account Medium processes can still write it, as they can the daemon's
+ * folder and the daemon itself: that is the boundary. `refuse`: why not.
+ */
+export async function lockUvWarmDir(dir: string, run: (cmd: string, argv: string[]) => Promise<{ out?: string; error?: string }>, account?: string): Promise<{ refuse?: string; moved?: string }> {
+  const parent = path.dirname(dir);
+  const base = path.basename(dir);
+  fs.mkdirSync(parent, { recursive: true });
+  if (process.platform === 'win32') {
+    if (!account) return { refuse: `no account to give ${dir} to` };
+    const script = UV_WARM_LOCK_PS.replace('@DIR@', () => dir.replace(/'/g, "''"));
+    const r = await run(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]);
+    const said = (r.out ?? '').trim().split(/\r?\n/).pop()?.trim() ?? '';
+    if (r.error || !/^(kept|made\b)/.test(said)) return { refuse: `${dir}: ${(r.error ?? (said || 'no answer')).trim().slice(0, 200)}` };
+    const l = await run('icacls', [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']);
+    if (l.error) return { refuse: `icacls ${dir}: ${l.error.trim().slice(0, 200)}` };
+    const old = said.slice('made'.length).trim();
+    return old ? { moved: path.join(parent, old) } : {};
   }
-  return undefined;
+  const uid = process.getuid?.();
+  const ours = () => {
+    try {
+      const st = fs.lstatSync(dir);
+      return st.isDirectory() && st.uid === uid && (st.mode & 0o077) === 0;
+    } catch {
+      return false;
+    }
+  };
+  if (ours()) return {};
+  let moved: string | undefined;
+  try {
+    fs.lstatSync(dir);
+    moved = path.join(parent, `${base}.old-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}-${Math.random().toString(16).slice(2, 10)}`);
+    fs.renameSync(dir, moved);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return { refuse: `${dir}: ${(e as Error).message}` };
+  }
+  const fresh = fs.mkdtempSync(path.join(parent, `${base}.new-`));
+  try {
+    fs.renameSync(fresh, dir);
+  } catch (e) {
+    fs.rmdirSync(fresh);
+    return { refuse: `${dir}: ${(e as Error).message}`, moved };
+  }
+  return ours() ? { moved } : { refuse: `${dir} is not the folder just made`, moved };
 }
 
 /** `child` is `dir` or inside it, any case and either slash (a Python inside the cache is refused on every OS). */

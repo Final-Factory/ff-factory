@@ -191,6 +191,8 @@ test('w8023 enforce: the cache is filled by uv pip install --target, from PyPI, 
   const icacls: string[][] = [];
   const fake = (o: { offlineMiss?: boolean; onlineFails?: string; py?: string } = {}) => async (bin: string, args: string[], env: NodeJS.ProcessEnv) => {
     if (bin === 'icacls') { icacls.push(args); return {}; }
+    // The warm folder's lock (Windows: one PowerShell run, its own test below runs it for real).
+    if (/powershell\.exe$/i.test(bin)) { fs.mkdirSync(path.join(trust.appDir, 'uv-warm'), { recursive: true }); return { out: 'made\n' }; }
     const t = args.indexOf('--target');
     calls.push({ bin, args, env, target: t >= 0 && fs.existsSync(args[t + 1]) });
     if (args[0] === 'python') return { out: `${o.py ?? '/usr/bin/python3'}\n` };
@@ -417,33 +419,110 @@ test('w8101 (r422 finding 6): the prune of the workers\' cache runs with their r
   }
 });
 
-test('w8101 (r422 finding 2): the warm folder is closed to other accounts and refused when it is a link', async () => {
+test('w8101 (r422 finding 2, r425): the warm folder is only ever one this account made closed; any other is moved aside untouched', async () => {
   const { lockUvWarmDir } = await import('../machine/sharedCaches.ts');
+  const { execFile } = await import('node:child_process');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvlock-'));
+  const win = process.platform === 'win32';
+  // The real PowerShell runs (Windows); icacls' Medium label is only recorded (a Low test run cannot set it).
+  const labels: string[][] = [];
+  const run = (c: string, a: string[]) => {
+    if (c === 'icacls') {
+      labels.push(a);
+      return Promise.resolve({});
+    }
+    return new Promise<{ out?: string; error?: string }>((resolve) => execFile(c, a, { windowsHide: true }, (err, out, e) => resolve(err ? { error: String(e) || err.message } : { out: String(out) })));
+  };
+  const sddl = (p: string) => new Promise<string>((resolve) => execFile('powershell.exe', ['-NoProfile', '-Command', `(Get-Acl -LiteralPath '${p}').Sddl`], (_e, out) => resolve(String(out).trim())));
   try {
     const dir = path.join(tmp, 'uv-warm');
-    fs.mkdirSync(dir);
-    const calls: string[][] = [];
-    const run = async (c: string, a: string[]) => { calls.push([c, ...a]); return {}; };
-    assert.equal(await lockUvWarmDir(dir, run, 'PC\\daemon'), undefined);
-    // r424: the folder is closed before what is inside is reset, and that through `dir\*` (the folder keeps its rules).
-    const all = path.join(dir, '*');
-    if (process.platform === 'win32') assert.deepEqual(calls, [['icacls', dir, '/setowner', 'PC\\daemon', '/Q'], ['icacls', dir, '/inheritance:r', '/grant:r', 'PC\\daemon:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q'], ['icacls', all, '/setowner', 'PC\\daemon', '/T', '/Q'], ['icacls', all, '/reset', '/T', '/Q'], ['icacls', dir, '/setintegritylevel', '(OI)(CI)M', '/Q']]);
-    else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
-    const link = path.join(tmp, 'linked');
-    fs.symlinkSync(dir, link, 'junction');
-    assert.match((await lockUvWarmDir(link, run, 'PC\\daemon'))!, /is a link/);
-    assert.equal(calls.length, process.platform === 'win32' ? 5 : 0, 'a link is never given rights');
-    if (process.platform === 'win32') {
-      // r424: icacls /T would go through a junction inside (measured), so one there stops it before anything inside is reset.
-      const out = path.join(tmp, 'outside');
-      fs.mkdirSync(path.join(dir, 'cache', 'sub'), { recursive: true });
-      fs.mkdirSync(out);
-      fs.symlinkSync(out, path.join(dir, 'cache', 'sub', 'jn'), 'junction');
-      calls.length = 0;
-      assert.match((await lockUvWarmDir(dir, run, 'PC\\daemon'))!, /jn inside .* is a link or junction/);
-      assert.deepEqual(calls.map((c) => c[1]), [dir, dir], 'only the folder itself was closed');
-    }
+    // None there: made, closed.
+    assert.deepEqual(await lockUvWarmDir(dir, run, 'PC\\daemon'), {});
+    assert.ok(fs.statSync(dir).isDirectory());
+    if (win) {
+      assert.match(await sddl(dir), /D:PA?I?(\(A;OICI;FA;;;(SY|S-1-5-21-[\d-]+)\)){2}$/);
+      assert.deepEqual(labels.at(-1), [dir, '/setintegritylevel', '(OI)(CI)M', '/Q']);
+    } else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    // Made by this lock: kept as it is, contents and all.
+    fs.writeFileSync(path.join(dir, 'kept.txt'), 'x');
+    assert.deepEqual(await lockUvWarmDir(dir, run, 'PC\\daemon'), {});
+    assert.ok(fs.existsSync(path.join(dir, 'kept.txt')));
+    // r425 M1: an explicit rule for another account on the folder itself (here Everyone, inherited by all inside), or on
+    // macOS and Linux a group or other bit: moved aside as it is, and a fresh folder made with none of it.
+    if (win) {
+      await new Promise((r) => execFile('icacls', [dir, '/grant', '*S-1-1-0:(OI)(CI)F', '/Q'], r));
+      assert.match(await sddl(dir), /;;;WD\)/);
+    } else fs.chmodSync(dir, 0o777);
+    const r1 = await lockUvWarmDir(dir, run, 'PC\\daemon');
+    assert.equal(r1.refuse, undefined);
+    assert.ok(r1.moved && path.dirname(r1.moved) === tmp && path.basename(r1.moved).startsWith('uv-warm.old-'));
+    assert.ok(fs.existsSync(path.join(r1.moved, 'kept.txt')), 'the old folder is moved whole, nothing in it changed');
+    assert.deepEqual(fs.readdirSync(dir), [], 'the fresh folder holds nothing of the old one');
+    if (win) {
+      assert.doesNotMatch(await sddl(dir), /;;;WD\)/);
+      assert.match(await sddl(r1.moved), /;;;WD\)/, 'the old folder\'s rights were not touched');
+    } else assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    // A link or junction in its place: moved aside itself; its target is never touched.
+    const out = path.join(tmp, 'outside');
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'f.txt'), 'x');
+    const before = win ? await sddl(out) : String(fs.statSync(out).mode);
+    fs.renameSync(dir, path.join(tmp, 'gone'));
+    fs.symlinkSync(out, dir, 'junction');
+    const r2 = await lockUvWarmDir(dir, run, 'PC\\daemon');
+    assert.equal(r2.refuse, undefined);
+    assert.ok(fs.readdirSync(tmp, { withFileTypes: true }).find((e) => e.name === path.basename(r2.moved!))?.isSymbolicLink(), 'the link itself was moved (a Dirent: lstat misses a junction)');
+    assert.ok(fs.lstatSync(dir).isDirectory() && !fs.lstatSync(dir).isSymbolicLink());
+    assert.deepEqual(fs.readdirSync(out), ['f.txt']);
+    assert.equal(win ? await sddl(out) : String(fs.statSync(out).mode), before, 'the target\'s rights are unchanged');
+    // A file in its place: moved aside too.
+    fs.renameSync(dir, path.join(tmp, 'gone2'));
+    fs.writeFileSync(dir, 'x');
+    const r3 = await lockUvWarmDir(dir, run, 'PC\\daemon');
+    assert.equal(r3.refuse, undefined);
+    assert.ok(fs.statSync(r3.moved!).isFile() && fs.statSync(dir).isDirectory());
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101 (r425 sweep): cache/uv with the shared lock on runs as a worker locked before the switch would, never as the daemon (macOS, Linux)', async () => {
+  const { uvSharedOnArgv } = await import('../machine/sharedCaches.ts');
+  const { FF_LANDLOCK } = await import('../machine/writeLock.ts');
+  const root = path.resolve('/home/u/ffw');
+  const dir = path.join(root, 'cache', 'uv');
+  // Linux: only /dev and <root>/cache, whole (a worker locked under off or warn writes all of it; <root> is closed to them).
+  assert.deepEqual(uvSharedOnArgv('linux', { linuxLock: ['--rw', '/x'] }, root, 'uv', ['cache', 'prune'], dir), { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', path.join(root, 'cache'), '--', 'uv', 'cache', 'prune'] });
+  // macOS: the workers' fence with the shared lock's deny rules dropped (they would win over the grant) and the cache writable.
+  const fence = { root: '/Users/u/ffw', home: '/Users/u', darwinTemp: '/var/folders/x/T', darwinCache: '/var/folders/x/C', sharedLocked: ['/Users/u/ffw/cache/uv'], sharedLockParents: ['/Users/u/ffw/cache'] } as unknown as Parameters<typeof uvSharedOnArgv>[1]['fence'];
+  const mac = uvSharedOnArgv('darwin', { fence }, '/Users/u/ffw', 'uv', ['cache', 'prune'], '/Users/u/ffw/cache/uv');
+  assert.match(mac.cmd, /sandbox-exec$/);
+  const profile = mac.argv[mac.argv.indexOf('-p') + 1];
+  assert.match(profile, /\(subpath "\/Users\/u\/ffw\/cache\/uv"\)/);
+  assert.doesNotMatch(profile.slice(profile.indexOf(';; inside the root, read-only for workers')), /cache\/uv/, 'no deny rule for cache/uv after the grant');
+  // No fence or lock on this machine: as is (the workers are not fenced from the daemon's files either).
+  assert.deepEqual(uvSharedOnArgv('linux', {}, root, 'uv', ['x'], dir), { cmd: 'uv', argv: ['x'] });
+  // The daemon goes through it for cache/uv under on, and on Windows waits for the labels and refuses a link inside.
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const body = src.slice(src.indexOf('private uvRunAs('), src.indexOf('private workerCopy('));
+  assert.match(body, /if \(process\.platform !== 'win32'\) return uvSharedOnArgv\(/);
+  assert.match(body, /await this\.fenceReady;\s+const link = await uvLinkInside\(dir\)/);
+  assert.ok(body.indexOf('uvSharedOnArgv(') < body.indexOf('if (asDaemon) return { cmd, argv };'), 'before the plain daemon run');
+});
+
+test('w8101 (r425 sweep): uvLinkInside finds a link or junction at any depth of the cache, and nothing in a plain one', async () => {
+  const { uvLinkInside } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvlink-'));
+  try {
+    const c = path.join(tmp, 'uv');
+    fs.mkdirSync(path.join(c, 'archive-v0', 'a', 'b'), { recursive: true });
+    fs.writeFileSync(path.join(c, 'archive-v0', 'a', 'b', 'f.py'), 'x');
+    assert.equal(await uvLinkInside(c), undefined);
+    assert.equal(await uvLinkInside(path.join(tmp, 'none')), undefined, 'no cache yet: nothing to refuse');
+    const out = path.join(tmp, 'out');
+    fs.mkdirSync(out);
+    fs.symlinkSync(out, path.join(c, 'archive-v0', 'a', 'b', 'jn'), 'junction');
+    assert.equal(await uvLinkInside(c), path.join(c, 'archive-v0', 'a', 'b', 'jn'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
