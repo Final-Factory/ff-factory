@@ -151,7 +151,7 @@ export const OFFLINE_ALERT_MS = { value: 30 * 60_000 };
  * Biscuit, which a restart would not have helped. It also holds while an update job over the link is under way, and while
  * the machine's own daemon log (read over ssh) shows a start after the drop that still writes (skewMs allows for the two
  * clocks): on 2026-12-02 LothDesktop's daemon took 26 min to start under a full CPU (w7646). And ssh must have answered
- * without a break for reachMs (probes no more than reachGapMs apart): on 2026-12-03 the m3, asleep for a day, answered ssh
+ * without a break for reachMs (answers no more than reachGapMs apart): on 2026-12-03 the m3, asleep for a day, answered ssh
  * when a person woke it, 4 s before its daemon dialled. Warn-only first: 'warn' says what it would do; 'enforce' does it; 'off'.
  * FF_DAEMON_BACKSTOP overrides. Exported for tests.
  */
@@ -956,7 +956,7 @@ export class MachineManager {
   private lastDial = new Map<string, number>();
   /** w6806: why the offline backstop last held for each machine, so the journal says it once. */
   private backstopHeld = new Map<string, string>();
-  /** w6806: since when ssh has answered a machine that stays offline, and its last answer (the backstop's probes). */
+  /** w6806: since when ssh has answered a machine that stays offline, without a gap over reachGapMs, and its last answer. */
   private sshReach = new Map<string, { since: number; last: number }>();
   /** The outside-watch config for a machine (null: it does not watch; wired by index.ts). */
   outsideWatchFor?: (machineId: string) => OutsideWatchConfig | null;
@@ -1495,9 +1495,11 @@ export class MachineManager {
     if (offline < DAEMON_BACKSTOP.afterMs || now - (Date.parse(m.backstopAt ?? '') || 0) < DAEMON_BACKSTOP.everyMs) return;
     // w6806: a daemon that dialled lately runs; its link fails on this side (a stalled portal, the tailnet gate).
     if (now - (this.lastDial.get(m.id) ?? 0) < DAEMON_BACKSTOP.dialMs) return;
-    if (!(await reachable(m.host))) return void this.sshReach.delete(m.id);
+    if (!(await reachable(m.host))) return;
     // w6806: a computer that just woke or booted answers ssh seconds before its daemon dials (the m3 on 2026-12-03, asleep
-    // for a day): only ssh that has answered without a break for reachMs says the daemon is stuck.
+    // for a day): only ssh that has answered without a break for reachMs says the daemon is stuck. A break is no answer for
+    // more than reachGapMs: one probe that fails on a busy computer (its 10 s timeout) does not begin the window again
+    // (w8229's review), or a stuck daemon there could be held off for good.
     const seen = this.sshReach.get(m.id);
     const since = seen && now - seen.last <= DAEMON_BACKSTOP.reachGapMs ? seen.since : now;
     this.sshReach.set(m.id, { since, last: now });

@@ -2177,7 +2177,7 @@ test('w6806: the offline backstop waits for ssh to answer without a break for 5 
   assert.equal(warns(), 0, reports.join('\n'));
   await at(96);
   assert.equal(warns(), 0);
-  // It sleeps again for 3 min and wakes: the 5 min begin again.
+  // It sleeps again for 3 min and wakes (no answer from 96 to 100): the 5 min begin again.
   up = false;
   await at(97);
   up = true;
@@ -2186,7 +2186,12 @@ test('w6806: the offline backstop waits for ssh to answer without a break for 5 
   // A missed probe longer than reachGapMs (2 min) begins them again too.
   await at(104);
   assert.equal(warns(), 0, 'no probe from 100 to 104: not seen without a break');
-  for (let min = 104.5; min < 109; min += 0.5) await at(min);
+  // One or two probes that fail on a busy computer (no answer for 1.5 min) do not begin them again (w8229's review).
+  for (let min = 104.5; min < 109; min += 0.5) {
+    up = min !== 106 && min !== 106.5;
+    await at(min);
+  }
+  up = true;
   assert.equal(warns(), 0);
   await at(109);
   assert.equal(warns(), 1, 'stuck: ssh answered 5 min without a break, and the daemon never dialled');
