@@ -76,6 +76,9 @@ PROC_CN_MCAST_LISTEN = 1
 NETLINK_CONNECTOR = 11
 PROC_EVENT_FORK, PROC_EVENT_EXEC, PROC_EVENT_UID, PROC_EVENT_EXIT = 0x1, 0x2, 0x4, 0x80000000
 
+# w8178: the ELF loader (PT_INTERP) an exec opens after its program: glibc's ld-linux*.so.N, musl's, and others' ld*.so.N
+ELF_LOADER_RE = re.compile(r'ld(-linux[-\w.]*|-musl-[-\w.]*|64)?\.so(\.[\d.]+)?')
+
 # Pseudo file systems hold no files a worker reads (their opens are of the kernel's own state) and are not marked.
 SKIP_FS = {'proc', 'sysfs', 'cgroup', 'cgroup2', 'devtmpfs', 'devpts', 'securityfs', 'debugfs', 'tracefs', 'bpf', 'pstore',
            'efivarfs', 'mqueue', 'hugetlbfs', 'configfs', 'fusectl', 'autofs', 'binfmt_misc', 'nsfs', 'rpc_pipefs', 'ramfs',
@@ -170,6 +173,13 @@ class Proc:
         except OSError:
             return None
 
+    def exe(self, pid):
+        """The program a living process runs (/proc/<pid>/exe), or '' (gone, a zombie, a kernel thread)."""
+        try:
+            return os.readlink(f'{self.root}/{pid}/exe')
+        except OSError:
+            return ''
+
     def image(self, pid):
         try:
             return os.readlink(f'{self.root}/{pid}/exe')
@@ -198,7 +208,7 @@ def session_in(env):
 
 
 class Entry:
-    __slots__ = ('root', 'root_at', 'start', 'image', 'gone', 'session', 'execing', 'exec_seen', 'proc_named')
+    __slots__ = ('root', 'root_at', 'start', 'image', 'gone', 'session', 'execing', 'proc_ok')
 
     def __init__(self, root, root_at, start, image, session=None):
         self.root = root
@@ -211,11 +221,9 @@ class Entry:
         # w8178: an exec's own opens (its program, a script's interpreter, the ELF loader: all FAN_OPEN_EXEC) and its proc event
         # are two queues, handled in either order (run(): each batch's proc events before its opens, or a batch later):
         # execing: in an exec's opens, until its proc event or the process's first other open;
-        # exec_seen: an exec's open named it before its proc event was handled, so that event reads no /proc;
-        # proc_named: an exec's proc event was handled (and read /proc) before any open of its, so the next open is its own
+        # proc_ok: its last exec's proc event read /proc/<pid>/exe, which names it, and no exec open came since
         self.execing = False
-        self.exec_seen = False
-        self.proc_named = False
+        self.proc_ok = False
 
 
 def agent_scope(cg):
@@ -362,34 +370,33 @@ class Tracker:
         if e is not None and not e.gone:
             # the exec has done its opens by the time it says so: an exec open after this is the next exec's
             e.execing = False
-            if e.exec_seen:
-                # its program came from the exec's own open (on_exec_open), which a late /proc read cannot know better
-                e.exec_seen = False
-            else:
-                # its open is still to come (the batch after these proc events: on_exec_open then names it), or fanotify
-                # does not see it (a program on FUSE or another unwatched file system, an exec of a memfd): the kernel's
-                # own link, while the process lives
-                e.image = self.proc.image(tgid) or e.image
-                e.proc_named = True
+            # the kernel's own link names a living process, whatever fanotify saw (a program on FUSE or another unwatched
+            # file system, a memfd, a script's interpreter); gone (or a zombie), the name its exec's open gave stays
+            exe = self.proc.exe(tgid)
+            if exe:
+                e.image = exe
+            e.proc_ok = bool(exe)
 
     def on_exec_open(self, pid, path):
         """w8178: an exec's open of its program (FAN_OPEN_EXEC), in fanotify's order before any open of the program's own, so a
         short program is named even when it exited before its fork and exec were handled (/proc/<pid>/exe gone with it).
-        The first of an exec's opens names it: the program, or the script a kernel runs by its #! line, not its interpreter or
-        the loader. A script started by #!/usr/bin/env is named by what env execs next (python3, not x.py): env is a program
-        of its own. Not told apart (rare, and as before the next exec names it right): an exec that fails after its open
-        (a bad binary) names the process for the file it did not run; and in a process with several threads, another
-        thread's open between the program's and the loader's names it for the loader."""
+        The first of an exec's opens names it (the program, or a script run by its #! line), unless the exec's proc event was
+        handled first and read /proc, which names it already (a script then by its interpreter, as /proc says). The ELF
+        loader's open names nothing: it is the first one an exec fanotify does not see (FUSE, a memfd) shows, and /proc names
+        that program. A script run by #!/usr/bin/env is named by what env execs next (python3), a program of its own.
+        Not told apart (rare, and the next exec, or a living process's proc event, names it right): an exec that fails after
+        its open (a bad binary) names the process for the file it did not run; in a process with several threads, another
+        thread's open between the program's and the loader's lets the loader's be taken as an exec's first (and ignored);
+        after an exec fanotify did not see at all (a static program on FUSE), the next exec's open, if its proc event comes
+        later and the process is gone by then, is taken as already named."""
         e = self.tracked.get(pid)
         if e is None or e.execing:
             return
         e.execing = True
-        if not path:
-            return  # unnamed: its proc event's /proc read (on_exec) names it
+        named, e.proc_ok = e.proc_ok, False
+        if named or not path or ELF_LOADER_RE.fullmatch(path.rsplit('/', 1)[-1]):
+            return
         e.image = norm(path)
-        # the exec's proc event still to come (exec_seen: it keeps this name), or handled already (it read /proc then)
-        e.exec_seen = not e.proc_named
-        e.proc_named = False
 
     def on_other_open(self, pid):
         e = self.tracked.get(pid)
@@ -940,6 +947,9 @@ class FakeProc(Proc):
         p = self.t.get(pid)
         return p[3] if p else ''
 
+    def exe(self, pid):
+        return self.image(pid)
+
     def environ(self, pid):
         p = self.t.get(pid)
         return p[5] if p and len(p) > 5 else None
@@ -1129,6 +1139,7 @@ def selftest():
     # w8178: a short cat that exited and was reaped before its fork and exec were handled (a loaded machine's late loop):
     # its exec's open, in fanotify's order before its own opens, names it, not the forking shell
     out.lines.clear()
+    LD = '/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2'
     P.t[60] = [1, 3000, 1000, '/usr/bin/dash']
     tr.command(f'roots 60:{ms(3000)}')
     tr.on_fork(60, 61)  # the child is gone: no /proc of it
@@ -1136,59 +1147,92 @@ def selftest():
     tr.on_exit(61)
     check(tr.tracked[61].image == '/usr/bin/dash', 'a gone child has its parent\'s image until its exec\'s open')
     tr.on_exec_open(61, '/usr/bin/cat')
-    tr.on_exec_open(61, '/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2')
+    tr.on_exec_open(61, LD)
     tr.on_other_open(61)
     tr.on_open(61, '/home/w/secret.txt')
-    check([m.get('image') for m in out.lines if m.get('path') == '/home/w/secret.txt'] == ['/usr/bin/cat'], f'a late-handled cat is named by its exec, not the loader: {out.lines}')
-    # the exec's events read before its proc event: the late /proc read does not replace the exec's own program
+    check([m.get('image') for m in out.lines if m.get('path') == '/home/w/secret.txt'] == ['/usr/bin/cat'], f'a gone cat (usual order) is named by its exec, not the loader: {out.lines}')
+    # the late order (its opens read a batch before its proc event), gone by then: named by its open too
+    tr.on_fork(60, 64)
+    tr.on_exec_open(64, '/usr/bin/cat')
+    tr.on_exec_open(64, LD)
+    tr.on_other_open(64)
+    check(tr.tracked[64].image == '/usr/bin/cat', f'a cat whose opens come first is named by them: {tr.tracked[64].image}')
+    tr.on_exec(64)
+    check(tr.tracked[64].image == '/usr/bin/cat', 'and its proc event, with /proc gone, keeps that name')
+    # a living process in either order is named by /proc, as before w8178: a script by its interpreter
     P.t[62] = [60, 3010, 1000, '/usr/bin/bash']
     tr.on_fork(60, 62)
     tr.on_exec_open(62, '/home/w/ffw/run.sh')
     tr.on_exec_open(62, '/usr/bin/bash')
+    tr.on_exec_open(62, LD)
     tr.on_other_open(62)
+    check(tr.tracked[62].image == '/home/w/ffw/run.sh', 'a script whose opens come first is named by them until its proc event')
     tr.on_exec(62)
-    check(tr.tracked[62].image == '/home/w/ffw/run.sh', f'a script is named, not its interpreter: {tr.tracked[62].image}')
-    # its next exec (an exec of the shell's) names it again; one whose exec was not seen (an unwatched file system) by /proc
-    tr.on_exec_open(62, '/usr/bin/git')
+    check(tr.tracked[62].image == '/usr/bin/bash', f'its proc event names it by /proc: {tr.tracked[62].image}')
+    tr.on_exec(62)
+    tr.on_exec_open(62, '/home/w/ffw/run.sh')
+    tr.on_exec_open(62, '/usr/bin/bash')
     tr.on_other_open(62)
-    tr.on_exec(62)
-    check(tr.tracked[62].image == '/usr/bin/git', 'a second exec is named by its own open')
-    P.t[62][3] = '/mnt/fuse/tool'
-    tr.on_exec(62)
-    check(tr.tracked[62].image == '/mnt/fuse/tool', 'an exec fanotify did not see is named by /proc')
-    # the usual order (run(): a batch's proc events before its opens): the proc event reads /proc, the open names it, and
-    # the next exec that fanotify does not see is named by /proc again, not kept at the last (w8235's review of w8178)
+    check(tr.tracked[62].image == '/usr/bin/bash', f'a script in the usual order keeps /proc\'s name: {tr.tracked[62].image}')
+    # a dynamic program fanotify does not see (FUSE, a memfd): only the loader's open is an exec open; /proc names it in
+    # either order, and the loader never does (w8239's review)
     P.t[63] = [60, 3020, 1000, '/usr/bin/git']
     tr.on_fork(60, 63)
     tr.on_exec(63)
     tr.on_exec_open(63, '/usr/bin/git')
-    tr.on_exec_open(63, '/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2')
     tr.on_other_open(63)
-    check(tr.tracked[63].image == '/usr/bin/git', f'the usual order names the program, not the loader: {tr.tracked[63].image}')
     P.t[63][3] = '/mnt/fuse/tool'
     tr.on_exec(63)
-    check(tr.tracked[63].image == '/mnt/fuse/tool', f'after the usual order, an exec fanotify did not see is named by /proc: {tr.tracked[63].image}')
-    # a script in the usual order is named as in the late one: the script, not its interpreter
-    P.t[63][3] = '/usr/bin/bash'
-    tr.on_exec(63)
-    tr.on_exec_open(63, '/home/w/ffw/run.sh')
-    tr.on_exec_open(63, '/usr/bin/bash')
+    tr.on_exec_open(63, LD)
     tr.on_other_open(63)
-    check(tr.tracked[63].image == '/home/w/ffw/run.sh', f'a script in the usual order is named, not its interpreter: {tr.tracked[63].image}')
-    # a program that execs again before any other open (a static wrapper): its exec's proc event ends the first one's opens
-    tr.on_exec_open(63, '/home/w/ffw/wrapper')
+    check(tr.tracked[63].image == '/mnt/fuse/tool', f'usual order: a FUSE program is named by /proc, not the loader: {tr.tracked[63].image}')
+    P.t[63][3] = '/memfd:x (deleted)'
+    tr.on_exec_open(63, LD)
+    tr.on_other_open(63)
+    check(tr.tracked[63].image == '/mnt/fuse/tool', f'late order: the loader\'s open names nothing: {tr.tracked[63].image}')
+    tr.on_exec(63)
+    check(tr.tracked[63].image == '/memfd:x (deleted)', f'late order: its proc event names it by /proc: {tr.tracked[63].image}')
+    # an unseen static program (no exec open at all), then a later exec in the usual order: /proc names both
+    P.t[63][3] = '/mnt/fuse/static'
+    tr.on_exec(63)
+    check(tr.tracked[63].image == '/mnt/fuse/static', 'an unseen static program is named by /proc')
+    P.t[63][3] = '/usr/bin/ssh'
     tr.on_exec(63)
     tr.on_exec_open(63, '/usr/bin/ssh')
-    check(tr.tracked[63].image == '/usr/bin/ssh', f'an exec right after an exec is named by its own open: {tr.tracked[63].image}')
-    tr.on_exec(63)
     tr.on_other_open(63)
-    check(tr.tracked[63].image == '/usr/bin/ssh', 'and its proc event keeps that name')
-    # an exec open with no path (its handle not resolved): not the loader after it, and its proc event reads /proc
-    P.t[63][3] = '/usr/bin/curl'
-    tr.on_exec_open(63, None)
-    tr.on_exec_open(63, '/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2')
+    check(tr.tracked[63].image == '/usr/bin/ssh', 'and the next exec too')
+    # #!/usr/bin/env python3: two exec events in one drain, then env's opens and python3's: named python3, and no state
+    # left over, so a later static program on FUSE is named by /proc (w8239's note)
+    P.t[63][3] = '/usr/bin/python3'
     tr.on_exec(63)
-    check(tr.tracked[63].image == '/usr/bin/curl', f'an unnamed exec open leaves the name to /proc: {tr.tracked[63].image}')
+    tr.on_exec(63)
+    tr.on_exec_open(63, '/usr/bin/env')
+    tr.on_exec_open(63, LD)
+    tr.on_other_open(63)
+    tr.on_exec_open(63, '/usr/bin/python3')
+    tr.on_exec_open(63, LD)
+    tr.on_other_open(63)
+    check(tr.tracked[63].image == '/usr/bin/python3', f'an env script is named for what env runs: {tr.tracked[63].image}')
+    P.t[63][3] = '/mnt/fuse/static'
+    tr.on_exec(63)
+    check(tr.tracked[63].image == '/mnt/fuse/static' and not tr.tracked[63].execing, 'after it, an unseen static program is named by /proc')
+    # a program that execs again before any other open (a static wrapper), gone by its proc events: its second exec's
+    # open names it (the first exec's proc event ended the first one's opens)
+    tr.on_fork(60, 65)
+    tr.on_exec_open(65, '/home/w/ffw/wrapper')
+    tr.on_exec(65)
+    tr.on_exec_open(65, '/usr/bin/ssh')
+    tr.on_exec(65)
+    tr.on_other_open(65)
+    check(tr.tracked[65].image == '/usr/bin/ssh', f'an exec right after an exec is named by its own open: {tr.tracked[65].image}')
+    # an exec open with no path (its handle not resolved): the loader after it names nothing either
+    tr.on_fork(60, 66)
+    tr.on_exec_open(66, None)
+    tr.on_exec_open(66, LD)
+    tr.on_other_open(66)
+    check(tr.tracked[66].image == '/usr/bin/dash', f'an unnamed exec open leaves the name as it was: {tr.tracked[66].image}')
+    check(all(ELF_LOADER_RE.fullmatch(n) for n in ('ld-linux-x86-64.so.2', 'ld-linux-aarch64.so.1', 'ld-linux.so.2', 'ld-musl-x86_64.so.1', 'ld64.so.2', 'ld.so.1'))
+          and not any(ELF_LOADER_RE.fullmatch(n) for n in ('ld', 'ldd', 'ld.so.conf', 'libld.so', 'cat')), 'the ELF loaders are told apart by name')
     # w7367: the instance's socket (--socket) is one of ffw-readlog's own folders and nothing else
     check(all(SOCKET_RE.fullmatch(p) for p in (SOCKET, '/run/ffw-readlog-light-tree/readlog.sock', '/run/ffw-readlog-a/readlog.sock', '/run/ffw-readlog-' + 'a' * 32 + '/readlog.sock')), 'the main and the instances\' sockets are accepted')
     check(not any(SOCKET_RE.fullmatch(p) for p in ('/run/ffw-readlog-/readlog.sock', '/run/ffw-readlog--x/readlog.sock', '/run/ffw-readlog-X/readlog.sock', '/run/ffw-readlog-' + 'a' * 33 + '/readlog.sock',
