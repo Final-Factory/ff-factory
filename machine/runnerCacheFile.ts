@@ -149,9 +149,12 @@ export class RunnerCacheFiles {
           }
           const have = read(file);
           if (want === undefined) {
-            this.written.delete(this.key(file));
-            if (have === undefined && !presentAt(file)) continue;
+            if (have === undefined && !presentAt(file)) {
+              this.written.delete(this.key(file));
+              continue;
+            }
             await this.change(pinned, dir, { op: 'remove', name: RUNNER_CACHE_FILE }, () => (this.d.remove ?? ((f: string) => fs.rmSync(f, { force: true })))(file));
+            this.written.delete(this.key(file)); // only once removed: a removal that fails stays remembered (w8107)
             this.d.log(`compile cache: removed ${file}: the cache is off or its sccache is not placed (w7864)`);
           } else {
             kept.add(this.key(file));

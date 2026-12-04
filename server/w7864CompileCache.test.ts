@@ -2173,3 +2173,63 @@ test('RunnerCacheFiles (w8107 with w8106): a stale file is not removed through a
   assert.equal(w.logs.filter((l) => /could not remove the stale .* \(w8107\)/.test(l)).length, 1, 'said once');
   assert.ok(!w.logs.some((l) => /removed .*no longer a runner/.test(l)));
 });
+
+test('RunnerCacheFiles (w8107): a cache-off removal that fails keeps the file remembered, so its runner leaving later still removes it', async (t) => {
+  const base = tmpDir('w8107-offfail-', t);
+  const r = path.join(base, 'ffu-runners', 'a');
+  fs.mkdirSync(r, { recursive: true });
+  fs.writeFileSync(path.join(r, '.runner'), '{}');
+  const file = path.join(r, '_work', RUNNER_CACHE_FILE);
+  let list = [r];
+  let on = true;
+  let fail = false;
+  const logs: string[] = [];
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: base,
+    runners: () => list.map((x) => ({ root: x })),
+    env: () => (on ? [['FF_SCCACHE', '/s/sccache']] : []),
+    write: (f, text) => writeAtomic(f, text),
+    remove: (f) => {
+      if (fail) throw new Error('busy');
+      fs.rmSync(f, { force: true });
+    },
+    log: (l) => void logs.push(l),
+  });
+  await files.tick();
+  assert.ok(fs.existsSync(file));
+  on = false;
+  fail = true;
+  await files.tick(); // the cache goes off and the removal fails
+  assert.ok(fs.existsSync(file));
+  list = [];
+  fail = false;
+  await files.tick(); // the runner has left: the remembered file is removed
+  assert.ok(!fs.existsSync(file), 'removed once the runner left');
+  assert.ok(logs.some((l) => /removed .*no longer a runner .*\(w8107\)/.test(l)));
+});
+
+test('RunnerCacheFiles (w8107 with w8106): in production a stale file is removed by pinnedOps in its checked work folder', async (t) => {
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  const calls: { folder: string; opts: { make?: boolean }; ops: string[] }[] = [];
+  const files = new RunnerCacheFiles({
+    platform: process.platform,
+    root: w.root,
+    runners: () => list.map((r) => ({ root: r })),
+    env: () => [['FF_SCCACHE', '/s/sccache']],
+    pinned: async (root, folder, opts, ops) => {
+      calls.push({ folder, opts, ops: ops.map((o) => o.op) });
+      if (ops[0]!.op === 'write') writeAtomic(path.join(folder, RUNNER_CACHE_FILE), (ops[0] as { text: string }).text);
+      else fs.rmSync(path.join(folder, RUNNER_CACHE_FILE), { force: true });
+    },
+    log: () => undefined,
+  });
+  let list = [a];
+  fs.mkdirSync(path.join(a, '_work'), { recursive: true });
+  await files.tick();
+  list = [];
+  await files.tick();
+  assert.deepEqual(calls.at(-1), { folder: path.join(a, '_work'), opts: { make: false }, ops: ['remove'] }, 'the stale removal went through pinnedOps');
+  assert.ok(!fs.existsSync(path.join(a, '_work', RUNNER_CACHE_FILE)));
+});
