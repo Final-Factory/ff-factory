@@ -13,7 +13,7 @@ import { POOL_DEFAULTS, pickOrder, pickPool, reserveOf, usable, type PoolLimits,
  */
 
 export type { VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus } from '../shared/types.ts';
-export const VAULT_KINDS: readonly VaultKind[] = ['claude', 'github', 'env', 'github-app'];
+export const VAULT_KINDS: readonly VaultKind[] = ['claude', 'github', 'env', 'github-app', 'gemini'];
 export const VAULT_ROLES: readonly VaultRole[] = ['workers', 'standing', 'releases'];
 /**
  * Variables no agent's environment gets, whatever their entry's roles (w5551): the Steam build account's credential. The
@@ -50,6 +50,8 @@ export const VAULT_FILE = 'vault.json';
 const NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const MACHINE = /^[a-z0-9][a-z0-9-]*$/;
 const OAUTH = /^sk-ant-oat01-[A-Za-z0-9_-]{40,}$/;
+/** A Google AI Studio API key (w8013): "AIza" and 35 more characters (measured on a live key, 39 in all). */
+const GEMINI = /^AIza[0-9A-Za-z_-]{35}$/;
 const GITHUB = /^(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})$/;
 const ENV_NAME = /^[A-Z][A-Z0-9_]{1,63}$/;
 const ENV_SUFFIX = /_(?:TOKEN|KEY|SECRET|PASSWORD)$/;
@@ -100,6 +102,7 @@ export function valueProblem(kind: VaultKind, value: string): string | undefined
   if (/\s/.test(value)) return 'the value holds whitespace (put it alone in the file, on one line)';
   if (kind === 'claude' && !OAUTH.test(value)) return 'not a Claude OAuth token (one sk-ant-oat01-… token from `claude setup-token`)';
   if (kind === 'github' && !GITHUB.test(value)) return 'not a GitHub token (ghp_, gho_, ghu_, ghs_, ghr_ or github_pat_…)';
+  if (kind === 'gemini' && !GEMINI.test(value)) return 'not a Gemini API key (one AIza… key from aistudio.google.com/apikey)';
   if (kind === 'env' && (value.length < 8 || value.length > 4096)) return 'a secret is 8 to 4096 characters';
   return undefined;
 }
@@ -406,6 +409,8 @@ const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.t
  */
 export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
   if (e.disabled) return false;
+  // w8013: a Gemini credential is held for a later Gemini runtime; no run, of any role, is given it yet.
+  if (e.kind === 'gemini') return false;
   if (run.role !== 'orchestrator') {
     if (!e.roles.includes(run.role === 'ops' ? 'workers' : run.role)) return false;
     if (run.role !== 'ops' && !e.machines.includes('*') && !e.machines.some((m) => same(m, run.machineId))) return false;
@@ -597,7 +602,7 @@ export class Vault {
     const app = appProblem(i.kind, i, adding, name);
     if (app) throw new Error(app);
     if (i.email !== undefined && i.email !== '') {
-      if (i.kind !== 'claude') throw new Error('an email is only for a Claude token (the account it belongs to)');
+      if (i.kind !== 'claude' && i.kind !== 'gemini') throw new Error('an email is only for a Claude token or a Gemini credential (the account it belongs to)');
       const why = emailProblem(i.email);
       if (why) throw new Error(why);
     }
@@ -786,6 +791,17 @@ export class Vault {
     const { key } = this.key();
     if (!key) return false;
     return this.data.entries.some((e) => e.kind === 'claude' && !e.disabled && same(e.owner, person) && !!this.open(key, e));
+  }
+
+  /** Every enabled Gemini entry the key opens, with its value: the daily check's list (server/geminiAccounts.ts, w8013). */
+  geminiKeys(): { entry: VaultEntryMeta; token: string }[] {
+    this.reload();
+    const { key } = this.key();
+    if (!key) return [];
+    return this.data.entries
+      .filter((e) => e.kind === 'gemini' && !e.disabled)
+      .map((e) => ({ entry: this.meta(e), token: this.open(key, e) }))
+      .filter((x): x is { entry: VaultEntryMeta; token: string } => !!x.token);
   }
 
   /** Every enabled GitHub entry the key opens, with its value: the health probe's list (server/githubTokens.ts, w868). */
