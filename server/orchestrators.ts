@@ -5007,8 +5007,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const own = b.kind === 'pr' && b.ref ? prRefOf(b.ref) : undefined;
         // A CI wait on it already kept (a merge-on-green gate, keepMergeOnGreen) is the wait that resumes or merges: let it be.
         // w8065: by the pull request as GitHub reads it (decide_work's prHeads), so a parent may wait on a child's PR
-        // ("Request: <child>", "Part of: <parent>"); unread, by the ledger's links.
-        if (own && ownPrMergeBy(w, own, input.prHeads?.get(own), undefined) && !kept.some((k) => k.kind === 'ci' && k.ref && prRefOf(k.ref)?.toLowerCase() === own.toLowerCase()))
+        // ("Request: <child>", "Part of: <parent>"); unread, by the ledger's links. w8084: not when one leg of the request
+        // has it and another leg is on it (prLeg with no waiter): the dispatcher may block leg B's request on leg A's PR.
+        if (own && ownPrMergeBy(w, own, input.prHeads?.get(own), this.prLeg(w, undefined, own, input.prHeads?.get(own))) && !kept.some((k) => k.kind === 'ci' && k.ref && prRefOf(k.ref)?.toLowerCase() === own.toLowerCase()))
           throw new Error(`${own} is ${w.id}'s own pull request, so a wait for it to merge never clears (w8060): resume ${w.id}'s worker to merge it on green CI (it waits on ci:${own} itself), or ask the person who must approve or merge it. Nothing was recorded.`);
       }
       // w4925: a pair run that has not started waits for no named computer or hour while computers it may run on have room
@@ -7414,23 +7415,60 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   /**
    * w8065: whose leg of `w` pull request `ref` is, for a wait by its worker `waiter` (shared/blockers.ts PrLeg): `mine` when its
-   * head is the waiter's sandbox branch; `other` when another worker on `w` with its part not done has it (its head is that
-   * worker's sandbox branch, or that worker waits on its CI), or is mid-turn on `w` (a live leg; the head is not the waiter's).
+   * head is the waiter's sandbox branch; `other` when another leg of `w` has it (its head is that leg's sandbox branch, or that
+   * leg waits on its CI), or that leg is mid-turn with `w` as its current request (a live leg; the head is not the waiter's).
+   *
+   * w8084 (w8073's review of #1922): a leg is a worker on `w` with its part not done that no newer worker on `w` superseded: a
+   * newer one in its sandbox (a fresh-session takeover, a new session in the same sandbox), or, its sandbox released (its
+   * branch only a record, placeReleased) and it stopped with no wait of its own on `w`, any newer one. A mid-turn leg counts
+   * only on `w` (currentRequestOf), not on a request it was sent to since. With no waiter (decide_work block, the
+   * dispatcher's gate on the whole request), `other` only when a leg has it (branch or CI wait) and another leg is live on
+   * `w`: mid-turn with `w` its current request, or holding a wait of its own on `w` (w8098: a stale linked session is not).
    */
-  prLeg(w: WorkItem, waiter: string, ref: string, h: Pick<PrHealth, 'headRef'> | undefined): PrLeg {
+  prLeg(w: WorkItem, waiter: string | undefined, ref: string, h: Pick<PrHealth, 'headRef'> | undefined): PrLeg {
     const key = prRefOf(ref)?.toLowerCase() ?? ref.toLowerCase();
     const game = repoSlug(this.d.cfg.repo.url)?.toLowerCase();
     const onBranch = (sid: string) => !!h?.headRef && game === key.split('#')[0] && this.mergeOwnerOf(w, sid).sandboxBranches.includes(h.headRef);
-    if (onBranch(waiter)) return 'mine';
+    if (waiter && onBranch(waiter)) return 'mine';
     const done = doneOf(w);
     const gates = gatesOf(w);
-    for (const x of w.sessionIds) {
-      if (x === waiter || !onRequest(w, x) || done[x]) continue;
-      const i = this.store.sessions.get(x);
-      if (i?.kind !== 'worker') continue;
-      if (onBranch(x) || isMidTurn(i) || gates.some((g) => g.kind === 'ci' && gateSetter(g) === x && !!g.ref && prRefOf(g.ref)?.toLowerCase() === key)) return 'other';
+    const linkAt = (sid: string) => Date.parse(w.links?.[sid]?.at ?? '') || 0;
+    const workers = w.sessionIds.filter((x) => onRequest(w, x) && !done[x] && this.store.sessions.get(x)?.kind === 'worker');
+    const superseded = (x: string) => {
+      const i = this.store.sessions.get(x)!;
+      const newer = workers.filter((y) => y !== x && linkAt(y) > linkAt(x)).map((y) => this.store.sessions.get(y)!);
+      if (!newer.length) return false;
+      const gated = gates.some((g) => gateSetter(g) === x);
+      // w8098 P2: a released session keeps its old machineSandbox, and a session placed again takes a freed one, so a shared
+      // sandbox says nothing once either was released (placeReleased; a placement clears it), nor of one with a wait of its own.
+      const sameSandbox = (j: SessionInfo) => !!j.machineId && j.machineId === i.machineId && !!j.machineSandbox && j.machineSandbox === i.machineSandbox;
+      if (!i.placeReleased && !gated && newer.some((j) => !j.placeReleased && sameSandbox(j))) return true;
+      return !!i.placeReleased && !isMidTurn(i) && !gated;
+    };
+    const legs = workers.filter((x) => x !== waiter && !superseded(x));
+    const ciWait = (x: string) => gates.some((g) => g.kind === 'ci' && gateSetter(g) === x && !!g.ref && prRefOf(g.ref)?.toLowerCase() === key);
+    const has = (x: string) => onBranch(x) || ciWait(x);
+    const liveOnW = (x: string) => isMidTurn(this.store.sessions.get(x)!) && this.currentRequestOf(x) === w.id;
+    if (!waiter) {
+      // w8098 P1: no PR health is read for the dispatcher's gate, so nothing clears it if the PR is in fact the request's own.
+      // Here any older session that a newer worker on w followed is no leg unless it is live on w (mid-turn with w its current
+      // request) or holds a wait of its own on w: a handover's old session in a sandbox never released is no second leg.
+      const stale = (x: string) => workers.some((y) => y !== x && linkAt(y) > linkAt(x)) && !liveOnW(x) && !gates.some((g) => gateSetter(g) === x);
+      const real = legs.filter((x) => !stale(x));
+      return real.length >= 2 && real.some(has) ? 'other' : undefined;
     }
-    return undefined;
+    return legs.some((x) => has(x) || liveOnW(x)) ? 'other' : undefined;
+  }
+
+  /** w8084: the open request worker `sid` was sent to or linked to last (its newest link), undefined when none. */
+  private currentRequestOf(sid: string): string | undefined {
+    let best: { id: string; at: number } | undefined;
+    for (const v of this.store.work.values()) {
+      if (workClosed(v) || !onRequest(v, sid)) continue;
+      const at = Date.parse(v.links?.[sid]?.at ?? '') || 0;
+      if (!best || at > best.at) best = { id: v.id, at };
+    }
+    return best?.id;
   }
 
   /** w5549: what FF Factory's own records say is the worker's: its sandbox's branch, the request's own branch, the game repo. */
