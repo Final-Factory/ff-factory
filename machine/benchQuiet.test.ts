@@ -592,6 +592,12 @@ test("on Linux a real other session's cargo is stopped during the turn and runs 
     stdio: 'ignore',
   });
   const state = () => fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8').split(') ')[1][0];
+  // A signal is delivered when the process next runs: a sleeping one is woken (R) and only then stops, so the state read
+  // at once after SIGSTOP can still say R (CI run 47334860696, w8101). Wait for it to settle, at most 5 s.
+  const settled = async (want: (s: string) => boolean): Promise<string> => {
+    for (let i = 0; i < 100 && !want(state()); i++) await new Promise((res) => setTimeout(res, 50));
+    return state();
+  };
   try {
     await new Promise((r) => setTimeout(r, 1000));
     const procs = async (): Promise<Proc[]> => [
@@ -634,11 +640,11 @@ test("on Linux a real other session's cargo is stopped during the turn and runs 
       signal: sig,
     });
     await q.tick();
-    assert.equal(state(), 'T', `the other session's cargo is stopped during the turn; the log: ${lines.join(' | ')}`);
+    assert.equal(await settled((s) => s === 'T'), 'T', `the other session's cargo is stopped during the turn; the log: ${lines.join(' | ')}`);
     assert.match(q.pausedNow()[0].id ?? '', /^\d+$/);
     holder = undefined;
     await q.tick();
-    assert.notEqual(state(), 'T', 'it runs again once the turn ends');
+    assert.notEqual(await settled((s) => s !== 'T'), 'T', 'it runs again once the turn ends');
   } finally {
     child.kill('SIGKILL');
     fs.rmSync(dir, {
