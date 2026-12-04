@@ -19,7 +19,8 @@
 //   bootstrapped again from the plist.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readRegularFile, writeFresh } from '../server/fsLink.ts';
+import { readRegularFile, readRegularText, writeFresh } from '../server/fsLink.ts';
+import { copyRunnerFolder } from './runnerCopy.ts';
 import { winRelaunchScript } from './runnerEnv.ts';
 import type { PlacePlatform } from './runnerPlace.ts';
 
@@ -322,6 +323,14 @@ export function placeStateStore<T>(workerRoot: string, log?: (line: string) => v
       return undefined;
     }
   };
+  const parseText = (text: string | undefined): T | undefined => {
+    if (text === undefined) return undefined;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      return undefined;
+    }
+  };
   const write = (s: T) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(s));
@@ -344,7 +353,9 @@ export function placeStateStore<T>(workerRoot: string, log?: (line: string) => v
       // w7241 review: the old place is looked at once per machine, then never again, not when no move ever ran
       // here and not after the clean-up ages the new file out (cleanup.ts keeps both out of temp-old, but be sure)
       if (fs.existsSync(marker)) return undefined;
-      const s = fs.existsSync(old) ? parse(old) : undefined;
+      // w8259: <root>/tmp is the workers' to write: the old file is read only as a regular file (never through a link, never
+      // waiting on a FIFO)
+      const s = parseText(readRegularText(old));
       if (s !== undefined) {
         write(s);
         fs.rmSync(old, { force: true });
@@ -390,7 +401,6 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     return k;
   };
   const ps = (script: string) => o.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
-  const cpOpts = { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false } as const;
   const copy = async (r: MoveRunner, to: string) => {
     checkFolder(r.root, o.platform);
     checkFolder(to, o.platform);
@@ -402,10 +412,12 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     await fs.promises.rm(tmp, { recursive: true, force: true });
     try {
       const top = path.resolve(r.root);
-      await fs.promises.cp(r.root, tmp, { ...cpOpts, filter: (src) => !(path.dirname(path.resolve(src)) === top && NOT_COPIED.has(path.basename(src))) });
-      // w8255: the copy keeps links as links (verbatimSymlinks), so a job could have planted one at .env: it is read only as a
+      // w8259: our own walk, not fs.promises.cp, which read through a file swapped for a link mid-copy, waited on a FIFO swapped
+      // in and followed a junction (runnerCopy.ts)
+      await copyRunnerFolder(top, tmp, { skipTop: NOT_COPIED });
+      // w8255: the copy keeps links as links (their text), so a job could have planted one at .env: it is read only as a
       // regular file (a link or a FIFO behind one refuses the move, never read through or waited on; a junction refuses it
-      // too, though on ReFS cp has already copied what it leads to) and written fresh (a new file, never through the name)
+      // too) and written fresh (a new file, never through the name)
       const env = path.join(tmp, '.env');
       const read = readRegularFile(env);
       if ('refused' in read) throw new Error(`not moved: the runner's .env is not a regular file (${read.refused})`);
@@ -421,7 +433,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
         // another volume: copied whole beside the target, then renamed in
         const part = `${to}.part`;
         await fs.promises.rm(part, { recursive: true, force: true });
-        await fs.promises.cp(tmp, part, cpOpts);
+        await copyRunnerFolder(tmp, part);
         await renameRetry(part, to);
         await fs.promises.rm(tmp, { recursive: true, force: true });
       }
