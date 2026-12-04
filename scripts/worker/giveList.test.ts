@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { KEEP_RETIRED_APPS, RETIRED_APP, daemonGiveList, giveArgs, giveList, givePlan, pruneRetiredApps, retiredAppsToPrune } from './worker.ts';
+import { KEEP_RETIRED_APPS, RETIRED_APP, daemonGiveList, giveArgs, giveList, givePlan, giveRootList, pruneRetiredApps, retiredAppsToPrune } from './worker.ts';
 import { refsDanglingLstat } from '../../server/testRefs.ts';
 
 const LINK = process.platform === 'win32' ? 'junction' : 'dir';
@@ -111,8 +111,75 @@ test("w8045: giveRoot's daemon folder leaves out the retired app copies, and an 
 
 test('w8045: the retired-copy checks read Windows paths (a root on D: under work) by name only', () => {
   const p = path.win32;
-  const d = 'D:\work\ffw\daemon';
+  const d = String.raw`D:\work\ffw\daemon`;
+  assert.deepEqual(p.parse(d).dir.split('\\'), ['D:', 'work', 'ffw'], 'a real Windows path (review w8048: no escapes lost)');
   const kept = ['app', 'agents', 'daemon.json'].map((e) => p.join(d, e));
   const all = [...kept, ...['app.old', 'app.old-20261128010101', 'app.failed', 'app.broken-w7090'].map((e) => p.join(d, e))];
   assert.deepEqual(all.filter((x) => !RETIRED_APP.test(p.basename(x))), kept);
+});
+
+test('w8045 review w8048: the prune goes by the stamp in the name, oldest first, and stops at its time budget', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'give-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const daemon = path.join(root, 'daemon');
+  const stamps = ['20261001000000', '20261002000000', '20261003000000', '20261004000000', '20261005000000'];
+  for (const n of [...stamps.map((s) => `app.old-${s}`), 'app.broken', 'app.old']) fs.mkdirSync(path.join(daemon, n, 'x'), { recursive: true });
+  // The oldest stamp was half-removed by an earlier prune: its folder is the newest by modified time.
+  fs.utimesSync(path.join(daemon, `app.old-${stamps[0]}`), new Date(), new Date(Date.now() + 60_000));
+  assert.deepEqual(
+    retiredAppsToPrune(daemon).map((p) => path.basename(p)),
+    ['app.broken', ...stamps.slice(0, 3).map((s) => `app.old-${s}`)],
+    'oldest first by the stamp; an unstamped copy counts as older; mtime never keeps the half-removed one',
+  );
+  // A budget that runs out after two removals: the rest is left for the next update, and said.
+  let clock = 0;
+  const said: string[] = [];
+  pruneRetiredApps(daemon, (s) => said.push(s), 3, () => clock++);
+  assert.match(said[0], /Removed 2 .*; 2 left for the next update/);
+  assert.deepEqual(fs.readdirSync(daemon).sort(), ['app.old', ...stamps.slice(1).map((s) => `app.old-${s}`)]);
+  said.length = 0;
+  pruneRetiredApps(daemon, (s) => said.push(s));
+  assert.deepEqual(fs.readdirSync(daemon).sort(), ['app.old', ...stamps.slice(3).map((s) => `app.old-${s}`)]);
+});
+
+test("w8045 review w8048: giveRoot's whole list, daemon in the root or in a Dev Drive root's host folder, never walks a retired copy", (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'give-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const mkDaemon = (d: string) => {
+    for (const n of ['app', 'app.new', 'app.old', 'app.failed', 'app.broken-w7090', 'app.old-20261128010101', 'logs']) fs.mkdirSync(path.join(d, n, 'machine'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'daemon.json'), '{}');
+  };
+  const steps = (l: { root: string; sandboxes: string; daemon: string; secrets: string }) =>
+    giveRootList(l).flatMap((g) => givePlan(g.path, g.recursive)).map((g) => `${path.relative(base, g.path).split(path.sep).join('/')}${g.recursive ? ' /T' : ''}`);
+  const check = (got: string[], daemonRel: string) => {
+    for (const s of got) {
+      const [p, T] = s.split(' ');
+      assert.ok(!(p.startsWith(`${daemonRel}/`) && RETIRED_APP.test(p.slice(daemonRel.length + 1).split('/')[0])), `a retired copy given: ${s}`);
+      assert.ok(!(T && daemonRel.startsWith(p)), `a /T over the daemon folder: ${s}`);
+    }
+    for (const want of [daemonRel, `${daemonRel}/app /T`, `${daemonRel}/app.new /T`, `${daemonRel}/logs /T`, `${daemonRel}/daemon.json`]) assert.ok(got.includes(want), `${want} given: ${JSON.stringify(got)}`);
+  };
+
+  // 1. The daemon's folder in the root.
+  const r1 = path.join(base, 'ffw');
+  mkDaemon(path.join(r1, 'daemon'));
+  fs.mkdirSync(path.join(r1, 'sandboxes'), { recursive: true });
+  fs.mkdirSync(path.join(r1, 'tmp'));
+  const s1 = steps({ root: r1, sandboxes: path.join(r1, 'sandboxes'), daemon: path.join(r1, 'daemon'), secrets: path.join(r1, 'secrets') });
+  check(s1, 'ffw/daemon');
+  assert.ok(s1.includes('ffw/tmp /T') && s1.includes('ffw') && s1.includes('ffw/sandboxes'), JSON.stringify(s1));
+
+  // 2. A Dev Drive root: the daemon's folder and the credential in the host folder (w1070).
+  const host = path.join(base, 'host');
+  const r2 = path.join(base, 'dd', 'ffw');
+  mkDaemon(path.join(host, 'daemon'));
+  fs.mkdirSync(path.join(host, 'secrets'), { recursive: true });
+  fs.mkdirSync(path.join(r2, 'sandboxes'), { recursive: true });
+  const s2 = steps({ root: r2, sandboxes: path.join(r2, 'sandboxes'), daemon: path.join(host, 'daemon'), secrets: path.join(host, 'secrets') });
+  check(s2, 'host/daemon');
+  assert.ok(s2.includes('host/secrets /T'), JSON.stringify(s2));
+});
+
+test('w8045 review w8048: a daemon folder that cannot be listed is never walked (missing: nothing)', () => {
+  assert.deepEqual(daemonGiveList(path.join(os.tmpdir(), 'no-such-daemon-w8045')), []);
 });

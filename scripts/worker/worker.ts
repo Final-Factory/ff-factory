@@ -1315,21 +1315,28 @@ function giveTree(dir: string): { path: string; recursive: boolean }[] {
 
 /** Everything in the root to `owner`, but the sandboxes' own trees: a sandbox moved in by a rename keeps its owner. */
 async function giveRoot(l: Layout, owner: string) {
-  await giveTo(owner, [l.root, l.sandboxes], false);
+  for (const g of giveRootList(l)) await giveTo(owner, [g.path], g.recursive);
+}
+
+/**
+ * What giveRoot hands to giveTo, in order (each then goes through givePlan). Exported for its test (w8045 review w8048:
+ * both layouts, the daemon's folder in the root or in a Dev Drive root's host folder, never walk a retired app copy).
+ */
+export function giveRootList(l: Pick<Layout, 'root' | 'sandboxes' | 'daemon' | 'secrets'>): { path: string; recursive: boolean }[] {
+  const out: { path: string; recursive: boolean }[] = [{ path: l.root, recursive: false }, { path: l.sandboxes, recursive: false }];
   // A root on its Dev Drive keeps the daemon's folder and the credential in the host folder (w1070): those too.
   const daemonInRoot = path.resolve(path.dirname(l.daemon)) === path.resolve(l.root);
-  if (!daemonInRoot) {
-    await giveTo(owner, [l.secrets]);
-    for (const g of daemonGiveList(l.daemon)) await giveTo(owner, [g.path], g.recursive);
-  }
+  if (!daemonInRoot) out.push({ path: l.secrets, recursive: true }, ...daemonGiveList(l.daemon));
   // Not through the Dev Drive's junctions (w900: that is the sandboxes' and the seed's whole trees), nor the attached VHDX.
   const skip = (e: string) => e === 'sandboxes' || e === 'devdrive.vhdx' || isLink(path.join(l.root, e));
   const entries = fs.readdirSync(l.root).filter((e) => !skip(e));
   // w8045: the daemon's folder without its retired app copies (daemonGiveList).
   const daemonName = daemonInRoot ? path.basename(l.daemon) : undefined;
-  await giveTo(owner, entries.filter((e) => e !== path.basename(workerClaudeDir(l.root)) && e !== daemonName).map((e) => path.join(l.root, e)));
-  if (daemonName && entries.includes(daemonName)) for (const g of daemonGiveList(l.daemon)) await giveTo(owner, [g.path], g.recursive);
-  for (const g of entries.includes(path.basename(workerClaudeDir(l.root))) ? giveList(workerClaudeDir(l.root), [SLOT_HOMES_CHILD, '*']) : []) await giveTo(owner, [g.path], g.recursive);
+  const claudeName = path.basename(workerClaudeDir(l.root));
+  for (const e of entries) if (e !== claudeName && e !== daemonName) out.push({ path: path.join(l.root, e), recursive: true });
+  if (daemonName && entries.includes(daemonName)) out.push(...daemonGiveList(l.daemon));
+  if (entries.includes(claudeName)) out.push(...giveList(workerClaudeDir(l.root), [SLOT_HOMES_CHILD, '*']));
+  return out;
 }
 
 /**
@@ -1346,7 +1353,8 @@ export function daemonGiveList(daemon: string): { path: string; recursive: boole
   try {
     es = fs.readdirSync(daemon);
   } catch {
-    return [{ path: daemon, recursive: true }]; // not readable here: given as before w8045 (givePlan decides how)
+    // Not listable here: the folder alone, never its /T (that walks every retired copy again; review w8048).
+    return fs.existsSync(daemon) ? [{ path: daemon, recursive: false }] : [];
   }
   return [{ path: daemon, recursive: false }, ...es.filter((e) => !RETIRED_APP.test(e)).map((e) => ({ path: path.join(daemon, e), recursive: true }))];
 }
@@ -1359,7 +1367,12 @@ export function daemonGiveList(daemon: string): { path: string; recursive: boole
  */
 export const KEEP_RETIRED_APPS = 2;
 
-/** w8045: the prunable copies in `daemon` past the newest `keep` (by modified time): `app.old-*` and `app.broken*`, no link. Exported for its test. */
+/**
+ * w8045: the prunable copies in `daemon` past the newest `keep`, oldest first: `app.old-*` and `app.broken*`, no link.
+ * Newest by the `yyyyMMddHHmmss` stamp installScript puts in the name (review w8048: a copy a prune left half-removed has
+ * a new modified time, so mtime would keep it as one of the newest); a copy with no stamp (app.broken*, a hand-made one)
+ * counts as older than every stamped one, its modified time only ordering those among themselves. Exported for its test.
+ */
 export function retiredAppsToPrune(daemon: string, keep = KEEP_RETIRED_APPS): string[] {
   let es: fs.Dirent[];
   try {
@@ -1367,32 +1380,50 @@ export function retiredAppsToPrune(daemon: string, keep = KEEP_RETIRED_APPS): st
   } catch {
     return [];
   }
-  const found: { p: string; t: number }[] = [];
+  const found: { p: string; s: string; t: number }[] = [];
   for (const e of es) {
     if (!e.isDirectory() || e.isSymbolicLink() || !/^app\.(?:old-.+|broken.*)$/i.test(e.name)) continue;
     const p = path.join(daemon, e.name);
     try {
-      found.push({ p, t: fs.lstatSync(p).mtimeMs });
+      found.push({ p, s: /^app\.old-(\d{14})$/i.exec(e.name)?.[1] ?? '', t: fs.lstatSync(p).mtimeMs });
     } catch {
       /* gone meanwhile */
     }
   }
-  return found.sort((a, b) => b.t - a.t || (a.p < b.p ? 1 : -1)).slice(keep).map((x) => x.p);
+  const newest = (a: (typeof found)[0], b: (typeof found)[0]) => (a.s !== b.s ? (a.s < b.s ? 1 : -1) : b.t - a.t || (a.p < b.p ? 1 : -1));
+  return found.sort(newest).slice(keep).reverse().map((x) => x.p);
 }
 
-/** w8045: remove the retired app copies past the newest KEEP_RETIRED_APPS; one that cannot go (a file open) is left and named. */
-export function pruneRetiredApps(daemon: string, out: (s: string) => void = say): void {
+/**
+ * w8045: how long one update prunes (review w8048): it runs inside the portal's ssh install run (machineRollout.ts installMs,
+ * 15 minutes) before the daemon is seen online, and a first prune of LothDesktop's 160 copies may take longer than that
+ * on its disk. Oldest first; what is left goes at the next update.
+ */
+export const PRUNE_BUDGET_MS = 90_000;
+
+/** w8045: remove the retired app copies past the newest KEEP_RETIRED_APPS, oldest first, for at most `budgetMs`; one that cannot go (a file open) is left and named. */
+export function pruneRetiredApps(daemon: string, out: (s: string) => void = say, budgetMs = PRUNE_BUDGET_MS, now: () => number = Date.now): void {
   const drop = retiredAppsToPrune(daemon);
   if (!drop.length) return;
+  const end = now() + budgetMs;
   const left: string[] = [];
-  for (const p of drop) {
+  let removed = 0;
+  let i = 0;
+  for (; i < drop.length && now() < end; i++) {
     try {
-      fs.rmSync(p, { recursive: true, force: true, maxRetries: 2 });
+      fs.rmSync(drop[i], { recursive: true, force: true, maxRetries: 2 });
+      removed++;
     } catch {
-      left.push(path.basename(p));
+      left.push(path.basename(drop[i]));
     }
   }
-  out(`Removed ${drop.length - left.length} retired daemon app copies (app.old-*, app.broken*), keeping the newest ${KEEP_RETIRED_APPS} (w8045)${left.length ? `; ${left.length} could not go yet (a file still open): ${left.slice(0, 5).join(', ')}${left.length > 5 ? ', ...' : ''}` : ''}.`);
+  const later = drop.length - i;
+  out(
+    `Removed ${removed} retired daemon app copies (app.old-*, app.broken*), keeping the newest ${KEEP_RETIRED_APPS} (w8045)` +
+      (left.length ? `; ${left.length} could not go yet (a file still open): ${left.slice(0, 5).join(', ')}${left.length > 5 ? ', ...' : ''}` : '') +
+      (later ? `; ${later} left for the next update (this one prunes for ${Math.round(budgetMs / 1000)} s)` : '') +
+      '.',
+  );
 }
 
 /**
@@ -2542,8 +2573,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
 
   // The portal's ssh, its second half (w568): this machine's host keys pinned there, and its ssh tried.
   if (o.ssh !== false) await registerPortalSsh(o);
-  // w8045: after the ssh key step (the portal's route into an admin account has 15 minutes): a first prune of a long pile
-  // of copies takes a while, and one left this time goes at the next update.
+  // w8045: after the ssh key step; at most PRUNE_BUDGET_MS of the portal's 15-minute ssh run (review w8048), oldest
+  // first: what a long pile leaves goes at the next update.
   pruneRetiredApps(l.daemon);
   // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
   // declined prompt still exits 0); an update says it at its end, after the restart.
