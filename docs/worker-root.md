@@ -1368,7 +1368,9 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   the shared lock on (r425's sweep, `uvSharedOnArgv`): on macOS and Linux workers started before the switch keep the
   fence or lock they started with, which writes all of `<root>/cache`, so the copy and the prune run as such a worker
   would, never as the daemon (macOS: the fence without the shared lock's rules; Linux: ff-landlock.py with `/dev` and
-  `<root>/cache` writable). On Windows they run as the daemon once the fence setup has labelled it Medium, and are
+  `<root>/cache` writable). On Windows they run as the daemon only with the worker fence on (a failed
+  setup still ends its wait) and `cache/uv` itself a folder, not a link, that icacls reads back as Medium; a folder not
+  there yet is refused too (`uvSharedWindowsRefusal`, review w8183). They are also
   refused when a link or junction is inside it (`uvLinkInside`; the agents' cache on LothDesktop held none, 18,437
   entries walked in 14 s, measured). Other accounts with Modify on the root (Authenticated Users on LothDesktop) could
   still race a daemon run there, as they could replace the pinned uv under `<root>/tools` it runs. The copy reads each folder's names from its Dirents (lstat misses a Windows junction) and stops at a

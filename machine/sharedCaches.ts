@@ -9,6 +9,7 @@ import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from '../server/rustPin.ts';
 import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
+import { isLabelledMedium } from './lowIntegrity.ts';
 import { FF_LANDLOCK } from './writeLock.ts';
 
 /**
@@ -770,6 +771,32 @@ export async function uvLinkInside(dir: string): Promise<string | undefined> {
     if (l) return l;
   }
   return undefined;
+}
+
+/**
+ * Review w8183 must-fix 3, Windows: why the daemon may not write or prune `cache/uv` with the shared lock on, else
+ * undefined. With Low workers (lowWanted) it runs only once the worker fence is on (the Low setup ran: a failed one still
+ * resolves fenceReady) and `dir` itself is a folder, no link, that reads an explicit Medium label (icacls), so no Low
+ * worker can write in it any more; then nothing inside may be a link (uvLinkInside). A folder not there yet is refused
+ * too: Low workers can make one in `cache` with any content. Any doubt refuses; the warm then says why.
+ */
+export async function uvSharedWindowsRefusal(dir: string, o: { lowWanted: boolean; fenceState: string; icacls: (dir: string) => Promise<{ code: number | null; stdout: string }> }): Promise<string | undefined> {
+  if (o.lowWanted) {
+    if (o.fenceState !== 'on') return `the worker fence is ${o.fenceState}, not on, so Low workers may still write ${dir}: not run as the daemon (w8101)`;
+    const base = path.basename(dir).toLowerCase();
+    let self: fs.Dirent | undefined;
+    try {
+      self = fs.readdirSync(path.dirname(dir), { withFileTypes: true }).find((e) => e.name.toLowerCase() === base);
+    } catch (e) {
+      return `${path.dirname(dir)} could not be read (${(e as Error).message}): not run as the daemon (w8101)`;
+    }
+    if (!self) return `${dir} is not there yet, and a Low worker could make it: not run as the daemon (w8101)`;
+    if (self.isSymbolicLink() || !self.isDirectory()) return `${dir} is a link, junction or file, not a folder: not run as the daemon (w8101)`;
+    const r = await o.icacls(dir).catch((e: Error) => ({ code: -1, stdout: e.message }));
+    if (r.code !== 0 || !isLabelledMedium(r.stdout)) return `${dir} does not read Medium (${r.code !== 0 ? `icacls exit ${r.code}` : 'no Medium label'}), so Low workers may still write it: not run as the daemon (w8101)`;
+  }
+  const link = await uvLinkInside(dir).catch((e: Error) => `(could not be read: ${e.message})`);
+  return link ? `${link} inside ${dir} is a link or junction: not run as the daemon (w8101)` : undefined;
 }
 
 /**
