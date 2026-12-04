@@ -230,7 +230,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // `portal_ssh_audit` (daemon to portal, hourly: one summary line), both new and warn only; an older daemon has no case
 // for portal_ssh and drops it, and an older portal has none for portal_ssh_audit and drops it.
 // w7957 (no bump): `mode` ("warn" | "enforce") on `portal_ssh` and an optional `mode` on `portal_ssh_audit`; additive.
-const DECIDED = { protocol: 9, fingerprint: 'c6a3c61f79711d8c' };
+// w8067 (no bump): `junctionRmFence` ('warn' | 'on') on the launch spec's guard, optional; an older daemon ignores it (its
+// workers only warn, as in w6266), and an older portal never sends it (absent: warn).
+const DECIDED = { protocol: 9, fingerprint: '16062f83fb1259a7' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

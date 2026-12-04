@@ -168,6 +168,8 @@ export interface LaunchSpec {
     tmpWriteFence?: 'warn' | 'on';
     /** w5920: "on" refuses a slotless worker's cargo build of ffu outside ffu-sandboxes (server/ffuSlotBuildGuard.ts); "warn" or absent (an older portal) only notes it. */
     ffuSlotFence?: 'warn' | 'on';
+    /** w8067: "on" refuses a Windows worker's `rm -r` of a folder holding a junction (server/junctionRmWarn.ts); "warn" or absent (an older portal) only warns. */
+    junctionRmFence?: 'warn' | 'on';
     /**
      * w936: the machine's main clone, when a request this worker serves was granted work there (mainCloneAccess): the guard
      * then judges commands naming it one by one (server/mainCloneGuard.ts). An older daemon ignores it and refuses them all.
@@ -743,6 +745,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       workerRoot: g.workerRoot,
       tmpWriteEnforce: g.tmpWriteFence === 'on',
       ffuSlotEnforce: g.ffuSlotFence === 'on',
+      junctionRmEnforce: g.junctionRmFence === 'on',
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),

@@ -9,9 +9,9 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMerge, ownPrMergeRefusal, ownsPr, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
-import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
+import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
 import {
   subjectKeys,
@@ -4726,7 +4726,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined> }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -5006,7 +5006,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         // w8060: a pull request linked to the request itself merges by its own worker's hand, never by waiting for it.
         const own = b.kind === 'pr' && b.ref ? prRefOf(b.ref) : undefined;
         // A CI wait on it already kept (a merge-on-green gate, keepMergeOnGreen) is the wait that resumes or merges: let it be.
-        if (own && ownsPr(w, own, undefined) && !kept.some((k) => k.kind === 'ci' && k.ref && prRefOf(k.ref)?.toLowerCase() === own.toLowerCase()))
+        // w8065: by the pull request as GitHub reads it (decide_work's prHeads), so a parent may wait on a child's PR
+        // ("Request: <child>", "Part of: <parent>"); unread, by the ledger's links.
+        if (own && ownPrMergeBy(w, own, input.prHeads?.get(own), undefined) && !kept.some((k) => k.kind === 'ci' && k.ref && prRefOf(k.ref)?.toLowerCase() === own.toLowerCase()))
           throw new Error(`${own} is ${w.id}'s own pull request, so a wait for it to merge never clears (w8060): resume ${w.id}'s worker to merge it on green CI (it waits on ci:${own} itself), or ask the person who must approve or merge it. Nothing was recorded.`);
       }
       // w4925: a pair run that has not started waits for no named computer or hour while computers it may run on have room
@@ -6945,11 +6947,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (problem) throw new Error(problem);
     }
     // w8060: never a wait on the worker's own pull request merging: nothing merges it but that worker. Its own by the
-    // ledger's link, its Request line or branch (ownPrMerge), or its head being the worker's sandbox branch (mergeOwnerOf).
+    // ledger's link, its Request line or a branch named for the request (ownPrMerge). w8065: not when another leg of the
+    // request has it open (prLeg: leg B waits on leg A's PR), and never by the sandbox's branch alone (a reviewer's sandbox
+    // on the PR's branch, its PR with no Request line, is no owner).
     for (const b of asked) {
       if (b.kind !== 'pr' || !b.ref) continue;
       const h = a.prHeads?.get(b.ref);
-      if (ownPrMerge(w, b.ref, h) || (h?.headRef && !h.requests?.length && !mergeOwnerProblem(b.ref, h, this.mergeOwnerOf(w, sessionId)))) throw new Error(ownPrMergeRefusal(b.ref, w.id));
+      if (ownPrMergeBy(w, b.ref, h, this.prLeg(w, sessionId, b.ref, h))) throw new Error(ownPrMergeRefusal(b.ref, w.id));
     }
     const gates = asked.map((b) => this.makeGate(b, now.toISOString(), `worker ${sessionId}`)).filter((g, i, all) => all.findIndex((x) => sameGate(x, g)) === i);
     const before = gatesOf(w);
@@ -7406,6 +7410,27 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.keptMergeReport = undefined;
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: worker ${sessionId} ${kept ? `re-armed with the report kept from the refused merge at ${kept.head.slice(0, 12)} (w3906)` : 'left its after-merge report'} (${clip(firstLine(text), 160)}); FF Factory merges ${gates[0].ref} on green at ${head!.trim().slice(0, 12)}`);
     return { merge: true, ...(kept ? { rearmed: true as const } : {}) };
+  }
+
+  /**
+   * w8065: whose leg of `w` pull request `ref` is, for a wait by its worker `waiter` (shared/blockers.ts PrLeg): `mine` when its
+   * head is the waiter's sandbox branch; `other` when another worker on `w` with its part not done has it (its head is that
+   * worker's sandbox branch, or that worker waits on its CI), or is mid-turn on `w` (a live leg; the head is not the waiter's).
+   */
+  prLeg(w: WorkItem, waiter: string, ref: string, h: Pick<PrHealth, 'headRef'> | undefined): PrLeg {
+    const key = prRefOf(ref)?.toLowerCase() ?? ref.toLowerCase();
+    const game = repoSlug(this.d.cfg.repo.url)?.toLowerCase();
+    const onBranch = (sid: string) => !!h?.headRef && game === key.split('#')[0] && this.mergeOwnerOf(w, sid).sandboxBranches.includes(h.headRef);
+    if (onBranch(waiter)) return 'mine';
+    const done = doneOf(w);
+    const gates = gatesOf(w);
+    for (const x of w.sessionIds) {
+      if (x === waiter || !onRequest(w, x) || done[x]) continue;
+      const i = this.store.sessions.get(x);
+      if (i?.kind !== 'worker') continue;
+      if (onBranch(x) || isMidTurn(i) || gates.some((g) => g.kind === 'ci' && gateSetter(g) === x && !!g.ref && prRefOf(g.ref)?.toLowerCase() === key)) return 'other';
+    }
+    return undefined;
   }
 
   /** w5549: what FF Factory's own records say is the worker's: its sandbox's branch, the request's own branch, the game repo. */

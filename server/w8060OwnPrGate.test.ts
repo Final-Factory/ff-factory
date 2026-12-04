@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BlockerWatch, type PrState } from './blockerWatch.ts';
-import { agentsRoom, putRequests, setupOnMachine, startedFor } from './orchestratorsTestKit.ts';
+import { agentsRoom, legWorker, putRequests, setupOnMachine, startedFor } from './orchestratorsTestKit.ts';
 import { ownPrMerge } from '../shared/blockers.ts';
 import type { PrHealth } from '../shared/blockers.ts';
 import type { WorkBlocker } from '../shared/types.ts';
@@ -121,4 +121,70 @@ test("w8060: decide_work block refuses a gate on a pull request linked to the re
   const other = await block('w9');
   assert.equal(other.isError, false, other.text);
   assert.equal(store.work.get('w9')!.status, 'blocked');
+});
+
+// ---------------------------------------------------------------- w8065: w8062's review of #1921
+
+/** Leg A of w1, another worker on it with its part not done, mid-turn (`running`) or idle. */
+function legA(store: Awaited<ReturnType<typeof blockedWorker>>['store'], status: 'running' | 'idle') {
+  legWorker(store, 'legA');
+  store.sessions.get('legA')!.status = status;
+  const w = store.work.get('w1')!;
+  store.putWork({ ...w, sessionIds: [...w.sessionIds, 'legA'], links: { ...w.links, legA: { at: new Date().toISOString(), how: 'sent' } } });
+}
+
+test("w8065: leg B of a fan-out may wait on leg A's pull request merging, and that wait holds while leg A is on it", async (t) => {
+  const { store, o, a } = await blockedWorker(t);
+  legA(store, 'running');
+  const said = await refusal(a.h.blocked_on!({ request: 'w1', prs: [PR], what: "leg A's PR #1519 merging" }));
+  assert.doesNotMatch(said, /THROWN|own pull request/, said);
+  assert.equal(store.work.get('w1')!.status, 'blocked');
+  // The blocker watch leaves it: leg A merges it, never "merge it yourself" to leg B.
+  const now = Date.now();
+  const pr = async (ref: string): Promise<PrState> => ({ state: 'open', text: `PR ${ref} is open` });
+  const watch = new BlockerWatch({ store, orchestrators: o, prHealth: health, pr, now: () => now });
+  const did = await watch.tick();
+  assert.equal(store.work.get('w1')!.status, 'blocked', did.get('w1') ?? '');
+  assert.doesNotMatch(did.get('w1') ?? '', /own pull request/);
+  // Leg A stopped with its part done: a wait on the request's own PR, nobody else's leg, clears as w8060 made it.
+  store.putWork({ ...store.work.get('w1')!, done: { legA: { at: new Date().toISOString(), text: 'LEG DONE: w1 leg A' } } as never });
+  const later = await watch.tick();
+  assert.match(later.get('w1') ?? '', /w1's own pull request, which nothing merges but its worker/);
+});
+
+test("w8065: leg B may wait on the PR whose CI an idle leg A waits on; with no other leg it is refused", async (t) => {
+  const { store, a } = await blockedWorker(t);
+  legA(store, 'idle');
+  const alone = await refusal(a.h.blocked_on!({ request: 'w1', prs: [PR], what: 'PR #1519 merging' }));
+  assert.match(alone, /is w1's own pull request/, 'an idle leg with no wait on it does not have it');
+  const at = new Date().toISOString();
+  store.putWork({ ...store.work.get('w1')!, status: 'blocked', blocked: { kind: 'ci', ref: PR, what: `CI on ${PR}`, by: 'worker legA', at } });
+  const said = await refusal(a.h.blocked_on!({ request: 'w1', prs: [PR], what: "leg A's PR #1519 merging" }));
+  assert.doesNotMatch(said, /THROWN|own pull request/, said);
+});
+
+test("w8065: decide_work block reads the PR: a parent may be blocked on its child's PR (Request: child, Part of: parent)", async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, call, dispatcher } = env;
+  putRequests(store, [{ id: 'w1', prs: [{ repo: 'Final-Factory/ffu', number: 1519, state: 'open', partOf: true }] }, { id: 'w5' }]);
+  const block = () => call(dispatcher().info, 'decide_work', { id: 'w1', action: 'block', note: "waits on its step's merge", blocker: { kind: 'pr', ref: PR, what: 'ffu#1519 merging' } });
+  // Unread (no GitHub), the ledger's Part of link counts as the parent's own, as before.
+  const unread = await block();
+  assert.equal(unread.isError, true, unread.text);
+  env.agents.prHealth = async () => ({ state: 'open', head: 'abc1234def5678', headRef: 'w5-step', headRepo: 'Final-Factory/ffu', requests: ['w5'], partOf: ['w1'] });
+  const read = await block();
+  assert.equal(read.isError, false, read.text);
+  assert.equal(store.work.get('w1')!.status, 'blocked');
+});
+
+test("w8065: a reviewer whose sandbox sits on the PR's branch may wait on it merging when it has no Request line", async (t) => {
+  const { store, o, agents, a } = await blockedWorker(t);
+  const GAME = 'Final-Factory/FinalFactory';
+  (o as unknown as { d: { cfg: { repo: { url: string } } } }).d.cfg.repo.url = `https://github.com/${GAME}.git`;
+  const sb = store.machines.get('pc')!.sandboxes!.find((x) => x.id === a.info.machineSandbox)!;
+  sb.branch = 'feature-x';
+  if (sb.git) sb.git.branch = 'feature-x';
+  agents.prHealth = async () => ({ state: 'open', head: 'abc1234def5678', headRef: 'feature-x', headRepo: GAME });
+  const said = await refusal(a.h.blocked_on!({ request: 'w1', prs: [`${GAME}#77`], what: 'the PR under review merging' }));
+  assert.doesNotMatch(said, /THROWN|own pull request/, said);
 });
