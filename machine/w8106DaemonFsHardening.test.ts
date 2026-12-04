@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realBreakerDeps } from './compileCacheBreaker.ts';
@@ -14,6 +13,7 @@ import { SCCACHE_LIMITS, pinnedSccacheReady, sccacheLayout } from '../server/age
 import { inventory, sha256File, tree } from '../server/agentUvGh.ts';
 import { openRegular, pinnedOps, ownFolderUnder, readRegularFile, writeFresh } from '../server/fsLink.ts';
 import { PINNED_SCCACHE } from '../server/sccachePin.ts';
+import { reservePort } from '../server/testPorts.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 /**
@@ -32,13 +32,6 @@ function mkfifo(p: string): void {
   assert.equal(r.status, 0, `mkfifo ${p}: ${String(r.stderr)}`);
 }
 
-async function freePort(): Promise<number> {
-  const s = net.createServer();
-  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
-  const p = (s.address() as net.AddressInfo).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return p;
-}
 
 const quick = <T>(f: () => T, ms = 1000): T => {
   const t0 = Date.now();
@@ -147,7 +140,7 @@ function breaker(t: { after: (f: () => void) => void }) {
 
 test('breaker dropRemote (review 13): sccache-tmp or the slot folder as a link out of the root is left alone (said once); a link planted at the conf, its temp or the marker is replaced, its target untouched', { ...posix }, async (t) => {
   const b = breaker(t);
-  const port = await freePort();
+  const port = await reservePort();
   const slotDir = path.join(b.root, 'ffu-slots', 'slot1');
   // sccache-tmp a link to a folder outside the root
   fs.symlinkSync(b.outside, path.join(slotDir, 'sccache-tmp'));
@@ -445,7 +438,7 @@ test('pinnedOps (w8106 review): a worker swapping the temp folder itself for a l
 
 test('breaker and runner file on every OS (w8106, review 13): a sccache-tmp or a _work that is a link (a junction on Windows) out of the root is left alone, its target untouched', async (t) => {
   const b = breaker(t);
-  const port = await freePort();
+  const port = await reservePort();
   const slotDir = path.join(b.root, 'ffu-slots', 'slot1');
   fs.symlinkSync(b.outside, path.join(slotDir, 'sccache-tmp'), linkType);
   assert.equal(await b.d.dropRemote({ id: 'slot1', port, checkout: path.join(slotDir, 'ffu'), tmp: path.join(slotDir, 'sccache-tmp') }), false);
@@ -556,7 +549,8 @@ test('openRegular (w8106 review 3): a FIFO or a link out swapped in between the 
   fs.unlinkSync(name);
   fs.writeFileSync(name, 'plain');
   const other = openRegular(name, undefined, () => {
-    fs.unlinkSync(name);
+    // the old one kept under another name: Linux gives a freed inode to the next file at once (same ino, nothing to tell)
+    fs.renameSync(name, `${name}.kept`);
     fs.writeFileSync(name, 'other');
   });
   assert.ok('refused' in other, JSON.stringify(other));
