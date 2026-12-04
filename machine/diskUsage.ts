@@ -1,0 +1,475 @@
+// The daemon's du-style disk breakdown (w8091, docs/disk-usage.md): which folders it walks, how it runs the walker at the
+// lowest priority with a time budget, when it runs, and the last result it keeps (<appDir>/disk-usage.json) for the
+// portal's disk_usage tool and for workers on the machine. Read only: nothing here deletes, moves or changes a file
+// outside its own result file.
+//
+// A scan is incremental, so a busy disk still gets a useful answer: a shape pass lists each root's folders to its depth
+// without entering the deepest ones (the units: cache/slots/<name>, sandboxes/<id>/<part>), then each unit is walked whole,
+// the ones never walked first and then the oldest, until the time budget runs out. A unit not reached this time keeps its
+// numbers from the scan that last walked it, with their age (measured on LothDesktop, 2026-12-04: one depth-first walk of
+// V:\ffw cut by its budget under load walked 26k entries, all in one folder, and every other folder read 0).
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { isDiskUsageReport, type DiskUsageAnswer, type DiskUsageReport, type VolumeUsage, type WalkNode, type WalkResult } from '../shared/diskUsage.ts';
+import type { VolumeStat } from '../server/cleanup.ts';
+import { csHelperAsync } from './csHelper.ts';
+
+/** Folder names never entered nor named past (secret folders, lothsahn: "leave secret folders out of the output"). */
+export const DISK_USAGE_SKIP = ['secrets', 'gh-app', 'hosts', 'vault', '.ssh', '.gnupg'];
+
+/** The file the last result is kept in: written in place, so the fences' give-back holds (server/daemonReads.ts). */
+export const diskUsageFile = (appDir: string) => path.join(appDir, 'disk-usage.json');
+
+/** One root to walk and how deep its folders are listed. */
+export interface DiskRoot {
+  path: string;
+  depth: number;
+}
+
+/**
+ * The roots: the install folder three levels deep (so cache/slots/<name> and sandboxes/<id>/<part> each have a line), and
+ * the sandbox root and the daemon's own folder two deep when they lie outside it. A root inside another is walked once, as
+ * part of the outer one; a root on Windows' system drive is never walked (lothsahn: nothing on C:).
+ */
+export function diskRoots(o: { root?: string; sandboxRoot?: string; appDir?: string; systemDrive?: string; platform?: NodeJS.Platform }, real: (p: string) => string = realOrSelf): DiskRoot[] {
+  const win = (o.platform ?? process.platform) === 'win32';
+  const sys = (o.systemDrive ?? process.env.SystemDrive ?? 'C:').toLowerCase();
+  const key = (p: string) => (win ? p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase() : p.replace(/\/+$/, ''));
+  const sep = win ? '\\' : '/';
+  const out: DiskRoot[] = [];
+  const add = (p: string | undefined, depth: number) => {
+    if (!p) return;
+    const r = real(p);
+    if (win && key(r).startsWith(sys)) return;
+    if (out.some((x) => key(r) === key(x.path) || key(r).startsWith(key(x.path) + sep))) return;
+    out.push({ path: r, depth });
+  };
+  add(o.root, 3);
+  add(o.sandboxRoot, 2);
+  add(o.appDir, 2);
+  return out;
+}
+
+function realOrSelf(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
+
+/** One walker run: a root's shape pass (shallow), or the unit pass over `units` (each walked whole, in order). */
+export interface WalkSpec {
+  root?: string;
+  units?: string[];
+  depth: number;
+  shallow?: boolean;
+  budgetMs: number;
+  workMs: number;
+  restMs: number;
+  skip: string[];
+}
+
+/** The walker's arguments, the same for the C# helper and the node script; the units go on its stdin. */
+export const walkArgs = (s: WalkSpec): string[] => [
+  '--max-depth',
+  String(s.depth),
+  '--budget-ms',
+  String(Math.max(1000, Math.round(s.budgetMs))),
+  '--work-ms',
+  String(s.workMs),
+  '--rest-ms',
+  String(s.restMs),
+  ...s.skip.flatMap((n) => ['--skip', n]),
+  ...(s.shallow ? ['--shallow'] : []),
+  ...(s.units ? ['--stdin'] : [s.root ?? '']),
+];
+
+/** How the walker is started on this OS: the command, its arguments and what the report says about it. */
+export interface WalkCommand {
+  cmd: string;
+  args: string[];
+  how: string;
+  /** After the spawn: lower the child further (nice, ionice). */
+  lower?: (pid: number) => void;
+}
+
+/**
+ * Windows: the C# helper (FindFirstFileEx, large fetch; background mode, idle CPU, set by itself), else the node script at
+ * the idle class. Linux: the node script at nice 19 and ionice's idle class. macOS: under taskpolicy -b (background: CPU and
+ * I/O throttled, the darwin background band), and nice 19.
+ */
+export function walkCommand(o: { platform: NodeJS.Platform; helper?: string; node: string; script: string; ionice?: string; taskpolicy?: string; setPriority?: (pid: number, p: number) => void; run?: (cmd: string, args: string[]) => void }, spec: WalkSpec): WalkCommand {
+  const setPriority = o.setPriority ?? ((pid, p) => os.setPriority(pid, p));
+  const nice = (pid: number) => {
+    try {
+      setPriority(pid, os.constants.priority.PRIORITY_LOW);
+    } catch {
+      // gone already, or not allowed: the walker's own duty cycle still holds it down
+    }
+  };
+  const args = walkArgs(spec);
+  if (o.platform === 'win32' && o.helper) return { cmd: o.helper, args, how: 'Windows helper (FindFirstFileEx, background mode, idle CPU, duty cycle)', lower: nice };
+  if (o.platform === 'darwin' && o.taskpolicy) return { cmd: o.taskpolicy, args: ['-b', o.node, o.script, ...args], how: 'node walker under taskpolicy -b (background CPU and I/O), nice 19, duty cycle', lower: nice };
+  const ionice = o.platform === 'linux' && o.ionice;
+  return {
+    cmd: o.node,
+    args: [o.script, ...args],
+    how: `node walker, ${o.platform === 'win32' ? 'idle class (the C# helper could not be built)' : 'nice 19'}${ionice ? ', ionice idle' : ''}, duty cycle`,
+    lower: (pid) => {
+      nice(pid);
+      if (ionice) o.run?.(ionice, ['-c', '3', '-p', String(pid)]);
+    },
+  };
+}
+
+/** The walkers running now, ended by stopWalks when the daemon shuts down (a walk never outlives its daemon). */
+const liveWalks = new Set<{ kill(signal?: NodeJS.Signals | number): boolean }>();
+
+/** Set by stopWalks: no walker starts after it (a scan still running cannot spawn its next one, review w8131). */
+let walksStopped = false;
+
+/** Ends every walk still running and lets no new one start (the daemon's shutdown). */
+export function stopWalks(): number {
+  walksStopped = true;
+  const n = liveWalks.size;
+  for (const c of liveWalks) c.kill('SIGKILL');
+  liveWalks.clear();
+  return n;
+}
+
+/** What one walker run gave: its results (one per line it finished), and why it gave none or fewer. */
+export interface WalkRun {
+  results: WalkResult[];
+  error?: string;
+}
+
+/** Run one walker: each JSON line it finished. Killed when it outlives its budget by two minutes. */
+export function runWalk(c: WalkCommand, spec: WalkSpec, spawnFn: typeof spawn = spawn): Promise<WalkRun> {
+  return new Promise((resolve) => {
+    if (walksStopped) {
+      resolve({ results: [], error: 'not started: the daemon is shutting down' });
+      return;
+    }
+    let out = '';
+    let err = '';
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawnFn(c.cmd, c.args, { stdio: [spec.units ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (e) {
+      resolve({ results: [], error: `could not start the walker: ${(e as Error).message}` });
+      return;
+    }
+    liveWalks.add(child);
+    if (child.pid) c.lower?.(child.pid);
+    if (spec.units) {
+      child.stdin?.on('error', () => undefined);
+      child.stdin?.end(`${spec.units.join('\n')}\n`, 'utf8');
+    }
+    const kill = setTimeout(() => child.kill('SIGKILL'), spec.budgetMs + 120_000);
+    child.stdout?.setEncoding('utf8').on('data', (d: string) => {
+      if (out.length < 64 * 1024 * 1024) out += d;
+    });
+    child.stderr?.setEncoding('utf8').on('data', (d: string) => {
+      if (err.length < 4000) err += d;
+    });
+    let done = false;
+    const finish = (why?: string) => {
+      if (done) return;
+      done = true;
+      clearTimeout(kill);
+      liveWalks.delete(child);
+      const results: WalkResult[] = [];
+      // Every whole line: a walker cut off mid-line loses only that line.
+      for (const line of out.split('\n')) {
+        try {
+          const r = JSON.parse(line) as WalkResult;
+          if (Array.isArray(r?.nodes)) results.push(r);
+        } catch {
+          // a partial or empty line
+        }
+      }
+      resolve({ results, ...(why || !results.length ? { error: why ?? `the walker gave no result${err.trim() ? `: ${err.trim().slice(0, 300)}` : ''}` } : {}) });
+    };
+    child.on('error', (e) => finish(`the walker failed: ${e.message}`));
+    child.on('close', (code, signal) => finish(signal || code ? `the walker ended ${signal ? `on ${signal}` : `with ${code}`}${err.trim() ? `: ${err.trim().slice(0, 300)}` : ''}` : undefined));
+  });
+}
+
+/** The real walker for one spec on this OS (realWalk), with the line the report shows for how it ran. */
+export type Walker = (spec: WalkSpec) => Promise<WalkRun & { how?: string }>;
+
+export interface DiskUsageDeps {
+  machine?: string;
+  appDir: string;
+  roots(): DiskRoot[];
+  walk: Walker;
+  /** Ends the walkers running and refuses new ones (default stopWalks; a test gives its own). */
+  stopWalks?: () => number;
+  statfs(p: string): Promise<VolumeStat | undefined>;
+  /** Free space is short now (below the clean-up's soft threshold, or the pool's warn line). */
+  low(): boolean;
+  log(line: string): void;
+  now?: () => number;
+  /** The whole scan's budget across its roots (default 60 min). */
+  budgetMs?: number;
+  /** The scheduled scan's interval (default 24 h) and, while space is short, the shorter one (default 3 h). */
+  everyMs?: number;
+  lowEveryMs?: number;
+}
+
+/** A refresh within this long of the last scan's end answers the last one instead (the scan is not free). */
+export const REFRESH_FLOOR_MS = 10 * 60_000;
+
+/** The shape passes' share of the budget at most: the unit walks need the rest. */
+const SHAPE_SHARE = 0.5;
+
+const joinUnit = (root: string, rel: string) => path.join(root, ...rel.split('/'));
+
+export class DiskUsage {
+  private last?: DiskUsageReport;
+  private current?: { since: string; why: string; done: Promise<DiskUsageReport> };
+  /** Set by stop (the daemon's shutdown): the scan running ends at its next step, keeps nothing, and none starts again. */
+  private stopped = false;
+  private readonly now: () => number;
+  private readonly d: DiskUsageDeps;
+
+  constructor(d: DiskUsageDeps) {
+    this.d = d;
+    this.now = d.now ?? Date.now;
+    try {
+      const x = JSON.parse(fs.readFileSync(diskUsageFile(d.appDir), 'utf8'));
+      if (isDiskUsageReport(x)) this.last = x;
+    } catch {
+      // none yet
+    }
+  }
+
+  get lastReport(): DiskUsageReport | undefined {
+    return this.last;
+  }
+
+  /** The scheduled turn (called every few minutes): a scan when none is kept, the last is a day old, or space is short and it is 3 h old. */
+  tick(): Promise<DiskUsageReport> | undefined {
+    if (this.current || this.stopped) return undefined;
+    const age = this.last ? this.now() - Date.parse(this.last.finishedAt) : Infinity;
+    const low = this.d.low();
+    if (age >= (this.d.everyMs ?? 24 * 3600_000)) return this.run(this.last ? 'schedule' : 'start');
+    if (low && age >= (this.d.lowEveryMs ?? 3 * 3600_000)) return this.run('low-space');
+    return undefined;
+  }
+
+  /** The tool's read: the last report, and with refresh a new scan unless one runs or ended within REFRESH_FLOOR_MS. */
+  ask(refresh: boolean): DiskUsageAnswer {
+    let note: string | undefined;
+    if (refresh && !this.current && !this.stopped) {
+      const age = this.last ? this.now() - Date.parse(this.last.finishedAt) : Infinity;
+      if (age < REFRESH_FLOOR_MS) note = `not rescanned: the last scan ended ${Math.round(age / 60_000)} min ago (a new one is taken at most every ${REFRESH_FLOOR_MS / 60_000} min)`;
+      else this.run('asked').catch((e) => this.d.log(`disk usage: the scan failed: ${(e as Error).message}`));
+    }
+    return { ...(this.last ? { report: this.last } : {}), ...(this.current ? { running: { since: this.current.since, why: this.current.why } } : {}), ...(note ? { note } : {}) };
+  }
+
+  /** The scan running now, if any. */
+  get running(): Promise<DiskUsageReport> | undefined {
+    return this.current?.done;
+  }
+
+  /**
+   * The daemon's shutdown: ends the walker running now and every one after it (stopWalks), ends the scan at its next step
+   * without writing its result (the kept file stays the last whole report), and starts no scan again. Review w8131: before
+   * this, the scan spawned the next root's walker after the kill, which outlived the daemon, and a kill during the shape
+   * pass overwrote the kept file with an empty report.
+   */
+  stop(): number {
+    this.stopped = true;
+    return (this.d.stopWalks ?? stopWalks)();
+  }
+
+  run(why: string): Promise<DiskUsageReport> {
+    if (this.current) return this.current.done;
+    if (this.stopped) return Promise.reject(new Error('disk usage: stopped (the daemon is shutting down)'));
+    const since = new Date(this.now()).toISOString();
+    const done = this.scan(since, why).finally(() => {
+      this.current = undefined;
+    });
+    this.current = { since, why, done };
+    return done;
+  }
+
+  /** Ends a scan once stop was called: it throws, so nothing after it spawns or writes. */
+  private halt(): void {
+    if (this.stopped) throw new Error('disk usage: scan ended: the daemon is shutting down; the last kept report stays');
+  }
+
+  private async scan(startedAt: string, why: string): Promise<DiskUsageReport> {
+    const t0 = this.now();
+    const budget = this.d.budgetMs ?? 60 * 60_000;
+    const left = () => budget - (this.now() - t0);
+    const roots = this.d.roots();
+    const base = { workMs: 100, restMs: 100, skip: DISK_USAGE_SKIP };
+    let how = '';
+    // 1. The shape of each root, its deepest folders (the units) listed and not entered.
+    const shapes: WalkResult[] = [];
+    for (const r of roots) {
+      const room = Math.min(left(), budget * SHAPE_SHARE);
+      if (room < 5_000) {
+        shapes.push({ root: r.path, sizeKind: 'apparent', maxDepth: r.depth, complete: false, entries: 0, ms: 0, nodes: [], error: 'not scanned: the time budget ran out before it' });
+        continue;
+      }
+      this.halt();
+      const w = await this.d.walk({ ...base, root: r.path, depth: r.depth, shallow: true, budgetMs: room });
+      this.halt();
+      how ||= w.how ?? '';
+      shapes.push(w.results[0] ?? { root: r.path, sizeKind: 'apparent', maxDepth: r.depth, complete: false, entries: 0, ms: 0, nodes: [], error: w.error ?? 'no result' });
+    }
+    // 2. The units, never walked first, then the oldest walk first; each keeps its last numbers when not reached.
+    const before = new Map<string, WalkNode>();
+    for (const w of this.last?.roots ?? []) for (const n of w.nodes) if (n.u) before.set(`${w.root}\0${n.p}`, n);
+    const units: { shape: WalkResult; node: WalkNode; abs: string; prior?: WalkNode }[] = [];
+    for (const s of shapes) for (const n of s.nodes) if (n.u) units.push({ shape: s, node: n, abs: joinUnit(s.root, n.p), prior: before.get(`${s.root}\0${n.p}`) });
+    // Equally stale units take turns across the root's top folders (cache, sandboxes, tmp, ...), so a scan cut short still
+    // covers every area a little, not one folder's thousands of units in a row (measured on LothDesktop: in listing order a
+    // 5-minute scan under load walked 35 units, all in tools/).
+    const turn = new Map<string, number>();
+    const rank = new Map<(typeof units)[number], number>();
+    for (const u of units) {
+      const top = `${u.shape.root}\0${u.node.p.split('/')[0]}`;
+      const k = turn.get(top) ?? 0;
+      turn.set(top, k + 1);
+      rank.set(u, k);
+    }
+    // The stalest first by the last time a unit was tried, not the age of its numbers: a unit whose walk the budget cuts
+    // short keeps its earlier whole count (and that count's age) but goes to the back, so one huge folder cannot take every
+    // scan's budget and leave the rest stale for ever (review w8127).
+    const stale = (u: (typeof units)[number]) => Math.max(u.prior?.at ?? -1, u.prior?.t ?? -1);
+    units.sort((a, b) => stale(a) - stale(b) || rank.get(a)! - rank.get(b)!);
+    // Each result is matched to its folder by the root it echoes, never by its place in the output.
+    const walked = new Map<string, WalkResult>();
+    let unitError: string | undefined;
+    if (units.length && left() >= 5_000) {
+      this.halt();
+      const w = await this.d.walk({ ...base, units: units.map((u) => u.abs), depth: 0, budgetMs: left() });
+      this.halt();
+      how ||= w.how ?? '';
+      for (const r of w.results) walked.set(r.root, r);
+      unitError = w.error;
+    }
+    const at = this.now();
+    for (const u of units) {
+      const r = walked.get(u.abs);
+      const n = u.node;
+      const prior = u.prior?.at !== undefined ? u.prior : undefined;
+      const keep = () => {
+        const { b, f, d, m, l, e, i, at: was } = prior!;
+        Object.assign(n, { b, f, d, m: Math.max(m, n.m), at: was }, l ? { l } : {}, e ? { e } : {}, i ? { i } : {});
+      };
+      if (!r) {
+        // Not reached in this scan: its last counts, with their age, and when it was last tried.
+        if (prior) keep();
+        else n.i = 1;
+        if (u.prior?.t !== undefined) n.t = u.prior.t;
+        continue;
+      }
+      n.t = at;
+      if (r.error) {
+        if (prior) keep();
+        else n.i = 1;
+        n.e = (n.e ?? 0) + 1;
+        continue;
+      }
+      let b = 0, f = 0, d = 0, m = n.m, l = 0, e = 0;
+      for (const x of r.nodes) {
+        b += x.b;
+        f += x.f;
+        d += x.d;
+        m = Math.max(m, x.m);
+        l += x.l ?? 0;
+        e += x.e ?? 0;
+      }
+      // A walk the budget cut short is a floor: an earlier whole count, or a larger earlier floor, is kept over it.
+      if (!r.complete && prior && (!prior.i || prior.b >= b)) {
+        keep();
+        continue;
+      }
+      Object.assign(n, { b, f, d, m, at }, l ? { l } : {}, e ? { e } : {}, r.complete ? {} : { i: 1 as const });
+      u.shape.entries += r.entries;
+      if (r.secret) u.shape.secret = (u.shape.secret ?? 0) + r.secret;
+      if (r.sizeKind === 'allocated') u.shape.sizeKind = 'allocated';
+    }
+    for (const s of shapes) {
+      const mine = units.filter((u) => u.shape === s);
+      s.complete = s.complete && !s.error && mine.every((u) => !u.node.i && u.node.at === at);
+      s.ms = this.now() - t0;
+      s.units = {
+        n: mine.length,
+        now: mine.filter((u) => u.node.at === at).length,
+        earlier: mine.filter((u) => u.node.at !== undefined && u.node.at !== at).length,
+        never: mine.filter((u) => u.node.at === undefined).length,
+        ...(mine.some((u) => u.node.at !== undefined && u.node.at !== at) ? { oldest: Math.min(...mine.filter((u) => u.node.at !== undefined).map((u) => u.node.at!)) } : {}),
+      };
+      if (!s.error && unitError && mine.some((u) => u.node.at !== at)) s.error = unitError;
+    }
+    const report: DiskUsageReport = {
+      v: 1,
+      ...(this.d.machine ? { machine: this.d.machine } : {}),
+      startedAt,
+      finishedAt: new Date(this.now()).toISOString(),
+      why,
+      how: how || 'walker',
+      volumes: await this.volumes(roots.map((r) => r.path)),
+      roots: shapes,
+    };
+    this.halt();
+    this.last = report;
+    try {
+      // In place (truncate and write the same file): its read give-back on the fences is by inode (server/daemonReads.ts).
+      fs.mkdirSync(this.d.appDir, { recursive: true });
+      fs.writeFileSync(diskUsageFile(this.d.appDir), JSON.stringify(report));
+    } catch (e) {
+      this.d.log(`disk usage: could not keep the result: ${(e as Error).message}`);
+    }
+    const entries = shapes.reduce((a, r) => a + r.entries, 0);
+    this.d.log(`disk usage: scanned ${shapes.length} root(s), ${entries} entries, ${walked.size} of ${units.length} folders walked in ${Math.round((this.now() - t0) / 1000)} s (${why})${shapes.some((r) => !r.complete) ? '; not complete' : ''}`);
+    return report;
+  }
+
+  /** df: each volume once (by device), with the roots on it. */
+  private async volumes(paths: string[]): Promise<VolumeUsage[]> {
+    const out: (VolumeUsage & { dev?: number })[] = [];
+    for (const p of paths) {
+      const s = await this.d.statfs(p).catch(() => undefined);
+      const same = s?.dev !== undefined ? out.find((v) => v.dev === s.dev) : undefined;
+      if (same) same.paths.push(p);
+      else out.push({ paths: [p], ...(s ? { totalBytes: s.total, freeBytes: s.free, dev: s.dev } : {}) });
+    }
+    return out.map(({ dev: _dev, ...v }) => v);
+  }
+}
+
+/** The real walker for this OS: builds the Windows helper once (into <appDir>/bin), finds ionice and taskpolicy. */
+export function realWalk(appDir: string, log: (s: string) => void): Walker {
+  let helper: Promise<string | undefined> | undefined;
+  const script = path.join(import.meta.dirname, 'diskUsageWalk.ts');
+  const found = (cands: string[]) => cands.find((c) => fs.existsSync(c));
+  return async (spec) => {
+    if (process.platform === 'win32') helper ??= csHelperAsync(appDir, path.join(import.meta.dirname, 'winDiskUsage.cs'), 'ffdiskusage', 'disk usage: the walker', log);
+    const c = walkCommand(
+      {
+        platform: process.platform,
+        helper: helper ? await helper : undefined,
+        node: process.execPath,
+        script,
+        ionice: found(['/usr/bin/ionice', '/bin/ionice']),
+        taskpolicy: found(['/usr/sbin/taskpolicy']),
+        run: (cmd, args) => {
+          spawn(cmd, args, { stdio: 'ignore' }).on('error', () => undefined);
+        },
+      },
+      spec,
+    );
+    return { ...(await runWalk(c, spec)), how: c.how };
+  };
+}

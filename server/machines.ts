@@ -1,4 +1,5 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
+import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
@@ -1189,6 +1190,8 @@ export class MachineManager {
   /** A machine's clean-up pass, in full (what it removed, planned and listed, with why): kept on the portal (wired by index.ts). */
   cleanupLog?: (machineId: string, entry: Record<string, unknown>) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
+  private readonly diskUsageCalls = new Map<string, { resolve: (a: DiskUsageAnswer) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** A machine's clean-up could not get above its soft threshold (wired by index.ts: the orchestrator and a push). */
   cleanupNotice?: (machineId: string, text: string) => void;
   /** A machine was paused or unpaused from its tray app, schedule or a person's input (w1532; wired by Agents: the hand-back). */
@@ -1375,6 +1378,31 @@ export class MachineManager {
    * would go: nothing is removed) and what it kept because it could not attribute it. A daemon from before w459 runs
    * a real pass and never answers: then this says so after `timeoutMs`.
    */
+  /**
+   * w8091: a machine's last du-style disk breakdown (machine/diskUsage.ts), and with `refresh` a new scan started in the
+   * background. The daemon answers at once from its kept file; a daemon from before w8091 never answers.
+   */
+  diskUsageNow(machineId: string, opts: { refresh?: boolean; timeoutMs?: number } = {}): Promise<DiskUsageAnswer> {
+    const m = this.require(machineId);
+    if (m.local) return Promise.reject(new Error(`${m.id} is this host: it has no daemon to scan its disk (host_recovery and cleanup_log show this host's disk)`));
+    if (!this.links.has(m.id)) return Promise.reject(new Error(`machine ${m.id} is offline`));
+    const id = randomUUID();
+    return new Promise<DiskUsageAnswer>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.diskUsageCalls.delete(id);
+        reject(new Error(`${m.id} did not answer within ${Math.round((opts.timeoutMs ?? 30_000) / 1000)} s (its daemon may be from before w8091: it updates with the next daemon update)`));
+      }, opts.timeoutMs ?? 30_000);
+      this.diskUsageCalls.set(id, { resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'disk_usage_now', id, ...(opts.refresh ? { refresh: true } : {}) });
+      } catch (e) {
+        clearTimeout(timer);
+        this.diskUsageCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
   async cleanupNow(machineId: string, opts: { dryRun?: boolean; timeoutMs?: number } = {}): Promise<CleanupSummary> {
     const m = this.require(machineId);
     if (m.local) throw new Error(`${m.id} is this host: its disk is cleaned by this host's guard (host_recovery "cleanup"), not by its daemon`);
@@ -3576,6 +3604,15 @@ export class MachineManager {
       case 'cleanup_log':
         if (msg.entry && typeof msg.entry === 'object') this.cleanupLog?.(id, msg.entry);
         return;
+      case 'disk_usage_result': {
+        const call = this.diskUsageCalls.get(msg.id);
+        if (!call) return;
+        clearTimeout(call.timer);
+        this.diskUsageCalls.delete(msg.id);
+        if (msg.ok && msg.answer) call.resolve(msg.answer);
+        else call.reject(new Error(msg.error ?? `${id}: the disk breakdown failed`));
+        return;
+      }
       case 'cleanup_result': {
         const call = this.cleanupCalls.get(msg.id);
         if (!call) return;

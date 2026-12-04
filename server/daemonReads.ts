@@ -52,6 +52,8 @@ export const DAEMON_READ_ALLOW = [
   'cleanup-facts.json',
   'cleanup-log.jsonl',
   'cleanup-state.json',
+  // w8091: the last du-style disk breakdown (folder sizes, counts, times; secret folders by name only; machine/diskUsage.ts).
+  'disk-usage.json',
   'published.jsonl',
   'outside-watch.json',
   'firefox.json',
@@ -98,6 +100,7 @@ export const FENCE_FILE_WRITERS: Record<string, string> = {
   'cleanup-facts.json': 'machine/daemon.ts writeInPlace',
   'cleanup-log.jsonl': 'server/cleanup.ts appendCleanupLog (append; its roll copies to .1 and truncates in place)',
   'cleanup-state.json': 'server/cleanup.ts writeFileSync',
+  'disk-usage.json': 'machine/diskUsage.ts writeFileSync (truncates the same file)',
   'published.jsonl': 'server/published.ts appendFileSync / writeFileSync',
   'outside-watch.json': 'machine/daemon.ts writeFileSync',
   'firefox.json': 'machine/firefox.ts writeFileSync',
