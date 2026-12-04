@@ -1262,7 +1262,55 @@ export { unityEditors };
 /** Give paths made by an elevated run to `owner` (Windows; `recursive`: every file under them). Exported for migrate.ts. */
 export async function giveTo(owner: string, paths: string[], recursive = true) {
   if (!isWin) return;
-  for (const p of paths.filter((x) => fs.existsSync(x))) await must(`giving ${p} to ${owner}`, 'icacls', [p, '/setowner', owner, ...(recursive ? ['/T'] : []), '/C', '/Q']);
+  for (const p of paths) for (const g of givePlan(p, recursive)) await must(`giving ${g.path} to ${owner}`, 'icacls', giveArgs(g, owner));
+}
+
+/** w8015: the icacls arguments for one step of givePlan (/T only on a folder the plan found free of links). Exported for its test. */
+export const giveArgs = (g: { path: string; recursive: boolean }, owner: string) => [g.path, '/setowner', owner, ...(g.recursive ? ['/T'] : []), '/C', '/Q'];
+
+/**
+ * w8015: what to run icacls on to give `p` (and, `recursive`, everything under it) without its /T ever walking more than that.
+ * Measured on BEAST (icacls of Windows 11 26200): `icacls <file> /setowner X /T` gives every file of that name in the whole
+ * tree under the file's folder (each loose file in the root cost a walk of the root, hours on LothDesktop), through
+ * junctions too, and so does a missing file's name (exit 0); a folder's /T goes through a junction, /L or not. So a file is
+ * given alone, a link is not given (nor walked), and a folder is walked here first: a folder with no link anywhere under it
+ * is one /T; one with a link is given alone and its entries one by one, the links left out. Nothing when `p` is gone.
+ * Exported for its test.
+ */
+export function givePlan(p: string, recursive = true): { path: string; recursive: boolean }[] {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return []; // gone (or a link lstat cannot read, review w7023): nothing to give
+  }
+  if (st.isSymbolicLink() || isLink(p)) return [];
+  if (!st.isDirectory() || !recursive) return [{ path: p, recursive: false }];
+  return giveTree(p);
+}
+
+function giveTree(dir: string): { path: string; recursive: boolean }[] {
+  let es: fs.Dirent[];
+  try {
+    es = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [{ path: dir, recursive: true }]; // not readable here: given as before w8015
+  }
+  // A Dirent is a link for every reparse point (junctions, symlinks), read from the listing itself: no lstat per file.
+  let split = false;
+  const files: string[] = [];
+  const subs: { path: string; recursive: boolean }[][] = [];
+  for (const e of es) {
+    const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) split = true;
+    else if (e.isDirectory()) {
+      const s = giveTree(p);
+      if (s.length !== 1 || !s[0].recursive) split = true;
+      subs.push(s);
+    } else files.push(p);
+  }
+  if (!split) return [{ path: dir, recursive: true }];
+  return [{ path: dir, recursive: false }, ...files.map((f) => ({ path: f, recursive: false })), ...subs.flat()];
 }
 
 /** Everything in the root to `owner`, but the sandboxes' own trees: a sandbox moved in by a rename keeps its owner. */
