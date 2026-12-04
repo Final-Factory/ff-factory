@@ -31,6 +31,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   workerCaps: '"warn"',
   mediumAgentFolders: '"on"',
   mediumAgentCaches: '"warn"',
+  sessionGitBash: '"warn"',
   workerIntegrityLockGameData: 'false',
   workerTranscriptLabels: 'false',
   agentHosts: 'true',

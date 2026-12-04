@@ -28,6 +28,7 @@ export const FEATURE_KEYS = [
   'workerIntegrity',
   'mediumAgentFolders',
   'mediumAgentCaches',
+  'sessionGitBash',
   'workerIntegrityAllow',
   'workerIntegrityLockGameData',
   'workerTranscriptLabels',
