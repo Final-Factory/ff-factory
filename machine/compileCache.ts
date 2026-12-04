@@ -81,7 +81,7 @@ const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DI
 export const SLOT_SCCACHE_NAMES = [
   'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_SERVER_PORT', 'SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT',
   'SCCACHE_ALLOW_INCREMENTAL', 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CONF', 'SCCACHE_SKIP_CACHE_CHECK',
-  'SCCACHE_CACHE_READ_TIMEOUT_SECS',
+  'SCCACHE_CACHE_READ_TIMEOUT_SECS', 'SCCACHE_DIRECT',
 ] as const;
 
 /**
@@ -453,6 +453,13 @@ export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr
     ['SCCACHE_ALLOW_INCREMENTAL', '1'],
     // a build goes on when the server's own I/O fails, as a plain build would
     ['SCCACHE_IGNORE_SERVER_IO_ERROR', '1'],
+    // w8218: no preprocessor (direct) mode. sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, and
+    // a Low-fenced worker (BEAST) may not create a folder in the Medium-labelled machine cache: every C/C++ compile (meshopt's
+    // cc-rs step) failed with a cache error. The price: direct mode changes the C/C++ object key (gcc/clang preprocess with -P,
+    // MSVC with -EP, only when it is off), and the runners keep it on, so a slot misses the runners' C/C++ objects and compiles
+    // those few files itself (22 for meshopt, measured by w8090); Rust is unaffected. Every OS alike: a READ_ONLY slot never
+    // writes in the machine folder by design.
+    ['SCCACHE_DIRECT', 'false'],
   ];
 }
 
