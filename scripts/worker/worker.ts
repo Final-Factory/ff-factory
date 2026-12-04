@@ -1315,15 +1315,80 @@ function giveTree(dir: string): { path: string; recursive: boolean }[] {
 
 /** Everything in the root to `owner`, but the sandboxes' own trees: a sandbox moved in by a rename keeps its owner. */
 async function giveRoot(l: Layout, owner: string) {
-  for (const g of giveRootList(l)) await giveTo(owner, [g.path], g.recursive);
+  const list = giveRootList(l);
+  // w8082: the daemon-only trees' sampled folders are given (a whole tree) only where one is not the owner's already.
+  const asked = list.filter((g) => g.ifNotOwned).map((g) => g.path);
+  const wrong = new Set(asked.length && isWin ? await notOwnedBy(owner, asked) : asked);
+  const t0 = Date.now();
+  for (const g of list) if (!g.ifNotOwned || wrong.has(g.path)) await giveTo(owner, [g.path], g.recursive);
+  if (asked.length) say(`Ownership (w8082): ${asked.length - wrong.size} of ${asked.length} folders of ${DAEMON_ONLY_TREES.join(', ')} are ${owner}'s already and were not walked${wrong.size ? `; ${wrong.size} given whole: ${[...wrong].slice(0, 5).map((p) => path.relative(l.root, p)).join(', ')}${wrong.size > 5 ? ', ...' : ''}` : ''} (${Math.round((Date.now() - t0) / 1000)} s).`);
+}
+
+/**
+ * w8082: the root's trees that only the daemon's task (RunLevel LeastPrivilege, machineDeployWin.ts) and its workers write,
+ * as the account giveRoot gives to, so nothing in them is ever Administrators' by an elevated run: `cache` (the shared seeds
+ * and `cache/slots/<sandbox>/<tool>`, slotCaches.ts SlotCaches.make, mediumFolders.ts) and `cache-medium`. The install and
+ * update never write there (no reinstall carry, REINSTALL_KEEPS; no root move copies them elevated: migrate.ts renames).
+ * On LothDesktop `icacls V:\ffw\cache /setowner /T` walked 7.2 million entries, every sampled one already owned right.
+ */
+export const DAEMON_ONLY_TREES = ['cache', 'cache-medium'];
+
+/** w8082: `p` is one of the root's daemon-only trees (a child of `root` by that name, any case). `pp`: path.win32 in its test. */
+export const isDaemonOnlyTree = (root: string, p: string, pp: typeof path = path) =>
+  pp.resolve(pp.dirname(p)).toLowerCase() === pp.resolve(root).toLowerCase() && DAEMON_ONLY_TREES.includes(pp.basename(p).toLowerCase());
+
+/**
+ * w8082: in a daemon-only tree, the folders whose owner giveRoot reads before it gives anything: the tree's own children,
+ * and for `slots` each sandbox's folder and each of its tool folders (no link, never through one). A folder there that is
+ * not the owner's (made by hand in an elevated shell, or left by an install from before w513) is given whole, as before.
+ * Exported for its test.
+ */
+export function daemonOnlySample(tree: string): string[] {
+  const kids = (d: string) => {
+    try {
+      return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink()).map((e) => path.join(d, e.name));
+    } catch {
+      return [];
+    }
+  };
+  const out: string[] = [];
+  for (const c of kids(tree)) {
+    out.push(c);
+    if (path.basename(c).toLowerCase() === 'slots') for (const sb of kids(c)) out.push(sb, ...kids(sb));
+  }
+  return out;
+}
+
+/** w8082: of `paths`, those whose owner is not `owner` (by SID, Get-Acl in one PowerShell); a path it cannot read counts as not owned, and so do all of them if the read fails. Exported for its test. */
+export async function notOwnedBy(owner: string, paths: string[]): Promise<string[]> {
+  const list = path.join(os.tmpdir(), `ffw-owners-${process.pid}.txt`);
+  try {
+    fs.writeFileSync(list, paths.join('\n'), 'utf8');
+    const script = [
+      `$sid = (New-Object System.Security.Principal.NTAccount(${win.psq(owner)})).Translate([System.Security.Principal.SecurityIdentifier])`,
+      `foreach ($p in [System.IO.File]::ReadAllLines(${win.psq(list)})) {`,
+      `  if (-not $p) { continue }`,
+      `  try { $o = (Get-Acl -LiteralPath $p -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]) } catch { $o = $null }`,
+      `  if ($o -ne $sid) { 'NOT ' + $p }`,
+      `}`,
+      `'DONE'`,
+    ].join('\n');
+    const out = await ps('reading the owners of the daemon-only folders (w8082)', script, 10 * 60_000);
+    if (!/^DONE\s*$/m.test(out)) return paths;
+    return out.split(/\r?\n/).filter((x) => x.startsWith('NOT ')).map((x) => x.slice(4));
+  } catch {
+    return paths;
+  } finally {
+    fs.rmSync(list, { force: true });
+  }
 }
 
 /**
  * What giveRoot hands to giveTo, in order (each then goes through givePlan). Exported for its test (w8045 review w8048:
  * both layouts, the daemon's folder in the root or in a Dev Drive root's host folder, never walk a retired app copy).
  */
-export function giveRootList(l: Pick<Layout, 'root' | 'sandboxes' | 'daemon' | 'secrets'>): { path: string; recursive: boolean }[] {
-  const out: { path: string; recursive: boolean }[] = [{ path: l.root, recursive: false }, { path: l.sandboxes, recursive: false }];
+export function giveRootList(l: Pick<Layout, 'root' | 'sandboxes' | 'daemon' | 'secrets'>): { path: string; recursive: boolean; ifNotOwned?: boolean }[] {
+  const out: { path: string; recursive: boolean; ifNotOwned?: boolean }[] = [{ path: l.root, recursive: false }, { path: l.sandboxes, recursive: false }];
   // A root on its Dev Drive keeps the daemon's folder and the credential in the host folder (w1070): those too.
   const daemonInRoot = path.resolve(path.dirname(l.daemon)) === path.resolve(l.root);
   if (!daemonInRoot) out.push({ path: l.secrets, recursive: true }, ...daemonGiveList(l.daemon));
@@ -1333,7 +1398,13 @@ export function giveRootList(l: Pick<Layout, 'root' | 'sandboxes' | 'daemon' | '
   // w8045: the daemon's folder without its retired app copies (daemonGiveList).
   const daemonName = daemonInRoot ? path.basename(l.daemon) : undefined;
   const claudeName = path.basename(workerClaudeDir(l.root));
-  for (const e of entries) if (e !== claudeName && e !== daemonName) out.push({ path: path.join(l.root, e), recursive: true });
+  for (const e of entries) {
+    if (e === claudeName || e === daemonName) continue;
+    const p = path.join(l.root, e);
+    // w8082: a daemon-only tree: the folder alone, then its sampled folders only where one is not the owner's.
+    if (isDaemonOnlyTree(l.root, p) && fs.lstatSync(p).isDirectory()) out.push({ path: p, recursive: false }, ...daemonOnlySample(p).map((s) => ({ path: s, recursive: true, ifNotOwned: true })));
+    else out.push({ path: p, recursive: true });
+  }
   if (daemonName && entries.includes(daemonName)) out.push(...daemonGiveList(l.daemon));
   if (entries.includes(claudeName)) out.push(...giveList(workerClaudeDir(l.root), [SLOT_HOMES_CHILD, '*']));
   return out;
