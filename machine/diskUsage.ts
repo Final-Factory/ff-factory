@@ -224,7 +224,7 @@ export interface DiskUsageDeps {
   /** The scheduled scan's interval (default 24 h) and, while space is short, the shorter one (default 3 h). */
   everyMs?: number;
   lowEveryMs?: number;
-  /** After a scan where a root's shape pass failed (not a shutdown, not the budget): scan again this soon (1 h; w8179). */
+  /** After a scan where a root's shape pass failed (not a shutdown, not the budget): the first retry this soon (1 h; w8179), each one after it twice as long, up to everyMs (w8206). */
   retryEveryMs?: number;
 }
 
@@ -269,12 +269,20 @@ export class DiskUsage {
   tick(): Promise<DiskUsageReport> | undefined {
     if (this.current || this.stopped) return undefined;
     const age = this.last ? this.now() - Date.parse(this.last.finishedAt) : Infinity;
-    const low = this.d.low();
-    if (age >= (this.d.everyMs ?? 24 * 3600_000)) return this.run(this.last ? 'schedule' : 'start');
-    if (low && age >= (this.d.lowEveryMs ?? 3 * 3600_000)) return this.run('low-space');
-    // A root whose shape pass failed kept its earlier numbers, but the report is not a fresh one for it: try again within
-    // the hour, not a day later (review w8136, w8179).
-    if (this.last?.roots.some((r) => r.error?.startsWith(SHAPE_FAILED)) && age >= (this.d.retryEveryMs ?? 3600_000)) return this.run('retry');
+    const every = this.d.everyMs ?? 24 * 3600_000;
+    // A root whose shape pass failed kept its earlier numbers, but the report is not a fresh one for it: try again sooner
+    // than the daily scan (review w8136, w8179), backed off (review w8206) so a root that fails on every scan does not cost
+    // a whole scan an hour for ever: each retry that fails again doubles the wait (1 h, 2 h, 4 h, ...) up to the daily
+    // scan's, and from there it stays daily. This decides alone while such a root is kept (the daily and low-space scans
+    // would start the count again). The count is the kept report's why ("retry N"), so a restart keeps it; a refresh
+    // asked through disk_usage starts it again.
+    if (this.last?.roots.some((r) => r.error?.startsWith(SHAPE_FAILED))) {
+      const n = Number(/^retry (\d+)$/.exec(this.last.why)?.[1] ?? 0);
+      const wait = Math.min((this.d.retryEveryMs ?? 3600_000) * 2 ** n, every);
+      return age >= wait ? this.run(`retry ${n + 1}`) : undefined;
+    }
+    if (age >= every) return this.run(this.last ? 'schedule' : 'start');
+    if (this.d.low() && age >= (this.d.lowEveryMs ?? 3 * 3600_000)) return this.run('low-space');
     return undefined;
   }
 

@@ -642,7 +642,7 @@ test('DiskUsage: a root whose shape pass fails keeps its earlier folders with th
     const again = d.tick();
     assert.ok(again, 'a retry within the hour');
     const third = await again!;
-    assert.equal(third.why, 'retry');
+    assert.equal(third.why, 'retry 1');
     assert.equal(third.roots[0]!.complete, true);
     assert.equal(third.roots[0]!.error, undefined);
     // a root with no earlier report still says why it is empty
@@ -655,6 +655,48 @@ test('DiskUsage: a root whose shape pass fails keeps its earlier folders with th
     } finally {
       fs.rmSync(fresh, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+test('DiskUsage: a root that fails on every scan is retried backed off, 1 h doubling to daily, and the count survives a restart (review w8206)', async () => {
+  const appDir = tmp();
+  try {
+    let now = Date.UTC(2026, 11, 4, 12);
+    const deps = {
+      appDir,
+      roots: () => [{ path: '/ffw', depth: 2 }],
+      walk: async () => ({ results: [], error: 'spawn ENOENT' }),
+      statfs: async () => undefined,
+      low: () => true, // short of space too: the 3-hourly low-space scan must not start the count again
+      log: () => undefined,
+      now: () => now,
+    };
+    let d = new DiskUsage(deps);
+    await d.run('start');
+    const runs: { h: number; why: string }[] = [];
+    let last = now;
+    for (let step = 0; step < 6 * 24 * 6; step++) {
+      now += 10 * 60_000;
+      if (step === 300) d = new DiskUsage(deps); // a daemon restart reads the count back from the kept file
+      const p = d.tick();
+      if (!p) continue;
+      const rep = await p;
+      runs.push({ h: Math.round((now - last) / 3600_000), why: rep.why });
+      last = now;
+    }
+    assert.deepEqual(runs.slice(0, 7), [
+      { h: 1, why: 'retry 1' },
+      { h: 2, why: 'retry 2' },
+      { h: 4, why: 'retry 3' },
+      { h: 8, why: 'retry 4' },
+      { h: 16, why: 'retry 5' },
+      { h: 24, why: 'retry 6' },
+      { h: 24, why: 'retry 7' },
+    ]);
+    assert.ok(runs.slice(5).every((r) => r.h === 24), JSON.stringify(runs));
+    assert.equal(runs.length, 9, `six days: five backed-off retries (31 h), then one a day (${JSON.stringify(runs)})`);
   } finally {
     fs.rmSync(appDir, { recursive: true, force: true });
   }
