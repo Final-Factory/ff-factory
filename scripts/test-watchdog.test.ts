@@ -100,7 +100,10 @@ test('watchdog: the tests still running, by file; a file with none left is a pro
   assert.deepEqual(lines.slice(0, 2), ['/r/a.test.ts: running for 90 s', '  hangs: running for 60 s']);
   assert.match(lines[2], /^\/r\/b\.test\.ts: running for 80 s; its tests are done and its process has not exited/);
   assert.match(inflightLines([], now)[0], /no test is running/);
-  assert.match(inflightLines([], now, () => false)[0], /every test file has ended: node's runner itself is past its last file\. It merges every file's coverage/, 'w8173');
+  assert.match(inflightLines([], now, () => false, true)[0], /every test file has ended: node's runner itself is past its last file\. It merges every file's coverage/, 'w8173');
+  const plain = inflightLines([], now, () => false)[0];
+  assert.match(plain, /past its last file\. It prints the results it held back and exits, in seconds \(no coverage to merge/, 'w8181: a run without coverage (windows.yml) is not told it merges coverage');
+  assert.doesNotMatch(plain, /merges every file's coverage/);
 });
 
 test('watchdog (w7031): a file named by its relative path is a file, and one whose process has ended is counted, not listed as running', () => {

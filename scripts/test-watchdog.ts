@@ -55,12 +55,14 @@ export function runsFile(cmd: string, f: InflightTest): boolean {
 
 /**
  * Each test file still running, and under it its tests still running; a file with none has a process that does not exit.
+ * `coverage`: the run has --experimental-test-coverage, so its runner merges coverage after its last file (w8173).
  * With `live` (the processes under the run were listed), a file whose process has ended is no longer running: node reports
  * each file's results only after every file before it in its sorted list, so a long file holds the ones after it as
  * "running" (w7031: run 46284224327 listed 1214 tests, and one file, server/supervisorWin.test.ts, was running). Those are
  * counted on one line, after the files that run.
  */
-export function inflightLines(tests: InflightTest[], now: number, live?: (f: InflightTest) => boolean): string[] {
+export function inflightLines(tests: InflightTest[], now: number, live?: (f: InflightTest) => boolean, coverage = false): string[] {
+  const RUNNER_TAIL = runnerTail(coverage);
   if (!tests.length)
     return [
       live
@@ -95,8 +97,11 @@ export function inflightLines(tests: InflightTest[], now: number, live?: (f: Inf
  * after their last test line, with no test process left; the run was slow, not hung: with --experimental-test-coverage the
  * runner merges every file's coverage after the last file ends, 20 s alone on 4 CPUs (measured), against 4 s without.
  */
-export const RUNNER_TAIL =
-  'It merges every file\'s coverage and prints the results it held back, then exits: a run cut off here was still finishing (too slow for its deadline), not hung (w8173).';
+export function runnerTail(coverage: boolean): string {
+  return coverage
+    ? "It merges every file's coverage and prints the results it held back, then exits: a run cut off here was still finishing (too slow for its deadline), not hung (w8173)."
+    : 'It prints the results it held back and exits, in seconds (no coverage to merge in this run): a run cut off here was most likely still finishing, too slow for its deadline (w8173).';
+}
 
 /**
  * How long the process list may take at the deadline (w7716). Windows lists through WMI, which on a loaded runner once did
@@ -213,7 +218,7 @@ async function main(argv: string[]) {
     if (said) return;
     said = true;
     const live = procs && ((f: InflightTest) => procs.some((p) => runsFile(p.cmd, f)));
-    const lines = [head ?? `WATCHDOG: the run is still going after ${Math.round((at - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(atDeadline, at, live).map((l) => `  ${l}`)];
+    const lines = [head ?? `WATCHDOG: the run is still going after ${Math.round((at - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(atDeadline, at, live, cmd.includes('--experimental-test-coverage')).map((l) => `  ${l}`)];
     if (procs) lines.push('Processes under it:', ...procs.map((p) => `  ${p.pid} (parent ${p.ppid}) ${p.cmd.length > 400 ? `${p.cmd.slice(0, 200)} … ${p.cmd.slice(-200)}` : p.cmd}`));
     else lines.push(noList);
     console.error(lines.join('\n'));
