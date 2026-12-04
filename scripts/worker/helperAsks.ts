@@ -162,13 +162,14 @@ export function healNote(before: string[] | undefined, after: string[] | undefin
  * inbound rules from the tailnet and the home network (w6948), and removes other inbound allow rules for those programs,
  * so with any of them read as open to any address, or not read, it would narrow a rule warn is to leave alone: the update
  * and the tools run's repair then rebuild nothing, even elevated. On (the default), an install, and an update whose rules
- * read narrowed or missing make the rules as before.
+ * read narrowed or missing make the rules as before. w8248: a slot or editor rule that takes the home network on a Public
+ * network too (publicHomeWarnings, passed beside the drift) holds it as well, since the rebuild narrows it (review of #1972).
  */
 export function warnHoldsFirewall(update: boolean, heal: HelperHealSetting, drift: string[] | undefined): string | undefined {
   if (!update || heal === 'on') return undefined;
   if (!drift) return `helper_heal is ${heal} and the rules could not be read, so none is rebuilt (a rebuild would narrow an open one)`;
   // Every address-checked rule (w5581's node and ffu-server, w6948's slots and editors): a rebuild narrows each.
-  const open = drift.filter((d) => /^(nodeRule|ffuRules|slotRules|unityRules) (any address|unread)/.test(d));
+  const open = drift.filter((d) => /^(nodeRule|ffuRules|slotRules|unityRules) (any address|unread|home network on public networks)/.test(d));
   return open.length ? `helper_heal is ${heal} and ${open.join(', ')}, so none is rebuilt (a rebuild would narrow it)` : undefined;
 }
 

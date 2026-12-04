@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, readUnixHelpers, slotFileState, unixSlotConfig, winSlotConfig } from './helperBaseline.ts';
+import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, helperHealSetting, helperPrograms, publicHomeWarnings, parseHelperBaseline, readHelperBaseline, readUnixHelpers, slotFileState, unixSlotConfig, winSlotConfig } from './helperBaseline.ts';
 import { helperFlagsFor, installFlags, resetHelperFlags } from './baseline.ts';
 
 const ROOT = 'F:\\ffw';
@@ -60,12 +60,22 @@ test('helperFlags: a machine as the installer leaves it is ok on every key', () 
   assert.equal(helperBaselineLine('win32', flags), undefined);
 });
 
-test('w8248 warn stage: slot and editor rules that take the home network on a Public network are said, never drift', () => {
+test('w8248 warn stage: slot and editor rules that take the home network on a Public network are said, never drift', async () => {
   // Every Windows worker before w8248 (LothLaptop measured in w8249): LocalSubnet with the tailnet, Profile Any.
   const out = answer({ sshd: 'Running' }).replace('stale=0', [...P.slots, P.unity[0]].map((e) => `public ${e}`).join('\r\n') + '\r\nstale=0');
   const flags = helperFlags(P, parseHelperBaseline(out), true, 'ok');
-  assert.equal(flags['install.slotRules'], 'ok (home network on public networks 4 of 4)');
-  assert.equal(flags['install.unityRules'], 'ok (home network on public networks 1 of 1)');
+  // No count: every machine still on it reads the same, so it is no cross-machine noise (review of #1972).
+  assert.equal(flags['install.slotRules'], 'ok (home network on public networks)');
+  assert.equal(flags['install.unityRules'], 'ok (home network on public networks)');
+  assert.deepEqual(publicHomeWarnings(flags), ['slotRules home network on public networks', 'unityRules home network on public networks']);
+  // Said on list_machines, with no drift beside it and after one.
+  assert.match(helperBaselineLine('win32', flags)!, /^helper rules take the home network on public networks too \(w8248.*: slotRules, unityRules$/);
+  assert.match(helperBaselineLine('win32', { ...flags, 'install.nodeRule': 'any address' })!, /^helpers off the baseline \(w6913\): nodeRule any address; rules that take the home network.*: slotRules, unityRules$/);
+  // helper_heal warn's or off's hold reads it beside the drift, so a held machine (BEAST) is not narrowed by an update.
+  const { warnHoldsFirewall } = await import('../scripts/worker/helperAsks.ts');
+  assert.match(warnHoldsFirewall(true, 'warn', [...helperDrift(flags), ...publicHomeWarnings(flags)])!, /slotRules home network on public networks/);
+  assert.equal(warnHoldsFirewall(true, 'on', [...helperDrift(flags), ...publicHomeWarnings(flags)]), undefined, 'on (the default) narrows it');
+  assert.equal(warnHoldsFirewall(true, 'warn', helperDrift(flags)), undefined, 'the drift alone never holds it: the hold is passed the warnings');
   assert.equal(flags['install.nodeRule'], 'tailnet');
   assert.deepEqual(helperDrift(flags), [], "the heal asks nobody for it until lothsahn's go for the enforce stage");
   // An open rule is still said first.
@@ -176,7 +186,8 @@ test('w6913 (fifth review): an open rule is said before a missing one beside it,
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
   const repair = src.slice(src.indexOf('export async function firewallRepair('));
   const at = (s: string) => repair.indexOf(s);
-  assert.ok(at("const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m))") > 0, 'firewallRepair asks the hold');
+  assert.ok(at("const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m, false, false, false, true))") > 0, 'firewallRepair asks the hold, with the w8248 warnings');
+  assert.ok(src.includes("warnHoldsFirewall(true, healSet, await helperDriftNow(l, m, false, false, false, true))"), "the update's hold reads w8248's warnings too (review of #1972)");
   assert.ok(at("const held = heal !== 'on'") < at('if (!elevated()) return say(`WARNING: Windows Firewall: ${what}'), 'before the rebuild');
   // Only missing: rebuilt as before (made tailnet only, nothing narrowed).
   assert.equal(warnHoldsFirewall(true, 'warn', helperDrift(helperFlags(P, parseHelperBaseline(answer({ missing: [P.ffu[1], P.node] })), true, 'ok'))), undefined);

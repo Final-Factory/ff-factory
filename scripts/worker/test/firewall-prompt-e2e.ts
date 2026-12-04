@@ -34,6 +34,8 @@ const players = path.join(scratch, 'players');
 const slots = [0, 1].map((p) => path.join(players, `slot1-${p}`, 'player', 'finalfactory.exe'));
 const editor = path.join(scratch, 'Unity', 'Hub', 'Editor', '6000.3.0f1', 'Editor', 'Unity.exe');
 const control = path.join(players, 'slot9-0', 'player', 'finalfactory.exe');
+// w8248 (review of #1972): an editor version an update left behind (LothLaptop had four, w8249); never installed here.
+const goneEditor = path.join(scratch, 'Unity', 'Hub', 'Editor', '6000.0.71f1', 'Editor', 'Unity.exe');
 const LISTEN_S = 25;
 let failed = 0;
 const check = (ok: boolean, what: string, detail = '') => {
@@ -67,7 +69,13 @@ Add-Type -TypeDefinition $src -OutputAssembly $exe -OutputType ConsoleApplicatio
 foreach ($p in @(${[...slots, editor, control].map(q).join(', ')})) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p) | Out-Null; Copy-Item $exe $p }
 # An "allow access" prompt's rule for slot1-1, as Windows leaves one: inbound, any address, outside the install's groups.
 New-NetFirewallRule -DisplayName 'finalfactory' -Direction Inbound -Program ${q(slots[1])} -Protocol TCP -Action Allow -Profile Any | Out-Null
+# w8248: the rules an install from before w8248 left: slot1-0 and an editor that is gone, from the tailnet and LocalSubnet on every profile.
+New-NetFirewallRule -DisplayName 'Final Factory player slot1-0' -Group ${q(`Final Factory player slots ${SUFFIX}`)} -Direction Inbound -Program ${q(slots[0])} -RemoteAddress @('100.64.0.0/10', 'fd7a:115c:a1e0::/48', 'LocalSubnet') -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'Final Factory Unity editor 6000.0.71f1 (Inbound UDP)' -Group ${q(`Final Factory Unity editors ${SUFFIX}`)} -Direction Inbound -Program ${q(goneEditor)} -Protocol UDP -RemoteAddress @('100.64.0.0/10', 'fd7a:115c:a1e0::/48', 'LocalSubnet') -Action Allow -Profile Any | Out-Null
 `));
+// The check reads the pre-w8248 slot rule as one on a Public network (the warn stage's flag), before the rerun.
+const old = parseFirewallCheck(ps(firewallCheckScript([slots[0]], scratch, [], [slots[0]])));
+check(!!old && old.public.includes(slots[0]), "0. the check reads a pre-w8248 slot rule as taking the home network on a Public network", JSON.stringify(old && { public: old.public, from: old.from }));
 console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -UnityExe ${q(editor)} -GroupSuffix ${q(SUFFIX)}`).trim());
 
 const rulesOf = (exe: string) =>
@@ -82,6 +90,8 @@ const prof = (r: string) => r.split('|')[5].split(',').map((x) => x.trim()).sort
 // The runner's network type: on a Public one, check 5 shows the tailnet rule alone keeps the prompt away there.
 console.log(`network profiles: ${ps('@(Get-NetConnectionProfile | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join "; "').trim()}`);
 const before = new Map([...slots, editor, control].map((e) => [e, rulesOf(e)]));
+// The rerun replaced the old rules: no rule for the editor that is gone, and slot1-0's old one (DisplayName without ", home network", Profile Any with LocalSubnet) is not kept beside the new two.
+check(!rulesOf(goneEditor).length, '2. the rule of an editor that is gone is removed', rulesOf(goneEditor).join(' ; '));
 for (const e of [...slots, editor]) {
   const ours = before.get(e)!.filter((r) => r.split('|')[3].endsWith(SUFFIX));
   const inbound = ours.filter((r) => r.startsWith('Inbound|'));

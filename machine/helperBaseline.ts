@@ -154,7 +154,7 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     // w8248's warn stage: a slot or editor rule that takes the home network on a Public network too (an install from
     // before w8248) is said, as "ok (...)" so helperDrift keeps it out of the heal until lothsahn's go for the enforce stage.
     const pub = narrow ? list.filter((e) => has(read.public ?? [], e)).length : 0;
-    return pub ? `ok (home network on public networks ${pub} of ${list.length})` : 'ok';
+    return pub ? PUBLIC_HOME : 'ok';
   };
   // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
   // and missing at once, and it is the wide one a rebuild would narrow.
@@ -168,6 +168,23 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     // The administrators' key file is unreadable unelevated, so a placed key is root.json's record of it, said so.
     'install.portalSsh': key ? 'ok (recorded in root.json)' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
   };
+}
+
+/**
+ * w8248's warn value: a slot or editor rule that takes the home network on a Public network too (an install from before
+ * w8248). No count, so every machine still on it reads the same (review of #1972: a count made cross-machine noise).
+ */
+export const PUBLIC_HOME = 'ok (home network on public networks)';
+
+/**
+ * The flags at w8248's warn value, as "<flag> home network on public networks": not drift (the heal asks no one for them),
+ * but said on list_machines and the update's line, and helper_heal warn's or off's hold reads them, since firewall.ps1's
+ * rebuild narrows them (review of #1972).
+ */
+export function publicHomeWarnings(flags: Record<string, string>): string[] {
+  return Object.entries(flags)
+    .filter(([k, v]) => HELPER_KEYS.includes(k) && v === PUBLIC_HOME)
+    .map(([k]) => `${k.slice('install.'.length)} home network on public networks`);
 }
 
 /** The flags helperFlags writes (an older daemon's install.firewallGroups and yes/no portalSsh are not read as drift). */
@@ -208,10 +225,13 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   if (flags?.['install.helpers'] === 'pending') return 'helpers not read yet (w6913): the firewall read outlasted the hello; the next hello brings it';
   if (!flags?.['install.nodeRule']) return undefined;
   const drift = helperDrift(flags);
-  if (!drift.length) return undefined;
+  // w8248's warn stage: said, never drift; the next elevated install or update narrows them.
+  const pub = publicHomeWarnings(flags);
+  const pubLine = pub.length ? `take the home network on public networks too (w8248, an install from before it; the next elevated update narrows them): ${pub.map((w) => w.split(' ')[0]).join(', ')}` : undefined;
+  if (!drift.length) return pubLine && `helper rules ${pubLine}`;
   // lothsahn (w6913): "if declined, don't ask again until something new is missing"; the card keeps saying so.
   const declined = flags['install.healDeclined'];
-  return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator step was declined, failed or left this off on ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}`;
+  return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator step was declined, failed or left this off on ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}${pubLine ? `; rules that ${pubLine}` : ''}`;
 }
 
 /**

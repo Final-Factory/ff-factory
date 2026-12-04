@@ -55,7 +55,7 @@ import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, publicHomeWarnings, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigWritersMode, writersWords, WRITERS_UNREAD, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
@@ -2582,7 +2582,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // helper_heal warn or off (w6913 fourth review): an update, elevated or not, never rebuilds the rules while the node's,
   // ffu-server's, a slot's or an editor's rule reads open or unread, since firewall.ps1 would narrow it.
   const healSet = helperHealSetting(o.carry?.helperHeal);
-  const hold = isWin && o.firewall && o.update && healSet !== 'on' ? warnHoldsFirewall(true, healSet, await helperDriftNow(l, m)) : undefined;
+  const hold = isWin && o.firewall && o.update && healSet !== 'on' ? warnHoldsFirewall(true, healSet, await helperDriftNow(l, m, false, false, false, true)) : undefined;
   if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
@@ -3990,6 +3990,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
   if (reportClearsHealRecord(drift, declined)) clearHealRecord(l.root);
   const after = declined && drift.length ? `The heal's administrator prompt on ${declined.at.slice(0, 10)} was declined, failed or left these off (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
+  if (lastPublicHome.length) say(`Helper baseline (w8248): ${lastPublicHome.join(', ')} (an install from before w8248): not drift, so nothing asks for it; the next elevated install or update makes them from the home network on Private and Domain networks only.`);
   say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
 
@@ -3998,7 +3999,10 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
-async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false, baseline = false): Promise<string[] | undefined> {
+/** w8248: publicHomeWarnings of helperDriftNow's last Windows read, for the update's line. */
+let lastPublicHome: string[] = [];
+
+async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false, baseline = false, warnings = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
     if (!isWin) {
@@ -4010,6 +4014,9 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
     }
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
     const drift = helperDrift(flags);
+    // w8248 (review of #1972): helper_heal warn's or off's hold also reads the rules a rebuild would narrow that are not drift.
+    if (warnings) drift.push(...publicHomeWarnings(flags));
+    lastPublicHome = publicHomeWarnings(flags);
     // w6599: the read log's task, readable unelevated (its rights give Authenticated Users read)
     // w7218: and its folder admin-only, else `readLogTask folder-not-admin-only`, a drift of its own, so it is asked for again
     const v = readLog ? readLogTaskThere() : undefined;
@@ -4657,7 +4664,7 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   // The slot and editor rules (w6948): firewall.ps1 makes them from the tailnet and the home network, so a rebuild narrows
   // any of them still open to any address. This read does not check their addresses; the helper baseline's read does,
   // and its hold is the update's (warnHoldsFirewall), so a warn or off tools run rebuilds nothing while one is open.
-  const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m)) : undefined;
+  const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m, false, false, false, true)) : undefined;
   if (held) {
     if (heal === 'off') return;
     return say(`WARNING: player or editor rule (w6948, nothing changed): ${held}. machine_update helper_heal on makes them.`);

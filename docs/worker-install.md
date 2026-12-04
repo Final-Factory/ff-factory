@@ -1195,7 +1195,7 @@ makes the helpers" above):
 - the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
   or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
   `unread <n> of <m>`, ffu also `any address <n> of <m>`, and the slots and editors `any address <n> of <m>` for a rule
-  that takes more than the tailnet and LocalSubnet (w6948; drift, which the heal's remake narrows); `ok (home network on public networks <n> of <m>)` for a rule that takes LocalSubnet on the Public profile too (an install from before w8248; w8248's warn stage: said, not drift, until lothsahn's go for its enforce stage); `install.slotFile` `ok`, `missing` or `stale`;
+  that takes more than the tailnet and LocalSubnet (w6948; drift, which the heal's remake narrows); `ok (home network on public networks)` for a rule that takes LocalSubnet on the Public profile too (an install from before w8248; w8248's warn stage: said on `list_machines` and the update's line, not drift, until lothsahn's go for its enforce stage; helper_heal warn or off holds the rebuild while one reads so); `install.slotFile` `ok`, `missing` or `stale`;
   `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
