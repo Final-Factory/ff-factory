@@ -432,18 +432,20 @@ test('w8101 (r422 finding 6): the prune of the workers\' cache runs with their r
 });
 
 test('w8101 (r422 finding 2, r425): the warm folder is only ever one this account made closed; any other is moved aside untouched', async () => {
-  const { lockUvWarmDir } = await import('../machine/sharedCaches.ts');
+  const { lockUvWarmDir, runQuietEnv } = await import('../machine/sharedCaches.ts');
   const { execFile } = await import('node:child_process');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvlock-'));
   const win = process.platform === 'win32';
-  // The real PowerShell runs (Windows); icacls' Medium label is only recorded (a Low test run cannot set it).
+  // The real PowerShell runs (Windows), through the daemon's own runQuietEnv: its `out` carries stderr after stdout, where
+  // PowerShell's CLIXML progress records land (a run that kept only stdout hid that, be5e1b62 on LothDesktop). icacls'
+  // Medium label is only recorded (a Low test run cannot set it).
   const labels: string[][] = [];
   const run = (c: string, a: string[]) => {
     if (c === 'icacls') {
       labels.push(a);
       return Promise.resolve({});
     }
-    return new Promise<{ out?: string; error?: string }>((resolve) => execFile(c, a, { windowsHide: true }, (err, out, e) => resolve(err ? { error: String(e) || err.message } : { out: String(out) })));
+    return runQuietEnv(c, a, process.env);
   };
   const sddl = (p: string) => new Promise<string>((resolve) => execFile('powershell.exe', ['-NoProfile', '-Command', `(Get-Acl -LiteralPath '${p}').Sddl`], (_e, out) => resolve(String(out).trim())));
   try {
@@ -493,6 +495,28 @@ test('w8101 (r422 finding 2, r425): the warm folder is only ever one this accoun
     const r3 = await lockUvWarmDir(dir, run, 'PC\\daemon');
     assert.equal(r3.refuse, undefined);
     assert.ok(fs.statSync(r3.moved!).isFile() && fs.statSync(dir).isDirectory());
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w8101: the warm folder lock reads its answer past PowerShell\'s CLIXML progress on stderr, and names its error', { skip: process.platform !== 'win32' && 'the PowerShell half runs on Windows only' }, async () => {
+  const { lockUvWarmDir, uvPsError } = await import('../machine/sharedCaches.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvlockans-'));
+  // What runQuietEnv answered on LothDesktop (be5e1b62, 2026-12-04T13:36): stdout, then stderr's progress record.
+  const progress = '#< CLIXML\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules for first use.</AV></PR></MS></Obj></Objs>';
+  const said = (out: string, error?: string) => (c: string) => Promise.resolve(c === 'icacls' ? {} : { out, ...(error ? { error } : {}) });
+  try {
+    const dir = path.join(tmp, 'uv-warm');
+    assert.deepEqual(await lockUvWarmDir(dir, said(`made \n\n${progress}`), 'PC\\daemon'), {});
+    assert.deepEqual(await lockUvWarmDir(dir, said(`kept\n\n${progress}`), 'PC\\daemon'), {});
+    assert.deepEqual(await lockUvWarmDir(dir, said(`made uv-warm.old-1-ab\n\n${progress}`), 'PC\\daemon'), { moved: path.join(tmp, 'uv-warm.old-1-ab') });
+    // No answer: refused, naming PowerShell's error rather than its progress XML.
+    const err = `#< CLIXML\n<Objs Version="1.1.0.1"><Obj S="progress" RefId="0"></Obj><S S="Error">Rename-Item : Access is denied_x000D__x000A_</S><S S="Error">At line:7 char:3_x000D__x000A_</S></Objs>`;
+    const r = await lockUvWarmDir(dir, said(`\n${err}`, err), 'PC\\daemon');
+    assert.equal(r.refuse, `${dir}: Rename-Item : Access is denied At line:7 char:3`);
+    assert.match((await lockUvWarmDir(dir, said(`\n${progress}`), 'PC\\daemon')).refuse!, /: no answer$/);
+    assert.equal(uvPsError('plain words\n'), 'plain words');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

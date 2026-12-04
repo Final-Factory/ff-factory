@@ -19,6 +19,7 @@ on:
       - '**/*.ps1'
       - 'machine/**'
       - 'server/noFollowDelete.test.ts'
+      - 'server/uvWarm.test.ts'
       - 'scripts/worker/worker.ts'
       - 'scripts/worker/giveList.test.ts'
       - 'scripts/worker/ownerWalk.ts'
