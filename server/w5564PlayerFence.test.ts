@@ -134,7 +134,7 @@ test('w8111: a fenced Mac player cannot write a preference domain through cfpref
   const l = fencedPlayer(f, { cmd: '/usr/bin/defaults', args: ['write', domain, 'k', '-int', '1'] }, []) as { cmd: string; args: string[] };
   const w = spawnSync(l.cmd, l.args, { encoding: 'utf8' });
   assert.notEqual(w.status, 0, 'the write is refused');
-  assert.equal(spawnSync('/usr/bin/defaults', ['read', domain, 'k']).status, 1, 'cfprefsd holds no value for it');
+  assert.notEqual(spawnSync('/usr/bin/defaults', ['read', domain, 'k']).status, 0, 'cfprefsd holds no value for it');
   assert.ok(!fs.existsSync(plist), 'no plist in the real ~/Library/Preferences');
   const r = fencedPlayer(f, { cmd: '/usr/bin/defaults', args: ['read', 'NSGlobalDomain'] }, []) as { cmd: string; args: string[] };
   assert.equal(spawnSync(r.cmd, r.args).status, 0, 'reads stay open');

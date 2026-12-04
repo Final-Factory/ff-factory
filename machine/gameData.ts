@@ -139,7 +139,7 @@ export const workerPlayerHomeDir = (root: string) => path.join(root, 'gamedata-h
  * client lib is found under ~/.steam), macOS CFFIXED_USER_HOME=<it> (Foundation's home follows it; HOME stays).
  * PlayerPrefs on macOS do NOT follow it: cfprefsd writes them to the person's real ~/Library/Preferences plist (w8111,
  * measured in w5605 on m3), so a daemon-started Mac player is kept out of it by the player fence's preference-write deny
- * (machine/playerFence.ts playerSeatbeltProfile), and a worker-started one by the worker fence's (workerPrefFence, w5659). None on Windows
+ * (machine/playerFence.ts playerSeatbeltProfile), and a worker-started one by the worker fence's when it is on (workerPrefFence, w5659). None on Windows
  * (nothing moves HKCU), without FF_PLAYER_HOME or FF_GAME_DATA_DIR, when the environment already sets that variable, or for a
  * build that does not read FF_GAME_DATA_DIR (`reads` false or unknown): an older build keeps its data root under the home,
  * where savesDirsFor and the live view look for it.
