@@ -108,6 +108,16 @@ are left off in two cases:
 - No test runs twice, and no job is added.
 - The collector lists ffu's artifacts unfiltered, because their names differ by job, and picks the ones with this prefix.
   ffu has its own budget of 12 downloads and 5 pages per look, so the game's artifacts never wait on ffu's.
+- Each job empties `$RUNNER_TEMP/ffu-test-results` before its tests (w8158, ffu PR #1711). Before that fix, the Windows
+  runners did not always empty their temp folder between jobs. Later artifacts carried earlier jobs' records again: one
+  gate-gpu artifact from ffu-lothdesktop-2 held 34 records, and 33 of them were old.
+- One record file is one run wherever it is found (w8158). The table `ci_files` maps each file name to the run it counted.
+  The oldest artifact that holds a file is the one that wrote it, and only that copy is kept: a later artifact's copy is
+  skipped, and an older artifact read after a later one replaces it. Its run key stays `gh:<artifact>:<file>`.
+- `dedupeCiFiles` ran once per database (meta `ci_files_deduped`) on the copies stored before `ci_files`, and logged
+  what it dropped. As measured on 2026-12-04, that was 1,244 runs out of 1,619 from 375 files, with 2,089 of 2,345 ffu
+  CI failures. A dropped copy's cases come out of `test_days` by the whole record. When every copy of a file is a main
+  run's, only its failures are known, so its passes stay in the day counts (`inexact` in the log line).
 - `runs.mode` is the job and OS (`gate-Linux`).
 - The source comes from `ffuSourceOf`:
   - a pull request's run is `pr-gate`;

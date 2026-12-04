@@ -1625,6 +1625,7 @@ export class Daemon {
       const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line));
       let breakerFence: PlayerFence | undefined;
       this.compileBreaker = new CacheBreaker(realBreakerDeps({
+        root,
         sccache: () => (env('FF_SCCACHE') ? own() : undefined),
         fence: () => (breakerFence ??= playerFenceFor()),
         dir: () => env('FF_COMPILE_CACHE_DIR'),

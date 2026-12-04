@@ -72,7 +72,7 @@ process.exit(r.status ?? 1);
   const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, TMPDIR: dir, GH_TOKEN: 'w8105-secret', FF_SCCACHE: '/w/tools/sccache-0.20.1/sccache', SCCACHE_CONF: '/w/conf', NODE_OPTIONS: '--require /w/evil.js' };
   const port = await listener(t);
   const tmpOf = path.join(dir, 'slot1', 'sccache-tmp');
-  const d = realBreakerDeps({ sccache: () => own, fence: () => fence, env, dir: () => dir, url: () => 'http://c:1', slots: () => [], platform: 'linux', log: () => {} });
+  const d = realBreakerDeps({ root: dir, sccache: () => own, fence: () => fence, env, dir: () => dir, url: () => 'http://c:1', slots: () => [], platform: 'linux', log: () => {} });
   const slot = { id: 'slot1', port, checkout: '/w/slot1/ffu', tmp: tmpOf };
   assert.deepEqual(await d.inspect(slot), { remote: true });
   assert.equal(await d.dropRemote(slot), true);
@@ -82,7 +82,8 @@ process.exit(r.status ?? 1);
     ['/opt/ff-landlock.py', '--rw', '/dev', '--rw', '/proc', '--', own, '--stop-server'],
   ], 'nothing opened to writes but /dev and /proc');
   for (const r of runs) {
-    const keys = Object.keys(r.env).filter((k) => !k.startsWith('__CF'));
+    // node adds NODE_V8_COVERAGE to every child it spawns under coverage (CI), and macOS __CF_USER_TEXT_ENCODING
+    const keys = Object.keys(r.env).filter((k) => !k.startsWith('__CF') && k !== 'NODE_V8_COVERAGE');
     assert.deepEqual(keys.sort(), ['HOME', 'PATH', 'SCCACHE_SERVER_PORT', 'TMPDIR'], JSON.stringify(r.env));
     assert.equal(r.env.SCCACHE_SERVER_PORT, String(port));
     assert.equal(r.env.HOME, dir);
@@ -101,7 +102,7 @@ test('a swapped tools/ program is never run by the daemon: the breaker is off, w
   let placed = false;
   const own = daemonOwnSccache(appDir, (l) => void lines.push(l), () => placed);
   const ffSccache = () => toolsExe;
-  const d = realBreakerDeps({ sccache: () => (ffSccache() ? own() : undefined), fence: () => ({ kind: 'none' }), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const d = realBreakerDeps({ root: dir, sccache: () => (ffSccache() ? own() : undefined), fence: () => ({ kind: 'none' }), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const port = await listener(t);
   const slot = { id: 'slot1', port, checkout: '/w/slot1/ffu', tmp: path.join(dir, 'slot1', 'sccache-tmp') };
   assert.equal(d.url(), undefined, 'nothing to watch until the own copy is placed');
@@ -127,7 +128,7 @@ test('a swapped tools/ program is never run by the daemon: the breaker is off, w
 
 test('a fence that cannot run turns the breaker off with one line, and runs nothing', async () => {
   const lines: string[] = [];
-  const d = realBreakerDeps({ sccache: () => '/nowhere/sccache', fence: () => ({ kind: 'unavailable', why: 'probe failed' }), dir: () => '/c', url: () => 'http://c:1', slots: () => [], log: (l) => void lines.push(l) });
+  const d = realBreakerDeps({ root: '/c', sccache: () => '/nowhere/sccache', fence: () => ({ kind: 'unavailable', why: 'probe failed' }), dir: () => '/c', url: () => 'http://c:1', slots: () => [], log: (l) => void lines.push(l) });
   assert.equal(d.url(), undefined);
   assert.equal(d.url(), undefined);
   assert.equal(lines.length, 1);
@@ -138,11 +139,12 @@ test('a fence that cannot run turns the breaker off with one line, and runs noth
 test('a real write attempt from the daemon\'s sccache run is stopped by the player fence, where the fence runs', { skip: (() => { const f = playerFenceFor(); return f.kind === 'none' || f.kind === 'unavailable' ? `no player fence here (${f.kind}${f.kind === 'unavailable' ? `: ${f.why}` : ''})` : false; })() }, async (t) => {
   const fence = playerFenceFor();
   // a folder outside the temp and cache folders Seatbelt leaves writable, and outside /dev and /proc
+  // under the repo, whose package.json says "type": "module": the stand-in is ESM there, so it has no require
   const dir = fs.mkdtempSync(path.join(process.cwd(), '.w8105-fence-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   if (fence.kind === 'seatbelt') assert.ok(![fence.darwinTemp, fence.darwinCache].some((p) => dir.startsWith(p + path.sep)), dir);
   const target = path.join(dir, 'written');
-  const exe = script(path.join(dir, 'bin', 'sccache'), `try { require('node:fs').writeFileSync(process.argv[2], 'x'); process.stdout.write('wrote'); } catch (e) { process.stdout.write('refused ' + e.code); }\n`);
+  const exe = script(path.join(dir, 'bin', 'sccache'), `try { process.getBuiltinModule('node:fs').writeFileSync(process.argv[2], 'x'); process.stdout.write('wrote'); } catch (e) { process.stdout.write('refused ' + e.code); }\n`);
   const control = path.join(dir, 'control');
   assert.equal(await runDaemonSccache({ kind: 'none' }, exe, [control], 1, { ms: 20000 }), 'wrote', 'the stand-in writes when unfenced');
   assert.ok(fs.existsSync(control));
