@@ -81,7 +81,7 @@ const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DI
 export const SLOT_SCCACHE_NAMES = [
   'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_SERVER_PORT', 'SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT',
   'SCCACHE_ALLOW_INCREMENTAL', 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CONF', 'SCCACHE_SKIP_CACHE_CHECK',
-  'SCCACHE_CACHE_READ_TIMEOUT_SECS',
+  'SCCACHE_CACHE_READ_TIMEOUT_SECS', 'SCCACHE_DIRECT',
 ] as const;
 
 /**
@@ -453,6 +453,11 @@ export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr
     ['SCCACHE_ALLOW_INCREMENTAL', '1'],
     // a build goes on when the server's own I/O fails, as a plain build would
     ['SCCACHE_IGNORE_SERVER_IO_ERROR', '1'],
+    // w8218: no preprocessor (direct) mode. sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, and
+    // a Low-fenced worker (BEAST) may not create a folder in the Medium-labelled machine cache: every C/C++ compile (meshopt's
+    // cc-rs step) failed with a cache error. Every platform, not only Windows: a READ_ONLY slot writes nothing in the machine
+    // folder by design, and the C/C++ object keys are the preprocessed-output ones either way, so the runners' entries still hit.
+    ['SCCACHE_DIRECT', 'false'],
   ];
 }
 

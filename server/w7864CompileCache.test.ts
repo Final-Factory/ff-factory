@@ -117,6 +117,7 @@ test('take (Windows, a port per slot): the local level alone, READ_ONLY, the slo
     'export SCCACHE_IDLE_TIMEOUT=600',
     'export SCCACHE_ALLOW_INCREMENTAL=1',
     'export SCCACHE_IGNORE_SERVER_IO_ERROR=1',
+    'export SCCACHE_DIRECT=false',
     'export CARGO_PROFILE_DEV_DEBUG=line-tables-only',
     "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'",
   ]);
@@ -281,7 +282,7 @@ test('take: a slot with no port (an agent the daemon did not start) runs without
   assert.deepEqual(a.started, []);
   assert.match(a.said[0]!, /WARNING: slot3 has no compile cache server port/);
   assert.deepEqual(lines({ env: { sccache: ENV.sccache, dir: ENV.dir } }).out, [UNSET], 'no ports at all');
-  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 11, 'slot03 is slot 3');
+  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 12, 'slot03 is slot 3');
 });
 
 test('slotCacheEnv reads FF_SCCACHE_SLOT_PORTS: whole `n:port` pairs, anything else left out', () => {
@@ -309,7 +310,7 @@ test('take: a missing or unreadable cache folder, or a missing program, adds not
   assert.deepEqual(lines({ slot: 'other' }).out, [UNSET]);
   const dir = tmpDir('w7864-');
   assert.deepEqual(lines({ env: { ...ENV, dir: path.join(dir, 'missing') }, dirOk: undefined, sccacheOk: () => true }).out, [UNSET], 'the real folder check');
-  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 11);
+  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 12);
 });
 
 test('take on Windows: the base dirs are joined with ; and every path is written with forward slashes', () => {
@@ -558,7 +559,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   assert.equal(starts.length, 2, 'once with the remote level, once without');
   assert.equal(starts[0]!.SCCACHE_CONF, starts[1]!.SCCACHE_CONF, 'the same file');
   assert.deepEqual(calls, ['stop port 4703', 'stop port 4703'], 'the server on the slot port is stopped before each try');
-  assert.equal(a.out.length, 12, 'the printed lines are the local level\'s and the conf file\'s');
+  assert.equal(a.out.length, 13, 'the printed lines are the local level\'s and the conf file\'s');
   assert.ok(!a.out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(a.tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'what stays on disk is what the working server has: no remote level');
   assert.match(a.said.join(''), /compile cache server http:\/\/192\.168\.1\.5:8791 could not be used by this slot's sccache: this build uses the local compile cache only/);
@@ -574,7 +575,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   calls.length = 0;
   const c = lines({ env: web, stop, start: (_e, env) => !confRemote(env) });
   assert.deepEqual(calls, []);
-  assert.equal(c.out.length, 12);
+  assert.equal(c.out.length, 13);
   // no remote level, no second try
   starts.length = 0;
   lines({ stop, start: (_e, env) => (starts.push(env), false) });
@@ -1245,7 +1246,7 @@ test('take: the cargoEnv names are exported after the cache lines, only with the
   const { out, started } = lines({ env: { ...ENV, cargoEnv: { CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_DEV_LTO: 'off' } } });
   assert.deepEqual(out.slice(-2), ['export CARGO_PROFILE_DEV_DEBUG=0', 'export CARGO_PROFILE_DEV_LTO=off']);
   assert.ok(!Object.keys(started[0]!.env).some((k) => k.startsWith('CARGO_')), 'the server\'s environment is the cache\'s, the build\'s CARGO_* are the client\'s');
-  assert.equal(lines({ env: { ...ENV, cargoEnv: {} } }).out.length, 9, 'an empty cargoEnv exports none');
+  assert.equal(lines({ env: { ...ENV, cargoEnv: {} } }).out.length, 10, 'an empty cargoEnv exports none');
   // no cache set up, on any path: the unset line names RUSTC_WRAPPER, every SCCACHE_* name and the cargoEnv names (a configured one and CI's)
   const custom = { sccache: '/s', cargoEnv: { CARGO_PROFILE_DEV_LTO: 'off' } };
   for (const o of [lines({ env: custom }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, slot: 'main' }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, sccacheOk: () => false }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, dirOk: () => false }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv, ports: {} } }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, start: () => false })]) {
