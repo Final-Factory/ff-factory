@@ -1319,7 +1319,7 @@ const chainEnv = (dir: string) => {
 test('realBreakerDeps (stand-in program): a server is the slot\'s with the remote level when it is ReadOnly, holds the slot\'s checkout among its base dirs and says Multi-level; nothing listening, another\'s and a ReadWrite one are not found, and no server is started', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-breaker-', t);
   const exe = fakeSccache(dir);
-  const d = realBreakerDeps({ sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const d = realBreakerDeps({ root: dir, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const slot = (port: number, id = 'slot1') => ({ id, port, checkout: `/w/${id}/ffu`, tmp: path.join(dir, `tmp-${id}`) });
   const sccacheChain = chainEnv(dir);
   const remote = await fakeServer(t, exe, { SCCACHE_DIR: dir, ...sccacheChain });
@@ -1332,9 +1332,9 @@ test('realBreakerDeps (stand-in program): a server is the slot\'s with the remot
   const free = await reservePort();
   assert.equal(await d.inspect(slot(free)), undefined);
   assert.equal(await listening(free), false, 'asking started nothing');
-  assert.equal(await realBreakerDeps({ sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).inspect(slot(remote)), undefined, 'no sccache placed');
+  assert.equal(await realBreakerDeps({ root: dir, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).inspect(slot(remote)), undefined, 'no sccache placed');
   assert.equal(d.url(), 'http://c:1');
-  assert.equal(realBreakerDeps({ sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
+  assert.equal(realBreakerDeps({ root: dir, sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
 });
 
 test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf file local-only, stops the server and leaves the marker, and starts nothing: the daemon never runs --start-server (it is not inside the fence a build is)', { ...posixOnly }, async (t) => {
@@ -1343,7 +1343,7 @@ test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf f
   const log = path.join(dir, 'argv.log');
   const tmp = path.join(dir, 'slot1', 'sccache-tmp');
   fs.mkdirSync(tmp, { recursive: true });
-  const d = realBreakerDeps({ sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const d = realBreakerDeps({ root: dir, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const env = { ...chainEnv(tmp), SCCACHE_DIR: dir };
   const port = await fakeServer(t, exe, env);
   const slot = { id: 'slot1', port, checkout: '/w/slot1/ffu', tmp };
@@ -1368,9 +1368,9 @@ test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf f
   assert.equal(slotServerOk(exe, slotEnv(dir, port, { SCCACHE_CONF: env.SCCACHE_CONF, SCCACHE_BASEDIRS: env.SCCACHE_BASEDIRS })), true);
   // no program placed: nothing is done; a program that cannot be run with nothing listening: the file is local-only and the marker left
   const dead = { id: 'slot2', port: await reservePort(), checkout: '/w/slot2/ffu', tmp: path.join(dir, 'slot2', 'sccache-tmp') };
-  assert.equal(await realBreakerDeps({ sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).dropRemote(dead), false);
+  assert.equal(await realBreakerDeps({ root: dir, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).dropRemote(dead), false);
   assert.ok(!fs.existsSync(dead.tmp));
-  const broken = realBreakerDeps({ sccache: () => path.join(dir, 'no-such-sccache'), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const broken = realBreakerDeps({ root: dir, sccache: () => path.join(dir, 'no-such-sccache'), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   assert.equal(await broken.dropRemote(dead), true);
   assert.ok(fs.existsSync(path.join(dead.tmp, REMOTE_TRIPPED_FILE)));
   // a server that does not go: false, the marker not left (the next look tries again)
@@ -1788,6 +1788,7 @@ test('RunnerCacheFiles (w8107): on win32 a runner folder spelled with another ca
     read: (f) => disk.get(k(f)),
     write: (f, text) => void disk.set(k(f), text),
     remove: (f) => (removes++, void disk.delete(k(f))),
+    ownFolder: () => undefined, // an in-memory disk: every folder is a real one
     log: (l) => void logs.push(l),
   });
   await files.tick();
@@ -2084,7 +2085,7 @@ test('real sccache: a cache server that accepts and never answers: the breaker s
   assert.ok(a.out.includes('export SCCACHE_CACHE_READ_TIMEOUT_SECS=2'), a.out.join('\n'));
   assert.equal(stats().cache_location, 'Multi-level (2 levels)');
   const log: string[] = [];
-  const b = new CacheBreaker(realBreakerDeps({ sccache: () => REAL!, dir: () => cache, url: () => stalled, slots: () => [{ id: 'slot1', port, checkout, tmp }], log: (l) => void log.push(l) }));
+  const b = new CacheBreaker(realBreakerDeps({ root: dir, sccache: () => REAL!, dir: () => cache, url: () => stalled, slots: () => [{ id: 'slot1', port, checkout, tmp }], log: (l) => void log.push(l) }));
   const t0 = Date.now();
   await b.tick();
   assert.equal(b.failures, 1);
@@ -2150,4 +2151,25 @@ test('RunnerCacheFiles (w8107): a new daemon remembers a file it finds as it sho
   assert.ok(!fs.existsSync(file(a)), 'a leaves the list: the remembered file is removed');
   assert.ok(fs.existsSync(file(b)));
   assert.equal(logs.filter((l) => l.includes(file(a)) && /removed/.test(l)).length, 1);
+});
+
+test('RunnerCacheFiles (w8107 with w8106): a stale file is not removed through a work folder a job swapped for a link; said once, the outside file stays', async (t) => {
+  if (process.platform === 'win32') return; // a symlink needs a privilege there; the junction case is w8106's own test
+  const w = rootedRunners(t);
+  const a = w.mk(path.join(w.root, 'ffu-runners', 'a'));
+  w.set([a]);
+  await w.files.tick();
+  const work = path.join(a, '_work');
+  assert.ok(fs.existsSync(path.join(work, RUNNER_CACHE_FILE)));
+  const elsewhere = path.join(w.outside, 'elsewhere');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.writeFileSync(path.join(elsewhere, RUNNER_CACHE_FILE), 'not ours\n');
+  fs.rmSync(work, { recursive: true });
+  fs.symlinkSync(elsewhere, work);
+  w.set([]);
+  await w.files.tick();
+  await w.files.tick();
+  assert.equal(fs.readFileSync(path.join(elsewhere, RUNNER_CACHE_FILE), 'utf8'), 'not ours\n', 'nothing removed through the link');
+  assert.equal(w.logs.filter((l) => /could not remove the stale .* \(w8107\)/.test(l)).length, 1, 'said once');
+  assert.ok(!w.logs.some((l) => /removed .*no longer a runner/.test(l)));
 });
