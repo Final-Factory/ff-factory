@@ -1227,20 +1227,24 @@ with `rd` (w6264). The guard (`server/junctionRmWarn.ts`, from `server/guard.ts`
   `$TEMP`, `$HOME`, `~`, drive paths, relative paths after `cd`, and the string of `bash -c` / `sh -c`); other variables,
   substitutions and globs are not judged; since w8074's review also an `rm` after a shell keyword (`then`, `do`, `!`), in
   `( … )` or `{ …; }`, behind `timeout`, `nice`, `env` or `sudo` with their options, and in `eval`. Since w8083 (reviews
-  w8093 and w8109) the command is cut into commands and the shell's structure (`shellTokens`), and the folder follows
-  it: a `cd` inside `( … )` ends at its `)` (a `)` after a quoted word too: `(cd x && git commit -m "m"); rm -rf y`);
-  a `cd` in `{ …; }` carries on; a `cd` in a pipeline stage reaches neither the next stage nor the next command (bash
-  runs each stage in a subshell), and that holds at each level, so `(cd x && git log | head); rm -rf y` is judged as
-  `./y` and `ls | (cd a; rm -rf b)` as `a/b`. A `$( … )`, `$(( … ))`, backquotes, `<( … )`, `>( … )` and an array
-  `name=( … )` are one word whole: their `;`, `|`, `(` and `)` are not this shell's, and a `cd` inside them changes
-  no folder here. A function's `()` is no bracket, and a redirection (`2>/dev/null`, `> log`) is no path to rm. A `)`
-  with no `(` (a `case` pattern) forgets the folder, so a relative path after it is not judged, and an `eval` whose
-  string runs `cd` forgets the folder after it. Not read (the command runs, nothing is refused; w8074's, w8080's,
-  w8093's and w8109's reviews): `eval` nested more than 3 deep; a relative path in a `case` branch after its pattern's
-  `)` (an absolute one is read, on the pattern's line or its own); an `rm` inside `$( … )`, backquotes, `<( … )`,
-  `>( … )` or `name=( … )`; an `rm` after `xargs`; a `bash -c` nested inside another one's double quotes (`\"`: the
-  word splitter closes the quote there). Read wrongly: a here-document's body is read as commands, so an `rm -rf`
-  line in it may be refused though it only goes to a file;
+  w8093, w8109 and w8116) the command is cut into commands and the shell's structure (`shellTokens`), and the folder
+  follows it: a `cd` inside `( … )` ends at its `)` (a `)` after a quoted word too: `(cd x && git commit -m "m"); rm
+  -rf y`); a `cd` in `{ …; }` carries on; a `cd` in a pipeline stage reaches neither the next stage nor the next
+  command (bash runs each stage in a subshell), and that holds at each level, so `(cd x && git log | head); rm -rf y`
+  is judged as `./y` and `ls | (cd a; rm -rf b)` as `a/b`. A function's body (`f() { … }`, `f() ( … )`, `function f
+  { … }`) runs nothing where it is defined, so its `cd` is dropped at its end; a later call of a function whose body
+  ran `cd` forgets the folder. A `$( … )`, `$(( … ))`, backquotes, `$'…'`, `<( … )`, `>( … )` and an array `name=( …
+  )` are one word whole, and a `(` inside a word (an extglob `@(a|b)`) is text to its `)`: their `;`, `|`, `(` and `)`
+  are not this shell's, and a `cd` inside them changes no folder here. A redirection (`2>/dev/null`, `> log`) is no
+  path to rm, and an `eval` whose string runs `cd` forgets the folder after it. **The safe default:** where the
+  brackets cannot be classified (a `case` command, whose patterns end in a bare `)`; a bracket that closes nothing or
+  the other kind; one left open), the whole command is read flat, as main read it before w8083: the folder carries
+  through every bracket and pipe. Not read (the command runs, nothing is refused; w8074's, w8080's, w8093's, w8109's
+  and w8116's reviews): `eval` nested more than 3 deep; an `rm` inside `$( … )`, backquotes, `<( … )`, `>( … )` or
+  `name=( … )`; an `rm` after `xargs`; a `bash -c` nested inside another one's double quotes (`\"`: the word splitter
+  closes the quote there). Read wrongly: a here-document's body is read as commands, so an `rm -rf` line in it may be
+  refused though it only goes to a file; and read flat, a `cd` inside `( … )` of a command with a `case` carries on,
+  as on main;
 - a drive's root as the target (`rm -rf V:/`) gets no `rd` command (its quoted `"V:\"` would read as an escaped quote in
   bash): the refusal says to delete only the folders on it you made;
 - it walks each one for a link by folder entry, never following one, within one budget for the whole command (20,000

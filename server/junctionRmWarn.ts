@@ -122,12 +122,15 @@ export type ShellToken =
   | { k: 'pipe' }
   /** `;`, `;;`, `&&`, `||`, `&` or a newline. */
   | { k: 'sep' }
-  /** A subshell's `(` and `)`. */
-  | { k: 'open' }
+  /** A subshell's `(` and `)`; `fn` names the function whose body it is (`f() ( … )`). */
+  | { k: 'open'; fn?: string }
   | { k: 'close' }
-  /** A group's `{` and `}`: no subshell, a `cd` inside it carries on. */
-  | { k: 'gopen' }
+  /** A group's `{` and `}`: no subshell, a `cd` inside it carries on; `fn` names the function whose body it is. */
+  | { k: 'gopen'; fn?: string }
   | { k: 'gclose' };
+
+/** A function's header before its body's bracket: `f()`, `f ()`, `function f`, `function f()`. */
+const FN_HEADER = /^(?:function\s+([^\s()]+)(?:\s*\(\))?|([^\s()]+)\s*\(\))\s*$/;
 
 /** The index of the `)` that closes the `(` at `i`, quotes, escapes and backquotes inside skipped (the end of `s` if none). */
 function closingParen(s: string, i: number): number {
@@ -160,6 +163,11 @@ export function shellTokens(cmd: string): ShellToken[] {
     buf = '';
   };
   const wordStart = () => buf === '' || /\s$/.test(buf);
+  /** The name of the function whose header `buf` holds, before its body's bracket. */
+  const fnName = (): string | undefined => {
+    const m = FN_HEADER.exec(buf.trim());
+    return m ? (m[1] ?? m[2]) : undefined;
+  };
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
     const n = cmd[i + 1];
@@ -174,6 +182,10 @@ export function shellTokens(cmd: string): ShellToken[] {
     } else if ((c === '$' || c === '<' || c === '>' || c === '=') && n === '(') {
       i = closingParen(cmd, i + 1);
       buf += c === '=' ? '=$SUB' : c === '$' ? '$SUB' : ' $SUB';
+    } else if (c === '$' && n === "'" && q !== '"') {
+      // ANSI-C quoting `$'…'`, where `\'` is a quote inside (review w8116 D): one word whose value is not judged.
+      for (i += 2; i < cmd.length && cmd[i] !== "'"; i++) if (cmd[i] === '\\') i++;
+      buf += '$SUB';
     } else if (c === '`') {
       for (i++; i < cmd.length && cmd[i] !== '`'; i++) if (cmd[i] === '\\') i++;
       buf += '$SUB';
@@ -194,18 +206,24 @@ export function shellTokens(cmd: string): ShellToken[] {
       if (n === c || (c === ';' && n === '&')) i++;
       flush();
       out.push({ k: 'sep' });
-    } else if (c === '(' && n === ')') {
-      buf += '()'; // `f()`: a function's header
-      i++;
+    } else if (c === '(' && (n === ')' || !wordStart())) {
+      // Inside a word (`@(a|b)`, `f()`) or `()`: no subshell; kept as text whole (review w8116 A).
+      const e = closingParen(cmd, i);
+      buf += cmd.slice(i, e + 1);
+      i = e;
     } else if (c === '(' && wordStart()) {
+      const fn = fnName();
+      if (fn !== undefined) buf = '';
       flush();
-      out.push({ k: 'open' });
+      out.push(fn !== undefined ? { k: 'open', fn } : { k: 'open' });
     } else if (c === ')') {
       flush();
       out.push({ k: 'close' });
-    } else if (c === '{' && (n === undefined || /\s/.test(n)) && (buf.trim() === '' || /\)\s*$/.test(buf))) {
+    } else if (c === '{' && (n === undefined || /\s/.test(n)) && (buf.trim() === '' || fnName() !== undefined)) {
+      const fn = fnName();
+      if (fn !== undefined) buf = '';
       flush();
-      out.push({ k: 'gopen' });
+      out.push(fn !== undefined ? { k: 'gopen', fn } : { k: 'gopen' });
     } else if (c === '}' && buf.trim() === '' && (n === undefined || /[\s;|&)]/.test(n))) {
       flush();
       out.push({ k: 'gclose' });
@@ -219,50 +237,19 @@ export function shellTokens(cmd: string): ShellToken[] {
 export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 0): string[] {
   const out: string[] = [];
   let cwd = ctx.cwd;
-  // w8083 (reviews w8093, w8109): one frame per subshell `( … )` or group `{ … }`. A subshell's `)` brings back the folder
-  // its `(` saw; a group's `}` keeps the folder. Each pipeline stage runs in a subshell, so at each `|`, and at the end of
-  // a piped statement, the folder goes back to the one the pipeline started in, at that frame's level only. A `)` with no
-  // `(` (a case pattern) forgets the folder.
-  interface Frame {
-    saved: string | undefined;
-    group: boolean;
-    pipeStart: string | undefined;
-    piped: boolean;
-  }
-  const stack: Frame[] = [];
-  let fr: Frame = { saved: cwd, group: false, pipeStart: cwd, piped: false };
-  for (const tok of shellTokens(cmd)) {
-    if (tok.k === 'pipe') {
-      fr.piped = true;
-      cwd = fr.pipeStart;
-      continue;
-    }
-    if (tok.k === 'sep') {
-      if (fr.piped) cwd = fr.pipeStart;
-      fr.pipeStart = cwd;
-      fr.piped = false;
-      continue;
-    }
-    if (tok.k === 'open' || tok.k === 'gopen') {
-      stack.push(fr);
-      fr = { saved: cwd, group: tok.k === 'gopen', pipeStart: cwd, piped: false };
-      continue;
-    }
-    if (tok.k === 'close' || tok.k === 'gclose') {
-      if (fr.piped) cwd = fr.pipeStart;
-      const outer = stack.pop();
-      if (!outer) {
-        // A `)` with no `(`: where the shell is is not known. A stray `}` changes no folder.
-        if (tok.k === 'close') cwd = undefined;
-        fr = { saved: cwd, group: false, pipeStart: cwd, piped: false };
-        continue;
-      }
-      if (tok.k === 'close') cwd = fr.saved;
-      fr = outer;
-      continue;
-    }
+  // w8083 (reviews w8093, w8109, w8116): one frame per subshell `( … )`, group `{ … }` or function body. A subshell's `)`
+  // and a function body's end bring back the folder its start saw (a definition runs nothing); a group's `}` keeps it.
+  // Each pipeline stage runs in a subshell, so at each `|`, and at the end of a piped statement, the folder goes back to
+  // the one the pipeline started in, at that frame's level only. Calling a function whose body ran `cd` forgets the
+  // folder. Where the brackets cannot be classified (a `case` command, whose patterns end in a bare `)`, a bracket that
+  // closes nothing or the wrong kind, or one left open) the whole command is read flat, the way main read it: the folder
+  // carries through every bracket and pipe.
+  let verb = '';
+  /** Judge one simple command in `cwd`, which a `cd` changes; sets `verb`. */
+  const judgeCmd = (text: string) => {
+    verb = '';
     {
-      let stage = tok.text;
+      let stage = text;
       for (let n = 0; n < 5 && stage.search(SUBSTITUTION) >= 0; n++) stage = stage.replace(SUBSTITUTION, '$$SUB');
       const ws = words(stage);
       // w8074: a subshell's or group's brackets are no words of the command (`(rm -rf a)`, `{ rm -rf a; }`).
@@ -283,7 +270,7 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
             if (x === 'timeout' && w[i] !== undefined && /^[0-9.]+[smhd]?$/.test(unquote(w[i]))) i++;
           } else break;
         }
-        const verb = w[i] ? verbOf(w[i]) : '';
+        verb = w[i] ? verbOf(w[i]) : '';
         const args = w.slice(i + 1);
         // w8074: `eval "rm -rf a"` runs its words as a command.
         if (verb === 'eval' && depth < 3) {
@@ -327,7 +314,59 @@ export function rmRecursiveTargets(cmd: string, ctx: JunctionRmContext, depth = 
         }
       }
     }
+  };
+  interface Frame {
+    saved: string | undefined;
+    kind: 'sub' | 'group' | 'fn';
+    /** The function's name, for a body. */
+    name?: string;
+    /** A `cd` ran in this frame or one inside it. */
+    cd: boolean;
+    pipeStart: string | undefined;
+    piped: boolean;
   }
+  const toks = shellTokens(cmd);
+  const structured = (): boolean => {
+    const stack: Frame[] = [];
+    const cdFns = new Set<string>();
+    let fr: Frame = { saved: cwd, kind: 'sub', cd: false, pipeStart: cwd, piped: false };
+    for (const tok of toks) {
+      if (tok.k === 'pipe') {
+        fr.piped = true;
+        cwd = fr.pipeStart;
+      } else if (tok.k === 'sep') {
+        if (fr.piped) cwd = fr.pipeStart;
+        fr.pipeStart = cwd;
+        fr.piped = false;
+      } else if (tok.k === 'open' || tok.k === 'gopen') {
+        stack.push(fr);
+        fr = { saved: cwd, kind: tok.fn !== undefined ? 'fn' : tok.k === 'open' ? 'sub' : 'group', name: tok.fn, cd: false, pipeStart: cwd, piped: false };
+      } else if (tok.k === 'close' || tok.k === 'gclose') {
+        const outer = stack.pop();
+        // A bracket that closes nothing, or a `)` for a `{` (or `}` for a `(`): not classified.
+        if (!outer || (fr.kind === 'group' && tok.k === 'close') || (fr.kind === 'sub' && tok.k === 'gclose')) return false;
+        if (fr.piped) cwd = fr.pipeStart;
+        if (fr.kind === 'fn') {
+          if (fr.cd && fr.name) cdFns.add(fr.name);
+          cwd = fr.saved;
+        } else if (fr.kind === 'sub') cwd = fr.saved;
+        else outer.cd ||= fr.cd;
+        fr = outer;
+      } else {
+        const was = cwd;
+        judgeCmd(tok.text);
+        if (cdFns.has(verb)) cwd = undefined;
+        if (cwd !== was || verb === 'cd' || verb === 'pushd' || verb === 'popd' || cdFns.has(verb)) fr.cd = true;
+      }
+    }
+    return stack.length === 0;
+  };
+  const start = cwd;
+  if (!toks.some((t) => t.k === 'cmd' && /^case\s/.test(t.text)) && structured()) return out;
+  // Flat, as main read it: drop what the structured pass found and read every command in order.
+  out.length = 0;
+  cwd = start;
+  for (const tok of toks) if (tok.k === 'cmd') judgeCmd(tok.text);
   return out;
 }
 

@@ -212,8 +212,8 @@ test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, an
     ['{ cd X; }; rm -rf j', [sb('X\\j')]],
     ['cd X | cat; rm -rf j', [sb('j')]],
     ['echo "a)"; rm -rf j', [sb('j')]],
-    // A ) with no ( (a case pattern): the folder is not known, so nothing relative is judged.
-    ['x); rm -rf j; rm -rf /v/ffw/tmp/k', ['V:\\ffw\\tmp\\k']],
+    // A ) with no ( : the command is read flat, as main read it (review w8116).
+    ['x); rm -rf j; rm -rf /v/ffw/tmp/k', [sb('j'), 'V:\\ffw\\tmp\\k']],
     // A cd in eval's string changes this shell's folder: forgotten, not guessed.
     ['eval "cd X"; rm -rf j', []],
     ['eval "rm -rf a"; rm -rf j', [sb('a'), sb('j')]],
@@ -251,6 +251,26 @@ test('w8083: a cd inside ( … ) ends at its ), a pipeline stage keeps no cd, an
     ["cd a; echo '$(' ; rm -rf b", [sb('a\\b')]],
     ['cd a 2>&1; rm -rf b &>/dev/null', [sb('a\\b')]],
     ['rm -rf b 2>/dev/null > log; rm -rf c 2> err', [sb('b'), sb('c')]],
+    // Review w8116 A: a ( inside a word (extglob) is no subshell, and its ) closes none.
+    ['cd a; (cd c; [[ q == @(q|z) ]] && rm -rf x)', [sb('a\\c\\x')]],
+    ['cd a; [[ $x == @(y|z) ]] && rm -rf d', [sb('a\\d')]],
+    ['cd a; (cd c; [[ q == !(z) || q == +(q) ]]; rm -rf x); rm -rf y', [sb('a\\c\\x'), sb('a\\y')]],
+    // Review w8116 B: a case command's patterns end in a bare ), so the whole command is read flat, as main read it.
+    ['cd a; (cd c; case q in q) : ;; esac; rm -rf d)', [sb('a\\c\\d')]],
+    ['cd a; { cd c; case q in (q) : ;; esac; rm -rf d; }', [sb('a\\c\\d')]],
+    ['case q in q) cd c ;; esac; rm -rf d', [sb('c\\d')]],
+    // Brackets that close nothing, the wrong kind, or are left open: read flat too.
+    ['(cd c; rm -rf d }; rm -rf e', [sb('c\\d'), sb('c\\e')]],
+    ['(cd c; rm -rf d', [sb('c\\d')]],
+    // Review w8116 C: a function's definition runs nothing; calling one whose body ran cd forgets the folder.
+    ['cd a; f() { cd c; }; rm -rf x', [sb('a\\x')]],
+    ['cd a; function f { cd c; }; rm -rf x', [sb('a\\x')]],
+    ['cd a; f () ( cd c ); rm -rf x', [sb('a\\x')]],
+    ['cd a; f() { cd c; }; f; rm -rf x; rm -rf /v/ffw/tmp/k', ['V:\\ffw\\tmp\\k']],
+    ['cd a; f() { echo hi; }; f; rm -rf x', [sb('a\\x')]],
+    ['cd a; f() { rm -rf x; }; rm -rf y', [sb('a\\x'), sb('a\\y')]],
+    // Review w8116 D: ANSI-C quoting keeps the quotes in step.
+    ["cd a; echo $'it\\'s ('; rm -rf b", [sb('a\\b')]],
   ] as [string, string[]][])
     assert.deepEqual(rmRecursiveTargets(c, ctx), want, c);
 });
@@ -264,6 +284,13 @@ test('w8083 (review w8109): on a real junction, a pipeline inside a subshell giv
     assert.deepEqual(junctionRmScan('cd tree; x=$(cd sub && pwd); rm -rf j', at).found, []);
     assert.equal(junctionRmScan('ls | (cd tree; rm -rf sub)', at).found[0]?.link, t.junction);
     assert.equal(junctionRmScan('(cd tree/sub && ls | cat); cd tree && rm -rf sub', at).found[0]?.link, t.junction);
+    // Review w8116: A, an extglob's ) closes no subshell (no false refusal of tree\j, none found where bash deletes);
+    assert.deepEqual(junctionRmScan('cd tree/sub; (cd ..; [[ q == @(q|z) ]] && rm -rf j)', at).found, []);
+    assert.equal(junctionRmScan('cd tree; (cd sub; [[ q == @(q|z) ]] && rm -rf j)', at).found[0]?.link, t.junction);
+    // B, a case pattern's ) inside a subshell: read flat, so the junction is found;
+    assert.equal(junctionRmScan('cd tree; (cd sub; case q in q) : ;; esac; rm -rf j)', at).found[0]?.link, t.junction);
+    // C, a function body's cd has not run.
+    assert.equal(junctionRmScan('cd tree/sub; f() { cd ..; }; rm -rf j', at).found[0]?.link, t.junction);
     assert.ok(fs.existsSync(path.join(t.target, 'keep.txt')), 'the scan deleted nothing');
   } finally {
     t.done();
