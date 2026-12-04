@@ -17,6 +17,7 @@ import type { Config } from './config.ts';
  */
 
 const USERS = ['ben', 'lothsahn'];
+const getPath = (o: unknown, key: string): unknown => key.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], o);
 
 /** A value each key accepts that differs from the empty config's. A key missing here fails the test below. */
 const SAMPLES: Record<SettableKey, unknown> = {
@@ -140,6 +141,7 @@ test('w8245: every settable key reads back, from the running config, the value s
   assert.deepEqual(SETTABLE_KEYS.filter((k) => !(k in SAMPLES)), [], 'a settable key with no sample here: add one');
   const notLive: string[] = [];
   const refused: string[] = [];
+  const nullNotLive: string[] = [];
   for (const key of SETTABLE_KEYS) {
     if (key === 'providers.ffbox.token') continue;
     const file = path.join(dir, `${key}.json`);
@@ -154,9 +156,13 @@ test('w8245: every settable key reads back, from the running config, the value s
     }
     assert.notEqual(after, undefined, `${key}: the sample was stored as nothing`);
     if (!readBackSetting(cfg, key, after).ok) notLive.push(key);
+    // null (the way back for most keys) must leave the running config too: readBackSetting passes any removal, so look.
+    setAppConfig(file, cfg, key, null, { users: USERS, ...(PER_MACHINE(key) ? { machine: 'm3' } : {}) });
+    if (JSON.stringify(getPath(cfg, key)) === JSON.stringify(after)) nullNotLive.push(key);
   }
   assert.deepEqual(refused, [], 'a sample was refused: fix the sample');
   assert.deepEqual(notLive, [], 'written to config.json but not applied to the running config (no live branch in setAppConfig)');
+  assert.deepEqual(nullNotLive, [], 'null written to config.json, but the running config kept the old value');
 });
 
 test('w8245: portalSsh applies live, and "warn" or null (the way back from enforce) does too, with no restart', (t) => {

@@ -145,8 +145,10 @@ Warn (the default) is the line as before w7957: the portal's IPv4 now, written a
 If an enforced entry refuses the portal:
 
 1. **The daemon's link keeps working**: it does not use ssh, so everything the portal does over the link goes on.
-2. **Switch the machine back**: `set_app_config portalSsh {"machines":{"<id>":"warn"}}`. It applies at once (its
-   read-back shows `warn`), with no portal restart (w8245). lothsahn's rule also names
+2. **Switch the machine back**: `set_app_config portalSsh {"machines":{"<id>":"warn"}}`. The portal's answer changes
+   at once, with no portal restart (w8245; the read-back shows the whole new value); the machine's key line changes
+   at its next install or update (step 3). The value replaces the whole setting: machines not named go back to warn,
+   and `unused` back to its default unless given too. lothsahn's rule also names
    `set_app_config checkoutPin {"machines":{"lothdesktop":"warn"}}`, but that is the checkout pin's switch (w7100), a
    different feature: it does not change this key's line.
 3. **Rewrite the line without ssh**:
