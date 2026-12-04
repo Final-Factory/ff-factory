@@ -193,7 +193,12 @@ jobs:
         run: npm ci --prefix web --no-audit --no-fund
       - name: The tests that need Windows (.github/windows-tests.txt), or every test once a day
         # A quarter of the listed files took 1.1-3.6 min on its first run (w7156, run 46329899559: 65, 82, 145 and 213 s), so
-        # its watchdog is 6 min; a quarter of the whole suite about 4 of its 15 (w5810). node --test-shard deals the files
+        # its watchdog was 6 min. w8238: over 436 green shard jobs (2026-12-04, about 12 h of pull requests) this step took
+        # p50 198 s, p99 285 s, max 337 s, only 23 s under that deadline, and a stalled runner (run 47368668319: daemon tests
+        # there logged their event loop blocked 6.6-11.1 s, which none of 40 green shard-1 logs shows) passed it about
+        # 12-18 s before its last test file would have ended (server/supervisorWin.test.ts, 48 s in; 60-66 s green). So 8 min:
+        # 1.4x the slowest green and 1.7x the p99, still 9 min under the step's own limit for a real hang. A quarter of the
+        # whole suite about 4 of its 15 (w5810). node --test-shard deals the files
         # out in turn, in path order. scripts/testEnv.ts first, as
         # `npm test` loads it on a worker's machine (w6273): with it no test's git asks the runner's credential manager.
         timeout-minutes: 17
@@ -217,7 +222,7 @@ jobs:
           echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
           t="$(cygpath -w "$d")"
           export TEMP="$t" TMP="$t" TMPDIR="$t"
-          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 6) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 8) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
       - name: Nothing left in the tests' temp folder
         # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
         # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.
