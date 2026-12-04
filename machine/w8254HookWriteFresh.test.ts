@@ -12,6 +12,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { RunnerCensus } from './benchRunners.ts';
 import { readHookCopy } from './benchRunners.ts';
+import { readHookEnv } from './hookRestart.ts';
 import { HOOK_DIR, HOOK_VAR, HookRefresh, gitBlobId, readText, writeTextAtomic, type HookRefreshDeps, type HookSource } from './hookRefresh.ts';
 import { benchHookRoot } from './runnerOwner.ts';
 
@@ -93,12 +94,17 @@ test('writeTextAtomic: a link planted again between the unlink and the open fail
     const file = path.join(s.dir, 'ci_runner_hook.sh');
     fs.writeFileSync(file, 'old\n');
     const tmp = `${file}.ff-refresh-${process.pid}`;
-    // the race: right after writeTextAtomic clears its temp name, a job plants a link there again
+    // the race: right after writeTextAtomic clears its temp name, a job plants a link there again (once: a cleanup that
+    // removed it would show)
+    let planted = false;
     fs.unlinkSync = (p: fs.PathLike) => {
       try {
         unlink(p);
       } finally {
-        if (String(p) === tmp) fs.symlinkSync(s.victim, tmp, 'file');
+        if (String(p) === tmp && !planted) {
+          planted = true;
+          fs.symlinkSync(s.victim, tmp, 'file');
+        }
       }
     };
     assert.throws(() => writeTextAtomic(file, 'new\n', true), { code: 'EEXIST' });
@@ -190,18 +196,23 @@ function installedRunner(s: { base: string }, name: string): string {
   return root;
 }
 
-test('benchHookRoot and readHookCopy: a bench-hook that is a link or a junction is not read through', () => {
+test('benchHookRoot, readHookCopy and readHookEnv: a bench-hook that is a link or a junction is not read through', () => {
   const s = scratch();
   try {
     const real = installedRunner(s, 'real');
+    const env = `ACTIONS_RUNNER_HOOK_JOB_STARTED=${path.join(real, HOOK_DIR, 'ci_runner_hook.sh')}\n`;
+    fs.writeFileSync(path.join(real, '.env'), env);
     assert.equal(benchHookRoot(real), '/the/worker/root', 'a real folder is read as before');
     assert.equal(readHookCopy(real), 'copy\n');
+    assert.notEqual(readHookEnv(real), undefined);
     // another runner whose bench-hook is a junction to the first one's: it records no worker root and has no copy
     const linked = path.join(s.base, 'linked');
     fs.mkdirSync(linked);
     fs.symlinkSync(path.join(real, HOOK_DIR), path.join(linked, HOOK_DIR), 'junction');
+    fs.writeFileSync(path.join(linked, '.env'), env);
     assert.equal(benchHookRoot(linked), undefined);
     assert.equal(readHookCopy(linked), undefined);
+    assert.equal(readHookEnv(linked), undefined, 'no installed hook for the listener restart either');
   } finally {
     s.done();
   }
