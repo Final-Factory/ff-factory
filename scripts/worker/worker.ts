@@ -84,13 +84,17 @@ export const UPDATE_WAIT = { quietMs: 5 * 60_000, maxMs: 40 * 60_000 };
 
 /**
  * w8201: the wait an update gives this root. A test install (isTestInstall) may shorten quietMs with daemon.json's
- * `testUpdateQuietMs`: link-e2e's update to a daemon that exits at its start sat through 5 min of quiet, a restart and 5 min
- * more, twice per CI job (both legs), and pushed the Windows job to its 30-min limit. Any other root keeps UPDATE_WAIT,
- * whatever its daemon.json says; the value never lengthens the wait. Exported for tests.
+ * `testUpdateQuietMs` (a number of ms, at least TEST_QUIET_FLOOR_MS). link-e2e's update to C, a daemon that exits at its
+ * start, is not seen by the install's own wait, is restarted at once and then waits quietMs before its job puts B back:
+ * 5 min of each leg's 11 on windows-latest, both legs, which put the Windows job at its 30-min limit. Any other root keeps
+ * UPDATE_WAIT whatever its daemon.json says; the value never lengthens the wait. Exported for tests.
  */
-export function updateWaitFor(m: Pick<Manifest, 'testInstall'> | undefined, config: Record<string, unknown>): typeof UPDATE_WAIT {
-  const q = Number(config.testUpdateQuietMs);
-  return isTestInstall(m, config) && Number.isFinite(q) && q > 0 ? { ...UPDATE_WAIT, quietMs: Math.min(q, UPDATE_WAIT.quietMs) } : UPDATE_WAIT;
+export const TEST_QUIET_FLOOR_MS = 10_000;
+export function updateWaitFor(m: Pick<Manifest, 'testInstall'> | undefined, config: Record<string, unknown>): { quietMs: number; maxMs: number } {
+  const q = config.testUpdateQuietMs;
+  return isTestInstall(m, config) && typeof q === 'number' && Number.isFinite(q) && q > 0
+    ? { ...UPDATE_WAIT, quietMs: Math.min(Math.max(q, TEST_QUIET_FLOOR_MS), UPDATE_WAIT.quietMs) }
+    : { ...UPDATE_WAIT };
 }
 
 export const LAYOUT_VERSION = 1;
@@ -3842,7 +3846,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     } else if (waited >= wait.quietMs) {
       if (restartedAt === undefined) {
         p.done();
-        say(`The portal does not see the new daemon, and its log has not moved for ${wait.quietMs >= 60_000 ? `${Math.round(wait.quietMs / 60_000)} min` : `${Math.round(wait.quietMs / 1000)} s`}: restarting it once (${serviceNoun(o.service)})...`);
+        say(`The portal does not see the new daemon, and its log has not moved for ${wait.quietMs % 60_000 === 0 ? `${wait.quietMs / 60_000} min` : `${Math.round(wait.quietMs / 1000)} s`}: restarting it once (${serviceNoun(o.service)})...`);
         await restart();
         restartedAt = Date.now();
       } else if (Date.now() - restartedAt >= wait.quietMs) break;
