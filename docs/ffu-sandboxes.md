@@ -752,7 +752,7 @@ reachable. Workers off that LAN build as they did before.
   daemon writes `<work folder>/.ff-compile-cache.env` for each of its runners that serves ffu, and only when the runner's folder and its resolved work folder are both inside the worker root (a runner elsewhere, or an absolute or `..` `workFolder` out of the root, is skipped with one log line and its file is neither written nor removed; `machine/runnerCacheFile.ts`; the work folder is the
   `workFolder` of the runner's own `.runner`, resolved against the runner's folder, `_work` when it names none: inside a job
   that is `dirname(RUNNER_TEMP)`). It holds `KEY=value` lines, only `FF_COMPILE_CACHE_URL` (when `url` is set),
-  `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` (the program) and `FF_SCCACHE_PORT` (the port of the runner's own
+  `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` (the program: the daemon's own checked copy `<appDir>/tools/sccache-0.20.1`, never `<root>/tools`', which a fenced worker can swap and restamp on macOS and Linux; no file at all until an update places it, w8117) and `FF_SCCACHE_PORT` (the port of the runner's own
   sccache server, its registry entry), a name with no value left out. The `rust-cache` action in Final-Factory/ci-actions
   (`scripts/rust-cache.sh`) reads it at the start of each job, never sources it, takes those five names only, and sets each one
   only when the job's environment does not already have it, so an explicit environment or an action input wins. The file is
