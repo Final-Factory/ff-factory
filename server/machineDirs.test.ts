@@ -183,8 +183,11 @@ test('w8143 finding 1: Stop-FFDaemon resumes what a bench turn paused once the d
   assert.equal(argv.exec(sup)?.[1], '--experimental-strip-types --disable-warning=ExperimentalWarning');
   // w8182 finding A: quiet.json is under the root daemon.json names, wherever the daemon's own folder is
   const fn = s.slice(s.indexOf('function Invoke-FFQuietRelease'), s.indexOf('function Stop-FFDaemon'));
-  assert.ok(!fn.includes('Split-Path'), 'no guess of the root from the folder name');
-  assert.ok(fn.includes("(Join-Path $d 'daemon.json')") && fn.includes(').root)'));
+  assert.ok(fn.includes("$dj = Join-Path $d 'daemon.json'") && fn.includes(').root)'));
+  // w8190 finding D: the folder name gives a root only when daemon.json could not be read, and that is said
+  const unread = fn.indexOf('if ($err) {');
+  assert.ok(unread > 0 && fn.indexOf('Split-Path') > unread, 'no guess of the root from the folder name while daemon.json reads');
+  assert.ok(fn.includes('could not be read ($err)') && fn.includes('Start-Sleep -Seconds 1'), 'read again, then said');
   assert.ok(fn.includes("Join-Path $root 'daemon\\bench.queue'"));
   assert.ok(fn.includes('--daemon-stopped'), 'w8182 finding B: every daemon has ended, so its lock is taken over');
   // the nit: a drive root's trailing backslash would escape the closing quote ("V:\" reaching node as V:")

@@ -1323,3 +1323,40 @@ test('quietRelease --daemon-stopped takes over a quiet.lock whose pid the OS gav
     }
   }
 });
+
+test('quietRelease reads quiet.json again while another program holds it, then resumes what it lists (w8190 finding C)', async () => {
+  const entry = (pid: number): QuietPaused => ({ pid, cmd: `cargo build ${pid}`, image: 'cargo', session: 'other111', at: 0, before: 1, id: '0' });
+  for (const freed of [true, false]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quietrelease-'));
+    try {
+      assert.ok(writeQuietFile(root, { ticket: 't1', paused: [entry(202)], first: {} }));
+      const good = fs.readFileSync(quietFile(root), 'utf8');
+      // unreadable as a scanner's open without sharing makes it (EBUSY): a file that does not parse throws the same way
+      fs.writeFileSync(quietFile(root), '{"ticket": "t1", "pau');
+      const timer = freed ? setTimeout(() => fs.writeFileSync(quietFile(root), good), 60) : undefined;
+      const resumed: number[] = [];
+      const lines: string[] = [];
+      const left = await releaseQuiet(root, (l) => lines.push(l), {
+        signal: async (targets) => {
+          resumed.push(...targets.map((t) => t.pid));
+          return targets.map((t): QuietResult => ({ pid: t.pid, status: 'done', id: '0' }));
+        },
+        orphanRetryMs: freed ? 5_000 : 100,
+        orphanRetryStepMs: 10,
+        daemonStopped: true,
+      });
+      clearTimeout(timer);
+      if (freed) {
+        assert.equal(left, 0, lines.join('\n'));
+        assert.deepEqual(resumed, [202]);
+        assert.deepEqual(readQuietFile(root)?.paused, []);
+      } else {
+        assert.equal(left, 1, 'never read: it says one is still listed, and the file is kept for the next daemon');
+        assert.deepEqual(resumed, []);
+        assert.ok(lines.some((l) => l.includes('quiet.json could not be read')));
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    }
+  }
+});

@@ -347,8 +347,17 @@ function Invoke-FFQuietRelease {
     if (-not (Test-Path -LiteralPath $cli) -or -not (Test-Path -LiteralPath $sup)) { continue }
     # w8182 finding A: quiet.json is <root>\\daemon\\bench.queue (benchQuiet.ts quietFile), root from daemon.json: the daemon's
     # own folder (app_dir) may be anywhere, %USERPROFILE%\\.ff-factory by default. A daemon without a root pauses nothing.
-    $root = ''
-    try { $root = [string]((Get-Content -LiteralPath (Join-Path $d 'daemon.json') -Raw -ErrorAction Stop | ConvertFrom-Json).root) } catch { }
+    # w8190 finding D: a daemon.json another program holds is read again for up to 30 s, and one never read is said, with the
+    # root a worker install gives it (<root>\\daemon) tried; only a daemon.json with no root (nothing paused) is skipped quietly
+    $root = ''; $dj = Join-Path $d 'daemon.json'; $err = ''
+    for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $dj); $i++) {
+      try { $root = [string]((Get-Content -LiteralPath $dj -Raw -ErrorAction Stop | ConvertFrom-Json).root); $err = ''; break } catch { $err = $_.Exception.Message; Start-Sleep -Seconds 1 }
+    }
+    if ($err) {
+      Write-Host "bench quiet (w8190): $dj could not be read ($err), so its root is not known"
+      if ((Split-Path -Leaf $d) -eq 'daemon') { $root = Split-Path -Parent $d; Write-Host "bench quiet (w8190): trying $root, the root of a worker install whose daemon folder this is" }
+      else { Write-Host "bench quiet (w8190): what a bench turn paused under that root was not resumed; the next daemon resumes it, or run: node $d\\app\\machine\\quietRelease.ts <root> --daemon-stopped" }
+    }
     if (-not $root) { continue }
     $root = [IO.Path]::GetFullPath($root)
     if ($done.ContainsKey($root.TrimEnd('\\').ToLowerInvariant())) { continue }

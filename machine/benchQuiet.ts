@@ -572,15 +572,22 @@ export class BenchQuiet {
   async release(why = 'the daemon stopped'): Promise<void> {
     this.stopped = true;
     await this.busy;
-    const s = this.sync();
-    // an unreadable quiet.json: what this daemon knows is still resumed (resume() then writes nothing)
-    if (s !== 'nolock' && this.paused.size) await this.resume([...this.paused.keys()], why);
-    // w8140 finding K: orphans are tried until none is left, for up to ORPHAN_RETRY_MS (inside the exit's 60 s wait); what
-    // is left stays in quiet.orphans for the next daemon
+    // w8140 finding K, w8190 finding C: quiet.json and the orphans are tried again until read and resumed, for up to
+    // ORPHAN_RETRY_MS (inside the exit's 60 s wait): after a stop or an uninstall (quietRelease.ts) nothing follows, and a
+    // scanner or backup holding quiet.json for a few seconds must not leave what it lists suspended
     const until = Date.now() + (this.d.orphanRetryMs ?? ORPHAN_RETRY_MS);
+    const step = () => new Promise((r) => setTimeout(r, this.d.orphanRetryStepMs ?? ORPHAN_RETRY_STEP_MS));
+    // an unreadable quiet.json: what this daemon knows is resumed first (resume() then writes nothing), the rest once it reads
+    let s = this.sync();
+    if (s !== 'nolock' && this.paused.size) await this.resume([...this.paused.keys()], why);
+    while (s === 'unread' && Date.now() < until) {
+      await step();
+      s = this.sync();
+      if (s === 'ok' && this.paused.size) await this.resume([...this.paused.keys()], why);
+    }
     await this.resumeOrphans();
     while (this.orphanCount() && Date.now() < until) {
-      await new Promise((r) => setTimeout(r, this.d.orphanRetryStepMs ?? ORPHAN_RETRY_STEP_MS));
+      await step();
       await this.resumeOrphans();
     }
     // w8143 finding 2: one still known only here is lost with this daemon: named, so a person can resume it
