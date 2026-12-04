@@ -1586,26 +1586,26 @@ test('port registry (w8216 review 6): a Windows refusal to make the lock while a
   assert.equal(got, POOL_BASE, 'more than 4 refusals with the lock named are waited out');
 });
 
-test('port registry (w8233 review): a registry swapped once during the read under the lock is read again and gives a port', (t) => {
+test('port registry (w8233 review): a registry swapped during two reads under the lock is read a third time and gives a port', (t) => {
   const { r, file } = reg(t);
   assert.equal(r.port('a'), POOL_BASE);
   assert.equal(r.port('b'), POOL_BASE + 1);
-  const lstat = fs.lstatSync;
+  const open = fs.openSync;
   let n = 0;
-  // the swap lands only once the lock is held: the read under the lock is refused once, and read again
-  t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
-    const st = (lstat as (...x: unknown[]) => unknown)(p, ...a);
-    if (String(p) === file && n < 1 && fs.existsSync(`${file}.lock`)) {
+  // the swap lands between the look and the open, only once the lock is held: the first two reads under the lock are refused
+  // ("replaced while it was opened"), the third (READ_TRIES) reads it
+  t.mock.method(fs, 'openSync', ((p: fs.PathLike, ...a: unknown[]) => {
+    if (String(p) === file && n < 2 && fs.existsSync(`${file}.lock`)) {
       n++;
       fs.copyFileSync(file, `${file}.swap`);
       fs.renameSync(`${file}.swap`, file);
     }
-    return st;
-  }) as typeof fs.lstatSync);
+    return (open as (...x: unknown[]) => number)(p, ...a);
+  }) as typeof fs.openSync);
   let now = Date.now();
   const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('c');
   t.mock.restoreAll();
-  assert.equal(n, 1, 'swapped under the lock');
+  assert.equal(n, 2, 'swapped twice under the lock');
   assert.equal(got, POOL_BASE + 2);
 });
 
@@ -1643,14 +1643,16 @@ test('port registry (w8232 review): a live regular lock that lstat cannot see bu
   fs.writeFileSync(lock, 'live holder');
   const lstat = fs.lstatSync;
   // only the code's own looks fail (Node's rmSync looks with throwIfNoEntry, which a wider mock would break)
+  let looks = 0;
   t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...a: unknown[]) => {
-    if (String(p) === lock && (a[0] === undefined || (a[0] as { bigint?: boolean }).bigint)) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
+    if (String(p) === lock && (a[0] === undefined || (a[0] as { bigint?: boolean }).bigint) && ++looks) throw Object.assign(new Error('ENOENT: mocked'), { code: 'ENOENT' });
     return (lstat as (...x: unknown[]) => unknown)(p, ...a);
   }) as typeof fs.lstatSync);
   let now = Date.now();
   const got = portRegistry(file, { now: () => now, sleep: (ms) => void (now += ms), lockWaitMs: 100 }).port('k');
   t.mock.restoreAll();
   assert.equal(got, undefined);
+  assert.ok(looks > 0, 'the code looked at the lock through the mock');
   assert.equal(fs.readFileSync(lock, 'utf8'), 'live holder', 'the live lock is untouched');
 });
 
