@@ -205,6 +205,7 @@ test('live macOS: a fenced process reaches no pool port on any address and no ot
     assert.equal(await A('unix', sym), 'refused', 'a symlink to another holder\'s');
     assert.equal(await A('list', theirs!), 'ok', 'another holder\'s folder may be listed: a name gives no route in');
     assert.equal(await A('link', other, path.join(work, 'hard.sock')), 'refused', 'a hard link to another holder\'s');
+    assert.equal(await A('link', other, path.join(mine!, 'hard.sock')), 'refused', 'a hard link to another holder\'s, made in its own folder (Seatbelt checks the source)');
     assert.equal(await A('rename', theirs!, path.join(work, 'moved'), 'a.sock'), 'refused', 'another holder\'s folder moved out');
     assert.equal(await A('rename', sock, path.join(work, 'moved-all'), path.join(slotServerTag('sess-B'), 'a.sock')), 'refused', 'the socket folder moved out');
     assert.ok(fs.existsSync(other), 'the other holder\'s socket is where it was');
@@ -222,8 +223,8 @@ test('live Linux: ff-landlock --deny-tcp refuses a pool port, by connect and by 
   fs.writeFileSync(probe, PROBE);
   const servers: net.Server[] = [];
   try {
-    servers.push(await freePoolPort(), await listenTcp());
-    const [pool, free] = servers.map((s) => (s.address() as net.AddressInfo).port);
+    servers.push(await freePoolPort(), await listenTcp(), await freePoolPort('::1'));
+    const [pool, free, pool6] = servers.map((s) => (s.address() as net.AddressInfo).port);
     const run = (port: number, kind = 'tcp') =>
       new Promise<string>((res) => {
         let out = '';
@@ -233,11 +234,14 @@ test('live Linux: ff-landlock --deny-tcp refuses a pool port, by connect and by 
       });
     assert.equal(await run(pool!), 'refused', `pool port ${pool}`);
     assert.equal(await run(pool!, 'tcpany'), 'refused', `pool port ${pool} on 0.0.0.0`);
+    assert.equal(await run(pool6!, 'tcp6'), 'refused', `pool port ${pool6} on ::1`);
     const tfo = await run(pool!, 'tfo');
     console.log(`w8066: TCP Fast Open to pool port ${pool} under the lock: ${tfo}`);
-    assert.notEqual(tfo, 'ok', 'sendto with MSG_FASTOPEN opens no connection to a pool port');
+    assert.equal(tfo, 'refused', 'sendto with MSG_FASTOPEN opens no connection to a pool port');
     assert.equal(await run(free!), 'ok', `port ${free}`);
-    console.log(`w8066: TCP Fast Open to port ${free} under the lock: ${await run(free!, 'tfo')}`);
+    const tfoFree = await run(free!, 'tfo');
+    console.log(`w8066: TCP Fast Open to port ${free} under the lock: ${tfoFree}`);
+    assert.notEqual(tfoFree, 'refused', 'the lock refuses Fast Open by port, not every Fast Open');
   } finally {
     for (const s of servers) s.close();
   }
