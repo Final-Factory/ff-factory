@@ -40,6 +40,7 @@ export const FEATURE_KEYS = [
   'writeLockExtra',
   'transcriptLock',
   'editorTmpdir',
+  'uvWarmGuard',
   'daemonTmpdir',
   'toolsDiskLock',
   'winCiFirst',
