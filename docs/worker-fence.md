@@ -1171,7 +1171,7 @@ so nothing is left behind.
 On Windows, Git Bash mounts `/tmp` on the temp folder of whichever session started its first shell. That folder is inside ffw
 (`cygpath -w /tmp` gave `V:\ffw\tmp\ffa-93122ec3`, another session's folder, on lothdesktop). So the rule is "outside your own
 folders", not "outside ffw": a write there lands in another worker's folder and is refused too.
-With daemon.json `sessionGitBash: "on"` each Low session runs its own Git and its `/tmp` is its own folder (w8269,
+With daemon.json `sessionGitBash` absent or `"on"` (the default) each Low session runs its own Git and its `/tmp` is its own folder (w8269,
 docs/self-recovery.md "Per-agent hygiene").
 
 These count as writes:

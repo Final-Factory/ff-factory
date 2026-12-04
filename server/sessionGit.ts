@@ -31,9 +31,10 @@ import { spawnSync } from 'node:child_process';
  * TEMP and TMP are its own (cleanup.ts sessionTempEnv), and a write, or a git write command after a cd, in `/tmp` is
  * refused by server/tmpWriteFence.ts.
  *
- * Shipped warn-first (lothsahn's lockout rule): daemon.json "sessionGitBash" absent or "warn" makes and checks the folder
- * and logs what the session would get, but the session keeps the shared Git; "on" gives it the session's Git (falling
- * back to the shared one, with a WARNING, when it cannot be made); "off" does nothing.
+ * Shipped warn-first (lothsahn's lockout rule, PR #1980), then on after an independent review: daemon.json
+ * "sessionGitBash" absent or "on" gives the session its own Git (falling back to the shared one, with a WARNING, when it
+ * cannot be made); "warn" makes and checks the folder and logs what the session would get,
+ * but the session keeps the shared Git; "off" does nothing.
  */
 export type SessionGitMode = 'off' | 'warn' | 'on';
 
