@@ -627,8 +627,10 @@ Stop-Install $code
         Write-Log "$($_.InvocationInfo.PositionMessage)"
         $ffRun.Code = 1
     }
+} finally {
+    # Also after Ctrl+C (the w8031 review): the log is closed and its path printed.
+    Close-RunLog
 }
-Close-RunLog
 if ((Get-EndMode ([Environment]::GetCommandLineArgs()) ([bool]$MyInvocation.MyCommand.Path) ([Console]::IsInputRedirected)) -eq 'exit') { exit $ffRun.Code }
 # A person's PowerShell prompt (w8016): the window and the report stay; $LASTEXITCODE holds the code.
 $global:LASTEXITCODE = $ffRun.Code
