@@ -171,7 +171,13 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       return; // gone already: the next try makes it
     }
     // not put back even if it proves fresh: that one's maker finds its lock gone and the next look at the file is under its own lock again
-    fs.rmSync(dead, { force: true });
+    // never removed recursively (a planted folder's contents are a worker's): an empty folder goes, a full one stays as junk
+    try {
+      if (fs.lstatSync(dead).isDirectory() && !isLink(dead)) fs.rmdirSync(dead);
+      else fs.rmSync(dead, { force: true });
+    } catch {
+      // left aside under its own name: the lock's name is free again either way
+    }
   };
 
   const locked = <T>(f: () => T): T | undefined => {
@@ -179,6 +185,12 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     // the registry's folder is a real one (w8106 review 3): a link or a junction there would put the lock and the file elsewhere
     const folder = fs.lstatSync(path.dirname(file));
     if (!folder.isDirectory() || isLink(path.dirname(file))) return undefined;
+    const real = fs.realpathSync.native(path.dirname(file));
+    // the same folder after the lock is made (w8106 review 4): one swapped for a link meanwhile gets no registry written there
+    const same = () => {
+      const st = fs.statSync(path.dirname(file));
+      return st.dev === folder.dev && st.ino === folder.ino && fs.realpathSync.native(path.dirname(file)) === real;
+    };
     const until = now() + (d.lockWaitMs ?? LOCK_WAIT_MS);
     for (;;) {
       try {
@@ -192,6 +204,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
       }
     }
     try {
+      if (!same()) return undefined;
       return f();
     } finally {
       try {

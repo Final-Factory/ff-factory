@@ -192,8 +192,9 @@ export function pinnedSccacheReady(root: string, platform: NodeJS.Platform = pro
   const key = `${root}\0${platform}\0${arch}`;
   try {
     // tools and the copy's folder are real folders of the root, no link or junction (w8106 review 3: a link there was walked)
+    let own;
     try {
-      ownFolderUnder(root, dir);
+      own = ownFolderUnder(root, dir);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { ok: false, why: 'none there' };
       throw e;
@@ -202,7 +203,10 @@ export function pinnedSccacheReady(root: string, platform: NodeJS.Platform = pro
     const sig = signature(dir, stampFile);
     const had = readyMemo.get(key);
     if (sig !== undefined && had?.sig === sig) return had.result;
-    const result = stamped(specFor(platform), dir, stampFile, asset.sha256, SCCACHE_LIMITS);
+    let result = stamped(specFor(platform), dir, stampFile, asset.sha256, SCCACHE_LIMITS);
+    // still the same real folder of the root after the hashing (w8106 review 4): one swapped for a link meanwhile is no answer
+    const after = ownFolderUnder(root, dir);
+    if (after.dev !== own.dev || after.ino !== own.ino || after.real !== own.real) result = { ok: false, why: `${dir} was replaced while it was checked` };
     // the signature again after the check: a change while it ran is not remembered as checked
     if (sig !== undefined && signature(dir, stampFile) === sig) readyMemo.set(key, { sig, result });
     else readyMemo.delete(key);

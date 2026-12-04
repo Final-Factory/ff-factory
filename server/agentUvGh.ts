@@ -120,7 +120,8 @@ export interface WalkLimits {
 export function inventory(dir: string, limits: WalkLimits = {}, visit?: (rel: string, st: fs.Stats) => void): { sizes: Record<string, number>; linked: string[]; odd: string[]; over: boolean } {
   const maxEntries = limits.maxEntries ?? Infinity;
   const maxDepth = limits.maxDepth ?? Infinity;
-  const sizes: Record<string, number> = {};
+  // no prototype: a file named __proto__ is a key like any other (w8106 review 4)
+  const sizes: Record<string, number> = Object.create(null);
   const linked: string[] = [];
   const odd: string[] = [];
   let seen = 0;
@@ -180,7 +181,7 @@ export function inventory(dir: string, limits: WalkLimits = {}, visit?: (rel: st
 export function tree(dir: string): { files: Record<string, string>; sizes: Record<string, number>; linked: string[]; odd: string[] } {
   const inv = inventory(dir);
   if (inv.odd.length) throw new Error(`${dir} holds an entry that is not a regular file or a folder (${inv.odd.slice(0, 3).join(', ')}${inv.odd.length > 3 ? ', ...' : ''})`);
-  const files: Record<string, string> = {};
+  const files: Record<string, string> = Object.create(null);
   for (const [r, size] of Object.entries(inv.sizes)) files[r] = sha256File(path.join(dir, r), size);
   return { files, sizes: inv.sizes, linked: inv.linked, odd: inv.odd };
 }

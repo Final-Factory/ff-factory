@@ -562,3 +562,20 @@ test('openRegular (w8106 review 3): a FIFO or a link out swapped in between the 
   assert.ok('refused' in other, JSON.stringify(other));
   assert.match(other.refused, /replaced/);
 });
+
+test('w8106 review 4: a file named __proto__ in the copy is seen; a folder planted at the port lock costs no port; a pinnedOps that fails says why', async (t) => {
+  const dir = tmpDir('w8106-r4-', t);
+  fs.writeFileSync(path.join(dir, 'a'), 'a');
+  fs.writeFileSync(path.join(dir, '__proto__'), 'x');
+  assert.deepEqual(Object.keys(inventory(dir).sizes).sort(), ['__proto__', 'a']);
+  assert.deepEqual(Object.keys(tree(dir).files).sort(), ['__proto__', 'a']);
+  const file = path.join(dir, 'reg', 'ports.json');
+  fs.mkdirSync(`${file}.lock`, { recursive: true });
+  const old = new Date(Date.now() - 3600_000);
+  fs.utimesSync(`${file}.lock`, old, old);
+  assert.equal(typeof portRegistry(file, { lockWaitMs: 2000 }).port('k'), 'number');
+  const slot = path.join(dir, 'slot');
+  fs.mkdirSync(path.join(slot, 'name'), { recursive: true });
+  fs.writeFileSync(path.join(slot, 'name', 'inside'), '');
+  await assert.rejects(pinnedOps(dir, slot, {}, [{ op: 'remove', name: 'name' }]), (e: Error) => /: (EISDIR|EPERM|ENOTEMPTY|EACCES): /.test(e.message) || assert.fail(e.message));
+});

@@ -254,6 +254,7 @@ export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boole
  */
 const PINNED_CHILD = String.raw`
 const fs = require('fs'), path = require('path');
+process.on('uncaughtException', (e) => { process.stderr.write('\n' + (e.code || 'Error') + ': ' + e.message); process.exit(1); });
 const a = JSON.parse(process.argv[1]);
 const win = process.platform === 'win32';
 const fold = (s) => (win ? s.toLowerCase() : s);
