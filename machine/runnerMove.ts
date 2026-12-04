@@ -19,6 +19,7 @@
 //   bootstrapped again from the plist.
 import fs from 'node:fs';
 import path from 'node:path';
+import { readRegularFile, writeFresh } from '../server/fsLink.ts';
 import { winRelaunchScript } from './runnerEnv.ts';
 import type { PlacePlatform } from './runnerPlace.ts';
 
@@ -402,11 +403,16 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     try {
       const top = path.resolve(r.root);
       await fs.promises.cp(r.root, tmp, { ...cpOpts, filter: (src) => !(path.dirname(path.resolve(src)) === top && NOT_COPIED.has(path.basename(src))) });
+      // w8255: the copy keeps links as links (verbatimSymlinks), so a job could have planted one at .env: it is read only as a
+      // regular file (a link, a junction or a FIFO refuses the move, never read through or waited on) and written fresh (a
+      // new file, never through what is at the name)
       const env = path.join(tmp, '.env');
-      const text = fs.existsSync(env) ? fs.readFileSync(env, 'utf8') : undefined;
+      const read = readRegularFile(env);
+      if ('refused' in read) throw new Error(`not moved: the runner's .env is not a regular file (${read.refused})`);
+      const text = 'text' in read ? read.text : undefined;
       const swapped = text === undefined ? undefined : swapRoot(text, r.root, to, o.platform);
       const next = o.envFor ? o.envFor(to, swapped) : swapped;
-      if (next !== undefined && next !== text) fs.writeFileSync(env, next);
+      if (next !== undefined && next !== text) writeFresh(env, next);
       fs.mkdirSync(path.dirname(to), { recursive: true });
       try {
         await renameRetry(tmp, to);
