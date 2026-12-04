@@ -37,6 +37,8 @@ import {
   slotLeaseCargoHome,
   slotOfEnvLines,
   takeSlot,
+  ensureNativeSlotHooks,
+  FFU_SLOT_HOOKS,
   type BrokeredAnswer,
   type FfuSlotDeps,
 } from '../machine/ffuSlots.ts';
@@ -98,6 +100,37 @@ function deps(root: string, session: string, o: { live?: string[]; lease?: boole
     said,
   };
 }
+
+// w8238 PROBE (not for merge): where the CARGO_HOME tests' time goes on a Windows runner.
+test('w8238 probe: native hook build and first run, and a take with shell vs native hooks', (t) => {
+  const ms = (a: bigint) => Number((process.hrtime.bigint() - a) / 1_000_000n);
+  let a = process.hrtime.bigint();
+  const w1 = world(t);
+  t.diagnostic(`PROBE world(): ${ms(a)} ms`);
+  const exeName = process.platform === 'win32' ? 'reference-transaction.exe' : 'reference-transaction';
+  for (const i of [1, 2]) {
+    const base = path.join(w1.root, `hooks-probe-${i}`);
+    a = process.hrtime.bigint();
+    const dir = ensureNativeSlotHooks(base, { root: w1.root, say: (s) => t.diagnostic(`PROBE say: ${s.trim()}`) });
+    t.diagnostic(`PROBE ensureNativeSlotHooks #${i}: ${ms(a)} ms -> ${dir ? 'built' : 'none'}`);
+    if (!dir) continue;
+    for (const r of [1, 2]) {
+      a = process.hrtime.bigint();
+      const p = spawnSync(path.join(dir, exeName), ['prepared'], { input: '', windowsHide: true, timeout: 300_000 });
+      t.diagnostic(`PROBE hook #${i} run ${r}: ${ms(a)} ms status=${p.status}`);
+    }
+  }
+  for (const kind of ['shell', 'native'] as const) {
+    const w = world(t);
+    const d = { ...deps(w.root, 'aaaa1111', { lease: true }), ...(kind === 'shell' ? { hooks: FFU_SLOT_HOOKS } : {}) };
+    a = process.hrtime.bigint();
+    assert.equal(takeSlot(d, { remote: w.remote }), 'slot1');
+    t.diagnostic(`PROBE takeSlot (${kind} hooks): ${ms(a)} ms`);
+    a = process.hrtime.bigint();
+    releaseSlot(d);
+    t.diagnostic(`PROBE releaseSlot (${kind} hooks): ${ms(a)} ms`);
+  }
+});
 
 test('w5616: under the lease each slot builds with its own CARGO_HOME, recorded on the slot and exported by take and where; off, the machine one as before', (t) => {
   const { root, remote } = world(t);
