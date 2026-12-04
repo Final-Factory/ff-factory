@@ -10,6 +10,7 @@ import {
   QUIET_LOCK_STALE_MS,
   exitAfterQuiet,
   fileQuietLock,
+  fileQuietOrphans,
   imageOf,
   isBuildTool,
   quietFile,
@@ -988,88 +989,162 @@ test('a daemon yielding to a newer one exits only once what it paused is resumed
 
 // ---- w8129's review: a suspend in flight across a lock takeover, and a quiet.json that could not be read
 
-test('a suspend that lands after another daemon took the lock is resumed at once, and nothing exits before it settles (w8129 finding I)', async () => {
-  const counts = new Map<number, number>();
-  let file: QuietState | undefined;
-  let lockOwner: string | undefined;
-  const lock = (me: string) => ({
-    take: () => (lockOwner === undefined || lockOwner === me ? ((lockOwner = me), true) : false),
-    held: () => lockOwner === me,
-    drop: () => void (lockOwner === me && (lockOwner = undefined)),
-  });
+test('a suspend that lands after another daemon took the lock is resumed, by it or the next daemon, never left behind (w8129 I, w8140 K)', async () => {
+  // fails: how many of the old daemon's resumes fail. 2: its release() retries until one works. Infinity: it exits with them
+  // still suspended, listed in quiet.orphans, and the next daemon resumes them.
+  for (const fails of [2, Infinity]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quietorphan-'));
+    try {
+      const counts = new Map<number, number>();
+      let file: QuietState | undefined;
+      let lockOwner: string | undefined;
+      const lock = (me: string) => ({
+        take: () => (lockOwner === undefined || lockOwner === me ? ((lockOwner = me), true) : false),
+        held: () => lockOwner === me,
+        drop: () => void (lockOwner === me && (lockOwner = undefined)),
+      });
+      let holder: QuietHolder | undefined = H;
+      // the old daemon's suspend stalls (a slow PowerShell, the machine asleep) until `land` is called, then takes
+      let land!: () => void;
+      const landed = new Promise<void>((r) => (land = r));
+      let resumeFails = 0;
+      const daemon = (me: string, lines: string[]) =>
+        new BenchQuiet({
+          mode: 'enforce',
+          holder: () => holder,
+          procs: async () => PROCS,
+          envOf: async () => ENVS,
+          log: (l) => lines.push(l),
+          signal: async (targets, resume) => {
+            if (!resume && me === 'old') await landed;
+            if (resume && me === 'old' && resumeFails > 0) {
+              resumeFails--;
+              return targets.map((t): QuietResult => ({ pid: t.pid, status: 'failed', err: 'OpenProcess error 5' }));
+            }
+            return targets.map((t): QuietResult => {
+              const c = counts.get(t.pid) ?? 0;
+              counts.set(t.pid, resume ? Math.max(0, c - 1) : c + 1);
+              return { pid: t.pid, status: 'done', id: '0' };
+            });
+          },
+          read: () => file,
+          write: (s) => ((file = s), true),
+          lock: lock(me),
+          orphans: fileQuietOrphans(root),
+          orphanRetryMs: 60,
+          orphanRetryStepMs: 5,
+          now: () => 1_000,
+        });
+      const oldLines: string[] = [];
+      const old = daemon('old', oldLines);
+      void old.tick();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(file?.paused.length, 8, 'listed before the suspend');
+      // the lock goes stale and the new daemon takes it; the turn has ended: it resumes what quiet.json lists and drops it
+      lockOwner = 'new';
+      holder = undefined;
+      const neu = daemon('new', []);
+      await neu.tick();
+      assert.equal(file?.paused.length, 0);
+      // the old daemon is told to stop while its suspend is still in flight: as the daemon does, it exits once release()
+      // ends (capped) and the suspend settled
+      let exited = false;
+      const exit = exitAfterQuiet(
+        old.release(),
+        () => (exited = true),
+        0,
+        5_000,
+        () => old.suspendsSettled(),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(!exited, 'the old daemon does not exit while its suspend is in flight');
+      resumeFails = fails;
+      land();
+      await exit;
+      assert.ok(exited);
+      assert.ok(
+        oldLines.some((l) => l.includes('taken over during a suspend')),
+        oldLines.join('\n'),
+      );
+      assert.equal(file?.paused.length, 0, 'the old daemon never writes quiet.json without the lock');
+      const left = fileQuietOrphans(root).list();
+      if (fails === 2) {
+        assert.ok(
+          [...counts.values()].every((c) => c === 0),
+          `release() retried until resumed: ${JSON.stringify([...counts])}`,
+        );
+        assert.equal(left.length, 0);
+      } else {
+        assert.ok(
+          [...counts.values()].some((c) => c > 0),
+          'its resumes failed: still suspended as it exits',
+        );
+        assert.equal(left.length, 8, 'and listed in quiet.orphans');
+        // the next daemon's tick resumes them from disk and empties quiet.orphans
+        await neu.tick();
+        assert.ok(
+          [...counts.values()].every((c) => c === 0),
+          `left suspended: ${JSON.stringify([...counts])}`,
+        );
+        assert.equal(fileQuietOrphans(root).list().length, 0);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    }
+  }
+});
+
+test('with quiet.json unreadable a daemon still resumes what it paused at the turn end and at the cap (w8140 finding L)', async () => {
+  let t = 1_000;
   let holder: QuietHolder | undefined = H;
-  // the old daemon's suspend stalls (a slow PowerShell, the machine asleep) until `land` is called, then takes
-  let land!: () => void;
-  const landed = new Promise<void>((r) => (land = r));
-  let stall = true;
-  let resumeFails = 0;
-  const daemon = (me: string, lines: string[]) =>
+  const counts = new Map<number, number>();
+  let unreadable = false;
+  let file: QuietState | undefined;
+  const make = () =>
     new BenchQuiet({
       mode: 'enforce',
       holder: () => holder,
       procs: async () => PROCS,
       envOf: async () => ENVS,
-      log: (l) => lines.push(l),
-      signal: async (targets, resume) => {
-        if (!resume && stall && me === 'old') await landed;
-        if (resume && me === 'old' && resumeFails > 0) {
-          resumeFails--;
-          return targets.map((t): QuietResult => ({ pid: t.pid, status: 'failed', err: 'OpenProcess error 5' }));
-        }
-        return targets.map((t): QuietResult => {
-          const c = counts.get(t.pid) ?? 0;
-          counts.set(t.pid, resume ? Math.max(0, c - 1) : c + 1);
-          return { pid: t.pid, status: 'done', id: '0' };
-        });
+      log: () => undefined,
+      signal: async (targets, resume) =>
+        targets.map((tg): QuietResult => {
+          const c = counts.get(tg.pid) ?? 0;
+          counts.set(tg.pid, resume ? Math.max(0, c - 1) : c + 1);
+          return { pid: tg.pid, status: 'done', id: '0' };
+        }),
+      read: () => {
+        if (unreadable) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        return file;
       },
-      read: () => file,
       write: (s) => ((file = s), true),
-      lock: lock(me),
-      now: () => 1_000,
+      now: () => t,
     });
-  const oldLines: string[] = [];
-  const old = daemon('old', oldLines);
-  const tick = old.tick();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(file?.paused.length, 8, 'listed before the suspend');
-  let exited = false;
-  const exit = exitAfterQuiet(
-    Promise.resolve(),
-    () => (exited = true),
-    0,
-    10,
-    () => old.suspendsSettled(),
-  );
-  // the lock goes stale and the new daemon takes it; the turn has ended: it resumes what quiet.json lists and drops it
-  lockOwner = 'new';
+  // the turn ends while quiet.json cannot be read
+  let q = make();
+  await q.tick();
+  assert.ok([...counts.values()].some((c) => c > 0));
+  unreadable = true;
   holder = undefined;
-  const neu = daemon('new', []);
-  await neu.tick();
-  assert.equal(file?.paused.length, 0);
-  await new Promise((r) => setTimeout(r, 30));
-  assert.ok(!exited, 'the old daemon does not exit while its suspend is in flight');
-  // the old daemon's suspend lands now, after the resume; its first resume fails, so it keeps trying
-  resumeFails = 1;
-  land();
-  await tick;
-  await exit;
-  assert.ok(exited);
-  assert.ok(
-    oldLines.some((l) => l.includes('taken over during a suspend')),
-    oldLines.join('\n'),
-  );
-  assert.ok(
-    [...counts.values()].some((c) => c > 0),
-    'the failed resume left them suspended for now',
-  );
-  assert.equal(file?.paused.length, 0, 'the old daemon never writes quiet.json without the lock');
-  await old.tick();
+  await q.tick();
   assert.ok(
     [...counts.values()].every((c) => c === 0),
-    `left suspended: ${JSON.stringify([...counts])}`,
+    `the turn ended: ${JSON.stringify([...counts])}`,
   );
-  assert.ok(oldLines.some((l) => l.includes('suspended after another daemon took quiet.lock')));
-  stall = false;
+  // the cap runs out while quiet.json cannot be read
+  unreadable = false;
+  holder = H;
+  file = undefined;
+  q = make();
+  await q.tick();
+  assert.ok([...counts.values()].some((c) => c > 0));
+  unreadable = true;
+  t += PAUSE_CAP_MS;
+  await q.tick();
+  assert.ok(
+    [...counts.values()].every((c) => c === 0),
+    `the cap: ${JSON.stringify([...counts])}`,
+  );
 });
 
 test('only a missing quiet.json is empty: an unreadable one pauses nothing and writes nothing (w8129 finding J)', async () => {

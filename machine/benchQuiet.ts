@@ -30,6 +30,7 @@
 // identity runs; quiet.json is read and resumed in every mode ("warn" and "off" too); and the daemon resumes everything when
 // it stops (release).
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { descendsFrom } from './benchTurn.ts';
@@ -252,6 +253,62 @@ export function fileQuietLock(root: string, pid = process.pid, alive: (pid: numb
   };
 }
 
+/**
+ * w8140 finding K: processes a daemon suspended after it lost quiet.lock, kept on disk until a resume is confirmed. Any daemon
+ * writes and retries them, with or without the lock: a resume is always the safe direction (a spare one does nothing, or ends
+ * another daemon's pause early). Never merged into quiet.json, where one key could hide a second, stacked suspend.
+ */
+export interface QuietOrphans {
+  /** False when it could not be written. */
+  put(q: QuietPaused): boolean;
+  list(): QuietPaused[];
+  remove(q: QuietPaused): void;
+}
+
+/** <root>/daemon/bench.queue/quiet.orphans/<pid>-<hash of pid and command line>.json, one per process. */
+export function fileQuietOrphans(root: string, log: (t: string) => void = () => undefined): QuietOrphans {
+  const dir = path.join(path.dirname(quietFile(root)), 'quiet.orphans');
+  const fileOf = (q: QuietPaused) => path.join(dir, `${q.pid}-${createHash('sha1').update(`${q.pid} ${q.cmd}`).digest('hex').slice(0, 12)}.json`);
+  return {
+    put(q) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        const tmp = `${fileOf(q)}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(q));
+        fs.renameSync(tmp, fileOf(q));
+        return true;
+      } catch (e) {
+        log(`bench quiet: could not write ${fileOf(q)}: ${(e as Error).message}`);
+        return false;
+      }
+    },
+    list() {
+      let names: string[];
+      try {
+        names = fs.readdirSync(dir).filter((n) => n.endsWith('.json'));
+      } catch {
+        return [];
+      }
+      const out: QuietPaused[] = [];
+      for (const n of names) {
+        try {
+          out.push(JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')) as QuietPaused);
+        } catch {
+          // being written, or unreadable now: kept on disk and read again next tick
+        }
+      }
+      return out;
+    },
+    remove(q) {
+      try {
+        fs.unlinkSync(fileOf(q));
+      } catch {
+        // removed by another daemon that resumed it too
+      }
+    },
+  };
+}
+
 /** Resolves once `released` does, or after capMs: a daemon that cannot resume leaves the rest in quiet.json. */
 export function quietResumedOrCap(released: Promise<void>, capMs = 60_000): Promise<void> {
   return new Promise<void>((r) => {
@@ -260,6 +317,10 @@ export function quietResumedOrCap(released: Promise<void>, capMs = 60_000): Prom
     void released.finally(() => (clearTimeout(t), r()));
   });
 }
+
+/** w8140 finding K: how long release() keeps retrying orphans (inside the 60 s exit wait), and how often. */
+export const ORPHAN_RETRY_MS = 45_000;
+export const ORPHAN_RETRY_STEP_MS = 5_000;
 
 /** A Windows suspend's PowerShell is killed at 120 s (quietSignal.ts): a wait for it to settle gives up later than that. */
 export const SUSPEND_SETTLE_CAP_MS = 180_000;
@@ -325,6 +386,11 @@ export interface BenchQuietDeps {
   /** Suspend (resume false) or resume these processes, each checked to be the one meant (quietSignal.ts); any mode resumes. */
   signal?: QuietSignal;
   /** quiet.json, read on every tick in every mode (merged by key) and written on every change. */
+  /** w8140 finding K: suspended after a lost lock, until a resume is confirmed; none: kept in memory only (tests). */
+  orphans?: QuietOrphans;
+  /** release()'s orphan retries: for how long and how often (tests shorten them) */
+  orphanRetryMs?: number;
+  orphanRetryStepMs?: number;
   /** quiet.json; undefined when there is none, and throws when it could not be read (w8129 finding J). */
   read?(): QuietState | undefined;
   /** Only the daemon holding it quiets this machine (w8122 finding G); none: this daemon always does (tests). */
@@ -359,6 +425,7 @@ export class BenchQuiet {
   private readSaid = -Infinity;
   /** w8129 finding I: suspended after this daemon lost the lock and not yet confirmed resumed; tried again every tick */
   private orphans = new Map<string, QuietPaused>();
+  private orphanSaid = -Infinity;
   /** The suspend in flight, if any: a daemon exits only once it settled (its PowerShell is killed at 120 s). */
   private suspending: Promise<void> | undefined;
   private readonly d: BenchQuietDeps;
@@ -503,13 +570,25 @@ export class BenchQuiet {
   async release(why = 'the daemon stopped'): Promise<void> {
     this.stopped = true;
     await this.busy;
-    await this.resumeOrphans();
     const s = this.sync();
-    if (s === 'nolock') return;
     // an unreadable quiet.json: what this daemon knows is still resumed (resume() then writes nothing)
-    if (this.paused.size) await this.resume([...this.paused.keys()], why);
+    if (s !== 'nolock' && this.paused.size) await this.resume([...this.paused.keys()], why);
+    // w8140 finding K: orphans are tried until none is left, for up to ORPHAN_RETRY_MS (inside the exit's 60 s wait); what
+    // is left stays in quiet.orphans for the next daemon
+    const until = Date.now() + (this.d.orphanRetryMs ?? ORPHAN_RETRY_MS);
+    await this.resumeOrphans();
+    while (this.orphanCount() && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, this.d.orphanRetryStepMs ?? ORPHAN_RETRY_STEP_MS));
+      await this.resumeOrphans();
+    }
     // the next daemon takes the lock, and with it whatever could not be resumed
-    this.d.lock?.drop();
+    if (s !== 'nolock') this.d.lock?.drop();
+  }
+
+  /** Orphans not yet confirmed resumed, in memory and on disk. */
+  orphanCount(): number {
+    const keys = new Set([...this.orphans.keys(), ...(this.d.orphans?.list() ?? []).map(keyOf)]);
+    return keys.size;
   }
 
   async tick(): Promise<void> {
@@ -523,9 +602,17 @@ export class BenchQuiet {
     }
   }
 
-  /** w8129 finding I: resume what this daemon suspended after it lost the lock; what fails is tried again next tick. */
+  /**
+   * w8129 finding I: resume what was suspended after its daemon lost the lock; what fails is tried again next tick.
+   * w8140 finding K: each is written to quiet.orphans first, and leaves it only on a confirmed resume, so a daemon that exits
+   * first leaves it to the next one. Every daemon retries every orphan on disk, its own or another's.
+   */
   private async resumeOrphans(add: QuietPaused[] = []): Promise<void> {
-    for (const q of add) this.orphans.set(keyOf(q), q);
+    for (const q of add) {
+      this.orphans.set(keyOf(q), q);
+      this.d.orphans?.put(q);
+    }
+    for (const q of this.d.orphans?.list() ?? []) if (!this.orphans.has(keyOf(q))) this.orphans.set(keyOf(q), q);
     if (!this.orphans.size) return;
     const list = [...this.orphans.values()];
     const res = await this.signal(list, true);
@@ -534,18 +621,42 @@ export class BenchQuiet {
       const r = res.get(q.pid);
       if (r?.status === 'done' || r?.status === 'gone') {
         this.orphans.delete(keyOf(q));
+        this.d.orphans?.remove(q);
         if (r.status === 'done') back.push(q);
       }
     }
-    if (back.length) this.d.log(`bench quiet: resumed ${back.length} process(es) suspended after another daemon took quiet.lock (w8129): ${listOf(back)}`);
-    if (this.orphans.size && add.length)
-      this.d.log(`bench quiet: could not yet resume ${this.orphans.size} process(es) suspended after quiet.lock was lost; tried again every tick (w8129)`);
+    if (back.length) this.d.log(`bench quiet: resumed ${back.length} process(es) suspended after a daemon lost quiet.lock (w8129): ${listOf(back)}`);
+    if (this.orphans.size && (add.length || this.now() - this.orphanSaid >= 60_000)) {
+      this.orphanSaid = this.now();
+      this.d.log(
+        `bench quiet: could not yet resume ${this.orphans.size} process(es) suspended after quiet.lock was lost (kept in quiet.orphans; tried again every tick, said once a minute; w8140)`,
+      );
+    }
+  }
+
+  /**
+   * w8140 finding L: with quiet.json unreadable nothing new is paused, but what this daemon paused is still resumed when the
+   * turn ends, the mode changes, another ticket takes the machine or the cap runs out.
+   */
+  private async resumeDue(): Promise<void> {
+    if (!this.paused.size) return;
+    const enforce = this.d.mode === 'enforce' && !!this.d.signal;
+    const h = this.d.mode === 'off' ? undefined : this.d.holder();
+    if (!enforce || !h || this.pausedTicket !== h.ticket) {
+      await this.resume([...this.paused.keys()], !enforce ? `benchQuiet is "${this.d.mode}" now` : h ? 'another ticket holds the machine' : 'the turn ended');
+      return;
+    }
+    const t = this.now();
+    const over = [...this.paused.entries()].filter(([, p]) => t - p.at >= PAUSE_CAP_MS).map(([k]) => k);
+    if (over.length) await this.resume(over, `paused ${PAUSE_CAP_MS / 60_000} min, the cap`);
   }
 
   private async step(): Promise<void> {
     try {
       await this.resumeOrphans();
-      if (this.sync() !== 'ok') return;
+      const s = this.sync();
+      if (s === 'unread') await this.resumeDue();
+      if (s !== 'ok') return;
       if (this.d.mode === 'off' && !this.paused.size) return;
       const enforce = this.d.mode === 'enforce' && !!this.d.signal;
       const h = this.d.mode === 'off' ? undefined : this.d.holder();
