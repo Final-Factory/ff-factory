@@ -76,8 +76,9 @@ PROC_CN_MCAST_LISTEN = 1
 NETLINK_CONNECTOR = 11
 PROC_EVENT_FORK, PROC_EVENT_EXEC, PROC_EVENT_UID, PROC_EVENT_EXIT = 0x1, 0x2, 0x4, 0x80000000
 
-# w8178: the ELF loader (PT_INTERP) an exec opens after its program: glibc's ld-linux*.so.N, musl's, and others' ld*.so.N
-ELF_LOADER_RE = re.compile(r'ld(-linux[-\w.]*|-musl-[-\w.]*|64)?\.so(\.[\d.]+)?')
+# w8178: the ELF loader (PT_INTERP) an exec opens after its program: glibc's ld-linux*.so.N (ld-2.NN.so before 2.34, the
+# file its link names), musl's, and others' ld*.so.N
+ELF_LOADER_RE = re.compile(r'ld(-linux[-\w.]*|-musl-[-\w.]*|-\d[\d.]*|64)?\.so(\.[\d.]+)?')
 
 # Pseudo file systems hold no files a worker reads (their opens are of the kernel's own state) and are not marked.
 SKIP_FS = {'proc', 'sysfs', 'cgroup', 'cgroup2', 'devtmpfs', 'devpts', 'securityfs', 'debugfs', 'tracefs', 'bpf', 'pstore',
@@ -208,7 +209,7 @@ def session_in(env):
 
 
 class Entry:
-    __slots__ = ('root', 'root_at', 'start', 'image', 'gone', 'session', 'execing', 'proc_ok')
+    __slots__ = ('root', 'root_at', 'start', 'image', 'gone', 'session', 'execing', 'proc_ok', 'opened')
 
     def __init__(self, root, root_at, start, image, session=None):
         self.root = root
@@ -221,9 +222,11 @@ class Entry:
         # w8178: an exec's own opens (its program, a script's interpreter, the ELF loader: all FAN_OPEN_EXEC) and its proc event
         # are two queues, handled in either order (run(): each batch's proc events before its opens, or a batch later):
         # execing: in an exec's opens, until its proc event or the process's first other open;
-        # proc_ok: its last exec's proc event read /proc/<pid>/exe, which names it, and no exec open came since
+        # proc_ok: its last exec's proc event read /proc/<pid>/exe, which names it, and no exec open came since;
+        # opened: an exec's opens came before its proc event (the late order), so that event leaves proc_ok unset
         self.execing = False
         self.proc_ok = False
+        self.opened = False
 
 
 def agent_scope(cg):
@@ -375,7 +378,9 @@ class Tracker:
             exe = self.proc.exe(tgid)
             if exe:
                 e.image = exe
-            e.proc_ok = bool(exe)
+            # its opens came first (opened): they are this exec's, and the next exec's open is not paired with this event
+            e.proc_ok = bool(exe) and not e.opened
+            e.opened = False
 
     def on_exec_open(self, pid, path):
         """w8178: an exec's open of its program (FAN_OPEN_EXEC), in fanotify's order before any open of the program's own, so a
@@ -394,7 +399,10 @@ class Tracker:
             return
         e.execing = True
         named, e.proc_ok = e.proc_ok, False
-        if named or not path or ELF_LOADER_RE.fullmatch(path.rsplit('/', 1)[-1]):
+        if named:
+            return  # its proc event came first and named it by /proc
+        e.opened = True
+        if not path or ELF_LOADER_RE.fullmatch(path.rsplit('/', 1)[-1]):
             return
         e.image = norm(path)
 
@@ -1231,7 +1239,34 @@ def selftest():
     tr.on_exec_open(66, LD)
     tr.on_other_open(66)
     check(tr.tracked[66].image == '/usr/bin/dash', f'an unnamed exec open leaves the name as it was: {tr.tracked[66].image}')
-    check(all(ELF_LOADER_RE.fullmatch(n) for n in ('ld-linux-x86-64.so.2', 'ld-linux-aarch64.so.1', 'ld-linux.so.2', 'ld-musl-x86_64.so.1', 'ld64.so.2', 'ld.so.1'))
+    # dash -c '...; cat': both execs late (each one's opens a batch before its proc event), the shell's while it lives, the
+    # cat's once it is gone: the cat is named by its open, not left at the shell's (w8178's symptom; review 3)
+    P.t[67] = [60, 3030, 1000, '/usr/bin/dash']
+    tr.on_fork(60, 67)
+    tr.on_exec_open(67, '/usr/bin/dash')
+    tr.on_exec_open(67, LD)
+    tr.on_other_open(67)
+    tr.on_exec(67)
+    check(tr.tracked[67].image == '/usr/bin/dash' and not tr.tracked[67].proc_ok, 'a late exec of a living process leaves no flag for the next')
+    tr.on_exec_open(67, '/usr/bin/cat')
+    tr.on_exec_open(67, LD)
+    tr.on_other_open(67)
+    del P.t[67]
+    tr.on_exec(67)
+    check(tr.tracked[67].image == '/usr/bin/cat', f'a second late exec, gone by its proc event, is named by its open: {tr.tracked[67].image}')
+    # a late exec, then one in the usual order: /proc names the second, its open is paired with it
+    P.t[68] = [60, 3040, 1000, '/usr/bin/bash']
+    tr.on_fork(60, 68)
+    tr.on_exec_open(68, '/home/w/ffw/run.sh')
+    tr.on_other_open(68)
+    tr.on_exec(68)
+    P.t[68][3] = '/usr/bin/python3'
+    tr.on_exec(68)
+    tr.on_exec_open(68, '/home/w/ffw/x.py')
+    tr.on_exec_open(68, '/usr/bin/python3')
+    tr.on_other_open(68)
+    check(tr.tracked[68].image == '/usr/bin/python3' and not tr.tracked[68].opened and not tr.tracked[68].proc_ok, f'a late exec then a usual one: /proc names it: {tr.tracked[68].image}')
+    check(all(ELF_LOADER_RE.fullmatch(n) for n in ('ld-linux-x86-64.so.2', 'ld-linux-aarch64.so.1', 'ld-linux.so.2', 'ld-musl-x86_64.so.1', 'ld64.so.2', 'ld.so.1', 'ld-2.31.so'))
           and not any(ELF_LOADER_RE.fullmatch(n) for n in ('ld', 'ldd', 'ld.so.conf', 'libld.so', 'cat')), 'the ELF loaders are told apart by name')
     # w7367: the instance's socket (--socket) is one of ffw-readlog's own folders and nothing else
     check(all(SOCKET_RE.fullmatch(p) for p in (SOCKET, '/run/ffw-readlog-light-tree/readlog.sock', '/run/ffw-readlog-a/readlog.sock', '/run/ffw-readlog-' + 'a' * 32 + '/readlog.sock')), 'the main and the instances\' sockets are accepted')
