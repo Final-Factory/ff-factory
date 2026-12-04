@@ -514,3 +514,82 @@ test('w8014: places the pinned Antigravity CLI at <root>\\tools\\agy as bin\\agy
   const mac = agy({ platform: 'darwin' });
   assert.equal(await ensureAgentAgy(other, mac.d), undefined, 'Windows only: tools.sh places it on a Mac');
 });
+
+/** w8273: an fs.rmSync that refuses (EPERM, as Windows does for an agy.exe still running) every path `held` says is in use. */
+function holding(held: (p: string) => boolean): () => void {
+  const orig = fs.rmSync;
+  (fs as { rmSync: typeof fs.rmSync }).rmSync = ((p: fs.PathLike, o?: fs.RmOptions) => {
+    if (held(String(p))) throw Object.assign(new Error(`EPERM, Permission denied: '${String(p)}'`), { code: 'EPERM' });
+    return orig(p, o);
+  }) as typeof fs.rmSync;
+  return () => void ((fs as { rmSync: typeof fs.rmSync }).rmSync = orig);
+}
+
+test('w8273: a put-aside copy a running agy.exe holds does not fail the install: the new copy is placed and stamped, the old one stays and a later run removes it once nothing holds it', async () => {
+  const root = tmp();
+  const tools = path.join(root, 'tools');
+  const now = Date.now();
+  const first = agy();
+  first.d.now = () => now - 10_000;
+  await ensureAgentAgy(root, first.d);
+  // LothDesktop, 2026-12-04: the fence had labelled tools\agy Low, so the update replaced it, and the copy put aside was held.
+  const { d, said } = agy({ own: LOW_ROOT });
+  d.now = () => now;
+  let stillHeld = true;
+  const restore = holding((p) => stillHeld && /agy\.old-\d+$/.test(p));
+  try {
+    assert.deepEqual(await ensureAgentAgy(root, d), { dir: agentAgyDir(root), status: 'installed' });
+    assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+    assert.ok(said.some((l) => l.includes(`agy.old-${now}`) && l.includes('still held (EPERM)')), said.join('\n'));
+    assert.deepEqual(fs.readdirSync(tools).sort(), ['agy', 'agy.json', `agy.old-${now}`]);
+    const next = agy();
+    next.d.now = () => now + 60_000;
+    assert.equal((await ensureAgentAgy(root, next.d))?.status, 'current', 'the new copy is the stamped one');
+    assert.deepEqual(next.urls, []);
+    assert.ok(fs.existsSync(path.join(tools, `agy.old-${now}`)), 'a fresh put-aside copy is never removed by a tidy');
+    // An hour on, still held: it stays, and the run says so without a WARNING.
+    const later = agy();
+    later.d.now = () => now + LEFTOVER_MS + 60_000;
+    assert.equal((await ensureAgentAgy(root, later.d))?.status, 'current');
+    assert.ok(later.said.some((l) => l.includes(`agy.old-${now}`) && l.includes('still held')), later.said.join('\n'));
+    assert.ok(!later.said.some((l) => l.startsWith('WARNING')), later.said.join('\n'));
+    assert.ok(fs.existsSync(path.join(tools, `agy.old-${now}`)));
+  } finally {
+    restore();
+  }
+  // The holder has exited: the next run removes it.
+  stillHeld = false;
+  const healed = agy();
+  healed.d.now = () => now + LEFTOVER_MS + 120_000;
+  assert.equal((await ensureAgentAgy(root, healed.d))?.status, 'current');
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['agy', 'agy.json']);
+  assert.ok(!healed.said.some((l) => l.includes('still held')), healed.said.join('\n'));
+});
+
+test('w8273: leftover agy.old-* copies of earlier runs are removed once an hour old, and one still held stays without a WARNING', async () => {
+  const root = tmp();
+  const tools = path.join(root, 'tools');
+  const now = Date.now();
+  const first = agy();
+  first.d.now = () => now - 3 * LEFTOVER_MS;
+  await ensureAgentAgy(root, first.d);
+  const stale = [`agy.old-${now - 2 * LEFTOVER_MS}`, `agy.old-${now - LEFTOVER_MS - 1}`, `agy-1.5.23.part-${now - 2 * LEFTOVER_MS}`];
+  const held = `agy.old-${now - 3 * LEFTOVER_MS}`;
+  const fresh = `agy.old-${now - 1000}`;
+  for (const n of [...stale, held, fresh]) {
+    fs.mkdirSync(path.join(tools, n, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(tools, n, 'bin', 'agy.exe'), 'old');
+  }
+  const { d, said, urls } = agy();
+  d.now = () => now;
+  const restore = holding((p) => p.endsWith(held));
+  try {
+    assert.equal((await ensureAgentAgy(root, d))?.status, 'current');
+  } finally {
+    restore();
+  }
+  assert.deepEqual(urls, [], 'the stamped copy is kept');
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['agy', 'agy.json', fresh, held].sort());
+  assert.ok(said.some((l) => l.includes(held) && l.includes('still held')), said.join('\n'));
+  assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+});
