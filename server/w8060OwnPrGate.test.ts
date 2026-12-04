@@ -313,7 +313,7 @@ test("w8110: an older worker's gate survives a dispatcher start with override_ga
   const block = () => call(dispatcher().info, 'decide_work', { id: 'w1', action: 'block', note: "waits on the new leg's merge", blocker: { kind: 'pr', ref: GPR, what: 'PR #88 merging' } });
   const stopped = await block();
   assert.equal(stopped.isError, true, stopped.text);
-  assert.match(stopped.text, new RegExp(`its leg worker ${a.id}'s.*Resume worker ${a.id} to merge it on green CI, or block w1 on its CI instead`));
+  assert.match(stopped.text, new RegExp(`its leg worker ${a.id}'s.*Resume worker ${a.id} to merge it on green CI \\(it waits on ci:.*a CI wait you set on w1 would resume its newest worker`));
   assert.doesNotMatch(stopped.text, /resume w1's worker/);
   // Mid-turn on w1, that leg merges it itself: the block is a real fan-out wait.
   Object.assign(store.sessions.get(a.id)!, { status: 'running' });
@@ -326,4 +326,29 @@ test("w8110: an older worker's gate survives a dispatcher start with override_ga
   const lone = await block();
   assert.equal(lone.isError, true, lone.text);
   assert.match(lone.text, /resume w1's worker to merge it on green CI/);
+});
+
+test("w8115: a stopped leg that has the PR and waits on a gate of its own is live: the dispatcher's block on its PR is a fan-out wait", async (t) => {
+  const env = await setupOnMachine(t);
+  agentsRoom(env.agents, ['pc']);
+  putRequests(env.store, [{ id: 'w1' }, { id: 'w9' }]);
+  const { store, call, dispatcher } = env;
+  // The older leg old1 has PR #88 on its branch (its sandbox released, the branch kept) and is stopped, waiting on w9.
+  legWorker(store, 'old1');
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+  Object.assign(store.sessions.get('old1')!, { status: 'stopped', placeReleased: { at, sandbox: 'elsewhere', branch: 'old-branch' } });
+  store.putWork({ ...store.work.get('w1')!, sessionIds: ['old1'], links: { old1: { at, how: 'sent' } }, status: 'blocked', blocked: { kind: 'request', ref: 'w9', what: 'w9 finishing', by: 'worker old1', at } });
+  const a = await startedFor(env, 'w1', { override_gate: 'a second leg while old1 waits on w9' });
+  gameRepo({ ...env, a } as Awaited<ReturnType<typeof blockedWorker>>, 'old-branch');
+  Object.assign(store.sessions.get(a.id)!, { status: 'idle' });
+  const block = () => call(dispatcher().info, 'decide_work', { id: 'w1', action: 'block', note: "waits on old1's merge", blocker: { kind: 'pr', ref: GPR, what: 'PR #88 merging' } });
+  // old1's own gate resumes it when w9 finishes, and it merges its PR then: the block is accepted.
+  const held = await block();
+  assert.equal(held.isError, false, held.text);
+  // Without a gate of its own, the stopped old1 is a stale leg: nothing would merge #88, so the block is refused.
+  const w = store.work.get('w1')!;
+  store.putWork({ ...w, status: 'queued', blocked: undefined, alsoBlocked: undefined });
+  const lone = await block();
+  assert.equal(lone.isError, true, lone.text);
+  assert.match(lone.text, /own pull request/);
 });

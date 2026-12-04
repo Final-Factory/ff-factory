@@ -5014,7 +5014,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           const holder = this.prLegHolder(w, own, input.prHeads?.get(own));
           throw new Error(
             holder
-              ? `${own} is ${w.id}'s own pull request, its leg worker ${holder}'s. A fan-out may be blocked on one leg's pull request only while that leg is live on ${w.id} (mid-turn there, or waiting on a gate of its own such as its CI) and another leg is live too; otherwise nothing would merge it and the wait would never clear (w8060, w8084, w8110). Resume worker ${holder} to merge it on green CI, or block ${w.id} on its CI instead (ci:${own}). Nothing was recorded.`
+              ? `${own} is ${w.id}'s own pull request, its leg worker ${holder}'s. A fan-out may be blocked on one leg's pull request only while that leg is live on ${w.id} (mid-turn there, or waiting on a gate of its own such as its CI) and another leg is live too; otherwise nothing would merge it and the wait would never clear (w8060, w8084, w8110). Resume worker ${holder} to merge it on green CI (it waits on ci:${own} itself); a CI wait you set on ${w.id} would resume its newest worker, not necessarily ${holder}. Nothing was recorded.`
               : `${own} is ${w.id}'s own pull request, so a wait for it to merge never clears (w8060): resume ${w.id}'s worker to merge it on green CI (it waits on ci:${own} itself), or ask the person who must approve or merge it. Nothing was recorded.`,
           );
         }
@@ -7433,10 +7433,24 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * `w`: mid-turn with `w` its current request, or holding a wait of its own on `w` (w8098: a stale linked session is not).
    */
   prLeg(w: WorkItem, waiter: string | undefined, ref: string, h: Pick<PrHealth, 'headRef'> | undefined): PrLeg {
+    const p = this.prLegParts(w, waiter, ref, h);
+    if (waiter && p.onBranch(waiter)) return 'mine';
+    if (!waiter) {
+      // w8110 (w8103's P2 b): the leg that has it must itself be live, mid-turn on w or waiting on a gate of its own (its CI),
+      // so a worker will merge it. An older session's gate stays on w beside a newer worker only when the dispatcher added
+      // that worker with override_gate (start_agent, or decide_work link) or in a pair run (a takeover or a move takes the old
+      // one off w first, moveOff), so it can be a real leg; the PR is then another leg's only while that leg is live, never
+      // a stopped worker's PR that nothing would merge.
+      return p.real.length >= 2 && p.real.some((x) => p.has(x) && (p.liveOnW(x) || p.gated(x))) ? 'other' : undefined;
+    }
+    return p.legs.some((x) => p.has(x) || p.liveOnW(x)) ? 'other' : undefined;
+  }
+
+  /** prLeg's legs of `w` for pull request `ref` (w8065, w8084, w8110), shared with prLegHolder so both count the same legs. */
+  private prLegParts(w: WorkItem, waiter: string | undefined, ref: string, h: Pick<PrHealth, 'headRef'> | undefined) {
     const key = prRefOf(ref)?.toLowerCase() ?? ref.toLowerCase();
     const game = repoSlug(this.d.cfg.repo.url)?.toLowerCase();
     const onBranch = (sid: string) => !!h?.headRef && game === key.split('#')[0] && this.mergeOwnerOf(w, sid).sandboxBranches.includes(h.headRef);
-    if (waiter && onBranch(waiter)) return 'mine';
     const done = doneOf(w);
     const gates = gatesOf(w);
     const linkAt = (sid: string) => Date.parse(w.links?.[sid]?.at ?? '') || 0;
@@ -7456,35 +7470,24 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const ciWait = (x: string) => gates.some((g) => g.kind === 'ci' && gateSetter(g) === x && !!g.ref && prRefOf(g.ref)?.toLowerCase() === key);
     const has = (x: string) => onBranch(x) || ciWait(x);
     const liveOnW = (x: string) => isMidTurn(this.store.sessions.get(x)!) && this.currentRequestOf(x) === w.id;
-    if (!waiter) {
-      // w8098 P1: no PR health is read for the dispatcher's gate, so nothing clears it if the PR is in fact the request's own.
-      // Here any older session that a newer worker on w followed is no leg unless it is live on w (mid-turn with w its current
-      // request) or holds a wait of its own on w: a handover's old session in a sandbox never released is no second leg.
-      const gated = (x: string) => gates.some((g) => gateSetter(g) === x);
-      const stale = (x: string) => workers.some((y) => y !== x && linkAt(y) > linkAt(x)) && !liveOnW(x) && !gated(x);
-      const real = legs.filter((x) => !stale(x));
-      // w8110 (w8103's P2 b): the leg that has it must itself be live, mid-turn on w or waiting on a gate of its own (its CI),
-      // so a worker will merge it. An older session's gate survives a new worker only by a dispatcher start with override_gate
-      // or a pair run (a takeover or a move takes it off w first, moveOff), so it can be a real leg; it then makes the PR
-      // another leg's only while that leg is live, never for a stopped worker's PR that nothing would merge.
-      return real.length >= 2 && real.some((x) => has(x) && (liveOnW(x) || gated(x))) ? 'other' : undefined;
-    }
-    return legs.some((x) => has(x) || liveOnW(x)) ? 'other' : undefined;
+    // w8098 P1: no PR health is read for the dispatcher's gate, so nothing clears it if the PR is in fact the request's own.
+    // With no waiter, an older session that a newer worker on w followed is no leg unless it is live on w (mid-turn with w its
+    // current request) or holds a wait of its own on w: a handover's old session in a sandbox never released is no second leg.
+    const gated = (x: string) => gates.some((g) => gateSetter(g) === x);
+    const stale = (x: string) => workers.some((y) => y !== x && linkAt(y) > linkAt(x)) && !liveOnW(x) && !gated(x);
+    const real = legs.filter((x) => !stale(x));
+    return { onBranch, ciWait, has, liveOnW, gated, legs, real };
   }
 
   /**
-   * w8110: the worker of `w` that has pull request `ref` (its sandbox branch is its head, or it waits on its CI), when another
-   * worker of `w` is on it too (a fan-out): decide_work's refusal names the leg to resume. Undefined for a lone worker.
+   * w8110: the leg of `w` that has pull request `ref` (its CI wait on it, else its sandbox branch is its head), counted as
+   * prLeg counts legs (w8115's P2: no superseded or stale session), when two legs are on `w` (a fan-out): decide_work's
+   * refusal names the leg to resume. Undefined for a lone worker.
    */
   prLegHolder(w: WorkItem, ref: string, h: Pick<PrHealth, 'headRef'> | undefined): string | undefined {
-    const key = prRefOf(ref)?.toLowerCase() ?? ref.toLowerCase();
-    const game = repoSlug(this.d.cfg.repo.url)?.toLowerCase();
-    const done = doneOf(w);
-    const workers = w.sessionIds.filter((x) => onRequest(w, x) && !done[x] && this.store.sessions.get(x)?.kind === 'worker');
-    if (workers.length < 2) return undefined;
-    const onBranch = (sid: string) => !!h?.headRef && game === key.split('#')[0] && this.mergeOwnerOf(w, sid).sandboxBranches.includes(h.headRef);
-    const ciWait = (sid: string) => gatesOf(w).some((g) => g.kind === 'ci' && gateSetter(g) === sid && !!g.ref && prRefOf(g.ref)?.toLowerCase() === key);
-    return workers.find((x) => ciWait(x)) ?? workers.find((x) => onBranch(x));
+    const p = this.prLegParts(w, undefined, ref, h);
+    if (p.real.length < 2) return undefined;
+    return p.real.find((x) => p.ciWait(x)) ?? p.real.find((x) => p.onBranch(x));
   }
 
   /** w8084: the open request worker `sid` was sent to or linked to last (its newest link), undefined when none. */
