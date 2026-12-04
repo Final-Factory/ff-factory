@@ -40,6 +40,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { envFileValues, withEnv } from './runnerEnv.ts';
+import { readRegularFile } from '../server/fsLink.ts';
 
 export type HookRefreshMode = 'off' | 'warn' | 'enforce';
 
@@ -344,14 +345,16 @@ export function firstOnPath(pathValue: string, exe: string, exists: (file: strin
   return undefined;
 }
 
-/** A file's text, undefined when it does not exist. */
+/**
+ * A file's text, undefined when it does not exist. Read as a regular file only (w8241): every file read here is in a runner's
+ * folder, which a job can write, and the daemon reads on its event loop, so a FIFO is never waited on and a link or junction is
+ * never followed; either is thrown as refused (readRegularFile).
+ */
 export function readText(file: string): string | undefined {
-  try {
-    return fs.readFileSync(file, 'utf8');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw e;
-  }
+  const r = readRegularFile(file);
+  if ('text' in r) return r.text;
+  if ('missing' in r) return undefined;
+  throw new Error(r.refused);
 }
 
 /** Write beside the file, then rename over it: a reader sees the old text or the new one whole. The old file's mode is kept
