@@ -1374,11 +1374,6 @@ export class MachineManager {
   }
 
   /**
-   * A clean-up pass on the machine now, stale output included, and its result in full: what went (or, `dryRun`, what
-   * would go: nothing is removed) and what it kept because it could not attribute it. A daemon from before w459 runs
-   * a real pass and never answers: then this says so after `timeoutMs`.
-   */
-  /**
    * w8091: a machine's last du-style disk breakdown (machine/diskUsage.ts), and with `refresh` a new scan started in the
    * background. The daemon answers at once from its kept file; a daemon from before w8091 never answers.
    */
@@ -1403,6 +1398,11 @@ export class MachineManager {
     });
   }
 
+  /**
+   * A clean-up pass on the machine now, stale output included, and its result in full: what went (or, `dryRun`, what
+   * would go: nothing is removed) and what it kept because it could not attribute it. A daemon from before w459 runs
+   * a real pass and never answers: then this says so after `timeoutMs`.
+   */
   async cleanupNow(machineId: string, opts: { dryRun?: boolean; timeoutMs?: number } = {}): Promise<CleanupSummary> {
     const m = this.require(machineId);
     if (m.local) throw new Error(`${m.id} is this host: its disk is cleaned by this host's guard (host_recovery "cleanup"), not by its daemon`);

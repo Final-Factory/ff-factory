@@ -52,7 +52,7 @@ export const DAEMON_READ_ALLOW = [
   'cleanup-facts.json',
   'cleanup-log.jsonl',
   'cleanup-state.json',
-  // w8091: the last du-style disk breakdown (folder sizes, counts, times; secret folders by name only; machine/diskUsage.ts).
+  // w8091: the last du-style disk breakdown (folder sizes, counts, times; secret folders as a count only, never by name; machine/diskUsage.ts).
   'disk-usage.json',
   'published.jsonl',
   'outside-watch.json',

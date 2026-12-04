@@ -80,7 +80,14 @@ it in one.
 - when none is kept (`start`);
 - when the last is 24 hours old (`schedule`);
 - while space is short, when the last is 3 hours old (`low-space`). Space is short when the last clean-up pass ended below its
-  soft threshold, or the pool's disk state is warn or worse.
+  soft threshold, or the pool's disk state is warn or worse;
+- when a root's shape pass failed in the last scan: an hour after it (`retry 1`), and after each retry that fails again
+  twice as long (2 h, 4 h, 8 h, 16 h), then once a day (`retry N`; w8179, review w8206). While such a root is kept this
+  alone decides, and the count is in the kept report's `why`, so a restart keeps it; a `disk_usage` refresh starts it again.
+
+A root whose shape pass fails (the walker did not start, crashed or said nothing; not a shutdown, not the time budget) keeps
+the last report's folders, each with the age of its numbers, its units are not walked in that scan, and its error starts
+`the shape pass failed: `. With no earlier report it is an empty line with that error.
 
 `refresh` on the tool starts one on demand (`asked`). Only one scan runs at a time. The result is kept in
 `<daemon app folder>/disk-usage.json` (`DiskUsageReport` in `shared/diskUsage.ts`), written in place. It is on the
