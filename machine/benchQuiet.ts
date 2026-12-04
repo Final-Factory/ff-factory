@@ -426,6 +426,8 @@ export class BenchQuiet {
   /** w8129 finding I: suspended after this daemon lost the lock and not yet confirmed resumed; tried again every tick */
   private orphans = new Map<string, QuietPaused>();
   private orphanSaid = -Infinity;
+  /** w8143 finding 2: orphans (by key) whose quiet.orphans write has not yet worked */
+  private unwritten = new Set<string>();
   /** The suspend in flight, if any: a daemon exits only once it settled (its PowerShell is killed at 120 s). */
   private suspending: Promise<void> | undefined;
   private readonly d: BenchQuietDeps;
@@ -581,8 +583,20 @@ export class BenchQuiet {
       await new Promise((r) => setTimeout(r, this.d.orphanRetryStepMs ?? ORPHAN_RETRY_STEP_MS));
       await this.resumeOrphans();
     }
+    // w8143 finding 2: one still known only here is lost with this daemon: named, so a person can resume it
+    if (this.unwritten.size) {
+      const left = [...this.unwritten].map((k) => this.orphans.get(k)).filter((q): q is QuietPaused => !!q);
+      this.d.log(
+        `bench quiet: exits with ${left.length} process(es) still suspended that could not be resumed or written to quiet.orphans: ${listOf(left)}; no daemon will resume them (w8143)`,
+      );
+    }
     // the next daemon takes the lock, and with it whatever could not be resumed
     if (s !== 'nolock') this.d.lock?.drop();
+  }
+
+  /** Orphans known only in memory: their quiet.orphans write has not worked yet (w8143 finding 2). */
+  unwrittenCount(): number {
+    return this.unwritten.size;
   }
 
   /** Orphans not yet confirmed resumed, in memory and on disk. */
@@ -610,7 +624,16 @@ export class BenchQuiet {
   private async resumeOrphans(add: QuietPaused[] = []): Promise<void> {
     for (const q of add) {
       this.orphans.set(keyOf(q), q);
-      this.d.orphans?.put(q);
+      this.unwritten.add(keyOf(q));
+    }
+    // w8143 finding 2: one whose write failed is written again on every try, so it never lives in memory alone for long
+    if (this.d.orphans) {
+      for (const k of [...this.unwritten]) {
+        const q = this.orphans.get(k);
+        if (!q || this.d.orphans.put(q)) this.unwritten.delete(k);
+      }
+    } else {
+      this.unwritten.clear();
     }
     for (const q of this.d.orphans?.list() ?? []) if (!this.orphans.has(keyOf(q))) this.orphans.set(keyOf(q), q);
     if (!this.orphans.size) return;
@@ -621,6 +644,7 @@ export class BenchQuiet {
       const r = res.get(q.pid);
       if (r?.status === 'done' || r?.status === 'gone') {
         this.orphans.delete(keyOf(q));
+        this.unwritten.delete(keyOf(q));
         this.d.orphans?.remove(q);
         if (r.status === 'done') back.push(q);
       }
@@ -628,8 +652,13 @@ export class BenchQuiet {
     if (back.length) this.d.log(`bench quiet: resumed ${back.length} process(es) suspended after a daemon lost quiet.lock (w8129): ${listOf(back)}`);
     if (this.orphans.size && (add.length || this.now() - this.orphanSaid >= 60_000)) {
       this.orphanSaid = this.now();
+      const kept = this.d.orphans
+        ? this.unwritten.size
+          ? `${this.unwritten.size} of them could not be written to quiet.orphans, so only this daemon knows them; written again every tick`
+          : 'kept in quiet.orphans'
+        : 'kept in memory';
       this.d.log(
-        `bench quiet: could not yet resume ${this.orphans.size} process(es) suspended after quiet.lock was lost (kept in quiet.orphans; tried again every tick, said once a minute; w8140)`,
+        `bench quiet: could not yet resume ${this.orphans.size} process(es) suspended after quiet.lock was lost (${kept}; tried again every tick, said once a minute; w8140, w8143)`,
       );
     }
   }

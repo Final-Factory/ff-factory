@@ -19,8 +19,10 @@ import {
   programOf,
   quietPicks,
   type QuietHolder,
+  type QuietPaused,
   type QuietState,
 } from './benchQuiet.ts';
+import { releaseQuiet } from './quietRelease.ts';
 import { readEnvs } from './leftovers.ts';
 import { quietSignal, unixQuietSignal, type QuietResult, type QuietTarget } from './quietSignal.ts';
 import type { ProcEnv } from './leftovers.ts';
@@ -990,10 +992,16 @@ test('a daemon yielding to a newer one exits only once what it paused is resumed
 
 // ---- w8129's review: a suspend in flight across a lock takeover, and a quiet.json that could not be read
 
-test('a suspend that lands after another daemon took the lock is resumed, by it or the next daemon, never left behind (w8129 I, w8140 K)', async () => {
+test('a suspend that lands after another daemon took the lock is resumed, by it or the next daemon, never left behind (w8129 I, w8140 K, w8143 2)', async () => {
   // fails: how many of the old daemon's resumes fail. 2: its release() retries until one works. Infinity: it exits with them
-  // still suspended, listed in quiet.orphans, and the next daemon resumes them.
-  for (const fails of [2, Infinity]) {
+  // still suspended, listed in quiet.orphans, and the next daemon resumes them. putFails (w8143 finding 2): how many
+  // quiet.orphans writes fail. 2: written on a later try, so still left to the next daemon. Infinity: the exit names them.
+  for (const [fails, putFails] of [
+    [2, 0],
+    [Infinity, 0],
+    [Infinity, 2],
+    [Infinity, Infinity],
+  ]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quietorphan-'));
     try {
       const counts = new Map<number, number>();
@@ -1009,6 +1017,12 @@ test('a suspend that lands after another daemon took the lock is resumed, by it 
       let land!: () => void;
       const landed = new Promise<void>((r) => (land = r));
       let resumeFails = 0;
+      let putsLeft = putFails;
+      const disk = fileQuietOrphans(root);
+      const orphans = {
+        ...disk,
+        put: (q: QuietPaused) => (putsLeft-- > 0 ? false : disk.put(q)),
+      };
       const daemon = (me: string, lines: string[]) =>
         new BenchQuiet({
           mode: 'enforce',
@@ -1031,7 +1045,7 @@ test('a suspend that lands after another daemon took the lock is resumed, by it 
           read: () => file,
           write: (s) => ((file = s), true),
           lock: lock(me),
-          orphans: fileQuietOrphans(root),
+          orphans,
           orphanRetryMs: 60,
           orphanRetryStepMs: 5,
           now: () => 1_000,
@@ -1075,12 +1089,25 @@ test('a suspend that lands after another daemon took the lock is resumed, by it 
           `release() retried until resumed: ${JSON.stringify([...counts])}`,
         );
         assert.equal(left.length, 0);
+      } else if (putFails === Infinity) {
+        assert.ok([...counts.values()].some((c) => c > 0));
+        assert.equal(left.length, 0);
+        assert.ok(
+          oldLines.some((l) => l.includes('8 of them could not be written to quiet.orphans')),
+          oldLines.join('\n'),
+        );
+        assert.ok(
+          oldLines.some((l) => /exits with 8 process\(es\) still suspended that could not be resumed or written/.test(l)),
+          'named as it exits, never said to be kept',
+        );
+        assert.ok(!oldLines.some((l) => l.includes('kept in quiet.orphans')));
       } else {
         assert.ok(
           [...counts.values()].some((c) => c > 0),
           'its resumes failed: still suspended as it exits',
         );
         assert.equal(left.length, 8, 'and listed in quiet.orphans');
+        if (putFails) assert.ok(oldLines.some((l) => l.includes('could not be written to quiet.orphans')));
         // the next daemon's tick resumes them from disk and empties quiet.orphans
         await neu.tick();
         assert.ok(
@@ -1218,4 +1245,42 @@ test('only a missing quiet.json is empty: an unreadable one pauses nothing and w
   await q.tick();
   assert.ok([...counts.values()].every((c) => c === 0));
   assert.equal(file!.paused.length, 0);
+});
+
+test('after Stop-FFDaemon ends the daemon, quietRelease resumes what quiet.json and quiet.orphans list (w8143 finding 1)', async () => {
+  const entry = (pid: number): QuietPaused => ({ pid, cmd: `cargo build ${pid}`, image: 'cargo', session: 'other111', at: 0, before: 1, id: '0' });
+  for (const works of [true, false]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quietrelease-'));
+    try {
+      // what a daemon killed by Stop-Process -Force leaves: quiet.json, an orphan, and its quiet.lock with its dead pid
+      assert.ok(writeQuietFile(root, { ticket: 't1', paused: [entry(202), entry(203)], first: {} }));
+      assert.ok(fileQuietOrphans(root).put(entry(300)));
+      fs.writeFileSync(path.join(path.dirname(quietFile(root)), 'quiet.lock'), '2147483646 dead');
+      const resumed: number[] = [];
+      const lines: string[] = [];
+      const left = await releaseQuiet(root, (l) => lines.push(l), {
+        signal: async (targets, resume) => {
+          assert.ok(resume, 'it only ever resumes');
+          if (!works) return targets.map((t): QuietResult => ({ pid: t.pid, status: 'failed', err: 'OpenProcess error 5' }));
+          resumed.push(...targets.map((t) => t.pid));
+          return targets.map((t): QuietResult => ({ pid: t.pid, status: 'done', id: '0' }));
+        },
+        orphanRetryMs: 30,
+        orphanRetryStepMs: 5,
+      });
+      if (works) {
+        assert.equal(left, 0, lines.join('\n'));
+        assert.deepEqual([...new Set(resumed)].sort(), [202, 203, 300]);
+        assert.deepEqual(readQuietFile(root)?.paused, []);
+        assert.equal(fileQuietOrphans(root).list().length, 0);
+      } else {
+        // what it could not resume stays listed for the next daemon
+        assert.equal(left, 3);
+        assert.equal(readQuietFile(root)?.paused.length, 2);
+        assert.equal(fileQuietOrphans(root).list().length, 1);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    }
+  }
 });
