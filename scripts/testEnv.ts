@@ -79,6 +79,8 @@ export const KEPT_FF_ENV = new Set([
   'FF_CLI_SCRUB',
   // w7025: CI's root job runs the Linux read log's root tests (sudo -n); unset, they skip
   'FF_READLOG_ROOT_TEST',
+  // w8274: CI's root job runs the game ports' step for real on a hosted runner (sudo -n); unset, it skips
+  'FF_GAMEPORTS_ROOT_TEST',
   'FF_MEASURE_INTEGRITY',
   'FF_COMMIT_CHECK',
   'FF_KEEP_AWAKE',
