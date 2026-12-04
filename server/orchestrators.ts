@@ -7422,7 +7422,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * newer one in its sandbox (a fresh-session takeover, a new session in the same sandbox), or, its sandbox released (its
    * branch only a record, placeReleased) and it stopped with no wait of its own on `w`, any newer one. A mid-turn leg counts
    * only on `w` (currentRequestOf), not on a request it was sent to since. With no waiter (decide_work block, the
-   * dispatcher's gate on the whole request), `other` only when a leg has it (branch or CI wait) and another leg is on `w`.
+   * dispatcher's gate on the whole request), `other` only when a leg has it (branch or CI wait) and another leg is live on
+   * `w`: mid-turn with `w` its current request, or holding a wait of its own on `w` (w8098: a stale linked session is not).
    */
   prLeg(w: WorkItem, waiter: string | undefined, ref: string, h: Pick<PrHealth, 'headRef'> | undefined): PrLeg {
     const key = prRefOf(ref)?.toLowerCase() ?? ref.toLowerCase();
@@ -7437,14 +7438,25 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const i = this.store.sessions.get(x)!;
       const newer = workers.filter((y) => y !== x && linkAt(y) > linkAt(x)).map((y) => this.store.sessions.get(y)!);
       if (!newer.length) return false;
-      if (newer.some((j) => !!j.machineId && j.machineId === i.machineId && !!j.machineSandbox && j.machineSandbox === i.machineSandbox)) return true;
-      return !!i.placeReleased && !isMidTurn(i) && !gates.some((g) => gateSetter(g) === x);
+      const gated = gates.some((g) => gateSetter(g) === x);
+      // w8098 P2: a released session keeps its old machineSandbox, and a session placed again takes a freed one, so a shared
+      // sandbox says nothing once either was released (placeReleased; a placement clears it), nor of one with a wait of its own.
+      const sameSandbox = (j: SessionInfo) => !!j.machineId && j.machineId === i.machineId && !!j.machineSandbox && j.machineSandbox === i.machineSandbox;
+      if (!i.placeReleased && !gated && newer.some((j) => !j.placeReleased && sameSandbox(j))) return true;
+      return !!i.placeReleased && !isMidTurn(i) && !gated;
     };
     const legs = workers.filter((x) => x !== waiter && !superseded(x));
     const ciWait = (x: string) => gates.some((g) => g.kind === 'ci' && gateSetter(g) === x && !!g.ref && prRefOf(g.ref)?.toLowerCase() === key);
     const has = (x: string) => onBranch(x) || ciWait(x);
-    if (!waiter) return legs.length >= 2 && legs.some(has) ? 'other' : undefined;
     const liveOnW = (x: string) => isMidTurn(this.store.sessions.get(x)!) && this.currentRequestOf(x) === w.id;
+    if (!waiter) {
+      // w8098 P1: no PR health is read for the dispatcher's gate, so nothing clears it if the PR is in fact the request's own.
+      // Here any older session that a newer worker on w followed is no leg unless it is live on w (mid-turn with w its current
+      // request) or holds a wait of its own on w: a handover's old session in a sandbox never released is no second leg.
+      const stale = (x: string) => workers.some((y) => y !== x && linkAt(y) > linkAt(x)) && !liveOnW(x) && !gates.some((g) => gateSetter(g) === x);
+      const real = legs.filter((x) => !stale(x));
+      return real.length >= 2 && real.some(has) ? 'other' : undefined;
+    }
     return legs.some((x) => has(x) || liveOnW(x)) ? 'other' : undefined;
   }
 

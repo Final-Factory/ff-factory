@@ -256,3 +256,32 @@ test("w8084: decide_work block may block a fan-out's request on one leg's PR; wi
   assert.equal(alone.isError, true, alone.text);
   assert.match(alone.text, /own pull request/);
 });
+
+// ---------------------------------------------------------------- w8098: the review of #1929
+
+test("w8098: decide_work block counts no handover's stale session as a second leg: the request's own PR is still refused", async (t) => {
+  const env = await blockedWorker(t);
+  const { store, call, dispatcher, a } = env;
+  gameRepo(env, 'my-branch');
+  const sb = store.machines.get('pc')!.sandboxes!.find((x) => x.id === a.info.machineSandbox)!;
+  sb.branch = 'my-branch';
+  if (sb.git) sb.git.branch = 'my-branch';
+  // An earlier session of w1, stopped in another sandbox that was never released, with no wait of its own.
+  onW1(store, 'old1', 3_600_000, { status: 'stopped', machineSandbox: 'pc/elsewhere' });
+  const r = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'block', note: 'waits on the merge', blocker: { kind: 'pr', ref: GPR, what: 'PR #88 merging' } });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /own pull request/);
+  assert.notEqual(store.work.get('w1')!.status, 'blocked');
+});
+
+test("w8098: a released leg waiting on its PR's CI stays a leg when a newer one is placed into its freed sandbox", async (t) => {
+  const env = await blockedWorker(t);
+  const { store, a } = env;
+  gameRepo(env, 'leg-a-branch');
+  // Leg A: released from the sandbox leg B (this worker) now has, its branch the PR's head, waiting on that PR's CI.
+  onW1(store, 'legA', 3_600_000, { status: 'stopped', machineId: a.info.machineId, machineSandbox: a.info.machineSandbox, placeReleased: { at: new Date().toISOString(), sandbox: 'pc/beta', branch: 'leg-a-branch' } });
+  const at = new Date().toISOString();
+  store.putWork({ ...store.work.get('w1')!, status: 'blocked', blocked: { kind: 'ci', ref: GPR, what: 'CI on #88', by: 'worker legA', at } });
+  const said = await refusal(a.h.blocked_on!({ request: 'w1', prs: [GPR], what: "leg A's PR #88 merging" }));
+  assert.doesNotMatch(said, /THROWN|own pull request/, said);
+});
