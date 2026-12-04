@@ -85,8 +85,9 @@ it in one.
 `refresh` on the tool starts one on demand (`asked`). Only one scan runs at a time. The result is kept in
 `<daemon app folder>/disk-usage.json` (`DiskUsageReport` in `shared/diskUsage.ts`), written in place. It is on the
 daemon-folder read list (`server/daemonReads.ts`), so a worker on the machine may read it with a plain read command. A
-restarted daemon reads it back and does not scan again before it is due. A walk still running when the daemon shuts down is
-ended with it (`stopWalks`).
+restarted daemon reads it back and does not scan again before it is due. At shutdown the daemon calls `DiskUsage.stop`: the
+walker running is killed, no walker starts after it (the scan ends at its next step), the scan's result is not written, so
+the kept file stays the last whole report, and no scan starts again (review w8131).
 
 ## How it stays light
 
@@ -135,7 +136,7 @@ scan in a busy hour can end incomplete. The next scheduled or low-space scan tri
 | Shape, roll-up and text | `shared/diskUsage.ts` (`rollUp`, `renderDiskUsage`, `describeDiskUsage`) |
 | Roots, commands, schedule and kept file | `machine/diskUsage.ts` (`DiskUsage`, `diskRoots`, `walkCommand`, `runWalk`) |
 | Walkers | `machine/diskUsageWalk.ts`, `machine/winDiskUsage.cs` |
-| Daemon wiring | `machine/daemon.ts`: the `disk_usage_now` message, the timer, `stopWalks` at shutdown |
+| Daemon wiring | `machine/daemon.ts`: the `disk_usage_now` message, the timer, `diskUsage.stop()` at shutdown |
 | Portal call | `server/machines.ts` `diskUsageNow` (`disk_usage_now` / `disk_usage_result` in `server/machineProtocol.ts`) |
 | Tool | `server/agents.ts` `disk_usage` (machines group; dispatcher, personal and remote orchestrators, ops) |
 | Tests | `machine/diskUsage.test.ts` |

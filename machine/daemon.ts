@@ -108,7 +108,7 @@ import { commitNow, hostStats } from '../server/system.ts';
 import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
-import { DiskUsage, diskRoots, realWalk, stopWalks } from './diskUsage.ts';
+import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -3307,8 +3307,8 @@ export class Daemon {
     clearTimeout(this.usageTimer);
     clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
-    // w8091: a disk breakdown walk running now ends with its daemon.
-    stopWalks();
+    // w8091: a disk breakdown walk running now ends with its daemon, its scan spawns no next walker, and keeps nothing.
+    this.diskUsage.stop();
     if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
     this.readLog.stop();
     this.loopWatch?.stop();

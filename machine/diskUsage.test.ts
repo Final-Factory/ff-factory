@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { walkTree, walkUnits, parseWalkArgs } from './diskUsageWalk.ts';
-import { DiskUsage, DISK_USAGE_SKIP, REFRESH_FLOOR_MS, diskRoots, diskUsageFile, walkArgs, walkCommand, type WalkSpec } from './diskUsage.ts';
+import { DiskUsage, DISK_USAGE_SKIP, REFRESH_FLOOR_MS, diskRoots, diskUsageFile, runWalk, stopWalks, walkArgs, walkCommand, type WalkSpec } from './diskUsage.ts';
 import { describeDiskUsage, focusPath, gbText, renderDiskUsage, rollUp, type DiskUsageReport, type WalkResult } from '../shared/diskUsage.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffdu-'));
@@ -535,4 +535,65 @@ test('DiskUsage: equally stale units take turns across the top folders', async (
   } finally {
     fs.rmSync(appDir, { recursive: true, force: true });
   }
+});
+
+test('DiskUsage.stop: the scan spawns no walker after it, keeps nothing, and none starts again (review w8131)', async () => {
+  const appDir = tmp();
+  try {
+    const now = Date.UTC(2026, 11, 4, 12);
+    const spawned: string[] = [];
+    let hang = false;
+    let killWalk: (() => void) | undefined;
+    const shape = (root: string): WalkResult => ({ root, sizeKind: 'apparent', maxDepth: 1, complete: true, entries: 1, ms: 1, nodes: [{ p: '', b: 5, f: 1, d: 0, m: 0 }] });
+    const d = new DiskUsage({
+      appDir,
+      roots: () => [{ path: '/r1', depth: 1 }, { path: '/r2', depth: 1 }],
+      walk: (s) => {
+        spawned.push(s.units ? 'units' : `shape ${s.root}`);
+        // A hanging walk stands for a real walker: it ends only when it is killed, with no result.
+        if (hang) return new Promise((resolve) => (killWalk = () => resolve({ results: [], error: 'the walker was killed' })));
+        return Promise.resolve({ results: [shape(s.root!)] });
+      },
+      stopWalks: () => {
+        killWalk?.();
+        return killWalk ? 1 : 0;
+      },
+      statfs: async () => undefined,
+      low: () => false,
+      log: () => undefined,
+      now: () => now,
+    });
+    const whole = await d.run('start');
+    const kept = fs.readFileSync(diskUsageFile(appDir), 'utf8');
+    assert.equal(JSON.parse(kept).finishedAt, whole.finishedAt);
+    // Stopped during the first root's shape pass.
+    spawned.length = 0;
+    hang = true;
+    const scan = d.run('asked');
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(spawned, ['shape /r1']);
+    assert.equal(d.stop(), 1);
+    await assert.rejects(scan, /shutting down/);
+    assert.deepEqual(spawned, ['shape /r1'], "the next root's walker is not spawned");
+    assert.equal(fs.readFileSync(diskUsageFile(appDir), 'utf8'), kept, 'the kept file is not overwritten with an empty report');
+    assert.equal(d.tick(), undefined);
+    assert.equal(d.ask(true).running, undefined);
+    assert.equal(d.ask(true).report?.finishedAt, whole.finishedAt);
+    await assert.rejects(d.run('asked'), /stopped/);
+    assert.deepEqual(spawned, ['shape /r1']);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+// Last in the file: stopWalks refuses every walker after it in this process.
+test('runWalk: after stopWalks no walker is spawned', async () => {
+  let calls = 0;
+  stopWalks();
+  const r = await runWalk({ cmd: 'x', args: [], how: 'test' }, { root: '/r', depth: 1, budgetMs: 1000, workMs: 100, restMs: 100, skip: [] }, ((() => {
+    calls++;
+    throw new Error('spawned');
+  }) as unknown) as typeof import('node:child_process').spawn);
+  assert.equal(calls, 0);
+  assert.match(r.error ?? '', /shutting down/);
 });

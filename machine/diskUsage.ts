@@ -128,8 +128,12 @@ export function walkCommand(o: { platform: NodeJS.Platform; helper?: string; nod
 /** The walkers running now, ended by stopWalks when the daemon shuts down (a walk never outlives its daemon). */
 const liveWalks = new Set<{ kill(signal?: NodeJS.Signals | number): boolean }>();
 
-/** Ends every walk still running (the daemon's shutdown). */
+/** Set by stopWalks: no walker starts after it (a scan still running cannot spawn its next one, review w8131). */
+let walksStopped = false;
+
+/** Ends every walk still running and lets no new one start (the daemon's shutdown). */
 export function stopWalks(): number {
+  walksStopped = true;
   const n = liveWalks.size;
   for (const c of liveWalks) c.kill('SIGKILL');
   liveWalks.clear();
@@ -145,6 +149,10 @@ export interface WalkRun {
 /** Run one walker: each JSON line it finished. Killed when it outlives its budget by two minutes. */
 export function runWalk(c: WalkCommand, spec: WalkSpec, spawnFn: typeof spawn = spawn): Promise<WalkRun> {
   return new Promise((resolve) => {
+    if (walksStopped) {
+      resolve({ results: [], error: 'not started: the daemon is shutting down' });
+      return;
+    }
     let out = '';
     let err = '';
     let child: ReturnType<typeof spawn>;
@@ -198,6 +206,8 @@ export interface DiskUsageDeps {
   appDir: string;
   roots(): DiskRoot[];
   walk: Walker;
+  /** Ends the walkers running and refuses new ones (default stopWalks; a test gives its own). */
+  stopWalks?: () => number;
   statfs(p: string): Promise<VolumeStat | undefined>;
   /** Free space is short now (below the clean-up's soft threshold, or the pool's warn line). */
   low(): boolean;
@@ -221,6 +231,8 @@ const joinUnit = (root: string, rel: string) => path.join(root, ...rel.split('/'
 export class DiskUsage {
   private last?: DiskUsageReport;
   private current?: { since: string; why: string; done: Promise<DiskUsageReport> };
+  /** Set by stop (the daemon's shutdown): the scan running ends at its next step, keeps nothing, and none starts again. */
+  private stopped = false;
   private readonly now: () => number;
   private readonly d: DiskUsageDeps;
 
@@ -241,7 +253,7 @@ export class DiskUsage {
 
   /** The scheduled turn (called every few minutes): a scan when none is kept, the last is a day old, or space is short and it is 3 h old. */
   tick(): Promise<DiskUsageReport> | undefined {
-    if (this.current) return undefined;
+    if (this.current || this.stopped) return undefined;
     const age = this.last ? this.now() - Date.parse(this.last.finishedAt) : Infinity;
     const low = this.d.low();
     if (age >= (this.d.everyMs ?? 24 * 3600_000)) return this.run(this.last ? 'schedule' : 'start');
@@ -252,7 +264,7 @@ export class DiskUsage {
   /** The tool's read: the last report, and with refresh a new scan unless one runs or ended within REFRESH_FLOOR_MS. */
   ask(refresh: boolean): DiskUsageAnswer {
     let note: string | undefined;
-    if (refresh && !this.current) {
+    if (refresh && !this.current && !this.stopped) {
       const age = this.last ? this.now() - Date.parse(this.last.finishedAt) : Infinity;
       if (age < REFRESH_FLOOR_MS) note = `not rescanned: the last scan ended ${Math.round(age / 60_000)} min ago (a new one is taken at most every ${REFRESH_FLOOR_MS / 60_000} min)`;
       else this.run('asked').catch((e) => this.d.log(`disk usage: the scan failed: ${(e as Error).message}`));
@@ -265,14 +277,31 @@ export class DiskUsage {
     return this.current?.done;
   }
 
+  /**
+   * The daemon's shutdown: ends the walker running now and every one after it (stopWalks), ends the scan at its next step
+   * without writing its result (the kept file stays the last whole report), and starts no scan again. Review w8131: before
+   * this, the scan spawned the next root's walker after the kill, which outlived the daemon, and a kill during the shape
+   * pass overwrote the kept file with an empty report.
+   */
+  stop(): number {
+    this.stopped = true;
+    return (this.d.stopWalks ?? stopWalks)();
+  }
+
   run(why: string): Promise<DiskUsageReport> {
     if (this.current) return this.current.done;
+    if (this.stopped) return Promise.reject(new Error('disk usage: stopped (the daemon is shutting down)'));
     const since = new Date(this.now()).toISOString();
     const done = this.scan(since, why).finally(() => {
       this.current = undefined;
     });
     this.current = { since, why, done };
     return done;
+  }
+
+  /** Ends a scan once stop was called: it throws, so nothing after it spawns or writes. */
+  private halt(): void {
+    if (this.stopped) throw new Error('disk usage: scan ended: the daemon is shutting down; the last kept report stays');
   }
 
   private async scan(startedAt: string, why: string): Promise<DiskUsageReport> {
@@ -290,7 +319,9 @@ export class DiskUsage {
         shapes.push({ root: r.path, sizeKind: 'apparent', maxDepth: r.depth, complete: false, entries: 0, ms: 0, nodes: [], error: 'not scanned: the time budget ran out before it' });
         continue;
       }
+      this.halt();
       const w = await this.d.walk({ ...base, root: r.path, depth: r.depth, shallow: true, budgetMs: room });
+      this.halt();
       how ||= w.how ?? '';
       shapes.push(w.results[0] ?? { root: r.path, sizeKind: 'apparent', maxDepth: r.depth, complete: false, entries: 0, ms: 0, nodes: [], error: w.error ?? 'no result' });
     }
@@ -319,7 +350,9 @@ export class DiskUsage {
     const walked = new Map<string, WalkResult>();
     let unitError: string | undefined;
     if (units.length && left() >= 5_000) {
+      this.halt();
       const w = await this.d.walk({ ...base, units: units.map((u) => u.abs), depth: 0, budgetMs: left() });
+      this.halt();
       how ||= w.how ?? '';
       for (const r of w.results) walked.set(r.root, r);
       unitError = w.error;
@@ -389,6 +422,7 @@ export class DiskUsage {
       volumes: await this.volumes(roots.map((r) => r.path)),
       roots: shapes,
     };
+    this.halt();
     this.last = report;
     try {
       // In place (truncate and write the same file): its read give-back on the fences is by inode (server/daemonReads.ts).
