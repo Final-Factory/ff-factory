@@ -305,6 +305,9 @@ function Get-FFKeeperRule {
  * one or after an unload (Worker update CI run 46196699062, 2026-11-28: three supervisors outlived an unload over the link and
  * two of them started daemons 40 s later).
  */
+/** w8143: how long Stop-FFDaemon waits for machine/quietRelease.ts (its orphan retries take up to 45 s, a resume call 120 s). */
+export const QUIET_RELEASE_WAIT_MS = 180_000;
+
 export const stopFns = (task: string) => `
 ${KILL_SET}
 function Request-FFSupervisorStop([string]$Why) {
@@ -338,6 +341,51 @@ function Wait-FFSupervisorStop([DateTime]$Since) {
       if ($s -and $s.pid -and -not (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue)) { break }
       Start-Sleep -Milliseconds 250
     }
+  }
+}
+# w8143 finding 1: Stop-Process -Force gives the daemon no chance to resume what a bench turn paused (benchQuiet.ts release),
+# and after a stop or an uninstall no daemon follows. Once it is gone, machine/quietRelease.ts resumes what its quiet.json
+# and quiet.orphans list, with the node and flags its supervisor runs it with; bounded, and what it cannot resume stays listed.
+function Invoke-FFQuietRelease {
+  $done = @{}
+  foreach ($d in $FFDirs) {
+    $cli = Join-Path $d 'app\\machine\\quietRelease.ts'
+    $sup = Join-Path $d 'run-daemon.ps1'
+    if (-not (Test-Path -LiteralPath $cli) -or -not (Test-Path -LiteralPath $sup)) { continue }
+    # w8182 finding A: quiet.json is <root>\\daemon\\bench.queue (benchQuiet.ts quietFile), root from daemon.json: the daemon's
+    # own folder (app_dir) may be anywhere, %USERPROFILE%\\.ff-factory by default. A daemon without a root pauses nothing.
+    # w8190 finding D: a daemon.json another program holds is read again for up to 30 s, and one never read is said, with the
+    # root a worker install gives it (<root>\\daemon) tried; only a daemon.json with no root (nothing paused) is skipped quietly
+    $root = ''; $dj = Join-Path $d 'daemon.json'; $err = ''
+    for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $dj); $i++) {
+      try { $root = [string]((Get-Content -LiteralPath $dj -Raw -ErrorAction Stop | ConvertFrom-Json).root); $err = ''; break } catch { $err = $_.Exception.Message; Start-Sleep -Seconds 1 }
+    }
+    if ($err) {
+      Write-Host "bench quiet (w8190): $dj could not be read ($err), so its root is not known"
+      if ((Split-Path -Leaf $d) -eq 'daemon') { $root = Split-Path -Parent $d; Write-Host "bench quiet (w8190): trying $root, the root of a worker install whose daemon folder this is" }
+      else { Write-Host "bench quiet (w8190): what a bench turn paused under that root was not resumed; the next daemon resumes it, or run: node $d\\app\\machine\\quietRelease.ts <root> --daemon-stopped" }
+    }
+    if (-not $root) { continue }
+    $root = [IO.Path]::GetFullPath($root)
+    if ($done.ContainsKey($root.TrimEnd('\\').ToLowerInvariant())) { continue }
+    $done[$root.TrimEnd('\\').ToLowerInvariant()] = $true
+    $bq = Join-Path $root 'daemon\\bench.queue'
+    $orphans = @(Get-ChildItem -LiteralPath (Join-Path $bq 'quiet.orphans') -Filter '*.json' -ErrorAction SilentlyContinue)
+    if (-not (Test-Path -LiteralPath (Join-Path $bq 'quiet.json')) -and -not $orphans.Count) { continue }
+    $txt = [string](Get-Content -LiteralPath $sup -Raw -ErrorAction SilentlyContinue)
+    $n = [regex]::Match($txt, '(?m)^\\$node = ''(.*)''\\s*$')
+    $a = [regex]::Match($txt, '(?m)^\\$argv = ''([^'']*)'' \\+')
+    if (-not $n.Success) { Write-Host "bench quiet (w8143): no node named in $sup, so what a turn paused was not resumed; the next daemon resumes it"; continue }
+    $node = $n.Groups[1].Value.Replace("''", "'")
+    $flags = $(if ($a.Success) { $a.Groups[1].Value } else { '' })
+    $logs = Join-Path $d 'logs'
+    try {
+      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + ($root -replace '(\\\\+)$', '$1$1') + '" --daemon-stopped') -WorkingDirectory (Join-Path $d 'app') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
+      # the handle read now, or ExitCode is empty once it ended (Start-Process -PassThru; measured on BEAST)
+      $null = $p.Handle
+      if (-not $p.WaitForExit(${QUIET_RELEASE_WAIT_MS})) { try { $p.Kill() } catch { }; Write-Host "bench quiet (w8143): the resume of what a turn paused took over ${QUIET_RELEASE_WAIT_MS / 1000} s and was ended; see logs\\quiet-release.log" }
+      elseif ($p.ExitCode -ne 0) { Write-Host "bench quiet (w8143): some processes a turn paused could not be resumed (exit $($p.ExitCode)); they stay listed for the next daemon; see logs\\quiet-release.log" }
+    } catch { Write-Host "bench quiet (w8143): could not run the resume of what a turn paused: $($_.Exception.Message)" }
   }
 }
 function Stop-FFDaemon([switch]$Agents) {
@@ -374,6 +422,7 @@ function Stop-FFDaemon([switch]$Agents) {
   # Asked only after every step that can hang in WMI (w6784) has returned: a hang before it leaves the old daemon up (w6866).
   $stopAt = Request-FFSupervisorStop 'a stop, update or unload of the daemon (Stop-FFDaemon)'
   Wait-FFSupervisorStop $stopAt
+  Invoke-FFQuietRelease
   if ($task) { $null = $task | Enable-ScheduledTask -ErrorAction SilentlyContinue }
   # A survivor would answer beside the daemon started next (w1918: three daemons on LothLaptop): fail, naming it, instead.
   # w6784: except one that took its TerminateProcess and is still there 15 s later: it is stuck mid-exit in the kernel and runs

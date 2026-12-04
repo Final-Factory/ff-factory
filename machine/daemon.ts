@@ -142,7 +142,8 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchQuiet } from './benchQuiet.ts';
+import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
+import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerPort } from './compileCache.ts';
@@ -462,10 +463,10 @@ export interface DaemonConfig {
   runnerOwnership?: 'warn' | 'enforce';
   /**
    * w7737: what an exclusive timing turn does with other agent sessions' build tools (cargo, rustc, linkers, ffu*,
-   * machine/benchQuiet.ts): "warn" (the default when unset) logs what it would suspend, "off" looks at nothing. Read at the
-   * daemon's start.
+   * machine/benchQuiet.ts): "enforce" (the default when unset, lothsahn's go on 2026-12-04) pauses them to the turn's end or
+   * 15 minutes, "warn" only logs what it would pause, "off" looks at nothing. Read at the daemon's start.
    */
-  benchQuiet?: 'off' | 'warn';
+  benchQuiet?: 'off' | 'warn' | 'enforce';
   /**
    * w6547: what the low first step of a clean-up does with an idle FFU runner's settled job folders (server/installLeftovers.ts
    * runnerFirstMode): "on" (the default when unset) takes them, "warn" only lists them in the log, "off" leaves them to the
@@ -959,6 +960,8 @@ export class Daemon {
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
   readonly benchRunners: BenchRunners;
   readonly benchQuiet: BenchQuiet;
+  /** w8095: resolves once shutdown() resumed what benchQuiet paused. */
+  private quietReleased: Promise<void> = Promise.resolve();
   readonly loadGate: LoadGate;
   readonly runnerUnits: RunnerUnits;
   /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
@@ -1207,7 +1210,13 @@ export class Daemon {
 
   /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
   exitWhenWritten(): Promise<void> {
-    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500))]).then(() => undefined);
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => undefined);
+  }
+
+  /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
+  quietResumed(capMs = 60_000): Promise<void> {
+    // w8129 finding I: and no suspend still in flight that could land after the next daemon resumed what quiet.json lists
+    return quietResumedOrCap(this.quietReleased, capMs).then(() => quietResumedOrCap(this.benchQuiet.suspendsSettled(), SUSPEND_SETTLE_CAP_MS));
   }
 
   /**
@@ -1220,7 +1229,8 @@ export class Daemon {
     log(text);
     this.send({ type: 'sandbox_event', text });
     this.shutdown();
-    setTimeout(() => process.exit(DAEMON_YIELD_EXIT), 500);
+    // w8112 finding D: it exits once what the bench turn paused is resumed too (capped), not after a bare 500 ms
+    void exitAfterQuiet(this.quietReleased, () => process.exit(DAEMON_YIELD_EXIT), 500, 60_000, () => this.benchQuiet.suspendsSettled());
   }
   /** The activity pause as the tray last set it, until the portal's machines.activityPause says the same (w1574). */
   private trayActivity?: { enabled: boolean; idleMinutes: number };
@@ -1573,13 +1583,17 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w7737: other agent sessions' build tools beside a timed run (stage 1: warn-only, lothsahn's lockout rule)
+    // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or 15 minutes (stage 2, lothsahn's
+    // go; daemon.json benchQuiet "warn" switches back to the log only)
     this.benchQuiet = new BenchQuiet({
-      mode: !real || cfg.benchQuiet === 'off' ? 'off' : 'warn',
+      mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
       holder: () => this.timedHolderHere(),
       procs: () => pd.procs(),
+      freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       log: (line) => log(line),
+      // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
+      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
@@ -3380,6 +3394,8 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
+    this.quietReleased = this.benchQuiet.release();
     this.slotHomesStop.abort();
     this.rpc?.close();
     this.tray?.stop();
