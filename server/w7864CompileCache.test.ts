@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import type { PlayerFence } from '../machine/playerFence.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, stopSccacheServerAsync, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -272,9 +273,12 @@ test('take on Windows: the base dirs are joined with ; and every path is written
  * stops it (exit 2 with none). The server answers with its mode (FAKE_CACHE_MODE, default ReadOnly), version (FAKE_VERSION),
  * cache_location (SCCACHE_DIR, or FAKE_LOCATION as the program spells it; with a SCCACHE_CONF file that has a [cache.multilevel] table it is "Multi-level (2 levels)", as the
  * real one says, which names no folder), `basedirs` (SCCACHE_BASEDIRS, each with a trailing slash, as measured) and the TMPDIR it started with, as `tmpdir`.
- * FAKE_MODE `hang`: `--start-server` never returns. FAKE_ARGV_LOG: every run appends its arguments to that file (what the daemon ran).
+ * FAKE_MODE `hang`: `--start-server` never returns. FAKE_ARGV_LOG (or `argvLog`, which outlives the daemon's minimal environment, w8105): every run appends its arguments to that file (what the daemon ran).
  */
-function fakeSccache(dir: string): string {
+/** The fence the stand-in breaker tests run sccache in: none (server/w8105DaemonSccache.test.ts runs it in a fence). */
+const noFence = (): PlayerFence => ({ kind: 'none' });
+
+function fakeSccache(dir: string, o: { argvLog?: string } = {}): string {
   const exe = path.join(dir, 'sccache');
   fs.writeFileSync(
     exe,
@@ -283,7 +287,8 @@ const net = require('node:net');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const port = Number(process.env.SCCACHE_SERVER_PORT);
-if (process.env.FAKE_ARGV_LOG) fs.appendFileSync(process.env.FAKE_ARGV_LOG, process.argv.slice(2).join(' ') + '\\n');
+const argvLog = process.env.FAKE_ARGV_LOG || ${JSON.stringify(o.argvLog ?? '')};
+if (argvLog) fs.appendFileSync(argvLog, process.argv.slice(2).join(' ') + '\\n');
 const ask = (word, then) => {
   const c = net.connect(port, '127.0.0.1', () => c.write(word + '\\n'));
   let got = '';
@@ -1319,7 +1324,7 @@ const chainEnv = (dir: string) => {
 test('realBreakerDeps (stand-in program): a server is the slot\'s with the remote level when it is ReadOnly, holds the slot\'s checkout among its base dirs and says Multi-level; nothing listening, another\'s and a ReadWrite one are not found, and no server is started', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-breaker-', t);
   const exe = fakeSccache(dir);
-  const d = realBreakerDeps({ root: dir, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const d = realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const slot = (port: number, id = 'slot1') => ({ id, port, checkout: `/w/${id}/ffu`, tmp: path.join(dir, `tmp-${id}`) });
   const sccacheChain = chainEnv(dir);
   const remote = await fakeServer(t, exe, { SCCACHE_DIR: dir, ...sccacheChain });
@@ -1332,24 +1337,22 @@ test('realBreakerDeps (stand-in program): a server is the slot\'s with the remot
   const free = await reservePort();
   assert.equal(await d.inspect(slot(free)), undefined);
   assert.equal(await listening(free), false, 'asking started nothing');
-  assert.equal(await realBreakerDeps({ root: dir, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).inspect(slot(remote)), undefined, 'no sccache placed');
+  assert.equal(await realBreakerDeps({ root: dir, fence: noFence, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).inspect(slot(remote)), undefined, 'no sccache placed');
   assert.equal(d.url(), 'http://c:1');
-  assert.equal(realBreakerDeps({ root: dir, sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
+  assert.equal(realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
 });
 
 test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf file local-only, stops the server and leaves the marker, and starts nothing: the daemon never runs --start-server (it is not inside the fence a build is)', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-breaker-', t);
-  const exe = fakeSccache(dir);
   const log = path.join(dir, 'argv.log');
+  const exe = fakeSccache(dir, { argvLog: log });
   const tmp = path.join(dir, 'slot1', 'sccache-tmp');
   fs.mkdirSync(tmp, { recursive: true });
-  const d = realBreakerDeps({ root: dir, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const d = realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const env = { ...chainEnv(tmp), SCCACHE_DIR: dir };
   const port = await fakeServer(t, exe, env);
   const slot = { id: 'slot1', port, checkout: '/w/slot1/ffu', tmp };
-  const prev = process.env.FAKE_ARGV_LOG;
-  process.env.FAKE_ARGV_LOG = log;
-  t.after(() => (prev === undefined ? delete process.env.FAKE_ARGV_LOG : (process.env.FAKE_ARGV_LOG = prev)));
+  fs.writeFileSync(log, '');
   assert.deepEqual(await d.inspect(slot), { remote: true });
   assert.equal(await d.dropRemote(slot), true);
   assert.equal(await listening(port), false, 'the server is stopped, and nothing took its place');
@@ -1368,9 +1371,9 @@ test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf f
   assert.equal(slotServerOk(exe, slotEnv(dir, port, { SCCACHE_CONF: env.SCCACHE_CONF, SCCACHE_BASEDIRS: env.SCCACHE_BASEDIRS })), true);
   // no program placed: nothing is done; a program that cannot be run with nothing listening: the file is local-only and the marker left
   const dead = { id: 'slot2', port: await reservePort(), checkout: '/w/slot2/ffu', tmp: path.join(dir, 'slot2', 'sccache-tmp') };
-  assert.equal(await realBreakerDeps({ root: dir, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).dropRemote(dead), false);
+  assert.equal(await realBreakerDeps({ root: dir, fence: noFence, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).dropRemote(dead), false);
   assert.ok(!fs.existsSync(dead.tmp));
-  const broken = realBreakerDeps({ root: dir, sccache: () => path.join(dir, 'no-such-sccache'), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
+  const broken = realBreakerDeps({ root: dir, fence: noFence, sccache: () => path.join(dir, 'no-such-sccache'), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   assert.equal(await broken.dropRemote(dead), true);
   assert.ok(fs.existsSync(path.join(dead.tmp, REMOTE_TRIPPED_FILE)));
   // a server that does not go: false, the marker not left (the next look tries again)
@@ -1917,7 +1920,7 @@ test('real sccache: a cache server that accepts and never answers: the breaker s
   assert.ok(a.out.includes('export SCCACHE_CACHE_READ_TIMEOUT_SECS=2'), a.out.join('\n'));
   assert.equal(stats().cache_location, 'Multi-level (2 levels)');
   const log: string[] = [];
-  const b = new CacheBreaker(realBreakerDeps({ root: dir, sccache: () => REAL!, dir: () => cache, url: () => stalled, slots: () => [{ id: 'slot1', port, checkout, tmp }], log: (l) => void log.push(l) }));
+  const b = new CacheBreaker(realBreakerDeps({ root: dir, fence: noFence, sccache: () => REAL!, dir: () => cache, url: () => stalled, slots: () => [{ id: 'slot1', port, checkout, tmp }], log: (l) => void log.push(l) }));
   const t0 = Date.now();
   await b.tick();
   assert.equal(b.failures, 1);
