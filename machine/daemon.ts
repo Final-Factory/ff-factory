@@ -49,6 +49,8 @@ import { bootAnchorFile, bootAnchorWarning, bootedAtMs, initBootAnchor } from '.
 import { brokerLauncher } from './playersLaunch.ts';
 import { adoptSurvivors, longRunsRpcHandlers, longRunsSetting, type LongRunsDeps } from './longRuns.ts';
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
+import { PauseSccache, endPid, samePathOn, sccacheProcs, type SccacheServer } from './pauseSccache.ts';
+import { daemonSccacheLayout, sccacheLayout } from '../server/agentSccache.ts';
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
@@ -147,8 +149,8 @@ import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerPort } from './compileCache.ts';
-import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, realBreakerDeps } from './compileCacheBreaker.ts';
-import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
+import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
+import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
@@ -976,6 +978,8 @@ export class Daemon {
   private compileBreaker?: CacheBreaker;
   /** w7864: each CI runner's `<work folder>/.ff-compile-cache.env`, which ci-actions' rust-cache.sh reads at a job's start (machine/runnerCacheFile.ts); nothing restarts for it. */
   private runnerCache?: RunnerCacheFiles;
+  /** w8242: stops the compile cache's sccache servers while the machine is paused (machine/pauseSccache.ts); none without a root. */
+  private pauseSccache?: PauseSccache;
   /** w7864: the machine-wide registry of the compile cache's sccache server ports (machine/compileCachePorts.ts); a daemon of a test has none. */
   private compilePorts: PortRegistry = { port: () => undefined };
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
@@ -1313,6 +1317,9 @@ export class Daemon {
       editors: () => this.pool.list().filter((sb) => this.pool.editorUp(sb.id)).map((sb) => sb.id),
       closeEditor: (id, _why, force) => this.pool.unity(id, 'stop', force),
       endLeftovers: async () => (await this.leftovers.look()).map((e) => e.line),
+      // w8242: built later, with the compile cache (it needs the port registry and the runners)
+      endSccache: () => this.pauseSccache?.stopAll() ?? Promise.resolve([]),
+      resumed: () => this.pauseSccache?.reset(),
       now: () => Date.now(),
       setTimer: (fn, ms) => {
         const t = setTimeout(fn, ms);
@@ -1655,20 +1662,52 @@ export class Daemon {
       // w8105: FF_SCCACHE (the tools/ copy) only says the cache is on; the program run is the daemon's own, fenced
       const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line));
       let breakerFence: PlayerFence | undefined;
+      const slotServers = () =>
+        Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
+          // w8066: the port on Windows; elsewhere the socket of the holder the slot's stamp names (the daemon is not fenced: it reaches any)
+          const tmp = path.join(slotDir(root, id), 'sccache-tmp');
+          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: compilePorts.port(slotPortKey(root, id)) } : { tmp, sock: slotSocketRoot(root), holder: stampedHolder(tmp) }) });
+          return at === undefined ? [] : [{ id, at, checkout: slotCheckout(root, id), tmp }];
+        });
       this.compileBreaker = new CacheBreaker(realBreakerDeps({
         root,
         sccache: () => (env('FF_SCCACHE') ? own() : undefined),
         fence: () => (breakerFence ??= playerFenceFor()),
         dir: () => env('FF_COMPILE_CACHE_DIR'),
         url: () => env('FF_COMPILE_CACHE_URL'),
-        slots: () => Array.from({ length: FFU_SLOTS_DEFAULT_MAX }, (_, i) => `slot${i + 1}`).flatMap((id) => {
-          // w8066: the port on Windows; elsewhere the socket of the holder the slot's stamp names (the daemon is not fenced: it reaches any)
-          const tmp = path.join(slotDir(root, id), 'sccache-tmp');
-          const at = slotServerAddr({ platform: process.platform, ...(process.platform === 'win32' ? { port: compilePorts.port(slotPortKey(root, id)) } : { tmp, sock: slotSocketRoot(root), holder: stampedHolder(tmp) }) });
-          return at === undefined ? [] : [{ id, at, checkout: slotCheckout(root, id), tmp }];
-        }),
+        slots: slotServers,
         log,
       }));
+      // w8242: the same program, fence and slot addresses stop every server while the machine is paused. Its program is the
+      // daemon's own whether or not the cache is on now (a server started before it was turned off still listens).
+      const pauseOwn = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: a pause stops sccache servers by process only until an update places the daemon's own sccache at ${exe} (w8242)`);
+      this.pauseSccache = new PauseSccache({
+        servers: async () => {
+          const out: SccacheServer[] = slotServers().map((s) => ({ what: s.id, at: s.at }));
+          try {
+            for (const r of await placeRunners()) {
+              // the runners RunnerCacheFiles gives a port to (an ffu runner of this install's); port() would hand any other a new one
+              if (!owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env') || !isFfuRunner(readRegistration(r.root))) continue;
+              const port = compilePorts.port(runnerPortKey(r.root));
+              if (port !== undefined) out.push({ what: `runner ${r.name}`, at: { port }, runnerRoot: r.root });
+            }
+          } catch (e) {
+            log(`compile cache: pause: the runners could not be listed, so only the slots' servers are stopped by address (w8242): ${(e as Error).message}`);
+          }
+          return out;
+        },
+        jobs: async () => runnerCensus(await pd.procs()).workers.map((w) => w.root),
+        listening: (at) => listening(at),
+        stop: async (at) => {
+          const exe = pauseOwn();
+          return !!exe && (await runDaemonSccache((breakerFence ??= playerFenceFor()), exe, ['--stop-server'], at, { ms: 3000 })) !== undefined;
+        },
+        procs: async () => sccacheProcs(await pd.procs(), [daemonSccacheLayout(appDirOfConfig(cfg)).exe, sccacheLayout(root).exe], process.platform),
+        kill: (pid) => endPid(pid),
+        sameRoot: (a, b) => samePathOn(a, b, process.platform),
+        wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+        log,
+      });
     }
     this.runnerUnits = new RunnerUnits({
       units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),

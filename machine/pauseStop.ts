@@ -15,7 +15,8 @@
  *   tree (Windows: taskkill /T /F; a Mac or Linux: its process group and every descendant, SIGKILL; machine/hostWatch.ts
  *   killTree), every sandbox editor still up is force-killed, and every process FF Factory started that is left (game players,
  *   batch Unity, builds, servers, shells; machine/leftovers.ts) is ended with no grace. These ran one after another before, so
- *   on that check the player waited behind the editor's 30 s grace (gone at 117 s);
+ *   on that check the player waited behind the editor's 30 s grace (gone at 117 s); then (w8242) every sccache server of the
+ *   compile cache is stopped, a CI runner's only once its job is over (machine/pauseSccache.ts);
  * - then again every PAUSE_RESWEEP_MS while it stays paused, so nothing started meanwhile keeps running.
  *
  * Processes FF Factory did not start (a person's own game from Steam, Roblox, the main clone's editor) are never touched: the
@@ -43,6 +44,13 @@ export interface PauseStopDeps {
   closeEditor(id: string, why: string, force: boolean): Promise<string>;
   /** End every process FF Factory started that is left, now (LeftoverReaper with pauseEnds set): what it ended, in words. */
   endLeftovers(): Promise<string[]>;
+  /**
+   * w8242: stop every sccache server of the compile cache (machine/pauseSccache.ts), after the workers' trees are ended: a slot's,
+   * a runner's whose runner runs no job: what was done, in words. Absent: none (a daemon without a compile cache).
+   */
+  endSccache?(): Promise<string[]>;
+  /** w8242: the pause ended (what endSccache said once is said again at the next pause). */
+  resumed?(): void;
   now(): number;
   setTimer(fn: () => void, ms: number): { cancel(): void };
   log(line: string): void;
@@ -103,6 +111,7 @@ export class PauseStop {
     this.timer = undefined;
     this.editorTimer?.cancel();
     this.editorTimer = undefined;
+    this.d.resumed?.();
   }
 
   /** Close every sandbox editor that is up (asked to quit, or force-killed): what was done, in words. */
@@ -174,6 +183,14 @@ export class PauseStop {
         }
       })(),
     ]);
+    // w8242: then the compile cache's servers, once no worker's build is left to use one
+    if (this.d.endSccache && this.since !== undefined) {
+      try {
+        done.push(...(await this.d.endSccache()));
+      } catch (e) {
+        done.push(`sccache: ${(e as Error).message}`);
+      }
+    }
     if (!done.length) return;
     this.d.log(`pause (w2443): ${done.join('; ')}`);
     this.d.event?.(`Paused (w2443): ${done.join('; ')}`);
