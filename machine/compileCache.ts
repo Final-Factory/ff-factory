@@ -48,16 +48,21 @@ export const COMPILE_CACHE_CHECK_MS = 2000;
 export const COMPILE_CACHE_READ_TIMEOUT_SECS = '2';
 
 /**
- * The CARGO_* variables of ffu's ci.yml `check` job env that sccache 0.20.1 hashes into every rust key (src/compiler/rust.rs: all of
- * `CARGO_*` except CARGO_MAKEFLAGS, CARGO_REGISTRIES_*, CARGO_TARGET_DIR, CARGO_BUILD_* and CARGO_ENCODED_RUSTFLAGS), as the slots'
- * builds must also have them to hit CI's entries: a slot's builds that differ in one never hit. Both are job-level env, so every leg
- * of the matrix has them (Windows too; gate-gpu as well), and the linker flag is the same on every platform: it only acts on a
- * Linux x86_64 target and is harmless elsewhere, but it is in the key everywhere (measured: a reader without it got 0 hits from
- * entries written with it). The shared set is exactly these, CARGO_HOME (the same folder or a base dir: its value is stripped of
- * the base dirs) and CARGO_INCREMENTAL (the workflow env has 0; `take` sets 0, and a worker that exports 1 misses every dependency
- * crate: measured). daemon.json `compileCache.cargoEnv` replaces them: it must equal the CARGO_* env of ffu's ci.yml check job.
- * CARGO_TERM_COLOR is in CI's env too and sccache hashes it as well: ffu's #1639 drops it from the workflow, and until that is
- * merged a slot cannot match the CI entries written with it (it is not exported here: a worker's terminal is its own).
+ * The CARGO_* variables of ffu's ci.yml main jobs that write the compile caches, which sccache 0.20.1 hashes into every rust key
+ * (src/compiler/rust.rs: all of `CARGO_*` except CARGO_MAKEFLAGS, CARGO_REGISTRIES_*, CARGO_TARGET_DIR, CARGO_BUILD_* and
+ * CARGO_ENCODED_RUSTFLAGS), as the slots' builds must also have them to hit CI's entries: a slot's builds that differ in one never
+ * hit. CARGO_PROFILE_DEV_DEBUG is workflow-level env, so every job has it. The RUSTFLAGS variable is set per job, not for the whole
+ * workflow: `check` (the ffu-gpu runners), `culprit`, and since ffu #1735 (w8285) `test` (Windows: BEAST and
+ * LothLaptop, the only main job there) and the pull-request gate on Windows. Before #1735 `test` lacked it, so a slot on BEAST got 0
+ * hits of 502 from the entries test had just written, and 2 of 13 with the variable unset (w8219, measured). `check-oracle` and
+ * the gate on Linux still lack it, as FFBox's warm workspaces are built without it, so a Linux slot does not hit their entries.
+ * The linker flag only acts on a Linux x86_64 target and is harmless elsewhere, but it is in the key everywhere (measured: a
+ * reader without it got 0 hits from entries written with it). The shared set is exactly these, CARGO_HOME (the same folder or a
+ * base dir: its value is stripped of the base dirs) and CARGO_INCREMENTAL (the workflow env has 0; `take` sets 0, and a worker
+ * that exports 1 misses every dependency crate: measured). daemon.json `compileCache.cargoEnv` replaces them: it must equal the
+ * CARGO_* env of those ffu jobs. ci.yml has no CARGO_TERM_COLOR since ffu #1639; ffu's other workflows (mainhash, fuzz,
+ * rebuild-caches and more) still set it, so a slot misses the entries those write (it is not exported here: a worker's terminal
+ * is its own).
  */
 export const COMPILE_CACHE_CI_CARGO_ENV: Readonly<Record<string, string>> = {
   CARGO_PROFILE_DEV_DEBUG: 'line-tables-only',
