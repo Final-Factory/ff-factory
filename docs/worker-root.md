@@ -1578,8 +1578,10 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       the seeds' bound), so neither waits for the other. On LothDesktop on 2026-12-04 the tick after a restart held the
       one lane for over 70 minutes, writing and logging nothing, and no gone folder went meanwhile.
     - A clones' lane still running an hour after it started is logged hourly with the step it is at ("the clones' lane
-      has run 65 min ..., at agent12: copying the uv seed"). The daemon's removes in slot folders stop after 30 minutes,
-      as its copies do.
+      has run 65 min ..., at agent12: copying the uv seed"). The daemon's removes in slot folders stop after 30 minutes
+      per `rd` or `rm` call, as its copies do (on Windows a remove may run `rd` twice, by the plain path and then the
+      `\\?\` one). A leftover `.ff-gone-` folder whose remove fails or runs out of time waits an hour and is named in the
+      log line, and leftovers go after the gone sandboxes, so one never stops the rest.
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or
