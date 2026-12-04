@@ -3,7 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { pinnedOps } from '../server/fsLink.ts';
-import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE } from './compileCache.ts';
+import { addrPairs, COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, type SlotServerAddr } from './compileCache.ts';
 import { fencedPlayer, type PlayerFence } from './playerFence.ts';
 import { daemonSccacheLayout, daemonSccacheReady } from '../server/agentSccache.ts';
 
@@ -11,7 +11,7 @@ import { daemonSccacheLayout, daemonSccacheReady } from '../server/agentSccache.
  * The compile cache's breaker (w7864; ci-actions' rust-cache.sh has one for the runners). A slot's sccache server with the remote
  * level (the slot's conf file, SCCACHE_CONF, ffu-slot take) reads the LAN cache server on every miss, and a cache server that accepts and
  * never answers holds each of those reads for its timeout (measured: a 5-crate chain 25.6 s against 0.76 s healthy and 0.22 s with
- * no cache), whatever the take found when it started. The daemon owns the slots' servers' ports, so it watches: every 5 s, while
+ * no cache), whatever the take found when it started. The daemon knows where the slots' servers listen (their ports on Windows, their holders' sockets elsewhere, w8066), so it watches: every 5 s, while
  * any slot's server has the remote level, it asks `<url>/v1/health` and then the store, `<url>/cache/<prefix>/.sccache_check` (each: connect 1 s, total 2 s; any HTTP code from the store answers); after two failures in a row it
  * takes the remote level from each such slot: it rewrites the slot's conf file with the local level alone, stops the slot's server and
  * leaves the marker file REMOTE_TRIPPED_FILE in the slot's temp folder. It never starts a server: the daemon is not inside the
@@ -44,7 +44,8 @@ export const BREAKER_TOTAL_MS = 2000;
 
 export interface BreakerSlot {
   id: string;
-  port: number;
+  /** Where its server listens (compileCache.ts slotServerAddr): the port on Windows, its holder's socket elsewhere (w8066). */
+  at: SlotServerAddr;
   /** The slot's checkout: the server is the slot's when its base dirs hold it. */
   checkout: string;
   /** The slot's own temp folder for its server (`<slot>/sccache-tmp`). */
@@ -172,10 +173,14 @@ export async function healthAnswers(url: string, connectMs = BREAKER_CONNECT_MS,
   return (await httpStatus(`${base}/cache/${COMPILE_CACHE_KEY_PREFIX}/.sccache_check`, connectMs, totalMs)) !== undefined;
 }
 
-/** Whether something listens on 127.0.0.1:`port` (the program asked for stats with no server there prints empty stats; this saves the spawn). */
-export function listening(port: number, ms = 300): Promise<boolean> {
+/**
+ * Whether something listens at `at`, 127.0.0.1:<port> or the socket (an abstract one's `\x00` prefix is node's leading NUL), as
+ * sccache would reach it (the program asked for stats with no server there prints empty stats; this saves the spawn).
+ */
+export function listening(at: SlotServerAddr | number, ms = 300): Promise<boolean> {
   return new Promise((resolve) => {
-    const s = net.connect({ port, host: '127.0.0.1' });
+    const a = typeof at === 'number' ? { port: at } : at;
+    const s = 'port' in a ? net.connect({ port: a.port, host: '127.0.0.1' }) : net.connect({ path: a.uds.startsWith('\\x00') ? `\0${a.uds.slice(4)}` : a.uds });
     const end = (ok: boolean) => {
       clearTimeout(t);
       s.destroy();
@@ -189,21 +194,21 @@ export function listening(port: number, ms = 300): Promise<boolean> {
 
 const trim = (p: string) => p.replace(/(?<=.)[\\/]+$/, '');
 
-/** The only variables the daemon's sccache runs get from the daemon's environment (w8105); SCCACHE_SERVER_PORT is added. */
+/** The only variables the daemon's sccache runs get from the daemon's environment (w8105); the server's address is added (a port, or its socket: w8066). */
 export const SCCACHE_RUN_ENV_NAMES: Readonly<Record<'posix' | 'win32', readonly string[]>> = {
   posix: ['PATH', 'HOME', 'TMPDIR'],
   // SystemRoot: a Windows program without it cannot start Winsock, and the client talks to its server over TCP
   win32: ['PATH', 'SystemRoot', 'USERPROFILE', 'TEMP', 'TMP'],
 };
 
-/** The environment of one sccache run of the daemon's: the names above from `from` (process.env), and the port. */
-export function sccacheRunEnv(port: number, platform: NodeJS.Platform = process.platform, from: NodeJS.ProcessEnv = process.env): Record<string, string> {
+/** The environment of one sccache run of the daemon's: the names above from `from` (process.env), and the server's address. */
+export function sccacheRunEnv(at: SlotServerAddr | number, platform: NodeJS.Platform = process.platform, from: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {};
   for (const n of SCCACHE_RUN_ENV_NAMES[platform === 'win32' ? 'win32' : 'posix']) {
     const v = from[n];
     if (v !== undefined) env[n] = v;
   }
-  env.SCCACHE_SERVER_PORT = String(port);
+  for (const [k, v] of addrPairs(typeof at === 'number' ? { port: at } : at)) env[k] = v;
   return env;
 }
 
@@ -212,12 +217,12 @@ export function sccacheRunEnv(port: number, platform: NodeJS.Platform = process.
  * with no folders), the minimal environment, killed at `ms`. Its stdout, or undefined when it failed, timed out, or the fence
  * refused it. Never throws.
  */
-export function runDaemonSccache(fence: PlayerFence, exe: string, args: string[], port: number, o: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; ms?: number } = {}): Promise<string | undefined> {
+export function runDaemonSccache(fence: PlayerFence, exe: string, args: string[], at: SlotServerAddr | number, o: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; ms?: number } = {}): Promise<string | undefined> {
   const l = fencedPlayer(fence, { cmd: exe, args }, []);
   if ('refused' in l) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     try {
-      execFile(l.cmd, l.args, { env: sccacheRunEnv(port, o.platform, o.env), timeout: o.ms ?? 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
+      execFile(l.cmd, l.args, { env: sccacheRunEnv(at, o.platform, o.env), timeout: o.ms ?? 2000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? undefined : stdout));
     } catch {
       resolve(undefined);
     }
@@ -281,7 +286,7 @@ export function realBreakerDeps(i: {
   };
   const same = (a: string, b: string) => (platform === 'win32' ? a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase() : a === b);
   let fenceSaid = false;
-  const run = (exe: string, args: string[], port: number, ms?: number) => runDaemonSccache(i.fence(), exe, args, port, { platform, ...(i.env ? { env: i.env } : {}), ...(ms ? { ms } : {}) });
+  const run = (exe: string, args: string[], at: SlotServerAddr, ms?: number) => runDaemonSccache(i.fence(), exe, args, at, { platform, ...(i.env ? { env: i.env } : {}), ...(ms ? { ms } : {}) });
   return {
     url: () => {
       if (!i.dir() || !i.sccache()) return undefined;
@@ -298,8 +303,8 @@ export function realBreakerDeps(i: {
     slots: i.slots,
     inspect: async (s) => {
       const exe = i.sccache();
-      if (!exe || !(await listening(s.port))) return undefined;
-      const out = await run(exe, ['--show-stats', '--stats-format=json'], s.port);
+      if (!exe || !(await listening(s.at))) return undefined;
+      const out = await run(exe, ['--show-stats', '--stats-format=json'], s.at);
       if (!out) return undefined;
       try {
         const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; cache_location?: unknown; basedirs?: unknown };
@@ -325,10 +330,10 @@ export function realBreakerDeps(i: {
           sayOnce(s.id, `compile cache: the breaker leaves ${s.id} alone: ${(e as Error).message} (w8106)`);
           return false;
         }
-        await run(exe, ['--stop-server'], s.port, 3000);
+        await run(exe, ['--stop-server'], s.at, 3000);
         // the stop answers before the server's socket is gone
-        for (let n = 0; n < 10 && (await listening(s.port)); n++) await new Promise((r) => setTimeout(r, 100));
-        if (await listening(s.port)) return false;
+        for (let n = 0; n < 10 && (await listening(s.at)); n++) await new Promise((r) => setTimeout(r, 100));
+        if (await listening(s.at)) return false;
         // checked again: the folder may have been swapped for a link while the server stopped
         await pinnedOps(i.root, s.tmp, {}, [{ op: 'write', name: REMOTE_TRIPPED_FILE, text: new Date().toISOString() }]);
         return true;

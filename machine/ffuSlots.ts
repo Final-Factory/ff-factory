@@ -53,7 +53,8 @@ import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { type SlotCacheEnv, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
+import { type SlotCacheEnv, type SlotServerAddr, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
+import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
@@ -209,7 +210,7 @@ export interface FfuSlotDeps {
    * w7864: the compile cache this agent's environment names (FF_SCCACHE, FF_COMPILE_CACHE_*, put there by the daemon;
    * machine/compileCache.ts): `take` starts the slot's sccache server and adds its RUSTC_WRAPPER lines once it is up. The rest is for tests: another health probe, folder and program check, server start, platform.
    */
-  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; start?: (exe: string, env: Record<string, string>) => boolean; stop?: (exe: string, port: number) => void; mkdir?: (dir: string) => void; platform?: NodeJS.Platform };
+  cache?: { env: SlotCacheEnv; probe?: (url: string) => boolean; dirOk?: (dir: string) => boolean; sccacheOk?: (exe: string) => boolean; start?: (exe: string, env: Record<string, string>) => boolean; stop?: (exe: string, at: SlotServerAddr) => void; mkdir?: (dir: string) => void; platform?: NodeJS.Platform };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
   hooks?: string;
   /** Read cleanup-facts.json again (`take --wait` polls with it); absent: the facts stay as given. */
@@ -336,6 +337,7 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh
     ...(c.stop ? { stop: c.stop } : {}),
     ...(c.mkdir ? { mkdir: c.mkdir } : {}),
     tmp: path.join(slotDir(d.root, id), 'sccache-tmp'),
+    sock: slotSocketRoot(d.root),
     holder: d.session,
     fresh,
     say: d.say,
@@ -346,7 +348,7 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh
 export function stopCacheServers(d: FfuSlotDeps, ids: readonly string[]): void {
   if (!d.cache) return;
   const c = d.cache;
-  for (const slot of ids) stopSlotServer({ slot, env: c.env, ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}), ...(c.stop ? { stop: c.stop } : {}) });
+  for (const slot of ids) stopSlotServer({ slot, env: c.env, platform: c.platform ?? process.platform, tmp: path.join(slotDir(d.root, slot), 'sccache-tmp'), sock: slotSocketRoot(d.root), ...(c.sccacheOk ? { sccacheOk: c.sccacheOk } : {}), ...(c.stop ? { stop: c.stop } : {}) });
 }
 
 export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {

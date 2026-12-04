@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FF_LANDLOCK, makeOpenRootChildren, writeLockArgs, writeLockSpawner } from '../machine/writeLock.ts';
+import { AGENT_SCOPE_ARGS, FF_LANDLOCK, makeOpenRootChildren, writeLockArgs, writeLockSpawner } from '../machine/writeLock.ts';
 import { holdsTranscripts, hostsWithoutTranscripts } from '../machine/agentHost.ts';
 import { NEW_TRANSCRIPT, TRANSCRIPTS, finishNewTranscripts, linkTranscripts, ownTranscriptArgs } from '../machine/transcriptLock.ts';
 import { ensureSlotHome, projectSlug } from './claudeHome.ts';
@@ -229,7 +229,7 @@ async function rulesFor(root: string, home: string, cwd: string, sid: string) {
   await once(child, 'exit');
   await new Promise((r) => setImmediate(r));
   const argv = JSON.parse(out) as string[];
-  return { rules: argv.slice(2, argv.indexOf('--')), log };
+  return { rules: argv.slice(2 + AGENT_SCOPE_ARGS.length, argv.indexOf('--')), log };
 }
 
 test("w5616: a claude in a slot's own Claude home gets the transcript rules the shared home's gets, once its projects leads to the shared one's", { skip: LINUX_LINKS }, async (t) => {

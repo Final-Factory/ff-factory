@@ -7,6 +7,7 @@ import path from 'node:path';
 import { FF_LANDLOCK, LOCKED_CHILDREN, makeDotnetShm, makeOpenRootChildren, readLockArgs, writeLockArgs } from '../machine/writeLock.ts';
 import { WORKER_CHILDREN, openChildren } from '../machine/lowIntegrity.ts';
 import { maxProbeArgv, probeMaxEvents } from '../machine/maxEventsFence.ts';
+import { fencedDenyTcpText } from '../machine/compileCachePorts.ts';
 
 // w5333: the Linux write lock's rules (machine/writeLock.ts) and, where the kernel has Landlock, that the launcher refuses.
 
@@ -23,6 +24,8 @@ test('a locked worker writes only the root folders workers write, and the few me
     '--sock', path.join('/run/user/1000', 'cc-socks'),
     '--deny-unix', path.join('/run/user/1000', 'bus'), '--deny-unix', path.join('/run/user/1000', 'systemd'),
     '--deny-unix', '/run/ffw-readlog',
+    // w8066: no TCP to the CI runners' sccache servers (server/w8066SccacheFence.test.ts)
+    '--deny-tcp', fencedDenyTcpText(),
     '--rw', path.join('/home/u', '.config', 'unity3d'), '--rw', path.join('/home/u', '.local', 'share', 'unity3d'),
     '--create', '/tmp', '--rw-nofollow', path.join('/tmp', '.dotnet'),
   ]);
@@ -41,7 +44,9 @@ test('a temp or sandboxes folder the config puts in another root folder opens th
 
 test('a daemon folder of another name inside the root is locked too; one outside it is simply not granted', () => {
   assert.ok(!writeLockArgs({ root: '/r', appDir: '/home/u/.ff-factory' }).includes('/home/u/.ff-factory'));
-  assert.deepEqual(writeLockArgs({ root: '/r', extraRoots: ['/v/sandboxes'], extra: ['/x'] }).slice(-4), ['--rw', '/v/sandboxes', '--rw', '/x']);
+  const a = writeLockArgs({ root: '/r', extraRoots: ['/v/sandboxes'], extra: ['/x'] });
+  assert.deepEqual(a.slice(a.indexOf('/v/sandboxes') - 1, a.indexOf('/v/sandboxes') + 1), ['--rw', '/v/sandboxes']);
+  assert.deepEqual(a.slice(-2), ['--rw', '/x']);
 });
 
 const landlock = process.platform === 'linux' && spawnSync('python3', [FF_LANDLOCK, '--', 'true']).status === 0;

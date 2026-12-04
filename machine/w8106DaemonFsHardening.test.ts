@@ -144,17 +144,17 @@ test('breaker dropRemote (review 13): sccache-tmp or the slot folder as a link o
   const slotDir = path.join(b.root, 'ffu-slots', 'slot1');
   // sccache-tmp a link to a folder outside the root
   fs.symlinkSync(b.outside, path.join(slotDir, 'sccache-tmp'));
-  const linked = { id: 'slot1', port, checkout: path.join(slotDir, 'ffu'), tmp: path.join(slotDir, 'sccache-tmp') };
+  const linked = { id: 'slot1', at: { port }, checkout: path.join(slotDir, 'ffu'), tmp: path.join(slotDir, 'sccache-tmp') };
   assert.equal(await b.d.dropRemote(linked), false);
   assert.equal(await b.d.dropRemote(linked), false);
   assert.deepEqual(fs.readdirSync(b.outside), [], 'no conf and no marker written through the link');
   assert.equal(b.logs.filter((l) => /leaves slot1 alone/.test(l)).length, 1, 'said once');
   // the slot folder itself a link
   fs.symlinkSync(b.outside, path.join(b.root, 'ffu-slots', 'slot2'));
-  assert.equal(await b.d.dropRemote({ id: 'slot2', port, checkout: '/x', tmp: path.join(b.root, 'ffu-slots', 'slot2', 'sccache-tmp') }), false);
+  assert.equal(await b.d.dropRemote({ id: 'slot2', at: { port }, checkout: '/x', tmp: path.join(b.root, 'ffu-slots', 'slot2', 'sccache-tmp') }), false);
   assert.deepEqual(fs.readdirSync(b.outside), [], 'nothing made through the slot link');
   // a slot outside the root altogether
-  assert.equal(await b.d.dropRemote({ id: 'slot3', port, checkout: '/x', tmp: path.join(b.outside, 'sccache-tmp') }), false);
+  assert.equal(await b.d.dropRemote({ id: 'slot3', at: { port }, checkout: '/x', tmp: path.join(b.outside, 'sccache-tmp') }), false);
   assert.deepEqual(fs.readdirSync(b.outside), []);
   // a real sccache-tmp with links planted at the conf, its temp and the marker
   fs.unlinkSync(path.join(slotDir, 'sccache-tmp'));
@@ -441,7 +441,7 @@ test('breaker and runner file on every OS (w8106, review 13): a sccache-tmp or a
   const port = await reservePort();
   const slotDir = path.join(b.root, 'ffu-slots', 'slot1');
   fs.symlinkSync(b.outside, path.join(slotDir, 'sccache-tmp'), linkType);
-  assert.equal(await b.d.dropRemote({ id: 'slot1', port, checkout: path.join(slotDir, 'ffu'), tmp: path.join(slotDir, 'sccache-tmp') }), false);
+  assert.equal(await b.d.dropRemote({ id: 'slot1', at: { port }, checkout: path.join(slotDir, 'ffu'), tmp: path.join(slotDir, 'sccache-tmp') }), false);
   assert.deepEqual(fs.readdirSync(b.outside), []);
   assert.equal(b.logs.filter((l) => /leaves slot1 alone/.test(l)).length, 1, b.logs.join('\n'));
   const w = runners(t);

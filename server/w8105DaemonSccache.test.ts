@@ -73,7 +73,7 @@ process.exit(r.status ?? 1);
   const port = await listener(t);
   const tmpOf = path.join(dir, 'slot1', 'sccache-tmp');
   const d = realBreakerDeps({ root: dir, sccache: () => own, fence: () => fence, env, dir: () => dir, url: () => 'http://c:1', slots: () => [], platform: 'linux', log: () => {} });
-  const slot = { id: 'slot1', port, checkout: '/w/slot1/ffu', tmp: tmpOf };
+  const slot = { id: 'slot1', at: { port }, checkout: '/w/slot1/ffu', tmp: tmpOf };
   assert.deepEqual(await d.inspect(slot), { remote: true });
   assert.equal(await d.dropRemote(slot), true);
   const runs = fs.readFileSync(wrapped, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { argv: string[]; env: Record<string, string> });
@@ -104,7 +104,7 @@ test('a swapped tools/ program is never run by the daemon: the breaker is off, w
   const ffSccache = () => toolsExe;
   const d = realBreakerDeps({ root: dir, sccache: () => (ffSccache() ? own() : undefined), fence: () => ({ kind: 'none' }), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const port = await listener(t);
-  const slot = { id: 'slot1', port, checkout: '/w/slot1/ffu', tmp: path.join(dir, 'slot1', 'sccache-tmp') };
+  const slot = { id: 'slot1', at: { port }, checkout: '/w/slot1/ffu', tmp: path.join(dir, 'slot1', 'sccache-tmp') };
   assert.equal(d.url(), undefined, 'nothing to watch until the own copy is placed');
   assert.equal(await d.inspect(slot), undefined);
   assert.equal(await d.dropRemote(slot), false);

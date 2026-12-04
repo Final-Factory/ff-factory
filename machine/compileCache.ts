@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
-import { runnerPortKey, slotPortKey, type PortRegistry } from './compileCachePorts.ts';
+import { createHash } from 'node:crypto';
+import { runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from './compileCachePorts.ts';
 
 /**
  * The shared Rust compile cache of the ffu builds (w7864, docs/ffu-sandboxes.md "The compile cache"): sccache with a local
@@ -77,7 +79,7 @@ const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DI
 
 /** What sccache's server of a slot is told, in every set of lines (the names `unset` after a take that sets none of them). */
 export const SLOT_SCCACHE_NAMES = [
-  'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_SERVER_PORT', 'SCCACHE_IDLE_TIMEOUT',
+  'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'SCCACHE_LOCAL_RW_MODE', 'SCCACHE_BASEDIRS', 'SCCACHE_SERVER_PORT', 'SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT',
   'SCCACHE_ALLOW_INCREMENTAL', 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CONF', 'SCCACHE_SKIP_CACHE_CHECK',
   'SCCACHE_CACHE_READ_TIMEOUT_SECS',
 ] as const;
@@ -201,7 +203,7 @@ export interface SlotCacheEnv {
   dir?: string;
   gb?: number;
   url?: string;
-  /** The slots' server ports by slot number (FF_SCCACHE_SLOT_PORTS). */
+  /** The slots' server ports by slot number (FF_SCCACHE_SLOT_PORTS; Windows only since w8066: elsewhere a slot server is on a UNIX socket). */
   ports?: Record<string, number>;
   /** The CARGO_* the slots export for CI's keys (FF_COMPILE_CACHE_CARGO_ENV, JSON; compileCacheCargoEnv); absent: ciCargoEnv. */
   cargoEnv?: Record<string, string>;
@@ -263,7 +265,7 @@ export const readableDir = (dir: string): boolean => {
 };
 
 export interface CompileCacheLinesInput {
-  /** The slot's id (`slot3`): its number picks its port among env.ports. */
+  /** The slot's id (`slot3`): on Windows its number picks its port among env.ports. */
   slot: string;
   /** The slot's checkout, and the CARGO_HOME it builds with, as written in the other exports ('/'-separated). */
   checkout: string;
@@ -275,7 +277,7 @@ export interface CompileCacheLinesInput {
   dirOk?: (dir: string) => boolean;
   sccacheOk?: (exe: string) => boolean;
   start?: (exe: string, env: Record<string, string>) => boolean;
-  stop?: (exe: string, port: number) => void;
+  stop?: (exe: string, at: SlotServerAddr) => void;
   mkdir?: (dir: string) => void;
   /**
    * The slot's own temp folder for its server (the server's TMPDIR, TMP and TEMP): inside the worker root, so it outlives the
@@ -283,6 +285,8 @@ export interface CompileCacheLinesInput {
    * own, deleted when it ends) is gone for the next holder's builds ("Failed to create temp dir").
    */
   tmp?: string;
+  /** macOS: the worker root's socket folder (compileCachePorts.ts slotSocketRoot), where the slot server's socket goes (w8066). */
+  sock?: string;
   /**
    * A `take`: a server on the slot's port is stopped first and a fresh one started, unless it is the same holder's own working
    * one (not `where`, which a build may be running under and which never stops one).
@@ -299,12 +303,51 @@ const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const fwd = (p: string) => p.replace(/\\/g, '/');
 
 /**
+ * w8066: where a slot's sccache server listens. On Windows its port (the registry's, FF_SCCACHE_SLOT_PORTS): the Low fence has no
+ * network rule, so only Low agents run slot servers there (machine/daemon.ts slotEnv). On macOS and Linux a UNIX socket of its
+ * holder's own, which the fence leaves its holder alone to reach: on macOS a path socket in the holder's own folder of the root's
+ * socket folder, `<sock>/<tag>/<slot hash>.sock` (Seatbelt closes every other holder's folder, server/workerFence.ts
+ * sccacheRules; compileCachePorts.ts slotSocketRoot); on Linux an abstract socket, the
+ * literal `\x00` prefix sccache reads as one, which Landlock's abstract-socket scope refuses to every other domain
+ * (machine/writeLock.ts). The TCP ports themselves are refused to fenced processes on both (compileCachePorts.ts fencedDenyTcpPorts).
+ */
+export type SlotServerAddr = { port: number } | { uds: string };
+
+/** The longest path a macOS UNIX socket address holds (sun_path is 104 bytes with its NUL). */
+const MAC_SOCKET_PATH_MAX = 103;
+
+export function slotServerAddr(o: { platform: NodeJS.Platform; port?: number | undefined; tmp?: string | undefined; holder?: string | undefined; sock?: string | undefined }): SlotServerAddr | undefined {
+  if (o.platform === 'win32') return o.port === undefined ? undefined : { port: o.port };
+  if (!o.tmp || !o.holder) return undefined;
+  const tag = slotServerTag(o.holder);
+  const slot = createHash('sha256').update(fwd(o.tmp)).digest('hex').slice(0, 12);
+  if (o.platform === 'linux') return { uds: `\\x00ffw-sccache-${slot}-${tag}` };
+  if (!o.sock) return undefined;
+  const p = `${fwd(o.sock)}/${tag}/${slot}.sock`;
+  return Buffer.byteLength(p) <= MAC_SOCKET_PATH_MAX ? { uds: p } : undefined;
+}
+
+/** The variable that points sccache at `at`. */
+export const addrPairs = (at: SlotServerAddr): [string, string][] => ('port' in at ? [['SCCACHE_SERVER_PORT', String(at.port)]] : [['SCCACHE_SERVER_UDS', at.uds]]);
+
+/** `at` in a line a person reads. */
+export const addrText = (at: SlotServerAddr) => ('port' in at ? `port ${at.port}` : at.uds.startsWith('\\x00') ? `abstract socket @${at.uds.slice(4)}` : `socket ${at.uds}`);
+
+/** The sccache program's environment: the caller's over this process's, never both a port and a socket (sccache would take the socket). */
+function serverEnv(env: Record<string, string>): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...process.env, ...env };
+  if ('SCCACHE_SERVER_PORT' in env && !('SCCACHE_SERVER_UDS' in env)) delete out.SCCACHE_SERVER_UDS;
+  if ('SCCACHE_SERVER_UDS' in env && !('SCCACHE_SERVER_PORT' in env)) delete out.SCCACHE_SERVER_PORT;
+  return out;
+}
+
+/**
  * A hard cap on one run of the sccache program: killed (not asked) at `ms`, no pipe held open for the server it leaves
  * running (`ignore`), so a server that never answers costs the cap and no more.
  */
 function runCapped(exe: string, args: string[], env: Record<string, string>, ms: number): boolean {
   try {
-    const r = spawnSync(exe, args, { env: { ...process.env, ...env }, timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: 'ignore' });
+    const r = spawnSync(exe, args, { env: serverEnv(env), timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: 'ignore' });
     return r.status === 0;
   } catch {
     return false;
@@ -314,7 +357,7 @@ function runCapped(exe: string, args: string[], env: Record<string, string>, ms:
 /** One run of the sccache program, capped as runCapped, with what it printed on stdout (undefined: it failed, timed out or could not run). */
 function runCaptured(exe: string, args: string[], env: Record<string, string>, ms: number): string | undefined {
   try {
-    const r = spawnSync(exe, args, { env: { ...process.env, ...env }, timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', maxBuffer: 1 << 20 });
+    const r = spawnSync(exe, args, { env: serverEnv(env), timeout: ms, killSignal: 'SIGKILL', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', maxBuffer: 1 << 20 });
     return r.status === 0 && typeof r.stdout === 'string' ? r.stdout : undefined;
   } catch {
     return undefined;
@@ -376,28 +419,36 @@ export function startSccacheServer(exe: string, env: Record<string, string>, ms 
   return slotServerOk(exe, env, Math.min(ms, 2000));
 }
 
-/** Stops the server on `port` (capped; best effort: nothing runs there, or it does not stop, is no error). */
-export function stopSccacheServer(exe: string, port: number, ms = 3000): void {
-  runCapped(exe, ['--stop-server'], { SCCACHE_SERVER_PORT: String(port) }, ms);
+/** Stops the server at `at` (capped; best effort: nothing runs there, or it does not stop, is no error). */
+export function stopSccacheServer(exe: string, at: SlotServerAddr, ms = 3000): void {
+  runCapped(exe, ['--stop-server'], Object.fromEntries(addrPairs(at)), ms);
 }
 
-/** Stops slot `slot`'s server, when the environment says where it is: `release`, a sweep and a fresh `take` (the next holder starts its own). */
-export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; sccacheOk?: (exe: string) => boolean; stop?: (exe: string, port: number) => void }): void {
+/** The holder whose server the slot's temp folder's stamp names (`take` writes it), if any. */
+export const SERVER_HOLDER_FILE = 'server-holder';
+export const stampedHolder = (tmp: string | undefined) => (tmp ? readText(`${fwd(tmp)}/${SERVER_HOLDER_FILE}`)?.trim() || undefined : undefined);
+
+/**
+ * Stops slot `slot`'s server, when it can be found: `release`, a sweep and a fresh `take` (the next holder starts its own). On
+ * Windows the slot's port; elsewhere the socket of the holder the stamp names (`holder` overrides it), which a fenced process
+ * reaches only when it is its own: another holder's server ends by its idle timeout (SCCACHE_IDLE_TIMEOUT, 10 minutes).
+ */
+export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; platform?: NodeJS.Platform; tmp?: string; sock?: string; holder?: string; sccacheOk?: (exe: string) => boolean; stop?: (exe: string, at: SlotServerAddr) => void }): void {
   const n = /^slot(\d+)$/.exec(i.slot)?.[1];
-  const port = n === undefined ? undefined : i.env.ports?.[String(Number(n))];
+  const at = n === undefined ? undefined : slotServerAddr({ platform: i.platform ?? process.platform, port: i.env.ports?.[String(Number(n))], tmp: i.tmp, sock: i.sock, holder: i.holder ?? stampedHolder(i.tmp) });
   const { sccache } = i.env;
-  if (port === undefined || !sccache || !(i.sccacheOk ?? ((p: string) => fs.existsSync(p)))(sccache)) return;
-  (i.stop ?? stopSccacheServer)(sccache, port);
+  if (at === undefined || !sccache || !(i.sccacheOk ?? ((p: string) => fs.existsSync(p)))(sccache)) return;
+  (i.stop ?? stopSccacheServer)(sccache, at);
 }
 
 /** The slot server's local level, as `take` starts it (`basedirs` is SCCACHE_BASEDIRS joined). READ_ONLY, never evicting. */
-export function slotLocalPairs(dir: string, basedirs: string, port: number): [string, string][] {
+export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr): [string, string][] {
   return [
     ['SCCACHE_DIR', fwd(dir)],
     ['SCCACHE_CACHE_SIZE', SLOT_CACHE_SIZE],
     ['SCCACHE_LOCAL_RW_MODE', 'READ_ONLY'],
     ['SCCACHE_BASEDIRS', basedirs],
-    ['SCCACHE_SERVER_PORT', String(port)],
+    ...addrPairs(at),
     ['SCCACHE_IDLE_TIMEOUT', '600'],
     ['SCCACHE_ALLOW_INCREMENTAL', '1'],
     // a build goes on when the server's own I/O fails, as a plain build would
@@ -496,13 +547,17 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     i.say(`ffu-slot: WARNING: the compile cache folder ${fwd(dir)} is missing or not readable: this build runs without the compile cache\n`);
     return none();
   }
-  const port = i.env.ports?.[String(Number(n))];
-  if (port === undefined) {
-    i.say(`ffu-slot: WARNING: ${i.slot} has no compile cache server port (the daemon gives them to the agents it starts): this build runs without the compile cache\n`);
+  const at = slotServerAddr({ platform: i.platform, port: i.env.ports?.[String(Number(n))], tmp: i.tmp, sock: i.sock, holder: i.holder });
+  if (at === undefined) {
+    const why = i.platform === 'win32'
+      ? `${i.slot} has no compile cache server port (the daemon gives them to the agents it starts)`
+      : !i.holder || !i.tmp ? `${i.slot}'s compile cache server needs the session that takes it (FF_SESSION_ID) and the slot's temp folder`
+      : !i.sock ? `${i.slot}'s compile cache server needs the worker root's socket folder` : `the socket path in ${fwd(i.sock)} is longer than ${MAC_SOCKET_PATH_MAX} bytes`;
+    i.say(`ffu-slot: WARNING: ${why}: this build runs without the compile cache\n`);
     return none();
   }
   const sep = i.platform === 'win32' ? ';' : ':';
-  const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), port);
+  const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), at);
   // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
   // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check
   // with no timeout, runs again after every miss, READ_ONLY too: a stalled server would hang the build, so it is off (the probe
@@ -526,7 +581,16 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
       return none();
     }
   }
-  const stamp = i.tmp ? `${fwd(i.tmp)}/server-holder` : undefined;
+  // macOS: the holder's own folder in the root's socket folder (the daemon makes that one; the fence lets a holder make only its own).
+  if ('uds' in at && !at.uds.startsWith('\\x00')) {
+    try {
+      (i.mkdir ?? ((d: string) => void fs.mkdirSync(d, { recursive: true })))(path.posix.dirname(at.uds));
+    } catch {
+      i.say(`ffu-slot: WARNING: the compile cache socket folder ${path.posix.dirname(at.uds)} cannot be made: this build runs without the compile cache\n`);
+      return none();
+    }
+  }
+  const stamp = i.tmp ? `${fwd(i.tmp)}/${SERVER_HOLDER_FILE}` : undefined;
   const marker = i.tmp ? `${fwd(i.tmp)}/${REMOTE_TRIPPED_FILE}` : undefined;
   const conf = i.tmp ? `${fwd(i.tmp)}/${SLOT_CONF_FILE}` : undefined;
   // a conf file needs the folder: with no temp folder (never in a real take) there is no remote level
@@ -538,7 +602,8 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   if (tripped && !i.fresh) remoteUp = false;
   if (!remoteUp) remote = [];
   const rearm = remoteUp && tripped;
-  const stopHere = () => stopSlotServer({ slot: i.slot, env: i.env, ...(i.sccacheOk ? { sccacheOk: i.sccacheOk } : {}), ...(i.stop ? { stop: i.stop } : {}) });
+  // On Windows whatever answers on the slot's port; elsewhere this holder's own socket (another holder's is not reachable from its fence)
+  const stopHere = () => (i.stop ?? stopSccacheServer)(sccache, at);
   // One try with a set of pairs: a take that finds its own holder's server working (its stamp names this holder, in the
   // slot's permanent temp folder, and it answers as this slot's) leaves it be, since a re-take mid-build would kill the compiles
   // in flight; any other server on the port is stopped first, and a fresh one started with the slot's environment.
@@ -584,7 +649,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     ok = attempt(pairs, false, false);
   }
   if (!ok) {
-    i.say(`ffu-slot: WARNING: no sccache server could be had on port ${port} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);
+    i.say(`ffu-slot: WARNING: no sccache server could be had on ${addrText(at)} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);
     return none();
   }
   return [`export RUSTC_WRAPPER=${shq(fwd(sccache))}`, ...[...pairs, ...Object.entries(cargo)].map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`)];
@@ -596,4 +661,37 @@ function readText(file: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** w8066: the daemon.json fields that say whether a machine fences its sandbox workers. */
+export type FenceCfg = { workerFence?: 'seatbelt'; writeLock?: boolean; workerIntegrity?: 'low' };
+
+/** w8066: whether daemon.json fences this machine's sandbox workers (Seatbelt on macOS, Landlock on Linux, Low integrity on Windows). */
+export function fencesWorkers(platform: NodeJS.Platform, cfg: FenceCfg): boolean {
+  if (platform === 'darwin') return cfg.workerFence === 'seatbelt';
+  if (platform === 'linux') return !!cfg.writeLock;
+  if (platform === 'win32') return cfg.workerIntegrity === 'low';
+  return false;
+}
+
+/**
+ * w8066: whether an agent gets the compile cache's env. On a machine that fences its workers only fenced ones do: a slot
+ * server an unfenced agent started runs, with that agent's rights, whatever compiler path a client names, and the fences
+ * leave loopback open to it.
+ */
+export function compileCacheReach(o: { fences: boolean; sandbox: boolean }): boolean {
+  return !o.fences || o.sandbox;
+}
+
+/**
+ * w8066: whether the CI runners may have their compile cache file (runnerCacheFile.ts). A runner's server listens on TCP and
+ * runs unfenced; a fenced worker must be unable to reach it. macOS: Seatbelt denies the server ports (workerFence.ts
+ * sccacheRules). Linux: Landlock denies them from ABI 4 (ff-landlock.py --deny-tcp), so an older kernel gets no file.
+ * Windows: Low integrity has no port rule, so a machine that fences gets no file.
+ */
+export function runnerCacheSafe(o: { platform: NodeJS.Platform; cfg: FenceCfg; landlockAbi: () => number }): boolean {
+  if (!fencesWorkers(o.platform, o.cfg)) return true;
+  if (o.platform === 'win32') return false;
+  if (o.platform === 'linux') return o.landlockAbi() >= 4;
+  return true;
 }
