@@ -188,7 +188,7 @@ export async function ingestArtifact(h: TestHistory, repo: string, a: ArtifactRe
       if (!rec?.tests.length) continue;
       const job = a.name.slice(FFU_ARTIFACT_PREFIX.length).replace(/-\d+-\d+$/, '');
       const got = await h.addRunApart(
-        { ...base, source: ffuSourceOf(meta.event, a.branch), key: `gh:${a.id}:${file}`, mode: job.slice(0, 20), finished: rec.info.finished, ...(rec.info.started ? { started: rec.info.started } : {}), ...(rec.machineName ? { machine: rec.machineName } : {}) },
+        { ...base, source: ffuSourceOf(meta.event, a.branch), key: `gh:${a.id}:${file}`, ciFile: { file, artifact: a.id }, mode: job.slice(0, 20), finished: rec.info.finished, ...(rec.info.started ? { started: rec.info.started } : {}), ...(rec.machineName ? { machine: rec.machineName } : {}) },
         rec.tests,
       );
       if (got.added) n += rec.tests.length;
@@ -276,6 +276,8 @@ export class TestHistoryCi {
     let tests = 0;
     let labelled = 0;
     try {
+      const deduped = await h.dedupeCiFilesApart();
+      if (deduped) this.d.log?.(`test history: w8158: ${deduped.dropped} runs counted again from ${deduped.files} ffu record files dropped, with ${deduped.failures} failures (${deduped.inexact} whose passes stay in the day counts)`);
       const cutoff = new Date(now - s.backfillDays * 86_400_000).toISOString();
       let budget = DOWNLOADS_PER_LOOK;
       // w7904: ffu's artifacts have downloads of their own, so the game's never wait on them.
