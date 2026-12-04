@@ -2,7 +2,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { inOwnFolder, writeFresh } from '../server/fsLink.ts';
+import { pinnedOps } from '../server/fsLink.ts';
 import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, stopSccacheServerAsync } from './compileCache.ts';
 
 /**
@@ -21,7 +21,7 @@ import { COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CO
  * remote conf). One log line per trip.
  *
  * Everything on this path that waits is asynchronous (execFile/spawn with timeouts): the daemon's event loop is never held. The
- * slot's files are written with a few synchronous calls on a folder checked to be its own (inOwnFolder, writeFresh: w8106).
+ * slot's files are written with a few synchronous calls on a folder checked to be its own (pinnedOps: w8106).
  *
  * Nothing here decides a build's result: a server stopped loses its in-memory state and the compiles in flight on it fail
  * their request, which the client (SCCACHE_IGNORE_SERVER_IO_ERROR) runs plainly.
@@ -186,7 +186,7 @@ const trim = (p: string) => p.replace(/(?<=.)[\\/]+$/, '');
  * remote level from a conf file and a `--stop-server`. The only arguments the daemon gives the program are those two stats and stop ones: it never starts a server (test: w7864CompileCache).
  */
 export function realBreakerDeps(i: {
-  /** The worker root: each slot's temp folder must be a real folder under it (inOwnFolder). */
+  /** The worker root: each slot's temp folder must be a real folder under it (pinnedOps). */
   root: string;
   sccache: () => string | undefined;
   dir: () => string | undefined;
@@ -230,9 +230,9 @@ export function realBreakerDeps(i: {
         // w8106 (review 13): the daemon runs outside every fence and a worker can write <slot>/sccache-tmp (its take writes the
         // conf there): nothing is written through a link or a junction a worker planted there, and nothing outside the root.
         // the file first: a client that starts a server after this reads the local level alone. Written by its name in the
-        // folder checked, with no gap for a swap between the check and the write (inOwnFolder).
+        // folder checked, with no gap for a swap between the check and the write (pinnedOps).
         try {
-          inOwnFolder(i.root, s.tmp, { make: true }, (at) => writeFresh(at(SLOT_CONF_FILE), LOCAL_ONLY_CONF, true));
+          await pinnedOps(i.root, s.tmp, { make: true }, [{ op: 'write', name: SLOT_CONF_FILE, text: LOCAL_ONLY_CONF, rename: true }]);
         } catch (e) {
           sayOnce(s.id, `compile cache: the breaker leaves ${s.id} alone: ${(e as Error).message} (w8106)`);
           return false;
@@ -242,7 +242,7 @@ export function realBreakerDeps(i: {
         for (let n = 0; n < 10 && (await listening(s.port)); n++) await new Promise((r) => setTimeout(r, 100));
         if (await listening(s.port)) return false;
         // checked again: the folder may have been swapped for a link while the server stopped
-        inOwnFolder(i.root, s.tmp, {}, (at) => writeFresh(at(REMOTE_TRIPPED_FILE), new Date().toISOString()));
+        await pinnedOps(i.root, s.tmp, {}, [{ op: 'write', name: REMOTE_TRIPPED_FILE, text: new Date().toISOString() }]);
         return true;
       } catch {
         return false;

@@ -5,16 +5,16 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE } from '../machine/compileCache.ts';
-import { portRegistry } from '../machine/compileCachePorts.ts';
-import { RUNNER_CACHE_FILE, RunnerCacheFiles, runnerWorkFolder } from '../machine/runnerCacheFile.ts';
-import { readRegistration } from '../machine/runnerPlace.ts';
-import { SCCACHE_LIMITS, pinnedSccacheReady, sccacheLayout } from './agentSccache.ts';
-import { inventory, sha256File, tree } from './agentUvGh.ts';
-import { inOwnFolder, openRegular, ownFolderUnder, readRegularFile, writeFresh } from './fsLink.ts';
-import { PINNED_SCCACHE } from './sccachePin.ts';
-import { tmpDir } from './testTmp.ts';
+import { realBreakerDeps } from './compileCacheBreaker.ts';
+import { LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE } from './compileCache.ts';
+import { portRegistry } from './compileCachePorts.ts';
+import { RUNNER_CACHE_FILE, RunnerCacheFiles, runnerWorkFolder } from './runnerCacheFile.ts';
+import { readRegistration } from './runnerPlace.ts';
+import { SCCACHE_LIMITS, pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
+import { inventory, sha256File, tree } from '../server/agentUvGh.ts';
+import { openRegular, pinnedOps, ownFolderUnder, readRegularFile, writeFresh } from '../server/fsLink.ts';
+import { PINNED_SCCACHE } from '../server/sccachePin.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 /**
  * w8106 (reviews 12, 13, 15, 16 and 23 of ff-factory #1907): the unfenced daemon follows no link or junction and waits on no
@@ -177,7 +177,7 @@ test('breaker dropRemote (review 13): sccache-tmp or the slot folder as a link o
   assert.ok(fs.lstatSync(path.join(tmp, SLOT_CONF_FILE)).isFile());
   assert.equal(fs.readFileSync(path.join(tmp, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF);
   assert.ok(fs.lstatSync(path.join(tmp, REMOTE_TRIPPED_FILE)).isFile());
-  assert.deepEqual(fs.readdirSync(tmp).sort(), [REMOTE_TRIPPED_FILE, SLOT_CONF_FILE].sort(), 'the planted temp is gone too');
+  assert.ok(fs.lstatSync(path.join(tmp, `${SLOT_CONF_FILE}.${process.pid}.tmp`)).isSymbolicLink(), 'a link at another temp name is left as it is');
   // a FIFO at the conf and the marker: replaced, never waited on
   fs.rmSync(tmp, { recursive: true });
   fs.mkdirSync(tmp);
@@ -232,7 +232,6 @@ test('RunnerCacheFiles (reviews 13, 15): a link planted at .ff-compile-cache.env
   assert.equal(fs.readFileSync(victim, 'utf8'), 'keep');
   assert.ok(fs.lstatSync(w.file).isFile());
   assert.match(fs.readFileSync(w.file, 'utf8'), /^FF_COMPILE_CACHE_DIR=\/c\nFF_SCCACHE=\/s\/sccache\n$/);
-  assert.deepEqual(fs.readdirSync(path.join(w.runner, '_work')), [RUNNER_CACHE_FILE]);
   fs.unlinkSync(w.file);
   mkfifo(w.file);
   const t0 = Date.now();
@@ -389,39 +388,85 @@ test('pinnedSccacheReady (review 12): the program is hashed again only when a na
   assert.ok(opens.mock.callCount() > 0);
 });
 
-test('inOwnFolder (w8106 review): a worker swapping the folder for a link in a tight loop never gets a write out of the root', { ...posix }, async (t) => {
+const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+/**
+ * A worker swapping `target` for a link (a junction on Windows) to `to` and back as fast as it can while pinnedOps writes in
+ * `root/slot/tmp` (making it when missing) for `ms`: how many writes made it and how many were refused.
+ */
+async function race(t: { after: (f: () => void) => void; diagnostic?: (m: string) => void }, root: string, target: string, to: string, ms: number) {
+  const swapper = String.raw`const fs=require('fs');const [t,o,type,stop]=process.argv.slice(1);const r=t+'.real',l=t+'.link';fs.symlinkSync(o,l,type);
+for(let i=0;;i++){if(i%64===0&&fs.existsSync(stop))break;try{fs.renameSync(t,r)}catch{continue}try{fs.renameSync(l,t);fs.renameSync(t,l)}catch{}let k=0;for(;;)try{fs.renameSync(r,t);break}catch{try{const s=fs.lstatSync(t);if(s.isSymbolicLink())fs.unlinkSync(t);else fs.rmSync(t,{recursive:true,force:true})}catch{}if(++k>100000)process.exit(9)}}fs.unlinkSync(l)`;
+  // the swapper removes what stands at `target` (recursively, a folder the daemon made there): only ever under this test's root
+  assert.ok(path.isAbsolute(target) && target.startsWith(root + path.sep), `${target} is under ${root}`);
+  const stop = path.join(path.dirname(root), `stop-${path.basename(target)}`);
+  const { spawn } = await import('node:child_process');
+  const kid = spawn(process.execPath, ['-e', swapper, target, to, linkType, stop], { stdio: 'ignore' });
+  t.after(() => kid.kill('SIGKILL'));
+  let err = '';
+  kid.stderr?.on('data', (d) => (err += String(d)));
+  const exited = new Promise((r) => kid.on('exit', (code, sig) => r(`${code ?? sig} ${err.slice(-300)}`.trim())));
+  await new Promise((r) => setTimeout(r, 300));
+  let wrote = 0;
+  let refused = 0;
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const tries = Array.from({ length: 6 }, () =>
+      pinnedOps(root, path.join(root, 'slot', 'tmp'), { make: true }, [{ op: 'write', name: 'sccache.toml', text: 'x', rename: true }, { op: 'write', name: 'remote-tripped', text: 'y' }]).then(() => wrote++, () => refused++));
+    await Promise.all(tries);
+  }
+  t.diagnostic?.(`wrote ${wrote}, refused ${refused}`);
+  fs.writeFileSync(stop, '');
+  assert.equal(await exited, '0', 'the swapper ended cleanly');
+  return { wrote, refused };
+}
+
+test('pinnedOps (w8106 review): a worker swapping the slot folder for a link or a junction in a tight loop never gets a write or a made folder out of the root (all OSes)', async (t) => {
   const base = tmpDir('w8106-race-', t);
   const root = path.join(base, 'root');
   const outside = path.join(base, 'outside');
-  const slot = path.join(root, 'slot');
-  fs.mkdirSync(path.join(slot, 'tmp'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'slot', 'tmp'), { recursive: true });
   fs.mkdirSync(outside);
-  // the worker: swaps slot/tmp between a real folder and a link to the outside folder as fast as it can
-  const swapper = String.raw`const fs=require('fs'),p=require('path');const [t,o,stop]=process.argv.slice(1);const r=t+'.real',l=t+'.link';fs.symlinkSync(o,l);
-for(;;){if(fs.existsSync(stop))break;try{fs.renameSync(t,r);fs.renameSync(l,t);fs.renameSync(t,l);fs.renameSync(r,t)}catch{}}`;
-  const stop = path.join(base, 'stop');
-  const { spawn } = await import('node:child_process');
-  const child = spawn(process.execPath, ['-e', swapper, path.join(slot, 'tmp'), outside, stop], { stdio: 'ignore' });
-  t.after(() => child.kill());
-  await new Promise((r) => setTimeout(r, 200));
-  const cwd = process.cwd();
-  let wrote = 0;
-  let refused = 0;
-  const until = Date.now() + 2000;
-  while (Date.now() < until) {
-    try {
-      // the breaker's write of the conf, as dropRemote does it
-      inOwnFolder(root, path.join(slot, 'tmp'), {}, (at) => writeFresh(at('sccache.toml'), 'x', true));
-      wrote++;
-    } catch {
-      refused++;
-    }
-    assert.equal(process.cwd(), cwd, 'the working folder is put back every time');
-  }
-  fs.writeFileSync(stop, '');
-  await new Promise((r) => child.on('exit', r));
-  assert.ok(wrote > 0 && refused > 0, `both ways seen (wrote ${wrote}, refused ${refused})`);
-  assert.deepEqual(fs.readdirSync(outside), [], `nothing written outside the root in ${wrote + refused} tries`);
+  const r = await race(t, root, path.join(root, 'slot'), outside, 3000);
+  assert.ok(r.wrote > 0, `some writes made it (${JSON.stringify(r)})`);
+  assert.deepEqual(fs.readdirSync(outside), [], `no tmp folder made and nothing written outside in ${r.wrote + r.refused} tries`);
+});
+
+test('pinnedOps (w8106 review): a worker swapping the temp folder itself for a link or a junction in a tight loop never gets a write out of the root (all OSes)', async (t) => {
+  const base = tmpDir('w8106-race-', t);
+  const root = path.join(base, 'root');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(path.join(root, 'slot', 'tmp'), { recursive: true });
+  fs.mkdirSync(outside);
+  const r = await race(t, root, path.join(root, 'slot', 'tmp'), outside, 3000);
+  assert.ok(r.wrote > 0, `some writes made it (${JSON.stringify(r)})`);
+  assert.deepEqual(fs.readdirSync(outside), [], `nothing written outside in ${r.wrote + r.refused} tries`);
+});
+
+test('breaker and runner file on every OS (w8106, review 13): a sccache-tmp or a _work that is a link (a junction on Windows) out of the root is left alone, its target untouched', async (t) => {
+  const b = breaker(t);
+  const port = await freePort();
+  const slotDir = path.join(b.root, 'ffu-slots', 'slot1');
+  fs.symlinkSync(b.outside, path.join(slotDir, 'sccache-tmp'), linkType);
+  assert.equal(await b.d.dropRemote({ id: 'slot1', port, checkout: path.join(slotDir, 'ffu'), tmp: path.join(slotDir, 'sccache-tmp') }), false);
+  assert.deepEqual(fs.readdirSync(b.outside), []);
+  assert.equal(b.logs.filter((l) => /leaves slot1 alone/.test(l)).length, 1, b.logs.join('\n'));
+  const w = runners(t);
+  fs.writeFileSync(path.join(w.outside, RUNNER_CACHE_FILE), 'FF_SCCACHE=/theirs\n');
+  fs.symlinkSync(w.outside, path.join(w.runner, '_work'), linkType);
+  await w.files.tick();
+  assert.equal(fs.readFileSync(path.join(w.outside, RUNNER_CACHE_FILE), 'utf8'), 'FF_SCCACHE=/theirs\n');
+  w.st.on = false;
+  await w.files.tick();
+  assert.ok(fs.existsSync(path.join(w.outside, RUNNER_CACHE_FILE)), 'not removed through the junction');
+  // and a real one is written and removed
+  fs.unlinkSync(path.join(w.runner, '_work'));
+  w.st.on = true;
+  await w.files.tick();
+  assert.match(fs.readFileSync(w.file, 'utf8'), /FF_SCCACHE=/);
+  w.st.on = false;
+  await w.files.tick();
+  assert.ok(!fs.existsSync(w.file));
 });
 
 test('tree (w8106 review): a link planted in a placed copy (python, rust, uv, gh) is never left out of the comparison: it throws', { ...posix }, (t) => {

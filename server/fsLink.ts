@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -237,46 +238,86 @@ export function ownFolderUnder(root: string, folder: string, opts: { make?: bool
 /** The folder ownFolderUnder checked: its real path and the identity its last look saw. */
 export type OwnFolder = { real: string; dev: bigint; ino: bigint };
 
+/** One change pinnedOps makes in the folder, by a plain name in it. */
+export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean } | { op: 'remove'; name: string };
+
 /**
- * Runs `fn` on `folder` once ownFolderUnder has checked it, with no gap between the check and what `fn` does there in which a
- * worker could swap the folder (or one above it) for a link (w8106 review: a check by path and a write by path race; a test
- * looping the swap got 11 writes out of the root in 3 s). On macOS and Linux the process's working folder is moved onto it
- * and `fn` is handed names relative to it (`at(name)`), so every call in `fn` opens through the folder's inode, never its
- * path: once there the working folder must be the very folder checked (dev, ino) and still at its real path under the root
- * (realpath of `.` is where that inode is now). The working folder is the process's: `fn` must be synchronous (nothing else
- * runs on the loop meanwhile, and the daemon's other file calls name absolute paths), and it is put back before this returns.
- * On Windows (a relative name is made absolute from the working folder's path there, so moving it pins nothing) `at` gives the
- * full path and the folder is checked again after `fn`: a swap in between is caught after the fact, not prevented.
+ * The child pinnedOps runs (plain JavaScript for `node -e`). It moves its own working folder onto the root, then down one level
+ * at a time: each level is lstat-ed by its name in the level above (a link or a junction, or anything not a folder, is refused;
+ * with `make` a missing level is made there by name), entered, and checked to be the very folder looked at (dev, ino) at the
+ * real path it should have. Then each change is made by name in that folder: on macOS and Linux every name opens through the
+ * working folder's inode, so a level swapped for a link after its look leaves the child in the folder it checked; on Windows a
+ * folder that is a process's working folder, and every folder above it, cannot be renamed or removed while it is, so the chain
+ * it checked stays as it was (checked again before the changes). Exit 0 done, 3 a level missing (no `make`), 2 refused.
  */
-export function inOwnFolder<T>(root: string, folder: string, opts: { make?: boolean }, fn: (at: (name: string) => string) => T): T {
-  const want = ownFolderUnder(root, folder, opts);
-  if (process.platform === 'win32') {
-    const out = fn((name) => path.join(folder, name));
-    ownFolderUnder(root, folder);
-    return out;
+const PINNED_CHILD = String.raw`
+const fs = require('fs'), path = require('path');
+const a = JSON.parse(process.argv[1]);
+const win = process.platform === 'win32';
+const fold = (s) => (win ? s.toLowerCase() : s);
+const no = (why, code = 2) => { process.stderr.write(why); process.exit(code); };
+const isLinkHere = (st, name) => st.isSymbolicLink() || (win && st.isDirectory() && fold(fs.realpathSync.native(name)) !== fold(path.join(fs.realpathSync.native('.'), name)));
+process.chdir(a.root);
+let real = fs.realpathSync.native('.');
+const seen = [];
+for (const p of a.parts) {
+  let st = fs.lstatSync(p, { bigint: true, throwIfNoEntry: false });
+  if (!st && a.make) {
+    try { fs.mkdirSync(p); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    st = fs.lstatSync(p, { bigint: true, throwIfNoEntry: false });
   }
-  let prev: string | undefined;
-  try {
-    prev = process.cwd();
-  } catch {
-    // a working folder that was removed: put back on the root
+  if (!st) no(p + ' is not there', 3);
+  if (isLinkHere(st, p)) no(p + ' is a link or a junction, not a folder of its own');
+  if (!st.isDirectory()) no(p + ' is not a folder');
+  process.chdir(p);
+  real = path.join(real, p);
+  const here = fs.statSync('.', { bigint: true });
+  if (here.dev !== st.dev || here.ino !== st.ino) no(p + ' was swapped while it was checked');
+  if (fold(fs.realpathSync.native('.')) !== fold(real)) no(p + ' is really ' + fs.realpathSync.native('.') + ', not ' + real);
+  seen.push(st);
+}
+if (win) {
+  // the chain is held now (this process's working folder): look at every level once more, by its full path
+  let at = path.resolve(a.root);
+  for (let i = 0; i < a.parts.length; i++) {
+    at = path.join(at, a.parts[i]);
+    const st = fs.lstatSync(at, { bigint: true });
+    if (st.isSymbolicLink() || st.ino !== seen[i].ino || st.dev !== seen[i].dev) no(at + ' changed while it was checked');
   }
-  process.chdir(folder);
-  try {
-    const here = fs.statSync('.', { bigint: true });
-    const real = fs.realpathSync.native('.');
-    if (here.dev !== want.dev || here.ino !== want.ino || real !== want.real) throw new Error(`${folder} was swapped while it was checked (it is now ${real})`);
-    return fn((name) => {
-      if (name.includes('/') || name === '..' || name === '.') throw new Error(`${name} is not a plain name in ${folder}`);
-      return name;
+  if (fold(fs.realpathSync.native(at)) !== fold(real)) no(at + ' is really ' + fs.realpathSync.native(at));
+}
+const unlink = (n) => { try { fs.unlinkSync(n); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
+for (const o of a.ops) {
+  if (o.name.includes('/') || o.name.includes('\\') || o.name === '.' || o.name === '..') no(o.name + ' is not a plain name');
+  if (o.op === 'remove') { unlink(o.name); continue; }
+  if (!o.rename) { unlink(o.name); fs.writeFileSync(o.name, o.text, { flag: 'wx' }); continue; }
+  const tmp = o.name + '.' + process.pid + '.tmp';
+  unlink(tmp);
+  try { fs.writeFileSync(tmp, o.text, { flag: 'wx' }); fs.renameSync(tmp, o.name); } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
+}
+`;
+
+/**
+ * Makes `ops` in `folder` (a folder under `root`, as ownFolderUnder spells it) from a short-lived child (PINNED_CHILD), so the
+ * folder that is checked is the folder that is written, with no gap a worker can swap a link or a junction into (w8106 review:
+ * a check by path and a write by path race; a loop of swaps got 11 of 32 writes out of the root in 3 s), and a level `make`
+ * makes is made inside the level checked above it, never through a link swapped in there. A child of its own, not the
+ * daemon's working folder: the daemon starts programs from another thread, which would start them in the worker's folder.
+ * A rejection carries why; `code` ENOENT when a level is missing and `make` was not asked. Asynchronous: the loop is never held
+ * (10 s at most).
+ */
+export function pinnedOps(root: string, folder: string, opts: { make?: boolean }, ops: PinnedOp[]): Promise<void> {
+  const rel = path.relative(path.resolve(root), path.resolve(folder));
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) return Promise.reject(new Error(`${folder} is not inside ${root}`));
+  const parts = rel === '' ? [] : rel.split(path.sep);
+  const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, ['-e', PINNED_CHILD, arg], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
+      if (!err) return resolve();
+      const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
+      reject(Object.assign(new Error(`${folder}: ${why}`), (err as { code?: unknown }).code === 3 ? { code: 'ENOENT' } : {}));
     });
-  } finally {
-    try {
-      process.chdir(prev ?? path.resolve(root));
-    } catch {
-      process.chdir(path.resolve(root));
-    }
-  }
+  });
 }
 
 /**
