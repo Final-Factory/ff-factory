@@ -21,23 +21,26 @@ function isRegularUnderCap(file: string): boolean {
 }
 
 /**
- * w8234: removes a name that lstat cannot see but its folder lists: on Windows a junction whose target folder is gone (lstat
- * gives ENOENT, readdir lists it; measured on BEAST). Making a file at such a name follows the junction and makes a folder at its
- * target, outside the registry's folder, and a rename over it is refused (EPERM), so it is removed first. Only by rmdir: it
- * removes a junction without following it and refuses a regular file, so a live lock that isLink misjudges under contention
- * (w8232 review) is never removed. A dangling symbolic link (posix) is seen by lstat and left to the paths that judge it.
+ * w8234: removes a link whose target is gone, without following it. On a Dev Drive (ReFS) such a junction is no entry to lstat
+ * while its folder lists it (measured on BEAST); on NTFS lstat sees it as a link or, made by a Low-integrity worker, as a folder
+ * (fsLink.ts isLink). Making a file at such a name follows the junction and makes a folder at its target, outside the
+ * registry's folder; a rename over it is refused (EPERM); and read as a folder the registry is unreadable for good. Only by
+ * rmdir: it removes a junction without following it and refuses a regular file, so a live lock that isLink and stat misjudge
+ * under contention (w8232 review: a lock being deleted) is never removed. A dangling symbolic link on posix is refused by
+ * rmdir too (ENOTDIR) and left to the paths that judge it (an exclusive create refuses it, the bad registry is moved aside).
  */
 function clearDangling(p: string): void {
   try {
-    fs.lstatSync(p);
-    return;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return;
+    if (!isLink(p)) return;
+    fs.statSync(p);
+    return; // its target is there: judged by the paths that look at it
+  } catch {
+    // the target is gone (or the name is): a dangling link, or nothing
   }
   try {
-    if (isLink(p)) fs.rmdirSync(p);
+    fs.rmdirSync(p);
   } catch {
-    // gone meanwhile, or not a folder or junction: nothing of ours to remove
+    // gone meanwhile, a file, or a posix symbolic link: nothing removed
   }
 }
 
@@ -362,33 +365,26 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         sleep(15);
         continue;
       }
-      // w8234: a junction made between that look and the create is followed: what was made is a folder at its target, not the
-      // lock. That folder (empty, made just now) and the junction are removed, and the lock is tried again.
+      // w8234: a junction planted between that look and the create is followed (ReFS): what was made is a folder at its target,
+      // not the lock. The junction is removed by rmdir (a file that replaced it meanwhile, another holder's lock, is refused) and
+      // the lock is tried again. The folder made at the target is left: which folder that is can no longer be told (the junction
+      // may have been swapped meanwhile), and removing one by a name a worker can plant could remove someone else's (w8234
+      // review). A descriptor fstat cannot judge is not written to either.
       let made: fs.Stats | undefined;
       try {
         made = fs.fstatSync(fd);
       } catch {
-        // judged below by the token write
+        // judged as not a file
       }
-      if (made && !made.isFile()) {
+      if (!made?.isFile()) {
         fs.closeSync(fd);
-        let target: string | undefined;
-        try {
-          target = fs.realpathSync.native(lock);
-        } catch {
-          // the junction is gone already
-        }
         try {
           fs.rmdirSync(lock);
         } catch {
-          // gone meanwhile
-        }
-        try {
-          if (target && path.resolve(target) !== path.resolve(lock)) fs.rmdirSync(target);
-        } catch {
-          // not empty, or gone: left as it is
+          // gone meanwhile, or a file: never removed here
         }
         if (clock() >= until) return undefined;
+        sleep(15);
         continue;
       }
       try {
@@ -461,6 +457,7 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         // locked path reads it again, where nobody renames it, and still writes nothing over a file it cannot read
         if (first.unreadable && known.has(key)) return known.get(key);
         const made = locked((ours, until) => {
+          clearDangling(file); // w8234: a junction there whose target is gone reads as a folder on NTFS (unreadable for good)
           const cur = readPorts(file);
           const again = cur.ports.get(key);
           if (again !== undefined) return again;
