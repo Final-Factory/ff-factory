@@ -1366,16 +1366,17 @@ export async function notOwnedBy(owner: string, paths: string[]): Promise<string
     fs.writeFileSync(list, paths.join('\n'), 'utf8');
     const script = [
       `$sid = (New-Object System.Security.Principal.NTAccount(${win.psq(owner)})).Translate([System.Security.Principal.SecurityIdentifier])`,
-      `foreach ($p in [System.IO.File]::ReadAllLines(${win.psq(list)})) {`,
-      `  if (-not $p) { continue }`,
-      `  try { $o = (Get-Acl -LiteralPath $p -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]) } catch { $o = $null }`,
-      `  if ($o -ne $sid) { 'NOT ' + $p }`,
+      `$ps = [System.IO.File]::ReadAllLines(${win.psq(list)})`,
+      `for ($i = 0; $i -lt $ps.Length; $i++) {`,
+      `  try { $o = (Get-Acl -LiteralPath $ps[$i] -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]) } catch { $o = $null }`,
+      `  if ($o -ne $sid) { 'NOT ' + $i }`,
       `}`,
-      `'DONE'`,
+      `'DONE ' + $ps.Length`,
     ].join('\n');
     const out = await ps('reading the owners of the daemon-only folders (w8082)', script, 10 * 60_000);
-    if (!/^DONE\s*$/m.test(out)) return paths;
-    return out.split(/\r?\n/).filter((x) => x.startsWith('NOT ')).map((x) => x.slice(4));
+    // Answered by index, not by echoed path (w8100 review): a path that came back changed can never be skipped.
+    if (!new RegExp(`^DONE ${paths.length}\\s*$`, 'm').test(out)) return paths;
+    return out.split(/\r?\n/).filter((x) => /^NOT \d+\s*$/.test(x)).map((x) => paths[Number(x.slice(4))]);
   } catch {
     return paths;
   } finally {

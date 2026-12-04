@@ -235,7 +235,8 @@ test('w8082: the daemon-only trees by Windows path: the cache on a Dev Drive V:,
   assert.ok(isDaemonOnlyTree(String.raw`V:\ffw`, String.raw`V:\ffw\cache`, p));
   assert.ok(isDaemonOnlyTree('V:\\ffw\\',String.raw`v:\FFW\Cache-Medium`, p), 'any case, a trailing backslash');
   assert.ok(isDaemonOnlyTree(String.raw`D:\work\ffw`, String.raw`D:\work\ffw\cache`, p));
-  for (const x of [String.raw`D:\work\ffw\cache\slots`, String.raw`D:\work\ffw\tmp`, String.raw`D:\work\ffw\daemon`, String.raw`D:\work\cache`, String.raw`V:\ffw\cache2`]) assert.ok(!isDaemonOnlyTree(String.raw`D:\work\ffw`, x, p) || x.startsWith('V'), x);
+  for (const x of [String.raw`D:\work\ffw\cache\slots`, String.raw`D:\work\ffw\tmp`, String.raw`D:\work\ffw\daemon`, String.raw`D:\work\cache`, String.raw`D:\work\ffw\cache2`]) assert.ok(!isDaemonOnlyTree(String.raw`D:\work\ffw`, x, p), x);
+  assert.ok(!isDaemonOnlyTree(String.raw`V:\ffw`, String.raw`V:\ffw\cache2`, p), 'cache2 on the Dev Drive root');
   assert.ok(!isDaemonOnlyTree(String.raw`V:\ffw`, String.raw`D:\work\ffw\cache`, p), 'the host folder is not the Dev Drive root');
 });
 
@@ -245,5 +246,5 @@ test('w8082: notOwnedBy reads owners by SID (Windows): this account\'s folder is
   const me = process.env.USERNAME ?? os.userInfo().username;
   const missing = path.join(d, 'gone');
   assert.deepEqual(await notOwnedBy(me, [d, missing]), [missing]);
-  assert.deepEqual((await notOwnedBy('NT AUTHORITY\SYSTEM', [d])).length, 1, 'another account: not owned');
+  assert.deepEqual((await notOwnedBy(String.raw`NT AUTHORITY\SYSTEM`, [d])).length, 1, 'another account: not owned');
 });
