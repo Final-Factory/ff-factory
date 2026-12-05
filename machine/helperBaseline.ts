@@ -196,7 +196,8 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     // The administrators' key file is unreadable unelevated, so a placed key is root.json's record of it, said so.
     'install.portalSsh': key ? 'ok (recorded in root.json)' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
     // w8275: the Windows-prompt rules, said on list_machines and never drift while PROMPT_RULES_STAGE is warn.
-    ...(read?.prompts ? { 'install.promptRules': promptRulesValue(read.prompts) } : {}),
+    // helperFlags runs on Windows only (readHelperBaseline): no read is a failed one here, said so (review of #2016).
+    'install.promptRules': read?.prompts ? promptRulesValue(read.prompts) : 'unread: the firewall read failed',
   };
 }
 

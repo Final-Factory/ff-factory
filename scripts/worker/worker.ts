@@ -4015,11 +4015,6 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
 }
 
 /**
- * helperDrift of this computer as it is now (machine/helperBaseline.ts), read unelevated (a Mac or Linux PC: readUnixHelpers), and
- * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
- * root.json lists only after the step. Never throws.
- */
-/**
  * w8275 (warn only): reads, as the account running the install (unelevated is enough where helperDriftNow reads; a refused read is said unread), the inbound Allow rules outside the install's groups on a finalfactory.exe or
  * Unity.exe at any path (Windows' allow-access prompt's) and says each one. Removes and changes nothing; a failed read
  * is said and never fails the install.
@@ -4032,6 +4027,11 @@ export async function sayPromptRules(tmp: string, run: (script: string) => Promi
   }
 }
 
+/**
+ * helperDrift of this computer as it is now (machine/helperBaseline.ts), read unelevated (a Mac or Linux PC: readUnixHelpers), and
+ * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
+ * root.json lists only after the step. Never throws.
+ */
 async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false, baseline = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).

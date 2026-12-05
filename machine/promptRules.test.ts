@@ -80,7 +80,7 @@ test('w8275: said on list_machines for a Windows daemon that reads it, never dri
   assert.deepEqual(helperDrift(flags), [], 'warn: not drift');
   assert.equal(helperDrift(flags, 'enforce').filter((d) => d.startsWith('promptRules 68 rules')).length, 1, 'enforce would make it drift');
   assert.equal(helperFlags(P, parseHelperBaseline([...base, 'stale=0'].join('\r\n')), true, 'ok')['install.promptRules'], 'none');
-  assert.equal(helperFlags(P, undefined, true, 'ok')['install.promptRules'], undefined, 'no read, no value');
+  assert.equal(helperFlags(P, undefined, true, 'ok')['install.promptRules'], 'unread: the firewall read failed', 'a failed read is said');
   assert.match(promptRulesLine('win32', flags)!, /^Windows-prompt firewall rules \(w8275, warn only: nothing is removed until lothsahn's go\): 68 rules on 66 programs/);
   assert.equal(promptRulesLine('win32', { 'install.promptRules': 'none' }), 'Windows-prompt firewall rules (w8275): none');
   assert.equal(promptRulesLine('win32', {}), undefined, 'an older daemon says nothing');
@@ -148,6 +148,7 @@ test('w8275: the firewall read, run, lists the prompt rules and nothing of the i
     ['ff', ff, '', 'Allow', 'True', 'Private', 'LocalSubnet'],
     ['own', 'F:\\ffw\\players\\slot1-0\\player\\finalfactory.exe', 'Final Factory player slots', 'Allow', 'True', 'Any', '100.64.0.0/10'],
     ['blk', ff, '', 'Block', 'True', 'Public', 'Any'],
+    ['unc', '\\\\srv\\share\\finalfactory.exe', '', 'Allow', 'True', 'Private', 'LocalSubnet'],
     ['other', 'C:\\Program Files\\Other\\finalfactory-launcher.exe', '', 'Allow', 'True', 'Any', 'Any'],
   ];
   const mocks = `
@@ -167,6 +168,7 @@ function Get-NetFirewallRule { param($Direction, $Name) ${rules.map((r) => `[psc
     { there: 'there', profile: 'Private, Public', remote: ['Any'], enabled: true, program: rules[0][1], id: 'ed1', name: 'Rule ed1' },
     { there: 'gone', profile: 'Public', remote: ['Any'], enabled: false, program: SLOT0, id: 's0', name: 'Rule s0' },
     { there: 'there', profile: 'Private', remote: ['LocalSubnet'], enabled: true, program: ff, id: 'ff', name: 'Rule ff' },
+    { there: 'unknown', profile: 'Private', remote: ['LocalSubnet'], enabled: true, program: '\\\\srv\\share\\finalfactory.exe', id: 'unc', name: 'Rule unc' },
   ]);
   // A read that returns nothing (refused, the runner going on) is unread.
   const empty = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'w8275-')), 'empty.ps1');

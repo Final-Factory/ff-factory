@@ -9726,6 +9726,8 @@ ${w.repo ?? ''}
       ...(this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
       // w7745: where it is off its OS's standard (docs/machine-config.md "The standard (w7745)"), warn only.
       ...(this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
+      // w8275: the Windows-prompt firewall rules, its own line (a list, never drift; review of #2016).
+      ...(promptRulesLine(m.platform, m.info?.baseline?.flags) ? [`  ${promptRulesLine(m.platform, m.info?.baseline?.flags)}`] : []),
       ...(this.runnerHoldLine(m) ? [`  CI runners (w5916): ${this.runnerHoldLine(m)}`] : []),
       ...(detail ? [`  folders: ${describeDirs(m)}${m.protectedPaths?.length ? `; protected: ${m.protectedPaths.join(', ')}` : ''}`] : []),
       // The portal hosts its daemon follows (w5576): online machines only.
@@ -9754,7 +9756,6 @@ ${w.repo ?? ''}
     const parts = [
       pinnedToolsLine(m.platform, m.info?.baseline),
       helperBaselineLine(m.platform, m.info?.baseline?.flags),
-      promptRulesLine(m.platform, m.info?.baseline?.flags),
       m.platform ? driftLine(m.id, drifts) : undefined,
       // w6949 (warn stage): where the daemon and the portal are off the machine's config, and drift the config does not hold.
       machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts), this.machines.mcSyncs.get(m.id)),

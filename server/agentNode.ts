@@ -983,6 +983,7 @@ ${prompts ? PROMPT_LINES : ''}"stale=$stale"
 const PROMPT_LINES = `# A refused read (an account without the right, through a runner that does not stop on it) reads no rules at all: said
 # as unread, never as none (a real Windows install has hundreds of inbound rules).
 if (-not $apps.Count -or -not $inbound.Count) { "prompt unread||||||the firewall read gave no rules (apps=$($apps.Count) inbound=$($inbound.Count)): the read was refused or failed" }
+$seenPath = @{}
 foreach ($r in $inbound) {
   try {
     $p = $progs[[string]$r.Name]
@@ -991,13 +992,18 @@ foreach ($r in $inbound) {
     if ($leaf -ne 'finalfactory.exe' -and $leaf -ne 'unity.exe') { continue }
     $pr = $raw[[string]$r.Name]
     # A path the account may not look into throws or reads false: 'unknown' when it throws, so the rule is still listed.
-    try { $there = if (Test-Path -LiteralPath ([Environment]::ExpandEnvironmentVariables($pr))) { 'there' } else { 'gone' } } catch { $there = 'unknown' }
+    # A network path (\\\\server\\share, or one an expanded variable makes) is not looked at: it could stall the read.
+    $full = [Environment]::ExpandEnvironmentVariables($pr)
+    if ($seenPath.ContainsKey($full)) { $there = $seenPath[$full] }
+    elseif ($full.StartsWith('\\\\') -or $full.StartsWith('//')) { $there = 'unknown' }
+    else { try { $there = if (Test-Path -LiteralPath $full) { 'there' } else { 'gone' } } catch { $there = 'unknown' } }
+    $seenPath[$full] = $there
     $ra = $from[[string]$r.Name]
     if ($null -eq $ra) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @() } }
     # The address cmdlets ignore Stop: a refused read is empty, never 'Any' (every rule has at least Any).
     if (-not @($ra).Count) { $ra = @('unread') }
-    "prompt $there|$([string]$r.Profile)|$(@($ra) -join ',')|$([string]$r.Enabled)|$pr|$([string]$r.Name)|$([string]$r.DisplayName)"
-  } catch { "prompt unread||||||$($_.Exception.Message -replace '\\s+', ' ')" }
+    "prompt $there|$([string]$r.Profile)|$(@($ra) -join ',')|$([string]$r.Enabled)|$pr|$([string]$r.Name -replace '[\\r\\n|]+', ' ')|$([string]$r.DisplayName -replace '[\\r\\n]+', ' ')"
+  } catch { "prompt unread|||||$($r.Name -replace '[\\r\\n|]+', ' ')|$($_.Exception.Message -replace '\\s+', ' ')" }
 }
 `;
 
