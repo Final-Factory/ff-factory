@@ -594,7 +594,7 @@ LothDesktop's `ffu-lothdesktop-1` suspended about 9.2 h and `-2` about 6.7 h of 
 `ci load gate:` lines), GitHub listed both offline, and agents' builds kept the CPU at 100% so it stayed closed; meanwhile
 CI-first (`machine/ciFirstWin.ts`, w6110) gives a running job the CPU over agents' tools, which it could not while the
 gate kept every job off. The daemon's first look after the deploy resumes what the gate left suspended
-(`<root>/tmp/ci-load-gate.json`). The code below stays, for a machine a person gates again by name. What it did:
+(`<root>/tmp-daemon/ci-load-gate.json` (w8348)). The code below stays, for a machine a person gates again by name. What it did:
 
 LothDesktop's ffu runners (`V:/ffw/ffu-runners/ffu-lothdesktop-1` and `-2`, labelled `ffu-windows` then; `ffu-gpu` alone since w7959, for GPU jobs only) take jobs only while
 the machine has room (Ben, 2026-11-06: "Keep LothDesktop's runners, but have them take ffu jobs only while the machine is
@@ -607,7 +607,7 @@ whose log is taking a job or has not listened for 10 s, resumed at once when its
 A suspended listener does not poll GitHub, so the job goes to another `ffu-windows` runner (BEAST's). The gate opens
 when the mean over two minutes is under 55%, and every suspended listener is resumed. Nothing is ended, and nothing on
 GitHub changes. The machines and thresholds are `LOAD_GATES` (none since w7010); state is in
-`<root>/tmp/ci-load-gate.json`, so a restarted daemon resumes what it suspended. The daemon's log says each close, open,
+`<root>/tmp-daemon/ci-load-gate.json` (w8348), so a restarted daemon resumes what it suspended. The daemon's log says each close, open,
 suspend and resume (`ci load gate:`).
 
 **A resume that fails is tried again (w7060).** When a resume fails (on Windows the suspend script: PowerShell did not

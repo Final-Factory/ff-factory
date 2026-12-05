@@ -551,12 +551,12 @@ test('(d, w7046) the restarts are kept across a daemon restart: a new RunnerUnit
   assert.equal(kept!['ffu-biscuit-2.service'].length, 2);
 });
 
-test('runnerUnitsStateFile: the kept restarts are written and read back under <root>/tmp', () => {
+test('runnerUnitsStateFile: the kept restarts are written and read back under <root>/tmp-daemon (w8348)', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7046-'));
   try {
     assert.equal(readUnitHeals(root), undefined);
     writeUnitHeals(root, { 'ffu-x.service': [{ key: 'k', at: 5 }] });
-    assert.equal(runnerUnitsStateFile(root), path.join(root, 'tmp', 'runner-units.json'));
+    assert.equal(runnerUnitsStateFile(root), path.join(root, 'tmp-daemon', 'runner-units.json'));
     assert.deepEqual(readUnitHeals(root), { 'ffu-x.service': [{ key: 'k', at: 5 }] });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

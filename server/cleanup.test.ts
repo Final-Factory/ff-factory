@@ -110,7 +110,7 @@ test('rules per platform: Windows (checked with Windows paths anywhere) and macO
   assert.deepEqual(tempOld.except, ['claude', 'claude-*'], "Claude Code's temp has its own rule");
   // w7241: the runner move's state file and its marker in the daemon's own temp are never aged out; other temps are as before
   const dt = cleanupRules({ platform: 'linux', home: '/home/u', tmp: '/tmp', daemonTemp: '/home/u/ffw/tmp-daemon' }, DEFAULT_CLEANUP).filter((r) => r.id === 'temp-old');
-  assert.deepEqual(dt.find((r) => r.dir === '/home/u/ffw/tmp-daemon')?.except, ['claude', 'claude-*', 'runner-place.json', 'runner-place.migrated', 'runner-env.json', 'runner-env.migrated', 'runner-env']);
+  assert.deepEqual(dt.find((r) => r.dir === '/home/u/ffw/tmp-daemon')?.except, ['claude', 'claude-*', 'runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated']);
   assert.deepEqual(dt.find((r) => r.dir === '/tmp')?.except, ['claude', 'claude-*']);
   const withAgentTemp = cleanupRules({ platform: 'darwin', home: '/Users/ben', tmp: '/var/folders/xy/T', agentTemp: '/Volumes/scratch/agents' }, DEFAULT_CLEANUP);
   assert.deepEqual(at(withAgentTemp, 'agent-temp'), ['/var/folders/xy/T', '/Volumes/scratch/agents']);

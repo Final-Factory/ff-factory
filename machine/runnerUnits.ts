@@ -26,7 +26,7 @@
 // The units' names, labels and count are untouched: only the drop-ins are written, and only systemctl --user is run.
 import fs from 'node:fs';
 import path from 'node:path';
-import { ownFolderUnder, writeFresh } from '../server/fsLink.ts';
+import { daemonStateFile, readDaemonState, writeDaemonState } from './daemonState.ts';
 import type { RunnerCensus } from './benchRunners.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
 import { type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
@@ -533,25 +533,35 @@ export class RunnerUnits {
   }
 }
 
-/** w7046: where a daemon keeps the restarts for its Linux runners' environments (RunnerUnitsDeps.readHeals). */
-export const runnerUnitsStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-units.json');
+/** w8348: the state file's name, in the daemon's own temp folder (machine/daemonState.ts). */
+export const RUNNER_UNITS_STATE = 'runner-units.json';
 
-export function readUnitHeals(workerRoot: string): Record<string, HealMark[]> | undefined {
-  let text: string;
-  try {
-    text = fs.readFileSync(runnerUnitsStateFile(workerRoot), 'utf8');
-  } catch {
-    return undefined; // none kept yet
+/**
+ * w7046: where a daemon keeps the restarts for its Linux runners' environments (RunnerUnitsDeps.readHeals). w8348: in
+ * <worker root>/tmp-daemon, which no worker writes; it was <worker root>/tmp, which a worker can write (a forged mark there
+ * kept a unit from its heal).
+ */
+export const runnerUnitsStateFile = (workerRoot: string) => daemonStateFile(workerRoot, RUNNER_UNITS_STATE);
+
+/**
+ * The kept restarts, by unit. w8348: read once from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts),
+ * and nothing of that old file is taken: a worker may have written it, and a forged mark for one of this daemon's own units
+ * (its key can be predicted) kept that unit from its heal (review of w8348). The cost: each unit's heal cap (3 in 24 hours)
+ * starts again at the update. Throws on a file that does not parse (loadHeals says so).
+ */
+export function readUnitHeals(workerRoot: string, log?: (line: string) => void): Record<string, HealMark[]> | undefined {
+  const { text, old } = readDaemonState(workerRoot, RUNNER_UNITS_STATE, log);
+  if (text === undefined) return undefined; // none kept yet
+  if (old) {
+    log?.(`runner units: the kept restarts in the old <root>/tmp/${RUNNER_UNITS_STATE} are not taken (a worker can write that file); starting with none (w8348)`);
+    writeUnitHeals(workerRoot, {}); // the new place is there now, so the old one is never looked at again
+    return {};
   }
   const v = JSON.parse(text) as unknown;
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, HealMark[]>) : undefined;
 }
 
 export function writeUnitHeals(workerRoot: string, h: Record<string, HealMark[]>): void {
-  const file = runnerUnitsStateFile(workerRoot);
-  // w8340: <worker root>/tmp is a folder a worker can write; a plain 'w' at the fixed `${file}.<pid>.tmp` followed a link
-  // planted there. The folder is checked as a real folder of its own under the root, and the file made under a random
-  // name ('wx') and renamed in.
-  ownFolderUnder(workerRoot, path.dirname(file), { make: true });
-  writeFresh(file, JSON.stringify(h), true);
+  // w8340: never through a link planted in the folder; w8348: in tmp-daemon (machine/daemonState.ts writeDaemonState)
+  writeDaemonState(workerRoot, RUNNER_UNITS_STATE, JSON.stringify(h));
 }

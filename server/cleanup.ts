@@ -293,6 +293,9 @@ const H = 1;
 const D = 24;
 export { LIBRARY_CACHES };
 
+/** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated'];
+
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that
  * do not exist are fine: they are skipped. Ages are from the last change anywhere inside an entry.
@@ -308,8 +311,10 @@ export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRul
       ...(policy.cloneOlderThanDays > 0 ? [{ id: 'temp-clones', dir: t, names: policy.clonePatterns, olderThanHours: policy.cloneOlderThanDays * D, repos: 'pushed' as const, what: 'an agent temp clone with nothing unpushed' }] : []),
       // Anything else in temp nobody touched for a week, clones included when fully pushed.
       // w7241: the runner move's state (its failed entries and retried marks) and its migration marker are never aged out;
-      // w8340: nor the runner env's state, its marker and its kept originals (runner-env/*.orig)
-      { id: 'temp-old', dir: t, except: t === env.daemonTemp ? ['claude', 'claude-*', 'runner-place.json', 'runner-place.migrated', 'runner-env.json', 'runner-env.migrated', 'runner-env'] : ['claude', 'claude-*'], olderThanHours: policy.tempAnyOlderThanDays * D, repos: 'pushed', what: 'temp entry untouched for a long time' },
+      // w8348: nor the daemon's other state files there (machine/daemonState.ts: runner-units.json, ci-load-gate.json,
+      // ci-first-lowered.json), runnerEnv's (w8340: runner-env.json and the kept originals in runner-env) or any marker that
+      // closes an old place in <root>/tmp (*.migrated: aged out, the old place would be read once more)
+      { id: 'temp-old', dir: t, except: t === env.daemonTemp ? ['claude', 'claude-*', ...DAEMON_TEMP_KEEP] : ['claude', 'claude-*'], olderThanHours: policy.tempAnyOlderThanDays * D, repos: 'pushed', what: 'temp entry untouched for a long time' },
     );
   }
   // Claude Code's task files (background task and subagent output) per project and session: the transcripts

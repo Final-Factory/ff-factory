@@ -24,14 +24,12 @@
 //   (and Windows' balance-set manager still boosts a starved thread now and then). No Unity editor, or what one started,
 //   is lowered. Nothing is lowered while a bench or a person's turn holds the machine, and what was lowered is raised
 //   back then, so a timed run measures what it always did; it is raised back too once no CI job runs. Each lowered
-//   process is kept with its old priority in <root>/tmp/ci-first-lowered.json, so a daemon started with "warn" or "off"
+//   process is kept with its old priority in <root>/tmp-daemon/ci-first-lowered.json (w8348), so a daemon started with "warn" or "off"
 //   raises what is still running (and what it started since, still at the lowered priority) back: that is the recovery,
 //   and it needs nobody at the machine.
 // - "off": nothing is read or logged, beyond raising back what that record holds.
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
-import { ownFolderUnder, writeFresh } from '../server/fsLink.ts';
+import { daemonStateFile, readDaemonState, removeDaemonState, writeDaemonState } from './daemonState.ts';
 import type { RunnerCensus } from './benchRunners.ts';
 import type { Proc } from './unity.ts';
 import { sameRoot as sameRootOn } from './leftovers.ts';
@@ -66,7 +64,7 @@ export type WinCiFirstMode = 'off' | 'warn' | 'enforce';
  * What enforcing lowered, by `pid@start`: the priority it had, when it was lowered, its host's pid, and when it was raised
  * back (kept one more raise, for what it started in the seconds before that, which the listing could not show yet).
  */
-export type Lowered = Record<string, { prev: number; at: number; host?: number; raisedAt?: number }>;
+export type Lowered = Record<string, { prev: number; at: number; host?: number; raisedAt?: number; /** w8348: taken from the old <root>/tmp record, which a worker can write. */ old?: true }>;
 
 export interface ProcFact {
   pid: number;
@@ -96,7 +94,7 @@ export interface WinCiFirstDeps {
   held?: () => boolean;
   /** os.setPriority; false when it could not. Without it, or without `record`, nothing is lowered. */
   setPriority?: (pid: number, priority: number) => boolean;
-  /** The record of what was lowered (<root>/tmp/ci-first-lowered.json). */
+  /** The record of what was lowered (<root>/tmp-daemon/ci-first-lowered.json, w8348). */
   record?: { read: () => Lowered; write: (l: Lowered) => void };
   /**
    * w6217: FF_SESSION_ID and FF_WORKER_ROOT of these processes, where Windows lets them be read (machine/leftovers.ts
@@ -205,19 +203,49 @@ export function agentTrees(roots: number[], procs: Pick<Proc, 'pid' | 'ppid'>[],
   return out;
 }
 
-export const loweredFile = (root: string) => path.join(root, 'tmp', 'ci-first-lowered.json');
+/** w8348: the record's name, in the daemon's own temp folder (machine/daemonState.ts). */
+export const LOWERED_STATE = 'ci-first-lowered.json';
 
-/** The record of what enforcing lowered under this worker root ({} when there is none or it does not parse). */
-export function readLowered(root: string): Lowered {
+/** w8348: in <worker root>/tmp-daemon, which no worker writes; it was <worker root>/tmp, which a worker can write. */
+export const loweredFile = (root: string) => daemonStateFile(root, LOWERED_STATE);
+
+/** os.setPriority's Normal: what a process of an old-file entry is put back to, whatever the entry says (w8348). */
+const NORMAL = 0;
+
+/**
+ * The record of what enforcing lowered under this worker root ({} when there is none or it does not parse). w8348: read once
+ * from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts); a worker may have written that file, so each of
+ * its entries is marked old and put back to Normal, whatever priority it names. raise() acts on an old entry only while
+ * that process still runs with the start time recorded and is an agent's tool of this root (its environment says so, or it
+ * is in a live agent host's tree, never a Unity or a CI job's), and only from Idle to Normal; any other old entry is
+ * dropped, nothing raised for it or what it started.
+ */
+export function readLowered(root: string, log?: (line: string) => void): Lowered {
   try {
-    const v = JSON.parse(fs.readFileSync(loweredFile(root), 'utf8')) as unknown;
+    const { text, old } = readDaemonState(root, LOWERED_STATE, log);
+    if (text === undefined) return {};
+    const v = JSON.parse(text) as unknown;
     if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
     const out: Lowered = {};
     for (const [k, l] of Object.entries(v as Record<string, unknown>)) {
       const r = l as { prev?: unknown; at?: unknown };
-      const { host: h, raisedAt: ra } = l as { host?: unknown; raisedAt?: unknown };
+      const { host: h, raisedAt: ra, old: o } = l as { host?: unknown; raisedAt?: unknown; old?: unknown };
       if (/^\d+@\d+$/.test(k) && typeof r?.prev === 'number' && typeof r?.at === 'number')
-        out[k] = { prev: r.prev, at: r.at, ...(typeof h === 'number' ? { host: h } : {}), ...(typeof ra === 'number' ? { raisedAt: ra } : {}) };
+        out[k] = {
+          prev: old ? NORMAL : r.prev,
+          at: r.at,
+          ...(typeof h === 'number' ? { host: h } : {}),
+          ...(typeof ra === 'number' ? { raisedAt: ra } : {}),
+          ...(old || o === true ? { old: true as const } : {}),
+        };
+    }
+    if (old) {
+      try {
+        writeLowered(root, out); // kept marked old in the new place, so it is never read from the old one again
+      } catch (e) {
+        // not written: kept in memory (the old file is gone), written again with the next change (review of w8348)
+        log?.(`ci first: could not keep the old record in ${loweredFile(root)}: ${(e as Error).message.slice(0, 200)}`);
+      }
     }
     return out;
   } catch {
@@ -226,14 +254,9 @@ export function readLowered(root: string): Lowered {
 }
 
 export function writeLowered(root: string, l: Lowered) {
-  const file = loweredFile(root);
-  if (!Object.keys(l).length) {
-    fs.rmSync(file, { force: true });
-    return;
-  }
-  // w8340: never through a link a worker planted in <root>/tmp (a fixed `${file}.<pid>.tmp` written with 'w' before)
-  ownFolderUnder(root, path.dirname(file), { make: true });
-  writeFresh(file, JSON.stringify(l), true);
+  // w8340: never through a link planted in the folder; w8348: in tmp-daemon (machine/daemonState.ts)
+  if (!Object.keys(l).length) removeDaemonState(root, LOWERED_STATE);
+  else writeDaemonState(root, LOWERED_STATE, JSON.stringify(l));
 }
 
 const isUnity = (p: WinProc) => /^unity(\.exe)?$/i.test(p.name ?? '') || /(^|[\\/"])unity\.exe"?(\s|$)/i.test(p.cmd);
@@ -375,9 +398,64 @@ export class WinCiFirst {
    * (after that the parent was back at its priority, and what it started then is not ours to raise).
    * What could not be raised stays recorded and is tried again, RAISE_TRIES ticks.
    */
+  /**
+   * w8348: of these recorded entries, the ones to act on: every entry this daemon wrote, and an entry taken from the old
+   * <root>/tmp record (old) only while its process runs with the start time recorded and is an agent's tool of this root:
+   * its environment shows this root and a session, or it is in a live agent host's tree (walked wider than the lowering's
+   * walk: harmless, since a raise only moves a process at the lowered priority to Normal), never a Unity or what one started,
+   * nor one whose environment says CI. Any other old entry is dropped here, so
+   * nothing is raised for it or for what it started (a worker could have named any process there, with any priority).
+   */
+  private async ownOld<R extends { k: string; pid: number; start: number; old?: true }>(all: R[], procs: WinProc[]): Promise<R[]> {
+    const olds = all.filter((r) => r.old);
+    if (!olds.length) return all;
+    const pids = [...new Set(olds.map((r) => r.pid))];
+    let ok = new Set<string>();
+    try {
+      // a process in a live agent host's tree is an agent's tool too, read environment or not (Git Bash's children show
+      // none, machine/leftovers.ts): walked by parent pid, then again by start time, as the lowering walks it
+      const hosts = this.d.hosts().map((h) => h.pid);
+      const loose = agentTrees(hosts, procs, new Set([this.d.self]), new Map(procs.map((p) => [p.pid, 0])));
+      const [facts, envs] = await Promise.all([
+        this.d.facts([...new Set([...pids, ...hosts, ...[...loose.values()].flat()])]),
+        this.d.envOf ? this.d.envOf(pids).catch(() => new Map()) : Promise.resolve(new Map()), // no environment: the host tree still counts
+      ]);
+      const startOf = new Map(facts.map((f) => [f.pid, f.startedAt]));
+      const started = new Map(facts.filter((f) => f.startedAt !== undefined).map((f) => [f.pid, f.startedAt!]));
+      const inHost = new Set([...agentTrees(hosts, procs, new Set([this.d.self]), started).values()].flat());
+      const root = this.d.root;
+      const procOf = new Map(procs.map((p) => [p.pid, p]));
+      // a Unity editor or batch run, or what one started, is never raised from the old record (the bench's lowerBuild may hold it at Idle)
+      const unity = (pid: number) => {
+        for (let p = procOf.get(pid), i = 0; p && i < 64; p = procOf.get(p.ppid), i++) if (isUnity(p)) return true;
+        return false;
+      };
+      ok = new Set(
+        olds
+          .filter((r) => {
+            if (startOf.get(r.pid) !== r.start || unity(r.pid)) return false;
+            const e = envs.get(r.pid) as { session?: string; root?: string; ci?: boolean } | undefined;
+            if (e?.ci) return false;
+            if (inHost.has(r.pid)) return true;
+            return !!root && !!e?.session && !e.ci && !!e.root && sameRoot(e.root, root);
+          })
+          .map((r) => r.k),
+      );
+    } catch (e) {
+      this.d.log(`ci first: could not check the entries of the old record: ${(e as Error).message.slice(0, 200)}; they are dropped (w8348)`);
+    }
+    const drop = olds.filter((r) => !ok.has(r.k));
+    if (drop.length) {
+      for (const r of drop) delete this.lowered[r.k];
+      this.d.log(`ci first: ${drop.length} entr${drop.length === 1 ? 'y' : 'ies'} of the old <root>/tmp record name no agent's tool of this root still running (by its environment or a live agent host's tree): dropped, nothing raised for ${drop.length === 1 ? 'it' : 'them'} (w8348)`);
+    }
+    return all.filter((r) => !r.old || ok.has(r.k));
+  }
+
   private async raise(procs: WinProc[], why: string, s: WinCiFirstSettings, cutoff: number): Promise<number> {
-    const rec = Object.entries(this.lowered).map(([k, l]) => ({ k, pid: Number(k.split('@')[0]), start: Number(k.split('@')[1]), ...l }));
-    if (!rec.length || !this.d.setPriority) return 0;
+    const all = Object.entries(this.lowered).map(([k, l]) => ({ k, pid: Number(k.split('@')[0]), start: Number(k.split('@')[1]), ...l }));
+    if (!all.length || !this.d.setPriority) return 0;
+    const rec = await this.ownOld(all, procs);
     const pids = [...new Set(rec.map((r) => r.pid))];
     const stop = new Set<number>([this.d.self, ...this.d.hosts().map((h) => h.pid)]);
     // by parent pid alone, from recorded pids that ended too (what they started runs on with their pid as its parent)
@@ -409,7 +487,7 @@ export class WinCiFirst {
       failed++;
       return false;
     };
-    const entry = (r: (typeof rec)[number], raisedAt?: number) => ({ prev: r.prev, at: r.at, ...(r.host !== undefined ? { host: r.host } : {}), ...(raisedAt !== undefined ? { raisedAt } : {}) });
+    const entry = (r: (typeof rec)[number], raisedAt?: number) => ({ prev: r.prev, at: r.at, ...(r.host !== undefined ? { host: r.host } : {}), ...(raisedAt !== undefined ? { raisedAt } : {}), ...(r.old ? { old: true as const } : {}) });
     const stamp: string[] = []; // raised here: raisedAt is the time the raise is done, set below
     for (const r of rec) {
       const now = byPid.get(r.pid)?.startedAt;
@@ -735,7 +813,9 @@ export class WinCiFirst {
       this.lowered = { ...before };
       for (const c of cands) {
         const was = before[c.k];
-        this.lowered[c.k] = { prev: was?.prev ?? c.prev, at: was?.at ?? now, host: c.host };
+        // w8348: an entry of the old <root>/tmp record is not taken as this daemon's: the priority seen now is kept instead
+        const mine = was && !was.old ? was : undefined;
+        this.lowered[c.k] = { prev: mine?.prev ?? c.prev, at: mine?.at ?? now, host: c.host };
       }
       if (!this.save()) {
         this.lowered = before;
