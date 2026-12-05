@@ -2101,7 +2101,7 @@ test('w8431: a slot builds the ffu_* crates through clippy-driver with exactly C
   fs.writeFileSync(path.join(bin, 'clippy-driver.exe'), '');
   fs.writeFileSync(path.join(bin, 'clippy-driver'), '');
   assert.equal(clippyDriverOnPath('win32', `${other};${bin}`), true);
-  assert.equal(clippyDriverOnPath('linux', `${other}:${bin}`), true);
+  if (process.platform !== 'win32') assert.equal(clippyDriverOnPath('linux', `${other}:${bin}`), true); // a Windows path has a colon of its own
   assert.equal(clippyDriverOnPath('win32', other), false);
   assert.equal(clippyDriverOnPath('linux', ''), false);
 });

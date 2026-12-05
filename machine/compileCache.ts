@@ -104,7 +104,7 @@ export const cargoHomeRemap = (cargoHome: string): string => `--remap-path-prefi
 
 /**
  * w8431: ffu's CI builds every debug test build with clippy inside (ci.yml gate, check, check-oracle and test, repeat.yml;
- * ffu w7943): clippy-driver is cargo's workspace wrapper for the 23 ffu_* workspace crates. clippy-driver's dep-info lists
+ * ffu w7943): clippy-driver is cargo's workspace wrapper for the ffu_* workspace crates (23 rlibs). clippy-driver's dep-info lists
  * CLIPPY_ARGS and CLIPPY_CONF_DIR as env-deps, and sccache 0.20.1 hashes every env-dep's value into the key (rust.rs
  * parse_env_dep_info and the key's env_deps loop), so a slot that built them with plain rustc (no such env-deps) missed CI's
  * entries for every one of them (BEAST, ffu c57bc215b: 400 Rust hits and 29 misses, 23 of them the workspace crates; measured
@@ -646,7 +646,7 @@ export function writeConfFile(file: string, text: string): void {
  * is off (the environment says neither), and nothing, with one warning line, when the local folder is missing or unreadable, the
  * slot has no port, or no server can be had on it (a wrapper that cannot reach its server or open its cache would fail or hang
  * the build: a build with no RUSTC_WRAPPER is just a plain build). Where the cache is configured (a program, folder or server in
- * the environment) and it sets nothing up it says `unset` of everything it can set (RUSTC_WRAPPER, SCCACHE_*, the cargoEnv names);
+ * the environment) and it sets nothing up it says `unset` of everything it can set (RUSTC_WRAPPER, SCCACHE_*, the cargoEnv names, the clippy names);
  * where nothing is configured it prints nothing, as a machine without the cache always did. So a shell that took before and now fails keeps
  * no wrapper or port of an earlier take. The server is started here, with the lines' environment, so RUSTC_WRAPPER is printed
  * only when one is up and it is this slot's (startSccacheServer: the pinned version, the slot's folder and checkout). A `take`
