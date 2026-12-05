@@ -88,24 +88,35 @@ export function plainDirAt(dir: string, base: string, rel: string): boolean {
 }
 
 /**
- * Write a file without following a link at its name: a link (or file) there is removed first, then the file is made new
- * (`wx`: O_CREAT|O_EXCL never follows a link, and fails if one was planted in between).
+ * Write a file without following a link at its name: a link (or file) there is removed first, then the file is made new.
+ * On POSIX `wx` (O_CREAT|O_EXCL) never follows a link and fails if one was planted in between. On Windows `wx` follows a
+ * junction or a file link to a missing target and makes that target (measured in CI, w8299), so there the file is made under
+ * a random name beside it and renamed in (writeFileSafe, w8312).
  */
 export function writeNew(file: string, data: string): void {
+  if (process.platform === 'win32') return writeFileSafe(file, data);
   fs.rmSync(file, { force: true });
   fs.writeFileSync(file, data, { flag: 'wx' });
 }
 
 /**
- * writeNew beside it under a fresh name, then renamed over `file` (a rename replaces a link at `file`, never follows it).
+ * Made beside it under a random name (`wx`), then renamed over `file` (a rename replaces a link at `file`, never follows it).
  * On Windows a rename never replaces a junction (EPERM, measured on BEAST with Node 24.22.1), and a worker makes one with
  * no privilege (a file symlink needs one it lacks): the junction itself is removed (rmdir takes the reparse point, never
  * its target's files) and the rename made again (w6475).
  */
 export function writeFileSafe(file: string, data: string): void {
-  const tmp = `${file}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
-  writeNew(tmp, data);
+  // w8312: 24 random hex characters, so no worker can plant a link at the temp's name first (Windows' `wx` would follow it)
+  const tmp = `${file}.${randomBytes(12).toString('hex')}.tmp`;
+  let made = false;
   try {
+    const fd = fs.openSync(tmp, 'wx');
+    made = true;
+    try {
+      fs.writeFileSync(fd, data);
+    } finally {
+      fs.closeSync(fd);
+    }
     try {
       fs.renameSync(tmp, file);
     } catch (e) {
@@ -114,7 +125,7 @@ export function writeFileSafe(file: string, data: string): void {
       fs.renameSync(tmp, file);
     }
   } catch (e) {
-    fs.rmSync(tmp, { force: true });
+    if (made) fs.rmSync(tmp, { force: true }); // only our own: an EEXIST at a name taken by chance leaves the other's file
     throw e;
   }
 }

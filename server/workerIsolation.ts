@@ -25,7 +25,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
-import { isLink, removeLink } from './fsLink.ts';
+import { isLink, removeLink, writeFresh } from './fsLink.ts';
 
 /** The agent hosts read the daemon's setting here (the daemon puts it on its own environment at start; hosts inherit it). */
 export const ISOLATION_VAR = 'FF_WORKER_ISOLATION';
@@ -116,9 +116,11 @@ function ownFolder(base: string, dir: string): void {
 
 /**
  * Writes `text` to `file` unless it holds that already. A link standing there (a worker can write its home) is removed, never
- * followed; the file is made new ('wx'), so the host, which runs outside every fence, writes nowhere else.
+ * followed; the file is made new by writeFresh (`wx` on POSIX, which never follows a link; on Windows, where `wx` follows a
+ * junction or a dangling file link, under a random name and renamed in, w8312), so the host, which runs outside every fence,
+ * writes nowhere else.
  */
-function writeOwn(file: string, text: string): boolean {
+export function writeOwn(file: string, text: string): boolean {
   let st: fs.Stats | undefined;
   try {
     st = fs.lstatSync(file);
@@ -131,7 +133,7 @@ function writeOwn(file: string, text: string): boolean {
     if (fs.readFileSync(file, 'utf8') === text) return false;
     fs.unlinkSync(file);
   }
-  fs.writeFileSync(file, text, { flag: 'wx' });
+  writeFresh(file, text);
   return true;
 }
 

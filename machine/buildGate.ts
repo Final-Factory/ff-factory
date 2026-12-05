@@ -7,6 +7,7 @@
  * no write; measured on m5 under Seatbelt). The lock files and the claims folders must then be there already:
  * `ensureBuildGateFiles` makes them, as the daemon, for the enforcing fence to call before it starts fenced workers.
  */
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -35,7 +36,10 @@ export interface BuildGateFiles {
  * Make, as the daemon, what a fenced worker's gate needs and may not make: `build-gate`, `build-gate/claims`, each
  * sandbox's `claims/<id>` and the lock files `admit.lock` and `slot-1.lock` .. `slot-<slots>.lock`. Never through a link:
  * each folder is checked with lstat before it is made, then the claims folder's real path is compared, and a lock file
- * is made with O_EXCL (a link planted at its name is left alone and reported). Makes nothing that is there already.
+ * is made under a random name and hard-linked to its own (a link creates nothing through a name that is taken, dangling link
+ * or junction included: it answers EEXIST, and the link planted there is left alone and reported). O_EXCL is not enough:
+ * on Windows it follows a junction or a file link to a missing target and makes that target (measured in CI, w8299, w8312).
+ * Makes nothing that is there already.
  */
 export function ensureBuildGateFiles(root: string, sandboxes: readonly string[], slots: number = BUILD_GATE_SLOTS): BuildGateFiles {
   const out: BuildGateFiles = { made: [], skipped: [] };
@@ -69,12 +73,19 @@ export function ensureBuildGateFiles(root: string, sandboxes: readonly string[],
   const locks = ['admit', ...Array.from({ length: Math.max(0, Math.floor(slots)) }, (_, i) => `slot-${i + 1}`)];
   for (const name of locks) {
     const f = path.join(gate, `${name}.lock`);
+    // w8312: 24 random hex characters, so nothing can be planted at the temp's name before it is made
+    const own = `${f}.${randomBytes(12).toString('hex')}.new`;
+    let made = false;
     try {
-      fs.closeSync(fs.openSync(f, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644));
+      fs.closeSync(fs.openSync(own, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644));
+      made = true;
+      fs.linkSync(own, f);
       out.made.push(f);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      if (!made || (e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       if (!fs.lstatSync(f).isFile()) out.skipped.push(`${f}: a link or no file`);
+    } finally {
+      if (made) fs.rmSync(own, { force: true });
     }
   }
   for (const s of sandboxes) {
