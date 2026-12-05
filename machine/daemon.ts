@@ -3274,7 +3274,7 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
-    // w8413: a machine that runs no CI runner stops and disables what it finds, 30 s after the start, then every 10 minutes
+    // w8413: a machine that runs no CI runner stops and disables what it finds, 5 s after the start, then every 10 minutes
     if (this.noCiRunners) {
       this.timers.push(setTimeout(loopLabel('timer noCiRunners.first', () => void this.noCiRunners?.tick()), NO_CI_FIRST_MS).unref());
       this.timers.push(setInterval(loopLabel('timer noCiRunners.tick', () => void this.noCiRunners?.tick()), NO_CI_EVERY_MS));

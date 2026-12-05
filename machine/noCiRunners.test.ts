@@ -49,7 +49,7 @@ test('the script disables tasks, ends listeners and sets registrations aside, an
   assert.match(s, /\$w\.n -lt 3/);
   assert.doesNotMatch(s, /-Recurse/);
   // tasks it cannot list are said, not silenced
-  assert.match(s, /Get-ScheduledTask -ErrorAction Stop\) \} catch \{ "tasks-failed/);
+  assert.match(s, /Get-ScheduledTask -ErrorAction SilentlyContinue -ErrorVariable te\); if \(\$te\) \{ "tasks-failed/);
   // nothing removed, unregistered or deleted; no task started
   for (const no of [/Remove-Item/i, /Unregister-ScheduledTask/i, /schtasks[^\n]*\/delete/i, /Start-ScheduledTask/i, /Enable-ScheduledTask/i, /config\.cmd/i]) assert.doesNotMatch(s, no);
   // the files-only form looks at no process and no task
@@ -178,6 +178,12 @@ test('windows: the script parses, and its files-only form sets a runner\'s regis
     fs.writeFileSync(path.join(ops, f), '{}');
   }
   fs.writeFileSync(path.join(ops, 'ff-ops-runner'), '');
+  // actions/runner writes its registration files Hidden: they are set aside all the same
+  for (const f of [path.join(dir, '.runner'), path.join(deep, '.runner_migrated')]) execFileSync('attrib.exe', ['+h', f]);
+  // five folders below sandboxes is past the walk: left alone
+  const five = path.join(root, 'sandboxes', 'a', 'b', 'c', 'd', 'ffu-runners', 'ffu-five');
+  fs.mkdirSync(five, { recursive: true });
+  fs.writeFileSync(path.join(five, '.runner'), '{}');
   const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', noCiScript(root, { filesOnly: true })], { encoding: 'utf8' });
   const look = parseNoCiOut(out);
   assert.equal(look.runners, 2, out);
@@ -187,6 +193,7 @@ test('windows: the script parses, and its files-only form sets a runner\'s regis
   assert.deepEqual(fs.readdirSync(deep), [`.runner_migrated${SET_ASIDE}`]);
   assert.deepEqual(fs.readdirSync(dir).sort(), [`.credentials${SET_ASIDE}`, `.runner${SET_ASIDE}`]);
   assert.deepEqual(fs.readdirSync(ops).sort(), ['.credentials', '.runner', 'ff-ops-runner']);
+  assert.deepEqual(fs.readdirSync(five), ['.runner']);
   // a second set-aside of a re-registered runner keeps the first
   fs.writeFileSync(path.join(dir, '.runner'), '{}');
   execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', noCiScript(root, { filesOnly: true })], { encoding: 'utf8' });
@@ -200,5 +207,6 @@ test('w8413 review: the ban ignores id case; the walk is a queue; registrations 
   assert.match(s, /Generic\.Queue\[object\]/);
   assert.doesNotMatch(s, /Select-Object -Skip/, 'no whole-queue copy per step');
   assert.ok(s.indexOf('Move-Item') < s.indexOf('Stop-Process'), 'a listener that relaunches finds no registration');
-  assert.ok(s.indexOf('Disable-ScheduledTask') < s.indexOf('Move-Item'));
+  assert.ok(s.indexOf('Stop-Process') < s.indexOf('Get-ScheduledTask'), 'tasks last: a hung Task Scheduler never blocks the set-aside or the kill');
+  assert.doesNotMatch(s, /Get-ScheduledTask -ErrorAction Stop/, 'one unreadable task never hides the rest');
 });

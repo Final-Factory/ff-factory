@@ -101,13 +101,28 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `  $bin = Split-Path $p.Path -Parent; $d = Split-Path $bin -Parent`,
     `  if ((Split-Path $bin -Leaf) -ne 'bin' -or -not (Test-Path -LiteralPath (Join-Path $d 'run.cmd'))) { $unseen++; continue }`,
     `  if (IsOps $d) { [void]$ops.Add($d); continue }`,
-    `  [void]$dirs.Add($d); $procs += $p`,
+    `  [void]$dirs.Add($d); $procs += @{ p = $p; d = $d }`,
     `}`,
-    // 1. the scheduled tasks that start one: their action names one of the folders, or a runner's run.cmd or listener; never
-    // one that names an operations runner's folder (its folder is in Arguments: conhost ... cd /d <folder> && run.cmd)
+    // 1. set each registration under the root aside, never deleted (a folder outside the root is only reported)
+    `foreach ($d in $dirs) {`,
+    `  if (-not (Under $d)) { "outside\`t$d"; continue }`,
+    `  foreach ($n in ${REGISTRATION_FILES.map((f) => `'${f}'`).join(',')}) {`,
+    `    $f = Join-Path $d $n`,
+    `    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }`,
+    `    $to = $f + '${SET_ASIDE}'`,
+    `    if (Test-Path -LiteralPath $to) { $to = $to + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }`,
+    `    try { Move-Item -LiteralPath $f -Destination $to -ErrorAction Stop; "set-aside\`t$f\`t$to" } catch { "set-aside-failed\`t$f\`t$($_.Exception.Message)" }`,
+    `  }`,
+    `}`,
+    // 2. end each listener and worker of those folders, wherever they are (after the set-aside, so one that relaunches finds no registration)
+    `foreach ($q in $procs) { $p = $q.p; try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)" } catch { "stop-failed\`t$($p.Name)\`t$($p.Id)\`t$($_.Exception.Message)" } }`,
+    // 3. the scheduled tasks that start one: their action names one of the folders, or a runner's run.cmd or listener;
+    // never one that names an operations runner's folder (its folder is in Arguments: conhost ... cd /d <folder> &&
+    // run.cmd). Last, so a Task Scheduler that hangs, or one task it cannot read, never keeps the set-aside or the kill from
+    // running; once the registration is set aside a task that starts one connects nothing.
     `$tasks = @()`,
     all
-      ? `try { $tasks = @(Get-ScheduledTask -ErrorAction Stop) } catch { "tasks-failed\`t$($_.Exception.Message)" }`
+      ? `$tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue -ErrorVariable te); if ($te) { "tasks-failed\`t$(@($te)[0].Exception.Message)" }`
       : `# no tasks in the files-only form`,
     `$esc = { param($d) [regex]::Escape($d) + '(?![\\w.-])' }`,
     `foreach ($t in $tasks) {`,
@@ -120,19 +135,6 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `  if (-not $hit) { $hit = $a -match '(?i)Runner\\.Listener\\.exe|\\\\ffu-runners\\\\' }`,
     `  if ($hit -and $t.State -ne 'Disabled') { try { Disable-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null; "task-disabled\`t$($t.TaskPath)$($t.TaskName)" } catch { "task-failed\`t$($t.TaskPath)$($t.TaskName)\`t$($_.Exception.Message)" } }`,
     `}`,
-    // 2. set each registration under the root aside, never deleted (a folder outside the root is only reported)
-    `foreach ($d in $dirs) {`,
-    `  if (-not (Under $d)) { "outside\`t$d"; continue }`,
-    `  foreach ($n in ${REGISTRATION_FILES.map((f) => `'${f}'`).join(',')}) {`,
-    `    $f = Join-Path $d $n`,
-    `    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }`,
-    `    $to = $f + '${SET_ASIDE}'`,
-    `    if (Test-Path -LiteralPath $to) { $to = $to + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }`,
-    `    try { Move-Item -LiteralPath $f -Destination $to -ErrorAction Stop; "set-aside\`t$f\`t$to" } catch { "set-aside-failed\`t$f\`t$($_.Exception.Message)" }`,
-    `  }`,
-    `}`,
-    // 3. end each listener and worker of those folders, wherever they are (after the set-aside, so one that relaunches finds no registration)
-    `foreach ($p in $procs) { try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "stopped\`t$($p.Name)\`t$($p.Id)\`t$(Split-Path (Split-Path $p.Path -Parent) -Parent)" } catch { "stop-failed\`t$($p.Name)\`t$($p.Id)\`t$($_.Exception.Message)" } }`,
     `if ($unseen) { "unseen\`t$unseen" }`,
     `"runners\`t$($dirs.Count)"`,
   ].join('\n');
@@ -196,7 +198,7 @@ export class NoCiRunners {
     const say = (line: string) => this.d.log(`no ci runners: ${line}`);
     const win = this.d.platform === 'win32' && this.d.root ? plainWinRoot(this.d.root) : undefined;
     if (!win) {
-      if (!this.saidSkip) say(`${this.d.machine} runs no CI runner (${why}), but this daemon cannot look for one here (${this.d.platform === 'win32' ? `worker root ${this.d.root ?? 'unset'} is not a plain path on a drive letter` : `not Windows`}); the daemon starts and restarts none, but nothing here stops one a unit or a person starts`);
+      if (!this.saidSkip) say(`${this.d.machine} runs no CI runner (${why}), but this daemon cannot look for one here (${this.d.platform === 'win32' ? `worker root ${this.d.root ?? 'unset'} is not a plain path on a drive letter` : `not Windows`}); the daemon's start, adopt and placement routes start none, but a runner unit or a person may still start one here`);
       this.saidSkip = true;
       return undefined;
     }
