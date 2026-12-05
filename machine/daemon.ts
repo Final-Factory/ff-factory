@@ -1040,7 +1040,7 @@ export class Daemon {
   private steamStarterMade?: SteamStarter;
   /** Adopts an ffu runner a worker registered, on a person's ask (w7650): Windows, a machine with a profile. */
   private runnerAdopter?: RunnerAdopt;
-  /** w8413: on a machine that runs no CI runner (machine/noCiRunners.ts NO_CI_RUNNERS), the look that stops and disables them. */
+  /** w8413: on a machine that runs no CI runner (machine/noCiRunners.ts NO_CI_RUNNERS), the look that sets them aside and ends them (tasks only reported). */
   private noCiRunners?: NoCiRunners;
   /** Claude Code's own transcripts on this computer, kept free of the secret values this daemon knows (w1688). */
   private cliScrub?: CliScrubber;
@@ -3274,7 +3274,7 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
-    // w8413: a machine that runs no CI runner stops and disables what it finds, 5 s after the start, then every 10 minutes
+    // w8413: a machine that runs no CI runner sets aside and ends what it finds, 5 s after the start, then every 10 minutes
     if (this.noCiRunners) {
       this.timers.push(setTimeout(loopLabel('timer noCiRunners.first', () => void this.noCiRunners?.tick()), NO_CI_FIRST_MS).unref());
       this.timers.push(setInterval(loopLabel('timer noCiRunners.tick', () => void this.noCiRunners?.tick()), NO_CI_EVERY_MS));

@@ -1046,12 +1046,13 @@ because the machine standard heal raises daemon.json's runner modes again at eac
   (`RunnerAdopt.offered` is false) and refuses an `ffu_runner_adopt` anyway. Its ADOPT_PROFILES entry stays as the record
   of what it was.
 - **A look that stops them** (`NoCiRunners`, 5 s after the daemon starts, then every 10 minutes), for runners under the
-  worker root only (one outside it is reported, never touched): every `Runner.Worker` and then `Runner.Listener` whose path shows a runner folder (`bin` with `run.cmd` beside
-  it) is ended with its whole process tree (`taskkill /T /F`, so a job's build tools stop too; the job then fails on
-  GitHub; a self-updated runner's `bin.<version>` counts too), and each runner's registration files under the worker root (`.runner`,
-  `.credentials`, `.credentials_rsaparams`, `.runner_migrated`, `.credentials_migrated`) are renamed with a `.no-ci-w8413`
-  suffix in the same folder (a time after it when that name is taken), so neither a task enabled by hand nor `run.cmd` can
-  connect it. It looks in `<root>\ffu-runners`, in any `ffu-runners` folder up to four folders below `<root>\sandboxes`
+  worker root only (one outside it is reported, never touched): first each runner's registration files under the worker
+  root (`.runner`, `.credentials`, `.credentials_rsaparams`, `.runner_migrated`, `.credentials_migrated`) are renamed with
+  a `.no-ci-w8413` suffix in the same folder (a time after it when that name is taken), so neither its logon task nor
+  `run.cmd` can connect it; then every `Runner.Worker` and then `Runner.Listener` whose path shows a runner folder (`bin`,
+  or a self-updated runner's `bin.<version>`, with `run.cmd` beside it) is ended with its whole process tree
+  (`taskkill /T /F`, so a job's build tools stop too; the job then fails on GitHub). The scheduled tasks that start one are
+  reported, never changed: Task Scheduler keeps them on C:, which this never touches. It looks in `<root>\ffu-runners`, in any `ffu-runners` folder up to four folders below `<root>\sandboxes`
   (never through a junction or symlink), and in the folder of any listener that runs from a runner's `bin` folder with a
   `run.cmd` beside it. An operations runner (its folder holds `ff-ops-runner`) is left alone, and so is any task whose
   action names its folder: it takes FF Factory's deploys, never a build or test. Its lines start `no ci runners:` in the
@@ -1061,7 +1062,7 @@ because the machine standard heal raises daemon.json's runner modes again at eac
   `gh api -X DELETE orgs/Final-Factory/actions/runners/<id>`): the vault's GitHub tokens read runners only (docs/vault.md,
   "Self-hosted runners (organization)"; a delete answered 403 on 2026-12-05). Meanwhile they stay offline, and GitHub hands
   a job only to an online runner.
-- **Lifting it** is a PR that removes the machine's line, then renaming the files back and enabling the tasks there.
+- **Lifting it** is a PR that removes the machine's line, then renaming the files back there.
 
 ### Setting up a Windows PC (for its owner)
 
