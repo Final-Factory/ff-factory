@@ -121,6 +121,7 @@ on:
       - 'server/removeTree.test.ts'
       - 'server/fakeRdTest.ts'
       - 'server/lowRunTest.ts'
+      - 'server/w8365LinkMove.test.ts'
       - 'server/fsLink.ts'
       - 'server/claudeHome.ts'
       - 'server/w8332ClaudeHomeCreates.test.ts'
