@@ -923,8 +923,10 @@ reachable. Workers off that LAN build as they did before.
   `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (a server's own I/O error does not fail the build) and `SCCACHE_DIRECT=false` (w8218: no
   preprocessor cache mode for C/C++; sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, which a
   Low-fenced worker may not do in the Medium-labelled machine folder on Windows, so every C/C++ compile failed with a cache error.
-  The mode changes the C/C++ object key and the runners keep it on, so a slot never hits the runners' C/C++ objects: it compiles
-  ffu's few C/C++ files (meshopt's 22) itself, and its Rust hits are unchanged). A slot
+  The mode changes the C/C++ object key (`cl -E` against `-EP`, gcc and clang without `-P` against with it), so ffu's CI turns
+  it off as well, in the env of ci.yml and repeat.yml (w8432): with the runners on it and the slots off, a slot hit 0 of ffu's 74
+  C/C++ objects (meshopt, ring, zstd-sys; w8324 on BEAST), and with both off, 74 of 74 from another checkout, cargo home and
+  target (measured on LothDesktop). Change the two together. Rust keys do not read the variable). A slot
   writes the disk level and never the LAN server's (its conf file's WebDAV level is READ_ONLY; the server then says
   `ReadWrite`, measured). Before w8290 the slot was READ_ONLY with a cap of 1000000G, so that it never tried to evict in a
   folder it could not write; now it evicts to the machine's cap as the runners do. `ALLOW_INCREMENTAL`:

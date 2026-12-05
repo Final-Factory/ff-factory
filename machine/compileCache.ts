@@ -531,10 +531,11 @@ export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr
     ['SCCACHE_IGNORE_SERVER_IO_ERROR', '1'],
     // w8218: no preprocessor (direct) mode. sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, and
     // a Low-fenced worker (BEAST) may not create a folder in the Medium-labelled machine cache: every C/C++ compile (meshopt's
-    // cc-rs step) failed with a cache error. The price: direct mode changes the C/C++ object key (gcc/clang preprocess with -P,
-    // MSVC with -EP, only when it is off), and the runners keep it on, so a slot misses the runners' C/C++ objects and compiles
-    // those few files itself (22 for meshopt, measured by w8090); Rust is unaffected. Every OS alike. Still off since the slots
-    // write (w8290): turning it on would also need the preprocessor folder writable on every fence, and nobody measured it.
+    // cc-rs step) failed with a cache error. Direct mode changes the C/C++ object key (gcc/clang preprocess with -P, MSVC with
+    // -EP, only when it is off), so the runners turn it off too (ffu's ci.yml and repeat.yml env, w8432): with it on there and
+    // off here a slot hit 0 of ffu's 74 C/C++ objects (w8324, BEAST); off on both sides, 74 of 74 from another checkout, cargo
+    // home and target (measured on LothDesktop). Change both together. Rust keys do not read it. Every OS alike. Still off since
+    // the slots write (w8290): turning it on would also need the preprocessor folder writable on every fence.
     ['SCCACHE_DIRECT', 'false'],
   ];
 }
