@@ -2190,7 +2190,7 @@ and `machines.noTimedRuns` (timed_place, timed_run's small worker, the capacity 
 keeps timed, pair, player-build, Live view and window work off it (`shared/capacity.ts` `buildWorkOf`); a start pinned
 there for any of that is refused back to the caller, and so are a pair run's leg there (pinned or not) and a `message_agent`
 or a `decide_work` link that gives a worker there a request of that kind; a refused start saves no pin. Placement never
-picks it for any work (`pickComputer`: agent work too, with "never lothlaptop (...)" in its line), since most agent work
+picks it for any work (`pickComputer`: agent work too; its line counts the computers left out and names none), since most agent work
 runs a repo's tests and a resume move, an away move or a lost worker's restart cannot tell read-only work; `moveWorker`
 moves nothing there. Read-only agent work goes there only when it is started there by name (start_agent with machine
 "lothlaptop"), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
@@ -2202,7 +2202,7 @@ queue` refuses needs that name only it for build work, and the exclusion audit (
 capability reason, so enforcing exclusions never adds it back to a request's needs. The portal cannot tell a test run from reading in a brief (`buildWorkOf` sees game, FFU,
 pair, timed, Live view, build and window needs), so for work started there by name the guard is the brief's first line. The timed run queue
 never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
-`NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line.
+`NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line. A game worker already there is neither resumed nor placed again there: `PlaceAgain.answer` gives its message a wait for room ("no sandbox on lothlaptop for game work"), so the room move takes it to another computer. A timed run queued for it before the rule fails at dispatch with a note, and is never sent.
 
 **Where a timed leg runs: the worker asks first** (w1969; lothsahn, 2026-10-24: "Why are these on the big machines and not
 scheduled for m3 or even biscuit? The scheduler should favor running exclusive locks on machines with a small number of

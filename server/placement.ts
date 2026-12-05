@@ -708,7 +708,7 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     const never = places.filter((p) => p.noBuildWork);
     if (never.length) {
       const p = pickComputer(places.filter((x) => !x.noBuildWork), last, prefs, kind, workflows, live);
-      return p && { pick: p.pick, why: `${p.why}; never ${never.map((x) => `${x.id} (it takes no build or test work: ${x.noBuildWork})`).join(', ')}` };
+      return p && { pick: p.pick, why: `${p.why}; ${never.length} computer(s) that take no build or test work left out (w8420)` };
     }
   }
   if (prefs.ffu) {

@@ -882,3 +882,22 @@ test('w3855: keptWhy and releaseStep say the same with the sessions grouped by s
   }
   assert.match(keptWhy(s, sb, groupedBySandbox(facts([s, ...others], { liveIds: ['o1'] }))) ?? '', /agent o1 works there too/);
 });
+
+test('w8420 fifth review: a game worker on a computer that takes no build or test work is neither resumed nor placed there: its message waits as for room, so the room move takes it elsewhere; an agent-only worker is not', async (t) => {
+  const { NO_BUILD_WORK } = await import('./machines.ts');
+  const { ROOM_WAIT } = await import('./resumeMove.ts');
+  (NO_BUILD_WORK as Record<string, string>).pc = 'test: pc stands in for LothLaptop';
+  t.after(() => delete (NO_BUILD_WORK as Record<string, string>).pc);
+  const w = worker('w1', { placeReleased: { at: iso(NOW), sandbox: 'slot1', branch: 'feature/w1', why: 'far' } });
+  const held = worker('w2', { machineSandbox: 'slot1' });
+  const r = worker('r1', { placeReleased: { at: iso(NOW), sandbox: 'slot1', branch: 'feature/r1', why: 'far' } });
+  const p = new PlaceAgain(deps([w, held, r], sandbox('slot1'), { agentOnly: (s) => s.id === 'r1' }));
+  for (const s of [w, held]) {
+    const a = p.answer(s) ?? '';
+    assert.match(a, /^no sandbox on pc for game work: it takes no build or test work \(test: pc stands in/);
+    assert.match(a, ROOM_WAIT, 'the room move reads it as a wait for room');
+  }
+  assert.doesNotMatch(p.answer(r) ?? '', /takes no build or test work/, 'read-only work is answered as before');
+  delete (NO_BUILD_WORK as Record<string, string>).pc;
+  assert.doesNotMatch(new PlaceAgain(deps([w], sandbox('slot1'))).answer(w) ?? '', /takes no build or test work/, 'control: without the rule');
+});

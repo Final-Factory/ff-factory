@@ -435,6 +435,15 @@ export class TimedRuns {
 
   /** Send a queued run to its machine when it is online and runs timed runs. */
   private dispatch(r: TimedRunRecord) {
+    // w8420: a run queued for a computer that takes no build or test work (queued before the rule) never runs there.
+    const nb = r.state === 'queued' ? noBuildWorkOf(r.machine) : undefined;
+    if (nb) {
+      r.error = `${r.machine} takes no build or test work (${nb}; w8420), so it never runs there; call timed_run again and it is placed on another computer`;
+      this.d.note?.(r.requests, `timed run ${r.id} for ${r.machine} FAILED before it started: ${r.error}. Nobody waits on it any more.`);
+      this.d.log?.(`timed run ${r.id}: ${r.error}`);
+      void this.finish(r, 'failed');
+      return;
+    }
     if (r.state !== 'queued' || !r.order || !this.d.isOnline(r.machine) || !this.d.offers(r.machine) || this.d.held?.(r.machine)) return;
     // w2411: a queued run waits for its computer whoever holds its request; it ends only when what it plays is gone
     const gone = this.goneFrom(r.order);

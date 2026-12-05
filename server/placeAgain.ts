@@ -22,6 +22,7 @@
  * moved worker resumes its own conversation (Claude Code finds a session by its id in any project folder: measured on
  * 2026-10-07 with the CLI 2.1.292 and the Agent SDK's 2.1.284) and its next message says where it is now.
  */
+import { noBuildWorkOf } from './machines.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { gameSandboxes, isLight } from '../shared/sandboxKind.ts';
 import { agentState, holdsSandbox, HOLD_PLACE_MS, OVERDUE_MS, utcTime } from '../shared/agentState.ts';
@@ -1356,6 +1357,10 @@ export class PlaceAgain {
    */
   answer(info: SessionInfo): string | undefined {
     if (!info.placeReleased) this.lightDue(info);
+    // w8420: a game worker on a computer that takes no build or test work (LothLaptop) is neither placed again nor resumed
+    // there: its message waits as for room ("no sandbox on ", resumeMove ROOM_WAIT), so the room move takes it elsewhere.
+    const nb = info.machineId && !this.d.isLive(info.id) && !this.agentOnly(info) ? noBuildWorkOf(info.machineId) : undefined;
+    if (nb) return `no sandbox on ${info.machineId} for game work: it takes no build or test work (${nb}; w8420), so this worker moves to another computer`;
     const r = info.placeReleased;
     if (!r || !info.machineId || this.d.isLive(info.id)) return undefined;
     const busy = this.placing.get(info.id);

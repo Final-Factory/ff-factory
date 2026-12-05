@@ -1,3 +1,4 @@
+// w8420: these runs time on lothdesktop now; lothlaptop takes no timed run, and a run queued for it fails at dispatch.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -85,7 +86,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, run
     ({ id, what: 'w2369 A/B', requests: ['w2369'], session: '604e4321', variants: [], save: { id: save ? 'att_save' : 'att_gone', name: 'bench.zip', size: 1, sha256: SHA('5') }, pieceIds: { [SHA('1')]: 'att_p1', [SHA('2')]: 'att_p2' }, settings: { ...TIMED_DEFAULTS } }) as unknown as TimedRunOrder;
   fs.mkdirSync(path.join(dir, 'portal'));
   const now = new Date().toISOString();
-  fs.writeFileSync(path.join(dir, 'portal', 'timed-runs.json'), JSON.stringify({ runs: runs.map((r) => ({ id: r.id, session: '604e4321', requests: ['w2369'], what: 'w2369 A/B', from: 'lothdesktop', machine: 'lothlaptop', state: r.state, createdAt: now, updatedAt: now, order: order(r.id, r.save !== false) })), pieces: {} }));
+  fs.writeFileSync(path.join(dir, 'portal', 'timed-runs.json'), JSON.stringify({ runs: runs.map((r) => ({ id: r.id, session: '604e4321', requests: ['w2369'], what: 'w2369 A/B', from: 'lothdesktop', machine: 'lothdesktop', state: r.state, createdAt: now, updatedAt: now, order: order(r.id, r.save !== false) })), pieces: {} }));
   let online = false;
   // The portal's grants, in memory like attachments.ts's: a restart empties them.
   const grants = new Set<string>();
@@ -94,7 +95,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, run
   const tr = new TimedRuns({
     dataDir: path.join(dir, 'portal'),
     store: { get: (id: string) => files[id], grant: (m: string, ids: string[]) => ids.forEach((id) => grants.add(`${m}/${id}`)), forget: () => {}, begin: () => ({ uploadId: 'u', chunkBytes: 1 }) } as unknown as AttachmentStore,
-    machines: () => [{ id: 'lothlaptop', platform: 'win32', playOnly: 'test' } as unknown as Machine],
+    machines: () => [{ id: 'lothdesktop', platform: 'win32', playOnly: 'test' } as unknown as Machine],
     isOnline: () => online,
     offers: () => true,
     post: (_id, msg) => (posted.push(msg as never), true),
@@ -108,30 +109,30 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, run
     agents.orchestrators.moveOff(store.work.get('w2369')!, from, 'moved: it moves to beast (test)');
     if (to) agents.orchestrators.linkWorker('w2369', worker(to), `started worker ${to} in beast/slot3: moved from worker ${from}`);
   };
-  const done = (id: string) => tr.onReport('lothlaptop', { type: 'timed_run_done', id, ok: true, summary: 'base 16.2 ms, fix 14.9 ms', legs: [{ ok: true } as never] });
+  const done = (id: string) => tr.onReport('lothdesktop', { type: 'timed_run_done', id, ok: true, summary: 'base 16.2 ms, fix 14.9 ms', legs: [{ ok: true } as never] });
   const settle = () => new Promise((r) => setTimeout(r, 20));
   const log = () => store.work.get('w2369')!.log.join('\n');
   return { store, agents, tr, sent, posted, logs, move, done, settle, log, worker, online: (v: boolean) => (online = v), grants };
 }
 
 
-/** lothlaptop's daemon fetches the run's pieces when its turn comes: what the portal answers (GET /machine/attachments/<id>). */
-const fetchable = (grants: Set<string>) => ['att_p1', 'att_p2', 'att_save'].every((id) => grants.has(`lothlaptop/${id}`));
+/** lothdesktop's daemon fetches the run's pieces when its turn comes: what the portal answers (GET /machine/attachments/<id>). */
+const fetchable = (grants: Set<string>) => ['att_p1', 'att_p2', 'att_save'].every((id) => grants.has(`lothdesktop/${id}`));
 
 test('w2414: a run queued on its daemon through a portal restart can still fetch its pieces', async (t) => {
   const x = await setup(t, [{ id: 'tr_e93675645e', state: 'queued' }]);
   x.online(true);
-  x.tr.onHello('lothlaptop', []);
+  x.tr.onHello('lothdesktop', []);
   assert.equal(x.tr.get('tr_e93675645e')?.state, 'sent');
-  x.tr.onReport('lothlaptop', { type: 'timed_run_status', id: 'tr_e93675645e', state: 'queued', line: 'queued behind tr_a8418b1a62' });
+  x.tr.onReport('lothdesktop', { type: 'timed_run_status', id: 'tr_e93675645e', state: 'queued', line: 'queued behind tr_a8418b1a62' });
   // 17:08Z: the portal restarts; its grants go. The daemon's hello names the run as its own (still queued there).
   x.grants.clear();
-  x.tr.onHello('lothlaptop', ['tr_a8418b1a62', 'tr_e93675645e']);
+  x.tr.onHello('lothdesktop', ['tr_a8418b1a62', 'tr_e93675645e']);
   assert.equal(x.posted.filter((p) => p.type === 'timed_run').length, 1, 'not sent twice');
   assert.ok(fetchable(x.grants), 'its pieces are granted again on the hello');
   // and a status of a run still going grants them again (a wait past the 6 h grant)
   x.grants.clear();
-  x.tr.onReport('lothlaptop', { type: 'timed_run_status', id: 'tr_e93675645e', state: 'fetching', line: 'fetching 25 of 50 pieces' });
+  x.tr.onReport('lothdesktop', { type: 'timed_run_status', id: 'tr_e93675645e', state: 'fetching', line: 'fetching 25 of 50 pieces' });
   assert.ok(fetchable(x.grants), 'its pieces are granted again on its status');
 });
 
@@ -140,24 +141,24 @@ test('w2414: a run refused its pieces is sent again once, and its result reaches
   x.online(true);
   x.move('604e4321', '9328fb8b');
   x.grants.clear();
-  x.tr.onReport('lothlaptop', { type: 'timed_run_done', id: 'tr_e93675645e', ok: false, error: REFUSED, summary: '', legs: [] });
+  x.tr.onReport('lothdesktop', { type: 'timed_run_done', id: 'tr_e93675645e', ok: false, error: REFUSED, summary: '', legs: [] });
   await x.settle();
   assert.equal(x.tr.get('tr_e93675645e')?.state, 'sent', 'sent again, not failed');
   assert.equal(x.posted.filter((p) => p.type === 'timed_run').length, 1);
   assert.ok(fetchable(x.grants));
   assert.equal(x.sent.length, 0, 'no failure goes to a worker');
-  assert.match(x.logs.join('\n'), /tr_e93675645e: lothlaptop could not fetch its pieces .* granted and sent again/);
+  assert.match(x.logs.join('\n'), /tr_e93675645e: lothdesktop could not fetch its pieces .* granted and sent again/);
   x.done('tr_e93675645e');
   await x.settle();
   assert.deepEqual(x.sent.map((s) => s.to), ['9328fb8b'], 'to the worker on w2369 now');
-  assert.match(x.sent[0].text, /\[timed run tr_e93675645e on lothlaptop\] done/);
+  assert.match(x.sent[0].text, /\[timed run tr_e93675645e on lothdesktop\] done/);
 });
 
 test('w2414: a second refusal fails the run with words that say to redo it, to the worker on its request now', async (t) => {
   const x = await setup(t, [{ id: 'tr_e93675645e', state: 'sent' }]);
   x.online(true);
   x.move('604e4321', '9328fb8b');
-  const refuse = () => x.tr.onReport('lothlaptop', { type: 'timed_run_done', id: 'tr_e93675645e', ok: false, error: REFUSED, summary: '', legs: [] });
+  const refuse = () => x.tr.onReport('lothdesktop', { type: 'timed_run_done', id: 'tr_e93675645e', ok: false, error: REFUSED, summary: '', legs: [] });
   refuse();
   refuse();
   await x.settle();
@@ -169,7 +170,7 @@ test('w2414: a second refusal fails the run with words that say to redo it, to t
 test('w2414: a refused run whose pieces are gone from the portal fails at once', async (t) => {
   const x = await setup(t, [{ id: 'tr_e93675645e', state: 'sent', save: false }]);
   x.online(true);
-  x.tr.onReport('lothlaptop', { type: 'timed_run_done', id: 'tr_e93675645e', ok: false, error: REFUSED, summary: '', legs: [] });
+  x.tr.onReport('lothdesktop', { type: 'timed_run_done', id: 'tr_e93675645e', ok: false, error: REFUSED, summary: '', legs: [] });
   await x.settle();
   assert.equal(x.tr.get('tr_e93675645e')?.state, 'failed');
   assert.equal(x.posted.filter((p) => p.type === 'timed_run').length, 0, 'not sent again');
@@ -177,6 +178,6 @@ test('w2414: a refused run whose pieces are gone from the portal fails at once',
 
 test('w2414: a moved message names its attachments for fetch_attachment', () => {
   assert.equal(movedText({ text: 'hi' }), 'hi');
-  const t = movedText({ text: '[timed run tr_e93675645e on lothlaptop] done', attachments: [{ id: 'att_0123456789abcdef', name: 'timed-tr_e93675645e.tar.gz', size: 9, sha256: SHA('a'), kind: 'file', mediaType: 'application/gzip', path: '/x/Inbox/a' }] });
+  const t = movedText({ text: '[timed run tr_e93675645e on lothdesktop] done', attachments: [{ id: 'att_0123456789abcdef', name: 'timed-tr_e93675645e.tar.gz', size: 9, sha256: SHA('a'), kind: 'file', mediaType: 'application/gzip', path: '/x/Inbox/a' }] });
   assert.match(t, /fetch_attachment gets each here by id: att_0123456789abcdef \(timed-tr_e93675645e\.tar\.gz\)\]$/);
 });

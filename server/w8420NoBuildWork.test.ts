@@ -80,7 +80,8 @@ test('w8420: FFU work never goes to LothLaptop, even with an ffu slot free and a
   const withM5 = [...fleet(), box('m5', 4, 'darwin', { ffuSlotFree: true, agentSeats: 2 })];
   const p = pickComputer(withM5, undefined, { ffu: true }, 'agent')!;
   assert.equal(p.pick.id, 'm5');
-  assert.match(p.why, /never lothlaptop \(it takes no build or test work/);
+  assert.match(p.why, /1 computer\(s\) that take no build or test work left out \(w8420\)/);
+  assert.doesNotMatch(p.why, /lothlaptop/i);
   assert.equal(fitOf(laptop()).ffuSlotFree, undefined, 'the room fit never says LothLaptop has an ffu slot to take');
 });
 
@@ -169,7 +170,8 @@ test('w8420: placement never picks LothLaptop for agent work either (a move or a
   const open = [box('beast', 6, 'win32', { agentSeats: 2 }), laptop()];
   const p = pickComputer(open, 'lothlaptop', { prefer: ['lothlaptop'] }, 'agent')!;
   assert.equal(p.pick.id, 'beast', 'even preferred or last used');
-  assert.match(p.why, /never lothlaptop \(it takes no build or test work/);
+  assert.match(p.why, /1 computer\(s\) that take no build or test work left out \(w8420\)/);
+  assert.doesNotMatch(p.why, /lothlaptop/i);
   assert.equal(pickComputer(fleet(), undefined, {}, 'agent'), undefined, 'nothing else has room: it waits');
 });
 
@@ -183,4 +185,37 @@ test('w8420: a resume or away move never goes to LothLaptop, agent or game work;
       assert.ok('move' in c && c.move.to === 'otherlaptop', `control ${kind}, away ${away}: ${JSON.stringify(c)}`);
     }
   }
+});
+
+test('w8420 fifth review: a timed run queued for LothLaptop before the rule fails when its daemon says hello, rather than being sent; one for another computer is sent (control)', async (t) => {
+  const { TimedRuns } = await import('./timedRuns.ts');
+  const { writeJsonDurable } = await import('./durable.ts');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8420-timed-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const at = '2026-12-05T10:00:00.000Z';
+  const run = (id: string, machine: string) => ({ id, session: 's1', requests: ['w1'], what: 'A/B', from: 'beast', machine, state: 'queued', createdAt: at, updatedAt: at });
+  writeJsonDurable(path.join(dir, 'timed-runs.json'), { runs: [run('t1', 'lothlaptop'), run('t2', 'beast')], pieces: {} });
+  const posted: string[] = [];
+  const notes: string[] = [];
+  const tr = new TimedRuns({
+    dataDir: dir,
+    store: { get: () => undefined } as never,
+    machines: () => [{ id: 'lothlaptop', platform: 'win32' }, { id: 'beast', platform: 'win32' }] as never,
+    isOnline: () => true,
+    offers: () => true,
+    post: (id) => (posted.push(id), true),
+    deliver: async () => ({}) as never,
+    note: (_r, line) => void notes.push(line),
+  });
+  tr.onHello('lothlaptop', []);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tr.get('t1')?.state, 'failed');
+  assert.match(tr.get('t1')?.error ?? '', /^lothlaptop takes no build or test work \(lothsahn.*w8420\), so it never runs there/);
+  assert.ok(!posted.includes('lothlaptop'), 'nothing is sent to it');
+  assert.match(notes.join('\n'), /timed run t1 for lothlaptop FAILED before it started/);
+  tr.onHello('beast', []);
+  assert.notEqual(tr.get('t2')?.state, 'failed', 'a run for another computer is not failed by the rule');
 });

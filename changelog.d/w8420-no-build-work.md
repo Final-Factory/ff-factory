@@ -8,3 +8,4 @@
   ffu_runner_adopt refuses it. A worker there starts no Unity editor or Live view, an extra agent with no request is
   refused there, a queue whose needs name only it is refused for build work, and the exclusion audit keeps it out. Docs: machines.md ("A computer that
   takes no build or test work"). Tests: `server/w8420NoBuildWork.test.ts`, `server/w8420NoBuildWorkTools.test.ts`.
+  A game worker already there is neither resumed nor placed again there: `PlaceAgain.answer` gives its message a wait for room ("no sandbox on lothlaptop for game work"), so the room move takes it to another computer. A timed run queued for it before the rule fails at dispatch with a note, and is never sent.

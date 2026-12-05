@@ -265,7 +265,8 @@ export function noBuildWorkOf(m: Pick<Machine, 'id'> | string | undefined): stri
 /**
  * Why placement sends no timed work to a machine (w1861, w4621): its own no-timed-runs reason, else its no-players one, since
  * a timed leg runs built players (an A/B of two builds) and timed_place cannot tell an editor-only one apart. Placement only:
- * the machine's own bench queue still follows noTimedRunsOf alone, so a worker already there may time its editor.
+ * the machine's own bench queue follows noTimedRunsOf, and MachineManager.noTimedRuns adds the no-build-work rule (w8420), so
+ * a computer that takes no build or test work gets no_timed_runs there too.
  */
 export function timedPlacementRefusalOf(m: Pick<Machine, 'id' | 'noTimedRuns' | 'noPlayers'>): string | undefined {
   const no = noTimedRunsOf(m);
