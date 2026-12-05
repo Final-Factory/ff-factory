@@ -266,6 +266,29 @@ export interface SlotCachesDeps {
    * throw counts as true. Missing: only the list decides (tests).
    */
   stillThere?: (id: string) => boolean;
+  /**
+   * w8448: the processes running from a folder (their executable or working folder inside it), as lines that name them, or
+   * undefined when the process list cannot be read. A refresh leaves a clone with one alone, and a rename that the OS
+   * refuses names them. Missing: none known (tests).
+   */
+  holders?: (dir: string) => Promise<string[] | undefined>;
+  /** w8448: the rename of a clone (fs.renameSync; tests stand in a refusal). */
+  rename?: (from: string, to: string) => void;
+}
+
+/** w8448: the errors a rename gets while a process holds a file in the folder open (Windows: EPERM, EBUSY, EACCES). */
+export const BUSY_CODES: ReadonlySet<string> = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+/**
+ * w8448: the processes of a process list whose executable or working folder lies in `dir`, as "pid <n> <exe>" lines.
+ */
+export function placesIn(
+  dir: string,
+  places: readonly { pid: number; exe?: string; cwd?: string }[],
+): string[] {
+  return places
+    .filter((p) => [p.exe, p.cwd].some((x) => !!x && inFolder(dir, x)))
+    .map((p) => `pid ${p.pid} ${p.exe ?? p.cwd}`);
 }
 
 export const REFRESH_MS = 24 * 3600_000;
@@ -572,6 +595,16 @@ export class SlotCaches {
 
   private now() {
     return (this.d.now ?? Date.now)();
+  }
+
+  /** w8448: who runs from `dir`; undefined when unknown (no holders dep, or it failed). */
+  private async holdersOf(dir: string): Promise<string[] | undefined> {
+    if (!this.d.holders) return undefined;
+    try {
+      return await this.d.holders(dir);
+    } catch {
+      return undefined;
+    }
   }
 
   /** The tools whose seed folder is there to clone (a tool nobody used yet has none: its slot folder starts empty). */
@@ -1108,9 +1141,24 @@ export class SlotCaches {
     /** Caches whose copy was dropped, the folder there kept (review w6394). */
     const left: string[] = [];
     const failed: string[] = [];
+    /**
+     * w8448: caches a refresh left as they were because a process holds a file in them (BEAST, 2026-12-05: agent11's cargo
+     * rename failed with EPERM). Kept, not failed: the daily refresh tries them again, never the hourly retry.
+     */
+    const busy: string[] = [];
+    const rename = this.d.rename ?? fs.renameSync;
     for (const t of this.seeds()) {
       const own = path.join(dir, t.dir);
       const seed = path.join(seedRoot, t.dir);
+      if (refresh && fs.existsSync(own)) {
+        this.step = `${sandbox}: looking for processes running from its ${t.dir} clone`;
+        const held = await this.holdersOf(own);
+        if (held?.length) {
+          busy.push(`${t.dir} (in use by ${held.join(", ")})`);
+          tools.push(t.dir);
+          continue;
+        }
+      }
       if (refresh && t.merge && fs.existsSync(own)) {
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
         this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
@@ -1161,8 +1209,23 @@ export class SlotCaches {
           tools.push(t.dir);
           continue;
         }
-        if (fs.existsSync(own)) fs.renameSync(own, gone);
-        fs.renameSync(fresh, own);
+        if (fs.existsSync(own)) {
+          try {
+            rename(own, gone);
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code ?? "";
+            if (!BUSY_CODES.has(code)) throw e;
+            this.step = `${sandbox}: dropping its fresh ${t.dir} copy (its clone is in use)`;
+            await this.d.removeTree(fresh);
+            const held = await this.holdersOf(own);
+            busy.push(
+              `${t.dir} (${code} renaming it; ${held === undefined ? "the process list could not be read" : held.length ? `in use by ${held.join(", ")}` : "no process runs from it: another program holds a file in it open, such as antivirus, an indexer or a tool started elsewhere"})`,
+            );
+            tools.push(t.dir);
+            continue;
+          }
+        }
+        rename(fresh, own);
         this.step = `${sandbox}: removing its old ${t.dir} clone`;
         if (fs.existsSync(gone)) await this.d.removeTree(gone);
         tools.push(t.dir);
@@ -1195,7 +1258,7 @@ export class SlotCaches {
     const what = completing
       ? `completed from the shared seed in ${secs} s: made ${madeNow.join(", ") || "none"}${kept.length ? `; already there: ${kept.join(", ")}` : ""} (${tools.length} of ${this.seeds().length} caches now, w6284)`
       : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${tools.join(", ")})`;
-    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
+    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
     this.d.log(line);
     return line;
   }

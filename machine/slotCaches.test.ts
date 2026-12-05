@@ -31,6 +31,7 @@ import {
   sharedEventHandler,
   DAEMON_GRACE_MS,
   STALE_MS,
+  placesIn,
   type SharedLockSetting,
 } from "./slotCaches.ts";
 import { UvCachePruner } from "./sharedCaches.ts";
@@ -237,6 +238,8 @@ function pool(
     setting?: SharedLockSetting;
     sandboxes?: () => Promise<{ id: string; idle: boolean }[]>;
     sandboxesMs?: number;
+    holders?: (dir: string) => Promise<string[] | undefined>;
+    rename?: (from: string, to: string) => void;
   } = {},
 ) {
   const root = tmp(t);
@@ -255,6 +258,8 @@ function pool(
     log: (l) => log.push(l),
     now: () => clock.t,
     refreshMs: o.refreshMs,
+    holders: o.holders,
+    rename: o.rename,
   });
   return { root, log, clock, caches, sandboxes };
 }
@@ -388,6 +393,66 @@ test("tick: a clone younger than refreshMs is left, an older idle one is made ag
   assert.match(
     (await p.caches.tick())!,
     /slot1: made again from the shared seed/,
+  );
+});
+
+test("w8448: a refresh leaves a clone a process runs from as it was, names the process, and does not retry it hourly", async (t) => {
+  let held = true;
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    holders: async (dir) => (held && path.basename(dir) === "uv" ? ["pid 42 /x/uv/bin/cargo"] : []),
+  });
+  await p.caches.tick();
+  const mine = path.join(slotCacheDir(p.root, "slot1"), "uv", "mine");
+  put(mine, "in use");
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /made again/);
+  assert.match(line, /kept as it was, in use: uv \(in use by pid 42 \/x\/uv\/bin\/cargo\); tried again at the next daily refresh \(w8448\)/);
+  assert.doesNotMatch(line, /failed|60 min/);
+  assert.equal(fs.readFileSync(mine, "utf8"), "in use", "the clone in use is not replaced");
+  assert.ok(readMarker(slotCacheDir(p.root, "slot1"))!.tools.includes("uv"));
+  p.clock.t += RETRY_MS + 1_000;
+  assert.equal(await p.caches.tick(), undefined, "not tried again an hour later");
+  held = false;
+  p.clock.t += REFRESH_MS;
+  assert.doesNotMatch((await p.caches.tick())!, /in use/);
+  assert.equal(fs.existsSync(mine), false, "replaced once nothing runs from it");
+});
+
+test("w8448: a rename the OS refuses (EPERM) keeps the clone, says what held it, and is no failure", async (t) => {
+  const refuse = (code: string) => (from: string, to: string) => {
+    if (path.basename(to).startsWith(".ff-old-uv")) throw Object.assign(new Error(`${code}: operation not permitted, rename`), { code });
+    fs.renameSync(from, to);
+  };
+  const p = pool(t, [{ id: "slot1", idle: true }], { rename: refuse("EPERM"), holders: async () => [] });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  put(path.join(dir, "uv", "mine"), "in use");
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /kept as it was, in use: uv \(EPERM renaming it; no process runs from it: another program holds a file in it open/);
+  assert.doesNotMatch(line, /failed/);
+  assert.equal(fs.readFileSync(path.join(dir, "uv", "mine"), "utf8"), "in use");
+  assert.equal(fs.existsSync(path.join(dir, ".ff-new-uv")), false, "the fresh copy is dropped");
+  p.clock.t += RETRY_MS + 1_000;
+  assert.equal(await p.caches.tick(), undefined);
+  // any other rename error is still a failure, as before
+  const q = pool(t, [{ id: "slot1", idle: true }], { rename: refuse("ENOSPC") });
+  await q.caches.tick();
+  q.clock.t += REFRESH_MS + 1_000;
+  assert.match((await q.caches.tick())!, /failed: uv \(ENOSPC/);
+});
+
+test("w8448: placesIn names the processes whose executable or working folder is in the folder, and no look-alike", () => {
+  const d = path.resolve("/r/slots/a1/cargo");
+  assert.deepEqual(
+    placesIn(d, [
+      { pid: 1, exe: path.join(d, "bin", "cargo") },
+      { pid: 2, exe: "/usr/bin/x", cwd: path.join(d, "registry") },
+      { pid: 3, exe: `${d}-other/bin/cargo` },
+      { pid: 4, exe: "/usr/bin/y", cwd: "/r" },
+    ]),
+    [`pid 1 ${path.join(d, "bin", "cargo")}`, "pid 2 /usr/bin/x"],
   );
 });
 
