@@ -926,7 +926,8 @@ reachable. Workers off that LAN build as they did before.
   The mode changes the C/C++ object key (`cl -E` against `-EP`, gcc and clang without `-P` against with it), so ffu's CI turns
   it off as well, in the env of ci.yml and repeat.yml (w8432): with the runners on it and the slots off, a slot hit 0 of ffu's 74
   C/C++ objects (meshopt, ring, zstd-sys; w8324 on BEAST), and with both off, 74 of 74 from another checkout, cargo home and
-  target (measured on LothDesktop). Change the two together. Rust keys do not read the variable). A slot
+  target (measured on LothDesktop, with a test crate; a slot against a real CI job's entries is still to be measured).
+  The slots stay off because of w8218; change the two together. Rust keys do not read the variable). A slot
   writes the disk level and never the LAN server's (its conf file's WebDAV level is READ_ONLY; the server then says
   `ReadWrite`, measured). Before w8290 the slot was READ_ONLY with a cap of 1000000G, so that it never tried to evict in a
   folder it could not write; now it evicts to the machine's cap as the runners do. `ALLOW_INCREMENTAL`:

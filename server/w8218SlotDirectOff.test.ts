@@ -8,7 +8,7 @@ import { tmpDir } from './testTmp.ts';
  * for it even when READ_ONLY; on BEAST the Low-fenced worker may not create a folder in the Medium-labelled machine cache, so
  * every C/C++ compile of an ffu build (meshopt's cc-rs step) failed with a cache error (73 of them, measured by w8090).
  * SCCACHE_DIRECT=false gave 0 errors there. It holds for every slot server, on every OS, with and without the remote level. The
- * mode changes the C/C++ object key, so ffu's CI runs with it off too (w8432) and the slots hit the runners' C/C++ objects.
+ * mode changes the C/C++ object key, so ffu's CI runs with it off too (w8432), for the slots to share the runners' C/C++ keys.
  */
 
 const ENV = { sccache: '/w/tools/sccache-0.20.1/sccache', dir: '/w/cache/sccache', gb: 10, ports: { '3': 4703 } };
