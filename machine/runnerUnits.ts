@@ -26,7 +26,7 @@
 // The units' names, labels and count are untouched: only the drop-ins are written, and only systemctl --user is run.
 import fs from 'node:fs';
 import path from 'node:path';
-import { ownFolderUnder, writeFresh } from '../server/fsLink.ts';
+import { daemonStateFile, readDaemonState, writeDaemonState } from './daemonState.ts';
 import type { RunnerCensus } from './benchRunners.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
 import { type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
@@ -205,7 +205,7 @@ export interface RunnerUnitsDeps {
    * w7046: the restarts for each unit's environment, kept across daemon restarts (runnerUnitsStateFile), so the never-twice
    * memory and HEALS_PER_DAY hold over them as on macOS and Windows. Unset: in memory only.
    */
-  readHeals?(): Record<string, HealMark[]> | undefined;
+  readHeals?(owned: (unit: string) => boolean): Record<string, HealMark[]> | undefined;
   writeHeals?(h: Record<string, HealMark[]>): void;
   /** Runs `systemctl --user <args>`; answers its stdout, or throws. */
   systemctl(args: string[]): Promise<string>;
@@ -258,7 +258,7 @@ export class RunnerUnits {
     if (this.healsLoaded) return;
     this.healsLoaded = true;
     try {
-      for (const [k, v] of Object.entries(this.d.readHeals?.() ?? {})) if (Array.isArray(v)) this.tmpRestarted.set(k, v);
+      for (const [k, v] of Object.entries(this.d.readHeals?.((u) => this.d.units().some((x) => x.unit === u)) ?? {})) if (Array.isArray(v)) this.tmpRestarted.set(k, v);
     } catch (e) {
       this.d.log(`runner units: could not read the kept restarts for runner environments (${(e as Error).message}): starting with none (w7013)`);
     }
@@ -533,25 +533,43 @@ export class RunnerUnits {
   }
 }
 
-/** w7046: where a daemon keeps the restarts for its Linux runners' environments (RunnerUnitsDeps.readHeals). */
-export const runnerUnitsStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-units.json');
+/** w8348: the state file's name, in the daemon's own temp folder (machine/daemonState.ts). */
+export const RUNNER_UNITS_STATE = 'runner-units.json';
 
-export function readUnitHeals(workerRoot: string): Record<string, HealMark[]> | undefined {
-  let text: string;
-  try {
-    text = fs.readFileSync(runnerUnitsStateFile(workerRoot), 'utf8');
-  } catch {
-    return undefined; // none kept yet
-  }
+/**
+ * w7046: where a daemon keeps the restarts for its Linux runners' environments (RunnerUnitsDeps.readHeals). w8348: in
+ * <worker root>/tmp-daemon, which no worker writes; it was <worker root>/tmp, which a worker can write (a forged mark there
+ * kept a unit from its heal).
+ */
+export const runnerUnitsStateFile = (workerRoot: string) => daemonStateFile(workerRoot, RUNNER_UNITS_STATE);
+
+const marksOf = (v: unknown, now: number): HealMark[] =>
+  (Array.isArray(v) ? v : []).filter((m): m is HealMark => typeof m?.key === 'string' && typeof m?.at === 'number' && Number.isFinite(m.at) && m.at <= now);
+
+/**
+ * The kept restarts, by unit. w8348: read once from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts):
+ * from there only the marks of a unit `owned` says this daemon runs, each a { key, at } with `at` not in the future, are
+ * kept (a worker may have written that file); without `owned` none. Throws on a file that does not parse (loadHeals says so).
+ */
+export function readUnitHeals(workerRoot: string, owned?: (unit: string) => boolean, now: number = Date.now(), log?: (line: string) => void): Record<string, HealMark[]> | undefined {
+  const { text, old } = readDaemonState(workerRoot, RUNNER_UNITS_STATE, log);
+  if (text === undefined) return undefined; // none kept yet
   const v = JSON.parse(text) as unknown;
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, HealMark[]>) : undefined;
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  if (!old) return v as Record<string, HealMark[]>;
+  const out: Record<string, HealMark[]> = {};
+  for (const [unit, marks] of Object.entries(v as Record<string, unknown>)) {
+    const m = owned?.(unit) ? marksOf(marks, now) : [];
+    if (m.length) out[unit] = m;
+  }
+  const dropped = Object.keys(v as object).filter((u) => !out[u]);
+  if (dropped.length) log?.(`runner units: kept restarts in the old <root>/tmp/${RUNNER_UNITS_STATE} for ${dropped.length} unit(s) this daemon does not run were not taken (w8348)`);
+  // what is kept is written to the new place now, so it is never read as old again
+  writeUnitHeals(workerRoot, out);
+  return out;
 }
 
 export function writeUnitHeals(workerRoot: string, h: Record<string, HealMark[]>): void {
-  const file = runnerUnitsStateFile(workerRoot);
-  // w8340: <worker root>/tmp is a folder a worker can write; a plain 'w' at the fixed `${file}.<pid>.tmp` followed a link
-  // planted there. The folder is checked as a real folder of its own under the root, and the file made under a random
-  // name ('wx') and renamed in.
-  ownFolderUnder(workerRoot, path.dirname(file), { make: true });
-  writeFresh(file, JSON.stringify(h), true);
+  // w8340: never through a link planted in the folder; w8348: in tmp-daemon (machine/daemonState.ts writeDaemonState)
+  writeDaemonState(workerRoot, RUNNER_UNITS_STATE, JSON.stringify(h));
 }

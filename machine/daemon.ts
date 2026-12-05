@@ -393,7 +393,7 @@ export interface DaemonConfig {
   /**
    * w6110: CI jobs go first on a Windows CI-first machine (machine/ciFirstWin.ts, WIN_CI_FIRST: lothdesktop): "warn" (the default
    * when unset) only logs what the agents' processes take beside a CI job; "enforce" lowers the processes agents' tools start to
-   * Idle while a job runs, recorded in <root>/tmp/ci-first-lowered.json and raised back when it is off or warn again; "off"
+   * Idle while a job runs, recorded in <root>/tmp-daemon/ci-first-lowered.json (w8348) and raised back when it is off or warn again; "off"
    * stops it. Set remotely by `ops_worker machine_update win_ci_first`, read at the daemon's start; "warn" is the recovery.
    */
   winCiFirst?: 'off' | 'warn' | 'enforce';
@@ -1639,7 +1639,7 @@ export class Daemon {
             },
           }
         : {}),
-      read: () => (cfg.root ? readLoadGateFile(cfg.root) : undefined),
+      read: () => (cfg.root ? readLoadGateFile(cfg.root, log) : undefined),
       write: (st) => cfg.root && writeLoadGateFile(cfg.root, st, log),
       log: (line) => log(line),
       now: () => Date.now(),
@@ -1749,7 +1749,7 @@ export class Daemon {
       hookRestartMode: () => ciHookRestartMode(cfg, real),
       hookEnv: (root) => readHookEnv(root),
       startedAt: (pid) => linuxStartedAt(pid),
-      ...(real && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
+      ...(real && cfg.root ? { readHeals: (owned: (unit: string) => boolean) => readUnitHeals(cfg.root!, owned, Date.now(), log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
           execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
@@ -2079,7 +2079,7 @@ export class Daemon {
       held: () => !!(this.timedHolderHere() ?? this.personHolder()),
       setPriority: (pid, priority) => setPriorityOf(pid, priority),
       // no worker root, no record: enforce then lowers nothing (nothing a restart could undo)
-      record: cfg.root ? { read: () => readLowered(cfg.root!), write: (l) => writeLowered(cfg.root!, l) } : undefined,
+      record: cfg.root ? { read: () => readLowered(cfg.root!, log), write: (l) => writeLowered(cfg.root!, l) } : undefined,
       now: () => Date.now(),
       log: (line) => log(line),
     });

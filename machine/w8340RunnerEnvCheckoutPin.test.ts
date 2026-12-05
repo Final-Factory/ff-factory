@@ -212,13 +212,13 @@ const stateWriters: [string, (root: string) => string, (root: string) => void][]
 ];
 
 for (const [kind, gate] of kinds) {
-  test(`state writers in <root>/tmp: a ${kind} to a missing X at the old pid temp name and after every remove makes no X`, gate, (t: TestContext) => {
+  test(`state writers (in <root>/tmp-daemon since w8348): a ${kind} to a missing X at the old pid temp name and after every remove makes no X`, gate, (t: TestContext) => {
     for (const [what, fileOf, write] of stateWriters) {
       const s = scratch();
       try {
         const root = path.join(s.dir, 'root');
-        fs.mkdirSync(path.join(root, 'tmp'), { recursive: true });
         const file = fileOf(root);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
         const r = raced(kind, s.x, (plant) => {
           plant(`${file}.${process.pid}.tmp`); // the name before w8340
           write(root);

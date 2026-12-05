@@ -313,11 +313,16 @@ The state file and the kept originals were in `<root>/tmp` until w8340, a folder
 entry there was started by recovery (on macOS a `launchctl bootstrap` of the plist it named). They are in `tmp-daemon` now,
 which no worker writes. The old `<root>/tmp/runner-env.json` is read once when the new file is missing, moved and
 removed; its restart entries are started only for a runner `runners()` reports with the same name, folder and plist.
-The state files still in `<root>/tmp` (`runner-units.json`, `ci-load-gate.json`, `ci-first-lowered.json`) are written
-under a random name and renamed in, after a check that `tmp` is a real folder of the root (`ownFolderUnder`, then
-`writeFresh`), so no link planted there is written through. Left open: a worker can still swap `tmp` for a link in the
-moment between that check and the write, and those three files can still be edited by a worker (they are read back as
-the daemon's own state); moving them to `tmp-daemon` is a follow-up. Tests: `machine/w8340RunnerEnvCheckoutPin.test.ts`.
+The daemon's other state files there (`runner-units.json`, `ci-load-gate.json`, `ci-first-lowered.json`) moved to
+`tmp-daemon` too (w8348, `machine/daemonState.ts`): the old file in `<root>/tmp` is read once when the new one is missing
+(a regular file only), removed, and a `<name>.migrated` marker closes the old place for good. What came from there is
+taken as a worker may have written it: runner-units' heal marks only for units this daemon runs; of the load gate's,
+only `closed` and the suspended listeners (resumed only while the pid is still that runner's listener and no timed run
+paused it), never its hold (the portal repeats it) or its runners to start on the lift (start runs a folder's run.cmd;
+they are named in the log instead); ci-first's entries are raised back only while the process runs with the recorded
+start time and shows an agent's tool of this root, and never above Normal. The clean-up's temp-old rule never ages
+these files, runnerEnv's or the markers out of `tmp-daemon`. Tests: `machine/w8348DaemonStateMove.test.ts`,
+Tests: `machine/w8340RunnerEnvCheckoutPin.test.ts`.
 
 ### A runner whose live environment drifted is healed (w7013)
 
@@ -331,7 +336,7 @@ while the listener is idle, restarts it once for that value. A value it was alre
 running; a different one earns one more restart; at most 3 restarts for its environment per runner in 24 hours, the
 first one included, on every OS. On Linux the first restart is still for `TMPDIR` alone (w5834): a listener with the right
 `TMPDIR` but `DOTNET_EnableDiagnostics` on is a heal, so it obeys the setting below. The restarts are kept in
-`<root>/tmp-daemon/runner-env.json` (macOS, Windows) or `<root>/tmp/runner-units.json` (Linux, w7046), so a daemon restart never
+`<root>/tmp-daemon/runner-env.json` (macOS, Windows) or `<root>/tmp-daemon/runner-units.json` (Linux, w7046; w8348), so a daemon restart never
 repeats one and the 3 a day hold across it; Linux's w5834 first restart may come once per daemon run, but never for a value
 a kept restart was already for. Only the owning install heals (w6853), never under a load-gate hold (a just-started or
 reconnecting listener is neither paused nor busy, w7046), and never a busy, paused or operations runner (`ff-ops-runner`,
@@ -705,13 +710,13 @@ jobs means Idle:
   until the job ends.
 - **The hang watch** (w3673) reads exactly those tools' CPU; a silent agent with a tool at Idle beside a job at the
   last tick is kept and looked at again (`toolsLowered`), since starved tools say little about a hang.
-- **Only with a record**: what a tick is about to lower is written to `<root>/tmp/ci-first-lowered.json` first; if that
+- **Only with a record**: what a tick is about to lower is written to `<root>/tmp-daemon/ci-first-lowered.json` (w8348) first; if that
   write fails nothing is lowered (said once per streak), so nothing is ever lowered that a restart could not undo. No
   worker root, no record: enforce lowers nothing.
 - **Turns are acted on within 5 s**: a bench or a person's turn that begins or ends ticks at once (a 5 s check), not at
   the next minute's tick; a tick asked for while one runs runs once more after it.
 - **The record**: each lowered process, by pid and start time, with the priority it had, in
-  `<root>/tmp/ci-first-lowered.json`; each lowering is a `ci first: lowered N ...` line naming the pids and images.
+  `<root>/tmp-daemon/ci-first-lowered.json` (w8348); each lowering is a `ci first: lowered N ...` line naming the pids and images.
 - **Raised back**: once no CI job runs; while a bench or a person's play turn holds the machine (nothing is lowered then,
   so a timed run measures what it always did); and by a daemon started with `warn` or `off` while the record holds
   anything. Each recorded process still running with the same start time goes back to the priority it had, and so does

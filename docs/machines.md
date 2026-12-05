@@ -2725,7 +2725,7 @@ LothDesktop and Beast, not just when BEAST is full").
     - **Shown beside the hold.** `list_machines` has a `CI runners (w5916): ...` line, `list_sandboxes` adds `; CI ...` to the
       machine's header, and the machine page has a CI chip: "runners draining (1 busy: ffu-lothdesktop-2; 2 stopped)", then
       "runners stopped by hold (actions-runner, ffu-lothdesktop-1, ffu-lothdesktop-2)". From the daemon's `runner_hold` report.
-    - **A restart keeps them stopped.** The hold and the suspended pids are kept in `<root>/tmp/ci-load-gate.json`, each pid
+    - **A restart keeps them stopped.** The hold and the suspended pids are kept in `<root>/tmp-daemon/ci-load-gate.json` (w8348), each pid
       written before its suspend, so a daemon that dies between the two still resumes it. A restarted daemon keeps them
       suspended until the portal speaks; a restarted portal sends the hold again at the connect.
     - **The lift always brings them back, with nobody at the machine.** The portal sends `why: null` at once (a config change,
