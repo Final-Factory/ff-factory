@@ -78,7 +78,7 @@ export function helperPrograms(root: string, pairs: number, unity: string[]): He
  */
 export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
-  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity]);
+  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity);
 }
 
 /** What helperBaselineScript read, or undefined when its output could not be read. */

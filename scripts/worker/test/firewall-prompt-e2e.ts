@@ -104,7 +104,7 @@ for (const e of [...slots, editor]) {
   if (e === editor) check(outbound.length === 2 && outbound.every((r) => r.split('|')[2] === 'Any'), '1. the editor\'s outbound from any address', outbound.join(' ; '));
 }
 check(!before.get(slots[1])!.some((r) => r.split('|')[4] === 'finalfactory'), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
-const seen = parseFirewallCheck(ps(firewallCheckScript([...slots, editor], scratch, [], [...slots, editor])));
+const seen = parseFirewallCheck(ps(firewallCheckScript([...slots, editor], scratch, [], [...slots, editor], [editor])));
 check(!!seen && !seen.missing.length && !seen.wide.length && !seen.public.length && !seen.half.length, "3. the install's check finds none missing, wide, on a Public network or half a pair", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, public: seen.public, half: seen.half, from: seen.from }));
 
 const out = ps(`

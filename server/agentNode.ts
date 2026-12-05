@@ -852,14 +852,15 @@ export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
  * w8248 keeps the home network to Private and Domain networks, since on a Public one (airport wifi) LocalSubnet is
  * everyone on it. w8276: "half <path>" when its allow rules lack either half of the pair firewall.ps1 makes: one from the
  * tailnet only on every profile, and one taking LocalSubnet on the Private and Domain profiles (an install that failed
- * between the two, or a pre-w8248 combined rule, which is on Public too). An editor has a pair per protocol (TCP and UDP),
- * so the read counts them: as many tailnet rules as home ones, and at least one (review of #1989).
+ * between the two, or a pre-w8248 combined rule, which is on Public too). An editor (`twoPairs`) has a pair per protocol,
+ * TCP and UDP, so it needs two of each; a slot one (reviews of #1989: an install that stopped after the editor's TCP pair).
  */
-export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = []): string {
+export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = [], twoPairs: string[] = []): string {
   const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
   const under = `${path.win32.resolve(tmp).replace(/\\+$/, '')}\\`.toLowerCase();
   const narrow = tailnetOnly.length ? `@(${tailnetOnly.map(q).join(', ')})` : '@()';
   const home = homeOk.length ? `@(${homeOk.map(q).join(', ')})` : '@()';
+  const two = twoPairs.length ? `@(${twoPairs.map(q).join(', ')})` : '@()';
   return `$ErrorActionPreference = 'Stop'
 $progs = @{}
 $apps = @(Get-NetFirewallApplicationFilter)
@@ -917,6 +918,7 @@ foreach ($e in ${narrow}) {
   } catch { "peers unread $e" }
   } catch { if (-not $wideSaid) { "wide $e" }; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
 }
+$twoPairs = ${two}
 $homeNet = @(${HOME_FORMS.map(q).join(', ')})
 foreach ($e in ${home}) {
   $k = $e.ToLowerInvariant()
@@ -939,7 +941,8 @@ foreach ($e in ${home}) {
     }
     if ($isWide) { "wide $e" }
     if ($isPublic) { "public $e" }
-    if ($mine.Count -and -not ($nTail -and $nTail -eq $nHome)) { "half $e" }
+    $want = if ($twoPairs -contains $e) { 2 } else { 1 }
+    if ($mine.Count -and -not ($nTail -ge $want -and $nHome -ge $want)) { "half $e" }
   } catch { "wide $e"; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
 }
 "stale=$stale"

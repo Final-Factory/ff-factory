@@ -110,6 +110,11 @@ test('w8276: a slot or editor with only half of its pair is drift, which no hold
   assert.deepEqual(helperDrift(flags), ['slotRules half a pair 1 of 4', 'unityRules half a pair 1 of 1']);
   const { warnHoldsFirewall } = await import('../scripts/worker/helperAsks.ts');
   assert.equal(warnHoldsFirewall(true, 'warn', helperDrift(flags)), undefined, 'the rebuild only adds the missing half');
+  // Declined for one half a pair: the same, or fewer, after a sandbox is removed is not new; more is (review of #1989).
+  const { isNewlyMissing } = await import('../scripts/worker/helperAsks.ts');
+  assert.equal(isNewlyMissing('slotRules half a pair 1 of 6', ['slotRules half a pair 1 of 8']), false);
+  assert.equal(isNewlyMissing('slotRules half a pair 2 of 8', ['slotRules half a pair 1 of 8']), true);
+  assert.equal(isNewlyMissing('slotRules half a pair 1 of 8', ['slotRules missing 1 of 8']), true, 'another kind is new');
   // A read from a daemon before w8276 has no half lines: as before.
   assert.equal(helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running' })), true, 'ok')['install.slotRules'], 'ok');
 });

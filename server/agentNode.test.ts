@@ -802,7 +802,7 @@ test('w5581: the firewall read lists the tailnet-only paths an allow rule does n
  * values BEAST's real ones gave (the ops worker's elevated read, 2026-11-25: RemoteAddress the string 'Any'). The earlier
  * tests only matched the script's text, and the check it held said "tailnet only" for BEAST's wide rule on every run.
  */
-function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean; profile?: string; pair?: { remote: string[]; profile: string }; more?: { remote: string[]; profile: string }[] } = {}): string {
+function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean; profile?: string; pair?: { remote: string[]; profile: string }; more?: { remote: string[]; profile: string }[]; editor?: boolean } = {}): string {
   const rule = '{a7aa1dbe-357d-42e0-9480-e0ae525264e7}';
   // w8276: a second rule for the same program (firewall.ps1's pair), in every bulk read.
   const two = '{b8bb2ecf-468e-53f1-a591-f1bf636375f8}';
@@ -818,7 +818,7 @@ function Get-Process { param($ErrorAction) ${opts.procsThrow ? "throw 'Access is
 function Get-NetTCPConnection { param($State, $OwningProcess, $ErrorAction) if ($State -eq 'Listen') { [pscustomobject]@{ LocalPort = 8891 } } else { foreach ($p in ${arr(opts.peers ?? ['127.0.0.1', '100.86.157.116'])}) { [pscustomobject]@{ LocalPort = 8891; RemoteAddress = $p } }; [pscustomobject]@{ LocalPort = 50000; RemoteAddress = '8.8.8.8' } } }
 `;
   const file = path.join(tmpDir('fwcheck-'), 'check.ps1');
-  fs.writeFileSync(file, mocks + (opts.home ? firewallCheckScript([node], 'F:\\ffw\\tmp', [], [node]) : firewallCheckScript([node], 'F:\\ffw\\tmp', [node])));
+  fs.writeFileSync(file, mocks + (opts.home ? firewallCheckScript([node], 'F:\\ffw\\tmp', [], [node], opts.editor ? [node] : []) : firewallCheckScript([node], 'F:\\ffw\\tmp', [node])));
   const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8' });
   fs.rmSync(path.dirname(file), { recursive: true, force: true });
   assert.equal(r.status, 0, r.stderr);
@@ -889,9 +889,12 @@ test('w8276: the firewall read says a slot or editor that lacks half of its pair
   // An editor's two pairs (TCP and UDP) are pooled per program: a UDP home rule missing is half (review of #1989).
   const ed = 'F:\\Unity\\Editor\\Unity.exe';
   const lan = { remote: ['LocalSubnet'], profile: 'Domain, Private' };
-  const tcpPlusUdpTail = { home: true, pair: lan, more: [{ remote: tail, profile: 'Any' }] };
+  const tcpPlusUdpTail = { home: true, editor: true, pair: lan, more: [{ remote: tail, profile: 'Any' }] };
   assert.deepEqual(parseFirewallCheck(runCheck(ed, tail, tcpPlusUdpTail))?.half, [ed], 'a TCP pair and a UDP tailnet rule');
   assert.deepEqual(parseFirewallCheck(runCheck(ed, tail, { ...tcpPlusUdpTail, more: [...tcpPlusUdpTail.more, lan] }))?.half, [], 'both pairs');
+  // The TCP pair alone (firewall.ps1 makes it first, so a run that stopped there leaves it), and one rule of each pair.
+  assert.deepEqual(parseFirewallCheck(runCheck(ed, tail, { home: true, editor: true, pair: lan }))?.half, [ed], 'the TCP pair alone');
+  assert.deepEqual(parseFirewallCheck(runCheck(ed, tail, { home: true, pair: lan }))?.half, [], 'a slot needs one pair');
   // The node's check (tailnet only) never says half.
   assert.deepEqual(parseFirewallCheck(runCheck('F:\\ffw\\tools\\node\\node.exe', tail))?.half, []);
 });
