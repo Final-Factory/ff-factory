@@ -785,7 +785,7 @@ reachable. Workers off that LAN build as they did before.
   again it starts on the job's own folder instead (review w8297 round 4 S3, S4). Measured with the reviewer's atomic swap
   (renameat2) of `<root>/cache` for a link racing 200 start steps, the folder there existing and not: 0 moved, 0 made
   there (`test-rust-cache-planted.sh` has the same leg).
-  **Windows has no fence, and the link route stays open there as part of the wider route lothsahn accepted in w8219** (their words of 2026-12-04 and on w8290, recorded on w8297 on 2026-12-05; no request is filed yet for a Windows runner fence) (measured on LothDesktop
+  **Windows has no fence, and the link route stays open there as part of the wider route lothsahn accepted in w8219** (their words of 2026-12-04 and on w8290, recorded on w8297 on 2026-12-05; no request for a Windows runner fence is open) (measured on LothDesktop
   and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`, w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
   file it cannot write (both refused by the integrity label), nor a symbolic link at all, even one to a file in its
   own folder (its token holds no SeCreateSymbolicLinkPrivilege, and Developer Mode's unprivileged route is not open to
@@ -798,7 +798,7 @@ reachable. Workers off that LAN build as they did before.
   runner's sccache port, which a Low worker can reach (w8219), already lets it have that Medium server run a compiler
   path it names, a wider route than any link, which lothsahn accepted there, and which covers this one (their words of 2026-12-04 and on w8290, recorded on w8297 on 2026-12-05; "Do neither. Close this as an accepted risk
   and enable the cache on windows", w8219). Closing the link route alone would buy nothing while that one is open;
-  closing both means a fence for the Windows runners, not filed yet (w8365 did not add one; it removed the daemon's own Medium hard links in worker folders, below). **Hard links on macOS and
+  closing both means a fence for the Windows runners, for which no request is open (w8365 did not add one; it removed the daemon's own Medium hard links in worker folders, below). **Hard links on macOS and
   Linux:** a hard link is the file itself, which a path fence cannot tell from one inside it, so the worker fence refuses
   to make one to a file it cannot write: Landlock refuses a link across folders that are not both granted (every ABI);
   macOS Seatbelt checks `file-link` on the source, which `(allow default)` allowed, so since w8297 the worker profile
