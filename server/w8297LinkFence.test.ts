@@ -125,7 +125,7 @@ test('live Linux: the worker lock refuses a hard link to a file outside, or in a
 });
 
 // Windows: no fence on the runner. A Low worker cannot make the link (below), but can move in one a Medium process made
-// (the last leg), a route open on Windows pending lothsahn's word on whether the runner port's, accepted in w8219, covers it. Measured before on LothDesktop; live here
+// (the last leg), a route left open on Windows as part of the runner port's risk accepted in w8219 (lothsahn's decision on w8297, 2026-12-05). Measured before on LothDesktop; live here
 // with a worker's token (lowRunTest.ts LOWRUN: the Low label, SeChangeNotify the only privilege). In a Low folder like the
 // machine's compile cache, each link to a Medium file or folder is refused (a file symlink at CACHEDIR.TAG, a folder
 // symlink and a junction at entry folders, a hard link at an entry); the same process still writes there and hard-links
@@ -192,8 +192,8 @@ test('live Windows: a Low worker cannot make a symlink, junction or hard link to
     // Review w8297 round 5 B1: a link a Medium process made in a Low folder of a worker's (as the daemon makes a slot
     // home's projects junction, claudeHome.ts) is not the worker's to make, but may be its to move. Moved into the cache
     // folder, the runner's server (Medium, no fence on Windows) would write through it. The line below
-    // reports whether a Low worker can move each: both were moved in CI on GitHub's Windows runner (open pending lothsahn's
-    // word on whether the runner port's wider route, accepted in w8219, covers it; docs/ffu-sandboxes.md "The compile cache").
+    // reports whether a Low worker can move each: both were moved in CI on GitHub's Windows runner (left open as part of
+    // the runner port's risk accepted in w8219, lothsahn's decision on w8297, 2026-12-05; docs/ffu-sandboxes.md "The compile cache").
     const home = path.join(root, 'home');
     fs.mkdirSync(home);
     assert.equal(icacls(home, 'low').status, 0, 'the worker home labelled Low');
