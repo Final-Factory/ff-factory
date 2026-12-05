@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { agentClaudeEnv, carrySettings, carryTranscript, claudeDirs, claudeJsonFiles, claudeLoginFiles, ensureSlotHome, fencedLoginFiles, LEGACY_VAR, legacyProjectsDirs, loginClaudeEnv, MEDIUM_VAR, mediumPluginClaudeEnv, moveClaudeHome, pluginClaudeEnv, pluginsReady, SLOT_HOME_VAR, slotClaudeDir, slotHomeMode, slotHomeReady, slotHomesIn, slotProjectsLinked, startSlotHomes, WORKER_VAR, withoutLoginPaths } from './claudeHome.ts';
+import { agentClaudeEnv, carrySettings, claudeDirs, claudeJsonFiles, claudeLoginFiles, ensureSlotHome, fencedLoginFiles, LEGACY_VAR, legacyProjectsDirs, loginClaudeEnv, MEDIUM_VAR, mediumPluginClaudeEnv, moveClaudeHome, pluginClaudeEnv, pluginsReady, SLOT_HOME_VAR, slotClaudeDir, slotHomeMode, slotHomeReady, slotHomesIn, slotProjectsLinked, startSlotHomes, WORKER_VAR, withoutLoginPaths } from './claudeHome.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 import { resolveUnityMcpServer } from '../machine/unityMcp.ts';
@@ -94,51 +94,16 @@ test('settings.json is carried once, without credentials or plugin lists, and ne
   assert.equal(JSON.parse(fs.readFileSync(path.join(w.dir, 'settings.json'), 'utf8')).theme, undefined);
 });
 
-test('a conversation from before the move is copied into the worker folder to resume, its side folder too', () => {
+test('a transcript from before the move is still found in the legacy folder; only the one folder is read with no move', () => {
   const w = world();
   const env: Record<string, string | undefined> = {};
   moveClaudeHome(env, w.root, w.home);
   const cwd = path.join(w.root, 'sandboxes', 'slot1');
   const sid = '7ebd22ea-5b7b-4e06-933f-383348cf6404';
-  const slug = cwd.replace(/[^a-zA-Z0-9]/g, '-');
-  const old = path.join(w.legacy, 'projects', slug);
-  fs.mkdirSync(path.join(old, sid, 'tool-results'), { recursive: true });
-  fs.writeFileSync(path.join(old, `${sid}.jsonl`), '{"type":"user"}\n');
-  fs.writeFileSync(path.join(old, sid, 'tool-results', 'a.txt'), 'out');
-  // before the copy, the transcript is found in the legacy folder
-  assert.equal(cliTranscriptPath(cwd, sid, env as NodeJS.ProcessEnv), path.join(old, `${sid}.jsonl`));
-  const from = carryTranscript(cwd, sid, env, w.home);
-  assert.equal(from, path.join(old, `${sid}.jsonl`));
-  const now = path.join(w.dir, 'projects', slug);
-  assert.equal(fs.readFileSync(path.join(now, `${sid}.jsonl`), 'utf8'), '{"type":"user"}\n');
-  assert.equal(fs.readFileSync(path.join(now, sid, 'tool-results', 'a.txt'), 'utf8'), 'out');
-  assert.ok(fs.existsSync(path.join(old, `${sid}.jsonl`)), 'copied, not moved');
-  assert.equal(cliTranscriptPath(cwd, sid, env as NodeJS.ProcessEnv), path.join(now, `${sid}.jsonl`));
-  // already there: nothing copied, nothing overwritten
-  fs.appendFileSync(path.join(now, `${sid}.jsonl`), '{"type":"assistant"}\n');
-  assert.equal(carryTranscript(cwd, sid, env, w.home), undefined);
-  assert.match(fs.readFileSync(path.join(now, `${sid}.jsonl`), 'utf8'), /assistant/);
-  // a launch on the legacy folder (CLAUDE_CONFIG_DIR unset) copies nothing back
-  const back = { ...env };
-  delete back.CLAUDE_CONFIG_DIR;
-  assert.equal(carryTranscript(cwd, 'aaaaaaaa-0000', back, w.home), undefined);
-});
-
-test('a transcript kept under a moved sandbox folder name keeps that folder', () => {
-  const w = world();
-  const env: Record<string, string | undefined> = {};
-  moveClaudeHome(env, w.root, w.home);
-  const sid = 'bbbbbbbb-1111';
-  const old = path.join(w.legacy, 'projects', '-old-place');
+  const old = path.join(w.legacy, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
   fs.mkdirSync(old, { recursive: true });
-  fs.writeFileSync(path.join(old, `${sid}.jsonl`), '{}\n');
-  assert.ok(carryTranscript('/new/place', sid, env, w.home));
-  assert.ok(fs.existsSync(path.join(w.dir, 'projects', '-old-place', `${sid}.jsonl`)));
-});
-
-test('no move configured: nothing is copied and only the one folder is read', () => {
-  const w = world();
-  assert.equal(carryTranscript('/a', 'cccccccc-2222', {}, w.home), undefined);
+  fs.writeFileSync(path.join(old, `${sid}.jsonl`), '{"type":"user"}\n');
+  assert.equal(cliTranscriptPath(cwd, sid, env as NodeJS.ProcessEnv), path.join(old, `${sid}.jsonl`));
   assert.deepEqual(claudeDirs({}, w.home), [w.legacy]);
 });
 

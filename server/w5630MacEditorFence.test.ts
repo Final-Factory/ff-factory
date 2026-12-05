@@ -26,7 +26,7 @@ test('w5630: the enforced editor profile is the workers\' with <root>/home writa
   assert.equal(f.profile, seatbeltProfile({ ...WORKER, extraWritable: [`${ROOT}/home`] }));
   assert.match(f.profile, /\(deny file-write\*\)/);
   assert.match(f.profile, /\(subpath "\/Users\/u\/ffw\/home"\)/);
-  assert.match(f.profile, /\(deny file-write\*\n {2}\(subpath "\/Users\/u\/ffw\/daemon"\)\n {2}\(subpath "\/Users\/u\/ffw\/secrets"\)/, 'the daemon and secrets folders stay read-only');
+  assert.match(f.profile, /\(deny file-link file-write\*\n {2}\(subpath "\/Users\/u\/ffw\/daemon"\)\n {2}\(subpath "\/Users\/u\/ffw\/secrets"\)/, 'the daemon and secrets folders stay read-only');
   assert.deepEqual(f.env, { HOME: `${ROOT}/home`, CFFIXED_USER_HOME: `${ROOT}/home`, UNITY_MCP_STATUS_DIR: `${ROOT}/home/.unity-mcp` });
 });
 
@@ -40,6 +40,8 @@ test('w5630: warn-only turns every deny into a reported allow and keeps the rest
   assert.match(warn.profile, /\(allow signal \(with report\)\)/);
   assert.equal(warn.profile.split('\n').length, enforced.split('\n').length, 'line for line');
   assert.equal(warnOnlyProfile('(deny file-write*\n  (subpath "/a"))'), '(allow file-write* (with report)\n  (subpath "/a"))');
+  // w8297: every operation of a rule stays before the modifier
+  assert.equal(warnOnlyProfile('(deny file-link file-write*\n  (subpath "/a"))\n(deny file-link)'), '(allow file-link file-write* (with report)\n  (subpath "/a"))\n(allow file-link (with report))');
 });
 
 test('w5630: both profiles compile under sandbox-exec (macOS only)', { skip: process.platform !== 'darwin' || !fs.existsSync(SANDBOX_EXEC) }, () => {

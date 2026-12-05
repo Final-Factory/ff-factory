@@ -14,12 +14,18 @@
 // (winStartsOnly); a pointer already standard is never written (cmd reads a batch file by offset), the original kept once in <root>/tmp/runner-start/, the new text written
 // beside and renamed over it. Nothing is restarted: the new entry runs at the next logon. daemon.json runnerStart "warn"
 // only says what it would change, "off" does nothing.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
+import { ownFolderUnder, pinnedOps, readRegularFile } from '../server/fsLink.ts';
 import { checkFolder, namesRoot } from './runnerMove.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
 import type { PlacePlatform, PlacedRunner } from './runnerPlace.ts';
 
 export type StartMode = 'enforce' | 'warn' | 'off';
+
+/** The path flavour of `platform`. */
+const p0 = (platform: PlacePlatform) => (platform === 'win32' ? path.win32 : path.posix);
 
 /**
  * daemon.json runnerStart: unset is "enforce"; "off", "warn" and "enforce" as written; any other value "warn", so a typo never
@@ -264,41 +270,124 @@ export function pointEntry(platform: PlacePlatform, text: string, startFile: str
 
 export interface StartIo {
   read(p: string): string | undefined;
+  /**
+   * Makes p, a new file, with text, never over an existing name (open 'wx'). On Windows 'wx' still follows a junction or a
+   * dangling file symlink at p and makes its target, so callers pass a name nobody can guess (writeOver's random temp),
+   * never a fixed one. A file it made and could not finish it tries to remove before it throws (w8349).
+   */
   write(p: string, text: string): void;
   mkdir(p: string): void;
   rename(from: string, to: string): void;
-  /** Removes a leftover <file>.tmp after a failed write or rename; an error of its own is ignored. */
+  /** Removes a temp writeOver made, after a failed chmod or rename; an error of its own is ignored. */
   remove?(p: string): void;
   /** POSIX only: makes the file 0755. */
   chmod?(p: string): void;
   /** POSIX only: whether the file has its execute bit; a file with the right bytes but no bit gets chmod again. */
   executable?(p: string): boolean;
+  /**
+   * w8373: reads `name` in `folder` once the folder is checked to be under `root` through real folders only (fsLink.ts
+   * ownFolderUnder), then by path, and only a regular file (never through a link at the name). Not pinned like writeIn: a link
+   * swapped in after the check can make it read another file, which only decides whether a write is made, never where.
+   * undefined when the folder or the file is missing, or when something other than a regular file is at the name (then the
+   * write replaces it by its rename, as before w8373); throws when the folder is a link, a junction or not a folder.
+   */
+  readIn?(root: string, folder: string, name: string): string | undefined;
+  /**
+   * w8373: writes `text` to `name` in `folder` (under `root`, made when missing), pinned: fsLink.ts pinnedOps checks each level
+   * from the root down in a child whose working folder holds it, then writes a random temp 'wx' and renames it in, so a link
+   * or a junction at the folder or above it (up to the root) is refused, never written through. `exec`: made 0755 by fchmod
+   * on the temp's own fd (POSIX), never chmod by path.
+   */
+  writeIn?(root: string, folder: string, name: string, text: string, exec: boolean): Promise<void>;
 }
+
+/** The daemon's StartIo on the real file system (machine/daemon.ts). */
+export const fsStartIo: StartIo = {
+  read: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined),
+  write: (p, text) => {
+    const fd = fs.openSync(p, 'wx');
+    try {
+      try {
+        fs.writeFileSync(fd, text);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e) {
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // gone already; the write's own error is the one said
+      }
+      throw e;
+    }
+  },
+  mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
+  rename: (a, b) => fs.renameSync(a, b),
+  remove: (p) => fs.unlinkSync(p),
+  chmod: (p) => fs.chmodSync(p, 0o755),
+  executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
+  readIn: (root, folder, name) => {
+    let real: string;
+    try {
+      ({ real } = ownFolderUnder(root, folder));
+    } catch (e) {
+      // a level missing: so is the file (writeIn makes the folder)
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw e;
+    }
+    const r = readRegularFile(path.join(real, name));
+    // a link or anything not a regular file at the name: never read through, and written over (its rename replaces it)
+    return 'text' in r ? r.text : undefined;
+  },
+  writeIn: (root, folder, name, text, exec) => pinnedOps(root, folder, { make: true }, [{ op: 'write', name, text, rename: true, ...(exec ? { mode: 0o755 } : {}) }]),
+};
 
 export type EnsureResult = 'same' | 'written' | `failed: ${string}`;
 
-/** Writes `text` to `file` through <file>.tmp and a rename (a power cut leaves the old file or the new one); throws. */
-function writeOver(io: StartIo, file: string, text: string, exec: boolean) {
-  const tmp = `${file}.tmp`;
+/**
+ * Writes `text` to `file` through a new temp beside it and a rename (a power cut leaves the old file or the new one); throws.
+ * The temp's name is random (<file>.<24 hex>.tmp) and made exclusively (io.write): the folders it writes in (the host
+ * folder's runner-start, <root>/tmp/runner-start, the Startup folder or the unit's) a CI job of the same user can write,
+ * and on Windows an exclusive create at a planted junction or dangling file symlink makes the link's target (w8299, w8312),
+ * so a fixed <file>.tmp was a name to plant one at (w8349). Only a temp this call made is removed.
+ */
+export function writeOver(io: StartIo, file: string, text: string, exec: boolean) {
+  const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
+  let made = false;
   try {
     io.write(tmp, text);
+    made = true;
     if (exec) io.chmod?.(tmp);
     io.rename(tmp, file);
   } catch (e) {
-    try {
-      io.remove?.(tmp);
-    } catch {
-      // the write's own error is the one said
+    if (made) {
+      try {
+        io.remove?.(tmp);
+      } catch {
+        // the write's own error is the one said
+      }
     }
     throw e;
   }
 }
 
-/** Writes the standard file when it is missing or differs (converging an edit), through <file>.tmp and a rename. Never throws. */
-export function ensureStartFile(host: string, platform: PlacePlatform, io: StartIo): EnsureResult {
+/**
+ * Writes the standard file when it is missing or differs (converging an edit), through a random temp and a rename. Never throws.
+ * With io.readIn and io.writeIn (the daemon's), it is written pinned under the host folder, after a read in a checked folder (w8373): a link or a
+ * junction planted at <host>/runner-start (a CI job of the same user can write it) fails the look, and a file whose execute
+ * bit is gone is written again rather than chmod by path.
+ */
+export async function ensureStartFile(host: string, platform: PlacePlatform, io: StartIo): Promise<EnsureResult> {
   try {
     const file = startFileOf(host, platform);
     const want = startFileText(platform);
+    if (io.readIn && io.writeIn) {
+      const p = platform === 'win32' ? path.win32 : path.posix;
+      const exec = platform !== 'win32';
+      if (io.readIn(host, p.dirname(file), p.basename(file)) === want && (!exec || !io.executable || io.executable(file))) return 'same';
+      await io.writeIn(host, p.dirname(file), p.basename(file), want, exec);
+      return 'written';
+    }
     if (io.read(file) === want) {
       if (platform === 'win32' || !io.executable || io.executable(file)) return 'same';
       io.chmod?.(file);
@@ -370,6 +459,8 @@ export interface RunnerStartDeps {
   idle?(r: PlacedRunner): Promise<boolean>;
   /** Where an entry's original is kept (<root>/tmp/runner-start); undefined: no entry is rewritten. */
   keepDir?: string;
+  /** The worker root keepDir is under: with io.writeIn the keep is written pinned under it, after a read in a checked folder (w8373). */
+  keepRoot?: string;
   /** Linux: systemctl --user daemon-reload after a unit is rewritten. */
   reload?(): Promise<void>;
   io: StartIo;
@@ -424,7 +515,7 @@ export class RunnerStart {
     // a machine with no ffu runner of this install gets no file
     if (!runners.length) return;
     const file = startFileOf(host, platform);
-    const out = ensureStartFile(host, platform, this.d.io);
+    const out = await ensureStartFile(host, platform, this.d.io);
     // every write is said (a write happens only when the file was missing or differed); a failure once per message
     if (out === 'written') this.d.log(`runner start: wrote the standard start file ${file} (w7115)`);
     if (out !== this.outcome) {
@@ -479,9 +570,22 @@ export class RunnerStart {
           continue;
         }
         const keep = this.keep(e.file);
-        this.d.io.mkdir(this.dirOf(keep));
-        // the keep through a .tmp and a rename too, so a half-written one never stands for the original
-        if (this.d.io.read(keep) === undefined) writeOver(this.d.io, keep, e.text, false);
+        const { io, keepRoot } = this.d;
+        if (io.readIn && io.writeIn && keepRoot) {
+          // w8373: written pinned under the worker root (read after a check of the folder), never through a link planted at <root>/tmp/runner-start
+          // (a fenced worker can write <root>/tmp on Windows, a same-user CI job on every OS)
+          const name = p0(this.d.platform).basename(keep);
+          if (io.readIn(keepRoot, this.d.keepDir!, name) === undefined) await io.writeIn(keepRoot, this.d.keepDir!, name, e.text, false);
+        } else {
+          io.mkdir(this.dirOf(keep));
+          // the keep through a .tmp and a rename too, so a half-written one never stands for the original
+          if (io.read(keep) === undefined) writeOver(io, keep, e.text, false);
+        }
+        // read again after the awaits above, as before the keep: a change meanwhile is not undone
+        if (io.writeIn && io.read(e.file) !== e.text) {
+          this.sayOnce(key, `runner start: ${who}: its logon entry ${e.file} changed while this look ran; looked at again next time (w7181)`);
+          continue;
+        }
         writeOver(this.d.io, e.file, p.next, false);
       } catch (err) {
         this.sayOnce(key, `runner start: ${who}: ${runs}; pointing it at the standard file failed: ${(err as Error).message}; tried again at the next look (w7181)`);
@@ -505,7 +609,7 @@ export class RunnerStart {
   }
 
   private dirOf(p: string) {
-    return this.d.platform === 'win32' ? path.win32.dirname(p) : path.posix.dirname(p);
+    return p0(this.d.platform).dirname(p);
   }
 
   /** <keepDir>/<entry file name>.orig */

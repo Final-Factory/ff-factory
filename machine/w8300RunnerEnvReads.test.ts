@@ -171,7 +171,7 @@ test('runnerEnv (Windows ops): configured, configure, current and seen refuse a 
     await assert.rejects(ops.current(r, 4242, []), /link/);
     await assert.rejects(ops.seen!(r, 4242, []), /link/);
     assert.equal(fs.readFileSync(t.target, 'utf8'), ENV, 'the link target is untouched');
-    assert.equal(fs.existsSync(path.join(workerRoot, 'tmp', 'runner-env', 'runner.env.orig')), false, 'nothing copied through the link');
+    assert.equal(fs.existsSync(path.join(workerRoot, 'tmp-daemon', 'runner-env', 'runner.env.orig')), false, 'nothing copied through the link');
     fs.rmSync(env);
     fs.writeFileSync(env, ENV);
     assert.equal((await ops.configured(r))?.get('ACTIONS_RUNNER_HOOK_JOB_STARTED'), HOOK);
@@ -194,7 +194,7 @@ test('runnerEnv (Windows ops): configured, configure, current and seen refuse a 
     } finally {
       (fs as { readSync: unknown }).readSync = readSync;
     }
-    assert.equal(fs.readFileSync(path.join(workerRoot, 'tmp', 'runner-env', 'runner.env.orig'), 'utf8'), ENV, 'the kept original is the text read, not the swapped-in link target');
+    assert.equal(fs.readFileSync(path.join(workerRoot, 'tmp-daemon', 'runner-env', 'runner.env.orig'), 'utf8'), ENV, 'the kept original is the text read, not the swapped-in link target');
     assert.equal(fs.readFileSync(secret, 'utf8'), 'SECRET=not-for-the-job\n');
   } finally {
     t.done();
@@ -250,7 +250,7 @@ test('runnerEnv (Windows ops): configure never writes through a link planted at 
     fs.symlinkSync(secret, envTempFile(env, workerRoot), 'file');
     fs.symlinkSync(path.join(path.dirname(t.target), 'nowhere-tmp'), `${envTempFile(env, workerRoot)}-000000000000`, 'file');
     // a dangling link at the keep name: counted as kept, configure goes on
-    const keepDir = path.join(workerRoot, 'tmp', 'runner-env');
+    const keepDir = path.join(workerRoot, 'tmp-daemon', 'runner-env');
     fs.mkdirSync(keepDir, { recursive: true });
     fs.symlinkSync(path.join(path.dirname(t.target), 'nowhere'), path.join(keepDir, 'runner.env.orig'), 'file');
     const ops = runnerEnvOps({ platform: 'win32', workerRoot, home: workerRoot, uid: 0, exec: async () => '' });
@@ -258,7 +258,7 @@ test('runnerEnv (Windows ops): configure never writes through a link planted at 
     assert.equal(fs.readFileSync(secret, 'utf8'), 'SECRET=1\n', 'the temp link target is untouched');
     assert.equal(fs.existsSync(path.join(path.dirname(t.target), 'nowhere')), false, 'nothing written through the keep link');
     assert.equal(fs.existsSync(path.join(path.dirname(t.target), 'nowhere-tmp')), false, 'nothing written through the dangling link');
-    assert.ok(fs.readdirSync(t.root).every((f) => !/\.ff-tmp-[0-9a-f]{8}-\d+-[0-9a-f]{12}$/.test(f) || f.endsWith('-000000000000')), 'no temp of configure left behind');
+    assert.ok(fs.readdirSync(t.root).every((f) => !/\.ff-tmp-[0-9a-f]{8}-\d+-[0-9a-f]{24}$/.test(f)), 'no temp of configure left behind');
     assert.ok(!fs.lstatSync(env).isSymbolicLink());
     assert.match(fs.readFileSync(env, 'utf8'), /A=1/);
   } finally {

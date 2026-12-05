@@ -288,7 +288,7 @@ runner writes `clr-debug-pipe-*`, `dotnet-diagnostic-*` or a job's scratch into 
   enough for macOS's 104-byte socket paths) and `DOTNET_EnableDiagnostics=0`, written with `plutil -replace`. The plist
   is the only place that reaches .NET's pipes: they open when the runtime starts, before the listener reads `.env`. This
   writes outside the root, in the runner service's own configuration. The original is kept once in
-  `<root>/tmp/runner-env/`.
+  `<root>/tmp-daemon/runner-env/` (in `<root>/tmp` before w8340).
 - **Windows.** Each runner (the census' listeners and `<root>\ffu-runners\*` holding `.runner`) gets `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_EnableDiagnostics=0` in its `.env`, which Runner.Listener loads into its own environment at start
   (`LoadAndSetEnv`) and its workers inherit. A runner on C: would be written there too, said in the log.
@@ -300,7 +300,7 @@ and still idle in a fresh census just before. macOS restarts it with `launchctl 
 SIGTERM to `runsvc.sh` would stop it for good). Windows ends the listener with exit code 2, which `run-helper.cmd`
 answers by launching a new one in the same scheduled task.
 
-Recovery needs nobody: the restart is written to `<root>/tmp/runner-env.json` first. A restarted runner with no
+Recovery needs nobody: the restart is written to `<root>/tmp-daemon/runner-env.json` first. A restarted runner with no
 listener on two looks a minute or more after its restart (a launchd job that did not load; a Windows listener that gave
 up on "A session for this runner already exists" after its 4 minutes of retries and exited 5) is started again:
 `launchctl kickstart` or `bootstrap`, or its scheduled task or `run.cmd` (`runnerRestartScript`). That is tried at most
@@ -308,6 +308,36 @@ every 10 minutes, never while a hold has the machine's runners or the load gate 
 up to 24 hours, then said and dropped. One seen back 6 minutes after its restart is done, and is never restarted again
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
+
+The state file and the kept originals were in `<root>/tmp` until w8340, a folder a worker can write: a forged restart
+entry there was started by recovery (on macOS a `launchctl bootstrap` of the plist it named). They are in `tmp-daemon` now,
+which no worker writes. The old `<root>/tmp/runner-env.json` is looked at once per machine, when the new file is
+missing: read as a regular file only (no link, no FIFO, at most 1 MB), moved and removed, and a marker
+(`tmp-daemon/runner-env.migrated`) closes the old place for good, whatever that look found (w7241's pattern). What it
+held is read as a worker may have written it: restart entries need a name, a folder and a finite time, their times are
+clamped to the move's, the heal and revive marks are not carried. Its restart entries are started only for a runner
+`runners()` reports with the same name, folder and plist; one it does not know is dropped at the first look. The clean-up
+never ages out `runner-env.json`, the marker or `runner-env/`. An old file that cannot be read at that look (EACCES,
+EBUSY) gets no marker and is looked at again. What the move cannot cover: a restart under way during the update whose
+runner `runners()` leaves out at that look (a plist plutil fails on, a folder it cannot read; on Windows a runner of
+another instance outside `<root>/ffu-runners`, since the census lists live listeners only) is dropped, not started; and
+a forged entry naming a runner `runners()` does report, one a person booted out on purpose included, starts that runner
+once (from its own plist and folder, not the entry's). "No worker writes `tmp-daemon`" holds for fenced workers; an
+unfenced writer (a CI job, or a worker with the macOS fence off) could already start a plist itself.
+The daemon's other state files there (`runner-units.json`, `ci-load-gate.json`, `ci-first-lowered.json`) moved to
+`tmp-daemon` too (w8348, `machine/daemonState.ts`): the old file in `<root>/tmp` is read once when the new one is missing
+(a regular file only), removed, and a `<name>.migrated` marker closes the old place for good. What came from there is
+taken as a worker may have written it: none of runner-units' heal marks (a forged mark would keep a unit from its heal;
+losing them resets each unit's 3-in-24-hours heal cap once); of the load gate's, only the suspended listeners with a valid
+pid, root and a time not in the future (the gate starts open), each resumed at the first look (only while the pid is still that runner's listener
+and no timed run paused it) and suspended again by the same look if the gate or a hold wants it, never its hold (the
+portal repeats it) or its runners to start on the lift (start runs a folder's run.cmd; they are named in the log
+instead); ci-first's entries are put back to Normal (never the recorded priority) only while the process runs with the
+recorded start time and is an agent's tool of this root (its environment says so, or it is in a live agent host's tree,
+never a Unity or what one started), and dropped otherwise. Unlike runner-env's, an old file the daemon cannot read is
+left in place for a person and marked, never read (the state is soon written anew, which closes the old place anyway). The clean-up's temp-old rule never ages
+these files, runnerEnv's or the markers out of `tmp-daemon`. Tests: `machine/w8348DaemonStateMove.test.ts`,
+`machine/w8340RunnerEnvCheckoutPin.test.ts`.
 
 ### A runner whose live environment drifted is healed (w7013)
 
@@ -321,7 +351,7 @@ while the listener is idle, restarts it once for that value. A value it was alre
 running; a different one earns one more restart; at most 3 restarts for its environment per runner in 24 hours, the
 first one included, on every OS. On Linux the first restart is still for `TMPDIR` alone (w5834): a listener with the right
 `TMPDIR` but `DOTNET_EnableDiagnostics` on is a heal, so it obeys the setting below. The restarts are kept in
-`<root>/tmp/runner-env.json` (macOS, Windows) or `<root>/tmp/runner-units.json` (Linux, w7046), so a daemon restart never
+`<root>/tmp-daemon/runner-env.json` (macOS, Windows) or `<root>/tmp-daemon/runner-units.json` (Linux, w7046; w8348), so a daemon restart never
 repeats one and the 3 a day hold across it; Linux's w5834 first restart may come once per daemon run, but never for a value
 a kept restart was already for. Only the owning install heals (w6853), never under a load-gate hold (a just-started or
 reconnecting listener is neither paused nor busy, w7046), and never a busy, paused or operations runner (`ff-ops-runner`,
@@ -340,7 +370,7 @@ value is named and counts as `warn`), beside `runner ownership:`. The heal still
 `<root>/ffu-runners/<dir>` (its `.runner` there) that has no listener for two looks in a row (a minute apart): the daemon
 starts it with its scheduled task, else its `run.cmd` (hostGuard.ts `runnerRestartScript`, which refuses if a listener or
 job already runs from it), at most every 10 minutes and 4 times in 24 hours (kept as `revived` in
-`<root>/tmp/runner-env.json`, so a daemon restart does not reset it), then it says `left for a person`. Never under a
+`<root>/tmp-daemon/runner-env.json`, so a daemon restart does not reset it), then it says `left for a person`. Never under a
 load-gate hold, while a runner move names the folder, while a job still runs from it, for a Windows service, for one whose
 restart for its temp folder is under way (that one is the recovery's above), or when its `.runner` name has a listener in
 another folder. `"warn"` logs `would start it again` once; `"off"` does nothing. Lines end `(w8040)`. Before it, recovery
@@ -558,7 +588,11 @@ on Linux or macOS gives an empty list that must not read as a runner with no job
 never mid-job (w7181)` and tried at the next look. Nothing is restarted: the new entry takes effect at the next logon. The
 entry is read again right before the write and left for the next look if it changed meanwhile (a runner move or
 RunnerEnv may have written it). The original is kept once in `<root>/tmp/runner-start/<entry name>.orig` (read and
-kept as UTF-8 text), and both are written beside and renamed over:
+kept as UTF-8 text), and both are written beside and renamed over (each write, the start file's too, through a new
+`<file>.<24 hex>.tmp` opened exclusively, never a fixed name a CI job could plant a link at, w8349; the start file and
+the original are written pinned under the host folder and the worker root (read after a check of the folder), so a link or a junction planted at
+`<host>/runner-start` or `<root>/tmp/runner-start` is refused and the look tried again later, never written through,
+w8373):
 
 `runner start: ffu-1 pointed its logon entry C:\Users\...\Startup\ffu-1.cmd at D:\work\ffw\runner-start\start-runner.cmd, the original kept in ...; it takes effect at the next logon, nothing was restarted (w7181)`
 
@@ -695,13 +729,13 @@ jobs means Idle:
   until the job ends.
 - **The hang watch** (w3673) reads exactly those tools' CPU; a silent agent with a tool at Idle beside a job at the
   last tick is kept and looked at again (`toolsLowered`), since starved tools say little about a hang.
-- **Only with a record**: what a tick is about to lower is written to `<root>/tmp/ci-first-lowered.json` first; if that
+- **Only with a record**: what a tick is about to lower is written to `<root>/tmp-daemon/ci-first-lowered.json` (w8348) first; if that
   write fails nothing is lowered (said once per streak), so nothing is ever lowered that a restart could not undo. No
   worker root, no record: enforce lowers nothing.
 - **Turns are acted on within 5 s**: a bench or a person's turn that begins or ends ticks at once (a 5 s check), not at
   the next minute's tick; a tick asked for while one runs runs once more after it.
 - **The record**: each lowered process, by pid and start time, with the priority it had, in
-  `<root>/tmp/ci-first-lowered.json`; each lowering is a `ci first: lowered N ...` line naming the pids and images.
+  `<root>/tmp-daemon/ci-first-lowered.json` (w8348); each lowering is a `ci first: lowered N ...` line naming the pids and images.
 - **Raised back**: once no CI job runs; while a bench or a person's play turn holds the machine (nothing is lowered then,
   so a timed run measures what it always did); and by a daemon started with `warn` or `off` while the record holds
   anything. Each recorded process still running with the same start time goes back to the priority it had, and so does
@@ -1853,6 +1887,17 @@ entries of free sandboxes and the seed to show as DELETE in `ff-leftovers folder
   (a bundle written on Oct 5 read on Nov 13), NTFS on lothdesktop's V: does not, and there nothing is judged idle. Write time
   misjudged it: w5198 counted 5 GB of JIT "older than 14 days" by write time, while by access time slot3 had none idle and slot1
   93 of 177 (327 MB). The seed's 1,589 bundles were all read in some sandbox within 14 days, so the seed's JIT stays whole.
+
+**The daemon trims the seed itself (w8391).** On m3, 2026-12-05, `ff-leftovers remove` failed with EPERM on all 422 stale
+`seed/Library/BuildCache` rows `folders` listed (8.3 GB), and ENOTEMPTY on one more. The cause was not the files (owned by the user,
+writable, no flags) but the fence: the shared lock (w5615, machine/sharedLockPaths.ts) keeps `seed` read-only to fenced workers on
+every OS (Seatbelt on macOS, Landlock on Linux, the Medium label on Windows); measured from a worker, even `touch seed/x` is
+"Operation not permitted". So the seed's stale entries are now the daemon's: every clean-up pass (and a `machine_cleanup` pass)
+runs `trimSeedLibrary` (machine/daemon.ts), the released-sandbox rule (`trimLibraryCaches`: the newest build's entries, the newest
+2 GB of BuildCache and the newest two Burst player builds stay; JIT never goes) as a marked daemon write in the locked folder,
+skipped while a sandbox's Library is copied from the seed (`SandboxPool.copyingFromSeed`) or any process names it. The daemon
+writes `seedTrim: true` into the clean-up facts; with it `folders` lists the stale entries as one KEEP row on the seed and `check`
+judges each KEEP, so no worker is shown a DELETE row it cannot delete. A daemon without it keeps the w5280 rows.
 
 ## 6. Crash-safe data files
 

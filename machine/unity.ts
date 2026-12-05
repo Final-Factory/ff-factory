@@ -386,7 +386,7 @@ export function lowEditorFenceIn(fence: LowEditorFence, home: string): LowEditor
 }
 
 /** A Seatbelt profile that refuses nothing and reports what `profile` would refuse: each `(deny <op>` becomes `(allow <op> (with report)` (w5630, warn-only). */
-export const warnOnlyProfile = (profile: string) => profile.replace(/\(deny ([a-z*-]+)/g, '(allow $1 (with report)');
+export const warnOnlyProfile = (profile: string) => profile.replace(/\(deny ([a-z*-]+(?: [a-z*-]+)*)/g, '(allow $1 (with report)');
 
 /** The fenced editor binary: `<unityDir>\<version>\Unity.exe` for an install's `<base>\<version>\Editor\Unity.exe`; undefined when `bin` is not shaped so or the junction lacks it. */
 export function fencedEditorBin(bin: string, unityDir: string, exists: (p: string) => boolean): string | undefined {

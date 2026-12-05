@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeFresh } from './fsLink.ts';
 
 /**
  * Where a worker's checkout keeps its work tree and git folder, from the folder's own layout and never from its config, for
@@ -235,16 +236,9 @@ export const checkoutPinFile = (root: string) => path.join(root, 'checkout-pin.j
 
 export function writeCheckoutPinFile(root: string, mode: CheckoutPinMode): void {
   // w7324's L3: not writeBeside, whose link check is for git folders: a worker root reached through a link (a Dev Drive move's
-  // junction) must still get the file, or a running agent's old FF_CHECKOUT_PIN would stand again. A new file, then a rename.
-  const file = checkoutPinFile(root);
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ mode })}\n`, { flag: 'wx' });
-  try {
-    fs.renameSync(tmp, file);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
+  // junction) must still get the file, or a running agent's old FF_CHECKOUT_PIN would stand again. A new file under a random
+  // name, then a rename (writeFresh; w8340: the name was the pid and the time, which a job running as this user could guess).
+  writeFresh(checkoutPinFile(root), `${JSON.stringify({ mode })}\n`, true);
 }
 
 /** The live mode: the daemon's file when it can be read, else the environment's (a daemon from before this writes no file). */
@@ -297,16 +291,10 @@ export function pinRefusal(warning: string, what: string): string {
 /**
  * Write `file` (in a git folder the pin read) without following a link at its name (w7099's M1): a new file beside it, then
  * a rename over it, which replaces a symlink or a hard link instead of writing through it. Refused when its folder leads
- * elsewhere.
+ * elsewhere. The new file's name is random (w8340): a worker can write a sandbox's git folder, and on Windows 'wx' at a junction
+ * or a dangling file link planted at the old name (the pid and the time) made its target; only a temp this made is removed.
  */
 export function writeBeside(file: string, data: string): void {
   if (isLink(path.dirname(file))) throw new Error(`${path.dirname(file)} is a link: ${path.basename(file)} was not written`);
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, data, { flag: 'wx' });
-  try {
-    fs.renameSync(tmp, file);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
+  writeFresh(file, data, true);
 }

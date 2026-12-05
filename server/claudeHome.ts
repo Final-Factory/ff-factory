@@ -9,8 +9,8 @@
 // 2. `worker.ts tools` (the rollout's tools publish after each verified deploy) installs the plugins into the new folder. Until
 //    <root>/claude/plugins/installed_plugins.json lists ff-agents, each agent launch keeps the legacy folder (agentClaudeEnv), so
 //    skills load either way.
-// 3. A resumed conversation's transcript is copied across before its process starts (carryTranscript); cliTranscriptPath looks
-//    in both folders.
+// 3. cliTranscriptPath looks for a transcript in both folders. (carryTranscript, which copied a resumed conversation's transcript
+//    across, went in w8360: it ran only with FF_CLAUDE_LEGACY_DIR, which no agent's environment has had since w5559.)
 // 4. settings.json is carried across once (carrySettings), without its credentials or its plugin lists; ~/.claude.json's Unity
 //    MCP entry is read from both folders (claudeJsonFiles).
 //
@@ -29,10 +29,10 @@
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { isLink, removeLink } from './fsLink.ts';
+import { createOnly, isLink, presentAt, removeLink } from './fsLink.ts';
 
 /** The folder the daemon moved its agents from (the person's ~/.claude); set only by moveClaudeHome. */
 export const LEGACY_VAR = 'FF_CLAUDE_LEGACY_DIR';
@@ -192,7 +192,7 @@ function prepareSlotHome(workerDir: string, slot: string, legacy: string | undef
   const shared = path.join(workerDir, 'projects');
   if (!fs.existsSync(shared)) fs.mkdirSync(shared, { recursive: true });
   // Only when there is something to do: a child process per launch costs about 0.1 s.
-  const work = (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) || !slotProjectsLinked(dir, workerDir) || (medium && pluginVersions(workerDir, (p) => fs.readFileSync(p, 'utf8')) && !slotHomeReady(dir, workerDir));
+  const work = (legacy && !presentAt(path.join(dir, CARRIED_MARKER)) && !isLink(path.join(dir, CARRIED_MARKER))) || !slotProjectsLinked(dir, workerDir) || (medium && pluginVersions(workerDir, (p) => fs.readFileSync(p, 'utf8')) && !slotHomeReady(dir, workerDir));
   return { dir, did, ...(work ? { work: { abs: dir, workerDir, legacy, medium, now, ...(owner ? { owner } : {}) } } : {}) };
 }
 
@@ -324,7 +324,7 @@ export function fillSlotHome(o: SlotHomeWork): string[] {
   const here = realOf('.');
   if (!base || here !== keyOf(path.join(base, SLOT_HOMES_CHILD, path.basename(o.abs)))) throw new Error(`${o.abs} is not a folder of its own (a link swapped in?): left as it is, and the slot stays on the shared home`);
   const did: string[] = [];
-  if (o.legacy && !fs.existsSync(CARRIED_MARKER)) did.push(`settings.json ${carrySettings(o.legacy, '.')}`);
+  if (o.legacy && !presentAt(CARRIED_MARKER) && !isLink(CARRIED_MARKER)) did.push(`settings.json ${carrySettings(o.legacy, '.')}`);
   const shared = path.join(o.workerDir, 'projects');
   if (!slotProjectsLinked('.', o.workerDir)) {
     const l = 'projects';
@@ -409,15 +409,33 @@ export function readOwnJson(file: string): Record<string, unknown> | undefined {
   }
 }
 
-/** `content` written to `file` by a new name beside it ('wx': never through a link a worker planted there) renamed in. */
-function writeBeside(file: string, content: string, stamp: string): void {
-  const tmp = `${file}.writing-${process.pid}-${stamp}`;
+/**
+ * `content` written to `file` by a new name beside it, renamed in. The name has 24 random hex characters (w8332): a worker
+ * can write the folder, and on Windows 'wx' follows a junction or a dangling file link planted at a name it could guess (the
+ * pid and a time, before) and makes its target (measured in CI, w8299). Only a temp this call made is removed on failure.
+ */
+export function writeBeside(file: string, content: string, stamp: string): void {
+  const tmp = `${file}.writing-${stamp}-${randomBytes(12).toString('hex')}`;
+  let made = false;
   try {
-    fs.writeFileSync(tmp, content, { flag: 'wx' });
+    const fd = fs.openSync(tmp, 'wx');
+    made = true;
+    try {
+      fs.writeFileSync(fd, content);
+    } finally {
+      fs.closeSync(fd);
+    }
     // A rename replaces the name only: a link standing at `file` goes, what it led to is never touched.
     fs.renameSync(tmp, file);
+    made = false;
   } finally {
-    fs.rmSync(tmp, { force: true });
+    if (made) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // the write's own error is the one said
+      }
+    }
   }
 }
 
@@ -1119,7 +1137,9 @@ export const CARRIED_MARKER = '.ff-settings-carried';
  */
 export function carrySettings(legacy: string, dir: string): string {
   const marker = path.join(dir, CARRIED_MARKER);
-  if (fs.existsSync(marker)) return 'carried before';
+  // w8332 review: anything at the marker's name counts, a link or a junction too (existsSync follows one, and a dangling
+  // one read as missing: the carry was tried again at every start and failed on its marker)
+  if (presentAt(marker) || isLink(marker)) return 'carried before';
   const from = path.join(legacy, 'settings.json');
   const to = path.join(dir, 'settings.json');
   let src: Record<string, unknown>;
@@ -1128,7 +1148,7 @@ export function carrySettings(legacy: string, dir: string): string {
   } catch {
     // none, or not JSON: nothing to carry; the marker still goes, so a later one of the person's is not taken
     try {
-      fs.writeFileSync(marker, `${new Date().toISOString()} no legacy settings.json\n`, { flag: 'wx' });
+      createOnly(marker, `${new Date().toISOString()} no legacy settings.json\n`); // w8332: never through a planted link
     } catch {
       // read-only: tried again next start
     }
@@ -1155,7 +1175,7 @@ export function carrySettings(legacy: string, dir: string): string {
   }
   try {
     if (keys.length) writeBeside(to, JSON.stringify(dst, null, 2) + '\n', String(Date.now()));
-    fs.writeFileSync(marker, `${new Date().toISOString()} carried from ${from}: ${keys.join(', ') || 'nothing new'}\n`, { flag: 'wx' });
+    createOnly(marker, `${new Date().toISOString()} carried from ${from}: ${keys.join(', ') || 'nothing new'}\n`);
   } catch (e) {
     return `not carried (${(e as Error).message})`;
   }
@@ -1164,36 +1184,6 @@ export function carrySettings(legacy: string, dir: string): string {
 
 /** Claude Code's project folder name for a working directory. */
 export const projectSlug = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, '-');
-
-/**
- * Part 3: before a conversation resumes in `env`'s folder, copy its transcript (<id>.jsonl and its <id>/ folder: subagents,
- * tool results) from another folder it is in. Copies, never moves: the legacy folder keeps its copy for an older daemon.
- * Returns where it came from, or undefined when nothing was copied (already there, nowhere else, or no move configured).
- */
-export function carryTranscript(cwd: string, sessionId: string, env: Env, home: string): string | undefined {
-  if (!env[LEGACY_VAR] || !/^[A-Za-z0-9_-]{8,80}$/.test(sessionId)) return undefined;
-  const dirs = claudeDirs(env, home);
-  const own = path.join(dirs[0], 'projects');
-  const slug = projectSlug(cwd);
-  if (findTranscript(own, slug, sessionId)) return undefined;
-  for (const d of dirs.slice(1)) {
-    const projects = path.join(d, 'projects');
-    const src = findTranscript(projects, slug, sessionId);
-    if (src) {
-      const f = path.basename(path.dirname(src));
-      const dest = path.join(own, f);
-      fs.mkdirSync(dest, { recursive: true });
-      const side = path.join(projects, f, sessionId);
-      if (fs.existsSync(side)) fs.cpSync(side, path.join(dest, sessionId), { recursive: true, force: false, errorOnExist: false });
-      // the transcript last, through a temporary name: a half copy is never what the CLI resumes
-      const tmp = path.join(dest, `.${sessionId}.jsonl.carry`);
-      fs.copyFileSync(src, tmp);
-      fs.renameSync(tmp, path.join(dest, `${sessionId}.jsonl`));
-      return src;
-    }
-  }
-  return undefined;
-}
 
 /** <projects>/<folder>/<id>.jsonl: the working directory's folder first, then any (a long path's hashed name, a moved sandbox). */
 export function findTranscript(projects: string, slug: string, sessionId: string): string | undefined {

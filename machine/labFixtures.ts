@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { sendChunks } from './review.ts';
+import { linkSame } from '../server/fsLink.ts';
 
 export interface LabFixtureFile {
   name: string;
@@ -143,9 +144,11 @@ export async function installFixture(root: string | undefined, src: string, name
     const tmp = path.join(dir, `.install-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
     try {
       await fs.promises.copyFile(src, tmp, fs.constants.COPYFILE_EXCL);
-      if ((await sha256Of(tmp)) !== want) return { state: 'skipped', why: `the fetched file's SHA-256 is not ${want.slice(0, 12)}…` };
+      const made = await fs.promises.lstat(tmp, { bigint: true });
+      if (!made.isFile() || (await sha256Of(tmp)) !== want) return { state: 'skipped', why: `the fetched file's SHA-256 is not ${want.slice(0, 12)}…` };
       try {
-        await fs.promises.link(tmp, file);
+        // w8365: checked to be the file just copied, not one a link swapped in at the temp name leads to (macOS's link follows it)
+        if (!linkSame(tmp, file, made)) return { state: 'skipped', why: `${tmp} was swapped while it was added` };
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === 'EEXIST') return (await there()) ?? { state: 'skipped', why: `${file} came and went while it was added` };
         throw e;

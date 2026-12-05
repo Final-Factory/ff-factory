@@ -389,3 +389,60 @@ export function writeFresh(file: string, text: string, rename = false): void {
     throw e;
   }
 }
+
+/**
+ * Makes `file` with `text` only if nothing is at its name, never through what is there: on POSIX `wx` (O_CREAT|O_EXCL never
+ * follows a link); on Windows, where `wx` follows a junction or a file link to a missing target and makes that target
+ * (measured in CI, w8299, w8312), the file is made under a name with 24 random hex characters and hard-linked to `file` (a
+ * hard link creates nothing through a taken name, dangling link or junction included: EEXIST), then the temp is removed.
+ * Throws EEXIST when something, a link included, is at the name (w8332).
+ */
+export function createOnly(file: string, text: string): void {
+  if (process.platform !== 'win32') {
+    fs.writeFileSync(file, text, { flag: 'wx' });
+    return;
+  }
+  const own = `${file}.${crypto.randomBytes(12).toString('hex')}.new`;
+  const fd = fs.openSync(own, 'wx');
+  try {
+    try {
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.linkSync(own, file);
+  } finally {
+    try {
+      fs.unlinkSync(own);
+    } catch {
+      // held a moment (a scanner): a stray .new beside it, never a failed write
+    }
+  }
+}
+
+/**
+ * w8365: hard-link `src` at `dst`, then check that `dst` is the file `want` names (its dev and file id, bigint, taken from
+ * the descriptor or lstat the caller made it with). macOS link() follows a symbolic link at `src` (xnu link.2), so a worker
+ * that swaps `src` for a link in a folder it writes, between the caller's look and this link, would have the daemon make
+ * `dst` a second name for any file the link leads to, one the worker may not write, in a folder it may. False when `dst` is
+ * not that file; it is then removed at once when it has another name (such a link always does: the file it leads to keeps
+ * its own), and left when it is a file of one name, which another process put there after the link (a lock's new holder).
+ * A failed link throws, as linkSync does.
+ */
+export function linkSame(src: string, dst: string, want: { dev: bigint; ino: bigint }): boolean {
+  fs.linkSync(src, dst);
+  let st: fs.BigIntStats | undefined;
+  try {
+    st = fs.lstatSync(dst, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (st.isFile() && st.dev === want.dev && st.ino === want.ino) return true;
+  if (st.isFile() && st.nlink < 2n) return false;
+  try {
+    fs.unlinkSync(dst);
+  } catch {
+    // gone already
+  }
+  return false;
+}

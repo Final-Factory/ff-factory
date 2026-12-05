@@ -31,7 +31,7 @@ test('the profile opens only the root folders workers write: no blanket root, no
   assert.ok(!p.includes('(subpath "/Users/p/ffw")'), 'no blanket grant of the root');
   for (const c of ['tmp', 'sandboxes', 'repo', 'cache', 'tools']) assert.ok(p.includes(`(subpath "${path.posix.join('/Users/p/ffw', c)}")`), c);
   for (const c of ['instances', 'demos', 'ben-factory', 'ffu-runners']) assert.ok(!p.includes(path.posix.join('/Users/p/ffw', c)), c);
-  const back = p.lastIndexOf('(deny file-write*');
+  const back = p.lastIndexOf('(deny file-link file-write*\n');
   for (const c of ['daemon', 'secrets']) assert.ok(p.indexOf(path.posix.join('/Users/p/ffw', c)) > back, `${c} only in the read-only block`);
   const f = fenceFor({ setting: 'seatbelt', root: '/r', platform: 'darwin', home: '/h', exists: () => true, getconf: (n) => `/t/${n}`, workFolders: [path.join('/r', 'work', 'temp'), path.join('/r', 'secrets', 'x')] });
   assert.ok(f?.open?.includes('work') && f.open.includes('tmp'));
@@ -47,7 +47,7 @@ test('the profile refuses every write, then allows the worker folders, then take
   };
   assert.ok(at('(allow default)') < at('(deny file-write*)'));
   assert.ok(at('(deny file-write*)') < at('(subpath "/Users/p/ffw/tmp")'));
-  const back = p.lastIndexOf('(deny file-write*');
+  const back = p.lastIndexOf('(deny file-link file-write*\n');
   assert.ok(back > at('(subpath "/Users/p/ffw/tmp")'), 'the read-only denies come after the worker folders (later rules win)');
   assert.ok(p.indexOf(`(subpath "${path.posix.join('/Users/p/ffw', 'repo')}")`) < back, 'the main clone stays writable: worktree git writes its index and objects there');
   for (const s of ['(subpath "/Users/p/ffw/daemon")', '(subpath "/Users/p/ffw/secrets")', '(literal "/Users/p/ffw/root.json")']) assert.ok(at(s) > back, s);
@@ -238,8 +238,8 @@ test("w5563: the profile takes the Claude home's transcripts back after the root
     return i;
   };
   const root = at('  (subpath "/Users/p/ffw/claude")');
-  const deny = at('(deny file-write* (subpath "/Users/p/ffw/claude/projects"))');
-  const own = at(`(allow file-write* (regex #"^/Users/p/ffw/claude/projects/[^/]+/${sid}\\.jsonl$") (regex #"^/Users/p/ffw/claude/projects/[^/]+/${sid}(/|$)"))`);
+  const deny = at('(deny file-link file-write* (subpath "/Users/p/ffw/claude/projects"))');
+  const own = at(`(allow file-link file-write* (regex #"^/Users/p/ffw/claude/projects/[^/]+/${sid}\\.jsonl$") (regex #"^/Users/p/ffw/claude/projects/[^/]+/${sid}(/|$)"))`);
   assert.ok(root < deny && deny < own && own < at('(subpath "/Users/p/ffw/daemon")'), 'later rules win');
   assert.ok(!seatbeltProfile(F).includes('claude/projects'), 'no conversation named: no transcript rule');
   // regex characters in the path are escaped

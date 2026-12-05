@@ -13,11 +13,10 @@
 // checks (machine/benchRunners.ts, w3112, w3195): a listener with a worker (a job) is never touched and is suspended
 // only after its job ends; a listener whose own log says it is taking a job, or has not been idle for SETTLE_MS, waits;
 // and one whose log moved on to a job between the look and the suspend is resumed at once. Nothing is ended, and nothing
-// on GitHub (labels, registration) changes. What is suspended is kept in <root>/tmp/ci-load-gate.json, so a daemon
+// on GitHub (labels, registration) changes. What is suspended is kept in <root>/tmp-daemon/ci-load-gate.json (w8348), so a daemon
 // restarted while they are suspended resumes them.
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
+import { daemonStateFile, readDaemonState, writeDaemonState } from './daemonState.ts';
 import { holdsJob, listenerLog, runnerCensus, type ListenerLog, type RunnerCensus } from './benchRunners.ts';
 import { startedText } from './hostGuard.ts';
 import type { Proc } from './unity.ts';
@@ -67,7 +66,7 @@ export interface LoadGateState {
   /** When the gate last closed or opened. */
   since?: string;
   /** Suspended listeners. Written before each suspend (w5916), so a daemon that dies mid-suspend still resumes it. */
-  suspended: { pid: number; root: string; at: string; mustResume?: boolean }[];
+  suspended: { pid: number; root: string; at: string; mustResume?: boolean; /** w8348: taken from the old <root>/tmp file, which a worker can write. */ old?: true }[];
   hold?: RunnerHold;
   /** w5916: runners whose listener ended while held (a Dev Drive grow ends every process on the drive): started on the lift. */
   startOnLift?: string[];
@@ -250,7 +249,9 @@ export class LoadGate {
     // The hold drains every runner but an operations runner; the CPU gate only its own (w3305).
     const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root)));
     // w7060: mustResume is a listener that took a job as it was suspended and whose resume failed: resumed whatever the gate says.
-    const off = this.st.suspended.filter((p) => p.mustResume || !wants(p.root));
+    // w8348: an entry from the old <root>/tmp file (old) is resumed whatever the gate says, and suspended again by this look if
+    // the gate or a hold wants it: a forged one never stands for a listener that is in fact running (review of w8348)
+    const off = this.st.suspended.filter((p) => p.mustResume || p.old || !wants(p.root));
     if (off.length) await this.resume(off, why);
     this.lifted = false;
     const stale = this.st.suspended.filter((p) => now - Date.parse(p.at) > RECONNECT_AFTER_MS);
@@ -276,7 +277,8 @@ export class LoadGate {
     let tried = false;
     for (const p of list) {
       // the pid may be another program's after a reboot: only a listener of that runner is resumed
-      if (!listening.has(`${p.pid} ${p.root}`)) {
+      // w8348: an entry from the old <root>/tmp file (a worker can write it) never resumes a listener a timed run paused
+      if (!listening.has(`${p.pid} ${p.root}`) || (p.old && this.d.othersPaused?.().has(p.pid))) {
         this.retry.delete(p.pid);
         continue;
       }
@@ -453,11 +455,34 @@ export function winSuspendScript(pid: number, resume: boolean): string {
   ].join('\n');
 }
 
-export const loadGateFile = (root: string) => path.join(root, 'tmp', 'ci-load-gate.json');
+/** w8348: the state file's name, in the daemon's own temp folder (machine/daemonState.ts). */
+export const LOAD_GATE_STATE = 'ci-load-gate.json';
 
-export function readLoadGateFile(root: string): LoadGateState | undefined {
+/** w8348: in <worker root>/tmp-daemon, which no worker writes; it was <worker root>/tmp, which a worker can write. */
+export const loadGateFile = (root: string) => daemonStateFile(root, LOAD_GATE_STATE);
+
+/**
+ * The gate's kept state. w8348: read once from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts); a worker
+ * may have written that file, so of it only the suspended listeners are taken (an `at` that parses and is not in the
+ * future), each marked old; the gate starts open (a forged `closed` would drain the gated runners): the first look resumes it, only while its pid is that runner's listener and no timed
+ * run paused it, and suspends it again if the gate or a hold wants it. Its hold is not
+ * taken (the portal repeats its word within minutes) and its startOnLift is not (start() runs a runner folder's run.cmd: a
+ * forged folder would be run as the daemon); each dropped runner is named in the log, to start by its own service.
+ */
+export function readLoadGateFile(root: string, log: (t: string) => void = () => undefined): LoadGateState | undefined {
   try {
-    return JSON.parse(fs.readFileSync(loadGateFile(root), 'utf8')) as LoadGateState;
+    const { text, old } = readDaemonState(root, LOAD_GATE_STATE, log);
+    if (text === undefined) return undefined;
+    const s = JSON.parse(text) as LoadGateState;
+    if (!old) return s;
+    const suspended = (Array.isArray(s?.suspended) ? s.suspended : [])
+      .filter((p) => Number.isInteger(p?.pid) && p.pid > 0 && typeof p?.root === 'string' && typeof p?.at === 'string' && Date.parse(p.at) <= Date.now())
+      .map((p) => ({ pid: p.pid, root: p.root, at: p.at, ...(p.mustResume === true ? { mustResume: true } : {}), old: true as const }));
+    const lift = Array.isArray(s?.startOnLift) ? s.startOnLift.filter((r) => typeof r === 'string') : [];
+    if (lift.length) log(`ci load gate: the old <root>/tmp/${LOAD_GATE_STATE} named ${lift.length} runner(s) to start when the hold lifts (${lift.join(', ').slice(0, 300)}): not taken from a file a worker can write; start each by its own service if it is down (w8348)`);
+    const out: LoadGateState = { closed: false, suspended }; // the gate closes again by itself under load
+    writeLoadGateFile(root, out, log);
+    return out;
   } catch {
     return undefined;
   }
@@ -466,10 +491,8 @@ export function readLoadGateFile(root: string): LoadGateState | undefined {
 export function writeLoadGateFile(root: string, s: LoadGateState, log: (t: string) => void = () => undefined) {
   const file = loadGateFile(root);
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(s));
-    fs.renameSync(tmp, file);
+    // w8340: never through a link planted in the folder; w8348: in tmp-daemon (machine/daemonState.ts writeDaemonState)
+    writeDaemonState(root, LOAD_GATE_STATE, JSON.stringify(s));
   } catch (e) {
     log(`ci load gate: could not write ${file}: ${(e as Error).message}`);
   }

@@ -7,8 +7,10 @@
  * no write; measured on m5 under Seatbelt). The lock files and the claims folders must then be there already:
  * `ensureBuildGateFiles` makes them, as the daemon, for the enforcing fence to call before it starts fenced workers.
  */
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLink } from '../server/fsLink.ts';
 
 /** ffuSlots.ts FFU_SLOTS_DIR (not imported: that module starts git and the spawn thread). */
 const FFU_SANDBOXES = 'ffu-sandboxes';
@@ -35,7 +37,10 @@ export interface BuildGateFiles {
  * Make, as the daemon, what a fenced worker's gate needs and may not make: `build-gate`, `build-gate/claims`, each
  * sandbox's `claims/<id>` and the lock files `admit.lock` and `slot-1.lock` .. `slot-<slots>.lock`. Never through a link:
  * each folder is checked with lstat before it is made, then the claims folder's real path is compared, and a lock file
- * is made with O_EXCL (a link planted at its name is left alone and reported). Makes nothing that is there already.
+ * is made new: on POSIX with O_EXCL, which never follows a link; on Windows, where O_EXCL follows a junction or a file link
+ * to a missing target and makes that target (measured in CI, w8299, w8312), under a random name and hard-linked to its own
+ * (a hard link creates nothing through a name that is taken, dangling link or junction included: EEXIST, measured in CI for
+ * w8312). Either way a link planted at a lock's name is left alone and reported. Makes nothing that is there already.
  */
 export function ensureBuildGateFiles(root: string, sandboxes: readonly string[], slots: number = BUILD_GATE_SLOTS): BuildGateFiles {
   const out: BuildGateFiles = { made: [], skipped: [] };
@@ -69,12 +74,31 @@ export function ensureBuildGateFiles(root: string, sandboxes: readonly string[],
   const locks = ['admit', ...Array.from({ length: Math.max(0, Math.floor(slots)) }, (_, i) => `slot-${i + 1}`)];
   for (const name of locks) {
     const f = path.join(gate, `${name}.lock`);
+    const excl = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
+    // w8312: on Windows the temp has 24 random hex characters, so nothing can be planted at its name before it is made
+    const own = process.platform === 'win32' ? `${f}.${randomBytes(12).toString('hex')}.new` : undefined;
+    let made = false;
     try {
-      fs.closeSync(fs.openSync(f, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644));
+      if (own === undefined) fs.closeSync(fs.openSync(f, excl, 0o644));
+      else {
+        fs.closeSync(fs.openSync(own, excl, 0o644));
+        made = true;
+        fs.linkSync(own, f);
+      }
       out.made.push(f);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      if (!fs.lstatSync(f).isFile()) out.skipped.push(`${f}: a link or no file`);
+      if ((own !== undefined && !made) || (e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      // isLink: a dangling junction on a ReFS Dev Drive answers lstat with ENOENT (fsLink.ts)
+      const st = fs.lstatSync(f, { throwIfNoEntry: false });
+      if (isLink(f) || !st?.isFile()) out.skipped.push(`${f}: a link or no file`);
+    } finally {
+      if (made && own !== undefined) {
+        try {
+          fs.rmSync(own, { force: true });
+        } catch {
+          // held a moment (a scanner): a stray .new beside the lock, never a failed gate
+        }
+      }
     }
   }
   for (const s of sandboxes) {

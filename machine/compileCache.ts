@@ -10,8 +10,9 @@ import { runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from './
  * disk level at `<root>/cache/sccache` and, when a LAN cache server is configured and answers, a WebDAV level behind it.
  * Every build writes the disk level, the slots here included (w8290, lothsahn 2026-12-04: "Accept the risk, let every build write
  * to it."): a build that was tampered with can leave an entry that a later build on the same machine reuses, an accepted risk.
- * Except a slot while the shared lock is in effect "on": the folder stays locked then (an unfenced sccache, a CI runner's, follows
- * links a worker could plant in a folder it writes, review w8290), and the slot reads it only (writableDir).
+ * Under the shared lock "on" too (w8290, lothsahn 2026-12-05: "Fix the caches and just make them work"); a slot that still
+ * cannot write it (writableDir) reads it only. w8297 fences the CI runners' sccache on macOS and Linux against links a worker
+ * could plant there; Windows runners are unfenced, an accepted risk (follow-up w8365).
  * Only CI builds of merged main write the remote level; the slots' remote level is READ_ONLY, always.
  *
  * daemon.json `compileCache` (machine.json's daemon section) is the one setting: `url` the LAN cache server (absent: no remote
@@ -89,8 +90,20 @@ export const ciCargoEnv = (): Record<string, string> => ({ ...COMPILE_CACHE_CI_C
 export const cargoVarUnhashed = (name: string): boolean =>
   name === 'CARGO_MAKEFLAGS' || name === 'CARGO_TARGET_DIR' || name === 'CARGO_ENCODED_RUSTFLAGS' || name.startsWith('CARGO_REGISTRIES_') || name.startsWith('CARGO_BUILD_');
 
+/**
+ * w8324: on Windows, the slot's cargo home's path out of what rustc records, as ffu's ci.yml does in the gate, check and test on
+ * Windows with the runner's. A proc-macro's metadata carries the absolute paths of its registry sources, and sccache hashes a
+ * proc-macro by that metadata, so a slot with its own cargo home missed every crate that uses a derive macro, and the crates after
+ * them: 138 of 429 Rust compiles on BEAST against CI's entries. Both sides remapped to /cargo: 423 of 427 hit (measured). The
+ * flag's path is a base dir of the cache (the slot's cargo home), so the variable's value hashes the same as CI's. Only the
+ * Windows MSVC target: Linux and macOS CI do not set it yet (FFBox's warm workspaces on Linux are built without it). ffu's
+ * ci.yml (gate, check, test), repeat.yml and culprit.yml set it on Windows after rust-cache's start.
+ */
+export const CARGO_HOME_REMAP_VAR = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS';
+export const cargoHomeRemap = (cargoHome: string): string => `--remap-path-prefix=${fwd(cargoHome)}=/cargo`;
+
 /** The CARGO_* names `take` sets itself (the slot's own checkout, target and home), which cargoEnv may not name. */
-const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DIR']);
+const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DIR', CARGO_HOME_REMAP_VAR]);
 
 /** What sccache's server of a slot is told, in every set of lines (the names `unset` after a take that sets none of them). */
 export const SLOT_SCCACHE_NAMES = [
@@ -190,6 +203,23 @@ export function runnerPairs(pairs: [string, string][], own: () => string | undef
   const exe = own();
   if (!exe) return [];
   return pairs.map(([k, v]) => (k === 'FF_SCCACHE' ? [k, exe] : [k, v]));
+}
+
+/**
+ * w8297: on Linux, runnerPairs' pairs plus FF_COMPILE_CACHE_FENCE, the daemon's own ff-landlock.py (FF_LANDLOCK, in the app
+ * folder, which no worker can write). ci-actions' rust-cache.sh runs the job's sccache server on the machine's folder, and its
+ * stop step's copy and trim, in that fence, writing only that folder and the job's own (the copy and trim: a folder of the fence's
+ * own): a link a worker planted in the folder under sharedLock off or warn (at CACHEDIR.TAG, at an entry folder, or swapped in
+ * during the job) leads them outside the job nowhere. A
+ * Linux runner given no fence does not use the machine's folder (rust-cache.sh fails closed). macOS: rust-cache.sh uses
+ * /usr/bin/sandbox-exec, so no name is given. Windows: none (a worker at Low integrity cannot make such a link,
+ * but can move in one a Medium process made in its folder, measured in CI, server/w8297LinkFence.test.ts; a route inside the
+ * runner port's, which lothsahn accepted in w8219, pending their word that it covers this: docs/ffu-sandboxes.md "The compile cache", follow-up w8365). The cleared pairs of `off` get the name empty.
+ */
+export function withRunnerFence(pairs: [string, string][], platform: NodeJS.Platform, fence: string): [string, string][] {
+  if (platform !== 'linux' || !pairs.length) return pairs;
+  const on = pairs.some(([k, v]) => k === 'FF_SCCACHE' && v);
+  return [...pairs, ['FF_COMPILE_CACHE_FENCE', on ? fence : '']];
 }
 
 /**
@@ -584,11 +614,14 @@ export function writeConfFile(file: string, text: string): void {
  */
 export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   const { sccache, dir, url } = i.env;
-  const cargo = i.env.cargoEnv ?? ciCargoEnv();
+  const cargo: Record<string, string> = { ...(i.env.cargoEnv ?? ciCargoEnv()) };
+  // cargo splits the variable on whitespace, so a cargo home with a space would break every rustc call: not remapped (CI's step
+  // skips it the same way)
+  if (i.platform === 'win32' && i.cargoHome && !/\s/.test(i.cargoHome)) cargo[CARGO_HOME_REMAP_VAR] = cargoHomeRemap(i.cargoHome);
   // A machine with no compile cache set (no program, folder or server in the environment: nothing was ever configured here) gets no
   // line at all, as before w7864; one that has it set and could not use it clears what an earlier take left in the shell.
   const configured = Boolean(sccache || dir || url);
-  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo))].join(' ')}`];
+  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo)), ...(i.platform === 'win32' && !(CARGO_HOME_REMAP_VAR in cargo) ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`];
   if (!sccache || !dir) return none();
   const n = /^slot(\d+)$/.exec(i.slot)?.[1];
   if (n === undefined) return none();
