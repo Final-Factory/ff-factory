@@ -533,8 +533,9 @@ export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr
     // a Low-fenced worker (BEAST) may not create a folder in the Medium-labelled machine cache: every C/C++ compile (meshopt's
     // cc-rs step) failed with a cache error. Direct mode changes the C/C++ object key (gcc/clang preprocess with -P, MSVC with
     // -EP, only when it is off), so the runners turn it off too (ffu's ci.yml and repeat.yml env, w8432): with it on there and
-    // off here a slot hit 0 of ffu's 74 C/C++ objects (w8324, BEAST); off on both sides, 74 of 74 from another checkout, cargo
-    // home and target (measured on LothDesktop). Change both together. Rust keys do not read it. Every OS alike. Still off since
+    // off here a clean BEAST slot hit 0 of ffu's 74 C/C++ objects (w8324). A test crate of ffu's three cc-rs crates, measured on
+    // LothDesktop: writer on and reader off, 0 of 74; both off, 74 of 74 from another checkout, cargo home and target (a slot
+    // against CI's own entries is w8432's check). Change both together. Rust keys do not read it. Every OS alike. Still off since
     // the slots write (w8290): turning it on would also need the preprocessor folder writable on every fence.
     ['SCCACHE_DIRECT', 'false'],
   ];
