@@ -143,7 +143,7 @@ const removeOut = ps(`& ${q(firewall)} -Root ${q(players)} -RemoveGone`).trim();
 console.log(removeOut);
 const left = ps(`@(Get-NetFirewallRule -DisplayName '${T} *' -ErrorAction SilentlyContinue | ForEach-Object { $_.DisplayName })`).split(/\r?\n/).filter(Boolean).sort();
 check(left.join(',') === [`${T} editor there`, `${T} gone block`, `${T} gone in a group`, `${T} gone port 22`].sort().join(','), '6. -RemoveGone deleted the two rules on the gone program and kept the present editor\'s, the group\'s, the Block and the port-22 rule', left.join(' ; '));
-check(/removed: .*\| w8483 e2e gone tcp \|/.test(removeOut) && /removed: .*\| w8483 e2e gone udp \|/.test(removeOut) && /kept \(names port 22 or sshd\): .*w8483 e2e gone port 22/.test(removeOut), '6. it says each rule it removed (id, name, path) and the port-22 one it kept', '');
+check(/removed: .*\| w8483 e2e gone tcp \|/.test(removeOut) && /removed: .*\| w8483 e2e gone udp \|/.test(removeOut) && /kept \(port 22, sshd, or its ports unread\): .*w8483 e2e gone port 22/.test(removeOut), '6. it says each rule it removed (id, name, path) and the port-22 one it kept', '');
 check(ownIds() === ownBefore && ownBefore.length > 0, "6. the install's own group rules are not emptied or made again (the same rule ids)", `${ownBefore.split(',').length} before`);
 ps(`Get-NetFirewallRule -DisplayName '${T} *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`);
 
