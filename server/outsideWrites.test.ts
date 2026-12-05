@@ -124,7 +124,6 @@ const KNOWN: Record<string, [number, string]> = {
   'server/appConfig.ts': [1, 'the no-root default config folder'],
   'server/cleanup.ts': [4, 'reads: measures Unity\'s caches; w6000: the system temp rules (systemTempDir)'],
   'server/cliTranscript.ts': [2, 'reads only: Claude Code\'s folder where CLAUDE_CONFIG_DIR is unset, and the legacy ~/.claude a pre-w5305 transcript is in'],
-  'server/sessions.ts': [1, 'reads only (w5305): the legacy ~/.claude a resumed pre-switch transcript is copied from, into <root>/claude'],
   'server/daemonReads.ts': [1, 'guard: reads only'],
   'server/discordConfig.ts': [2, 'reads the ffdiscord config'],
   'server/guard.ts': [6, 'guard: path lists only'],
