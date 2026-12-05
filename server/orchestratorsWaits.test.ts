@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.ts';
 import { promptText, reportClip, SessionManager, setQueryForTesting, type SessionHandle } from './sessions.ts';
-import { MachineManager, STANDING_CAP_NO_POOL, agentCap, type RemoteSession } from './machines.ts';
+import { LONG_RUN_FRESH_MS, MachineManager, STANDING_CAP_NO_POOL, agentCap, type RemoteSession } from './machines.ts';
 import { Agents } from './agents.ts';
 import { SpendStore } from './spend.ts';
 import { Identity } from './identity.ts';
@@ -1760,6 +1760,56 @@ test('w1166: a worker whose process outlived a daemon update restarts on the new
   assert.match(move({ ranOn: undefined }) ?? '', /started on FF Factory from before w1166/, 'a process from before ranOn was recorded counts as other code');
   hello.daemon = undefined;
   assert.equal(move({}), undefined, 'the machine did not say what it runs: nothing to compare');
+});
+
+test('w8417: a worker a night runs under is not restarted onto new code (w1166) while the night runs; its message goes to the process it has, and the move comes once the night is over', async (t) => {
+  const { store, sessions, machines, dispatcher, chat, call } = await setupOnMachine(t);
+  // 2026-12-05 09:33:25Z on LothDesktop: the portal stopped worker 1dd88208's idle process (w8398's night started under it at
+  // 08:00Z) to start it again on c4214e6, and Windows ended the night with it in BAL-early-economy-gatling (w8414).
+  const OLD = '62a794d000000000000000000000000000000000';
+  const NEW = 'c4214e6000000000000000000000000000000000';
+  const hello = (machines as unknown as { hellos: Map<string, { daemon?: string }> }).hellos.get('pc')!;
+  hello.daemon = OLD;
+  await call(chat(BEN).info, 'request_work', { title: 'Nightly e2e run', brief: 'Run the night.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Run the night', title: 'Nightly', work_id: 'w1' });
+  assert.equal(started.isError, false, started.text);
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const w = sessions.get(id);
+  await until('idle on the old code', () => w.info.status === 'idle' && w.info.ranOn === OLD);
+  const restarts = () => store.readTranscript(id).filter((e) => e.kind === 'system' && /Its process stops and starts again/.test((e as { text: string }).text)).length;
+  const user = (text: string) => store.readTranscript(id).find((e) => e.kind === 'user' && (e as { text: string }).text.includes(text)) as { text: string } | undefined;
+
+  // The night runs under it (its daemon's stats say so), and the machine updates.
+  const night = 'night 2026-12-05 (w8398), attempt 1, step BAL-early-economy-gatling, pid 58300';
+  machines.noteLongRuns('pc', [{ session: id, what: night }]);
+  assert.equal(machines.longRunOf('pc', id), night);
+  hello.daemon = NEW;
+  const r = await call(dispatcher().info, 'message_agent', { session_id: id, text: 'Check the night.', work_id: 'w1' });
+  assert.equal(r.isError, false, r.text);
+  await until('the check-in ran', () => w.info.status === 'idle' && !!user('Check the night.'));
+  assert.equal(restarts(), 0, 'no restart while the night runs');
+  assert.equal(w.info.ranOn, OLD, 'the turn ran in the process it had, on the code it started on');
+  assert.doesNotMatch(user('Check the night.')!.text, /\[updated\]/);
+  const move = (i: Partial<SessionInfo> = {}) => (sessions as unknown as { codeMove(s: SessionHandle): string | undefined }).codeMove({ info: { ...w.info, ...i }, live: true } as unknown as SessionHandle);
+  assert.equal(move(), undefined, 'held');
+  // Nor is it moved onto another person's account (w1076) while the night runs.
+  const acct = () => (sessions as unknown as { accountMove(s: SessionHandle): string | undefined }).accountMove({ info: { ...w.info, ranFor: 'lothsahn' }, live: true } as unknown as SessionHandle);
+  assert.equal(acct(), undefined, 'no account move during the night');
+  // Only its own machine's report holds it: another machine naming this session holds nothing.
+  machines.noteLongRuns('other', [{ session: id, what: night }]);
+  machines.noteLongRuns('pc', []);
+  assert.match(move() ?? '', /restarts on the new code/, 'the night over: it moves');
+  assert.match(acct() ?? '', /\(w1076\)/, 'and the account move comes too');
+  // A report older than LONG_RUN_FRESH_MS (the link down) holds nothing either.
+  machines.noteLongRuns('pc', [{ session: id, what: night }], Date.now() - LONG_RUN_FRESH_MS - 1000);
+  assert.match(move() ?? '', /restarts on the new code/, 'a stale report holds nothing');
+
+  // The night ended (its daemon's next stats name none): the next message restarts it on the new code first, as w1166.
+  machines.noteLongRuns('pc', []);
+  await call(dispatcher().info, 'message_agent', { session_id: id, text: 'The night is done.', work_id: 'w1' });
+  await until('the turn ran on a new process', () => w.info.ranOn === NEW && w.info.status === 'idle' && !!user('The night is done.'));
+  assert.equal(restarts(), 1, 'one restart, after the night');
+  assert.match(user('The night is done.')!.text, /^\[updated\]/);
 });
 
 test('w1076: sessionPerson: the person of the requests in hand, never the session\'s starter; a mixed session keeps the person it ran for', () => {

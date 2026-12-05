@@ -110,6 +110,11 @@ export interface MoveFacts {
   canSave: boolean;
   /** A timed run from its sandbox holds its computer's bench lock now (benchLockIn). */
   benchHeld?: boolean;
+  /**
+   * w8425: a night runs under its live process (its daemon's stats, Machines.longRunOf, w8417), in words. A move stops that
+   * process, and on Windows its job object ends the night with it (w8414).
+   */
+  longRun?: string;
   requests: readonly MoveRequest[];
   places: readonly Computer[];
   prefs: PlacementPrefs;
@@ -139,6 +144,10 @@ export type MoveDecision = { move: { to: string; why: string } } | { stay: strin
 export function moveDecision(f: MoveFacts): MoveDecision {
   const here = placeId(f.machine);
   if (!f.requests.length) return { none: 'it serves no open request' };
+  // w8425: never while a night runs under its process (a report names live processes only, released or not). The room move
+  // (w2046) fires on machine load too ("N agents mid-turn"), and its message waits for a seat on its own computer; the deploy
+  // move (w5328) resumes it where it is; the timed pre-empt leaves it be. Not an away move: its computer's report is stale.
+  if (f.longRun && !f.away) return { stay: `${f.longRun} runs under its process (w8425): a move stops that process, and the night with it` };
   if (f.benchHeld && !f.away) return { stay: `a timed run from its sandbox holds ${here}'s bench lock: its numbers compare only with ${here}'s own` };
   // w2304: a leg of a pair run under way (no leg has reported) never moves alone: its game is joined to the other legs', and
   // w2271's client leg was moved three times mid-run (09:14Z, 09:45Z, 11:04Z on 2026-10-26), each move cutting the run. It

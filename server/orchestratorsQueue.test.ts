@@ -37,7 +37,7 @@ import { benchLockIn, type BenchState, type BusyJob, type Machine, type MachineS
 import { LIVE_HOLD_MS, releaseWhy } from './placeAgain.ts';
 import { ReportStore } from './reports.ts';
 import { reportProblem } from './ledgerRules.ts';
-import { MOVE_AFTER_MS } from './resumeMove.ts';
+import { HOME_WAIT_MS, MOVE_AFTER_MS, ROOM_WAIT } from './resumeMove.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { PR2395_DIFF, W1958_0459, W1958_1632, W2651_0457, W2651_2051 } from './priorDecisions.fixtures.ts';
 import { startTestMachine, type TestMachineOptions } from './testMachine.ts';
@@ -255,6 +255,72 @@ test('w2046: a released worker whose resume waits for room on its full computer 
   assert.match(w.log.join('\n'), /moved from pc\/alpha to beast \(w2046\), from branch w1-move/);
   full.placeFull = placeFull;
 });
+
+for (const [what, hold] of [
+  ['the portal counts its agent cap full', '6 agents mid-turn on pc, in sandboxes and standing agents together (its agent cap 6)'],
+  ["its daemon refused the start at its cap", "6 agents mid-turn on pc by its daemon's count (it refused the start: already 6 agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap 6))"],
+] as const) for (const withNight of [true, false]) {
+  test(withNight ? `w8425: a worker a night runs under, whose message waits on its full computer (${what}), is not moved by the w2046 room move, even past the w5942 home wait: its process and the night live on, and the message goes to it once there is room` : `w8425 (control): with no night under it, the same wait (${what}) moves the worker by the w2046 room move, stopping its process`, async (t) => {
+    // The w8417 review's finding 4: ROOM_WAIT (resumeMove.ts) reads the agent-cap holds ("N agents mid-turn on X"), machine
+    // load and no person's hold, and placeFull asks them of a live idle worker too; moveForRoom stops the worker's process, and
+    // on Windows its job object ends the night with it (w8414).
+    const env = await setupOnMachine(t);
+    const { store, machines, sessions } = env;
+    const beast = await startTestMachine(machines, { id: 'beast', sandboxes: ['slot1'] });
+    env.closers.push(() => beast.stop());
+    putRequests(store, [{ id: 'w1', by: BEN, status: 'active' }]);
+    const a = await startedFor(env, 'w1');
+    // Its branch is pushed and tracks its own remote branch (the git facts its daemon reports), so nothing else keeps it home.
+    beast.repos.git(beast.repos.main, 'push', '-q', 'origin', 'master:refs/heads/sandbox/alpha');
+    const pushed = () => {
+      const m = store.machines.get('pc')!;
+      const sb = m.sandboxes!.find((x) => x.id === 'alpha')!;
+      sb.git = { branch: 'sandbox/alpha', upstream: 'origin/sandbox/alpha', ahead: 0, behind: 0, dirty: 0, untracked: 0, at: new Date().toISOString() };
+      store.putMachine(m);
+    };
+    pushed();
+    const h = sessions.sessions.get(a.id)!;
+    await until('idle with its process up', () => h.live && a.info.status === 'idle');
+    const night = 'night 2026-12-05 (w8398), attempt 1, step BAL-early-economy-gatling, pid 58300';
+    const report = (at = Date.now()) => machines.noteLongRuns('pc', withNight ? [{ session: a.id, what: night }] : [], at);
+    report();
+    const full = sessions as unknown as { placeFull?: (s: { info: SessionInfo }) => string | undefined };
+    const placeFull = full.placeFull!.bind(sessions);
+    let busy = true;
+    assert.match(hold, ROOM_WAIT, 'the cap hold is a room wait');
+    full.placeFull = (s) => (s.info.machineId === 'pc' && busy ? hold : placeFull(s));
+    t.after(() => (full.placeFull = placeFull));
+    sessions.send(a.id, 'Check the night.');
+    const t0 = Date.now();
+    sessions.drain(t0);
+    for (const at of [t0 + MOVE_AFTER_MS + 1000, t0 + HOME_WAIT_MS + MOVE_AFTER_MS + 1000, t0 + 3 * HOME_WAIT_MS]) {
+      // The night is reported with each drain, as the daemon's stats every 15 s keep it (its freshness, LONG_RUN_FRESH_MS, is
+      // tested in orchestratorsWaits.test.ts w8417).
+      report(at);
+      pushed();
+      sessions.drain(at);
+      await env.agents.settled();
+    }
+    if (!withNight) {
+      // The control: with no night under it, the same wait moves it (w2046), stopping its process.
+      assert.ok(store.work.get('w1')!.sessionIds.some((id) => store.sessions.get(id)?.machineId === 'beast'), 'moved to beast (a stay says why in the log above)');
+      assert.equal(a.info.movedAway?.to, 'beast');
+      assert.ok(!h.live, 'its process stopped');
+      return;
+    }
+    assert.ok(h.live, 'its process (and the night under it) lives');
+    assert.equal(a.info.movedAway, undefined, 'not moved away');
+    assert.ok(!store.work.get('w1')!.sessionIds.some((id) => store.sessions.get(id)?.machineId === 'beast'), 'no session on beast');
+    assert.ok(store.work.get('w1')!.sessionIds.includes(a.id), 'still its worker');
+    assert.ok(sessions.queued().some((q) => q.id === a.id), 'its message waits for room at home');
+    // Room at home: the message goes to the process it has.
+    busy = false;
+    report();
+    sessions.drain();
+    await until('the message reached its process', () => store.readTranscript(a.id).some((e) => e.kind === 'user' && (e as { text: string }).text.includes('Check the night.')));
+    assert.ok(h.live && a.info.movedAway === undefined);
+  });
+}
 
 test('w2043: a pilot worker whose PR merged goes on in a fresh session at its next message; its check-in moves there, the old session ends', async (t) => {
   const { store, sessions, agents, cfg, dispatcher, chat, call } = await setupOnMachine(t);

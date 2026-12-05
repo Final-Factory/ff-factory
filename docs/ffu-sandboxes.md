@@ -908,7 +908,7 @@ reachable. Workers off that LAN build as they did before.
   is there, so the exit status says nothing), the pinned version 0.20.1 and the slot's place. On the local level alone the
   place is `cache_location`, `Local disk: "<SCCACHE_DIR>"`. With the remote level `cache_location` is only
   "Multi-level (2 levels)", which names no folder, so the identity is the server's `basedirs` (the program adds a trailing
-  slash to each) against the slot's `SCCACHE_BASEDIRS`, its own checkout and CARGO_HOME, on the local level too since w8290. Anything
+  slash to each) against the slot's `SCCACHE_BASEDIRS`, its own checkout, CARGO_HOME and target's folder, on the local level too since w8290. Anything
   else is no server: one on the port with other base dirs (a runner's, which a local process pointed at) is refused; before w8290
   a runner's was told apart by its READ_WRITE mode, which every slot now has too. If the server cannot be had with the remote level, a take
   stops it and tries once more with the local level alone, and says so; only when that fails too is there no cache. The server
@@ -918,7 +918,7 @@ reachable. Workers off that LAN build as they did before.
   answers cannot hang a take: every wait has a cap (the probe 6 s, a check of the server 2 s, a stop 3 s, a start 4 s), so a take is
   done within 28 s at the very worst (the probe, then two tries of 2 + 3 + 4 + 2 s, the second only with the remote level) and a `where`, which stops nothing, within 18 s (the probe and two tries of 4 + 2 s); a take with no cache server is 11 s at most. Then it prints no sccache line and one warning on
   stderr, and the build is a plain build. The lines: `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=<gb>G` (daemon.json's `gb`, 10 by default),
-  `SCCACHE_LOCAL_RW_MODE=READ_WRITE` (w8290), `SCCACHE_BASEDIRS` (the slot's checkout and its CARGO_HOME, joined with `;` on Windows and
+  `SCCACHE_LOCAL_RW_MODE=READ_WRITE` (w8290), `SCCACHE_BASEDIRS` (the slot's checkout, its CARGO_HOME and, since w8324, the slot folder that holds its `target`, so build scripts' OUT_DIR paths strip to `target/...` as in CI, whose target is `<checkout>/target`; joined with `;` on Windows and
   `:` elsewhere), `SCCACHE_SERVER_PORT` (the slot's registry port), `SCCACHE_IDLE_TIMEOUT=600`, `SCCACHE_ALLOW_INCREMENTAL=1` and
   `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (a server's own I/O error does not fail the build) and `SCCACHE_DIRECT=false` (w8218: no
   preprocessor cache mode for C/C++; sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, which a
