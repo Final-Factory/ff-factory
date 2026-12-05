@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -30,7 +30,9 @@ import { reservePort } from './testPorts.ts';
  */
 
 /** What a take that sets up no cache says: nothing of an earlier take stays in the shell. */
-const UNSET = `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES].join(' ')}`;
+const unsetFor = (platform: NodeJS.Platform) => `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES, ...(platform === 'win32' ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`;
+/** The unset of `lines()`, which takes as Windows; a take of the real platform (process.platform) has `unsetFor` of its own. */
+const UNSET = unsetFor('win32');
 const OK = { ready: () => ({ ok: true, why: 'stamped' }) };
 /** The ports are the Windows form of a slot's server address; the other OSes' is a socket (the tests of `take` on linux and macOS). */
 const ENV = { sccache: '/w/tools/sccache-0.20.1/sccache', dir: '/w/cache/sccache', gb: 10, ports: { '2': 4702, '3': 4703, '12': 4712 } };
@@ -127,12 +129,13 @@ test('take (Windows, a port per slot): the local level alone, READ_WRITE at the 
     'export SCCACHE_DIRECT=false',
     'export CARGO_PROFILE_DEV_DEBUG=line-tables-only',
     "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'",
+    "export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='--remap-path-prefix=/w/cache/cargo=/cargo'",
   ]);
   assert.deepEqual(said, []);
   assert.deepEqual(probed, [], 'no url: no probe');
   assert.equal(started.length, 1, 'one start');
   assert.equal(started[0]!.exe, '/w/tools/sccache-0.20.1/sccache');
-  assert.deepEqual(started[0]!.env, Object.fromEntries(out.slice(1, -2).map((l) => /^export (\w+)=(.*)$/.exec(l)!.slice(1, 3) as [string, string]).map(([k, v]) => [k, v.replace(/^'|'$/g, '')])), 'the server gets the lines\' environment, so it is the one the build will talk to');
+  assert.deepEqual(started[0]!.env, Object.fromEntries(out.slice(1).filter((l) => !l.startsWith('export CARGO_')).map((l) => /^export (\w+)=(.*)$/.exec(l)!.slice(1, 3) as [string, string]).map(([k, v]) => [k, v.replace(/^'|'$/g, '')])), 'the server gets the lines\' environment, so it is the one the build will talk to');
   assert.match(lines({ slot: 'slot12' }).out.join('\n'), /SCCACHE_SERVER_PORT=4712/);
   assert.match(lines({ cargoHome: undefined }).out.join('\n'), /SCCACHE_BASEDIRS='\/w\/ffu-sandboxes\/slot3\/ffu'/);
 });
@@ -152,7 +155,7 @@ test('take on Linux: the server is an abstract UNIX socket of the holder\'s own 
   assert.equal(addrText({ uds: want }), `abstract socket @${want.slice(4)}`);
   for (const missing of [{ holder: undefined }, { tmp: undefined }]) {
     const none = lines({ platform: 'linux', ...missing, ...('tmp' in missing ? {} : { tmp }), ...('holder' in missing ? {} : { holder: HOLDER }) });
-    assert.deepEqual(none.out, [UNSET]);
+    assert.deepEqual(none.out, [unsetFor('linux')]);
     assert.deepEqual(none.started, []);
     assert.match(none.said.join(''), /WARNING: slot3's compile cache server needs the session that takes it \(FF_SESSION_ID\) and the slot's temp folder: this build runs without the compile cache/);
   }
@@ -173,7 +176,7 @@ test('take on macOS: the server is a path socket in the holder\'s own folder of 
   assert.equal(addrText(want), `socket ${want.uds}`);
   const long = `/${'x'.repeat(80)}`;
   const l = lines({ platform: 'darwin', tmp, sock: long, holder: HOLDER });
-  assert.deepEqual(l.out, [UNSET]);
+  assert.deepEqual(l.out, [unsetFor('darwin')]);
   assert.deepEqual(l.started, []);
   assert.match(l.said.join(''), /WARNING: the socket path in \/x+ is longer than 103 bytes: this build runs without the compile cache/);
   assert.equal(slotServerAddr({ platform: 'darwin', tmp, sock: `/${'x'.repeat(50)}`, holder: HOLDER }) !== undefined, true, 'a path that fits');
@@ -223,7 +226,7 @@ const CONF_LINE = (tmp: string | undefined) => `export SCCACHE_CONF='${CONF_PATH
 test('take: a server that answers puts the WebDAV level in the slot\'s conf file (READ_ONLY too, writes failing quietly, the endpoint and key prefix of ci-actions\' rust-cache.sh) and exports SCCACHE_CONF, not the WebDAV variables', () => {
   const { out, probed, started, tmp } = lines({ env: { ...ENV, url: 'http://192.168.1.5:8791' } });
   assert.deepEqual(probed, ['http://192.168.1.5:8791'], 'one probe');
-  assert.deepEqual(out.slice(10, -2), [
+  assert.deepEqual(out.slice(10).filter((l) => !l.startsWith('export CARGO_')), [
     CONF_LINE(tmp),
     'export SCCACHE_SKIP_CACHE_CHECK=true',
     'export SCCACHE_CACHE_READ_TIMEOUT_SECS=2',
@@ -284,7 +287,7 @@ test('take: a server that does not answer leaves the local level alone and says 
   let tries = 0;
   const { out, said, started, tmp } = lines({ env: { ...ENV, url: 'http://10.0.0.9:8791' }, probe: () => (tries++, false) });
   assert.equal(tries, 1);
-  assert.equal(out.length, 13, 'the local level\'s twelve and SCCACHE_CONF');
+  assert.equal(out.length, 14, 'the local level\'s twelve, the cargo home remap (w8324) and SCCACHE_CONF');
   assert.ok(out.includes(CONF_LINE(tmp)));
   assert.ok(!out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'the file says local only, so a server that a build\'s client starts later has no remote level either');
@@ -309,7 +312,7 @@ test('take: a slot with no port (an agent the daemon did not start) runs without
   assert.deepEqual(a.started, []);
   assert.match(a.said[0]!, /WARNING: slot3 has no compile cache server port/);
   assert.deepEqual(lines({ env: { sccache: ENV.sccache, dir: ENV.dir } }).out, [UNSET], 'no ports at all');
-  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 12, 'slot03 is slot 3');
+  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 13, 'slot03 is slot 3');
 });
 
 test('slotCacheEnv reads FF_SCCACHE_SLOT_PORTS: whole `n:port` pairs, anything else left out', () => {
@@ -337,7 +340,7 @@ test('take: a missing or unreadable cache folder, or a missing program, adds not
   assert.deepEqual(lines({ slot: 'other' }).out, [UNSET]);
   const dir = tmpDir('w7864-');
   assert.deepEqual(lines({ env: { ...ENV, dir: path.join(dir, 'missing') }, dirOk: undefined, sccacheOk: () => true }).out, [UNSET], 'the real folder check');
-  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 12);
+  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 13);
 });
 
 test('take on Windows: the base dirs are joined with ; and every path is written with forward slashes', () => {
@@ -521,7 +524,7 @@ test('startSccacheServer: a start that gets no server, exit 0 with empty stats (
   const tmp = path.join(dir, 'tmp');
   const live = await liveAddr(tmp);
   const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports: live.ports }, tmp, holder: HOLDER, say: (m) => void said.push(m), start: (e, env) => startSccacheServer(e, { ...env, FAKE_MODE: 'hang' }, 300) });
-  assert.deepEqual(out, [UNSET]);
+  assert.deepEqual(out, [unsetFor(process.platform)]);
   assert.match(said.join(''), /WARNING: no sccache server could be had on (port|socket|abstract socket)/);
 });
 
@@ -596,7 +599,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   assert.equal(starts.length, 2, 'once with the remote level, once without');
   assert.equal(starts[0]!.SCCACHE_CONF, starts[1]!.SCCACHE_CONF, 'the same file');
   assert.deepEqual(calls, ['stop port 4703', 'stop port 4703'], 'the server on the slot port is stopped before each try');
-  assert.equal(a.out.length, 13, 'the printed lines are the local level\'s and the conf file\'s');
+  assert.equal(a.out.length, 14, 'the printed lines are the local level\'s, the cargo home remap (w8324) and the conf file\'s');
   assert.ok(!a.out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(a.tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'what stays on disk is what the working server has: no remote level');
   assert.match(a.said.join(''), /compile cache server http:\/\/192\.168\.1\.5:8791 could not be used by this slot's sccache: this build uses the local compile cache only/);
@@ -612,7 +615,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   calls.length = 0;
   const c = lines({ env: web, stop, start: (_e, env) => !confRemote(env) });
   assert.deepEqual(calls, []);
-  assert.equal(c.out.length, 13);
+  assert.equal(c.out.length, 14);
   // no remote level, no second try
   starts.length = 0;
   lines({ stop, start: (_e, env) => (starts.push(env), false) });
@@ -688,7 +691,7 @@ test('take with the slot\'s address held by a listener that never answers: no sc
   const t0 = Date.now();
   const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
-  assert.deepEqual(out, [UNSET]);
+  assert.deepEqual(out, [unsetFor(process.platform)]);
   assert.equal(said.length, 1);
   assert.equal(said[0], `ffu-slot: WARNING: no sccache server could be had on ${addrText(at)} within 4 s: this build runs without the compile cache\n`);
   assert.ok(took < 12000, `took ${took} ms: the caps are 3 s (stop), 4 s and 2 s`);
@@ -917,7 +920,7 @@ test('realFfuSlotDeps carries the FF_* the daemon gave the agent into the take, 
   const none = realFfuSlotDeps({ FF_WORKER_ROOT: root });
   assert.deepEqual(cacheLines(none, 'slot1'), [], 'an agent that started before the daemon set it, or a machine without the cache: nothing printed, as before the cache (w5616 ffuSlotLease)');
   const failing = { ...realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SCCACHE: exe, FF_COMPILE_CACHE_DIR: path.join(root, 'missing') }), say: () => {} };
-  assert.deepEqual(cacheLines(failing, 'slot1'), [UNSET], 'configured but failing: the unset line, so nothing of an earlier take is left in the shell');
+  assert.deepEqual(cacheLines(failing, 'slot1'), [unsetFor(process.platform)], 'configured but failing: the unset line, so nothing of an earlier take is left in the shell');
 });
 
 test('a Medium daemon-less deps (no cache field) adds nothing', () => {
@@ -2035,26 +2038,53 @@ test('ciCargoEnv: CI\'s check job env is the same on every platform, the linker 
     const o = lines({ platform, holder: HOLDER, env: { ...ENV, url: 'http://h:1' } }).out;
     assert.ok(o.includes('export CARGO_PROFILE_DEV_DEBUG=line-tables-only'), `${platform}\n${o.join('\n')}`);
     assert.ok(o.some((l) => l === "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), `${platform}\n${o.join('\n')}`);
-    assert.equal(lines({ platform, env: { ...ENV, sccache: '/s', dir: '' } }).out[0], UNSET, `${platform}: configured, not set up: unset names both`);
+    assert.equal(lines({ platform, env: { ...ENV, sccache: '/s', dir: '' } }).out[0], unsetFor(platform), `${platform}: configured, not set up: unset names both`);
   }
 });
 
 test('take: the cargoEnv names are exported after the cache lines, only with the cache on, and the server is not given them; none set up: they are unset', () => {
   const { out, started } = lines({ env: { ...ENV, cargoEnv: { CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_DEV_LTO: 'off' } } });
-  assert.deepEqual(out.slice(-2), ['export CARGO_PROFILE_DEV_DEBUG=0', 'export CARGO_PROFILE_DEV_LTO=off']);
+  // w8324: on Windows the cargo home remap follows the cargoEnv names
+  assert.deepEqual(out.slice(-3), ['export CARGO_PROFILE_DEV_DEBUG=0', 'export CARGO_PROFILE_DEV_LTO=off', `export ${CARGO_HOME_REMAP_VAR}='--remap-path-prefix=/w/cache/cargo=/cargo'`]);
   assert.ok(!Object.keys(started[0]!.env).some((k) => k.startsWith('CARGO_')), 'the server\'s environment is the cache\'s, the build\'s CARGO_* are the client\'s');
-  assert.equal(lines({ env: { ...ENV, cargoEnv: {} } }).out.length, 10, 'an empty cargoEnv exports none');
+  assert.deepEqual(lines({ env: { ...ENV, cargoEnv: {} } }).out.filter((l) => l.startsWith('export CARGO_')), [`export ${CARGO_HOME_REMAP_VAR}='--remap-path-prefix=/w/cache/cargo=/cargo'`], 'an empty cargoEnv exports none of its own, the remap alone');
   // no cache set up, on any path: the unset line names RUSTC_WRAPPER, every SCCACHE_* name and the cargoEnv names (a configured one and CI's)
   const custom = { sccache: '/s', cargoEnv: { CARGO_PROFILE_DEV_LTO: 'off' } };
   for (const o of [lines({ env: custom }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, slot: 'main' }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, sccacheOk: () => false }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, dirOk: () => false }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv, ports: {} } }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, start: () => false })]) {
     assert.equal(o.out.length, 1);
     const names = o.out[0]!.replace(/^unset /, '').split(' ');
-    for (const n of ['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, 'CARGO_PROFILE_DEV_LTO', ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)]) assert.ok(names.includes(n), `${n} in ${o.out[0]}`);
+    for (const n of ['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, 'CARGO_PROFILE_DEV_LTO', CARGO_HOME_REMAP_VAR, ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)]) assert.ok(names.includes(n), `${n} in ${o.out[0]}`);
   }
   // everything a take that sets the cache up exports is in what an unset one clears
   const web = lines({ env: { ...ENV, url: 'http://h:1', cargoEnv: custom.cargoEnv } }).out;
-  const cleared = new Set<string>(['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, 'CARGO_PROFILE_DEV_LTO']);
+  const cleared = new Set<string>(['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, 'CARGO_PROFILE_DEV_LTO', CARGO_HOME_REMAP_VAR]);
   for (const l of web) assert.ok(cleared.has(/^export (\w+)=/.exec(l)![1]!), l);
+});
+
+test('the cargo home remap (w8324): Windows alone exports --remap-path-prefix for the slot\'s cargo home as /cargo, the other OSes none; with no cache it is unset on Windows; the name is not a cargoEnv one', () => {
+  const cargoHome = 'F:\\ffw\\cache\\slots\\agent1\\cargo';
+  const want = `export ${CARGO_HOME_REMAP_VAR}='--remap-path-prefix=F:/ffw/cache/slots/agent1/cargo=/cargo'`;
+  assert.equal(CARGO_HOME_REMAP_VAR, 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS');
+  const win = lines({ platform: 'win32', cargoHome });
+  assert.ok(win.out.includes(want), win.out.join('\n'));
+  assert.equal(win.out.at(-1), want, 'after the cargoEnv names');
+  for (const platform of ['linux', 'darwin'] as const) {
+    const o = lines({ platform, cargoHome, tmp: tmpDir('w8324-'), holder: HOLDER, sock: SOCK }).out;
+    assert.ok(o.length > 1, `${platform}: the cache is set up`);
+    assert.ok(!o.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), platform);
+    const off = lines({ platform, cargoHome, env: { ...ENV, dir: '' } }).out;
+    assert.equal(off.length, 1);
+    assert.ok(off[0]!.startsWith('unset RUSTC_WRAPPER ') && !off[0]!.includes(CARGO_HOME_REMAP_VAR), `${platform}: not in the unset`);
+  }
+  const none = lines({ platform: 'win32', cargoHome: undefined });
+  assert.ok(none.out.length > 1, 'the cache is set up');
+  assert.ok(!none.out.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), 'no cargo home: no remap');
+  const off = lines({ platform: 'win32', cargoHome: undefined, env: { ...ENV, dir: '' } }).out;
+  assert.equal(off.length, 1);
+  assert.ok(off[0]!.startsWith('unset RUSTC_WRAPPER ') && off[0]!.split(' ').at(-1) === CARGO_HOME_REMAP_VAR, off[0]);
+  const r = compileCacheCargoEnv({ cargoEnv: { [CARGO_HOME_REMAP_VAR]: 'x' } });
+  assert.deepEqual(r.env, {}, 'left out');
+  assert.ok(r.problem && r.problem.includes(CARGO_HOME_REMAP_VAR), String(r.problem));
 });
 
 test('CARGO_* parity with CI: what a slot exports that sccache hashes is exactly CARGO_HOME, CARGO_INCREMENTAL and COMPILE_CACHE_CI_CARGO_ENV; CARGO_HOME is a base dir; CARGO_TERM_COLOR is not exported; none of it with no cache', () => {
@@ -2062,7 +2092,7 @@ test('CARGO_* parity with CI: what a slot exports that sccache hashes is exactly
   const cacheOn = lines({ cargoHome, env: { ...ENV, url: 'http://h:1' } }).out;
   const all = envLines('/w', 'slot3', cargoHome, [], cacheOn).split('\n');
   const names = all.flatMap((l) => /^export (CARGO_\w+)=/.exec(l)?.[1] ?? []);
-  assert.deepEqual(names.filter((n) => !cargoVarUnhashed(n)).sort(), ['CARGO_HOME', 'CARGO_INCREMENTAL', ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)].sort());
+  assert.deepEqual(names.filter((n) => !cargoVarUnhashed(n)).sort(), ['CARGO_HOME', 'CARGO_INCREMENTAL', CARGO_HOME_REMAP_VAR, ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)].sort(), 'the remap (w8324) is hashed too: on Windows CI sets it to the same value');
   for (const [k, v] of Object.entries(COMPILE_CACHE_CI_CARGO_ENV)) assert.ok(all.some((l) => l.startsWith(`export ${k}=`) && l.slice(`export ${k}=`.length).replace(/^'|'$/g, '') === v), `${k}=${v}`);
   assert.ok(!all.some((l) => l.includes('CARGO_TERM_COLOR')), 'CI\'s CARGO_TERM_COLOR is hashed too, but ffu #1639 drops it from the workflow; a worker\'s terminal is its own');
   assert.ok(all.includes(`export CARGO_HOME='${cargoHome}'`) || all.includes(`export CARGO_HOME=${cargoHome}`), all.join('\n'));
@@ -2899,7 +2929,7 @@ test('real sccache: the slot\'s address held by a listener that never answers: t
   const t0 = Date.now();
   const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
-  assert.deepEqual(out, [UNSET]);
+  assert.deepEqual(out, [unsetFor(process.platform)]);
   assert.equal(said.length, 1);
   assert.ok(took < 8000, `took ${took} ms`);
 });
@@ -2925,7 +2955,7 @@ test('real sccache: a server left with a deleted TMPDIR is replaced by the next 
   // a runner's server (READ_WRITE on the same folder since w8290 too, but its own checkout as base dir) is on the slot's port
   assert.equal(run(REAL!, ['--start-server'], { ...base, SCCACHE_LOCAL_RW_MODE: 'READ_WRITE', SCCACHE_BASEDIRS: path.join(dir, 'runner') }).status, 0);
   const rw = take(false);
-  assert.deepEqual(rw.out, [UNSET], 'not printed: the build would talk to another checkout\'s server');
+  assert.deepEqual(rw.out, [unsetFor(process.platform)], 'not printed: the build would talk to another checkout\'s server');
   assert.equal(rw.said.length, 1);
   // a take stops it and starts the slot's own
   const fresh = take(true);

@@ -89,8 +89,19 @@ export const ciCargoEnv = (): Record<string, string> => ({ ...COMPILE_CACHE_CI_C
 export const cargoVarUnhashed = (name: string): boolean =>
   name === 'CARGO_MAKEFLAGS' || name === 'CARGO_TARGET_DIR' || name === 'CARGO_ENCODED_RUSTFLAGS' || name.startsWith('CARGO_REGISTRIES_') || name.startsWith('CARGO_BUILD_');
 
+/**
+ * w8324: on Windows, the slot's cargo home's path out of what rustc records, as ffu's ci.yml does in the gate, check and test on
+ * Windows with the runner's. A proc-macro's metadata carries the absolute paths of its registry sources, and sccache hashes a
+ * proc-macro by that metadata, so a slot with its own cargo home missed every crate that uses a derive macro, and the crates after
+ * them: 138 of 429 Rust compiles on BEAST against CI's entries. Both sides remapped to /cargo: 423 of 427 hit (measured). The
+ * flag's path is a base dir of the cache (the slot's cargo home), so the variable's value hashes the same as CI's. Only the
+ * Windows MSVC target: Linux and macOS CI do not set it yet (FFBox's warm workspaces on Linux are built without it).
+ */
+export const CARGO_HOME_REMAP_VAR = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS';
+export const cargoHomeRemap = (cargoHome: string): string => `--remap-path-prefix=${fwd(cargoHome)}=/cargo`;
+
 /** The CARGO_* names `take` sets itself (the slot's own checkout, target and home), which cargoEnv may not name. */
-const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DIR']);
+const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DIR', CARGO_HOME_REMAP_VAR]);
 
 /** What sccache's server of a slot is told, in every set of lines (the names `unset` after a take that sets none of them). */
 export const SLOT_SCCACHE_NAMES = [
@@ -584,11 +595,12 @@ export function writeConfFile(file: string, text: string): void {
  */
 export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   const { sccache, dir, url } = i.env;
-  const cargo = i.env.cargoEnv ?? ciCargoEnv();
+  const cargo: Record<string, string> = { ...(i.env.cargoEnv ?? ciCargoEnv()) };
+  if (i.platform === 'win32' && i.cargoHome) cargo[CARGO_HOME_REMAP_VAR] = cargoHomeRemap(i.cargoHome);
   // A machine with no compile cache set (no program, folder or server in the environment: nothing was ever configured here) gets no
   // line at all, as before w7864; one that has it set and could not use it clears what an earlier take left in the shell.
   const configured = Boolean(sccache || dir || url);
-  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo))].join(' ')}`];
+  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo)), ...(i.platform === 'win32' && !(CARGO_HOME_REMAP_VAR in cargo) ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`];
   if (!sccache || !dir) return none();
   const n = /^slot(\d+)$/.exec(i.slot)?.[1];
   if (n === undefined) return none();
