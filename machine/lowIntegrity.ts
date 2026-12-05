@@ -911,8 +911,16 @@ const statKey = (p: string) => {
   return `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
 };
 
-/** The names `LowCopies.make` gives its copies (`<base>-<size>-<mtime>[-<n>][.exe]`, base claude, node or gh); anything else in `tools/low` is planted. */
-export const LOW_COPY_NAME = /^(claude|node|gh)-\d+-\d+(-\d+)?(\.exe)?$/;
+/**
+ * The programs whose copies (this run's and earlier runs') LowCopies keeps and ages out (prune). w8447: uv (w8101's slot
+ * prune, the workers' cache prune) was not listed, so a make of node or claude that swept tools/low while a uv make waited
+ * on a program after its copy had its final name (the icacls check, or prune's PowerShell delete of an old copy still
+ * running, which BEAST has at every make) removed the uv copy as planted: the uv make answered a path that was gone, and
+ * BEAST's prune got spawn ENOENT. The sweep also never removes a copy this run made or is making (sweep).
+ */
+export const LOW_COPY_BASES = ['claude', 'node', 'gh', 'uv', 'uvx'] as const;
+/** The names `LowCopies.make` gives its copies (`<base>-<size>-<mtime>[-<n>][.exe]`, base one of LOW_COPY_BASES); anything else in `tools/low` is planted. */
+export const LOW_COPY_NAME = new RegExp(`^(${LOW_COPY_BASES.join('|')})-\\d+-\\d+(-\\d+)?(\\.exe)?$`, 'i');
 
 /** How many names a copy may take while older ones of the same build still run (LowCopies.make, w5877). */
 const COPY_SLOTS = 20;
@@ -1056,7 +1064,7 @@ export function lowCopiesWanted(cfg: { workerIntegrity?: string; root?: string }
 }
 
 /**
- * The Low-labelled copies of claude, node and gh in `<root>\tools\low` the daemon runs (w5333, w5540, w5430): a process
+ * The Low-labelled copies of claude, node, gh and uv in `<root>\tools\low` the daemon runs (w5333, w5540, w5430): a process
  * started from a Low-labelled file runs at Low. Each is named by its source's size and mtime, so a new claude gets a new
  * copy; copies of older builds are removed when nothing runs them.
  *
@@ -1243,7 +1251,7 @@ export class LowCopies {
   }
 
   /**
-   * w6321: removes earlier copies (its own older ones and every earlier daemon run's) of claude, node and gh, all but
+   * w6321: removes earlier copies (its own older ones and every earlier daemon run's) of LOW_COPY_BASES, all but
    * `keep`: the names and the disk come back by themselves. Windows refuses to remove a file a live process runs (measured
    * on LothDesktop: Node's rmSync and .NET's File.Delete both, EPERM / access denied), so one still running stays and is
    * tried again after the next copy is made; it is said once per daemon run, not at every make.
@@ -1344,6 +1352,8 @@ export class LowCopies {
     for (const n of fs.readdirSync(dir)) {
       if (LOW_COPY_NAME.test(n)) continue;
       const p = path.join(dir, n);
+      // w8447: never a copy this run made or is making, whatever its name (a program not in LOW_COPY_BASES).
+      if (this.copies.has(p) || this.busy.has(p)) continue;
       // w6479: a make still in flight's `.part` (makeAsync) is its copy being made, not a stray.
       if (n.endsWith('.part') && this.busy.has(p.slice(0, -'.part'.length))) continue;
       try {
