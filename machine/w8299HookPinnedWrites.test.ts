@@ -219,7 +219,7 @@ test('the install: without a swap, the pinned folder and writes install the hook
     const lines: string[] = [];
     const d = deps(s, lines, { platform: 'darwin' });
     const done = await new HookRefresh(d).tick();
-    assert.deepEqual(done, [path.join(s.root, '.env')], lines.join('\n'));
+    assert.deepEqual(done, [path.posix.join(s.root, '.env')], lines.join('\n')); // the darwin branch spells it with /
     assert.deepEqual(fs.readdirSync(s.dir).sort(), ['bench_queue.py', 'ci_runner_hook.sh', 'worker-root']);
     assert.equal(fs.readFileSync(path.join(s.dir, 'worker-root'), 'utf8'), `${s.base}\n`);
     if (!win) assert.equal(fs.statSync(path.join(s.dir, 'ci_runner_hook.sh')).mode & 0o777, 0o775);
@@ -384,5 +384,20 @@ test('pinnedOps: a junction to a missing X planted again and again at the name o
     assert.equal(fs.existsSync(x), false, 'a plain write made X through a planted junction');
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('pinnedHookWrite: a 1.3 MB hook file is written whole (the ops go on stdin, past the argument limit of every OS)', async () => {
+  const s = scratch();
+  try {
+    fs.mkdirSync(s.dir);
+    const big = `${'# bench_queue.py is about 244 KB\n'.repeat(40_000)}`;
+    assert.ok(big.length > 1_200_000); // past macOS' 1 MB argument list too, so all three OSes would refuse it as an argument
+    const f = path.join(s.dir, 'bench_queue.py');
+    await pinnedHookWrite(s.base, f, big, false);
+    assert.equal(fs.readFileSync(f, 'utf8'), big);
+    assert.deepEqual(fs.readdirSync(s.dir), ['bench_queue.py'], 'no temp left');
+  } finally {
+    s.done();
   }
 });

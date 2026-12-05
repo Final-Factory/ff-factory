@@ -260,7 +260,7 @@ export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boole
 const PINNED_CHILD = String.raw`
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
 process.on('uncaughtException', (e) => { process.stderr.write('\n' + (e.code || 'Error') + ': ' + e.message); process.exit(1); });
-const a = JSON.parse(process.argv[1]);
+const a = JSON.parse(fs.readFileSync(0, 'utf8')); // stdin: a hook file is past an argument's limit (Linux 128 KB, Windows 32 K)
 const win = process.platform === 'win32';
 const fold = (s) => (win ? s.toLowerCase() : s);
 const no = (why, code = 2) => { process.stderr.write(why); process.exit(code); };
@@ -301,10 +301,11 @@ for (const o of a.ops) {
   let mode = o.mode;
   if (mode !== undefined && o.keepMode) { const st = fs.lstatSync(o.name, { throwIfNoEntry: false }); if (st && st.isFile()) mode = st.mode & 0o7777; }
   if (mode !== undefined && o.exec) mode |= 0o100 | ((mode & 0o044) >> 2);
+  let made = false;
   const put = (n) => {
-    if (mode === undefined) { fs.writeFileSync(n, o.text, { flag: 'wx' }); return; }
-    const fd = fs.openSync(n, 'wx', mode);
-    try { fs.writeFileSync(fd, o.text); if (!win) fs.fchmodSync(fd, mode); } finally { fs.closeSync(fd); }
+    const fd = fs.openSync(n, 'wx', mode === undefined ? 0o666 : mode);
+    made = true;
+    try { fs.writeFileSync(fd, o.text); if (mode !== undefined && !win) fs.fchmodSync(fd, mode); } finally { fs.closeSync(fd); }
   };
   // POSIX: wx (O_EXCL) never follows a link at the name. Windows: it does (w8299, measured in CI: a junction or a dangling file
   // symlink to a missing X makes X), so there the file is made only at a temp name nobody can know before it is made, and renamed
@@ -312,8 +313,7 @@ for (const o of a.ops) {
   if (!o.rename && !win) { unlink(o.name); put(o.name); continue; }
   if (!o.rename) unlink(o.name);
   const tmp = o.name + '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
-  let made = false;
-  try { put(tmp); made = true; fs.renameSync(tmp, o.name); } catch (e) { if (made) { try { fs.unlinkSync(tmp); } catch {} } throw e; }
+  try { put(tmp); fs.renameSync(tmp, o.name); } catch (e) { if (made) { try { fs.unlinkSync(tmp); } catch {} } throw e; }
 }
 `;
 
@@ -332,11 +332,14 @@ export function pinnedOps(root: string, folder: string, opts: { make?: boolean }
   const parts = rel === '' ? [] : rel.split(path.sep);
   const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
   return new Promise((resolve, reject) => {
-    execFile(process.execPath, ['-e', PINNED_CHILD, arg], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
+    const child = execFile(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
       reject(Object.assign(new Error(`${folder}: ${why}`), (err as { code?: unknown }).code === 3 ? { code: 'ENOENT' } : {}));
     });
+    // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
+    child.stdin?.on('error', () => {}); // a child that refused before reading (EPIPE): its exit says why
+    child.stdin?.end(arg);
   });
 }
 
@@ -367,8 +370,13 @@ export function writeFresh(file: string, text: string, rename = false): void {
   const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
   let made = false;
   try {
-    fs.writeFileSync(tmp, text, { flag: 'wx' });
+    const fd = fs.openSync(tmp, 'wx');
     made = true;
+    try {
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, file);
   } catch (e) {
     if (made) {

@@ -6,8 +6,9 @@
   refused and logged ("could not be refreshed" or "the install failed"), or, on macOS and Linux, it lands in the folder that
   was checked, which the swap moved aside. `pinnedOps` writes take a mode now, so the hooks keep their mode and exec bit as
   before.
-- **On Windows no daemon writer creates a file at a name a job can know in advance.** CI measured that an exclusive create
+- **On Windows `pinnedOps`, `writeFresh` and `writeTextAtomic` no longer create a file at a name a job can know in advance.** CI measured that an exclusive create
   (`O_CREAT|O_EXCL`, `wx`) on Windows follows a junction or a dangling file link at the name and makes its missing target.
-  `pinnedOps`, `writeFresh` and `writeTextAtomic` now make each file at a temp name with 24 random hex characters, then rename
+  These three now make each file at a temp name with 24 random hex characters, then rename
   it in, and on Windows they do this even for writes that were made in place before. A link planted at the old pid-named temp
-  name is left where it is and is never written through.
+  name is left where it is and is never written through. `pinnedOps` now takes its ops on
+  stdin, not as a command-line argument, so a whole hook file fits.
