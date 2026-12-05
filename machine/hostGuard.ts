@@ -81,7 +81,7 @@ export interface MachineGuardPorts {
    * w5916: these runners' listeners ended in a grow while a person's hold is on (machine/loadRunners.ts): answers true when
    * the hold takes them, to start when it lifts; false (or absent) and the guard starts them again at once.
    */
-  deferRunners?(roots: string[]): boolean;
+  deferRunners?(roots: string[]): boolean | string;
 }
 
 /**
@@ -119,8 +119,9 @@ const runnerName = (root: string) => flatLower(root).split('/').pop() ?? root;
 /** w7269: how runnerRestartScript's answer begins when the runner already runs and it started nothing. */
 export const RUNNER_ALREADY_RUNS = 'not started: its runner already runs';
 
-/** w7269: a start's answer as a log line's verb: "started (how)", or what runnerRestartScript said when it started nothing. */
-export const startedText = (how: string, verb = 'started') => (how.startsWith(RUNNER_ALREADY_RUNS) ? how : `${verb} (${how})`);
+/** w7269: a start's answer as a log line's verb: "started (how)", or what runnerRestartScript said when it started nothing
+ * (any answer that begins "not started", as RUNNER_ALREADY_RUNS and a machine that runs no CI runner's, w8413). */
+export const startedText = (how: string, verb = 'started') => (/^not started\b/.test(how) ? how : `${verb} (${how})`);
 
 /**
  * Start a runner's listener again, as a PowerShell script (w3721): the scheduled task whose action names the runner's
@@ -320,7 +321,13 @@ export class MachineGuard {
     const gone = roots.filter((r) => !up.has(flatLower(r)));
     if (!gone.length) return;
     // w5916: a held machine's runners stay off: the hold starts them when it lifts.
-    if (this.ports.deferRunners?.(gone)) {
+    const defer = this.ports.deferRunners?.(gone);
+    // w8413: a string is why they never start here (a machine that runs no CI runner), not a hold
+    if (typeof defer === 'string') {
+      this.ports.log(`host guard: the grow ended ${gone.length} CI runner listener(s) on the drive (${gone.map(runnerName).join(', ')}); not started: ${defer}`);
+      return;
+    }
+    if (defer) {
       const text = `the grow ended ${gone.length} CI runner listener(s) on the drive (${gone.map(runnerName).join(', ')}); this machine is held, so they start again when the hold lifts`;
       this.ports.log(`host guard: ${text}`);
       this.ports.report('Dev Drive: CI runners wait for the hold', text);

@@ -734,6 +734,70 @@ test('w6321: making one program\'s copy keeps the copies this run made of the ot
   }
 });
 
+test('w8447: the uv copy the slot prune runs is not swept as planted by the next copy of another program', async () => {
+  const root = tmpDir('lowcopy-');
+  const uv = path.join(root, 'uv.exe');
+  const node = path.join(root, 'node.exe');
+  fs.writeFileSync(uv, 'uv');
+  fs.writeFileSync(node, 'node');
+  const said: string[] = [];
+  const copies = new LowCopies(root, (l) => void said.push(l), icaclsSync().exec, 'BEAST\\rydin');
+  const u = (await copies.makeAsync(uv))!;
+  assert.ok(u && path.basename(u).startsWith('uv-'), said.join('\n'));
+  const n = copies.make(node)!;
+  assert.ok(fs.existsSync(n));
+  assert.ok(fs.existsSync(u), `the uv copy is still there to run: ${said.join('\n')}`);
+  assert.ok(!said.some((l) => l.includes('not a copy the daemon made')), said.join('\n'));
+  assert.equal(copies.check(u), u);
+  assert.equal(await copies.makeAsync(uv), u, 'the next prune runs the same copy');
+});
+
+test('w8447: a make that sweeps while the uv make waits on its prune\'s PowerShell delete leaves the uv copy it answers', async () => {
+  const root = tmpDir('lowcopy-');
+  const uv = path.join(root, 'uv.exe');
+  const node = path.join(root, 'node.exe');
+  fs.writeFileSync(uv, 'uv');
+  fs.writeFileSync(node, 'node');
+  const dir = path.join(root, 'tools', 'low');
+  fs.mkdirSync(dir, { recursive: true });
+  // BEAST: an earlier run's claude copy Node cannot remove, so every make's prune waits on a PowerShell delete.
+  const old = path.join(dir, 'claude-367634080-1796467434400.exe');
+  fs.writeFileSync(old, 'old claude');
+  const eperm = (p: string) => {
+    if (p === old) throw Object.assign(new Error(`EPERM: operation not permitted, unlink '${p}'`), { code: 'EPERM' });
+    fs.rmSync(p, { recursive: true, force: true });
+  };
+  const f = icaclsSync();
+  let copies!: LowCopies;
+  let meanwhile: string | undefined;
+  const execAsync = async (cmd: string, args: string[]) => {
+    if (cmd === 'powershell.exe' && !meanwhile && Buffer.from(args[args.length - 1], 'base64').toString('utf16le').includes('[System.IO.File]::Delete(')) meanwhile = copies.make(node);
+    return f.exec(cmd, args);
+  };
+  copies = new LowCopies(root, () => {}, f.exec, 'BEAST\\rydin', undefined, eperm, execAsync);
+  const u = (await copies.makeAsync(uv))!;
+  assert.ok(meanwhile && fs.existsSync(meanwhile), 'the node make ran in the window');
+  assert.ok(u && fs.existsSync(u), 'the uv copy answered is there to spawn');
+});
+
+test('w8447: an earlier run\'s uv copy goes as old, and this run\'s copy of a program not listed is never swept as planted', () => {
+  const root = tmpDir('lowcopy-');
+  const node = path.join(root, 'node.exe');
+  const other = path.join(root, 'cmd.exe');
+  fs.writeFileSync(node, 'node');
+  fs.writeFileSync(other, 'cmd');
+  const dir = path.join(root, 'tools', 'low');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'uvx-10-20.exe'), "an earlier run's copy");
+  const said: string[] = [];
+  const copies = new LowCopies(root, (l) => void said.push(l), icaclsSync().exec, 'BEAST\\rydin');
+  const c = copies.make(other)!;
+  const n = copies.make(node)!;
+  assert.deepEqual(fs.readdirSync(dir).sort(), [path.basename(c), path.basename(n)].sort());
+  assert.ok(!said.some((l) => l.includes('not a copy the daemon made')), said.join('\n'));
+  assert.ok(LOW_COPY_NAME.test('uv-32770864-1795577970000.exe') && LOW_COPY_NAME.test('Node-1-2.exe') && !LOW_COPY_NAME.test('uv-1-2.exe.part'));
+});
+
 test('w6321: deleteFilesScript quotes each path and says gone or err by index', () => {
   const s = deleteFilesScript(["F:\\ffw\\tools\\low\\it's.exe", 'F:\\b\u2019+(New-Item pwn)+\u2018.exe']);
   assert.ok(s.includes("$p = @('F:\\ffw\\tools\\low\\it''s.exe','F:\\b\u2019\u2019+(New-Item pwn)+\u2018\u2018.exe')"), s);

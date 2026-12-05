@@ -31,6 +31,10 @@ import {
   sharedEventHandler,
   DAEMON_GRACE_MS,
   STALE_MS,
+  placesIn,
+  holderList,
+  busyRename,
+  openHoldersAnswer,
   type SharedLockSetting,
 } from "./slotCaches.ts";
 import { UvCachePruner } from "./sharedCaches.ts";
@@ -237,6 +241,10 @@ function pool(
     setting?: SharedLockSetting;
     sandboxes?: () => Promise<{ id: string; idle: boolean }[]>;
     sandboxesMs?: number;
+    places?: () => Promise<{ pid: number; exe?: string; cwd?: string }[] | undefined>;
+    openHolders?: (dir: string) => Promise<{ holders: string[]; unread: number } | { error: string }>;
+    platform?: NodeJS.Platform;
+    rename?: (from: string, to: string) => void;
   } = {},
 ) {
   const root = tmp(t);
@@ -255,6 +263,10 @@ function pool(
     log: (l) => log.push(l),
     now: () => clock.t,
     refreshMs: o.refreshMs,
+    places: o.places,
+    openHolders: o.openHolders,
+    platform: o.platform,
+    rename: o.rename,
   });
   return { root, log, clock, caches, sandboxes };
 }
@@ -389,6 +401,244 @@ test("tick: a clone younger than refreshMs is left, an older idle one is made ag
     (await p.caches.tick())!,
     /slot1: made again from the shared seed/,
   );
+});
+
+test("w8448: a refresh leaves a clone a process runs from as it was, names the process, and is no failure", async (t) => {
+  let held = true;
+  let reads = 0;
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    places: async () => {
+      reads++;
+      const uv = path.join(slotCacheDir(p.root, "slot1"), "uv");
+      return held ? [{ pid: 42, exe: path.join(uv, "bin", "cargo") }, { pid: 7, exe: "/usr/bin/node" }] : [];
+    },
+  });
+  await p.caches.tick();
+  const mine = path.join(slotCacheDir(p.root, "slot1"), "uv", "mine");
+  put(mine, "in use");
+  p.clock.t += REFRESH_MS + 1_000;
+  reads = 0;
+  const line = (await p.caches.tick())!;
+  assert.equal(reads, 1, "the process list is read once per refresh");
+  assert.match(line, /made again from the shared seed in [\d.]+ s \((?!uv)/, "the kept clone is not listed as made again");
+  assert.match(line, /kept as it was, in use: uv \(in use by pid 42 [^)]*cargo\); tried again at the next daily refresh \(w8448\)/);
+  assert.doesNotMatch(line, /pid 7|failed|60 min/);
+  assert.equal(fs.readFileSync(mine, "utf8"), "in use", "the clone in use is not replaced");
+  assert.ok(readMarker(slotCacheDir(p.root, "slot1"))!.tools.includes("uv"));
+  held = false;
+  p.clock.t += REFRESH_MS + 1_000;
+  assert.doesNotMatch((await p.caches.tick())!, /in use/);
+  assert.equal(fs.existsSync(mine), false, "replaced once nothing runs from it");
+});
+
+/** A rename that refuses with `code` the move of slot1's uv clone aside (`which` "old") or of the fresh copy in ("new"). */
+const refuse = (code: string, which: "old" | "new" = "old") => (from: string, to: string) => {
+  const hit = which === "old" ? path.basename(to) === ".ff-old-uv" : path.basename(from) === ".ff-new-uv";
+  if (hit) throw Object.assign(new Error(`${code}: operation not permitted, rename '${from}' -> '${to}'`), { code });
+  fs.renameSync(from, to);
+};
+
+test("w8448: on Windows a rename refused with EPERM keeps the clone, says what was looked at, and is no failure", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    platform: "win32",
+    rename: refuse("EPERM"),
+    places: async () => [{ pid: 9, exe: "C:/rust/cargo.exe" }],
+    openHolders: async () => ({ holders: [], unread: 0 }),
+  });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  put(path.join(dir, "uv", "mine"), "in use");
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /kept as it was, the OS refused to move it aside: uv \(EPERM renaming it; no process found running its program in it, and no process below Medium integrity found holding a file in it open; a process not looked at \(antivirus, an indexer, one at Medium integrity or above\) may hold a file in it open, or its permissions refuse the rename\); tried again at the next daily refresh/);
+  assert.doesNotMatch(line, /failed|60 min|in use/, "nothing was found holding it: it is not said to be in use");
+  assert.equal(fs.readFileSync(path.join(dir, "uv", "mine"), "utf8"), "in use");
+  assert.equal(fs.existsSync(path.join(dir, ".ff-new-uv")), false, "the fresh copy is dropped");
+  assert.equal(fs.existsSync(path.join(dir, ".ff-old-uv")), false);
+  p.clock.t += RETRY_MS + 1_000;
+  assert.equal(await p.caches.tick(), undefined, "not tried again before the next daily refresh");
+});
+
+test("w8448: on Windows the open-file finder names who holds a refused clone (EPERM or EBUSY), and says what it could not read", async (t) => {
+  for (const code of ["EPERM", "EBUSY"]) {
+    // pid 6 shows in the process list only once the rename was refused (it started after the check before the copy), and
+    // the finder names it too: it is named once, by its program's path.
+    let refusedYet = false;
+    const refusing = refuse(code);
+    const p = pool(t, [{ id: "slot1", idle: true }], {
+      platform: "win32",
+      rename: (from, to) => {
+        try {
+          refusing(from, to);
+        } catch (e) {
+          refusedYet = true;
+          throw e;
+        }
+      },
+      places: async () => (refusedYet ? [{ pid: 6, exe: path.join(slotCacheDir(p.root, "slot1"), "uv", "bin", "cargo.exe") }] : []),
+      openHolders: async () => ({ holders: ["pid 5 rust-analyzer", "pid 6 cargo"], unread: 2 }),
+    });
+    await p.caches.tick();
+    p.clock.t += REFRESH_MS + 1_000;
+    assert.match((await p.caches.tick())!, new RegExp(`in use: uv \\(${code} renaming it; in use by pid 6 [^,]*cargo\\.exe, pid 5 rust-analyzer; 2 processes below Medium integrity could not be read\\)`));
+  }
+  const q = pool(t, [{ id: "slot1", idle: true }], {
+    platform: "win32",
+    rename: refuse("EPERM"),
+    places: async () => undefined,
+    openHolders: async () => ({ error: "1: Add-Type failed" }),
+  });
+  await q.caches.tick();
+  q.clock.t += REFRESH_MS + 1_000;
+  assert.match((await q.caches.tick())!, /the OS refused to move it aside: uv \(EPERM renaming it; the process list could not be read, and the open files could not be read \(1: Add-Type failed\); a process not looked at/);
+});
+
+test("w8448: on Windows a fresh copy whose rename in is refused puts the old clone back and drops the copy", async (t) => {
+  let on = false;
+  const refusing = refuse("EPERM", "new");
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    platform: "win32",
+    rename: (from, to) => (on ? refusing(from, to) : fs.renameSync(from, to)),
+    places: async () => [],
+  });
+  await p.caches.tick();
+  on = true;
+  const dir = slotCacheDir(p.root, "slot1");
+  put(path.join(dir, "uv", "mine"), "old clone");
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /kept as it was, its fresh copy could not be renamed in: uv \(EPERM renaming it/);
+  assert.doesNotMatch(line, /failed/);
+  assert.equal(fs.readFileSync(path.join(dir, "uv", "mine"), "utf8"), "old clone");
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => /^\.ff-(new|old)-/.test(n)), []);
+});
+
+test("w8448: on macOS and Linux EPERM is a real failure, not a clone in use; any other error fails as before", async (t) => {
+  for (const [platform, code] of [["linux", "EPERM"], ["darwin", "EACCES"], ["win32", "EACCES"], ["win32", "ENOSPC"]] as const) {
+    const p = pool(t, [{ id: "slot1", idle: true }], { platform, rename: refuse(code), places: async () => [] });
+    await p.caches.tick();
+    p.clock.t += REFRESH_MS + 1_000;
+    const line = (await p.caches.tick())!;
+    assert.match(line, new RegExp(`failed: uv \\(${code}`), `${platform} ${code}`);
+    assert.doesNotMatch(line, /in use/);
+  }
+});
+
+test("w8448: a held clone still gives its new entries to the seed, and what an earlier pass left is removed", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    places: async () => [{ pid: 42, exe: path.join(slotCacheDir(p.root, "slot1"), "uv", "bin", "cargo") }],
+  });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  put(path.join(dir, "uv", "archive-v0", "shared", "f"), "from slot1");
+  put(path.join(dir, ".ff-new-uv", "x"));
+  put(path.join(dir, ".ff-old-uv", "x"));
+  p.clock.t += REFRESH_MS + QUIET_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /kept as it was, in use: uv \(in use by pid 42 /);
+  assert.match(line, /[1-9]\d* new entr(y|ies) merged back first/);
+  assert.equal(fs.readFileSync(seedDir(p.root, "uv", "archive-v0", "shared", "f"), "utf8"), "from slot1");
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => /^\.ff-(new|old)-/.test(n)), []);
+});
+
+test("w8448: a leftover .ff-old- folder that could not be removed is a failure, never a clone in use", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    platform: "win32",
+    places: async () => [],
+    // Windows refuses a rename onto an existing folder with EPERM
+    rename: (from, to) => {
+      if (fs.existsSync(to)) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`), { code: "EPERM" });
+      fs.renameSync(from, to);
+    },
+  });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  put(path.join(dir, ".ff-old-uv", "x"));
+  (p.caches as unknown as { d: { removeTree: (d: string) => Promise<void> } }).d.removeTree = async (d) => {
+    if (path.basename(d) !== ".ff-old-uv") fs.rmSync(d, { recursive: true, force: true });
+  };
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /failed: uv \(\.ff-old-uv, left by an earlier pass, could not be removed\)/);
+  assert.doesNotMatch(line, /refused|in use/);
+  assert.ok(fs.existsSync(path.join(dir, "uv")), "the clone stays");
+});
+
+test("w8448: a stuck .ff-old- folder does not stop a missing clone being made", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], { platform: "win32", places: async () => [] });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  fs.rmSync(path.join(dir, "uv"), { recursive: true, force: true });
+  put(path.join(dir, ".ff-old-uv", "x"));
+  (p.caches as unknown as { d: { removeTree: (d: string) => Promise<void> } }).d.removeTree = async (d) => {
+    if (path.basename(d) !== ".ff-old-uv") fs.rmSync(d, { recursive: true, force: true });
+  };
+  p.clock.t += 60_000;
+  const line = (await p.caches.tick())!;
+  assert.doesNotMatch(line, /failed/);
+  assert.ok(fs.existsSync(path.join(dir, "uv")), "the clone is made");
+});
+
+test("w8448: off Windows, a process found in a clone whose rename got EBUSY is named but not called the cause", async (t) => {
+  let refusedYet = false;
+  const refusing = refuse("EBUSY");
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    platform: "linux",
+    rename: (from, to) => {
+      try {
+        refusing(from, to);
+      } catch (e) {
+        refusedYet = true;
+        throw e;
+      }
+    },
+    places: async () => (refusedYet ? [{ pid: 8, exe: "/bin/sh", cwd: path.join(slotCacheDir(p.root, "slot1"), "uv") }] : []),
+  });
+  await p.caches.tick();
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /the OS refused to move it aside: uv \(EBUSY renaming it; a process runs from it \(pid 8 \/bin\/sh \(working in [^)]*\)\); it or a folder in it may be a mount point\)/);
+  assert.doesNotMatch(line, /in use/);
+});
+
+test("w8448: openHoldersAnswer reads the finder's holders and unread count, and says why a read failed", () => {
+  const parse = (out: string) => (/^read /m.test(out) ? [{ pid: 3, name: "cargo" }, { pid: 3, name: "cargo" }, { pid: 4, name: "rustc" }] : undefined);
+  assert.deepEqual(openHoldersAnswer({ code: 0, stdout: "read low=4 handles=900 unread=1\n", stderr: "" }, parse), {
+    holders: ["pid 3 cargo", "pid 4 rustc"],
+    unread: 1,
+  });
+  assert.deepEqual(openHoldersAnswer({ code: 0, stdout: "half an answer", stderr: "" }, parse), { error: "0: half an answer" });
+  assert.deepEqual(openHoldersAnswer({ code: 1, stdout: "", stderr: "Add-Type:\n  failed" }, parse), { error: "1: Add-Type: failed" });
+  assert.deepEqual(openHoldersAnswer({ code: -1, stdout: "", stderr: "Command failed: powershell.exe AAAA=", timedOut: true }, parse), {
+    error: "it did not answer in time",
+  });
+});
+
+test("w8448: on macOS and Linux EBUSY keeps the clone and names a mount point, not an open file", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], { platform: "linux", rename: refuse("EBUSY"), places: async () => [] });
+  await p.caches.tick();
+  p.clock.t += REFRESH_MS + 1_000;
+  assert.match((await p.caches.tick())!, /the OS refused to move it aside: uv \(EBUSY renaming it; no process of this user found running its program or working in it; it or a folder in it may be a mount point\)/);
+});
+
+test("w8448: placesIn names the processes whose executable or working folder is in the folder, and no look-alike", () => {
+  const d = path.resolve("/r/slots/a1/cargo");
+  const exe = path.join(d, "bin", "cargo");
+  const cwd = path.join(d, "registry");
+  assert.deepEqual(
+    placesIn(d, [
+      { pid: 1, exe },
+      { pid: 2, exe: "/usr/bin/x", cwd },
+      { pid: 3, exe: `${d}-other/bin/cargo` },
+      { pid: 4, exe: "/usr/bin/y", cwd: "/r" },
+    ]),
+    [`pid 1 ${exe}`, `pid 2 /usr/bin/x (working in ${cwd})`],
+  );
+  assert.equal(holderList(["a", "b", "c", "d", "e", "f", "g"]), "a, b, c, d, e and 2 more");
+  assert.equal(busyRename("EPERM", "win32"), true);
+  assert.equal(busyRename("EPERM", "linux"), false);
+  assert.equal(busyRename("EACCES", "win32"), false);
+  assert.equal(busyRename("EBUSY", "darwin"), true);
 });
 
 test("refresh: the new archive and pointer go back to the seed first; an existing seed entry is never overwritten", async (t) => {

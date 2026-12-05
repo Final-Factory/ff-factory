@@ -91,15 +91,29 @@ export const cargoVarUnhashed = (name: string): boolean =>
   name === 'CARGO_MAKEFLAGS' || name === 'CARGO_TARGET_DIR' || name === 'CARGO_ENCODED_RUSTFLAGS' || name.startsWith('CARGO_REGISTRIES_') || name.startsWith('CARGO_BUILD_');
 
 /**
- * w8324: on Windows, the slot's cargo home's path out of what rustc records, as ffu's ci.yml does in the gate, check and test on
- * Windows with the runner's. A proc-macro's metadata carries the absolute paths of its registry sources, and sccache hashes a
- * proc-macro by that metadata, so a slot with its own cargo home missed every crate that uses a derive macro, and the crates after
- * them: 138 of 429 Rust compiles on BEAST against CI's entries. Both sides remapped to /cargo: 423 of 427 hit (measured). The
- * flag's path is a base dir of the cache (the slot's cargo home), so the variable's value hashes the same as CI's. Only the
- * Windows MSVC target: Linux and macOS CI do not set it yet (FFBox's warm workspaces on Linux are built without it). ffu's
- * ci.yml (gate, check, test), repeat.yml and culprit.yml set it on Windows after rust-cache's start.
+ * w8324: the slot's cargo home's path out of what rustc records, as ffu's ci.yml does with the runner's. A proc-macro's metadata
+ * carries the absolute paths of its registry sources, and sccache hashes a proc-macro by that metadata, so a slot with its own
+ * cargo home missed every crate that uses a derive macro, and the crates after them: 138 of 429 Rust compiles on BEAST against
+ * CI's entries. Both sides remapped to /cargo: 423 of 427 hit (measured). The flag's path is a base dir of the cache (the slot's
+ * cargo home), so the variable's value hashes the same as CI's.
+ * w8433: on every OS, in the host target's RUSTFLAGS variable (cargoHomeRemapVar). On Linux that variable already carries CI's
+ * linker flag (COMPILE_CACHE_CI_CARGO_ENV), so the remap is appended after it, in the order ffu's step writes it
+ * (`<flags> --remap-path-prefix=<cargo home>=/cargo`). ffu's ci.yml sets it in the gate, check and test on Windows and in check
+ * on Linux (biscuit's ffu-gpu runners, which write biscuit's compile cache), and culprit.yml on both; repeat.yml on Windows.
+ * Not the Linux gate, check-oracle or check-release: FFBox's warm workspaces are built without it. ARM macOS has no CI runner
+ * (w6836), so a Mac slot's remap only makes slots with different cargo homes on one Mac share entries.
  */
+/** The Windows name, which daemon.json's cargoEnv may not set (take sets it alone there). */
 export const CARGO_HOME_REMAP_VAR = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS';
+/** The host target's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, which cargo gives rustc for that target's units (build scripts and proc-macros too, with no --target). */
+export const cargoHomeRemapVar = (platform: NodeJS.Platform, arch: string = process.arch): string | undefined => {
+  const cpu = arch === 'x64' ? 'X86_64' : arch === 'arm64' ? 'AARCH64' : undefined;
+  if (!cpu) return undefined;
+  if (platform === 'win32') return `CARGO_TARGET_${cpu}_PC_WINDOWS_MSVC_RUSTFLAGS`;
+  if (platform === 'linux') return `CARGO_TARGET_${cpu}_UNKNOWN_LINUX_GNU_RUSTFLAGS`;
+  if (platform === 'darwin') return `CARGO_TARGET_${cpu}_APPLE_DARWIN_RUSTFLAGS`;
+  return undefined;
+};
 export const cargoHomeRemap = (cargoHome: string): string => `--remap-path-prefix=${fwd(cargoHome)}=/cargo`;
 
 /**
@@ -385,6 +399,8 @@ export interface CompileCacheLinesInput {
    */
   targetDir?: string;
   platform: NodeJS.Platform;
+  /** w8433: the CPU (process.arch by default), which names the host target's RUSTFLAGS variable the remap goes in. */
+  arch?: string;
   env: SlotCacheEnv;
   /** Tests: another probe, folder check, program check and server start. */
   probe?: (url: string) => boolean;
@@ -669,11 +685,13 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   const cargo: Record<string, string> = { ...(i.env.cargoEnv ?? ciCargoEnv()) };
   // cargo splits the variable on whitespace, so a cargo home with a space would break every rustc call: not remapped (CI's step
   // skips it the same way)
-  if (i.platform === 'win32' && i.cargoHome && !/\s/.test(i.cargoHome)) cargo[CARGO_HOME_REMAP_VAR] = cargoHomeRemap(i.cargoHome);
+  // w8433: every OS, after whatever the variable already has (CI's linker flag on Linux)
+  const remapVar = cargoHomeRemapVar(i.platform, i.arch);
+  if (remapVar && i.cargoHome && !/\s/.test(i.cargoHome)) cargo[remapVar] = [cargo[remapVar], cargoHomeRemap(i.cargoHome)].filter(Boolean).join(' ');
   // A machine with no compile cache set (no program, folder or server in the environment: nothing was ever configured here) gets no
   // line at all, as before w7864; one that has it set and could not use it clears what an earlier take left in the shell.
   const configured = Boolean(sccache || dir || url);
-  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo)), ...(i.platform === 'win32' && !(CARGO_HOME_REMAP_VAR in cargo) ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`];
+  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo)), ...(remapVar && !(remapVar in cargo) && !COMPILE_CACHE_CI_CARGO_NAMES.includes(remapVar) ? [remapVar] : [])].join(' ')}`];
   if (!sccache || !dir) return none();
   const n = /^slot(\d+)$/.exec(i.slot)?.[1];
   if (n === undefined) return none();

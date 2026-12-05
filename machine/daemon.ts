@@ -14,6 +14,8 @@ import WebSocket from 'ws';
 import { AgentSession, isMidTurn, midTurnRefusal, othersMidTurn, type OptionsFactory, type SessionHandle, type SessionSink } from '../server/sessions.ts';
 import { bus, type DistributiveOmit } from '../server/store.ts';
 import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, type WorkerFence } from '../server/workerFence.ts';
+import { procPlaces } from '../server/procPlaces.ts';
+import { holdersScript, parseHolders } from '../server/agentNodeHolders.ts';
 import { probeFence, probeFenceAsync } from './fenceProbe.ts';
 import { integrityArgv, lowSlotStatus, measureAgentIntegrity, slotStatusArgv } from './agentIntegrity.ts';
 import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
@@ -42,7 +44,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
-import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
+import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
@@ -194,6 +196,7 @@ import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type Gh
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
+import { FIRST_LOOK_MS as NO_CI_FIRST_MS, LOOK_EVERY_MS as NO_CI_EVERY_MS, NoCiRunners, noCiRunnersWhy } from './noCiRunners.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
@@ -1041,6 +1044,8 @@ export class Daemon {
   private steamStarterMade?: SteamStarter;
   /** Adopts an ffu runner a worker registered, on a person's ask (w7650): Windows, a machine with a profile. */
   private runnerAdopter?: RunnerAdopt;
+  /** w8413: on a machine that runs no CI runner (machine/noCiRunners.ts NO_CI_RUNNERS), the look that sets them aside and ends them (tasks only reported). */
+  private noCiRunners?: NoCiRunners;
   /** Claude Code's own transcripts on this computer, kept free of the secret values this daemon knows (w1688). */
   private cliScrub?: CliScrubber;
   /** The secrets named so far as too short to mask by value (logged once each, by name). */
@@ -1051,7 +1056,7 @@ export class Daemon {
   private welcomed = false;
   /** Where the `unity-slot` commands are, once written (first on agents' PATH). */
   private slotBin?: string;
-  /** w5838: the Low copies of claude, node and gh, checked against their sources before each run (lowIntegrity.ts LowCopies). */
+  /** w5838: the Low copies of claude, node, gh and uv, checked against their sources before each run (lowIntegrity.ts LowCopies). */
   private lowCopies?: LowCopies;
   /** w6322: a Low copy made or checked (it may make one again) writes <root>/tools/low, the daemon's write there. */
   private asLowWrite<T>(folders: string[], f: () => T): T {
@@ -1406,6 +1411,18 @@ export class Daemon {
     if (real && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
       this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
     }
+    if (real && noCiRunnersWhy(cfg.id)) {
+      this.noCiRunners = new NoCiRunners({
+        machine: cfg.id,
+        platform,
+        root: cfg.root,
+        powershell: (script) =>
+          new Promise((resolve) =>
+            execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 120_000, windowsHide: true }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
+          ),
+        log: (line) => log(line),
+      });
+    }
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
     try {
@@ -1633,6 +1650,10 @@ export class Daemon {
       ...(real && process.platform === 'win32'
         ? {
             start: async (root: string) => {
+              // w8413: a machine that runs no CI runner starts none after a hold either (an answer, not a throw: a throw keeps
+              // the root and tries it again at every look)
+              const noCi = noCiRunnersWhy(cfg.id);
+              if (noCi) return `not started: this machine runs no CI runner (${noCi})`;
               const r = await new Promise<{ code: number; out: string; err: string }>((resolve) =>
                 execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(root)], { timeout: 60_000 }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
               );
@@ -1746,7 +1767,8 @@ export class Daemon {
       startedDiag: (pid) => procEnvValue(pid, 'DOTNET_EnableDiagnostics'),
       opsRunner: (root) => real && isOpsRunner(root),
       healMode: () => runnerEnvHealMode(cfg),
-      held: () => !!this.loadGate.state().hold,
+      // w8413: a machine that runs no CI runner restarts none for its hook either (Linux; the ban's look is Windows only)
+      held: () => !!this.loadGate.state().hold || !!noCiRunnersWhy(cfg.id),
       // w7320: an idle listener started before its .env named the ci-park hook, restarted once (daemon.json ciHookRestart)
       hookRestartMode: () => ciHookRestartMode(cfg, real),
       hookEnv: (root) => readHookEnv(root),
@@ -1785,6 +1807,8 @@ export class Daemon {
           exec: runnerEnvExec,
         }),
         held: (r) => {
+          // w8413: a machine that runs no CI runner never restarts or revives one
+          if (noCiRunnersWhy(cfg.id)) return true;
           const st = this.loadGate.state();
           return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
@@ -1851,9 +1875,13 @@ export class Daemon {
       registration: (root) => readRegistration(root),
       log: (line) => log(line),
       mode: () => {
+        // w8413: a machine that runs no CI runner moves and starts none
+        if (noCiRunnersWhy(cfg.id)) return 'off';
         const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
         return runnerPlaceMode(file ? file.runnerPlace : cfg.configFile ? 'warn' : cfg.runnerPlace);
       },
+      // w8413: nor carries on a move under way
+      never: () => noCiRunnersWhy(cfg.id),
       ...(real && cfg.root
         ? {
             move: (() => {
@@ -1969,6 +1997,8 @@ export class Daemon {
       io: fsStartIo,
       log: (line) => log(line),
       mode: () => {
+        // w8413: a machine that runs no CI runner writes no runner logon entry
+        if (noCiRunnersWhy(cfg.id)) return 'off';
         const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
         return runnerStartMode(file ? file.runnerStart : cfg.configFile ? 'warn' : cfg.runnerStart);
       },
@@ -3033,7 +3063,11 @@ export class Daemon {
       },
       // The sandbox volume's floor is the pool's (w1581): what the portal's welcome last sent, else daemon.json's.
       // w5916: runners a grow ended while this machine is held start when the hold lifts, not now
-      deferRunners: (roots: string[]) => this.loadGate.deferStart(roots),
+      // w8413: a machine that runs no CI runner never starts one after a grow (the answer says why)
+      deferRunners: (roots: string[]) => {
+        const noCi = noCiRunnersWhy(this.cfg.id);
+        return noCi ? `this machine runs no CI runner (${noCi})` : this.loadGate.deferStart(roots);
+      },
       poolFloor: () => {
         const p = this.currentPool();
         return p ? { warnGB: p.diskWarnGB, criticalGB: p.diskCriticalGB } : undefined;
@@ -3244,6 +3278,11 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
+    // w8413: a machine that runs no CI runner sets aside and ends what it finds, 5 s after the start, then every 10 minutes
+    if (this.noCiRunners) {
+      this.timers.push(setTimeout(loopLabel('timer noCiRunners.first', () => void this.noCiRunners?.tick()), NO_CI_FIRST_MS).unref());
+      this.timers.push(setInterval(loopLabel('timer noCiRunners.tick', () => void this.noCiRunners?.tick()), NO_CI_EVERY_MS));
+    }
     // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
     this.timers.push(setTimeout(loopLabel('timer runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
     this.timers.push(setInterval(loopLabel('timer runnerPlace.tick', () => void this.runnerPlace.tick()), 10 * 60_000));
@@ -5727,8 +5766,14 @@ export class Daemon {
                 const w = await this.uvRunAs(dir, true)(uv, ['--no-config', 'cache', 'prune', '--cache-dir', dir]);
                 if ('refuse' in w) return { error: w.refuse };
                 const { out, error } = await runQuiet(w.cmd, w.argv, UV_PRUNE_TIMEOUT_MS);
+                // w8447: a spawn ENOENT says whether the program was there a moment after, so a next one shows its cause.
+                if (error && /^spawn .* ENOENT/m.test(error)) return { error: `${error} (${w.cmd} is ${fs.existsSync(w.cmd) ? 'there' : 'gone or delete-pending'} now)` };
                 return error ? { error } : { bytes: prunedBytes(out) };
               },
+              // w8448: a refresh leaves a clone a process runs from alone; a rename Windows refuses names who holds a file in it
+              // open (the open-handle finder sees the processes below Medium integrity: the Low workers).
+              places: () => procPlaces(),
+              ...(process.platform === 'win32' ? { openHolders: (dir: string) => openHoldersOf(dir) } : {}),
               log: (l) => log(l),
             })
           : null;
@@ -7433,7 +7478,7 @@ export class Daemon {
         const reply = (ok: boolean, state: 'adopted' | 'already' | 'refused' | 'failed', text: string) => this.send({ type: 'ffu_runner_adopt_result', id: msg.id, ok, state, text });
         const problem = runnerAdoptMsgProblem(msg as unknown as Record<string, unknown>);
         if (problem || !this.runnerAdopter) {
-          const text = problem ?? 'this daemon adopts no runner (not a Windows machine with a runner profile)';
+          const text = problem ?? (noCiRunnersWhy(this.cfg.id) ? `this daemon adopts no runner: ${noCiRunnersWhy(this.cfg.id)}` : 'this daemon adopts no runner (not a Windows machine with a runner profile)');
           log(adoptRefusedLine(text));
           return reply(false, 'refused', text);
         }
@@ -8054,4 +8099,14 @@ function ciHookRestartMode(cfg: DaemonConfig, real: boolean): ReturnType<typeof 
 function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode> {
   const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
   return runnerHealMode(file ? file.runnerEnvHeal : cfg.configFile ? 'warn' : cfg.runnerEnvHeal);
+}
+
+/**
+ * w8448: the processes below Medium integrity holding a file in `dir` open (Windows, after a refused rename of a slot's
+ * clone), as "pid <n> <name>" lines, with how many such processes it could not read; or why the read failed.
+ */
+async function openHoldersOf(dir: string): Promise<{ holders: string[]; unread: number } | { error: string }> {
+  const script = Buffer.from(holdersScript([dir], [process.pid], false), 'utf16le').toString('base64');
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', script], { timeoutMs: 5 * 60_000 });
+  return openHoldersAnswer(r, parseHolders);
 }

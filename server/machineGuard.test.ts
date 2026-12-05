@@ -687,3 +687,32 @@ test('w5916: listeners a Dev Drive grow ended while the machine is held are left
   assert.deepEqual(restarted, [], 'not started while held');
   assert.ok(w.reports.includes('Dev Drive: CI runners wait for the hold'), w.reports.join(', '));
 });
+
+test('w8413: listeners a Dev Drive grow ended on a machine that runs no CI runner are never started, and the log says why', async () => {
+  const { w, fx, ports: base } = world();
+  const logged: string[] = [];
+  const deferred: string[][] = [];
+  const ports: MachineGuardPorts = { ...base, log: (l) => (logged.push(l), base.log(l)), deferRunners: (roots) => (deferred.push(roots), 'this machine runs no CI runner (w8413)') };
+  w.sessions = [];
+  w.sandboxes = [];
+  let state: Record<string, unknown> = { letter: 'F', maxGB: 80, wantGB: 112 };
+  let runners = [{ root: 'F:/ffsb/ffu-runners/ffu-lothlaptop-1', busy: false }];
+  const restarted: string[] = [];
+  const fx2: MachineGuardEffects = {
+    ...fx,
+    readJson: () => state,
+    runners: async () => runners,
+    restartRunner: async (root) => (restarted.push(root), 'started'),
+    runHelper: async (a) => {
+      state = { letter: 'F', maxGB: 112 };
+      runners = [];
+      return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
+    },
+  };
+  const g = new MachineGuard({ ...SETTINGS, hostDiskPaths: ['C:/', 'D:/'], devDriveVhdx: 'D:/work/ffw/devdrive.vhdx', devDriveMaxGB: 80 }, String.raw`F:\ffsb`, fx2, ports);
+  await g.tick();
+  assert.deepEqual(deferred, [['F:/ffsb/ffu-runners/ffu-lothlaptop-1']]);
+  assert.deepEqual(restarted, [], 'never started');
+  assert.ok(logged.some((l) => /host guard: the grow ended 1 CI runner listener\(s\).*not started: this machine runs no CI runner \(w8413\)/.test(l)), logged.join('\n'));
+  assert.ok(!w.reports.includes('Dev Drive: CI runners wait for the hold'), 'not told as a hold');
+});

@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, ciCargoEnv, CLIPPY_GUARD_LINE, COMPILE_CACHE_CI_CLIPPY_ENV, COMPILE_CACHE_CI_CLIPPY_NAMES, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, slotBasedirs, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, cargoHomeRemap, cargoHomeRemapVar, ciCargoEnv, CLIPPY_GUARD_LINE, COMPILE_CACHE_CI_CLIPPY_ENV, COMPILE_CACHE_CI_CLIPPY_NAMES, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv, slotBasedirs } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -30,7 +30,11 @@ import { reservePort } from './testPorts.ts';
  */
 
 /** What a take that sets up no cache says: nothing of an earlier take stays in the shell. */
-const unsetFor = (platform: NodeJS.Platform) => `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES, ...(platform === 'win32' ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`;
+/** w8433: the remap's variable is named in it on every OS (on Linux it is CI's own, already there); `lines()` takes as x64. */
+const unsetFor = (platform: NodeJS.Platform, arch = 'x64') => {
+  const v = cargoHomeRemapVar(platform, arch);
+  return `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES, ...(v && !COMPILE_CACHE_CI_CARGO_NAMES.includes(v) ? [v] : [])].join(' ')}`;
+};
 /** The unset of `lines()`, which takes as Windows; a take of the real platform (process.platform) has `unsetFor` of its own. */
 const UNSET = unsetFor('win32');
 const OK = { ready: () => ({ ok: true, why: 'stamped' }) };
@@ -64,6 +68,7 @@ function lines(o: Partial<CompileCacheLinesInput> = {}) {
     checkout: '/w/ffu-sandboxes/slot3/ffu',
     cargoHome: '/w/cache/cargo',
     platform: 'win32',
+    arch: 'x64',
     env: ENV,
     probe: (u) => (probed.push(u), true),
     dirOk: () => true,
@@ -539,7 +544,7 @@ test('startSccacheServer: a start that gets no server, exit 0 with empty stats (
   const tmp = path.join(dir, 'tmp');
   const live = await liveAddr(tmp);
   const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports: live.ports }, tmp, holder: HOLDER, say: (m) => void said.push(m), start: (e, env) => startSccacheServer(e, { ...env, FAKE_MODE: 'hang' }, 300) });
-  assert.deepEqual(out, [unsetFor(process.platform)]);
+  assert.deepEqual(out, [unsetFor(process.platform, process.arch)]);
   assert.match(said.join(''), /WARNING: no sccache server could be had on (port|socket|abstract socket)/);
 });
 
@@ -706,7 +711,7 @@ test('take with the slot\'s address held by a listener that never answers: no sc
   const t0 = Date.now();
   const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: path.join(dir, 'co'), platform: process.platform, env: { sccache: exe, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
-  assert.deepEqual(out, [unsetFor(process.platform)]);
+  assert.deepEqual(out, [unsetFor(process.platform, process.arch)]);
   assert.equal(said.length, 1);
   assert.equal(said[0], `ffu-slot: WARNING: no sccache server could be had on ${addrText(at)} within 4 s: this build runs without the compile cache\n`);
   assert.ok(took < 12000, `took ${took} ms: the caps are 3 s (stop), 4 s and 2 s`);
@@ -765,7 +770,7 @@ test('take: the server gets the slot\'s own temp folder, not the taker\'s (an ag
 
 test('take: a temp folder that cannot be made is no cache, warned; the folder is not exported to the build', () => {
   const said: string[] = [];
-  const out = compileCacheLines({ sock: SOCK, slot: 'slot3', checkout: '/w/ffu-sandboxes/slot3/ffu', platform: 'win32', env: ENV, dirOk: () => true, dirWritable: () => true, sccacheOk: () => true, start: () => true, tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => { throw new Error('EACCES'); }, say: (m) => void said.push(m) });
+  const out = compileCacheLines({ sock: SOCK, slot: 'slot3', checkout: '/w/ffu-sandboxes/slot3/ffu', platform: 'win32', arch: 'x64', env: ENV, dirOk: () => true, dirWritable: () => true, sccacheOk: () => true, start: () => true, tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => { throw new Error('EACCES'); }, say: (m) => void said.push(m) });
   assert.deepEqual(out, [UNSET]);
   assert.match(said[0]!, /WARNING: the slot's compile cache temp folder \/w\/ffu-sandboxes\/slot3\/sccache-tmp cannot be made/);
   const own = path.join(tmpDir('w7864-tmpenv-'), 'sccache-tmp');
@@ -937,7 +942,7 @@ test('realFfuSlotDeps carries the FF_* the daemon gave the agent into the take, 
   const none = realFfuSlotDeps({ FF_WORKER_ROOT: root });
   assert.deepEqual(cacheLines(none, 'slot1'), [], 'an agent that started before the daemon set it, or a machine without the cache: nothing printed, as before the cache (w5616 ffuSlotLease)');
   const failing = { ...realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SCCACHE: exe, FF_COMPILE_CACHE_DIR: path.join(root, 'missing') }), say: () => {} };
-  assert.deepEqual(cacheLines(failing, 'slot1'), [unsetFor(process.platform)], 'configured but failing: the unset line, so nothing of an earlier take is left in the shell');
+  assert.deepEqual(cacheLines(failing, 'slot1'), [unsetFor(process.platform, process.arch)], 'configured but failing: the unset line, so nothing of an earlier take is left in the shell');
 });
 
 test('a Medium daemon-less deps (no cache field) adds nothing', () => {
@@ -2054,7 +2059,9 @@ test('ciCargoEnv: CI\'s check job env is the same on every platform, the linker 
   for (const platform of ['linux', 'darwin', 'win32'] as const) {
     const o = lines({ platform, holder: HOLDER, env: { ...ENV, url: 'http://h:1' } }).out;
     assert.ok(o.includes('export CARGO_PROFILE_DEV_DEBUG=line-tables-only'), `${platform}\n${o.join('\n')}`);
-    assert.ok(o.some((l) => l === "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), `${platform}\n${o.join('\n')}`);
+    // w8433: on Linux the cargo home's remap follows CI's linker flag in the same variable, as ffu's step appends it
+    const flags = `-C link-arg=-Wl,--compress-debug-sections=zlib${platform === 'linux' ? ' --remap-path-prefix=/w/cache/cargo=/cargo' : ''}`;
+    assert.ok(o.some((l) => l === `export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='${flags}'`), `${platform}\n${o.join('\n')}`);
     assert.equal(lines({ platform, env: { ...ENV, sccache: '/s', dir: '' } }).out[0], unsetFor(platform), `${platform}: configured, not set up: unset names both`);
   }
 });
@@ -2109,29 +2116,52 @@ test('w8431: a slot builds the ffu_* crates through clippy-driver with exactly C
   }
 });
 
-test('the cargo home remap (w8324): Windows alone exports --remap-path-prefix for the slot\'s cargo home as /cargo, the other OSes none; with no cache it is unset on Windows; the name is not a cargoEnv one', () => {
+test('the cargo home remap (w8324, w8433): every OS exports --remap-path-prefix for the slot\'s cargo home as /cargo in the host target\'s RUSTFLAGS, after what cargoEnv has there; with no cache it is unset; the Windows name is not a cargoEnv one', () => {
+  assert.equal(CARGO_HOME_REMAP_VAR, 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('win32', 'x64'), CARGO_HOME_REMAP_VAR);
+  assert.equal(cargoHomeRemapVar('linux', 'x64'), 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('linux', 'arm64'), 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('darwin', 'arm64'), 'CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('darwin', 'x64'), 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('linux', 'ia32'), undefined, 'a CPU with no triple here: no remap');
+  assert.equal(cargoHomeRemapVar('freebsd', 'x64'), undefined);
   const cargoHome = 'F:\\ffw\\cache\\slots\\agent1\\cargo';
   const want = `export ${CARGO_HOME_REMAP_VAR}='--remap-path-prefix=F:/ffw/cache/slots/agent1/cargo=/cargo'`;
-  assert.equal(CARGO_HOME_REMAP_VAR, 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS');
   const win = lines({ platform: 'win32', cargoHome });
   assert.ok(win.out.includes(want), win.out.join('\n'));
   assert.equal(win.out.at(-1), want, 'after the cargoEnv names');
-  for (const platform of ['linux', 'darwin'] as const) {
-    const o = lines({ platform, cargoHome, tmp: tmpDir('w8324-'), holder: HOLDER, sock: SOCK }).out;
-    assert.ok(o.length > 1, `${platform}: the cache is set up`);
-    assert.ok(!o.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), platform);
-    const off = lines({ platform, cargoHome, env: { ...ENV, dir: '' } }).out;
-    assert.equal(off.length, 1);
-    assert.ok(off[0]!.startsWith('unset RUSTC_WRAPPER ') && !off[0]!.includes(CARGO_HOME_REMAP_VAR), `${platform}: not in the unset`);
+  assert.ok(win.out.includes("export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), 'Windows: the Linux variable is CI\'s, untouched');
+  // Linux: appended to CI's linker flag, never in its place; macOS (arm64): a variable of its own
+  const home = '/home/u/ffw/cache/slots/agent6/cargo';
+  const remap = `--remap-path-prefix=${home}=/cargo`;
+  const linux = lines({ platform: 'linux', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+  assert.ok(linux.includes(`export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib ${remap}'`), linux.join('\n'));
+  assert.ok(!linux.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), 'Linux: not the Windows variable');
+  assert.equal(linux.filter((l) => l.includes('--remap-path-prefix')).length, 1, 'once');
+  const linuxArm = lines({ platform: 'linux', arch: 'arm64', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+  assert.ok(linuxArm.includes(`export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS='${remap}'`), linuxArm.join('\n'));
+  const mac = lines({ platform: 'darwin', arch: 'arm64', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+  assert.equal(mac.at(-1), `export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='${remap}'`, mac.join('\n'));
+  assert.ok(mac.includes("export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), 'macOS: the Linux variable is CI\'s, untouched');
+  // a daemon.json cargoEnv that sets the host target's flags keeps them, the remap after
+  const own = lines({ platform: 'darwin', arch: 'arm64', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK, env: { ...ENV, cargoEnv: { CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: '-C target-cpu=native' } } }).out;
+  assert.ok(own.includes(`export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='-C target-cpu=native ${remap}'`), own.join('\n'));
+  // no cache: the variable is unset with the rest, on every OS
+  for (const [platform, v] of [['win32', CARGO_HOME_REMAP_VAR], ['linux', 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS'], ['darwin', 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS']] as const) {
+    for (const ch of [cargoHome, undefined]) {
+      const off = lines({ platform, cargoHome: ch, env: { ...ENV, dir: '' } }).out;
+      assert.equal(off.length, 1);
+      assert.deepEqual(off, [unsetFor(platform)], `${platform} ${ch}`);
+      assert.equal(off[0]!.split(' ').filter((n) => n === v).length, 1, `${platform}: ${v} once in ${off[0]}`);
+    }
   }
   const none = lines({ platform: 'win32', cargoHome: undefined });
   assert.ok(none.out.length > 1, 'the cache is set up');
-  assert.ok(!none.out.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), 'no cargo home: no remap');
-  const off = lines({ platform: 'win32', cargoHome: undefined, env: { ...ENV, dir: '' } }).out;
-  assert.equal(off.length, 1);
-  assert.ok(off[0]!.startsWith('unset RUSTC_WRAPPER ') && off[0]!.split(' ').at(-1) === CARGO_HOME_REMAP_VAR, off[0]);
-  const spaced = lines({ platform: 'win32', cargoHome: 'F:\a b\cargo' }).out;
-  assert.ok(spaced.length > 1 && !spaced.some((l) => l.startsWith(`export ${CARGO_HOME_REMAP_VAR}=`)), 'a cargo home with whitespace is not remapped: cargo would split the flag');
+  assert.ok(!none.out.some((l) => l.includes('--remap-path-prefix')), 'no cargo home: no remap');
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    const spaced = lines({ platform, cargoHome: '/a b/cargo', tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+    assert.ok(spaced.length > 1 && !spaced.some((l) => l.includes('--remap-path-prefix')), `${platform}: a cargo home with whitespace is not remapped: cargo would split the flag`);
+  }
   const r = compileCacheCargoEnv({ cargoEnv: { [CARGO_HOME_REMAP_VAR]: 'x' } });
   assert.deepEqual(r.env, {}, 'left out');
   assert.ok(r.problem && r.problem.includes(CARGO_HOME_REMAP_VAR), String(r.problem));
@@ -2987,7 +3017,7 @@ test('real sccache: the slot\'s address held by a listener that never answers: t
   const t0 = Date.now();
   const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp, holder: HOLDER, say: (s) => void said.push(s) });
   const took = Date.now() - t0;
-  assert.deepEqual(out, [unsetFor(process.platform)]);
+  assert.deepEqual(out, [unsetFor(process.platform, process.arch)]);
   assert.equal(said.length, 1);
   assert.ok(took < 8000, `took ${took} ms`);
 });
@@ -3013,7 +3043,7 @@ test('real sccache: a server left with a deleted TMPDIR is replaced by the next 
   // a runner's server (READ_WRITE on the same folder since w8290 too, but its own checkout as base dir) is on the slot's port
   assert.equal(run(REAL!, ['--start-server'], { ...base, SCCACHE_LOCAL_RW_MODE: 'READ_WRITE', SCCACHE_BASEDIRS: path.join(dir, 'runner') }).status, 0);
   const rw = take(false);
-  assert.deepEqual(rw.out, [unsetFor(process.platform)], 'not printed: the build would talk to another checkout\'s server');
+  assert.deepEqual(rw.out, [unsetFor(process.platform, process.arch)], 'not printed: the build would talk to another checkout\'s server');
   assert.equal(rw.said.length, 1);
   // a take stops it and starts the slot's own
   const fresh = take(true);
@@ -3102,7 +3132,9 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
   const slot = home(path.join(dir, 'slot1'));
   const build = (at: { co: string; cargo: string }, target: string, env: Record<string, string | undefined>) => spawnSync('cargo', ['build', '--target-dir', target], { cwd: at.co, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 });
   // CI: read-write, CARGO_HOME in the base dirs, ci.yml's CARGO_* (ciCargoEnv of this platform), CARGO_INCREMENTAL=0
-  const fill = { RUSTC_WRAPPER: REAL!, SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(await takePort()), SCCACHE_CACHE_SIZE: '1G', SCCACHE_BASEDIRS: `${ci.co}${sep}${ci.cargo}`, CARGO_HOME: ci.cargo, CARGO_INCREMENTAL: '0', ...COMPILE_CACHE_CI_CARGO_ENV, ...COMPILE_CACHE_CI_CLIPPY_ENV };
+  // ci.yml's remap step (w8324, w8433): the cargo home remapped after the job's own flags for this target
+  const remapVar = cargoHomeRemapVar(process.platform, process.arch)!;
+  const fill = { RUSTC_WRAPPER: REAL!, SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(await takePort()), SCCACHE_CACHE_SIZE: '1G', SCCACHE_BASEDIRS: `${ci.co}${sep}${ci.cargo}`, CARGO_HOME: ci.cargo, CARGO_INCREMENTAL: '0', ...COMPILE_CACHE_CI_CARGO_ENV, [remapVar]: [COMPILE_CACHE_CI_CARGO_ENV[remapVar], cargoHomeRemap(ci.cargo)].filter(Boolean).join(' '), ...COMPILE_CACHE_CI_CLIPPY_ENV };
   const filled = build(ci, path.join(dir, 'ci', 'target'), fill);
   assert.equal(filled.status, 0, filled.stderr);
   run(REAL!, ['--stop-server'], fill);
@@ -3111,7 +3143,7 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
   const { at, ports } = await liveAddr(slotTmp);
   try {
     const said: string[] = [];
-    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: slot.co, cargoHome: slot.cargo, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: slot.co, cargoHome: slot.cargo, platform: process.platform, arch: process.arch, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
     // the folder is read-only here (as under shared_lock on): the slot reads it only (w8290)
     assert.deepEqual(said, [`ffu-slot: the compile cache folder ${cache.replace(/\\/g, '/')} is not writable from this slot: this build reads it and writes nothing there\n`]);
     const env: Record<string, string> = {};
@@ -3122,8 +3154,8 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
     }
     assert.equal(env.CARGO_PROFILE_DEV_DEBUG, 'line-tables-only');
     // what envLines adds: the slot's own CARGO_HOME and CARGO_INCREMENTAL=0
-    const slotBuild = (target: string, drop: string[] = []) => {
-      const e: Record<string, string | undefined> = { RUSTC_WRAPPER: REAL!, ...env, CARGO_HOME: slot.cargo, CARGO_INCREMENTAL: '0' };
+    const slotBuild = (target: string, drop: string[] = [], set: Record<string, string> = {}) => {
+      const e: Record<string, string | undefined> = { RUSTC_WRAPPER: REAL!, ...env, CARGO_HOME: slot.cargo, CARGO_INCREMENTAL: '0', ...set };
       for (const k of drop) delete e[k];
       return build(slot, path.join(dir, 'slot1', target), e);
     };
@@ -3139,6 +3171,15 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
     const stats2 = run(REAL!, ['--show-stats'], env).stdout;
     assert.match(stats2, /Cache hits\s+0\b/, stats2);
     assert.match(stats2, /Cache misses\s+[1-9]/, stats2);
+    // the second control (w8433): the same flags without the slot's remap miss (so the remap is part of the key CI wrote; that it
+    // also takes the cargo home's path out of rustc's output is shown only by a crate with registry deps: biscuit's measurement)
+    run(REAL!, ['--zero-stats'], env);
+    assert.ok(env[remapVar]?.endsWith(` ${cargoHomeRemap(slot.cargo)}`) || env[remapVar] === cargoHomeRemap(slot.cargo), `the slot's ${remapVar} ends with its cargo home remap: ${env[remapVar]}`);
+    const base = COMPILE_CACHE_CI_CARGO_ENV[remapVar];
+    const miss2 = base ? slotBuild('target-miss-remap', [], { [remapVar]: base }) : slotBuild('target-miss-remap', [remapVar]);
+    assert.equal(miss2.status, 0, miss2.stderr);
+    const stats3 = run(REAL!, ['--show-stats'], env).stdout;
+    assert.match(stats3, /Cache hits\s+0\b/, stats3);
   } finally {
     run(REAL!, ['--stop-server'], atEnv(at));
     chmodTree(cache, 0o755, 0o644);

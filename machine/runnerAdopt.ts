@@ -42,6 +42,7 @@ import { run as runAsync } from '../server/proc.ts';
 import { folderChainProblem, pickEnv, realFolderFs, runnerStageCheck, type Exec, type FolderFs } from './lowIntegrity.ts';
 import { csHelperAsync, type CscRun } from './csHelper.ts';
 import { readRegularFile } from '../server/fsLink.ts';
+import { noCiRunnersWhy } from './noCiRunners.ts';
 
 /** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
 export const ADOPT_SCRIPT = {
@@ -65,7 +66,8 @@ export interface AdoptProfile {
 /**
  * The machines whose runners may be adopted, and how (w7643, ffu docs/ci-runners.md "LothLaptop takes Windows and GPU
  * jobs, held down for heat", merged in ffu#1485): the NVIDIA card alone, never the Radeon iGPU; few jobs at once; BelowNormal.
- * A machine missing here is refused.
+ * A machine missing here is refused. w8413: so is one in noCiRunners.ts NO_CI_RUNNERS, lothlaptop since 2026-12-05 (lothsahn:
+ * "LothLaptop takes no build or test work"); its profile stays only as the record of what it was, unused while that rule holds.
  */
 export const ADOPT_PROFILES: Readonly<Record<string, AdoptProfile>> = {
   lothlaptop: {
@@ -485,6 +487,8 @@ export interface RunnerAdoptDeps {
   /** The machine's id (ADOPT_PROFILES' key) and its worker root. */
   machine: string;
   root: string;
+  /** w8413: why this machine runs no CI runner (noCiRunners.ts noCiRunnersWhy by default; a test passes its own). */
+  noCi?: (machine: string) => string | undefined;
   f?: AdoptFs;
   /** The installer's text at the pinned commit, with the token the portal sent as the last try; the reason when none could read it. */
   fetchScript(githubToken: string | undefined): Promise<{ text?: string; error?: string }>;
@@ -728,7 +732,8 @@ export class RunnerAdopt {
 
   /** Whether this machine has a profile, so the daemon offers the operation in its hello. */
   static offered(machine: string): boolean {
-    return Object.hasOwn(ADOPT_PROFILES, machine);
+    // w8413: a machine that runs no CI runner offers no adoption, whatever its profile
+    return Object.hasOwn(ADOPT_PROFILES, machine) && !noCiRunnersWhy(machine);
   }
 
   async adopt(name: string, why: string, githubToken?: string): Promise<AdoptResult> {
@@ -752,6 +757,8 @@ export class RunnerAdopt {
     const f = d.f ?? realAdoptFs;
     const refuse = (text: string): AdoptResult => ({ ok: false, state: 'refused', text });
     if (!ADOPT_NAME.test(name)) return refuse(`${name} is not an ffu runner's name`);
+    const noCi = (d.noCi ?? noCiRunnersWhy)(d.machine);
+    if (noCi) return refuse(`${d.machine} runs no CI runner (${noCi}; machine/noCiRunners.ts): ${name} is not adopted`);
     const profile = Object.hasOwn(ADOPT_PROFILES, d.machine) ? ADOPT_PROFILES[d.machine] : undefined;
     if (!profile) return refuse(`${d.machine} has no runner profile in FF Factory (machine/runnerAdopt.ts ADOPT_PROFILES)`);
     if (!plainRoot(d.root))

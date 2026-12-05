@@ -824,7 +824,7 @@ a Steam a person closed on purpose, on their own PC).
 
 ### Adopting a registered ffu runner (w7650)
 
-One narrow, named operation of the Windows daemon (`machine/runnerAdopt.ts`). It finishes the install of an ffu CI runner
+Since w8413 no machine adopts one while it is in `machine/noCiRunners.ts` NO_CI_RUNNERS (LothLaptop; "Machines that run no CI runner" below). One narrow, named operation of the Windows daemon (`machine/runnerAdopt.ts`). It finishes the install of an ffu CI runner
 that a worker registered. A worker at Low can run `config.cmd`, which needs no admin, but it cannot finish the install.
 The runners' home, `<root>\ffu-runners`, is Medium (`lowIntegrity.ts` CI_CHILDREN), and a scheduled task or Startup
 entry that a Low process makes starts the runner at Low. The daemon runs at Medium as the desktop user, so it can do
@@ -1049,6 +1049,41 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 - **Who calls it.** Lothsahn's or Ben's own orchestrator, through `ops_worker` action `ffu_runner_adopt` with `machine`,
   `runner` and one of that person's own open requests in `work_ids` (docs/ops-worker.md). One adoption runs at a time,
   and it may take up to 25 min on a first install (the toolchain download).
+
+### Machines that run no CI runner (w8413)
+
+lothsahn's standing rule: "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it." On
+2026-12-05 its four ffu runners (`ffu-lothlaptop-1..4`, adopted by w7643 and w7959) ran four ffu gate builds at once, its
+CPU went to 93-94% (the portal's placement lines, 08:49-08:50Z), it stopped answering at about 08:50:44Z, and three gate
+jobs died with it. So `machine/noCiRunners.ts` NO_CI_RUNNERS names the machines that run no CI runner, ffu's or the game's,
+by daemon id; lothlaptop is the only one. The rule is in the daemon's code, not in daemon.json or the portal's config,
+because the machine standard heal raises daemon.json's runner modes again at each update, and a portal hold lapses after
+12 h without the portal and resumes a suspended listener for 10 minutes a week. On a machine named there:
+
+- **No start route.** RunnerEnv never restarts or revives a runner (`held`); the load gate starts none after a hold (its
+  answer is "not started: this machine runs no CI runner", so the root is not tried again); the host guard starts none after
+  a Dev Drive grow (`deferRunners` answers why); RunnerPlace and RunnerStart are `off`, and RunnerPlace carries on no move
+  under way either (`never`: a move's keep-up or put-back would start a runner); RunnerAdopt is not offered
+  (`RunnerAdopt.offered` is false) and refuses an `ffu_runner_adopt` anyway. Its ADOPT_PROFILES entry stays as the record
+  of what it was.
+- **A look that stops them** (`NoCiRunners`, 5 s after the daemon starts, then every 10 minutes), for runners under the
+  worker root only (one outside it is reported, never touched): first each runner's registration files under the worker
+  root (`.runner`, `.credentials`, `.credentials_rsaparams`, `.runner_migrated`, `.credentials_migrated`) are renamed with
+  a `.no-ci-w8413` suffix in the same folder (a time after it when that name is taken), so neither its logon task nor
+  `run.cmd` can connect it; then every `Runner.Worker` and then `Runner.Listener` whose path shows a runner folder (`bin`,
+  or a self-updated runner's `bin.<version>`, with `run.cmd` beside it) is ended with its whole process tree
+  (`taskkill /T /F`, so a job's build tools stop too; the job then fails on GitHub). The scheduled tasks that start one are
+  reported, never changed: Task Scheduler keeps them on C:, which this never touches. It looks in `<root>\ffu-runners`, in any `ffu-runners` folder up to four folders below `<root>\sandboxes`
+  (never through a junction or symlink), and in the folder of any listener that runs from a runner's `bin` folder with a
+  `run.cmd` beside it. An operations runner (its folder holds `ff-ops-runner`) is left alone, and so is any task whose
+  action names its folder: it takes FF Factory's deploys, never a build or test. Its lines start `no ci runners:` in the
+  daemon log; what it did is said each time, what it could not do or see (a listener run elevated or as a service, whose
+  path it cannot read; tasks it could not list; a runner folder outside the root, whose files it leaves) once while it lasts.
+- **GitHub.** The registrations themselves are removed by an organization admin (Settings, Actions, Runners, or
+  `gh api -X DELETE orgs/Final-Factory/actions/runners/<id>`): the vault's GitHub tokens read runners only (docs/vault.md,
+  "Self-hosted runners (organization)"; a delete answered 403 on 2026-12-05). Meanwhile they stay offline, and GitHub hands
+  a job only to an online runner.
+- **Lifting it** is a PR that removes the machine's line, then renaming the files back there.
 
 ### Setting up a Windows PC (for its owner)
 
