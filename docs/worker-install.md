@@ -1197,7 +1197,18 @@ makes the helpers" above):
   or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
   `unread <n> of <m>`, ffu also `any address <n> of <m>`, and the slots and editors `any address <n> of <m>` for a rule
   that takes more than the tailnet and LocalSubnet (w6948; drift, which the heal's remake narrows); `home network on public networks` for a rule that takes LocalSubnet on the Public profile too (an install from before w8248; drift since w8276, the enforce stage lothsahn gave his go for, so helper_heal on asks its one administrator prompt at the next update; helper_heal warn or off holds the rebuild while one reads so, and the value rides in brackets after a `missing` or `unread` value beside it); `half a pair <n> of <m>` for a slot or editor lacking a rule of its pair (an editor has one for TCP and one for UDP), or with one on the wrong profile: the tailnet on every profile and LocalSubnet on Private and Domain (w8276; drift no hold keeps, since the rebuild only adds the missing half); `blocked by a Windows rule <n> of <m>` (and `blocked by a Windows rule` for the node) when an enabled Block rule outside the installer's groups (what Windows' allow-access prompt leaves) beats the allow rules: said apart from missing, and drift the heal fixes like a missing rule, as firewall.ps1 removes a Block outside its groups for its own exact program paths (w8386; a Block on the Public profile alone counts only when the Tailscale adapter is Public or unread, as the pair's home-network half is Private and Domain only). A program not on disk (an ffu slot's cargo profile never built, an editor removed) is not counted as missing or blocked (an open, unread or public rule on it is still said), and its rules stay so its first run raises no prompt (w8386). The editors are the Hub's and the machine's own `unity_editor_root` and `unity_path` (daemon.json), the editors sandboxes run, when set (w8386). `install.slotFile` `ok`, `missing` or `stale`;
-  `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
+  `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`; `install.promptRules`
+  (w8275, warn only) `none`, `unread: <why>`, or the count of inbound Allow rules outside the installer's groups on a
+  finalfactory.exe or Unity.exe at any path (what Windows' allow-access prompt makes for a player, a Steam install's
+  included, or an editor), how many are open on the Public profile or to any address and how many are on programs gone,
+  then the first 12 that fit in 1600 characters (open ones first, editors before players; the portal keeps that much of
+  this value, 160 of others, and 96 keys a side), each with its profile, addresses and state (`program gone`, or
+  `program not readable` when the account may not look; an address list Windows refused to read is `unread`). Never drift
+  and never compared across machines while `PROMPT_RULES_STAGE` is `warn`; nothing removes them until lothsahn's go, and
+  that enforce stage (firewall.ps1 removing them, helperDrift counting them) is not built. `install`/`update` on Windows
+  says every one under a `WARNING: Windows-prompt firewall rules` line, and `node scripts/worker/worker.ts prompt-rules`
+  lists them alone, read only, as the account running it, each with its rule id; the install's firewall step still
+  removes, as before, such rules on its own slot and editor programs and under its tmp folder). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
   already waits for `claude --version`) and otherwise sends the last finished one, or `install.helpers pending`

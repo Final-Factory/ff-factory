@@ -54,7 +54,7 @@ test('helperBaselineScript: asks for sshd, then checks every program with the no
 
 test('helperFlags: a machine as the installer leaves it is ok on every key', () => {
   const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running' })), true, 'ok');
-  assert.deepEqual(flags, { 'install.nodeRule': 'tailnet', 'install.slotRules': 'ok', 'install.ffuRules': 'ok', 'install.unityRules': 'ok', 'install.slotFile': 'ok', 'install.portalSsh': 'ok (recorded in root.json)' });
+  assert.deepEqual(flags, { 'install.nodeRule': 'tailnet', 'install.slotRules': 'ok', 'install.ffuRules': 'ok', 'install.unityRules': 'ok', 'install.slotFile': 'ok', 'install.portalSsh': 'ok (recorded in root.json)', 'install.promptRules': 'none' });
   assert.deepEqual(helperDrift(flags), []);
   assert.equal(helperDriftLine(helperDrift(flags), 'warn'), undefined);
   assert.equal(helperBaselineLine('win32', flags), undefined);
