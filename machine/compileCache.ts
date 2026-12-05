@@ -469,8 +469,8 @@ function sameBasedirs(got: unknown, want: string | undefined, platform: NodeJS.P
  * (effective_cache_mode the one the slot's SCCACHE_LOCAL_RW_MODE asks for, "ReadWrite" or "ReadOnly": it is null when the program found no server and printed empty stats with exit 0), the
  * pinned version, and its place the slot's. On the local level alone that is cache_location, `Local disk: "<SCCACHE_DIR>"`. With
  * a remote level (the slot's conf file, SCCACHE_CONF, holds one) cache_location is only "Multi-level (2 levels)", which names no folder, so the
- * identity is the server's `basedirs` (sccache adds a trailing slash to each) against the slot's SCCACHE_BASEDIRS, its own
- * checkout, on both paths: since w8290 a runner's server writes the same folder in the same mode, so only its basedirs (the
+ * identity is the server's `basedirs` (sccache adds a trailing slash to each) against the slot's SCCACHE_BASEDIRS (its own
+ * checkout, CARGO_HOME and, since w8324, its target's folder: a server of the slot's older list is refused, so `take` starts it again), on both paths: since w8290 a runner's server writes the same folder in the same mode, so only its basedirs (the
  * runner's checkout) tell it from the slot's. A server of the other mode (one from before w8290, or from before sharedLock
  * changed) is refused, so `take` starts the slot's again. A server of another place or another checkout is refused. `ms` caps it. Never throws.
  */

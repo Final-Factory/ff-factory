@@ -925,6 +925,7 @@ test('realFfuSlotDeps carries the FF_* the daemon gave the agent into the take, 
   const sock = cacheLines({ ...d, session: 'sess-1', cache: { ...d.cache, platform: 'linux' } }, 'slot1', '/w/cargo');
   assert.ok(sock.some((x) => x.startsWith("export SCCACHE_SERVER_UDS='\\x00ffw-sccache-")), 'off Windows the socket of the session that takes it');
   assert.ok(!sock.some((x) => x.startsWith('export SCCACHE_SERVER_PORT=')));
+  assert.ok(sock.includes(`export SCCACHE_BASEDIRS='${[slotCheckout(root, 'slot1'), '/w/cargo', slotDir(root, 'slot1')].map((x) => x.replace(/\\/g, '/')).join(':')}'`), 'w8324: off Windows the same three, joined with :');
   const none = realFfuSlotDeps({ FF_WORKER_ROOT: root });
   assert.deepEqual(cacheLines(none, 'slot1'), [], 'an agent that started before the daemon set it, or a machine without the cache: nothing printed, as before the cache (w5616 ffuSlotLease)');
   const failing = { ...realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SCCACHE: exe, FF_COMPILE_CACHE_DIR: path.join(root, 'missing') }), say: () => {} };
