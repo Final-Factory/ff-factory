@@ -100,8 +100,6 @@ test('hookRestart readHookEnv: a link at .env is not followed; a regular one giv
   const t = planted();
   try {
     const env = path.join(t.root, '.env');
-    // the target is older than the link: a followed link would answer the target's mtime
-    fs.utimesSync(t.target, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
     fs.symlinkSync(t.target, env, 'file');
     assert.equal(readHookEnv(t.root), undefined, 'a link to a .env naming the hook is not followed');
     fs.rmSync(env);
@@ -115,25 +113,51 @@ test('hookRestart readHookEnv: a link at .env is not followed; a regular one giv
   }
 });
 
-test('hookRestart readRunnerEnv: a FIFO is thrown as refused in a child within 10 s; a link is thrown; missing is undefined', posix, () => {
+test('hookRestart readRunnerEnv: a FIFO is thrown as refused in a child within 10 s; missing is undefined', posix, () => {
   const t = planted();
   try {
     const env = path.join(t.root, '.env');
     assert.equal(readRunnerEnv(env), undefined);
     mkfifo(env);
     assert.match(inChild('hookRestart.ts', 'm.readRunnerEnv(process.argv[1])', env), /^threw: .*FIFO/);
-    fs.rmSync(env);
-    fs.symlinkSync(t.target, env, 'file');
-    assert.throws(() => readRunnerEnv(env), /link/);
-    fs.rmSync(env);
-    fs.writeFileSync(env, 'x'.repeat(1024 * 1024 + 1));
-    assert.throws(() => readRunnerEnv(env), /more than/);
   } finally {
     t.done();
   }
 });
 
-test('runnerEnv (Windows ops): configured, configure, current and seen refuse a link at .env and never write through it', links, async () => {
+test('hookRestart readRunnerEnv: a link is thrown, past 1 MiB is refused, and the mtime is the opened file\'s', links, () => {
+  const t = planted();
+  const readSync = fs.readSync;
+  try {
+    const env = path.join(t.root, '.env');
+    fs.symlinkSync(t.target, env, 'file');
+    assert.throws(() => readRunnerEnv(env), /link/);
+    fs.rmSync(env);
+    fs.writeFileSync(env, 'x'.repeat(1024 * 1024 + 1));
+    assert.throws(() => readRunnerEnv(env), /more than/);
+    fs.writeFileSync(env, ENV);
+    const when = new Date('2026-12-01T12:00:00Z');
+    fs.utimesSync(env, when, when);
+    fs.utimesSync(t.target, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+    // .env becomes a link to an older file while it is read: the mtime is still the opened file's, not taken by path
+    (fs as { readSync: unknown }).readSync = (...a: Parameters<typeof fs.readSync>) => {
+      const n = readSync(...a);
+      (fs as { readSync: unknown }).readSync = readSync;
+      // the swap of a name still open is POSIX-only (Windows may refuse to make a name whose delete is pending)
+      if (process.platform !== 'win32') {
+        fs.rmSync(env);
+        fs.symlinkSync(t.target, env, 'file');
+      }
+      return n;
+    };
+    assert.deepEqual(readRunnerEnv(env), { text: ENV, mtime: when.getTime() });
+  } finally {
+    (fs as { readSync: unknown }).readSync = readSync;
+    t.done();
+  }
+});
+
+test('runnerEnv (Windows ops): configured, configure, current and seen refuse a link at .env; configure keeps the original from the text read', links, async () => {
   const t = planted();
   const workerRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'w8300-root-'));
   try {
@@ -151,6 +175,27 @@ test('runnerEnv (Windows ops): configured, configure, current and seen refuse a 
     fs.rmSync(env);
     fs.writeFileSync(env, ENV);
     assert.equal((await ops.configured(r))?.get('ACTIONS_RUNNER_HOOK_JOB_STARTED'), HOOK);
+    // the original is kept from the text read, not copied by path: a link swapped in after the read is not followed
+    const readSync = fs.readSync;
+    const secret = path.join(path.dirname(t.target), 'secret.env');
+    fs.writeFileSync(secret, 'SECRET=not-for-the-job\n');
+    (fs as { readSync: unknown }).readSync = (...a: Parameters<typeof fs.readSync>) => {
+      const n = readSync(...a);
+      (fs as { readSync: unknown }).readSync = readSync;
+      // the swap of a name still open is POSIX-only (Windows may refuse to make a name whose delete is pending)
+      if (process.platform !== 'win32') {
+        fs.rmSync(env);
+        fs.symlinkSync(secret, env, 'file');
+      }
+      return n;
+    };
+    try {
+      await ops.configure(r, [['A', '1']]);
+    } finally {
+      (fs as { readSync: unknown }).readSync = readSync;
+    }
+    assert.equal(fs.readFileSync(path.join(workerRoot, 'tmp', 'runner-env', 'runner.env.orig'), 'utf8'), ENV, 'the kept original is the text read, not the swapped-in link target');
+    assert.equal(fs.readFileSync(secret, 'utf8'), 'SECRET=not-for-the-job\n');
   } finally {
     t.done();
     fs.rmSync(workerRoot, { recursive: true, force: true });

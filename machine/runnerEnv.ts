@@ -710,10 +710,18 @@ export function envTempFile(file: string, workerRoot: string, pid: number = proc
 }
 
 /** The original, kept once: <worker root>/tmp/runner-env/<name><ext>.orig. */
-export function keepOriginal(workerRoot: string, name: string, file: string, ext: string) {
+export function keepOriginal(workerRoot: string, name: string, file: string, ext: string, text?: string) {
   const dir = path.join(workerRoot, 'tmp', 'runner-env');
   const keep = path.join(dir, `${name.replace(/[^\w.-]/g, '_')}${ext}.orig`);
-  if (fs.existsSync(keep) || !fs.existsSync(file)) return;
+  if (fs.existsSync(keep)) return;
+  // w8300: `text` is the file as already read (as a regular file only): kept as it is, never copied again by path, which
+  // would follow a link swapped in since the read
+  if (text !== undefined) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(keep, text, { flag: 'wx' });
+    return;
+  }
+  if (!fs.existsSync(file)) return;
   fs.mkdirSync(dir, { recursive: true });
   fs.copyFileSync(file, keep);
 }
@@ -841,12 +849,15 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
     },
     configure: async (r, want) => {
       const file = envFile(r);
-      // w8300: read first, so a link or a junction at .env is refused before keepOriginal's copy could follow it
+      // w8300: read as a regular file only (a link or a junction at .env is refused), and the original kept from that text
       const text = readRunnerEnv(file)?.text;
-      keepOriginal(workerRoot!, r.name, file, '.env');
+      if (text !== undefined) keepOriginal(workerRoot!, r.name, file, '.env', text);
       const tmp = envTempFile(file, workerRoot!);
       try {
-        fs.writeFileSync(tmp, withEnv(text, want, platform));
+        // w8300: the temp sits in the job-writable runner folder: whatever is planted at its name is unlinked, then it is
+        // made fresh ('wx', O_EXCL: a link planted again is refused, never written through)
+        fs.rmSync(tmp, { force: true });
+        fs.writeFileSync(tmp, withEnv(text, want, platform), { flag: 'wx' });
         fs.renameSync(tmp, file);
       } catch (e) {
         fs.rmSync(tmp, { force: true });
