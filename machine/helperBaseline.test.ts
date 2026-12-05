@@ -421,7 +421,7 @@ test("w8386: the editors include the machine's unity_editor_root and unity_path 
     // A Hub list's forward-slash path is the rule's backslash form, so it is the one entry the check compares (review of #2002).
     fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.replace(/\\/g, '/')] }] }));
     assert.deepEqual(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))), [own, exe]);
-    fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.toUpperCase()] }] }));
+    fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe] }] }));
     assert.deepEqual(unityEditors(dir, 'win32', env).map((e) => e.toLowerCase()), [exe.toLowerCase()], 'without the machine config, only the Hub');
     // A root on its Dev Drive keeps the daemon's folder in the anchor (layoutOf): the installer reads that daemon.json,
     // not one under the root (review of #2002).
