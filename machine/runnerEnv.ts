@@ -718,7 +718,12 @@ export function keepOriginal(workerRoot: string, name: string, file: string, ext
   // would follow a link swapped in since the read
   if (text !== undefined) {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(keep, text, { flag: 'wx' });
+    try {
+      fs.writeFileSync(keep, text, { flag: 'wx' });
+    } catch (e) {
+      // something already at the keep name (a dangling link included): counted as kept, never written through or blocking configure
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
     return;
   }
   if (!fs.existsSync(file)) return;

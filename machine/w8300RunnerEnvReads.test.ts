@@ -10,7 +10,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readActiveHook } from './benchRunners.ts';
 import { readHookEnv, readRunnerEnv } from './hookRestart.ts';
-import { runnerEnvOps } from './runnerEnv.ts';
+import { envTempFile, runnerEnvOps } from './runnerEnv.ts';
 
 const posix = { skip: process.platform === 'win32' ? 'Windows has no FIFOs' : false };
 
@@ -196,6 +196,67 @@ test('runnerEnv (Windows ops): configured, configure, current and seen refuse a 
     }
     assert.equal(fs.readFileSync(path.join(workerRoot, 'tmp', 'runner-env', 'runner.env.orig'), 'utf8'), ENV, 'the kept original is the text read, not the swapped-in link target');
     assert.equal(fs.readFileSync(secret, 'utf8'), 'SECRET=not-for-the-job\n');
+  } finally {
+    t.done();
+    fs.rmSync(workerRoot, { recursive: true, force: true });
+  }
+});
+
+/** Swaps `env` for a link to `target` right after the next open: an mtime taken by path at any point after the open is the target's. */
+function swapAfterOpen(env: string, target: string): () => void {
+  const openSync = fs.openSync;
+  (fs as { openSync: unknown }).openSync = (...a: Parameters<typeof fs.openSync>) => {
+    const fd = openSync(...a);
+    (fs as { openSync: unknown }).openSync = openSync;
+    fs.rmSync(env);
+    fs.symlinkSync(target, env, 'file');
+    return fd;
+  };
+  return () => void ((fs as { openSync: unknown }).openSync = openSync);
+}
+
+// the swap of a name still open is POSIX-only (Windows may refuse to make a name whose delete is pending)
+const swaps = { skip: process.platform === 'win32' ? 'Windows may not swap a name still open' : links.skip };
+for (const which of ['readRunnerEnv', 'readHookEnv'] as const) {
+  test(`hookRestart ${which}: the mtime is the opened file's when .env becomes a link to an older file right after the open`, swaps, () => {
+    const t = planted();
+    try {
+      fs.utimesSync(t.target, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+      const env = path.join(t.root, '.env');
+      fs.writeFileSync(env, ENV);
+      const when = new Date('2026-12-01T12:00:00Z');
+      fs.utimesSync(env, when, when);
+      const undo = swapAfterOpen(env, t.target);
+      try {
+        assert.equal(which === 'readRunnerEnv' ? readRunnerEnv(env)?.mtime : readHookEnv(t.root)?.mtime, when.getTime());
+      } finally {
+        undo();
+      }
+    } finally {
+      t.done();
+    }
+  });
+}
+
+test('runnerEnv (Windows ops): configure never writes through a link planted at its temp name or at the keep name', links, async () => {
+  const t = planted();
+  const workerRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'w8300-root-'));
+  try {
+    const env = path.join(t.root, '.env');
+    fs.writeFileSync(env, 'PATH=a\n');
+    const secret = path.join(path.dirname(t.target), 'secret');
+    fs.writeFileSync(secret, 'SECRET=1\n');
+    fs.symlinkSync(secret, envTempFile(env, workerRoot), 'file');
+    // a dangling link at the keep name: counted as kept, configure goes on
+    const keepDir = path.join(workerRoot, 'tmp', 'runner-env');
+    fs.mkdirSync(keepDir, { recursive: true });
+    fs.symlinkSync(path.join(path.dirname(t.target), 'nowhere'), path.join(keepDir, 'runner.env.orig'), 'file');
+    const ops = runnerEnvOps({ platform: 'win32', workerRoot, home: workerRoot, uid: 0, exec: async () => '' });
+    await ops.configure({ name: 'runner', root: t.root }, [['A', '1']]);
+    assert.equal(fs.readFileSync(secret, 'utf8'), 'SECRET=1\n', 'the temp link target is untouched');
+    assert.equal(fs.existsSync(path.join(path.dirname(t.target), 'nowhere')), false, 'nothing written through the keep link');
+    assert.ok(!fs.lstatSync(env).isSymbolicLink());
+    assert.match(fs.readFileSync(env, 'utf8'), /A=1/);
   } finally {
     t.done();
     fs.rmSync(workerRoot, { recursive: true, force: true });
