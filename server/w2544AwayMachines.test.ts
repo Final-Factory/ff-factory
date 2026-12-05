@@ -3,6 +3,7 @@
 // lothsahn, 2026-10-29: "the dispatcher should not be scheduling work on offline computers--at least ones that have been
 // offline for a few minutes or more. Make sure those get moved somewhere else". LothLaptop was paused and shut for the day
 // while w2542's worker e6d3dfe1 sat Blocked on it; "w2542 should move to LothDesktop" was refused twice by the timing order.
+// w8420: these computers are lunalaptop now; lothlaptop takes no build or test work, so a game request is never pinned to it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -30,12 +31,12 @@ test('w2544: away past the grace is long; a blip or a running computer is not; a
   const off6 = awayOf({ online: false, offlineSince: ago(6 * MIN) }, NOW);
   assert.deepEqual(off6 && [off6.kind, off6.ms], ['offline', 6 * MIN]);
   assert.equal(longAway(off6, {}, grace, NOW), true);
-  assert.equal(awayLine('lothlaptop', off6!), 'lothlaptop (offline 6 min)');
+  assert.equal(awayLine('lunalaptop', off6!), 'lunalaptop (offline 6 min)');
   // The longest drop the portal journal showed (2026-10-28 09:37:26 to 09:39:39, a portal restart) is 133 s: a blip.
   const blip = awayOf({ online: false, offlineSince: ago(133_000) }, NOW);
   assert.equal(longAway(blip, {}, grace, NOW), false);
   const paused = { paused: true, since: ago(7 * MIN) };
-  assert.equal(awayLine('lothlaptop', awayOf({ online: true, pause: paused }, NOW)!), 'lothlaptop (paused 7 min)');
+  assert.equal(awayLine('lunalaptop', awayOf({ online: true, pause: paused }, NOW)!), 'lunalaptop (paused 7 min)');
   assert.equal(longAway(awayOf({ online: true, pause: paused }, NOW), { pause: paused }, grace, NOW), true);
   const ending = { ...paused, until: new Date(NOW + 2 * MIN).toISOString() };
   assert.equal(longAway(awayOf({ online: true, pause: ending }, NOW), { pause: ending }, grace, NOW), true, 'w4870: a pause counts at once, even one said to end in 2 min');
@@ -48,24 +49,24 @@ test('w2544: away past the grace is long; a blip or a running computer is not; a
 test('w2544: an away computer no longer keeps work for what only it has; a pin to it and a pair run under way still do', () => {
   const pc = (id: string, o: Partial<Computer> = {}): Computer => ({ id, online: true, live: 0, midTurn: 0, maxAgents: 6, sandboxes: 2, maxSandboxes: 3, freeSandboxes: 2, platform: 'win32', ...o });
   const f: MoveFacts = {
-    machine: 'lothlaptop',
+    machine: 'lunalaptop',
     released: false,
     branch: 'sandbox/slot1-w2542',
     git: { ahead: 2, upstream: 'origin/sandbox/slot1-w2542', dirty: 3, untracked: 1 },
     canSave: false,
     benchHeld: true,
     requests: [{ id: 'w2547', priority: 'high', kind: 'game', timedLeg: true }],
-    places: [pc('lothlaptop', { online: false }), pc('lothdesktop')],
+    places: [pc('lunalaptop', { online: false }), pc('lothdesktop')],
     prefs: {},
   };
   assert.ok('stay' in moveDecision(f), 'without away it stays (bench lock, timed leg, unpushed work)');
-  const d = moveDecision({ ...f, away: 'lothlaptop (offline 6 min)' });
+  const d = moveDecision({ ...f, away: 'lunalaptop (offline 6 min)' });
   assert.deepEqual('move' in d && d.move.to, 'lothdesktop');
-  const pinned = moveDecision({ ...f, away: 'lothlaptop (offline 6 min)', requests: [{ id: 'w2499', priority: 'high', kind: 'game', pinned: ['lothlaptop'] }] });
-  assert.match('stay' in pinned ? pinned.stay : '', /w2499 is pinned to lothlaptop/);
+  const pinned = moveDecision({ ...f, away: 'lunalaptop (offline 6 min)', requests: [{ id: 'w2499', priority: 'high', kind: 'game', pinned: ['lunalaptop'] }] });
+  assert.match('stay' in pinned ? pinned.stay : '', /w2499 is pinned to lunalaptop/);
   const pair = moveDecision({ ...f, away: 'x', requests: [{ id: 'w9', priority: 'normal', kind: 'game', pair: { leg: 2, others: ['beast'], live: true } }] });
   assert.ok('stay' in pair, 'a pair leg under way never moves alone');
-  const lead = awayLead({ ids: 'w2542', first: 'w2542', worker: 'e6d3dfe1', from: 'lothlaptop/slot1', machine: 'lothlaptop', line: 'lothlaptop (offline 6 min)', kind: 'offline', graceMin: 5, to: 'lothdesktop/slot2', why: 'room', branch: 'sandbox/slot1-w2542', lost: 'UNPUSHED WORK: 3 changed and 1 untracked file on sandbox/slot1-w2542, not committed (as last seen at 15:50 UTC)' });
+  const lead = awayLead({ ids: 'w2542', first: 'w2542', worker: 'e6d3dfe1', from: 'lunalaptop/slot1', machine: 'lunalaptop', line: 'lunalaptop (offline 6 min)', kind: 'offline', graceMin: 5, to: 'lothdesktop/slot2', why: 'room', branch: 'sandbox/slot1-w2542', lost: 'UNPUSHED WORK: 3 changed and 1 untracked file on sandbox/slot1-w2542, not committed (as last seen at 15:50 UTC)' });
   assert.match(lead, /What may be lost: UNPUSHED WORK: 3 changed/);
   assert.match(lead, /nothing in its sandbox can be fetched: start from the pushed branch sandbox\/slot1-w2542/);
 });
@@ -115,11 +116,11 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
   const online = new Set(['lothdesktop', 'm3', 'beast']);
   machines.isOnline = (id: string) => online.has(id.toLowerCase());
   const x = agents as unknown as Internals;
-  x.places = () => [pcx('lothlaptop', { online: false, sandboxes: 1, maxSandboxes: 1, freeSandboxes: 0 }), pcx('lothdesktop')];
+  x.places = () => [pcx('lunalaptop', { online: false, sandboxes: 1, maxSandboxes: 1, freeSandboxes: 0 }), pcx('lothdesktop')];
   const machine = (id: string, o: Partial<Machine> = {}) =>
     store.putMachine({ id, host: id, purpose: 'unused', status: 'ready', online: false, repoPath: '/r', home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: '', ...o } as Machine);
   const git = { branch: 'sandbox/slot1-w2542', upstream: 'origin/sandbox/slot1-w2542', ahead: 0, dirty: 0, untracked: 0, at: ago(10 * MIN) };
-  const laptop = (o: Partial<Machine> = {}) => machine('lothlaptop', { sandboxes: [{ id: 'slot1', git } as never], ...o });
+  const laptop = (o: Partial<Machine> = {}) => machine('lunalaptop', { sandboxes: [{ id: 'slot1', git } as never], ...o });
   machine('lothdesktop');
   const starts: { to: string; lead?: string; why: string }[] = [];
   x.startMoved = async (info, w, to, _why, _hold, _branch, lead, hb) => {
@@ -132,7 +133,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     return `${to}/slot2 as worker ${id}`;
   };
   const worker = (id: string, o: Partial<SessionInfo> = {}): SessionInfo => {
-    const s: SessionInfo = { id, kind: 'worker', title: 'w2542: frame pacing A/B', status: 'stopped', permissionMode: 'default', createdAt: OLD, lastActivityAt: OLD, turns: 3, costUsd: 0, pendingPermissions: [], machineId: 'lothlaptop', machineSandbox: 'slot1', ...o };
+    const s: SessionInfo = { id, kind: 'worker', title: 'w2542: frame pacing A/B', status: 'stopped', permissionMode: 'default', createdAt: OLD, lastActivityAt: OLD, turns: 3, costUsd: 0, pendingPermissions: [], machineId: 'lunalaptop', machineSandbox: 'slot1', ...o };
     store.putSession(s);
     return s;
   };
@@ -142,9 +143,9 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     store.workSeq = Math.max(store.workSeq, 2542);
     return w;
   };
-  // Blocked on lothlaptop by its drop (w2433) or its pause (w2443), set `gateAgo` ago.
+  // Blocked on lunalaptop by its drop (w2433) or its pause (w2443), set `gateAgo` ago.
   const gated = (gateAgo: number, pause = false, o: Partial<WorkItem> = {}) =>
-    request({ status: 'blocked', blocked: { kind: 'machine', ref: 'lothlaptop', what: 'lothlaptop coming back', at: ago(gateAgo), by: 'worker e6d3dfe1', ...(pause ? { pause: true } : {}) } as never, ...o });
+    request({ status: 'blocked', blocked: { kind: 'machine', ref: 'lunalaptop', what: 'lunalaptop coming back', at: ago(gateAgo), by: 'worker e6d3dfe1', ...(pause ? { pause: true } : {}) } as never, ...o });
   const settled = async () => {
     for (let n = 0; n < 200 && agents.isMoving('e6d3dfe1'); n++) await new Promise((r) => setTimeout(r, 10));
     assert.equal(agents.isMoving('e6d3dfe1'), false, 'the move finished');
@@ -159,19 +160,19 @@ test('w2544: a worker Blocked on a computer offline past the grace moves; its ga
   worker('e6d3dfe1');
   gated(6 * MIN);
   const did = agents.moveAwayWork(NOW);
-  assert.deepEqual(did, [['w2542', 'moved off lothlaptop (offline 6 min) (w2544)']]);
+  assert.deepEqual(did, [['w2542', 'moved off lunalaptop (offline 6 min) (w2544)']]);
   await settled();
   assert.deepEqual(starts.map((s) => s.to), ['lothdesktop']);
-  assert.match(starts[0].lead ?? '', /^\[moved, w2544\] FF Factory moved w2542 to this computer: its worker e6d3dfe1 on lothlaptop\/slot1 waited for lothlaptop \(offline 6 min\), past the 5 min grace/);
+  assert.match(starts[0].lead ?? '', /^\[moved, w2544\] FF Factory moved w2542 to this computer: its worker e6d3dfe1 on lunalaptop\/slot1 waited for lunalaptop \(offline 6 min\), past the 5 min grace/);
   assert.match(starts[0].lead ?? '', /What may be lost: nothing unpushed: sandbox\/slot1-w2542 is clean and pushed/);
   const w = store.work.get('w2542')!;
-  assert.equal(w.status, 'active', `no longer Blocked on lothlaptop: ${w.log.join(' | ')}`);
+  assert.equal(w.status, 'active', `no longer Blocked on lunalaptop: ${w.log.join(' | ')}`);
   assert.equal(w.blocked, undefined);
   assert.deepEqual(w.sessionIds, ['new1']);
-  assert.ok(w.log.some((l) => l.includes('moved from lothlaptop (offline 6 min) to lothdesktop/slot2 (w2544)')), w.log.join(' | '));
-  assert.equal(w.awayMove?.line, 'moved from lothlaptop (offline 6 min) to lothdesktop/slot2');
+  assert.ok(w.log.some((l) => l.includes('moved from lunalaptop (offline 6 min) to lothdesktop/slot2 (w2544)')), w.log.join(' | '));
+  assert.equal(w.awayMove?.line, 'moved from lunalaptop (offline 6 min) to lothdesktop/slot2');
   const l = workLive(w, { session: (id) => store.sessions.get(id), items: [w], now: Date.now() });
-  assert.match(l?.why ?? '', /; moved from lothlaptop \(offline 6 min\) to lothdesktop\/slot2 at \d\d:\d\d UTC \(w2544\)$/);
+  assert.match(l?.why ?? '', /; moved from lunalaptop \(offline 6 min\) to lothdesktop\/slot2 at \d\d:\d\d UTC \(w2544\)$/);
   assert.deepEqual(agents.moveAwayWork(NOW), [], 'nothing moves twice');
 });
 
@@ -187,14 +188,14 @@ test('w2544: a short blip moves nothing', async (t) => {
 
 test('w2544: a worker stopped by a pause past the grace moves too', async (t) => {
   const { store, agents, online, laptop, worker, gated, starts, settled } = await setup(t);
-  online.add('lothlaptop');
+  online.add('lunalaptop');
   laptop({ pause: { paused: true, reason: 'manual', since: ago(8 * MIN) } as never });
   worker('e6d3dfe1');
   gated(8 * MIN, true);
   assert.equal(agents.moveAwayWork(NOW).length, 1);
   await settled();
   assert.equal(starts.length, 1);
-  assert.match(starts[0].lead ?? '', /lothlaptop \(paused 8 min\)/);
+  assert.match(starts[0].lead ?? '', /lunalaptop \(paused 8 min\)/);
   assert.equal(store.work.get('w2542')!.status, 'active');
 });
 
@@ -202,7 +203,7 @@ test('w2544: a request whose brief names the computer stays waiting for it, and 
   const { store, agents, laptop, worker, gated, starts, told } = await setup(t);
   laptop({ lastSeen: ago(20 * MIN) });
   worker('e6d3dfe1');
-  gated(20 * MIN, false, { constraints: 'Must run on LothLaptop (the only G-SYNC screen).' });
+  gated(20 * MIN, false, { constraints: 'Must run on LunaLaptop (the only G-SYNC screen).' });
   assert.deepEqual(agents.moveAwayWork(NOW), []);
   assert.deepEqual(agents.moveAwayWork(NOW + MIN), []);
   assert.equal(starts.length, 0);
@@ -213,16 +214,16 @@ test('w2544: a request whose brief names the computer stays waiting for it, and 
 test('w2544: a Queued request waiting only for a long-away computer waits for it no longer, unless it names it', async (t) => {
   const { store, agents, laptop, request, told } = await setup(t);
   laptop({ lastSeen: ago(30 * MIN) });
-  request({ status: 'queued', sessionIds: [], queuedFor: { at: ago(25 * MIN), needs: ['lothlaptop'] } });
-  assert.deepEqual(agents.moveAwayWork(NOW), [['w2542', 'no longer waits for lothlaptop (offline 30 min) (w2544)']]);
+  request({ status: 'queued', sessionIds: [], queuedFor: { at: ago(25 * MIN), needs: ['lunalaptop'] } });
+  assert.deepEqual(agents.moveAwayWork(NOW), [['w2542', 'no longer waits for lunalaptop (offline 30 min) (w2544)']]);
   const w = store.work.get('w2542')!;
   assert.deepEqual(w.queuedFor?.needs, undefined);
-  assert.equal(w.awayMove?.line, 'no longer waits for lothlaptop (offline 30 min)');
+  assert.equal(w.awayMove?.line, 'no longer waits for lunalaptop (offline 30 min)');
   // Named: it stays, said once.
-  request({ id: 'w2542', status: 'queued', sessionIds: [], queuedFor: { at: ago(25 * MIN), needs: ['lothlaptop'] }, machinePin: { ids: ['lothlaptop'], why: 'G-SYNC' } });
+  request({ id: 'w2542', status: 'queued', sessionIds: [], queuedFor: { at: ago(25 * MIN), needs: ['lunalaptop'] }, machinePin: { ids: ['lunalaptop'], why: 'G-SYNC' } });
   assert.deepEqual(agents.moveAwayWork(NOW), []);
   assert.deepEqual(agents.moveAwayWork(NOW), []);
-  assert.deepEqual(store.work.get('w2542')!.queuedFor?.needs, ['lothlaptop']);
+  assert.deepEqual(store.work.get('w2542')!.queuedFor?.needs, ['lunalaptop']);
   assert.equal(told(), 1);
 });
 
@@ -230,11 +231,11 @@ test('w2544: a message held for a worker on a computer offline past the grace mo
   const { agents, x, laptop, worker, request, starts, settled } = await setup(t);
   const info = worker('e6d3dfe1');
   request();
-  const q = (at: string): QueuedSend => ({ uuid: 'u1', id: 'e6d3dfe1', text: 'CI on #900 is green', from: 'system', at, why: 'lothlaptop is offline' });
+  const q = (at: string): QueuedSend => ({ uuid: 'u1', id: 'e6d3dfe1', text: 'CI on #900 is green', from: 'system', at, why: 'lunalaptop is offline' });
   laptop({ lastSeen: ago(60_000) });
-  assert.equal(x.roomMove({ info } as SessionHandle, q(ago(30_000)), 'lothlaptop is offline', NOW), undefined, 'a 1 min drop waits');
+  assert.equal(x.roomMove({ info } as SessionHandle, q(ago(30_000)), 'lunalaptop is offline', NOW), undefined, 'a 1 min drop waits');
   laptop({ lastSeen: new Date(Date.now() - 7 * MIN).toISOString() });
-  assert.equal(x.roomMove({ info } as SessionHandle, q(ago(30_000)), 'lothlaptop is offline', Date.now()), true);
+  assert.equal(x.roomMove({ info } as SessionHandle, q(ago(30_000)), 'lunalaptop is offline', Date.now()), true);
   await settled();
   assert.deepEqual(starts.map((s) => s.to), ['lothdesktop']);
   assert.equal(agents.isMoving('e6d3dfe1'), false);
@@ -261,10 +262,10 @@ test('w2610: a timed leg whose wait for an away computer was dropped times where
   const o = agents.orchestrators;
   laptop({ lastSeen: ago(30 * MIN) });
   store.putWork({ id: 'w2541', title: 'Station refill fix', brief: 'Fix it.', priority: 'high', keys: [], requestedBy: BEN, requesters: [BEN], humanAsked: true, status: 'blocked', blocked: { kind: 'request', ref: 'w2542', on: 'report', what: 'timed leg w2542', at: ago(40 * MIN), by: 'worker 2e4db6f1' }, createdAt: OLD, updatedAt: OLD, sessionIds: [], overlaps: [], asks: 0, log: [] });
-  const leg = { for: 'w2541', forSession: '2e4db6f1', from: 'lothdesktop', small: ['lothlaptop'] };
-  request({ title: 'Timed leg for w2541: 5 arms', status: 'queued', sessionIds: [], timedLeg: leg, queuedFor: { at: ago(25 * MIN), needs: ['lothlaptop'] } });
+  const leg = { for: 'w2541', forSession: '2e4db6f1', from: 'lothdesktop', small: ['lunalaptop'] };
+  request({ title: 'Timed leg for w2541: 5 arms', status: 'queued', sessionIds: [], timedLeg: leg, queuedFor: { at: ago(25 * MIN), needs: ['lunalaptop'] } });
   // 1. The wait is dropped (w2544): the leg may run on any computer that fits, and that is recorded as its widening.
-  assert.deepEqual(agents.moveAwayWork(NOW), [['w2542', 'no longer waits for lothlaptop (offline 30 min) (w2544)']]);
+  assert.deepEqual(agents.moveAwayWork(NOW), [['w2542', 'no longer waits for lunalaptop (offline 30 min) (w2544)']]);
   assert.ok(store.work.get('w2542')!.timedLeg?.widened, 'the drop widens the leg');
   // 2. The dispatcher starts it on BEAST (flagged: queued while beast has room); its worker asks timed_place there.
   worker('9b0ad6be', { status: 'idle', machineId: 'beast', machineSandbox: 'slot3' });
@@ -316,7 +317,7 @@ test('w6432: a move off an away computer waits while higher-priority work is que
   agents.moveAwayWork(NOW);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(starts.length, 0, 'high w2542 does not take the sandbox frantic w6431 is held for');
-  assert.ok(warned.some((l) => /^move: worker e6d3dfe1 on lothlaptop\/slot1 \(w2542, high\) takes no game sandbox on lothdesktop: higher-priority w6431 \(frantic\) is queued for a game sandbox on lothdesktop, so it goes first \(w6432\)/.test(l)), warned.join('\n'));
+  assert.ok(warned.some((l) => /^move: worker e6d3dfe1 on lunalaptop\/slot1 \(w2542, high\) takes no game sandbox on lothdesktop: higher-priority w6431 \(frantic\) is queued for a game sandbox on lothdesktop, so it goes first \(w6432\)/.test(l)), warned.join('\n'));
   assert.equal(store.work.get('w2542')!.status, 'blocked');
   failed.delete('w6431'); // w6431 started (or its hold ran out)
   agents.moveAwayWork(NOW);
@@ -326,7 +327,7 @@ test('w6432: a move off an away computer waits while higher-priority work is que
 
 test('w6432: a move off an away computer passes over the computer held for higher work and goes to another with room', async (t) => {
   const { store, agents, x, laptop, worker, gated, starts, settled } = await setup(t);
-  x.places = () => [pcx('lothlaptop', { online: false, sandboxes: 1, maxSandboxes: 1, freeSandboxes: 0 }), pcx('lothdesktop'), pcx('beast')];
+  x.places = () => [pcx('lunalaptop', { online: false, sandboxes: 1, maxSandboxes: 1, freeSandboxes: 0 }), pcx('lothdesktop'), pcx('beast')];
   laptop({ lastSeen: ago(6 * MIN) });
   worker('e6d3dfe1');
   gated(6 * MIN);

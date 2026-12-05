@@ -4350,6 +4350,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     if (!this.machineIds().map(placeId).includes(m)) throw new Error(`pin: ${machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
     if (!note.trim()) throw new Error('pin needs a note: why the work needs exactly that computer');
+    // w8420: build or test work is never pinned to a computer that takes none (it could never run there).
+    const nbPin = noBuildWorkOf(m);
+    const nbWhat = nbPin ? buildWorkOf(w) : undefined;
+    if (nbWhat) throw new Error(`${noBuildWorkText(m, nbPin!, nbWhat)}. ${w.id} is not pinned to ${m}: pin it to another computer, or not at all.`);
     w.machinePin = { ids: [m], why: `the dispatcher: ${clip(note.trim(), 280)}` };
     w.awayKept = undefined;
     this.roomFlags.delete(w.id);

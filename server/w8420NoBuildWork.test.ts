@@ -229,3 +229,15 @@ test('w8420 sixth review: an FFU worker in a light folder (no branch known) on L
   assert.notEqual((d as { move: { to: string } }).move.to, 'lothlaptop');
   assert.deepEqual(moveDecision({ ...f, machine: 'beast' }), { stay: 'its branch is not known, so its work may exist only on beast' });
 });
+
+test('w8420 eighth review: a pin of build work to LothLaptop, set or read from constraints, is no pin; read-only work keeps it (control)', async () => {
+  const { machinePinOf } = await import('./machinePin.ts');
+  const known = ['lothlaptop', 'lothdesktop', 'beast'];
+  const game = { id: 'w1', needs: 'game', title: 'fix the belt bug', brief: 'fix and run EditMode tests', notes: [] } as never;
+  const read = { id: 'w2', needs: 'agent', title: 'read the logs', brief: 'read only', notes: [] } as never;
+  assert.equal(machinePinOf({ ...(game as object), machinePin: { ids: ['lothlaptop'], why: 'x' } } as never, known), undefined);
+  assert.equal(machinePinOf({ ...(game as object), constraints: 'must run on LothLaptop' } as never, known), undefined);
+  assert.deepEqual(machinePinOf({ ...(game as object), machinePin: { ids: ['lothlaptop', 'beast'], why: 'x' } } as never, known)?.ids, ['beast']);
+  assert.deepEqual(machinePinOf({ ...(read as object), constraints: 'must run on LothLaptop' } as never, known)?.ids, ['lothlaptop']);
+  assert.deepEqual(machinePinOf({ ...(game as object), constraints: 'must run on beast' } as never, known)?.ids, ['beast'], 'control: another computer');
+});

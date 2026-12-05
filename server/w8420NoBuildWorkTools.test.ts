@@ -129,3 +129,18 @@ test('w8420 third review: decide_work queue refuses needs naming only that compu
   const ok = await call(dispatcher().info, 'decide_work', { id: 'w3', action: 'queue', needs: ['pc'], note: 'read it there' });
   assert.equal(ok.isError, false, ok.text);
 });
+
+test('w8420 eighth review: decide_work pin refuses that computer for build work; read-only work may be pinned there', async (t) => {
+  const { store, call, dispatcher } = await twoComputers(t);
+  pcTakesNoBuildWork(t);
+  putRequests(store, [
+    { id: 'w2', by: BEN, status: 'new', needs: 'game', title: 'fix the belt bug', brief: 'fix and run EditMode tests' },
+    { id: 'w3', by: BEN, status: 'new', needs: 'agent', title: 'read the logs', brief: 'read only' },
+  ]);
+  const r = await call(dispatcher().info, 'decide_work', { id: 'w2', pin: 'pc', note: 'only pc has the hardware' });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /pc takes no build or test work.*w2 is not pinned to pc/);
+  assert.equal(store.work.get('w2')!.machinePin, undefined);
+  const ok = await call(dispatcher().info, 'decide_work', { id: 'w3', pin: 'pc', note: 'read it there' });
+  assert.equal(ok.isError, false, ok.text);
+});
