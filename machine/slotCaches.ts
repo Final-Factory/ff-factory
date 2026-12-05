@@ -1269,8 +1269,9 @@ export class SlotCaches {
         for (const p of [fresh, gone])
           if (fs.existsSync(p)) await this.d.removeTree(p);
         // review w8448: the daemon's removeTree does not throw when rd or rm left a folder; one still there would make the
-        // renames below fail (Windows: EPERM onto an existing folder) and look like a clone in use.
-        for (const p of [fresh, gone])
+        // renames below fail (Windows: EPERM onto an existing folder) and look like a clone in use. A stuck .ff-old- is only
+        // in the way when there is a clone to move onto it; a missing clone is still made, as before.
+        for (const p of fs.existsSync(own) ? [fresh, gone] : [fresh])
           if (fs.existsSync(p)) throw new Error(`${path.basename(p)}, left by an earlier pass, could not be removed`);
         // w8448: a clone a process runs from is left as it was (merged back above: that only reads it); no copy is made.
         if (refresh && fs.existsSync(own)) {

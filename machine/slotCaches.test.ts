@@ -564,6 +564,21 @@ test("w8448: a leftover .ff-old- folder that could not be removed is a failure, 
   assert.ok(fs.existsSync(path.join(dir, "uv")), "the clone stays");
 });
 
+test("w8448: a stuck .ff-old- folder does not stop a missing clone being made", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], { platform: "win32", places: async () => [] });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  fs.rmSync(path.join(dir, "uv"), { recursive: true, force: true });
+  put(path.join(dir, ".ff-old-uv", "x"));
+  (p.caches as unknown as { d: { removeTree: (d: string) => Promise<void> } }).d.removeTree = async (d) => {
+    if (path.basename(d) !== ".ff-old-uv") fs.rmSync(d, { recursive: true, force: true });
+  };
+  p.clock.t += 60_000;
+  const line = (await p.caches.tick())!;
+  assert.doesNotMatch(line, /failed/);
+  assert.ok(fs.existsSync(path.join(dir, "uv")), "the clone is made");
+});
+
 test("w8448: off Windows, a process found in a clone whose rename got EBUSY is named but not called the cause", async (t) => {
   let refusedYet = false;
   const refusing = refuse("EBUSY");
