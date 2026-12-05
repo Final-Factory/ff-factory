@@ -785,7 +785,7 @@ reachable. Workers off that LAN build as they did before.
   again it starts on the job's own folder instead (review w8297 round 4 S3, S4). Measured with the reviewer's atomic swap
   (renameat2) of `<root>/cache` for a link racing 200 start steps, the folder there existing and not: 0 moved, 0 made
   there (`test-rust-cache-planted.sh` has the same leg).
-  **Windows has no fence, and the link route stays open there, inside an accepted wider one** (measured on LothDesktop
+  **Windows has no fence, and the link route stays open there, inside an accepted wider one** (whether w8219's acceptance covers it waits on lothsahn's word; measured on LothDesktop
   and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`, w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
   file it cannot write (both refused by the integrity label), nor a symbolic link at all, even one to a file in its
   own folder (its token holds no SeCreateSymbolicLinkPrivilege, and Developer Mode's unprivileged route is not open to
@@ -809,11 +809,13 @@ reachable. Workers off that LAN build as they did before.
   it, kept in its own folder and renamed over `CACHEDIR.TAG` after the sweep, leads the fenced server's tag write to that
   file (review w8297 round 4 B1), but that file is one the worker can already write through its own name for the link,
   so it gains nothing (Linux, measured by the reviewer). Whether such links exist across the worker folders on macOS
-  and Linux is follow-up w8365's; on Windows they do, above. Proven on each OS by
+  and Linux is follow-up w8365's; on Windows they do, above. Proven on Linux and macOS by
   ci-actions' `test-rust-cache-planted.sh` (a link at `CACHEDIR.TAG`, at the entry folders, and a racing swap, against a
   control with an unfenced server that does write outside, and the machine folder itself swapped for a link to the home
   folder, after the start step and racing through whole jobs, and racing into the job's temp folder against the sweep)
-  and `server/w8297LinkFence.test.ts`. **Left open:** a runner's job runs its own code unfenced, as before (a pull request's, a tag's, a manual,
+  and `server/w8297LinkFence.test.ts` (its live macOS `LINK_RULES` leg runs only on a Mac, by hand: ff-factory's CI has no macOS
+  run of this test, and the leg was not run for w8297, so on macOS the profile's refusal rests on ci-actions' run). On Windows that test asserts the refusals (a Low junction, hard link or symbolic link out of the cache) and
+  only reports the move route as a diagnostic line (MOVED in CI), since that route is open by the choice above. **Left open:** a runner's job runs its own code unfenced, as before (a pull request's, a tag's, a manual,
   culprit or repeat run's: every job's but a push to main's is code not yet merged).
   And any job's server may write the job's own folders (its temp folders, workspace and target): a link a
   worker re-plants in the machine folder after the sweep (at `CACHEDIR.TAG` or an entry folder), or a swap of the folder
