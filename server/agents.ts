@@ -1,7 +1,7 @@
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
 import { standardGaps, standardLine } from '../shared/machineStandard.ts';
-import { helperBaselineLine } from '../machine/helperBaseline.ts';
+import { helperBaselineLine, promptRulesLine } from '../machine/helperBaseline.ts';
 import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
@@ -9767,6 +9767,8 @@ ${w.repo ?? ''}
       ...(this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
       // w7745: where it is off its OS's standard (docs/machine-config.md "The standard (w7745)"), warn only.
       ...(this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
+      // w8275: the Windows-prompt firewall rules, its own line (a list, never drift; review of #2016).
+      ...(promptRulesLine(m.platform, m.info?.baseline?.flags) ? [`  ${promptRulesLine(m.platform, m.info?.baseline?.flags)}`] : []),
       ...(this.runnerHoldLine(m) ? [`  CI runners (w5916): ${this.runnerHoldLine(m)}`] : []),
       ...(detail ? [`  folders: ${describeDirs(m)}${m.protectedPaths?.length ? `; protected: ${m.protectedPaths.join(', ')}` : ''}`] : []),
       // The portal hosts its daemon follows (w5576): online machines only.

@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { agentNodeExe, firewallCheckScript, parseFirewallCheck } from '../server/agentNode.ts';
+import { PROMPT_RULES_MAX } from '../shared/machineBaseline.ts';
+import { type PromptRule, agentNodeExe, firewallCheckScript, parseFirewallCheck, parsePromptRules } from '../server/agentNode.ts';
 import { ffuServerExes } from './ffuSlots.ts';
 import { GAME_PORTS_NONE, GAME_PORTS_OK, readGamePorts } from './gamePorts.ts';
 
@@ -78,7 +79,7 @@ export function helperPrograms(root: string, pairs: number, unity: string[]): He
  */
 export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
-  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity);
+  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity, true);
 }
 
 /** What helperBaselineScript read, or undefined when its output could not be read. */
@@ -87,6 +88,8 @@ export interface HelperRead {
   /** Programs read with an allow rule ("ok <path>"). A program on neither list was not read, and is never taken as ok. */
   ok: string[];
   missing: string[];
+  /** w8275: the Windows-prompt Allow rules on a finalfactory.exe or Unity.exe outside the install's groups ("prompt ..."). Optional: an older read has none. */
+  prompts?: PromptRule[];
   /** w8386: the missing ones an enabled Block rule beats ("blocked <path>"), a Windows prompt's rule outside the installer's groups. Optional: an older read has none. */
   blocked?: string[];
   /** w8386: the programs not on disk ("absent <path>"), never counted for or against. Optional: an older read has none. */
@@ -111,7 +114,7 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
   // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
   // and a stopped one (OpenSSH Server installed and left Manual) gets no key, so judging it "missing" would ask every update.
-  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, blocked: seen.blocked, absent: seen.absent, wide: seen.wide, public: seen.public, half: seen.half, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
+  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, blocked: seen.blocked, absent: seen.absent, wide: seen.wide, public: seen.public, half: seen.half, prompts: parsePromptRules(out), addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
@@ -192,7 +195,90 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     ...(slotFile ? { 'install.slotFile': slotFile } : {}),
     // The administrators' key file is unreadable unelevated, so a placed key is root.json's record of it, said so.
     'install.portalSsh': key ? 'ok (recorded in root.json)' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
+    // w8275: the Windows-prompt rules, said on list_machines and never drift while PROMPT_RULES_STAGE is warn.
+    // helperFlags runs on Windows only (readHelperBaseline): no read is a failed one here, said so (review of #2016).
+    'install.promptRules': read?.prompts ? promptRulesValue(read.prompts) : 'unread: the firewall read failed',
   };
+}
+
+/**
+ * w8275: the stage of the Windows-prompt rules (inbound Allow rules outside the install's groups on a finalfactory.exe or
+ * Unity.exe, what Windows' allow-access prompt leaves). Warn: listed in the installer's output and on list_machines, never
+ * drift, never removed. Enforce (lothsahn's go after he has reviewed each machine's list; not built yet) would make
+ * them drift, so helper_heal asks its administrator step, and needs firewall.ps1 to remove them first.
+ */
+export const PROMPT_RULES_STAGE: 'warn' | 'enforce' = 'warn';
+
+/** A prompt rule open on the Public profile or to any remote address (an enabled one: a disabled rule lets nothing in). */
+export function promptRuleOpen(r: PromptRule): boolean {
+  if (!r.enabled) return false;
+  const pv = r.profile.trim();
+  const num = /^\d+$/.test(pv);
+  const onPublic = num ? Number(pv) === 0 || (Number(pv) & 4) !== 0 : !pv || pv === 'Any' || /Public/i.test(pv);
+  // An unread address list ('unread') is not counted open; an empty one (an older read) is.
+  const anyAddr = !r.remote.length || r.remote.some((a) => /^(any|\*)$/i.test(a));
+  return onPublic || anyAddr;
+}
+
+/** One prompt rule as list_machines and the installer say it: its program, then its profile, addresses and state. */
+export function promptRuleText(r: PromptRule): string {
+  if (r.there === 'unread') return `a rule that could not be read (${r.name})`;
+  const notes = [r.profile || 'Any', r.remote.join(',') || 'Any', ...(r.there === 'gone' ? ['program gone'] : r.there === 'unknown' ? ['program not readable'] : []), ...(r.enabled ? [] : ['disabled']), ...(promptRuleOpen(r) ? ['OPEN'] : [])];
+  return `${r.program} (${notes.join('; ')})`;
+}
+
+/**
+ * The order the list is said in: open rules first; within each, editors (Unity.exe) before players, since a machine has
+ * few and dozens of player copies would bury them past PROMPT_RULES_SHOWN; then programs still on disk; then by program.
+ */
+export function promptRulesSorted(rules: PromptRule[]): PromptRule[] {
+  const editor = (r: PromptRule) => Number(/(^|[\\/])unity\.exe$/i.test(r.program));
+  return [...rules].sort((a, b) => Number(promptRuleOpen(b)) - Number(promptRuleOpen(a)) || editor(b) - editor(a) || Number(b.there === 'there') - Number(a.there === 'there') || a.program.toLowerCase().localeCompare(b.program.toLowerCase()));
+}
+
+/** How many prompt rules install.promptRules names one by one; the rest are counted (worker.ts prompt-rules lists them all). */
+export const PROMPT_RULES_SHOWN = 12;
+
+
+/** install.promptRules: "none", or the counts and the first PROMPT_RULES_SHOWN rules, open ones first (w8275). */
+export function promptRulesValue(rules: PromptRule[]): string {
+  if (!rules.length) return 'none';
+  const read = rules.filter((r) => r.there !== 'unread');
+  if (!read.length) return `unread: ${[...new Set(rules.map((r) => r.name))].join('; ')}`.slice(0, PROMPT_RULES_MAX);
+  const progs = new Set(read.map((r) => r.program.toLowerCase())).size;
+  const open = read.filter(promptRuleOpen).length;
+  const gone = read.filter((r) => r.there === 'gone').length;
+  const unread = rules.length - read.length;
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const head = [`${plural(read.length, 'rule')} on ${plural(progs, 'program')}`, `${open} open on Public or to any address`, `${gone} on programs gone`, ...(unread ? [`${unread} unread`] : [])].join(', ');
+  const sorted = promptRulesSorted(rules);
+  // As many of the first PROMPT_RULES_SHOWN as fit in PROMPT_RULES_MAX (the portal keeps that much of this value).
+  const shown: string[] = [];
+  const tail = (n: number) => (n > 0 ? `; and ${n} more (the installer's prompt-rules command lists every one)` : '');
+  for (const t of sorted.slice(0, PROMPT_RULES_SHOWN).map(promptRuleText)) {
+    if (`${head}: ${[...shown, t].join('; ')}${tail(sorted.length - shown.length - 1)}`.length > PROMPT_RULES_MAX) break;
+    shown.push(t);
+  }
+  return `${head}: ${shown.join('; ')}${tail(sorted.length - shown.length)}`;
+}
+
+/**
+ * w8275: every prompt rule, one line each (open ones first), as the installer's output and its prompt-rules command say
+ * them, under a line that says nothing is removed.
+ */
+export function promptRulesReport(rules: PromptRule[]): string {
+  const stage = PROMPT_RULES_STAGE === 'warn' ? "warn only: nothing is removed until lothsahn's go" : 'enforce';
+  if (!rules.length) return 'Windows-prompt firewall rules (w8275): none on a finalfactory.exe or Unity.exe outside the install\'s groups.';
+  if (rules.every((r) => r.there === 'unread')) return `Windows-prompt firewall rules (w8275): could not read them: ${promptRulesValue(rules).slice('unread: '.length)}`;
+  return [`WARNING: Windows-prompt firewall rules (w8275, ${stage}): ${promptRulesValue(rules).replace(/: .*$/, '')}.`, ...promptRulesSorted(rules).map((r) => `  ${promptRuleText(r)} "${r.name}" [${r.id}]`)].join('\n');
+}
+
+/** The list_machines line for install.promptRules (w8275), on a Windows machine whose daemon reads it. */
+export function promptRulesLine(platform: string | undefined, flags: Record<string, string> | undefined): string | undefined {
+  const v = flags?.['install.promptRules'];
+  if (platform !== 'win32' || !v) return undefined;
+  if (v === 'none' || v.startsWith('unread')) return `Windows-prompt firewall rules (w8275): ${v}`;
+  return `Windows-prompt firewall rules (w8275, ${PROMPT_RULES_STAGE === 'warn' ? "warn only: this list removes nothing until lothsahn's go; the firewall step still removes such rules on the install's own slot and editor programs, as before" : 'enforce'}): ${v}`;
 }
 
 /** w8386: the word for programs an enabled Block rule beats (a Windows prompt's; firewall.ps1's rebuild removes it for its own paths). */
@@ -214,9 +300,9 @@ export const HELPER_KEYS = ['install.nodeRule', 'install.slotRules', 'install.ff
  * editor rule wider than the tailnet and the home network is drift since w6948's enforce stage: firewall.ps1 makes them
  * narrowed, so the heal's remake narrows them.
  */
-export function helperDrift(flags: Record<string, string>): string[] {
+export function helperDrift(flags: Record<string, string>, stage: 'warn' | 'enforce' = PROMPT_RULES_STAGE): string[] {
   return Object.entries(flags)
-    .filter(([k, v]) => HELPER_KEYS.includes(k) && !(v === 'ok' || v.startsWith('ok ') || (k === 'install.nodeRule' && v === 'tailnet')))
+    .filter(([k, v]) => (HELPER_KEYS.includes(k) && !(v === 'ok' || v.startsWith('ok ') || (k === 'install.nodeRule' && v === 'tailnet'))) || (stage === 'enforce' && k === 'install.promptRules' && v !== 'none'))
     .map(([k, v]) => `${k.slice('install.'.length)} ${v}`);
 }
 

@@ -55,11 +55,11 @@ import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { editorWhere, helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type EditorWhere, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { editorWhere, helperDrift, helperDriftLine, helperHealSetting, promptRulesReport, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type EditorWhere, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigWritersMode, writersWords, WRITERS_UNREAD, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
-import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
+import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck, parsePromptRules } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, strictIn, strictSaid, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
@@ -2596,6 +2596,12 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
+  // w8275 (warn only): the Windows-prompt rules on finalfactory.exe and Unity.exe copies, listed for lothsahn's review.
+  if (isWin && o.firewall) {
+    await sayPromptRules(path.join(l.root, 'tmp'));
+    // Review of #2016: the firewall step (queued above, run below) still does its clean-up from before w8275.
+    if (!hold) say("  (This list removes nothing. The firewall step below still removes, as before, Windows-prompt rules on the install's own slot and editor programs and under its tmp folder.)");
+  }
   // w6599: the read log's elevated helper (lothsahn: "Run only the read-log helper elevated, as its own task, from a folder
   // only admins can write"), in the same one prompt, on every Windows PC: every install and update makes it (a new helper
   // beside the old one, nothing deleted), and an unattended update heals it when the task is missing. One per PC: its pipe
@@ -4009,6 +4015,19 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
 }
 
 /**
+ * w8275 (warn only): reads, as the account running the install (unelevated is enough where helperDriftNow reads; a refused read is said unread), the inbound Allow rules outside the install's groups on a finalfactory.exe or
+ * Unity.exe at any path (Windows' allow-access prompt's) and says each one. Removes and changes nothing; a failed read
+ * is said and never fails the install.
+ */
+export async function sayPromptRules(tmp: string, run: (script: string) => Promise<string> = (s) => ps('reading the Windows-prompt firewall rules', s, 120_000), out: (line: string) => void = say): Promise<void> {
+  try {
+    out(promptRulesReport(parsePromptRules(await run(firewallCheckScript([], tmp, [], [], [], true)))));
+  } catch (e) {
+    out(`Windows-prompt firewall rules (w8275): could not read them: ${(e as Error).message}`);
+  }
+}
+
+/**
  * helperDrift of this computer as it is now (machine/helperBaseline.ts), read unelevated (a Mac or Linux PC: readUnixHelpers), and
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
@@ -5234,7 +5253,7 @@ async function readCredential(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0].trim();
 }
 
-const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper|baseline-runner|game-ports> --root <folder> [options]
+const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper|baseline-runner|game-ports|prompt-rules> --root <folder> [options]
   install   --portal-url <url> --credential-stdin [--max-sandboxes 3] [--max-agents-per-sandbox 2] [--max-unity 2]
             [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--game-ports (w8274, Linux and macOS: UDP 7777-9999 from the tailnet only)] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
             [--instance <name> [--claude-config-dir <dir>] (a second instance's daemon beside the main one: docs/instances.md)]
@@ -5372,6 +5391,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              --anchor, --owner and the Dev Drive flags are Windows only)
   uninstall [--yes] [--force] [--keep-registration]
   check     [--service <task or label>] (lists what of the install exists on this computer)
+  prompt-rules (w8275, Windows: lists every inbound Allow rule outside the install's groups on a finalfactory.exe or
+            Unity.exe, what Windows' allow-access prompt makes, with its profile, addresses and whether the program is
+            still there; read only, as the account running it (one Windows refuses the read is said unread); nothing is removed)
   game-ports [--remove] (w8274, Linux and macOS: inbound UDP 7777-9999 from the tailnet only, as install or update
             --game-ports does: a pf anchor (macOS) or an nftables table (Linux) of its own; sudo asks for this computer's
             password; --remove takes them away)
@@ -5665,6 +5687,10 @@ export async function main(argv = process.argv.slice(2)) {
     else if (m) throw new Error("the game ports' rules are not there after the step");
     if (m) writeManifest(root, m);
     say(remove ? "Removed the game ports' rules." : `Game ports: ${readGamePorts() ?? 'unread'}.`);
+  } else if (cmd === 'prompt-rules') {
+    // w8275 (warn only): every Windows-prompt rule on a finalfactory.exe or Unity.exe, read unelevated; nothing removed.
+    if (!isWin) throw new Error('prompt-rules: Windows only (Mac and Linux firewall rules are w8274\'s)');
+    await sayPromptRules(os.tmpdir());
   } else if (cmd === 'read-log-helper') {
     // w7024: the Mac's read-log helper alone (install_helpers' equivalent): what the install's administrator step does, run
     // by the person in Terminal when the install or an update could not ask for the password. --remove takes it away.
