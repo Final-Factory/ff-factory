@@ -488,3 +488,22 @@ test('runnerEnv state: a FIFO at the old state file is not waited on', { skip: p
     s.done();
   }
 });
+
+test('runnerEnv state: an old file that cannot be read at the first look gets no marker and is read once it can be', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'chmod 000 does not stop this reader here' : false }, () => {
+  const s = scratch();
+  try {
+    const root = path.join(s.dir, 'root');
+    fs.mkdirSync(path.join(root, 'tmp'), { recursive: true });
+    const old = oldRunnerEnvStateFile(root);
+    fs.writeFileSync(old, JSON.stringify({ restarting: [{ name: 'r', root: '/r', at: 1, pid: 1 }], done: {} }));
+    fs.chmodSync(old, 0o000);
+    const ops = runnerEnvOps({ platform: 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' });
+    assert.equal(ops.readState(), undefined, 'not readable now');
+    assert.equal(fs.existsSync(runnerEnvMarkerFile(root)), false, 'no marker: looked at again');
+    fs.chmodSync(old, 0o600);
+    assert.equal(ops.readState()?.restarting[0]?.name, 'r', 'read once it can be');
+    assert.ok(fs.existsSync(runnerEnvMarkerFile(root)));
+  } finally {
+    s.done();
+  }
+});

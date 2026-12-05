@@ -323,8 +323,10 @@ export class RunnerEnv {
     // with the same name, root and plist: a forged entry is never a way to start what it names. Entries written to
     // tmp-daemon, which no worker writes, keep w6853's rule (a runner of another instance this one restarted is started).
     // One that names no runner it knows is dropped at once (it would otherwise hold off the move, revive and step for that
-    // root); runners() failing leaves them for the next look (their times are clamped to the migration's, migrateOldState,
-    // so GIVE_UP_MS still ends them).
+    // root); runners() throwing leaves them for the next look (their times are clamped to the migration's, migrateOldState,
+    // so GIVE_UP_MS still ends them). Neither runners() throws for a folder it cannot read or a plist plutil fails on: it
+    // leaves that runner out, so a real restart moved over in that look is dropped, not started (named in
+    // docs/self-recovery.md).
     let known: EnvRunner[] | undefined;
     if (s.restarting.some((e) => e.old)) {
       try {
@@ -842,13 +844,20 @@ export function keepOriginal(workerRoot: string, name: string, file: string, ext
  * folder or nothing there.
  */
 export function readRegular(file: string, cap: number = REGULAR_READ_CAP): Buffer | undefined {
-  // w8340 review: fsLink's openRegular (w8106): O_NONBLOCK too, so a FIFO swapped in never holds the daemon, and a size cap
-  let o: ReturnType<typeof openRegular>;
   try {
-    o = openRegular(file, cap);
+    return readRegularOrThrow(file, cap);
   } catch {
     return undefined;
   }
+}
+
+/**
+ * As readRegular, but a system error (EACCES, EBUSY, a failed read) is thrown, not read as nothing there: the state
+ * move writes its once-per-machine marker only when the old file was read, missing or refused (w8340 review).
+ */
+export function readRegularOrThrow(file: string, cap: number = REGULAR_READ_CAP): Buffer | undefined {
+  // w8340 review: fsLink's openRegular (w8106): O_NONBLOCK too, so a FIFO swapped in never holds the daemon, and a size cap
+  const o = openRegular(file, cap);
   if (!('fd' in o)) return undefined;
   try {
     const b = Buffer.alloc(o.size);
@@ -859,8 +868,6 @@ export function readRegular(file: string, cap: number = REGULAR_READ_CAP): Buffe
       got += n;
     }
     return b.subarray(0, got);
-  } catch {
-    return undefined;
   } finally {
     fs.closeSync(o.fd);
   }
@@ -890,7 +897,12 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       const marker = runnerEnvMarkerFile(workerRoot);
       if (presentAt(marker) || isLink(marker)) return undefined;
       const old = oldRunnerEnvStateFile(workerRoot);
-      const bytes = readRegular(old);
+      let bytes: Buffer | undefined;
+      try {
+        bytes = readRegularOrThrow(old);
+      } catch {
+        return undefined; // could not be read now (EACCES, EBUSY): no marker, looked at again next time
+      }
       const s = bytes === undefined ? undefined : migrateOldState(bytes.toString('utf8'), Date.now());
       try {
         ownFolderUnder(workerRoot, path.dirname(file), { make: true });

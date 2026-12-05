@@ -171,8 +171,8 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   scratch/                       long-lived scratch (today's _scratch, ffsb-scratch, F:\tmp)
   tmp/ffa-<session>/             agents' TMP/TEMP/TMPDIR (temp_dir)
   tmp/bench-status/              bench tickets' status files (w5834, w5905)
-  tmp/runner-env.json            CI runners restarted for their temp folder, until seen back (w5999)
-  tmp/runner-env/                each macOS plist's and Windows .env's original, kept once (w5999)
+  tmp-daemon/runner-env.json     CI runners restarted for their temp folder, until seen back (w5999; in tmp/ until w8340)
+  tmp-daemon/runner-env/         each macOS plist's and Windows .env's original, kept once (w5999; in tmp/ until w8340)
   runner-tmp/<runner folder>/    temp folder of a CI runner outside the root (w5834, w5999)
   tmp-medium/ffa-<session>/      Medium agents' TMP/TEMP/TMPDIR unless daemon.json "mediumAgentFolders" is "warn" (w5862, w5869): read-only to workers
   claude/                        CLAUDE_CONFIG_DIR: settings, plugins, projects (transcripts, memory), .claude.json
