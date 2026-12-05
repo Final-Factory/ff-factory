@@ -3097,8 +3097,8 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
     }
     assert.equal(env.CARGO_PROFILE_DEV_DEBUG, 'line-tables-only');
     // what envLines adds: the slot's own CARGO_HOME and CARGO_INCREMENTAL=0
-    const slotBuild = (target: string, drop: string[] = []) => {
-      const e: Record<string, string | undefined> = { RUSTC_WRAPPER: REAL!, ...env, CARGO_HOME: slot.cargo, CARGO_INCREMENTAL: '0' };
+    const slotBuild = (target: string, drop: string[] = [], set: Record<string, string> = {}) => {
+      const e: Record<string, string | undefined> = { RUSTC_WRAPPER: REAL!, ...env, CARGO_HOME: slot.cargo, CARGO_INCREMENTAL: '0', ...set };
       for (const k of drop) delete e[k];
       return build(slot, path.join(dir, 'slot1', target), e);
     };
@@ -3114,10 +3114,12 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
     const stats2 = run(REAL!, ['--show-stats'], env).stdout;
     assert.match(stats2, /Cache hits\s+0\b/, stats2);
     assert.match(stats2, /Cache misses\s+[1-9]/, stats2);
-    // the second control (w8433): without the slot's cargo home remap it misses too (the cargo home's path is in the key)
+    // the second control (w8433): the same flags without the slot's remap miss (so the remap is part of the key CI wrote; that it
+    // also takes the cargo home's path out of rustc's output is shown only by a crate with registry deps: biscuit's measurement)
     run(REAL!, ['--zero-stats'], env);
-    assert.ok(env[remapVar]?.includes(cargoHomeRemap(slot.cargo)), `the slot's ${remapVar} remaps its cargo home: ${env[remapVar]}`);
-    const miss2 = slotBuild('target-miss-remap', [remapVar]);
+    assert.ok(env[remapVar]?.endsWith(` ${cargoHomeRemap(slot.cargo)}`) || env[remapVar] === cargoHomeRemap(slot.cargo), `the slot's ${remapVar} ends with its cargo home remap: ${env[remapVar]}`);
+    const base = COMPILE_CACHE_CI_CARGO_ENV[remapVar];
+    const miss2 = base ? slotBuild('target-miss-remap', [], { [remapVar]: base }) : slotBuild('target-miss-remap', [remapVar]);
     assert.equal(miss2.status, 0, miss2.stderr);
     const stats3 = run(REAL!, ['--show-stats'], env).stdout;
     assert.match(stats3, /Cache hits\s+0\b/, stats3);

@@ -982,7 +982,8 @@ reachable. Workers off that LAN build as they did before.
   (FFBox's warm workspaces are built without the linker flag, so a slot never shared their keys), and ARM macOS has no CI runner
   (w6836): a Mac slot's remap only lets slots with different cargo homes share entries. A test fills with
   CI's environment from one folder and hits from a slot's in another (real sccache, `FF_TEST_SCCACHE`), and misses when
-  `CARGO_PROFILE_DEV_DEBUG` or the slot's remap is left out. The variable is picked by Node's `process.arch` (an x64 Node under
+  `CARGO_PROFILE_DEV_DEBUG` or the slot's remap is left out (the test crate has no registry dependencies, so it shows the keys
+  match, not that the remap takes the path out of rustc's output: the biscuit measurement shows that). The variable is picked by Node's `process.arch` (an x64 Node under
   Rosetta picks `X86_64_APPLE_DARWIN`, which matches what its x64 cargo builds for). A `cargoEnv` setting for that variable on
   Linux or macOS holds the other flags only: `take` appends the remap itself.
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
