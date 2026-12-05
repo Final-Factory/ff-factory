@@ -256,7 +256,7 @@ export function daemonOwnSccache(
 
 /**
  * The deps of the real thing: the slots of a root (`slot1`.. with the ports `ports` has), what runs on a port from the
- * program's own `--show-stats --stats-format=json` (ReadOnly, and the slot's checkout among its base dirs: a foreign server
+ * program's own `--show-stats --stats-format=json` (ReadWrite since w8290 or ReadOnly before it, and the slot's checkout among its base dirs: a foreign server
  * on the port is left alone; sccache 0.20.1 prints empty stats and starts nothing when no server is there), and the drop of the
  * remote level from a conf file and a `--stop-server`. The only arguments the daemon gives the program are those two stats and stop ones: it never starts a server (test: w7864CompileCache).
  * `sccache` is the daemon's own copy (daemonOwnSccache), never `<root>/tools`'s; each run is runDaemonSccache's, inside `fence`
@@ -308,7 +308,7 @@ export function realBreakerDeps(i: {
       if (!out) return undefined;
       try {
         const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; cache_location?: unknown; basedirs?: unknown };
-        if (j.effective_cache_mode !== 'ReadOnly' || typeof j.cache_location !== 'string' || !Array.isArray(j.basedirs) || !j.basedirs.every((x) => typeof x === 'string')) return undefined;
+        if ((j.effective_cache_mode !== 'ReadWrite' && j.effective_cache_mode !== 'ReadOnly') || typeof j.cache_location !== 'string' || !Array.isArray(j.basedirs) || !j.basedirs.every((x) => typeof x === 'string')) return undefined;
         if (!(j.basedirs as string[]).map(trim).some((b) => same(b, trim(s.checkout)))) return undefined;
         return { remote: /^Multi-level/.test(j.cache_location) };
       } catch {

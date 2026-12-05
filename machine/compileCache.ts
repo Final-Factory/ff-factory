@@ -2,14 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from './compileCachePorts.ts';
 
 /**
  * The shared Rust compile cache of the ffu builds (w7864, docs/ffu-sandboxes.md "The compile cache"): sccache with a local
  * disk level at `<root>/cache/sccache` and, when a LAN cache server is configured and answers, a WebDAV level behind it.
- * Only CI builds of merged main write; every other build only reads (lothsahn's rule), so the slots here are READ_ONLY on both
- * levels, always.
+ * Every build writes the disk level, the slots here included (w8290, lothsahn 2026-12-04: "Accept the risk, let every build write
+ * to it."): a build that was tampered with can leave an entry that a later build on the same machine reuses, an accepted risk.
+ * Except a slot while the shared lock is in effect "on": the folder stays locked then (an unfenced sccache, a CI runner's, follows
+ * links a worker could plant in a folder it writes, review w8290), and the slot reads it only (writableDir).
+ * Only CI builds of merged main write the remote level; the slots' remote level is READ_ONLY, always.
  *
  * daemon.json `compileCache` (machine.json's daemon section) is the one setting: `url` the LAN cache server (absent: no remote
  * level), `gb` the local disk cap (default 10), `off` no cache at all. The same code runs on every OS; the address is never
@@ -28,12 +31,18 @@ export const COMPILE_CACHE_KEY_PREFIX = 'Final-Factory_ffu';
 // FF_SCCACHE_SLOT_PORTS, both allocated once from a machine-wide registry, so no two runners or slots of the computer, whichever
 // FF Factory instance they belong to, share one, and none moves when a runner comes or goes.
 /**
- * What a slot's sccache says its disk cache may hold. A READ_ONLY server never evicts, but one whose cap is below the folder's
- * size tries to make room at its start and panics when it cannot delete (sccache's lru_mod.rs make_space), and the folder is
- * the runners', written by others up to their own cap and not deletable here. So the slot's cap is far above anything that
- * folder can reach (daemon.json's gb is at most 100000): 1000000G, measured to start and hit on a folder it cannot write.
+ * What a slot's sccache says its disk cache may hold (w8290): the machine's cap, daemon.json's `gb`, the one the runners keep too.
+ * The slot's server writes the folder and evicts down to it as it writes, inside its holder's fence (a runner's server, unfenced, never evicts there:
+ * ci-actions rust-cache.sh trims with find instead). Where the slot may not write the folder (the shared lock "on") it is READ_ONLY
+ * with SLOT_READ_ONLY_CACHE_SIZE, as every slot was before w8290.
  */
-export const SLOT_CACHE_SIZE = '1000000G';
+/**
+ * A slot's cap where it may not write the folder (the shared lock "on", w8290): the pre-w8290 READ_ONLY slot. A READ_ONLY server never
+ * evicts, but one whose cap is below the folder's size tries to make room when it first reads it and panics when it cannot delete
+ * (sccache's lru_mod.rs make_space), so the cap is far above anything the folder reaches (daemon.json's gb is at most 100000).
+ */
+export const SLOT_READ_ONLY_CACHE_SIZE = '1000000G';
+export const slotCacheSize = (gb: number | undefined): string => `${gb !== undefined && Number.isFinite(gb) && gb >= 1 ? Math.floor(gb) : COMPILE_CACHE_DEFAULT_GB}G`;
 /** `take` gives the server this long to start (and, when a server answers already, this long to answer): the whole take stays quick whatever is on the port. */
 export const COMPILE_CACHE_START_MS = 4000;
 /** `take` waits this long for the server's /v1/health, once, and COMPILE_CACHE_CHECK_MS for the store's .sccache_check: a slot never waits on a cache that is not there. */
@@ -260,6 +269,23 @@ get('/v1/health', ${ms}).then((s) => (s >= 200 && s < 300 ? get('/cache/' + proc
   }
 }
 
+/**
+ * Whether this process may write the machine's cache folder (w8290): not while the shared lock is in effect "on" (the folder is
+ * locked then: Medium on Windows, denied by Seatbelt and Landlock). Asked by making and removing an empty folder of a fresh name
+ * there, inside the taker's fence, which is what that fence allows its slot's server.
+ */
+export const writableDir = (dir: string): boolean => {
+  try {
+    // a plain mkdir of a random name, not mkdtemp: the folder is the machine's cache, not the system temp (w6000's census)
+    const probe = path.join(dir, `.ff-write-probe-${process.pid}-${randomBytes(6).toString('hex')}`);
+    fs.mkdirSync(probe);
+    fs.rmdirSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /** Whether `dir` is a folder this process can read. */
 export const readableDir = (dir: string): boolean => {
   try {
@@ -281,6 +307,7 @@ export interface CompileCacheLinesInput {
   /** Tests: another probe, folder check, program check and server start. */
   probe?: (url: string) => boolean;
   dirOk?: (dir: string) => boolean;
+  dirWritable?: (dir: string) => boolean;
   sccacheOk?: (exe: string) => boolean;
   start?: (exe: string, env: Record<string, string>) => boolean;
   stop?: (exe: string, at: SlotServerAddr) => void;
@@ -390,12 +417,13 @@ function sameBasedirs(got: unknown, want: string | undefined, platform: NodeJS.P
 
 /**
  * Whether the server on the port in `env` is this slot's: `--show-stats --stats-format=json` answered with a live server
- * (effective_cache_mode "ReadOnly": it is null when the program found no server and printed empty stats with exit 0), the
+ * (effective_cache_mode the one the slot's SCCACHE_LOCAL_RW_MODE asks for, "ReadWrite" or "ReadOnly": it is null when the program found no server and printed empty stats with exit 0), the
  * pinned version, and its place the slot's. On the local level alone that is cache_location, `Local disk: "<SCCACHE_DIR>"`. With
  * a remote level (the slot's conf file, SCCACHE_CONF, holds one) cache_location is only "Multi-level (2 levels)", which names no folder, so the
  * identity is the server's `basedirs` (sccache adds a trailing slash to each) against the slot's SCCACHE_BASEDIRS, its own
- * checkout. A server of another mode (a runner's READ_WRITE one that a process pointed the port at) or another place is
- * refused. `ms` caps it. Never throws.
+ * checkout, on both paths: since w8290 a runner's server writes the same folder in the same mode, so only its basedirs (the
+ * runner's checkout) tell it from the slot's. A server of the other mode (one from before w8290, or from before sharedLock
+ * changed) is refused, so `take` starts the slot's again. A server of another place or another checkout is refused. `ms` caps it. Never throws.
  */
 export function slotServerOk(exe: string, env: Record<string, string>, ms = 2000, platform: NodeJS.Platform = process.platform): boolean {
   return slotServerVerdict(runCaptured(exe, ['--show-stats', '--stats-format=json'], env, ms), env, platform);
@@ -405,8 +433,12 @@ function slotServerVerdict(out: string | undefined, env: Record<string, string>,
   if (!out) return false;
   try {
     const j = JSON.parse(out.slice(out.indexOf('{'))) as { effective_cache_mode?: unknown; version?: unknown; cache_location?: unknown; basedirs?: unknown };
-    if (j.effective_cache_mode !== 'ReadOnly' || j.version !== SERVER_VERSION || typeof j.cache_location !== 'string') return false;
-    if (confHasRemote(env.SCCACHE_CONF)) return /^Multi-level \(\d+ levels\)$/.test(j.cache_location) && sameBasedirs(j.basedirs, env.SCCACHE_BASEDIRS, platform);
+    // the mode `take` would start it with now (review w8290): after sharedLock goes on or off, a server of the other mode is
+    // started again rather than reused (a READ_WRITE one whose fence no longer lets it write, or a READ_ONLY one that could)
+    const mode = env.SCCACHE_LOCAL_RW_MODE === 'READ_ONLY' ? 'ReadOnly' : env.SCCACHE_LOCAL_RW_MODE === 'READ_WRITE' ? 'ReadWrite' : undefined;
+    if ((j.effective_cache_mode !== 'ReadWrite' && j.effective_cache_mode !== 'ReadOnly') || (mode !== undefined && j.effective_cache_mode !== mode) || j.version !== SERVER_VERSION || typeof j.cache_location !== 'string') return false;
+    if (!sameBasedirs(j.basedirs, env.SCCACHE_BASEDIRS, platform)) return false;
+    if (confHasRemote(env.SCCACHE_CONF)) return /^Multi-level \(\d+ levels\)$/.test(j.cache_location);
     const at = /"(.*)"/s.exec(j.cache_location)?.[1];
     return !!env.SCCACHE_DIR && at !== undefined && sameDir(at, env.SCCACHE_DIR, platform);
   } catch {
@@ -447,24 +479,32 @@ export function stopSlotServer(i: { slot: string; env: SlotCacheEnv; platform?: 
   (i.stop ?? stopSccacheServer)(sccache, at);
 }
 
-/** The slot server's local level, as `take` starts it (`basedirs` is SCCACHE_BASEDIRS joined). READ_ONLY, never evicting. */
-export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr): [string, string][] {
+/**
+ * The slot server's local level, as `take` starts it (`basedirs` is SCCACHE_BASEDIRS joined, `gb` daemon.json's cap). READ_WRITE
+ * since w8290 where the slot may write the folder (READ_ONLY, cap 1000000G, where `sharedLock` on locks it): the slot writes
+ * the machine's folder, as the runners do, and evicts to the cap. Several servers then write one
+ * folder, which sccache 0.20.1 does not expect (each keeps its own index): an entry another server wrote after this one started
+ * is a miss here, a read of one another server evicted is a miss, and the folder can pass the cap while several run, until
+ * a slot server's eviction or a CI job's stop step trims it (measured on m5, 3 servers on one folder: 0 failed compiles, 0 panics).
+ */
+export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr, gb?: number, writable = true): [string, string][] {
   return [
     ['SCCACHE_DIR', fwd(dir)],
-    ['SCCACHE_CACHE_SIZE', SLOT_CACHE_SIZE],
-    ['SCCACHE_LOCAL_RW_MODE', 'READ_ONLY'],
+    ['SCCACHE_CACHE_SIZE', writable ? slotCacheSize(gb) : SLOT_READ_ONLY_CACHE_SIZE],
+    ['SCCACHE_LOCAL_RW_MODE', writable ? 'READ_WRITE' : 'READ_ONLY'],
     ['SCCACHE_BASEDIRS', basedirs],
     ...addrPairs(at),
     ['SCCACHE_IDLE_TIMEOUT', '600'],
     ['SCCACHE_ALLOW_INCREMENTAL', '1'],
-    // a build goes on when the server's own I/O fails, as a plain build would
+    // a build goes on when the server's own I/O fails, as a plain build would; and when the server dies (sccache 0.20.1 panics in
+    // eviction when a delete fails other than "not found", as on Windows when another process holds the file), its client compiles alone
     ['SCCACHE_IGNORE_SERVER_IO_ERROR', '1'],
     // w8218: no preprocessor (direct) mode. sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor` for it even when READ_ONLY, and
     // a Low-fenced worker (BEAST) may not create a folder in the Medium-labelled machine cache: every C/C++ compile (meshopt's
     // cc-rs step) failed with a cache error. The price: direct mode changes the C/C++ object key (gcc/clang preprocess with -P,
     // MSVC with -EP, only when it is off), and the runners keep it on, so a slot misses the runners' C/C++ objects and compiles
-    // those few files itself (22 for meshopt, measured by w8090); Rust is unaffected. Every OS alike: a READ_ONLY slot never
-    // writes in the machine folder by design.
+    // those few files itself (22 for meshopt, measured by w8090); Rust is unaffected. Every OS alike. Still off since the slots
+    // write (w8290): turning it on would also need the preprocessor folder writable on every fence, and nobody measured it.
     ['SCCACHE_DIRECT', 'false'],
   ];
 }
@@ -521,15 +561,15 @@ export function writeConfFile(file: string, text: string): void {
 }
 
 /**
- * The `export` lines `ffu-slot take` adds so a slot's cargo builds go through the compile cache, READ_ONLY on both levels
- * ("Only CI builds of merged main may write; everything else only reads"): nothing when the sccache is not installed or the cache
+ * The `export` lines `ffu-slot take` adds so a slot's cargo builds go through the compile cache, the disk level READ_WRITE (w8290:
+ * every build writes it; READ_ONLY where sharedLock on locks the folder) and the remote level READ_ONLY (only CI builds of merged main write that one): nothing when the sccache is not installed or the cache
  * is off (the environment says neither), and nothing, with one warning line, when the local folder is missing or unreadable, the
  * slot has no port, or no server can be had on it (a wrapper that cannot reach its server or open its cache would fail or hang
  * the build: a build with no RUSTC_WRAPPER is just a plain build). Where the cache is configured (a program, folder or server in
  * the environment) and it sets nothing up it says `unset` of everything it can set (RUSTC_WRAPPER, SCCACHE_*, the cargoEnv names);
  * where nothing is configured it prints nothing, as a machine without the cache always did. So a shell that took before and now fails keeps
  * no wrapper or port of an earlier take. The server is started here, with the lines' environment, so RUSTC_WRAPPER is printed
- * only when one is up and it is this slot's (startSccacheServer: ReadOnly, the pinned version, the slot's folder). A `take`
+ * only when one is up and it is this slot's (startSccacheServer: the pinned version, the slot's folder and checkout). A `take`
  * leaves the server of its own holder's earlier take as it is (a stamp in the slot's temp folder) when it still answers as the
  * slot's, and stops any other first; `where` never stops one, except the one the breaker took the remote level from when the
  * remote server answers again (the marker file), which both start again with the level. The remote level is added only when its
@@ -570,7 +610,9 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     return none();
   }
   const sep = i.platform === 'win32' ? ';' : ':';
-  const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), at);
+  const writable = (i.dirWritable ?? writableDir)(dir);
+  if (!writable) i.say(`ffu-slot: the compile cache folder ${fwd(dir)} is locked (shared_lock on): this build reads it and writes nothing there\n`);
+  const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), at, i.env.gb, writable);
   // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
   // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check
   // with no timeout, runs again after every miss, READ_ONLY too: a stalled server would hang the build, so it is off (the probe

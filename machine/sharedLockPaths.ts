@@ -9,8 +9,9 @@
  * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python, rust, (w8273) agy and (w7864)
  * sccache-<version>. uv, gh, agy, python and rust are placed in `tools` on Windows only; on Mac and Linux they are paths that do not
  * exist, which neither fence minds (Seatbelt matches paths, and Landlock only skips the names it is given); the sccache is
- * placed on every OS. Also locked (w7864): `cache/sccache`, the compile cache's disk level, which only the CI runners (and
- * `worker.ts tools`) write: a sandbox worker's slot reads it (READ_ONLY sccache) and, while `sharedLock` is in effect `on`, no fenced
+ * placed on every OS. Also locked (w7864): `cache/sccache`, the compile cache's disk level, which every ffu build writes since
+ * w8290 (the CI runners, `worker.ts tools`, and a slot's sccache where its fence lets it): under the lock a sandbox worker's
+ * slot only reads it (READ_ONLY sccache, compileCache.ts writableDir) and, while `sharedLock` is in effect `on`, no fenced
  * worker writes what the next main build takes as a hit (same-user code that is not fenced, a pull request job's included,
  * still can: docs/ffu-sandboxes.md, w8107); and `cache/sccache-ports`, the daemons' port registry (a fenced worker could otherwise write a port into
  * it or take its lock: a file directly in `cache` is writable under Seatbelt, which denies the locked paths and no literal for `cache`). It is a locked folder of its own and no seed (nothing is cloned from it). Workers still write
@@ -29,8 +30,8 @@ import { isLink } from '../server/fsLink.ts';
 /** The seeds of the cloned caches, under `<root>/cache` ('/'-separated). */
 export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright', 'cargo'] as const;
 /**
- * w7864: the locked folders of `cache` that are no seed: `sccache`, the disk level, written by the CI runners alone and read by the
- * slots; `sccache-ports`, the daemons' registry of the servers' ports (compileCachePorts.ts), written by the daemons and read by nobody else.
+ * w7864: the locked folders of `cache` that are no seed: `sccache`, the disk level, written by the CI runners and read by the
+ * slots while it is locked (w8290: slots write it too where it is not); `sccache-ports`, the daemons' registry of the servers' ports (compileCachePorts.ts), written by the daemons and read by nobody else.
  */
 export const SHARED_LOCK_CACHE_DIRS = ['sccache', 'sccache-ports'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
