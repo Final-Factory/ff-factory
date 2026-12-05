@@ -6,4 +6,8 @@
   label, so it could move such a link over `cache/sccache/CACHEDIR.TAG` and have the runners' Medium sccache server write the
   file. The daemon's three other links made inside worker folders (the compile cache's port lock, the slot caches' publish
   and lab fixtures) now check that the new name is the file they meant (`linkSame` in server/fsLink.ts), since macOS
-  `link()` follows a symbolic link at its source. Applies at each daemon's next update.
+  `link()` follows a symbolic link at its source. **Slot repos' LFS objects get copies of their own**: git-lfs hard-links an
+  object from the main clone's LFS store (the alternate's reference store) when the daemon's checkout fetches it, and
+  lothdesktop held 680 such names in slot1 and slot4; `machine/lfsUnlink.ts` clones each (checked against its id) and
+  renames it over the link, after provision, after a switch and once per slot at each daemon start. `scripts/hardlinkAudit.mjs`
+  lists a machine's links by area. Applies at each daemon's next update.

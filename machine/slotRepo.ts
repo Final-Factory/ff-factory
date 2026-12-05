@@ -5,8 +5,10 @@
  * index, a fetch from GitHub, its stash) lands in its own `.git`, never in the store.
  *
  * Measured on LothDesktop, 2026-11-25 (r384, w5614):
- * - git-lfs 3.8.1 reads LFS objects through the alternate (`<alt>/../lfs/objects` is a LocalReferenceDir); on ReFS the
- *   copy it makes into the slot shares the store object's extents, so it takes no space.
+ * - git-lfs 3.8.1 reads LFS objects through the alternate (`<alt>/../lfs/objects` is a LocalReferenceDir); what it puts
+ *   into the slot takes no space. That is a hard link when the process may make one (git-lfs LinkOrCopy: os.Link first),
+ *   which the daemon's checkouts can, so the main clone's object had a second name in the worker's folder (w8365, measured:
+ *   680 such objects on lothdesktop); machine/lfsUnlink.ts replaces each with a clone of its own.
  * - converting slot4 (a stopped worktree) kept its files and index: the next editor start imported nothing (Imports
  *   total=0, Asset File Changes 0/0/0/0), as a control start of the worktree did.
  * - a commit took 0.7-1.8 s in the slot repo against 9-11.5 s as a worktree; fetch and status did not change.

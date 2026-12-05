@@ -972,6 +972,50 @@ reachable. Workers off that LAN build as they did before.
   Medium under every setting. Note on the **player fence** (`machine/playerFence.ts`, the one the daemon's timed-run players
   run in, w5564): it limits writes (and, on Linux with Landlock ABI 6 or later, signals), not reads or the network, so a program run inside it can still
   read what a worker's read fence denies and send it to any address. It is no answer to a replaced program.
+- **Hard links across worker folders (w8365, follow-up of w8297's review).** A path fence cannot tell a hard link from the
+  file it names: a name in a folder a worker may write, for a file it may not, lets the worker reach that file. On macOS and
+  Linux it can write it through the name wherever the file's own mode lets the worker's user. On Windows the file's Medium
+  label still refuses a Low worker's write, but **a Low worker may move or delete that name** (measured on GitHub's Windows
+  runner, `server/w8365LinkMove.test.ts`, run 47485077325 and again on #2000's head): a rename needs DELETE on the file or
+  FILE_DELETE_CHILD on its folder, and the Low folder grants the second. A link a Medium process made in a Low folder can
+  therefore be moved over `cache/sccache/CACHEDIR.TAG` (exit 0, `1 file(s) moved.`), or to any other name a Medium process
+  writes by name, and the runners' Medium sccache server's next write of the tag lands in the Medium file. A Low worker still
+  cannot make such a link itself (w8297, `server/w8297LinkFence.test.ts`).
+  - *The daemon's own links* (every `linkSync`, `ln` and `mklink /H` in `server/` and `machine/`, read for w8365). One put a
+    file a worker may not write into a folder it may: `machine/timedRunner.ts` filled the timed-run player slots
+    (`<root>/players/<slot>/player`, writable by workers while `sharedLock` is off) with hard links to the timing builds in
+    `<root>/timing/builds`. Since w8365 a slot gets **copies** (clones on APFS, Btrfs, XFS and ReFS), and a slot that still
+    holds the old links is refilled with copies at its next run (the check compares file ids as bigint: on ReFS they pass
+    2^53). Three others link inside folders a worker writes: the compile cache's port lock (`machine/compileCachePorts.ts`),
+    the slot caches' publish (`machine/slotCaches.ts`) and the lab fixtures (`machine/labFixtures.ts`). macOS `link()`
+    follows a symbolic link at its source (xnu's link.2), so a worker that swapped the source for a symlink between the
+    daemon's look and its link would get a second name for any file. They now go through `linkSame` (`server/fsLink.ts`),
+    which checks the new name is the file the caller made and removes it at once if it is a second name of another one.
+    The rest make links only in folders workers cannot write, or to files they already may (`server/durable.ts`,
+    `server/review.ts` on the portal, `sessionGit.ts`'s tools, `buildGate.ts`, `runnerEnv.ts`), and no git clone or
+    alternates path links the main clone's objects into a worker folder (alternates are a path, not links).
+  - *The disks.* Measured on lothdesktop (2026-12-05, `scripts/hardlinkAudit.mjs` over every top-level folder of `V:\ffw` but
+    the main clone, the daemon's and `secrets`: 6,083,961 files in 46 min; 781 folders this Low process could not read are
+    not in it). 54,033 files have more than one name, in 18 groups. **One group was a gain, now fixed:** 680 of the main
+    clone's LFS objects had names in `sandboxes/slot1/.git/lfs/objects` and `sandboxes/slot4/.git/lfs/objects`, each
+    file Medium-labelled in the slot's Low folder. A slot repo (machine/slotRepo.ts) borrows the main clone through
+    `objects/info/alternates`, git-lfs takes `<alternate>/../lfs/objects` as a reference store, and it hard-links an object
+    from there before it would copy (git-lfs `lfs/util.go` LinkOrCopy: `os.Link`, a copy only when that fails; no setting
+    turns it off). The daemon's checkouts in a slot (provision's `reset --hard`, a switch) may make the link; a Low
+    worker's own cannot (w8297). Since w8365 `machine/lfsUnlink.ts` replaces each such object with a clone of its own,
+    after provision's checkout, after a switch, and once per slot at each daemon start: the clone must hash to the
+    object's id before it is renamed over the link, so a name swapped for a symbolic link copies no other file. The rest
+    stay inside one area and give nothing: the uv cache's own links (`cache/slots/<slot>/uv`, 51,928), cargo's
+    `target/release` and `deps` copies of one binary in each ffu slot, rustup's proxies in `ffu-runners/cargo/bin`,
+    `tools/git-session/<id>`'s links to one tool file, git objects inside test clones in one agent's temp folder, and 3
+    files Claude Code linked between one session's temp folder (`tasks/*.output`) and its own transcript folder
+    (`claude/projects/.../subagents`). lothdesktop has no `timing` folder, so the timed-run links above were not there.
+    The other machines' audits are w8367 (BEAST), w8368 (biscuit), w8369 (lothlaptop), w8370 (m3) and w8371 (m5), run with
+    `scripts/hardlinkAudit.mjs` (read only; `node scripts/hardlinkAudit.mjs <root> <out.json> <folders...>`, the same list as
+    `find <folder> -xdev -type f -links +1` with each file's other names resolved).
+  - *Not done:* jobs other than a push to main (tags, `workflow_dispatch`, culprit and repeat runs) still write the machine
+    folder directly rather than a folder of their own (w8297's N3); left as it is, since what they can reach there is what a
+    worker already can while `sharedLock` is off.
 - **What was measured, and what was not.** In a two-folder build of a registry crate with v0.20.1 on macOS, a CARGO_HOME
   shared by the two checkouts gave hits across them with or without `SCCACHE_BASEDIRS`; with a CARGO_HOME of its own for
   each checkout there were no hits even with both listed, so `BASEDIRS` had no effect that could be seen. Slots share one
