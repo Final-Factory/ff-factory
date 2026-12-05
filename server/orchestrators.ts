@@ -68,7 +68,8 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { minPriorityText } from '../shared/capacity.ts';
+import { buildWorkOf, minPriorityText, noBuildWorkText } from '../shared/capacity.ts';
+import { noBuildWorkOf } from '../shared/noBuildWork.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
@@ -4349,6 +4350,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     if (!this.machineIds().map(placeId).includes(m)) throw new Error(`pin: ${machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
     if (!note.trim()) throw new Error('pin needs a note: why the work needs exactly that computer');
+    // w8420: build or test work is never pinned to a computer that takes none (it could never run there).
+    const nbPin = noBuildWorkOf(m);
+    const nbWhat = nbPin ? buildWorkOf(w) : undefined;
+    if (nbWhat) throw new Error(`${noBuildWorkText(m, nbPin!, nbWhat)}. ${w.id} is not pinned to ${m}: pin it to another computer, or not at all.`);
     w.machinePin = { ids: [m], why: `the dispatcher: ${clip(note.trim(), 280)}` };
     w.awayKept = undefined;
     this.roomFlags.delete(w.id);
@@ -4874,6 +4879,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         // One session serves one person (w1076): never link a request to a worker on another person's request.
         const clash = this.accountClash(w, sid);
         if (clash) throw new Error(`${clash}. A request runs on its own person's tokens (w1076): give it its own session (start_agent with work_id "${w.id}", or message_agent with work_id, which starts a new session in that worker's sandbox).`);
+        // w8420: no build or test request is linked to a worker on a computer that takes none (LothLaptop)
+        const nb = noBuildWorkOf(s.machineId);
+        const nbWhat = nb ? buildWorkOf(w) : undefined;
+        if (nb && nbWhat) throw new Error(`${noBuildWorkText(s.machineId!, nb, nbWhat)}. ${w.id} is not linked to ${this.workerLine(sid)}: start a worker for it on another computer.`);
         const other = this.handsOf(sid).filter((h) => h.id !== w.id);
         const rel = other.length ? this.relationTo(w, sid) : undefined;
         if (rel && !rel.related) {
@@ -4972,6 +4981,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w1863: a leg for named computers of a request whose own worker carries on elsewhere ("queued for capacity on m5 … I
       // start a timing worker there when a slot frees"). It was the request's status, so the next message to that worker
       // (linkWorker: active) dropped it, and w1789's and w1785's m5 legs waited 8 hours unseen. Now it is its own entry.
+      // w8420: needs that name only computers taking no build or test work would wait forever for build work: refused.
+      const nbNeeds = needs.filter((n) => noBuildWorkOf(n));
+      const nbWhat = nbNeeds.length && nbNeeds.length === needs.length ? buildWorkOf(w) : undefined;
+      if (nbWhat) throw new Error(`${noBuildWorkText(nbNeeds[0]!, noBuildWorkOf(nbNeeds[0]!)!, nbWhat)}. ${w.id} is not queued on ${needs.join(' or ')}: queue it without needs, or on another computer.`);
       const worker = w.status === 'active' && w.sessionIds.some((sid) => this.store.sessions.get(sid) && onRequest(w, sid));
       if (needs.length && worker) {
         const at = this.now().toISOString();

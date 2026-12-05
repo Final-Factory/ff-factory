@@ -2236,6 +2236,30 @@ No pair-run leg goes there either (`shared/capacity.ts` `unfitWhy`, used by pair
 STATE flag). Its daemon's bench queue is unchanged (it follows `no_timed_runs` alone), so a worker already there may still
 time its editor.
 
+**A computer that takes no build or test work** (w8420; `server/machines.ts` `NO_BUILD_WORK`, in code so no machine record
+or update lifts it unsaid; lothlaptop is the only one, with lothsahn's standing rule: "LothLaptop takes no build or test
+work. It shuts off (overheats) when our work runs on it"). Only read-only agent work goes there: an agent slot that reads,
+with no build, no test and no timing. Game-repo work never has room there (`busyReasons`, so no game placement, room
+move, away move or `moveWorker` names it); FFU work passes it over in `pickComputer` and its room fit never shows an ffu
+slot to take; no ffu move offer names it (`server/ffuMove.ts`); timed work skips it through `timedPlacementRefusalOf`
+and `machines.noTimedRuns` (timed_place, timed_run's small worker, the capacity line's "Next timed work"); `unfitWhy`
+keeps timed, pair, player-build, Live view and window work off it (`shared/capacity.ts` `buildWorkOf`); a start pinned
+there for any of that is refused back to the caller, and so are a pair run's leg there (pinned or not) and a `message_agent`
+or a `decide_work` link that gives a worker there a request of that kind; a refused start saves no pin. Placement never
+picks it for any work (`pickComputer`: agent work too; its line counts the computers left out and names none), since most agent work
+runs a repo's tests and a resume move, an away move or a lost worker's restart cannot tell read-only work; `moveWorker`
+moves nothing there. Read-only agent work goes there only when it is started there by name (start_agent with machine
+"lothlaptop"), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
+The ffu move pass still reads its slot report, so a worker waiting there for a slot is offered a move off it. Room now
+(`roomNow`: the ledger's room ping, a queue refusal, the "queued while room" flag) never offers it either, held or reserved alike, and
+`ffu_runner_adopt` refuses it. A worker there starts no Unity editor and no Live view (the `unity` and `live_view` tools
+answer "Refused"), an extra agent with no request is refused there (nothing shows its work reads only), `decide_work
+queue` refuses needs that name only it for build work, and the exclusion audit (`exclusionReason`) counts it as a
+capability reason, so enforcing exclusions never adds it back to a request's needs. The portal cannot tell a test run from reading in a brief (`buildWorkOf` sees game, FFU,
+pair, timed, Live view, build and window needs), so for work started there by name the guard is the brief's first line. The timed run queue
+never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
+`NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line. A worker already there with build or test work (game work, or agent work that is FFU, a pair run, a timed leg or window work: `buildWorkOf`) is neither resumed nor placed again there: `PlaceAgain.answer` gives its message a wait for room ("no sandbox on lothlaptop for FFU work: ..."), so the room move takes it to another computer; a worker whose open requests only read resumes there. An urgent resume there frees nobody's sandbox there, and a worker in a light folder there (no branch known) is moved rather than kept for its branch. A pin of build work to it (`decide_work pin`, or a request's constraints) is refused or dropped (`machinePinOf`); read-only work may be pinned there. A timed run queued for it before the rule fails at dispatch with a note, and is never sent.
+
 **Where a timed leg runs: the worker asks first** (w1969; lothsahn, 2026-10-24: "Why are these on the big machines and not
 scheduled for m3 or even biscuit? The scheduler should favor running exclusive locks on machines with a small number of
 slots", then "Maybe every time a worker needs an exclusive lock it should ask the dispatcher?"). An exclusive bench turn idles

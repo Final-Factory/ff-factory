@@ -30,7 +30,9 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
   const offers = ffuMoveOffers(
     d.places.map((p) => {
       const r = reports.get(p.id);
-      return { id: p.id, online: p.online, room: hasAgentRoom(p), ...(p.ffuSlotFree ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}) };
+      // w8420: a computer that takes no build or test work is never offered as a place to move FFU work to; its report stays,
+      // so a worker waiting there for a slot is still offered a move off it
+      return { id: p.id, online: p.online, room: hasAgentRoom(p) && !p.noBuildWork, ...(p.ffuSlotFree && !p.noBuildWork ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}) };
     }),
     now,
   );

@@ -21,6 +21,7 @@
 import { liveCrashHolds } from './crashHolds.ts';
 import { holdReason, placeId, type Computer, type ExclusionMode, type PlacementPrefs } from './placement.ts';
 import type { WorkItem } from '../shared/types.ts';
+import { buildWorkOf } from '../shared/capacity.ts';
 
 export type ExclusionReasonKind = 'crash-hold' | 'machine-hold' | 'config' | 'capability' | 'person' | 'failed-leg' | 'subject';
 
@@ -136,6 +137,11 @@ export function exclusionReason(machine: string, w: Subject, facts: ExclusionFac
   const c = facts.computers.find((x) => placeId(x.id) === id);
   if (!c) return { kind: 'capability', reason: `${id} is no computer this portal has` };
   if (!c.online) return { kind: 'machine-hold', reason: `${id} is offline${c.offlineSince ? ` since ${hhmm(c.offlineSince)}` : ''}` };
+  // w8420: a computer that takes no build or test work (LothLaptop) is kept off any work that builds, tests or times.
+  if (c.noBuildWork) {
+    const what = buildWorkOf({ title: '', brief: '', ...w } as Parameters<typeof buildWorkOf>[0]);
+    if (what) return { kind: 'capability', reason: `${id} takes no build or test work (${c.noBuildWork}): this is ${what}` };
+  }
   // A retry filed before w6754 has no failedOn: the cite the server itself wrote then stands for it (w6758, the w6756 review, 3).
   const legacy = w.pair?.retryOf && !w.pair.failedOn && w.pair.avoidWhy?.[id] === `an earlier leg of ${w.pair.retryOf} failed there (w2041)`;
   if (legacy) return { kind: 'failed-leg', reason: `a leg of ${w.pair!.retryOf} failed on ${id} (w2041, as the server cited it)` };

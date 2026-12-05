@@ -104,6 +104,12 @@ export interface Computer {
   noTimedRuns?: string;
   /** Why it runs no game players (w4621, server/machines.ts noPlayersOf; m3 by default): no pair-run leg goes there (its noTimedRuns says so for timed work). */
   noPlayers?: string;
+  /**
+   * Why it takes no build or test work (w8420, server/machines.ts NO_BUILD_WORK; LothLaptop): it never has room for game work
+   * (busyReasons), FFU work passes it over, unfitWhy keeps timed, window, Live view and player work off it, and no ffu move is
+   * offered there. Read-only agent work still goes there.
+   */
+  noBuildWork?: string;
   /** When its daemon dropped, while it is offline (Machine.lastSeen, w2048): a short drop is a blip, a long one an outage. */
   offlineSince?: string;
   /**
@@ -385,6 +391,8 @@ export function busyReasons(p: Computer): string[] {
   const out: string[] = [];
   if (!p.online) out.push('offline');
   if (p.fenceFailed) out.push(`worker fence failed: ${p.fenceFailed}`);
+  // w8420: game work is build and test work (a game sandbox, its Unity editor)
+  if (p.noBuildWork) out.push(`it takes no build or test work (${p.noBuildWork})`);
   if (p.midTurn >= p.maxAgents) out.push(`${p.midTurn} agents mid-turn of ${p.maxAgents}`);
   const pct = memPct(p);
   if (pct !== undefined && pct >= RAM_BUSY_PCT) out.push(`RAM ${pct}% used`);
@@ -501,7 +509,7 @@ export function slotsOf(p: Computer, kind: NeedKind): number {
 }
 
 /** What decides which work can run on `p` (RoomNow.fit, shared/capacity.ts unfitWhy). */
-export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree ? { ffuSlotFree: true } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
+export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.noBuildWork ? { noBuildWork: p.noBuildWork } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree && !p.noBuildWork ? { ffuSlotFree: true } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
 
 /**
  * Whether pair run `w` could ever get all its legs at once (w3530): pairRoom over every computer that is online and not held
@@ -578,6 +586,10 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
     for (const k of kinds) out.slots![`${k}:${p.id}`] = slotsOf(p, k);
     out.detail![p.id] = `${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free, ${p.midTurn} agents mid-turn of ${p.maxAgents} (${p.live} live), ${memPct(p) !== undefined ? `RAM ${memPct(p)}%` : 'RAM unknown'}`;
     out.fit![p.id] = fitOf(p);
+    // w8420: a computer that takes no build or test work is never offered as room (a ledger ping, a queue refusal, the
+    // "queued while room" flag), held, reserved or not, the same as pickComputer: read-only work goes there only when
+    // started there by name.
+    if (p.noBuildWork) continue;
     const why = hold.get(p.id);
     if (why !== undefined) {
       const except = exceptOf(prefs, p.id);
@@ -689,6 +701,16 @@ function spread(open: Computer[], last: string | undefined, kind: NeedKind): { p
  * (w1098) only an agent slot; both go through hasRoomFor.
  */
 export function pickComputer(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, kind: NeedKind = 'game', workflows = false, live: boolean | FirstKind = false): { pick: Computer; why: string } | undefined {
+  if (kind === 'agent' || prefs.ffu) {
+    // w8420: placement never picks a computer that takes no build or test work (LothLaptop), for any work: most agent work
+    // runs a repo's tests, and a move or a lost worker's restart does not know whether its work is read-only. Read-only
+    // agent work goes there only when it is started there by name (start_agent with its sandbox); game work never has room.
+    const never = places.filter((p) => p.noBuildWork);
+    if (never.length) {
+      const p = pickComputer(places.filter((x) => !x.noBuildWork), last, prefs, kind, workflows, live);
+      return p && { pick: p.pick, why: `${p.why}; ${never.length} computer(s) that take no build or test work left out (w8420)` };
+    }
+  }
   if (prefs.ffu) {
     // w7548: FFU work passes over a computer whose ffu build slots are all held (its worker would wait 30 to 60 minutes for
     // one) while a computer it may use has room and a slot to take; with none, it is placed as any other work. A hold, the

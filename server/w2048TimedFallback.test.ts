@@ -1,3 +1,4 @@
+// w8420: the small timed computer here was lothlaptop, which now takes no build or test work (NO_BUILD_WORK); lunalaptop stands in (it sorts where lothlaptop did).
 // w2048: timed runs fall back to BEAST or LothDesktop when no small computer can take them. lothsahn, 2026-10-24:
 // "sometimes machines go offline. We should still allow timed runs on larger machines if there are no other machines
 // available to take them"; "Timings can't be compared across machines at all"; "The dispatcher should have a rule to rerun
@@ -33,13 +34,13 @@ const box = (id: string, maxAgents: number, platform: string, o: Partial<Compute
   platform,
   ...o,
 });
-// The fleet as the portal's capacity line had it on 2026-10-24 14:04Z (journal "Next timed work"): LothLaptop 1 agent slot,
+// The fleet as the portal's capacity line had it on 2026-10-24 14:04Z (journal "Next timed work"): LunaLaptop 1 agent slot,
 // biscuit 4, m3 3 (offline since 06:50Z), BEAST 6, LothDesktop 10, m5 (no timed runs).
 const fleet = (o: Record<string, Partial<Computer>> = {}): Computer[] =>
   [
     box('beast', 6, 'win32', { live: 6, midTurn: 5 }),
     box('lothdesktop', 10, 'win32', { live: 4, midTurn: 4 }),
-    box('lothlaptop', 1, 'win32', { live: 0 }),
+    box('lunalaptop', 1, 'win32', { live: 0 }),
     box('biscuit', 4, 'linux', { live: 3, midTurn: 2 }),
     box('m3', 3, 'darwin', { online: false, offlineSince: '2026-10-24T06:50:00Z' }),
     box('m5', 4, 'darwin', { noTimedRuns: NO }),
@@ -50,11 +51,11 @@ const WAIT = TIMED_WAIT_IDLE_MIN * 60_000;
 const ask = (here: string, places: Computer[], platform?: string) => decideTimedPlace({ here: places.find((c) => c.id === here), places, platform, now: NOW, waitMs: WAIT, waitWhy: '5 min' });
 
 test('w2048: all small computers offline past the wait: the leg times here on the big computer, saying which were unavailable and that every side runs here', () => {
-  const places = fleet({ lothlaptop: off(90), biscuit: off(45) });
+  const places = fleet({ lunalaptop: off(90), biscuit: off(45) });
   for (const big of ['beast', 'lothdesktop']) {
     const d = ask(big, places);
     assert.equal(d.verdict, 'here', big);
-    assert.match(d.bigFallback ?? '', /lothlaptop offline since 12:30Z \(90 min\); m3 offline since 06:50Z \(430 min\)/);
+    assert.match(d.bigFallback ?? '', /lunalaptop offline since 12:30Z \(90 min\); m3 offline since 06:50Z \(430 min\)/);
     assert.match(d.why, new RegExp(`time here on ${big}, a big computer \\(w2048\\)\\. Every number of this comparison comes from ${big}: run every side on ${big} \\(A and B, the baseline and the change\\), re-measure here any baseline that ran on another computer, and never compare with another computer's numbers`));
     assert.match(d.why, /never m5/);
   }
@@ -62,19 +63,19 @@ test('w2048: all small computers offline past the wait: the leg times here on th
 
 test('w2048: one small computer online, even busy, the leg waits for it there; a blip offline counts as online', () => {
   const busy: Partial<Computer> = { live: 1, midTurn: 1, freeSandboxes: 0, sandboxes: 1, maxSandboxes: 1 };
-  const one = ask('beast', fleet({ biscuit: off(45), lothlaptop: busy }), 'win32');
+  const one = ask('beast', fleet({ biscuit: off(45), lunalaptop: busy }), 'win32');
   assert.equal(one.verdict, 'elsewhere');
-  assert.deepEqual(one.needs, ['lothlaptop']);
+  assert.deepEqual(one.needs, ['lunalaptop']);
   assert.equal(one.bigFallback, undefined);
-  const blip = ask('lothdesktop', fleet({ lothlaptop: off(0.5), biscuit: off(45) }), 'win32');
+  const blip = ask('lothdesktop', fleet({ lunalaptop: off(0.5), biscuit: off(45) }), 'win32');
   assert.equal(blip.verdict, 'elsewhere', 'a 30 s drop (a deploy, a link flap) is waited out');
-  assert.deepEqual(blip.needs, ['lothlaptop']);
-  const states = smallTimedStates(fleet({ lothlaptop: off(0.5) }), {}, undefined, 'beast', NOW, WAIT);
-  assert.deepEqual(states.map((s) => [s.id, s.state]), [['lothlaptop', 'able'], ['m3', 'offline']]);
+  assert.deepEqual(blip.needs, ['lunalaptop']);
+  const states = smallTimedStates(fleet({ lunalaptop: off(0.5) }), {}, undefined, 'beast', NOW, WAIT);
+  assert.deepEqual(states.map((s) => [s.id, s.state]), [['lunalaptop', 'able'], ['m3', 'offline']]);
 });
 
 test('w2048: m5 never takes timed work, not even when it is the only computer online', () => {
-  const places = fleet({ lothlaptop: off(90), biscuit: off(90), beast: off(90), lothdesktop: off(90) });
+  const places = fleet({ lunalaptop: off(90), biscuit: off(90), beast: off(90), lothdesktop: off(90) });
   assert.ok(!smallTimedStates(places, {}, undefined, undefined, NOW, WAIT).some((s) => s.id === 'm5'));
   const m5 = ask('m5', places, 'darwin');
   assert.equal(m5.verdict, 'elsewhere');
@@ -86,9 +87,9 @@ test('w2048: m5 never takes timed work, not even when it is the only computer on
 });
 
 test('w2048: a small computer that is held or has no game sandbox cannot take it, at once', () => {
-  const st = smallTimedStates(fleet({ biscuit: { maxSandboxes: 0 } }), { hold: { lothlaptop: 'lothsahn using it' } }, undefined, 'beast', NOW, WAIT);
-  assert.deepEqual(st.map((s) => `${s.id}:${s.state}:${s.why}`), ['lothlaptop:unable:lothlaptop is held (lothsahn using it)', 'm3:offline:m3 offline since 06:50Z (430 min)']);
-  assert.equal(decideTimedPlace({ here: fleet().find((c) => c.id === 'beast'), places: fleet({ biscuit: { maxSandboxes: 0 } }), prefs: { hold: { lothlaptop: 'x' } }, now: NOW, waitMs: WAIT }).verdict, 'here');
+  const st = smallTimedStates(fleet({ biscuit: { maxSandboxes: 0 } }), { hold: { lunalaptop: 'lothsahn using it' } }, undefined, 'beast', NOW, WAIT);
+  assert.deepEqual(st.map((s) => `${s.id}:${s.state}:${s.why}`), ['lunalaptop:unable:lunalaptop is held (lothsahn using it)', 'm3:offline:m3 offline since 06:50Z (430 min)']);
+  assert.equal(decideTimedPlace({ here: fleet().find((c) => c.id === 'beast'), places: fleet({ biscuit: { maxSandboxes: 0 } }), prefs: { hold: { lunalaptop: 'x' } }, now: NOW, waitMs: WAIT }).verdict, 'here');
 });
 
 test('w2048: a widened timed leg times where it is, with the same rules', () => {
@@ -107,14 +108,14 @@ test('w2048: the wait scales with the fleet load: 5 min idle, 60 min busy, a str
   assert.equal(unavailableWait(li).ms, 5 * 60_000);
   assert.match(unavailableWait(li).why, /^5 min, as the fleet is at \d+% load/);
   // Busy: 12:17Z had 10 requests Queued with every slot taken.
-  const busy = fleet({ beast: { midTurn: 6 }, lothdesktop: { midTurn: 10 }, lothlaptop: { midTurn: 1 }, biscuit: { midTurn: 4 } });
+  const busy = fleet({ beast: { midTurn: 6 }, lothdesktop: { midTurn: 10 }, lunalaptop: { midTurn: 1 }, biscuit: { midTurn: 4 } });
   assert.equal(unavailableWait(fleetLoad(busy, 10)).ms, 60 * 60_000);
   assert.equal(unavailableWait(0.75).ms, Math.round(5 + 55 * 0.5) * 60_000, 'halfway');
   assert.equal(unavailableWait(0.2, { unavailableIdleMinutes: 2, unavailableBusyMinutes: 30 }).ms, 2 * 60_000);
   assert.equal(unavailableWait(3, { unavailableIdleMinutes: 2, unavailableBusyMinutes: 30 }).ms, 30 * 60_000);
   assert.equal(fleetLoad([], 0), 1, 'nothing online counts as busy');
-  // Idle vs busy on the same outage: lothlaptop gone 20 min falls back when idle, still waits when busy.
-  const gone = fleet({ lothlaptop: off(20), biscuit: off(90) });
+  // Idle vs busy on the same outage: lunalaptop gone 20 min falls back when idle, still waits when busy.
+  const gone = fleet({ lunalaptop: off(20), biscuit: off(90) });
   const waitIdle = unavailableWait(fleetLoad(gone.map((c) => ({ ...c, midTurn: 0 })), 0)).ms;
   const waitBusy = unavailableWait(fleetLoad(gone.map((c) => ({ ...c, midTurn: c.maxAgents })), 10)).ms;
   assert.equal(decideTimedPlace({ here: gone[0], places: gone, platform: 'win32', now: NOW, waitMs: waitIdle }).verdict, 'here', 'idle: falls back');
@@ -135,12 +136,12 @@ function runs(t: { after: (f: () => void) => void }, o: { online: Record<string,
   const r = new TimedRuns({
     dataDir: dir,
     store: { get: (id: string) => (id === 'x' ? { id, sha256: '0'.repeat(64) } : undefined), grant: () => {}, begin: () => ({ uploadId: 'u', chunkBytes: 1 }), forget: () => {} } as never,
-    machines: () => ['lothlaptop', 'play1'].map(machine),
+    machines: () => ['lunalaptop', 'play1'].map(machine),
     isOnline: (id) => !!o.online[id],
     offers: (id) => !!o.online[id],
     post: (id) => (posted.push(id), true),
     deliver: async (_s, text) => void told.push(text),
-    smallWorker: (m) => (m.id === 'lothlaptop' ? { agents: 1 } : { agents: 2 }),
+    smallWorker: (m) => (m.id === 'lunalaptop' ? { agents: 1 } : { agents: 2 }),
     unavailableWait: () => ({ ms: o.waitMs ?? 5 * 60_000, why: '5 min, as the fleet is at 30% load' }),
     now: () => now,
   });
@@ -149,40 +150,40 @@ function runs(t: { after: (f: () => void) => void }, o: { online: Record<string,
 }
 
 test('w2048: a timed run queued on a computer offline past the wait moves to another and plays every build again there, the baseline included', async (t) => {
-  const x = runs(t, { online: { lothlaptop: false, play1: true }, lastSeen: { lothlaptop: ago(30) } });
-  x.runsMap.set('tr_a', x.queued('tr_a', 'lothlaptop'));
+  const x = runs(t, { online: { lunalaptop: false, play1: true }, lastSeen: { lunalaptop: ago(30) } });
+  x.runsMap.set('tr_a', x.queued('tr_a', 'lunalaptop'));
   assert.deepEqual(x.r.retarget(), ['tr_a']);
   const moved = x.runsMap.get('tr_a')!;
   assert.equal(moved.machine, 'play1');
-  assert.match(moved.movedFrom?.[0] ?? '', /^lothlaptop: lothlaptop offline for 30 min, past the wait of 5 min/);
+  assert.match(moved.movedFrom?.[0] ?? '', /^lunalaptop: lunalaptop offline for 30 min, past the wait of 5 min/);
   await new Promise((r) => setImmediate(r));
-  assert.match(x.told.join('\n'), /moved from lothlaptop to play1 \(w2048\).*It plays every build again on play1, your baseline included, so all of its numbers come from play1\. Compare them with no number measured on lothlaptop or any other computer/);
+  assert.match(x.told.join('\n'), /moved from lunalaptop to play1 \(w2048\).*It plays every build again on play1, your baseline included, so all of its numbers come from play1\. Compare them with no number measured on lunalaptop or any other computer/);
   assert.deepEqual(x.posted, ['play1']);
 });
 
 test('w2048: a blip or a short outage keeps the run on its computer', (t) => {
-  const x = runs(t, { online: { lothlaptop: false, play1: true }, lastSeen: { lothlaptop: ago(2) } });
-  x.runsMap.set('tr_b', x.queued('tr_b', 'lothlaptop'));
+  const x = runs(t, { online: { lunalaptop: false, play1: true }, lastSeen: { lunalaptop: ago(2) } });
+  x.runsMap.set('tr_b', x.queued('tr_b', 'lunalaptop'));
   assert.deepEqual(x.r.retarget(), []);
-  assert.equal(x.runsMap.get('tr_b')!.machine, 'lothlaptop');
+  assert.equal(x.runsMap.get('tr_b')!.machine, 'lunalaptop');
 });
 
 test('w2048: with no other computer for it, the run stays queued and its worker is told once to time it itself', async (t) => {
-  const x = runs(t, { online: { lothlaptop: false, play1: false }, lastSeen: { lothlaptop: ago(30), play1: ago(30) } });
-  x.runsMap.set('tr_c', x.queued('tr_c', 'lothlaptop'));
+  const x = runs(t, { online: { lunalaptop: false, play1: false }, lastSeen: { lunalaptop: ago(30), play1: ago(30) } });
+  x.runsMap.set('tr_c', x.queued('tr_c', 'lunalaptop'));
   assert.deepEqual(x.r.retarget(), []);
   x.r.retarget();
   await new Promise((r) => setImmediate(r));
   assert.equal(x.told.length, 1, 'told once');
   assert.match(x.told[0], /no other computer that takes a timed run can take it now.*call timed_place again with via "leg"/);
-  assert.equal(x.runsMap.get('tr_c')!.machine, 'lothlaptop');
+  assert.equal(x.runsMap.get('tr_c')!.machine, 'lunalaptop');
 });
 
 test('w2048: a second timed run with no machine named goes to the computer its request\'s first run used, so its numbers compare', (t) => {
-  const x = runs(t, { online: { lothlaptop: true, play1: true } });
+  const x = runs(t, { online: { lunalaptop: true, play1: true } });
   const target = (who?: { session: string; requests: string[] }) => (x.r as unknown as { target: (n: unknown, w?: unknown) => string }).target(undefined, who);
-  assert.equal(target(), 'lothlaptop', 'the ranking alone picks LothLaptop (1 agent slot)');
+  assert.equal(target(), 'lunalaptop', 'the ranking alone picks LunaLaptop (1 agent slot)');
   x.runsMap.set('tr_old', { ...x.queued('tr_old', 'play1'), state: 'done', order: undefined, session: 'other', requests: ['w9'] });
   assert.equal(target({ session: 's2', requests: ['w9'] }), 'play1', 'w9 ran on play1 before');
-  assert.equal(target({ session: 's3', requests: ['w10'] }), 'lothlaptop', 'another request: the ranking');
+  assert.equal(target({ session: 's3', requests: ['w10'] }), 'lunalaptop', 'another request: the ranking');
 });
