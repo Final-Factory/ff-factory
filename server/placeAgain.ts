@@ -1003,6 +1003,8 @@ export class PlaceAgain {
   /** w5260: the pressure of released worker `s`'s resume (resumePressure), or undefined when it has room, is not urgent or frantic, or does not wait. */
   private resumeWant(s: SessionInfo): Pressure | undefined {
     if (!s.placeReleased || !s.machineId || this.placing.has(s.id) || this.d.isLive(s.id) || !this.d.queued(s.id) || this.agentOnly(s)) return undefined;
+    // w8420: a resume never placed there (answer) frees nobody's sandbox there either.
+    if (noBuildWorkOf(s.machineId)) return undefined;
     const priority = this.d.priorityOf?.(s);
     const m = this.d.machine(s.machineId);
     if (!priority || !keepWhy(priority) || !m || !this.d.online(m.id)) return undefined;
@@ -1362,7 +1364,6 @@ export class PlaceAgain {
    * delivers the message once it is done.
    */
   answer(info: SessionInfo): string | undefined {
-    if (!info.placeReleased) this.lightDue(info);
     // w8420: a worker with build or test work (game work, or agent work that is FFU, timed, a player build, Live view or a
     // window) on a computer that takes none (LothLaptop) is neither placed again nor resumed there: its message waits as for
     // room ("no sandbox on ", resumeMove ROOM_WAIT, not a seat wait), so the room move takes it to another computer. Only a
@@ -1370,6 +1371,7 @@ export class PlaceAgain {
     const nb = info.machineId && !this.d.isLive(info.id) ? noBuildWorkOf(info.machineId) : undefined;
     const nbWhat = nb ? (this.agentOnly(info) ? this.d.buildWork?.(info) : 'game work') : undefined;
     if (nbWhat) return `no sandbox on ${info.machineId} for ${nbWhat}: it takes no build or test work (${nb}; w8420); it resumes on another computer once one has room`;
+    if (!info.placeReleased) this.lightDue(info);
     const r = info.placeReleased;
     if (!r || !info.machineId || this.d.isLive(info.id)) return undefined;
     const busy = this.placing.get(info.id);

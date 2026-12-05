@@ -5490,9 +5490,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // w5942: a computer whose daemon just refused a start at its cap is no target, whatever the portal's count says.
     for (const [id, why] of Object.entries(this.moveGuard.refusals(Date.now()))) if (id !== placeId(info.machineId!)) held[id] ??= why;
+    const noBuild = noBuildWorkOf(info.machineId!);
     return {
       machine: info.machineId!,
       released: !!r,
+      ...(noBuild ? { noBuild } : {}),
       ...(branch ? { branch } : {}),
       ...(git ? { git } : {}),
       canSave: this.machines.canSaveWork(info.machineId!),

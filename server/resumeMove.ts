@@ -122,6 +122,12 @@ export interface MoveFacts {
    */
   away?: string;
   /**
+   * w8420: its computer takes no build or test work (NO_BUILD_WORK), with why. Its build work is never resumed there, so a
+   * branch nobody knows (a light folder's) does not keep it there: a fresh session elsewhere reads the request again, and the
+   * light folder, kept while it holds unpushed commits, stays on that computer.
+   */
+  noBuild?: string;
+  /**
    * w3601: computers whose last free sandbox is held for other work, with why: a Queued pair run (w1945, w3530) or timed
    * work (w1995), as start_agent reads it (Agents.heldFor). A game move does not take it: at 07:31:05Z on 2026-11-08 a room
    * move put w3335 in biscuit/slot2, freed at 07:30:39Z while beast was held for w3573's other leg, and the pair waited 23 min.
@@ -153,7 +159,7 @@ export function moveDecision(f: MoveFacts): MoveDecision {
   if (pin) return { stay: `${pin.id} is pinned to ${here}` };
   const leg = f.requests.find((r) => r.timedLeg);
   if (leg && !f.away) return { stay: `${leg.id} is a timed leg (w1969): it builds and times both its sides on ${here}, and numbers from two computers do not compare` };
-  if (!f.branch && !f.away) return { stay: `its branch is not known, so its work may exist only on ${here}` };
+  if (!f.branch && !f.away && !f.noBuild) return { stay: `its branch is not known, so its work may exist only on ${here}` };
   if (!f.released && !f.away && f.git && f.git.dirty + f.git.untracked > 0 && !f.canSave) return { stay: `its sandbox has uncommitted work that ${here}'s daemon cannot save and push` };
   // Ahead counts only against its own remote branch: one tracking origin/master (or nothing) says nothing about what was pushed.
   const tracks = !!f.git?.upstream && f.git.upstream.replace(/^[^/]+\//, '') === f.branch;

@@ -219,3 +219,13 @@ test('w8420 fifth review: a timed run queued for LothLaptop before the rule fail
   tr.onHello('beast', []);
   assert.notEqual(tr.get('t2')?.state, 'failed', 'a run for another computer is not failed by the rule');
 });
+
+test('w8420 sixth review: an FFU worker in a light folder (no branch known) on LothLaptop is moved, not kept there; elsewhere the old stay holds (control)', () => {
+  const pc = (id: string, over: Partial<Computer> = {}): Computer => ({ id, online: true, live: 0, midTurn: 0, maxAgents: 6, sandboxes: 3, maxSandboxes: 3, freeSandboxes: 3, platform: 'win32', ...over });
+  const places: Computer[] = [pc('lothlaptop', { noBuildWork: 'test rule', maxAgents: 2 }), pc('lothdesktop'), pc('beast')];
+  const f: MoveFacts = { machine: 'lothlaptop', released: false, canSave: true, requests: [{ id: 'w9', priority: 'normal', kind: 'agent', ffu: true }], places, prefs: {} };
+  const d = moveDecision({ ...f, noBuild: 'test rule' });
+  assert.ok('move' in d, JSON.stringify(d));
+  assert.notEqual((d as { move: { to: string } }).move.to, 'lothlaptop');
+  assert.deepEqual(moveDecision({ ...f, machine: 'beast' }), { stay: 'its branch is not known, so its work may exist only on beast' });
+});
