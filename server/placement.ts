@@ -586,6 +586,10 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
     for (const k of kinds) out.slots![`${k}:${p.id}`] = slotsOf(p, k);
     out.detail![p.id] = `${p.freeSandboxes} of ${p.maxSandboxes} sandboxes free, ${p.midTurn} agents mid-turn of ${p.maxAgents} (${p.live} live), ${memPct(p) !== undefined ? `RAM ${memPct(p)}%` : 'RAM unknown'}`;
     out.fit![p.id] = fitOf(p);
+    // w8420: a computer that takes no build or test work is never offered as room (a ledger ping, a queue refusal, the
+    // "queued while room" flag), held, reserved or not, the same as pickComputer: read-only work goes there only when
+    // started there by name.
+    if (p.noBuildWork) continue;
     const why = hold.get(p.id);
     if (why !== undefined) {
       const except = exceptOf(prefs, p.id);
@@ -597,9 +601,6 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
       out.reserved!.push({ id: p.id, min: m, for: kinds });
       continue;
     }
-    // w8420: a computer that takes no build or test work is never offered as room (a ledger ping, a queue refusal, the
-    // "queued while room" flag), the same as pickComputer: read-only work goes there only when started there by name.
-    if (p.noBuildWork) continue;
     for (const k of kinds) out[k].push(p.id);
   }
   return out;

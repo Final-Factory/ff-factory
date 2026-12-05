@@ -95,3 +95,37 @@ test('w8420: a start there of game or FFU work is refused before its pin is save
   assert.match(link.text, /pc takes no build or test work.*w2 is not linked/);
   assert.ok(!store.work.get('w2')!.sessionIds.includes(a.id));
 });
+
+test('w8420 third review: an extra agent with no request is refused there (nothing shows it reads only); a read-only worker there starts no editor or Live view', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1', needs: 'agent' }]);
+  const a = await startedFor(env, 'w1');
+  pcTakesNoBuildWork(t);
+  const before = store.sessions.size;
+  const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Build the Windows player and run the PlayMode tests', title: 'build', extra_agent: true, for_user: 'ben' });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /pc takes no build or test work \(test: pc stands in.*game-repo work/);
+  assert.equal(store.sessions.size, before, 'nothing started');
+  const h = a.h as unknown as Record<string, (x: unknown) => Promise<string>>;
+  for (const [name, args] of [['unity', { action: 'start' }], ['unity', { action: 'restart' }], ['live_view', { action: 'start' }]] as const) {
+    const out = String(await h[name]!(args));
+    assert.match(out, /^Refused: pc takes no build or test work/, `${name} ${args.action}: ${out}`);
+  }
+});
+
+test('w8420 third review: decide_work queue refuses needs naming only that computer for build work; read-only work may wait there', async (t) => {
+  const { store, call, dispatcher } = await twoComputers(t);
+  pcTakesNoBuildWork(t);
+  putRequests(store, [
+    { id: 'w2', by: BEN, status: 'new', needs: 'game', title: 'fix the belt bug', brief: 'fix and run EditMode tests' },
+    { id: 'w3', by: BEN, status: 'new', needs: 'agent', title: 'read the logs', brief: 'read only' },
+  ]);
+  const r = await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'queue', needs: ['pc'], note: 'only pc has the hardware' });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /pc takes no build or test work.*w2 is not queued on pc/);
+  assert.equal(store.work.get('w2')!.queuedFor, undefined);
+  const ok = await call(dispatcher().info, 'decide_work', { id: 'w3', action: 'queue', needs: ['pc'], note: 'read it there' });
+  assert.equal(ok.isError, false, ok.text);
+});

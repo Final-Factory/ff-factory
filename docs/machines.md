@@ -2195,8 +2195,11 @@ runs a repo's tests and a resume move, an away move or a lost worker's restart c
 moves nothing there. Read-only agent work goes there only when it is started there by name (start_agent with machine
 "lothlaptop"), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
 The ffu move pass still reads its slot report, so a worker waiting there for a slot is offered a move off it. Room now
-(`roomNow`: the ledger's room ping, a queue refusal, the "queued while room" flag) never offers it either, and
-`ffu_runner_adopt` refuses it. The portal cannot tell a test run from reading in a brief (`buildWorkOf` sees game, FFU,
+(`roomNow`: the ledger's room ping, a queue refusal, the "queued while room" flag) never offers it either, held or reserved alike, and
+`ffu_runner_adopt` refuses it. A worker there starts no Unity editor and no Live view (the `unity` and `live_view` tools
+answer "Refused"), an extra agent with no request is refused there (nothing shows its work reads only), `decide_work
+queue` refuses needs that name only it for build work, and the exclusion audit (`exclusionReason`) counts it as a
+capability reason, so enforcing exclusions never adds it back to a request's needs. The portal cannot tell a test run from reading in a brief (`buildWorkOf` sees game, FFU,
 pair, timed, Live view, build and window needs), so for work started there by name the guard is the brief's first line. The timed run queue
 never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
 `NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line.

@@ -4977,6 +4977,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w1863: a leg for named computers of a request whose own worker carries on elsewhere ("queued for capacity on m5 … I
       // start a timing worker there when a slot frees"). It was the request's status, so the next message to that worker
       // (linkWorker: active) dropped it, and w1789's and w1785's m5 legs waited 8 hours unseen. Now it is its own entry.
+      // w8420: needs that name only computers taking no build or test work would wait forever for build work: refused.
+      const nbNeeds = needs.filter((n) => noBuildWorkOf(n));
+      const nbWhat = nbNeeds.length && nbNeeds.length === needs.length ? buildWorkOf(w) : undefined;
+      if (nbWhat) throw new Error(`${noBuildWorkText(nbNeeds[0]!, noBuildWorkOf(nbNeeds[0]!)!, nbWhat)}. ${w.id} is not queued on ${needs.join(' or ')}: queue it without needs, or on another computer.`);
       const worker = w.status === 'active' && w.sessionIds.some((sid) => this.store.sessions.get(sid) && onRequest(w, sid));
       if (needs.length && worker) {
         const at = this.now().toISOString();

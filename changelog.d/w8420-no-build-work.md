@@ -5,5 +5,6 @@
   leg there, a message_agent or decide_work link handing a worker there such a request, and any move there. Placement
   never picks it, agent work included; read-only agent work goes there only when started there by name, and a worker
   there is told to work only by reading. The room-now lines (the ledger ping, a queue refusal) never offer it, and
-  ffu_runner_adopt refuses it. Docs: machines.md ("A computer that
+  ffu_runner_adopt refuses it. A worker there starts no Unity editor or Live view, an extra agent with no request is
+  refused there, a queue whose needs name only it is refused for build work, and the exclusion audit keeps it out. Docs: machines.md ("A computer that
   takes no build or test work"). Tests: `server/w8420NoBuildWork.test.ts`, `server/w8420NoBuildWorkTools.test.ts`.

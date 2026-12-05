@@ -1423,12 +1423,17 @@ export class Agents {
             machine_cleanup: async (a) => this.workerCleanup(info, m, a.dry_run === true),
             message_pair: async (a) => this.messagePair(info, a),
             unity: async (a) => {
+              // w8420: no editor starts on a computer that takes no build or test work (a compile, a window).
+              const nbU = a.action === 'start' || a.action === 'restart' ? noBuildWorkOf(m.id) : undefined;
+              if (nbU) return `Refused: ${noBuildWorkText(m.id, nbU, 'a Unity editor (a compile and a window)')}.`;
               const benched = a.action === 'start' || a.action === 'restart' ? this.liveBenchWait(info, m.id, 'start its editor') : undefined;
               // clear_batch carries the worker's session: its own stalled builds go by the owner rules (w1874).
               const out = benched ?? machines.unity(m.id, a.action as 'status' | 'start' | 'stop' | 'restart' | 'clear_batch', a.force === true, sb, info.id);
               return a.action === 'start' || a.action === 'restart' || a.action === 'stop' ? this.noteEditorStart(info.id, m.id, sb, out) : out;
             },
             live_view: async (a) => {
+              const nbL = a.action === 'start' ? noBuildWorkOf(m.id) : undefined;
+              if (nbL) return `Refused: ${noBuildWorkText(m.id, nbL, 'Live view work (an editor with a window)')}.`;
               if (!this.liveHub) return 'The live view is off on this portal.';
               const benched = a.action === 'start' ? this.liveBenchWait(info, m.id, 'start a Live view', true) : undefined;
               if (benched) return benched;
@@ -8788,7 +8793,7 @@ A report is for a person who asked for one, and people want very few. File one w
             // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
             // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
             const noBuild = pinOn ? noBuildWorkOf(pinOn) : undefined;
-            const buildWhat = noBuild && !(a.extra_agent && !w) ? (a.pair_sandboxes?.length ? 'a pair run (game players on two computers)' : buildWorkOf(w ? { ...w, needs } : undefined, a.prompt)) : undefined;
+            const buildWhat = noBuild ? (a.pair_sandboxes?.length ? 'a pair run (game players on two computers)' : buildWorkOf(w ? { ...w, needs } : undefined, a.prompt)) : undefined;
             if (noBuild && buildWhat) throw new Error(`${noBuildWorkText(pinOn!, noBuild, buildWhat)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
             if (a.pin_words?.trim()) {
               if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');

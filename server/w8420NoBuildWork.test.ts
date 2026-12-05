@@ -7,6 +7,7 @@ import { NO_BUILD_WORK, noBuildWorkOf, timedPlacementRefusalOf } from './machine
 import { busyReasons, capacityLines, fitOf, hasAgentRoom, hasRoom, pickComputer, pickTimed, roomForWork, roomNow, timedLine, type Computer } from './placement.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { moveDecision, type MoveFacts } from './resumeMove.ts';
+import { exclusionReason } from './exclusionAudit.ts';
 import { buildWorkOf, unfitWhy } from '../shared/capacity.ts';
 import type { FfuSlotsReport, SessionInfo } from '../shared/types.ts';
 
@@ -61,6 +62,13 @@ test('w8420: room now (the ledger ping, a queue refusal, the queued-while-room f
   const brief = { needs: 'agent' as const, title: 'fix the tests', brief: 'run npm test and npm run prepush', notes: [], priority: 'normal' as const };
   assert.deepEqual(roomForWork(r, brief).ids, []);
   assert.deepEqual(roomForWork(r, { ...work({}), priority: 'normal' as const }).ids, [], 'read-only work is not offered it either: it goes there only by name');
+  // reserved for high priority, or held with an exception for the request: still never offered (third review, 3)
+  const reserved = roomNow(fleet(), { minPriority: { lothlaptop: 'high' } as never });
+  assert.deepEqual(roomForWork(reserved, { ...brief, priority: 'urgent' as const }).ids, []);
+  assert.ok(!(reserved.reserved ?? []).some((x) => x.id === 'lothlaptop'));
+  const held = roomNow(fleet(), { hold: { lothlaptop: 'drained' } });
+  assert.ok(!held.held.some((x) => x.id === 'lothlaptop'));
+  assert.deepEqual(roomForWork(held, { ...brief, priority: 'normal' as const, id: 'w9' }).ids, []);
   // control: an ordinary laptop with the same room is offered
   const ctl = roomNow([full(box('beast', 6, 'win32')), box('lunalaptop', 4, 'win32', { agentSeats: 2 })]);
   assert.deepEqual(ctl.agent, ['lunalaptop']);
@@ -110,6 +118,14 @@ test('w8420: unfitWhy keeps build, test, timed, player, Live view and window wor
   assert.equal(unfitWhy(work({}) as Parameters<typeof unfitWhy>[0], 'lothlaptop', fit), undefined, 'reading, no build, no test, no timing fits');
   assert.equal(buildWorkOf(work({}) as Parameters<typeof buildWorkOf>[0]), undefined);
   assert.match(buildWorkOf(undefined) ?? '', /game-repo work/);
+});
+
+test('w8420: the exclusion audit has a reason that keeps build work off LothLaptop; read-only work has none (control)', () => {
+  const facts = { crashHolds: [], prefs: {}, computers: [laptop()] };
+  const game = exclusionReason('lothlaptop', { id: 'w1', needs: 'game', notes: [] } as never, facts);
+  assert.equal(game?.kind, 'capability');
+  assert.match(game?.reason ?? '', /lothlaptop takes no build or test work \(lothsahn.*game-repo work/);
+  assert.equal(exclusionReason('lothlaptop', { id: 'w2', needs: 'agent', notes: [] } as never, facts), undefined);
 });
 
 test('w8420: the ffu move pass never offers LothLaptop as a place to move to', () => {
