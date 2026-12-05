@@ -73,9 +73,10 @@ New-NetFirewallRule -DisplayName 'finalfactory' -Direction Inbound -Program ${q(
 New-NetFirewallRule -DisplayName 'Final Factory player slot1-0' -Group ${q(`Final Factory player slots ${SUFFIX}`)} -Direction Inbound -Program ${q(slots[0])} -RemoteAddress @('100.64.0.0/10', 'fd7a:115c:a1e0::/48', 'LocalSubnet') -Action Allow -Profile Any | Out-Null
 New-NetFirewallRule -DisplayName 'Final Factory Unity editor 6000.0.71f1 (Inbound UDP)' -Group ${q(`Final Factory Unity editors ${SUFFIX}`)} -Direction Inbound -Program ${q(goneEditor)} -Protocol UDP -RemoteAddress @('100.64.0.0/10', 'fd7a:115c:a1e0::/48', 'LocalSubnet') -Action Allow -Profile Any | Out-Null
 `));
-// The check reads the pre-w8248 slot rule as one on a Public network (the warn stage's flag), before the rerun.
+// The check reads the pre-w8248 slot rule as one on a Public network (drift since w8276's enforce stage), and as half
+// a pair (no tailnet-only rule), before the rerun.
 const old = parseFirewallCheck(ps(firewallCheckScript([slots[0]], scratch, [], [slots[0]])));
-check(!!old && old.public.includes(slots[0]), "0. the check reads a pre-w8248 slot rule as taking the home network on a Public network", JSON.stringify(old && { public: old.public, from: old.from }));
+check(!!old && old.public.includes(slots[0]) && old.half.includes(slots[0]), "0. the check reads a pre-w8248 slot rule as taking the home network on a Public network, and as half a pair", JSON.stringify(old && { public: old.public, half: old.half, from: old.from }));
 console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -UnityExe ${q(editor)} -GroupSuffix ${q(SUFFIX)}`).trim());
 
 const rulesOf = (exe: string) =>
@@ -104,7 +105,7 @@ for (const e of [...slots, editor]) {
 }
 check(!before.get(slots[1])!.some((r) => r.split('|')[4] === 'finalfactory'), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
 const seen = parseFirewallCheck(ps(firewallCheckScript([...slots, editor], scratch, [], [...slots, editor])));
-check(!!seen && !seen.missing.length && !seen.wide.length && !seen.public.length, "3. the install's check finds none missing, wide or on a Public network", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, public: seen.public, from: seen.from }));
+check(!!seen && !seen.missing.length && !seen.wide.length && !seen.public.length && !seen.half.length, "3. the install's check finds none missing, wide, on a Public network or half a pair", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, public: seen.public, half: seen.half, from: seen.from }));
 
 const out = ps(`
 $t0 = Get-Date
