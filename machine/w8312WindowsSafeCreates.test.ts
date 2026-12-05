@@ -205,7 +205,7 @@ test('runnerEnv configure (Windows ops): junctions to a missing X after every re
     const env = path.join(runner, '.env');
     fs.writeFileSync(env, 'PATH=a\n');
     const x = path.join(base, 'X');
-    fs.mkdirSync(path.join(workerRoot, 'tmp', 'runner-env'), { recursive: true });
+    fs.mkdirSync(path.join(workerRoot, 'tmp-daemon', 'runner-env'), { recursive: true });
     const ops = runnerEnvOps({ platform: 'win32', workerRoot, home: workerRoot, uid: 0, exec: async () => '' });
     // configure is async: the fs functions are patched by hand around the await (plantingAfterRemoves is for sync writers)
     const unlink = fs.unlinkSync;

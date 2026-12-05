@@ -122,9 +122,9 @@ test('keepOriginal: copies a file once and never over an earlier copy', () => {
     keepOriginal(dir, 'r/1', f, '.env');
     fs.writeFileSync(f, 'A=2\n');
     keepOriginal(dir, 'r/1', f, '.env');
-    assert.equal(fs.readFileSync(path.join(dir, 'tmp', 'runner-env', 'r_1.env.orig'), 'utf8'), 'A=1\n');
+    assert.equal(fs.readFileSync(path.join(dir, 'tmp-daemon', 'runner-env', 'r_1.env.orig'), 'utf8'), 'A=1\n');
     keepOriginal(dir, 'none', path.join(dir, 'missing'), '.env');
-    assert.ok(!fs.existsSync(path.join(dir, 'tmp', 'runner-env', 'none.env.orig')));
+    assert.ok(!fs.existsSync(path.join(dir, 'tmp-daemon', 'runner-env', 'none.env.orig')));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -149,7 +149,7 @@ test('runnerEnvOps on Windows: finds ffu-runners, writes .env keeping its origin
     assert.ok(!hasEnv((await ops.configured(r))!, want, 'win32'));
     await ops.configure(r, want);
     assert.ok(hasEnv((await ops.configured(r))!, want, 'win32'));
-    assert.equal(fs.readFileSync(path.join(ffw, 'tmp', 'runner-env', `${r.name}.env.orig`), 'utf8'), 'PATH=a\r\n');
+    assert.equal(fs.readFileSync(path.join(ffw, 'tmp-daemon', 'runner-env', `${r.name}.env.orig`), 'utf8'), 'PATH=a\r\n');
     assert.equal(await ops.unrestartable!(r, 9), undefined);
     fs.writeFileSync(path.join(r1, '.service'), 'x');
     assert.match((await ops.unrestartable!(r, 9))!, /Windows service/);
@@ -182,7 +182,7 @@ test('runnerEnvOps on macOS: plutil writes the keys, adding EnvironmentVariables
       ['plutil', '-replace', 'EnvironmentVariables.TMPDIR', '-string', '/t', plist],
       ['plutil', '-replace', 'EnvironmentVariables.DOTNET_EnableDiagnostics', '-string', '0', plist],
     ]);
-    assert.ok(fs.existsSync(path.join(ffw, 'tmp', 'runner-env', 'actions.runner.x.plist.orig')));
+    assert.ok(fs.existsSync(path.join(ffw, 'tmp-daemon', 'runner-env', 'actions.runner.x.plist.orig')));
     calls.length = 0;
     await ops.restart(r, 5);
     assert.deepEqual(calls, [

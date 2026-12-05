@@ -26,6 +26,7 @@
 // The units' names, labels and count are untouched: only the drop-ins are written, and only systemctl --user is run.
 import fs from 'node:fs';
 import path from 'node:path';
+import { ownFolderUnder, writeFresh } from '../server/fsLink.ts';
 import type { RunnerCensus } from './benchRunners.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
 import { type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
@@ -548,7 +549,9 @@ export function readUnitHeals(workerRoot: string): Record<string, HealMark[]> | 
 
 export function writeUnitHeals(workerRoot: string, h: Record<string, HealMark[]>): void {
   const file = runnerUnitsStateFile(workerRoot);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(`${file}.${process.pid}.tmp`, JSON.stringify(h));
-  fs.renameSync(`${file}.${process.pid}.tmp`, file);
+  // w8340: <worker root>/tmp is a folder a worker can write; a plain 'w' at the fixed `${file}.<pid>.tmp` followed a link
+  // planted there. The folder is checked as a real folder of its own under the root, and the file made under a random
+  // name ('wx') and renamed in.
+  ownFolderUnder(workerRoot, path.dirname(file), { make: true });
+  writeFresh(file, JSON.stringify(h), true);
 }

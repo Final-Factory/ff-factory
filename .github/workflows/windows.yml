@@ -122,6 +122,7 @@ on:
       - 'server/fakeRdTest.ts'
       - 'server/lowRunTest.ts'
       - 'server/fsLink.ts'
+      - 'server/checkoutPin.ts'
       - 'server/claudeHome.ts'
       - 'server/w8332ClaudeHomeCreates.test.ts'
       - 'server/workerIsolation.ts'
