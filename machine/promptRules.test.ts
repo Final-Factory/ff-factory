@@ -156,6 +156,8 @@ test('w8275: the firewall read, run, lists the prompt rules and nothing of the i
   ];
   const mocks = `
 function Test-Path { param($LiteralPath) $LiteralPath -notlike '*slot0*' }
+function Get-DriveKind { param($d) 'Fixed' }
+function Test-Linked { param($d) $false }
 function Get-NetConnectionProfile { param($ErrorAction) [pscustomobject]@{ InterfaceAlias = 'Tailscale'; NetworkCategory = 'Private' } }
 function Get-NetFirewallApplicationFilter { ${rules.map((r) => `[pscustomobject]@{ InstanceID = '${r[0]}'; Program = '${r[1]}' }`).join('; ')} }
 function Get-NetFirewallAddressFilter { ${rules.map((r) => `[pscustomobject]@{ InstanceID = '${r[0]}'; RemoteAddress = '${r[6]}' }`).join('; ')} }
@@ -209,6 +211,8 @@ test('w8462: a refused cmdlet read falls back to the registry store', { skip: pr
   const ps = (s: string) => `'${s.replace(/'/g, "''")}'`;
   const mocks = `
 function Test-Path { param($LiteralPath) $LiteralPath -notlike '*slot0*' }
+function Get-DriveKind { param($d) 'Fixed' }
+function Test-Linked { param($d) $false }
 function Get-NetConnectionProfile { param($ErrorAction) throw 'Access is denied.' }
 function Get-NetFirewallApplicationFilter { Write-Error 'Access is denied.' -ErrorAction Continue }
 function Get-NetFirewallAddressFilter { Write-Error 'Access is denied.' -ErrorAction Continue }
@@ -246,27 +250,37 @@ test('w8483: -RemoveGone deletes only the rules the reader says gone, never one 
   const region = ps1.slice(ps1.indexOf('# region RemoveGone'), ps1.indexOf('# endregion RemoveGone'));
   assert.ok(region.includes('function Remove-GonePromptRules'), 'the region is in firewall.ps1');
   const gone = 'F:\\ffw\\players\\slot0\\player\\finalfactory.exe';
-  const rules: [string, string, string, string][] = [
-    // id, program, group, action
-    ['ed1', RELEASE.replace('editor\\unity.exe', 'Editor\\Unity.exe'), '', 'Allow'],
-    ['s0tcp', gone, '', 'Allow'],
-    ['s0udp', gone.toUpperCase(), '', 'Allow'],
-    ['ued', 'D:\\Old\\slot0\\Editor\\Unity.exe', '', 'Allow'],
-    ['own', gone, 'Final Factory player slots', 'Allow'],
-    ['blk', gone, '', 'Block'],
-    ['unc', '\\\\srv\\slot0\\finalfactory.exe', '', 'Allow'],
-    ['env', '%USERPROFILE%\\slot0\\finalfactory.exe', '', 'Allow'],
-    ['other', 'F:\\slot0\\finalfactory-launcher.exe', '', 'Allow'],
-    ['g22', gone, '', 'Allow'],
-    ['nodrv', 'Q:\\slot0\\finalfactory.exe', '', 'Allow'],
+  const rules: [string, string, string, string, string][] = [
+    // id, program, group, action, direction
+    ['ed1', RELEASE.replace('editor\\unity.exe', 'Editor\\Unity.exe'), '', 'Allow', 'Inbound'],
+    ['s0tcp', gone, '', 'Allow', 'Inbound'],
+    ['s0udp', gone.toUpperCase(), '', 'Allow', 'Inbound'],
+    ['ued', 'D:\\Old\\slot0\\Editor\\Unity.exe', '', 'Allow', 'Inbound'],
+    ['own', gone, 'Final Factory player slots', 'Allow', 'Inbound'],
+    ['blk', gone, '', 'Block', 'Inbound'],
+    ['out', gone, '', 'Allow', 'Outbound'],
+    ['unc', '\\\\srv\\slot0\\finalfactory.exe', '', 'Allow', 'Inbound'],
+    ['env', '%USERPROFILE%\\slot0\\finalfactory.exe', '', 'Allow', 'Inbound'],
+    ['pct', 'C:\\%GAMES%\\slot0\\finalfactory.exe', '', 'Allow', 'Inbound'],
+    ['other', 'F:\\slot0\\finalfactory-launcher.exe', '', 'Allow', 'Inbound'],
+    ['g22', gone, '', 'Allow', 'Inbound'],
+    ['g2x', gone, '', 'Allow', 'Inbound'],
+    ['gpu', gone, '', 'Allow', 'Inbound'],
+    ['nodrv', 'Q:\\slot0\\finalfactory.exe', '', 'Allow', 'Inbound'],
+    ['rem', 'R:\\slot0\\finalfactory.exe', '', 'Allow', 'Inbound'],
+    ['net', 'N:\\slot0\\finalfactory.exe', '', 'Allow', 'Inbound'],
+    ['lnk', 'F:\\linked\\slot0\\x\\finalfactory.exe', '', 'Allow', 'Inbound'],
   ];
   const mocks = `
 function Test-Path { param($LiteralPath) if ($LiteralPath -like 'Q:*') { return $false } $LiteralPath -notlike '*slot0*' }
+function Get-DriveKind { param($d) switch ($d) { 'R:' { 'Removable' } 'N:' { 'Network' } default { 'Fixed' } } }
+function Test-Linked { param($d) $d -like '*\\linked' }
 function Get-NetConnectionProfile { param($ErrorAction) [pscustomobject]@{ InterfaceAlias = 'Tailscale'; NetworkCategory = 'Private' } }
 function Get-NetFirewallApplicationFilter { param($ErrorAction) ${rules.map((r) => `[pscustomobject]@{ InstanceID = '${r[0]}'; Program = '${r[1]}' }`).join('; ')} }
 function Get-NetFirewallAddressFilter { ${rules.map((r) => `[pscustomobject]@{ InstanceID = '${r[0]}'; RemoteAddress = 'Any' }`).join('; ')} }
-function Get-NetFirewallRule { param($Direction, $Name, $ErrorAction) ${rules.map((r) => `[pscustomobject]@{ Name = '${r[0]}'; DisplayName = 'Rule ${r[0]}'; Enabled = 'True'; Action = '${r[3]}'; Group = '${r[2]}'; Profile = 'Any' }`).join('; ')} }
-function Get-NetFirewallPortFilter { param([Parameter(ValueFromPipeline)]$InputObject) process { if ($InputObject.Name -eq 'g22') { [pscustomobject]@{ LocalPort = @('22'); RemotePort = @('Any') } } else { [pscustomobject]@{ LocalPort = @('Any'); RemotePort = @('Any') } } } }
+function Get-NetFirewallRule { param($Direction, $Name, $ErrorAction) @(${rules.map((r) => `[pscustomobject]@{ Name = '${r[0]}'; DisplayName = 'Rule ${r[0]}'; Enabled = 'True'; Action = '${r[3]}'; Group = '${r[2]}'; Profile = 'Any'; Direction = '${r[4]}' }`).join('; ')}) | Where-Object { (-not $Direction -or $_.Direction -eq $Direction) -and (-not $Name -or $_.Name -eq $Name) } }
+function Get-NetFirewallPortFilter { param([Parameter(ValueFromPipeline)]$InputObject) process {
+  switch ($InputObject.Name) { 'g22' { [pscustomobject]@{ LocalPort = @('22'); RemotePort = @('Any') } } 'g2x' { [pscustomobject]@{ LocalPort = @('20-30'); RemotePort = @('Any') } } 'gpu' { throw 'Access is denied.' } default { [pscustomobject]@{ LocalPort = @('Any'); RemotePort = @('Any') } } } } }
 function Remove-NetFirewallRule { param([Parameter(ValueFromPipeline)]$InputObject) process { Write-Output "DELETED $($InputObject.Name)" } }
 `;
   const say = 'function Say([string]$text) { Write-Output $text }';
@@ -281,18 +295,25 @@ function Remove-NetFirewallRule { param([Parameter(ValueFromPipeline)]$InputObje
   // Nothing read at all: it refuses, removing nothing.
   const noApps = mocks.replace(/function Get-NetFirewallApplicationFilter \{[^\n]*\}/, 'function Get-NetFirewallApplicationFilter { param($ErrorAction) }');
   const none = run('none.ps1', `${noApps}\n${say}\n${region}\nRemove-GonePromptRules\n`);
+  // One delete refused: the others still go, each said, and the run fails naming the count.
+  const oneFails = mocks.replace(/function Remove-NetFirewallRule \{[^\n]*\}/, `function Remove-NetFirewallRule { param([Parameter(ValueFromPipeline)]$InputObject) process { if ($InputObject.Name -eq 's0udp') { throw 'The rule is locked.' } Write-Output "DELETED $($InputObject.Name)" } }`);
+  const fails = run('fails.ps1', `${oneFails}\n${say}\n${region}\nRemove-GonePromptRules\n`);
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(rm.status, 0, rm.stderr);
   const deleted = [...rm.stdout.matchAll(/^DELETED (\S+)/gm)].map((x) => x[1]);
   assert.deepEqual(deleted, ['s0tcp', 's0udp', 'ued'], rm.stdout);
   assert.match(rm.stdout, /removed: s0tcp \| Rule s0tcp \| F:\\ffw\\players\\slot0\\player\\finalfactory\.exe/);
-  assert.match(rm.stdout, /kept \(names port 22 or sshd\): g22/);
-  assert.match(rm.stdout, /OK: removed 3 Windows-prompt rule\(s\) on programs that are gone \(w8483\); kept 5 /);
-  // The same choice as the reader the person reviewed: its gone rules are the deleted ones, plus the port-22 one kept.
+  for (const id of ['g22', 'g2x', 'gpu']) assert.match(rm.stdout, new RegExp(`kept \\(port 22, sshd, or its ports unread\\): ${id} `));
+  assert.match(rm.stdout, /OK: removed 3 Windows-prompt rule\(s\) on programs that are gone \(w8483\); kept 11 /);
+  // The same choice as the reader the person reviewed: its gone rules are the deleted ones, plus the port-22 ones kept.
   assert.equal(read.status, 0, read.stderr);
   const said = parsePromptRules(read.stdout);
-  assert.deepEqual(said.filter((x) => x.there === 'gone').map((x) => x.id).sort(), [...deleted, 'g22'].sort());
-  assert.deepEqual(said.filter((x) => x.there === 'unknown').map((x) => x.id).sort(), ['env', 'nodrv', 'unc']);
+  assert.deepEqual(said.filter((x) => x.there === 'gone').map((x) => x.id).sort(), [...deleted, 'g22', 'g2x', 'gpu'].sort());
+  assert.deepEqual(said.filter((x) => x.there === 'unknown').map((x) => x.id).sort(), ['env', 'lnk', 'net', 'nodrv', 'pct', 'rem', 'unc']);
   assert.notEqual(none.status, 0);
   assert.doesNotMatch(none.stdout, /DELETED/);
+  assert.notEqual(fails.status, 0);
+  assert.deepEqual([...fails.stdout.matchAll(/^DELETED (\S+)/gm)].map((x) => x[1]), ['s0tcp', 'ued'], fails.stdout);
+  assert.match(fails.stdout, /NOT removed \(The rule is locked\.\): s0udp /);
+  assert.match(`${fails.stdout}${fails.stderr}`, /removed 2, could not remove 1/);
 });

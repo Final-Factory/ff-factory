@@ -148,5 +148,5 @@ check(ownIds() === ownBefore && ownBefore.length > 0, "6. the install's own grou
 ps(`Get-NetFirewallRule -DisplayName '${T} *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`);
 
 console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -GroupSuffix ${q(SUFFIX)} -Remove`).trim());
-console.log(failed ?`${failed} FAIL` : 'all PASS');
+console.log(failed ? `${failed} FAIL` : 'all PASS');
 process.exit(failed ? 1 : 0);

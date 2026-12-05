@@ -152,13 +152,25 @@ function New-HomeNetPair([string]$exe, [string]$name, [string]$group, [string]$w
 # region RemoveGone (w8483: machine/promptRules.test.ts runs this region against stand-in cmdlets)
 # Whether a rule's program is on disk, as server/agentNode.ts PROMPT_LINES says it: 'there', 'gone', or 'unknown' for a
 # path not looked at. Only 'gone' is ever removed.
+# Only a fixed drive (w8483 review: a removable one may now hold another stick, a network one may stall), and no linked
+# folder (a junction, symlink or mount may point at a drive or share that is offline) above the program's place.
+# Get-DriveKind and Test-Linked are defined only when not already (the tests define their own first).
+if (-not (Get-Command Get-DriveKind -CommandType Function -ErrorAction SilentlyContinue)) {
+    function Get-DriveKind([string]$d) { [string]([IO.DriveInfo]::new($d)).DriveType }
+}
+if (-not (Get-Command Test-Linked -CommandType Function -ErrorAction SilentlyContinue)) {
+    function Test-Linked([string]$d) { try { [bool]([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) } catch { $true } }
+}
 function Get-ProgramThere([string]$p) {
     if ($p -match '%') { return 'unknown' }
     if ($p -notmatch '^[A-Za-z]:[\\/]') { return 'unknown' }
     try {
-        if (([IO.DriveInfo]::new($p.Substring(0, 2))).DriveType -eq 'Network') { return 'unknown' }
+        if ((Get-DriveKind $p.Substring(0, 2)) -ne 'Fixed') { return 'unknown' }
         if (-not (Test-Path -LiteralPath $p.Substring(0, 3))) { return 'unknown' }
         if (Test-Path -LiteralPath $p) { return 'there' }
+        $d = [IO.Path]::GetDirectoryName($p)
+        while ($d.Length -gt 3 -and -not (Test-Path -LiteralPath $d)) { $d = [IO.Path]::GetDirectoryName($d) }
+        while ($d.Length -gt 3) { if (Test-Linked $d) { return 'unknown' }; $d = [IO.Path]::GetDirectoryName($d) }
         return 'gone'
     } catch { return 'unknown' }
 }
@@ -168,7 +180,7 @@ function Remove-GonePromptRules {
     foreach ($f in @(Get-NetFirewallApplicationFilter -ErrorAction Stop)) { if ($f.Program) { $byId[[string]$f.InstanceID] = [string]$f.Program } }
     $inbound = @(Get-NetFirewallRule -Direction Inbound -ErrorAction Stop)
     if (-not $byId.Count -or -not $inbound.Count) { throw "the firewall read gave no rules (apps=$($byId.Count) inbound=$($inbound.Count)); nothing removed" }
-    $where = @{}; $gone = 0; $kept = 0
+    $where = @{}; $gone = 0; $kept = 0; $failed = 0
     foreach ($r in $inbound) {
         $pr = $byId[[string]$r.Name]
         if (-not $pr -or [string]$r.Action -ne 'Allow' -or ([string]$r.Group) -like 'Final Factory*') { continue }
@@ -176,12 +188,21 @@ function Remove-GonePromptRules {
         if ($leaf -ne 'finalfactory.exe' -and $leaf -ne 'unity.exe') { continue }
         if (-not $where.ContainsKey($pr)) { $where[$pr] = Get-ProgramThere $pr }
         if ($where[$pr] -ne 'gone') { $kept++; continue }
-        $ports = @($r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | ForEach-Object { @($_.LocalPort) + @($_.RemotePort) } | ForEach-Object { [string]$_ })
-        if ($ports -contains '22' -or "$($r.Name) $($r.DisplayName)" -match '(?i)sshd|openssh') { Say "  kept (names port 22 or sshd): $($r.Name) | $($r.DisplayName) | $pr"; $kept++; continue }
-        $r | Remove-NetFirewallRule -ErrorAction Stop
-        Say "  removed: $($r.Name) | $($r.DisplayName) | $pr"
-        $gone++
+        # Port 22 alone, in a range, or ports that could not be read (w8483 review: never fail open) keep the rule.
+        $p22 = $false
+        try {
+            $ports = @($r | Get-NetFirewallPortFilter -ErrorAction Stop | ForEach-Object { @($_.LocalPort) + @($_.RemotePort) } | ForEach-Object { [string]$_ })
+            if (-not $ports.Count) { $p22 = $true }
+            foreach ($t in $ports) { if ($t -eq '22' -or ($t -match '^(\d+)-(\d+)$' -and [int]$matches[1] -le 22 -and [int]$matches[2] -ge 22)) { $p22 = $true } }
+        } catch { $p22 = $true }
+        if ($p22 -or "$($r.Name) $($r.DisplayName)" -match '(?i)sshd|openssh') { Say "  kept (port 22, sshd, or its ports unread): $($r.Name) | $($r.DisplayName) | $pr"; $kept++; continue }
+        try {
+            $r | Remove-NetFirewallRule -ErrorAction Stop
+            Say "  removed: $($r.Name) | $($r.DisplayName) | $pr"
+            $gone++
+        } catch { Say "  NOT removed ($($_.Exception.Message)): $($r.Name) | $($r.DisplayName) | $pr"; $failed++ }
     }
+    if ($failed) { throw "removed $gone, could not remove $failed (each said above); kept $kept" }
     Say "OK: removed $gone Windows-prompt rule(s) on programs that are gone (w8483); kept $kept on programs there or not looked at. Nothing else changed."
 }
 # endregion RemoveGone

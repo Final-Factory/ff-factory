@@ -5708,9 +5708,13 @@ export async function main(argv = process.argv.slice(2)) {
       const l = layoutOf(root, anchorOf(m));
       say('Before:');
       await sayPromptRules(os.tmpdir());
-      say((await elevatedSteps([{ kind: 'firewall', args: removeGoneArgs(l) }], { root: l.root, strict: true })).trim());
-      say('After:');
-      await sayPromptRules(os.tmpdir());
+      try {
+        say((await elevatedSteps([{ kind: 'firewall', args: removeGoneArgs(l) }], { root: l.root, strict: true })).trim());
+      } finally {
+        // A failed or declined step still says what is left (w8483 review: the error keeps only the log's tail).
+        say('After:');
+        await sayPromptRules(os.tmpdir());
+      }
     }
   } else if (cmd === 'read-log-helper') {
     // w7024: the Mac's read-log helper alone (install_helpers' equivalent): what the install's administrator step does, run
