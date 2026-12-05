@@ -69,7 +69,7 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
 import { buildWorkOf, minPriorityText, noBuildWorkText } from '../shared/capacity.ts';
-import { noBuildWorkOf } from './machines.ts';
+import { noBuildWorkOf } from '../shared/noBuildWork.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';

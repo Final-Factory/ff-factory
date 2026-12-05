@@ -1,4 +1,5 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
+import { noBuildWorkOf } from '../shared/noBuildWork.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
@@ -243,24 +244,9 @@ export function noPlayersOf(m: Pick<Machine, 'id' | 'noPlayers'>): string | unde
   return m.noPlayers !== undefined ? m.noPlayers.trim() || undefined : NO_PLAYERS[m.id];
 }
 
-/**
- * The machines that take no build or test work (w8420): no game-repo work (a game sandbox, its editor), no FFU work (an ffu
- * build slot), no timed or bench run, no game player or pair leg, no player build, no Live view, nothing that draws a window.
- * Read-only agent work (an agent slot, reading, no build, no test, no timing) still goes there. Placement, the capacity lines,
- * timed_place, timed_run, the ffu move offers, a room or away move and start_agent all read it. In code, not a machine record,
- * so no add_machine or update can lift it unsaid; lifting one is a PR that removes its line. LothLaptop: lothsahn's standing
- * rule (w8413, w8420): its four ffu runners and a placed game worker took it to 93-94% CPU and it shut off at 08:51Z on
- * 2026-12-05. Its CI runners are the daemon's (machine/noCiRunners.ts NO_CI_RUNNERS, w8413).
- */
-export const NO_BUILD_WORK: Readonly<Record<string, string>> = {
-  lothlaptop: 'lothsahn\'s standing rule: "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it"; read-only agent work is fine (w8420)',
-};
-
-/** Why a machine takes no build or test work (w8420), or undefined when it takes it. */
-export function noBuildWorkOf(m: Pick<Machine, 'id'> | string | undefined): string | undefined {
-  const id = (typeof m === 'string' ? m : m?.id)?.toLowerCase();
-  return id && Object.hasOwn(NO_BUILD_WORK, id) ? NO_BUILD_WORK[id] : undefined;
-}
+// w8420: NO_BUILD_WORK and noBuildWorkOf live in shared/noBuildWork.ts (no imports), so a light module such as
+// server/machinePin.ts reads them without loading this one (CI's identity check runs without node_modules).
+export { NO_BUILD_WORK, noBuildWorkOf } from '../shared/noBuildWork.ts';
 
 /**
  * Why placement sends no timed work to a machine (w1861, w4621): its own no-timed-runs reason, else its no-players one, since

@@ -16,7 +16,7 @@ import { readJsonDurable, writeJsonDurable } from './durable.ts';
 import { priorityIndex, type AttachmentRef, type Machine, type WorkPriority } from '../shared/types.ts';
 import { legOrder, legPlanS, MAX_VARIANTS, PIECE_MAX_BYTES, refusedArgIn, refusedArgText, runBoundMinutes, runPlanMinutes, runTurns, timedArgsProblem, timedPlanProblem, timedSettingsOf, TURN_PLAN_MS, variantNameProblem, type LegSummary, type Piece, type TimedRunOrder, type TimedSettings, type TimedVariant } from '../shared/timedRun.ts';
 import { SMALL_TIMED_MAX_AGENTS } from './timedAsk.ts';
-import { noBuildWorkOf } from './machines.ts';
+import { noBuildWorkOf } from '../shared/noBuildWork.ts';
 
 export type TimedRunState = 'uploading' | 'queued' | 'sent' | 'running' | 'done' | 'failed';
 

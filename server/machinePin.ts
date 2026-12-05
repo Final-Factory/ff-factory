@@ -18,7 +18,7 @@
  */
 import type { WorkItem } from '../shared/types.ts';
 import { placeId } from './placement.ts';
-import { noBuildWorkOf } from './machines.ts';
+import { noBuildWorkOf } from '../shared/noBuildWork.ts';
 import { buildWorkOf } from '../shared/capacity.ts';
 
 export interface MachinePin {
