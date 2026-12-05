@@ -1623,6 +1623,27 @@ test('w1377: a heartbeat that runs late (the event loop was blocked) drops no li
   assert.equal(mm.isOnline('mx'), false, 'an on-time beat drops a link silent for over 45 s');
 });
 
+test('w8416: a fresh side beat keeps a link whose pongs stopped while the daemon main loop is held; a stale one drops it', async (t) => {
+  const { mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx'));
+  const inside = mm as unknown as { links: Map<string, { lastPong: number }>; lastBeat: number; heartbeat: (now?: number) => void };
+  const now = Date.now();
+  // 2026-12-05 12:32Z on BEAST: the main loop sat in one file call; the WebSocket answered no ping for over 45 s.
+  inside.links.get('mx')!.lastPong = now - 60_000;
+  inside.lastBeat = now - 20_000;
+  assert.deepEqual(mm.sideBeat('mx', { mainAgeMs: 58_000 }), { linked: true });
+  inside.heartbeat(now);
+  assert.equal(mm.isOnline('mx'), true, 'the side beat says it is alive: the link is kept');
+  assert.equal(mm.sideBeat('mx', { mainAgeMs: 'x' }).error !== undefined, true, 'a bad body is refused');
+  // No side beat for over 30 s: dropped at the next on-time beat, as before.
+  inside.links.get('mx')!.lastPong = now - 60_000;
+  inside.lastBeat = now + 20_000;
+  inside.heartbeat(now + 40_000);
+  assert.equal(mm.isOnline('mx'), false, 'a stale side beat keeps nothing');
+});
+
 test('machine: createJoin makes the waiting record and a code for its tailnet device; an installed or ssh machine and a bad limit are refused (w1592)', async (t) => {
   const { store, mm, cleanup } = await setup();
   t.after(cleanup);

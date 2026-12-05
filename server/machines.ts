@@ -55,6 +55,7 @@ import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
 import { daemonStartingSince } from './daemonStartLog.ts';
+import { keptBySideBeat, parseSideBeat, type SideBeat } from './sideBeat.ts';
 
 const PING_MS = 20_000;
 /** w5916: how often the portal looks whether a machine's hold changed, and how often it repeats a hold that did not. */
@@ -575,7 +576,7 @@ export class MachineManager {
   /** The attachment store (docs/attachments.md): what daemons may fetch, granted as files are sent to their agents. */
   attachments?: AttachmentStore;
   /** `hash`: the credential hash the link authenticated with (or the portal re-issued since, register): dropRevoked compares it. */
-  private readonly links = new Map<string, { ws: WebSocket; lastPong: number; since: number; hash?: string }>();
+  private readonly links = new Map<string, { ws: WebSocket; lastPong: number; since: number; hash?: string; side?: SideBeat; sideKept?: boolean }>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   private readonly tokensFile: string;
   private readonly failures = new Map<string, number[]>();
@@ -2197,6 +2198,18 @@ export class MachineManager {
   }
 
   /**
+   * w8416: a daemon's side beat (POST /machine/beat, server/sideBeat.ts): its main loop is held, its beat thread says how long.
+   * Kept on its live link, which the heartbeat then keeps while the beat is fresh. `linked`: whether it has a link here.
+   */
+  sideBeat(id: string, body: unknown): { linked: boolean; error?: string } {
+    const side = parseSideBeat(body, Date.now());
+    if (!side) return { linked: this.links.has(id), error: 'a side beat is { mainAgeMs: <number> }' };
+    const link = this.links.get(id);
+    if (link) link.side = side;
+    return { linked: !!link };
+  }
+
+  /**
    * What a machine may know about itself, asked with its own token (GET /machine/whoami, w513): the worker installer
    * checks its credential with it, and the uninstaller which agents still run there before it removes anything.
    * `sandboxes` are the game sandboxes only (w5924: the update's --max-sandboxes check counted lothdesktop's 7 light agent
@@ -2985,11 +2998,13 @@ export class MachineManager {
     this.mcWrites.delete(id);
     const old = this.links.get(id);
     if (old) old.ws.close(4000, 'replaced by a newer connection');
-    const link: { ws: WebSocket; lastPong: number; since: number; hash?: string } = { ws, lastPong: Date.now(), since: Date.now(), ...(hash ? { hash } : {}) };
+    const link: { ws: WebSocket; lastPong: number; since: number; hash?: string; side?: SideBeat; sideKept?: boolean } = { ws, lastPong: Date.now(), since: Date.now(), ...(hash ? { hash } : {}) };
     this.links.set(id, link);
     this.lastDial.set(id, link.since);
     ws.on('pong', () => {
       link.lastPong = Date.now();
+      if (link.sideKept) console.log(`machine ${id}: its link answers again; the side beat kept it through the hold (w8416)`);
+      link.sideKept = false;
       if (this.links.get(id) === link && this.voiceDown.get(id)?.kind === 'silent') this.voiceDown.delete(id);
     });
     ws.on('message', (data) => {
@@ -3159,8 +3174,13 @@ export class MachineManager {
     if (late) console.warn(`machines: the heartbeat ran ${Math.round((now - this.lastBeat - PING_MS) / 1000)} s late (the event loop was blocked); no link is dropped on this beat`);
     this.lastBeat = now;
     for (const [id, link] of this.links) {
-      if (!late && now - link.lastPong > DEAD_MS) {
-        console.warn(`machine ${id}: no answer for ${Math.round((now - link.lastPong) / 1000)} s, dropping the connection`);
+      if (!late && now - link.lastPong > DEAD_MS && keptBySideBeat(link.side, now)) {
+        // w8416: its main loop is held (one long file call), but its side beat answers: keep the link, say so once per hold.
+        if (!link.sideKept) console.warn(`machine ${id}: no answer on its link for ${Math.round((now - link.lastPong) / 1000)} s, but its side beat says its main loop is held ${Math.round(link.side!.mainAgeMs / 1000)} s: the link is kept (w8416)`);
+        link.sideKept = true;
+        link.ws.ping();
+      } else if (!late && now - link.lastPong > DEAD_MS) {
+        console.warn(`machine ${id}: no answer for ${Math.round((now - link.lastPong) / 1000)} s${link.side && now - link.side.at < 120_000 ? ` (its last side beat ${Math.round((now - link.side.at) / 1000)} s ago said its main loop was held ${Math.round(link.side.mainAgeMs / 1000)} s)` : ''}, dropping the connection`);
         link.ws.terminate();
         this.detach(id);
       } else link.ws.ping();

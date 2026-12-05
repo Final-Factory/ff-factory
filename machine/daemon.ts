@@ -33,6 +33,7 @@ import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts'
 import { StallProfiler } from '../server/stallProfile.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
+import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfReboot, writeAlive, type PortalUnreachable } from './selfReboot.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile } from '../server/safeGit.ts';
@@ -937,6 +938,8 @@ export class Daemon {
   private stallProfiler?: StallProfiler;
   /** w6555: the thread that sees the loop frozen while it is frozen (the loop watch can say so only after). */
   private freezeWatch?: FreezeWatch;
+  /** w8416: the side beat thread (machine/linkBeat.ts): keeps the portal link while one long file call holds the main loop. */
+  private linkBeat?: LinkBeat;
   private stopped = false;
   /** What keeps the machine awake while agents run: caffeinate on a Mac, a PowerShell holding SetThreadExecutionState on Windows. */
   private caffeinate?: ChildProcess;
@@ -3448,6 +3451,14 @@ export class Daemon {
         log(`freeze watch: not started: ${(e as Error).message}`);
       }
     }
+    // w8416: BEAST's main loop sat 45-186 s in one file call under CPU-hog legs; this thread tells the portal it is alive meanwhile.
+    if (process.env.FF_LINK_BEAT !== 'off') {
+      try {
+        this.linkBeat = startLinkBeat({ url: this.cfg.portalUrl, token: this.cfg.token, onError: (e) => log(`link beat: its thread failed: ${e.message}`) });
+      } catch (e) {
+        log(`link beat: not started: ${(e as Error).message}`);
+      }
+    }
     // w6077: a block LoopWatch can name only by "last ran" (code after an await, under no label) gets the functions that held
     // the loop from V8's sampling profiler, as the portal's do (server/stallProfile.ts); profiles in <app>/profiles, the newest few.
     if (this.cfg.root && process.env.FF_STALL_PROFILE !== 'off') {
@@ -3594,6 +3605,7 @@ export class Daemon {
     this.loopWatch?.stop();
     this.stallProfiler?.stop();
     this.freezeWatch?.stop();
+    this.linkBeat?.stop();
     this.slots.close();
     // Not on purpose (a redeploy, a restart, logging off): each agent keeps its restart marks (turnOpenSince), so the
     // portal knows which ones were mid-turn and resumes them when the daemon is back (MachineManager.resumeCutOff).
@@ -3678,6 +3690,7 @@ export class Daemon {
     if (this.stopped) return;
     const base = dialUrl(this.cfg, this.dials++, Date.now(), RELOCATE_FALLBACK_MS.value);
     const url = base.replace(/^http/, 'ws').replace(/\/+$/, '') + '/machine';
+    this.linkBeat?.setUrl(base);
     const ws = new WebSocket(url, { headers: { authorization: `Bearer ${this.cfg.token}` }, handshakeTimeout: 8_000 });
     this.ws = ws;
     // w6792: a try that fails before its link opens, unanswered or with a 502, 503 or 504, says the portal cannot be reached.
