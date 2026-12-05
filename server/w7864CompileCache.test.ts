@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, ciCargoEnv, clippyDriverOnPath, COMPILE_CACHE_CI_CLIPPY_ENV, COMPILE_CACHE_CI_CLIPPY_NAMES, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -30,7 +30,7 @@ import { reservePort } from './testPorts.ts';
  */
 
 /** What a take that sets up no cache says: nothing of an earlier take stays in the shell. */
-const unsetFor = (platform: NodeJS.Platform) => `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES, ...(platform === 'win32' ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`;
+const unsetFor = (platform: NodeJS.Platform) => `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES, ...(platform === 'win32' ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`;
 /** The unset of `lines()`, which takes as Windows; a take of the real platform (process.platform) has `unsetFor` of its own. */
 const UNSET = unsetFor('win32');
 const OK = { ready: () => ({ ok: true, why: 'stamped' }) };
@@ -69,6 +69,7 @@ function lines(o: Partial<CompileCacheLinesInput> = {}) {
     dirOk: () => true,
     dirWritable: () => true,
     sccacheOk: () => true,
+    clippyOk: () => true,
     start: (exe, env) => (started.push({ exe, env }), true),
     say: (s) => void said.push(s),
     ...(tmp ? { tmp } : {}),
@@ -127,6 +128,9 @@ test('take (Windows, a port per slot): the local level alone, READ_WRITE at the 
     'export SCCACHE_ALLOW_INCREMENTAL=1',
     'export SCCACHE_IGNORE_SERVER_IO_ERROR=1',
     'export SCCACHE_DIRECT=false',
+    'export RUSTC=rustc',
+    'export RUSTC_WORKSPACE_WRAPPER=clippy-driver',
+    'export CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__',
     'export CARGO_PROFILE_DEV_DEBUG=line-tables-only',
     "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'",
     "export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='--remap-path-prefix=/w/cache/cargo=/cargo'",
@@ -135,7 +139,7 @@ test('take (Windows, a port per slot): the local level alone, READ_WRITE at the 
   assert.deepEqual(probed, [], 'no url: no probe');
   assert.equal(started.length, 1, 'one start');
   assert.equal(started[0]!.exe, '/w/tools/sccache-0.20.1/sccache');
-  assert.deepEqual(started[0]!.env, Object.fromEntries(out.slice(1).filter((l) => !l.startsWith('export CARGO_')).map((l) => /^export (\w+)=(.*)$/.exec(l)!.slice(1, 3) as [string, string]).map(([k, v]) => [k, v.replace(/^'|'$/g, '')])), 'the server gets the lines\' environment, so it is the one the build will talk to');
+  assert.deepEqual(started[0]!.env, Object.fromEntries(out.slice(1).filter((l) => l.startsWith('export SCCACHE_')).map((l) => /^export (\w+)=(.*)$/.exec(l)!.slice(1, 3) as [string, string]).map(([k, v]) => [k, v.replace(/^'|'$/g, '')])), 'the server gets the lines\' environment, so it is the one the build will talk to (the cargo and clippy names are for the build alone)');
   assert.match(lines({ slot: 'slot12' }).out.join('\n'), /SCCACHE_SERVER_PORT=4712/);
   assert.match(lines({ cargoHome: undefined }).out.join('\n'), /SCCACHE_BASEDIRS='\/w\/ffu-sandboxes\/slot3\/ffu'/);
 });
@@ -230,6 +234,9 @@ test('take: a server that answers puts the WebDAV level in the slot\'s conf file
     CONF_LINE(tmp),
     'export SCCACHE_SKIP_CACHE_CHECK=true',
     'export SCCACHE_CACHE_READ_TIMEOUT_SECS=2',
+    'export RUSTC=rustc',
+    'export RUSTC_WORKSPACE_WRAPPER=clippy-driver',
+    'export CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__',
   ]);
   assert.ok(!out.some((l) => /WEBDAV|MULTILEVEL/.test(l)), 'the remote level is in the file alone: a variable could not be taken back by the breaker');
   const conf = fs.readFileSync(path.join(tmp!, SLOT_CONF_FILE), 'utf8');
@@ -287,7 +294,7 @@ test('take: a server that does not answer leaves the local level alone and says 
   let tries = 0;
   const { out, said, started, tmp } = lines({ env: { ...ENV, url: 'http://10.0.0.9:8791' }, probe: () => (tries++, false) });
   assert.equal(tries, 1);
-  assert.equal(out.length, 14, 'the local level\'s twelve, the cargo home remap (w8324) and SCCACHE_CONF');
+  assert.equal(out.length, 17, 'the local level\'s twelve, the cargo home remap (w8324), SCCACHE_CONF and CI\'s three clippy names (w8431)');
   assert.ok(out.includes(CONF_LINE(tmp)));
   assert.ok(!out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'the file says local only, so a server that a build\'s client starts later has no remote level either');
@@ -312,7 +319,7 @@ test('take: a slot with no port (an agent the daemon did not start) runs without
   assert.deepEqual(a.started, []);
   assert.match(a.said[0]!, /WARNING: slot3 has no compile cache server port/);
   assert.deepEqual(lines({ env: { sccache: ENV.sccache, dir: ENV.dir } }).out, [UNSET], 'no ports at all');
-  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 13, 'slot03 is slot 3');
+  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 16, 'slot03 is slot 3');
 });
 
 test('slotCacheEnv reads FF_SCCACHE_SLOT_PORTS: whole `n:port` pairs, anything else left out', () => {
@@ -340,7 +347,7 @@ test('take: a missing or unreadable cache folder, or a missing program, adds not
   assert.deepEqual(lines({ slot: 'other' }).out, [UNSET]);
   const dir = tmpDir('w7864-');
   assert.deepEqual(lines({ env: { ...ENV, dir: path.join(dir, 'missing') }, dirOk: undefined, sccacheOk: () => true }).out, [UNSET], 'the real folder check');
-  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 13);
+  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 16);
 });
 
 test('take on Windows: the base dirs are joined with ; and every path is written with forward slashes', () => {
@@ -599,7 +606,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   assert.equal(starts.length, 2, 'once with the remote level, once without');
   assert.equal(starts[0]!.SCCACHE_CONF, starts[1]!.SCCACHE_CONF, 'the same file');
   assert.deepEqual(calls, ['stop port 4703', 'stop port 4703'], 'the server on the slot port is stopped before each try');
-  assert.equal(a.out.length, 14, 'the printed lines are the local level\'s, the cargo home remap (w8324) and the conf file\'s');
+  assert.equal(a.out.length, 17, 'the printed lines are the local level\'s, the cargo home remap (w8324), the conf file\'s and CI\'s three clippy names (w8431)');
   assert.ok(!a.out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(a.tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'what stays on disk is what the working server has: no remote level');
   assert.match(a.said.join(''), /compile cache server http:\/\/192\.168\.1\.5:8791 could not be used by this slot's sccache: this build uses the local compile cache only/);
@@ -615,7 +622,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   calls.length = 0;
   const c = lines({ env: web, stop, start: (_e, env) => !confRemote(env) });
   assert.deepEqual(calls, []);
-  assert.equal(c.out.length, 14);
+  assert.equal(c.out.length, 17);
   // no remote level, no second try
   starts.length = 0;
   lines({ stop, start: (_e, env) => (starts.push(env), false) });
@@ -2053,12 +2060,41 @@ test('take: the cargoEnv names are exported after the cache lines, only with the
   for (const o of [lines({ env: custom }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, slot: 'main' }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, sccacheOk: () => false }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, dirOk: () => false }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv, ports: {} } }), lines({ env: { ...ENV, cargoEnv: custom.cargoEnv }, start: () => false })]) {
     assert.equal(o.out.length, 1);
     const names = o.out[0]!.replace(/^unset /, '').split(' ');
-    for (const n of ['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, 'CARGO_PROFILE_DEV_LTO', CARGO_HOME_REMAP_VAR, ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)]) assert.ok(names.includes(n), `${n} in ${o.out[0]}`);
+    for (const n of ['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, 'CARGO_PROFILE_DEV_LTO', CARGO_HOME_REMAP_VAR, ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)]) assert.ok(names.includes(n), `${n} in ${o.out[0]}`);
   }
   // everything a take that sets the cache up exports is in what an unset one clears
   const web = lines({ env: { ...ENV, url: 'http://h:1', cargoEnv: custom.cargoEnv } }).out;
-  const cleared = new Set<string>(['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, 'CARGO_PROFILE_DEV_LTO', CARGO_HOME_REMAP_VAR]);
+  const cleared = new Set<string>(['RUSTC_WRAPPER', ...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, 'CARGO_PROFILE_DEV_LTO', CARGO_HOME_REMAP_VAR]);
   for (const l of web) assert.ok(cleared.has(/^export (\w+)=/.exec(l)![1]!), l);
+});
+
+test('w8431: a slot builds the ffu_* crates through clippy-driver with exactly CI\'s CLIPPY_ARGS (sccache 0.20.1 hashes the driver, not CLIPPY_ARGS), only with the cache on and clippy-driver on PATH', () => {
+  // the values ffu's ci.yml has in the gate, check, check-oracle and test jobs (and postmerge_check.sh)
+  assert.deepEqual(COMPILE_CACHE_CI_CLIPPY_ENV, { RUSTC: 'rustc', RUSTC_WORKSPACE_WRAPPER: 'clippy-driver', CLIPPY_ARGS: '-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__' });
+  for (const platform of ['linux', 'darwin', 'win32'] as const) {
+    const o = lines({ platform, holder: HOLDER, tmp: tmpDir('w8431-'), sock: SOCK }).out;
+    for (const l of ['export RUSTC=rustc', 'export RUSTC_WORKSPACE_WRAPPER=clippy-driver', 'export CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__']) assert.ok(o.includes(l), `${platform}: ${l}\n${o.join('\n')}`);
+    assert.ok(o.indexOf('export RUSTC=rustc') > o.findIndex((l) => l.startsWith('export RUSTC_WRAPPER=')), 'after the wrapper');
+  }
+  // no clippy-driver: none exported, an earlier take's cleared, and the worker is told why the workspace misses
+  const no = lines({ clippyOk: () => false });
+  assert.ok(no.out.length > 1, 'the cache is still set up');
+  assert.ok(!no.out.some((l) => /^export (RUSTC|RUSTC_WORKSPACE_WRAPPER|CLIPPY_ARGS)=/.test(l)), no.out.join('\n'));
+  assert.equal(no.out.at(-1), `unset ${COMPILE_CACHE_CI_CLIPPY_NAMES.join(' ')}`);
+  assert.ok(no.said.some((s) => s.includes('no clippy-driver on PATH')), no.said.join(''));
+  // the cache off: the names are in the unset, nothing exported
+  const off = lines({ env: { ...ENV, dir: '' } }).out;
+  assert.equal(off.length, 1);
+  for (const n of COMPILE_CACHE_CI_CLIPPY_NAMES) assert.ok(off[0]!.split(' ').includes(n), off[0]);
+  // the PATH check
+  const bin = tmpDir('w8431-bin-');
+  const other = tmpDir('w8431-none-');
+  fs.writeFileSync(path.join(bin, 'clippy-driver.exe'), '');
+  fs.writeFileSync(path.join(bin, 'clippy-driver'), '');
+  assert.equal(clippyDriverOnPath('win32', `${other};${bin}`), true);
+  assert.equal(clippyDriverOnPath('linux', `${other}:${bin}`), true);
+  assert.equal(clippyDriverOnPath('win32', other), false);
+  assert.equal(clippyDriverOnPath('linux', ''), false);
 });
 
 test('the cargo home remap (w8324): Windows alone exports --remap-path-prefix for the slot\'s cargo home as /cargo, the other OSes none; with no cache it is unset on Windows; the name is not a cargoEnv one', () => {

@@ -977,6 +977,20 @@ reachable. Workers off that LAN build as they did before.
   set it yet: CI there would change FFBox's warm workspaces' fingerprints. A test fills with
   CI's environment from one folder and hits from a slot's in another (real sccache, `FF_TEST_SCCACHE`), and misses when
   `CARGO_PROFILE_DEV_DEBUG` is left out.
+- **The ffu_\* crates go through clippy-driver, as in CI (w8431).** ffu's `ci.yml` builds and tests with
+  `RUSTC=rustc RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__` on the gate,
+  `check`, `check-oracle` and `test` (w7943: the test build is the clippy run), so cargo compiles the workspace's own crates with
+  clippy-driver there. sccache 0.20.1 puts the compiler's own digest in the key, so plain rustc's key for an ffu_\* crate never
+  equals CI's: a slot that built with rustc missed every workspace crate however warm the cache. `take` therefore exports the
+  same three names, with the cache on and `clippy-driver` on PATH (`COMPILE_CACHE_CI_CLIPPY_ENV`; without it the slot says so
+  and unsets them). `RUSTC=rustc` is not cosmetic: sccache drops the wrapper's first argument only when it is exactly `rustc`.
+  `CLIPPY_ARGS` must be CI's exact value: sccache does **not** hash it, so a slot with a laxer value would write entries under
+  CI's keys that skip the lint, and CI's `-D warnings` would pass on them. The other way round, CI writing a second set of plain
+  rustc entries, was weighed and left: it is a second build of the whole workspace per job, on machines that are short of CPU,
+  for about 23 rlibs (binaries, proc-macros and `--test` builds are never cached), and the workers' own route
+  (ffu's `docs/testing.md`) already builds this way. What it costs a worker: a build with a clippy warning fails, as CI would;
+  `RUSTC_WORKSPACE_WRAPPER= cargo ...` builds one without it (and misses the cache for the workspace). Release builds go through
+  clippy-driver too; CI's Linux `check-release` builds without it, so a Linux slot's release build misses those entries.
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
   started the server. So every 5 s, while any slot's server has the remote level (read from the server's own

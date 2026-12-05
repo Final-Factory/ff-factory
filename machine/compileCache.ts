@@ -102,6 +102,33 @@ export const cargoVarUnhashed = (name: string): boolean =>
 export const CARGO_HOME_REMAP_VAR = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS';
 export const cargoHomeRemap = (cargoHome: string): string => `--remap-path-prefix=${fwd(cargoHome)}=/cargo`;
 
+/**
+ * w8431: ffu's CI builds every debug test build with clippy inside (ci.yml gate, check, check-oracle and test, repeat.yml,
+ * postmerge_check.sh; ffu w7943): clippy-driver is cargo's workspace wrapper, so sccache's compiler for the 23 ffu_* workspace
+ * crates is clippy-driver, whose binary's digest is in the key, not rustc. A slot that built them with plain rustc missed CI's
+ * entries for every one of them (BEAST, ffu c57bc215b: 400 Rust hits and 29 misses, 23 of them the workspace crates; measured
+ * by w8324). So a slot builds them as CI does, and a slot's `cargo test` is also CI's clippy, failing on a warning as the gate
+ * does (ffu docs/testing.md tells a worker to build so locally). `RUSTC_WORKSPACE_WRAPPER= cargo ...` builds without it.
+ * RUSTC=rustc as in ci.yml (w8290): sccache 0.20.1 drops clippy-driver's first argument only when it is exactly "rustc", and
+ * under rustup cargo hands the wrapper the toolchain's full path. sccache 0.20.1 does not hash CLIPPY_ARGS (only the CARGO_*
+ * variables), so the value must be exactly CI's: entries a slot writes with laxer lints would pass CI's gate unlinted.
+ * The other way is CI writing plain rustc entries too: a second whole workspace build in every job, for the 23 rlibs alone
+ * (sccache caches no test harness or binary), and nothing a slot writes would then help CI. Exported only with the cache on,
+ * as the cargoEnv names are, and only where clippy-driver is on PATH: without it every workspace compile would fail.
+ */
+export const COMPILE_CACHE_CI_CLIPPY_ENV: Readonly<Record<string, string>> = {
+  RUSTC: 'rustc',
+  RUSTC_WORKSPACE_WRAPPER: 'clippy-driver',
+  CLIPPY_ARGS: '-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__',
+};
+export const COMPILE_CACHE_CI_CLIPPY_NAMES: readonly string[] = Object.keys(COMPILE_CACHE_CI_CLIPPY_ENV);
+
+/** Whether clippy-driver is on PATH (`take` runs in the worker's own shell, so its PATH is the build's). */
+export function clippyDriverOnPath(platform: NodeJS.Platform = process.platform, envPath: string = process.env.PATH ?? ''): boolean {
+  const exe = platform === 'win32' ? 'clippy-driver.exe' : 'clippy-driver';
+  return envPath.split(platform === 'win32' ? ';' : ':').some((d) => d !== '' && fs.existsSync(path.join(d, exe)));
+}
+
 /** The CARGO_* names `take` sets itself (the slot's own checkout, target and home), which cargoEnv may not name. */
 const CARGO_TAKEN = new Set(['CARGO_HOME', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DIR', CARGO_HOME_REMAP_VAR]);
 
@@ -339,6 +366,8 @@ export interface CompileCacheLinesInput {
   dirOk?: (dir: string) => boolean;
   dirWritable?: (dir: string) => boolean;
   sccacheOk?: (exe: string) => boolean;
+  /** Tests: another check that clippy-driver is on the build's PATH (default clippyDriverOnPath). */
+  clippyOk?: () => boolean;
   start?: (exe: string, env: Record<string, string>) => boolean;
   stop?: (exe: string, at: SlotServerAddr) => void;
   mkdir?: (dir: string) => void;
@@ -621,7 +650,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   // A machine with no compile cache set (no program, folder or server in the environment: nothing was ever configured here) gets no
   // line at all, as before w7864; one that has it set and could not use it clears what an earlier take left in the shell.
   const configured = Boolean(sccache || dir || url);
-  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo)), ...(i.platform === 'win32' && !(CARGO_HOME_REMAP_VAR in cargo) ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`];
+  const none = (): string[] => !configured ? [] : [`unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CLIPPY_NAMES, ...Object.keys(cargo), ...COMPILE_CACHE_CI_CARGO_NAMES.filter((k) => !(k in cargo)), ...(i.platform === 'win32' && !(CARGO_HOME_REMAP_VAR in cargo) ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`];
   if (!sccache || !dir) return none();
   const n = /^slot(\d+)$/.exec(i.slot)?.[1];
   if (n === undefined) return none();
@@ -740,7 +769,15 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     i.say(`ffu-slot: WARNING: no sccache server could be had on ${addrText(at)} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);
     return none();
   }
-  return [`export RUSTC_WRAPPER=${shq(fwd(sccache))}`, ...[...pairs, ...Object.entries(cargo)].map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`)];
+  // w8431: the workspace crates through clippy-driver, as CI builds them (COMPILE_CACHE_CI_CLIPPY_ENV)
+  const clippy = (i.clippyOk ?? (() => clippyDriverOnPath(i.platform)))();
+  if (!clippy) i.say(`ffu-slot: no clippy-driver on PATH: this slot builds the ffu_* crates with plain rustc, which misses CI's compile cache entries for them\n`);
+  const clippyPairs: [string, string][] = clippy ? Object.entries(COMPILE_CACHE_CI_CLIPPY_ENV) : [];
+  return [
+    `export RUSTC_WRAPPER=${shq(fwd(sccache))}`,
+    ...[...pairs, ...clippyPairs, ...Object.entries(cargo)].map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`),
+    ...(clippy ? [] : [`unset ${COMPILE_CACHE_CI_CLIPPY_NAMES.join(' ')}`]),
+  ];
 }
 
 function readText(file: string): string | undefined {
