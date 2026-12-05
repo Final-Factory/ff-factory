@@ -1626,6 +1626,9 @@ test('w8459: crlfCopies picks the LF files written CRLF, not an eol=crlf file, a
     '',
   ].join('\n');
   assert.deepEqual(crlfCopies(out), ['Cargo.toml', 'dir with space/a.json']);
+  // -z: NUL-separated entries, paths unquoted (as lfCheckout reads them)
+  const z = ['i/lf    w/crlf  attr/                 \tünï cödé.rs', 'i/lf    w/crlf  attr/text eol=crlf    \trun.cmd', 'i/lf    w/lf    attr/                 \ta.rs', ''].join('\0');
+  assert.deepEqual(crlfCopies(z), ['ünï cödé.rs']);
 });
 
 test("w8459: slots check out LF as committed: the shared clone sets core.autocrlf=input, and a take rewrites an older checkout's CRLF copies once, keeping *.cmd eol=crlf", (t) => {

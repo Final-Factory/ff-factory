@@ -1011,7 +1011,7 @@ reachable. Workers off that LAN build as they did before.
     work) deletes each file `git ls-files --eol` shows `i/lf w/crlf` without an `eol=crlf` rule and checks it out again,
     once; the first take of an old slot says how many it rewrote, and cargo rebuilds those crates once. A CRLF file whose
     index stat is stale shows as modified under `input` with an empty diff; the four LothDesktop slots showed the same
-    changes under `true` and `input` (0, 0, 138 and 50 files), so this is a racy-stat case only. Registry dependencies are the same bytes on both sides, so they are expected to
+    changes under `true` and `input` (0, 0, 138 and 50 files), so `input` is no worse here than `true` (measured). Registry dependencies are the same bytes on both sides, so they are expected to
     hit (not measured against CI here).
   - **clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps**, and sccache hashes every env-dep's
     value.

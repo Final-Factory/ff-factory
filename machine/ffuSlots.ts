@@ -1142,11 +1142,12 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
 
 /**
  * w8459: the tracked files `git ls-files --eol` shows committed LF but written CRLF in the work tree, which an eol rule of
- * .gitattributes does not ask for (`*.cmd text eol=crlf` keeps CRLF). Lines: `i/lf    w/crlf  attr/text eol=crlf  \t<path>`.
+ * .gitattributes does not ask for (`*.cmd text eol=crlf` keeps CRLF). Entries (NUL-separated from -z, which
+ * leaves paths unquoted; else lines): `i/lf    w/crlf  attr/text eol=crlf  \t<path>`.
  */
 export function crlfCopies(eolOut: string): string[] {
   const out: string[] = [];
-  for (const line of eolOut.split('\n')) {
+  for (const line of eolOut.split(eolOut.includes('\0') ? '\0' : '\n')) {
     const tab = line.indexOf('\t');
     if (tab < 0) continue;
     const [index, work, ...attr] = line.slice(0, tab).trim().split(/\s+/);
@@ -1163,7 +1164,7 @@ export function crlfCopies(eolOut: string): string[] {
 function lfCheckout(d: FfuSlotDeps, id: string): number {
   const wt = slotCheckout(d.root, id);
   const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) });
-  const ls = d.git(['-c', 'core.quotepath=off', 'ls-files', '--eol'], wt, pin);
+  const ls = d.git(['ls-files', '--eol', '-z'], wt, pin);
   if (ls.code !== 0) return 0;
   const files = crlfCopies(ls.out);
   if (!files.length) return 0;
