@@ -70,6 +70,7 @@ import { isLightId, LightFolders } from './lightFolders.ts';
 import { SandboxPool, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
+import { longRunHolds, type LongRunHold } from './longRunHold.ts';
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
@@ -4279,7 +4280,8 @@ export class Daemon {
       // Its ffu build slots (w5912): the machine view and list_sandboxes show who holds each, and which holds are stale.
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
-      this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census() });
+      // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
+      this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds() });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -7040,6 +7042,11 @@ export class Daemon {
       // w6287: an adopted host's agent keeps the sharedLock environment it started on; restaged between turns when on.
       lockEnv: () => this.lockEnvFor(holder.e?.spec?.sandbox),
       restageMode: () => restageModeOf(this.cfg.hostRestage),
+      // w8417: a night running in its checkout keeps its agent from a restage, which would end the night with it.
+      longRun: () => {
+        const cwd = holder.e?.spec?.cwd;
+        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c))[0]?.what : undefined;
+      },
       editorUp: () => {
         const sb = holder.e?.spec?.sandbox;
         return sb ? this.pool.editorUp(sb) : undefined;
@@ -7164,6 +7171,29 @@ export class Daemon {
    * w6378: the runs still living in a sandbox's tree, in words (the holders switch_branch refuses for: a night, a unity-slot
    * run, a batchmode Unity), for the pool's warn-only look before a trim, release or delete. Empty with liveRunGuard off.
    */
+  /** w8417: the nights running in a checkout, from this machine's nightly roots (any OS). */
+  private nightsUnder(checkout: string) {
+    const platform = machinePlatformOf(process.platform);
+    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
+    return nightsIn({ roots, checkout, platform, alive: isAlive, now: Date.now() });
+  }
+
+  /**
+   * w8417: its live agents whose checkout a night runs in, with each stats report: the portal skips the between-turns moves
+   * (w1166 new code, w1076 another account, w1745 token retries) that would stop their process and the night with it.
+   */
+  private longRunHolds(): LongRunHold[] {
+    try {
+      return longRunHolds(
+        [...this.entries].map(([session, e]) => ({ session, cwd: e.spec?.cwd, live: e.s.live })),
+        (cwd) => this.nightsUnder(cwd),
+      );
+    } catch (e) {
+      log(`long-run holds (w8417): ${(e as Error).message}`);
+      return [];
+    }
+  }
+
   private async liveRunIn(id: string, sandboxPath: string): Promise<string[]> {
     if (liveRunGuardModeOf(this.cfg.liveRunGuard) === 'off') return [];
     const platform = machinePlatformOf(process.platform);

@@ -4106,6 +4106,29 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** The request a worker was started for (startWorker's workId), for its first process, which starts before the link. */
   private readonly startingFor = new Map<string, string>();
 
+  /** w8417: the night each worker's move last waited for, by session (its log line is said once per night). */
+  private readonly nightSaid = new Map<string, string>();
+
+  /**
+   * w8417: whether a night runs under this worker (its daemon's stats say so, machine/longRunHold.ts), so its process is not
+   * stopped for a move to `onto`: the night lives in that process's tree (on Windows its job, which lets nothing break
+   * away), and stopping it ended the nights of w6962, w7915, w7932 and w8414. Its message goes to the process it has, on the
+   * code and account it started on; the move comes with its first message after the night ends. Logged once per night.
+   */
+  private nightHolds(i: SessionInfo, onto: string): boolean {
+    const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
+    if (!night) {
+      this.nightSaid.delete(i.id);
+      return false;
+    }
+    const name = night.split(',')[0];
+    if (this.nightSaid.get(i.id) !== name) {
+      this.nightSaid.set(i.id, name);
+      console.log(`sessions: worker ${i.id} on ${i.machineId} is not moved onto ${onto} while ${night} runs under its process: its message goes to the process it has (w8417)`);
+    }
+    return true;
+  }
+
   /**
    * Why a message to a worker must wait for its process to restart on the FF Factory code its machine runs now (w1166,
    * sessions.codeMove). An agent host keeps the code it started with (machine/agentHost.ts: the guard hooks, the system
@@ -4120,6 +4143,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
     const now = this.machines.daemonCommit(i.machineId);
     if (!now || (i.ranOn && sameCommit(i.ranOn, now))) return undefined;
+    if (this.nightHolds(i, 'new code (w1166)')) return undefined;
     return `its process started on FF Factory ${i.ranOn ? i.ranOn.slice(0, 7) : 'from before w1166'} and ${i.machineId} runs ${now.slice(0, 7)} now, so it restarts on the new code (its guard and system prompt) before this turn (w1166)`;
   }
 
@@ -4140,6 +4164,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const i = s.info;
     if (i.kind === 'orchestrator') return this.orchestratorPoolMove(s);
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks) return undefined;
+    if (this.nightHolds(i, 'another Claude account (w1076)')) return undefined;
     // Its process runs on the dispatcher's token, now at its stop line (w1109): between turns it restarts on a token with
     // room (pickPool no longer hands that one to a worker), so a resume never runs another turn there. Never mid-turn:
     // the stop message itself, and anything else sent during that turn, must reach the running process.

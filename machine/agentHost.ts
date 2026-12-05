@@ -446,6 +446,8 @@ export interface HostDeps {
   lockEnv?: () => Record<string, string>;
   /** w6287: daemon.json `hostRestage`; unset: warn (lothsahn's lockout rule: only a log line until a reviewed switch). */
   restageMode?: () => RestageMode;
+  /** w8417: the night running in its checkout, in words, or undefined: a restage would end it with the agent, so none comes. */
+  longRun?: () => string | undefined;
   /** How long a stale host may stay silent before it is stopped (HOST_WATCH.HUNG_MS); tests shorten it. */
   hungMs?: number;
   /** The worker caps' mode for a host about to start (daemon.json `workerCaps`, w5554); unset: warn. */
@@ -565,6 +567,8 @@ export class HostedSession implements SessionHandle {
   private waiting: Omit<Extract<HostCommand, { op: 'send' }>, 'n'>[] = [];
   /** w6287: a restage was sent or logged for its host's environment; cleared when a turn starts or a new host does. */
   private restaged?: string;
+  /** w8417: the night its restage last waited for (said once in the log). */
+  private longRunSaid?: string;
   /** The credentials its running host started with (credsOf), so a message for other ones starts a new host (w1745). */
   private creds?: string;
   /** When its agent last did something (PROGRESS_OPS) or was given a turn: the hang watch's clock (w3673). */
@@ -1307,6 +1311,14 @@ export class HostedSession implements SessionHandle {
       return;
     }
     if (had === now) return;
+    // w8417: a night it started runs in its checkout, inside its process tree (on Windows its job): a restage would end it.
+    // Asked again at each idle state, so the restage comes once the night is over.
+    const night = this.deps.longRun?.();
+    if (night) {
+      if (this.longRunSaid !== night) this.deps.log(`agent host ${this.info.id}: its restage waits while ${night} runs in its checkout (w8417)`);
+      this.longRunSaid = night;
+      return;
+    }
     const mode = this.deps.restageMode?.() ?? 'warn';
     const why = "its agent host started on another shared-lock environment (a sharedLock switch, or a slot cache clone made since) than this daemon's (w6287)";
     this.restaged = mode === 'on' ? now : 'warned';

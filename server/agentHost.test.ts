@@ -247,6 +247,71 @@ test("w2625: a host started before a daemon update that added a worker tool: the
   assert.notEqual(hostPid(id), pid, `in a new host, on the code the machine runs now: ${saw()}`);
 });
 
+test('w8417: a night running in a worker\'s checkout: its daemon reports it, the update\'s restart onto new code waits, the host and the night live on, and the move comes once the night is over', { timeout: 240_000 }, async (t) => {
+  // 2026-12-05 09:33:25Z on LothDesktop: the portal restarted nightly worker 1dd88208's idle process onto c4214e6 (w1166)
+  // during w8398's night, and Windows ended the night with it (w8414). The same on 11-28 (w6962) and twice on 12-03.
+  let tools: { name: CatalogTool; description: string }[] = [{ name: 'wake_me', description: 'Come back later.' }];
+  const { tmp, sessions, mm, daemon, kill, hostPid, cleanup, logs } = await setup({ mcp: () => ({ server: 'machine', tools }) });
+  t.after(cleanup);
+  const nightly = path.join(tmp, 'nightly');
+  fs.mkdirSync(path.join(nightly, 'state'), { recursive: true });
+  const env = { FF_NIGHTLY_ROOT: nightly };
+  const turnEnds: string[] = [];
+  sessions.events.on('turnEnd', (_s: SessionHandle, text: string) => turnEnds.push(text));
+  const d1 = daemon({ ...env, FF_AGENT_HOST_CODE: 'aaaaaaa' });
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 60_000, logs);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  sessions.send(id, '#tools');
+  await until('its first turn', () => turnEnds.includes('Tools: wake_me'), 60_000, logs);
+  await until('idle', () => s.info.status === 'idle');
+  const pid = hostPid(id);
+  assert.equal(mm.longRunOf('mx', id), undefined, 'no night yet');
+
+  // The night: a live process, and its state file (scripts/nightly/watchdog.py cmd_state) naming the worker's checkout.
+  const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
+  t.after(() => void night.kill('SIGKILL'));
+  const stateFile = path.join(nightly, 'state', '2026-12-05.json');
+  const state = (status: string) =>
+    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Math.floor(Date.now() / 1000), pid: night.pid, checkout: path.join(tmp, 'sb', 'repo') }));
+  state('running');
+  const reported = () => /^night 2026-12-05 \(w8398\), attempt 1, step BAL-early-economy-gatling, pid \d+$/.test(mm.longRunOf('mx', id) ?? '');
+  await until('its daemon reports the night under it', reported, 40_000, logs);
+
+  // The update: a new daemon (a tool more) adopts the host, and reports the night again.
+  await kill(d1);
+  tools = [...tools, { name: 'list_ffbox_files', description: 'Bug threads.' }];
+  daemon({ ...env, FF_AGENT_HOST_CODE: 'bbbbbbb' });
+  await until('back online', () => mm.isOnline('mx'), 60_000, logs);
+  await until('reported live again', () => s.live, 20_000, logs);
+  await until('idle again', () => s.info.status === 'idle', 20_000, logs);
+  await until('the new daemon reports the night', reported, 40_000, logs);
+
+  // The portal's w1166 move, held by the night as server/agents.ts codeMove is (nightHolds; tested in orchestratorsWaits).
+  let moves = 0;
+  sessions.codeMove = (h) => {
+    if (h.info.id !== id || !h.live || isMidTurn(h.info) || mm.longRunOf('mx', id)) return undefined;
+    moves++;
+    return 'its process started on FF Factory aaaaaaa and mx runs bbbbbbb now';
+  };
+  sessions.send(id, '#tools');
+  await until('its check-in during the night', () => turnEnds.length === 2, 60_000, logs);
+  assert.equal(moves, 0, 'no move while the night runs');
+  assert.equal(turnEnds[1], 'Tools: wake_me', 'answered by the host it had, on the code it started on');
+  assert.equal(hostPid(id), pid, 'the same host');
+  assert.ok(pidAlive(pid), 'its host lives');
+  assert.ok(night.exitCode === null && night.signalCode === null && pidAlive(night.pid!), 'the night lives');
+
+  // The night is over: its daemon's next report names none, and the next message moves it onto the new code.
+  state('done');
+  await until('its daemon reports no night', () => mm.longRunOf('mx', id) === undefined, 40_000, logs);
+  sessions.send(id, '#tools');
+  await until('its next turn', () => turnEnds.length === 3, 60_000, logs);
+  assert.ok(moves >= 1, 'moved once the night was over');
+  assert.equal(turnEnds[2], 'Tools: list_ffbox_files, wake_me', 'the next turn runs on the new code');
+  assert.notEqual(hostPid(id), pid, 'in a new host');
+});
+
 test("w6548: a daemon killed before its offset save landed: the next daemon reads the host's lines again from that offset, and its turn end reaches the portal once", { timeout: 180_000 }, async (t) => {
   const { sessions, mm, daemon, kill, hostDir, hostPid, cleanup, logs } = await setup();
   t.after(cleanup);

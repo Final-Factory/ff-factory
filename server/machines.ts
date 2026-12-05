@@ -1,3 +1,4 @@
+import type { LongRunHold } from '../machine/longRunHold.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
@@ -85,6 +86,11 @@ export const VOICE_PING_MS = { value: 2000 };
  * tries it again (w615, lothsahn: later clips must not wait on it every time). Tests shorten it.
  */
 export const VOICE_RETRY_MS = { value: 2 * 60_000 };
+/**
+ * w8417: how long a daemon's report of a night running under a worker holds its moves. Its stats come every 15 s; a guess
+ * that rides out a few missed reports, while a link down longer than this moves it as before.
+ */
+export const LONG_RUN_FRESH_MS = 5 * 60_000;
 /** Statuses of an agent in the middle of a turn. */
 const MID_TURN = new Set(['running', 'starting', 'waiting_permission']);
 /** Run-state fields the daemon clears (absent from its JSON report once cleared). */
@@ -696,6 +702,28 @@ export class MachineManager {
 
   /** Each online machine's load, as its daemon last reported it (protocol 4); kept in memory only. */
   private readonly stats = new Map<string, MachineStats>();
+
+  /** w8417: each machine's last report of its live agents a night runs under (machine/longRunHold.ts), and when it came. */
+  private readonly longRuns = new Map<string, { holds: LongRunHold[]; at: number }>();
+
+  /**
+   * w8417: what machine `id`'s daemon said with its stats, every report (absent from an older daemon: none). Only its own
+   * sessions are ever looked up under its id (longRunOf), so a machine can hold no other machine's moves.
+   */
+  noteLongRuns(id: string, holds: unknown, now = Date.now()) {
+    const ok = (h: unknown): h is LongRunHold => !!h && typeof (h as LongRunHold).session === 'string' && typeof (h as LongRunHold).what === 'string';
+    this.longRuns.set(id, { holds: Array.isArray(holds) ? holds.filter(ok).map((h) => ({ session: h.session, what: h.what.slice(0, 300) })) : [], at: now });
+  }
+
+  /**
+   * w8417: the night that runs under worker `session` on machine `id`, in words, or undefined: its daemon's last stats
+   * (every 15 s) named it, within LONG_RUN_FRESH_MS. A report older than that (the link down) holds nothing: as before.
+   */
+  longRunOf(id: string, session: string, now = Date.now()): string | undefined {
+    const r = this.longRuns.get(id);
+    if (!r || now - r.at > LONG_RUN_FRESH_MS) return undefined;
+    return r.holds.find((h) => h.session === session)?.what;
+  }
 
   statsOf(id: string): MachineStats | undefined {
     return this.stats.get(id);
@@ -3603,6 +3631,8 @@ export class MachineManager {
         emit({ type: 'machine_stats', id, stats: pageStats(stats) });
         if (Array.isArray(msg.benchWarnings) && msg.benchWarnings.length) this.onBenchWarnings?.(id, msg.benchWarnings);
         this.noteCensus(id, msg.agents);
+        // w8417: its live agents a night runs under; a daemon that predates it sends none (nothing held, as before).
+        this.noteLongRuns(id, msg.longRuns);
         return;
       }
       case 'usage':
