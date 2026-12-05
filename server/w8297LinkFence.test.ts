@@ -10,8 +10,10 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { LINK_RULES, SANDBOX_EXEC, fencedArgv, seatbeltProfile, type WorkerFence } from './workerFence.ts';
 import { FF_LANDLOCK, writeLockArgs } from '../machine/writeLock.ts';
+import { lowRunner } from './lowRunTest.ts';
 
 const F: WorkerFence = { kind: 'seatbelt', root: '/Users/p/ffw', home: '/Users/p', darwinTemp: '/private/var/folders/xx/T', darwinCache: '/private/var/folders/xx/C' };
 
@@ -108,5 +110,64 @@ test('live Linux: the worker lock refuses a hard link to a file outside, or in a
     assert.equal(fs.statSync(l.victim).nlink, 1, 'no second name for the file outside');
   } finally {
     l.done();
+  }
+});
+
+// Windows: no fence on the runner, because a Low worker cannot plant the link. Measured before on LothDesktop; live here
+// with a worker's token (lowRunTest.ts LOWRUN: the Low label, SeChangeNotify the only privilege). In a Low folder like the
+// machine's compile cache, each link to a Medium file or folder is refused (a file symlink at CACHEDIR.TAG, a folder
+// symlink and a junction at entry folders, a hard link at an entry); the same process still writes there and hard-links
+// within it, and this Medium test process makes the same junction, so a refusal is the label's, not a broken run.
+test('live Windows: a Low worker cannot plant a symlink, junction or hard link to a Medium file or folder in a Low folder it writes', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w8297-'));
+  try {
+    const medium = path.join(root, 'medium');
+    const cache = path.join(root, 'cache');
+    fs.mkdirSync(path.join(medium, 'dir'), { recursive: true });
+    fs.mkdirSync(cache);
+    const icacls = (dir: string, level: string) => spawnSync('icacls', [dir, '/setintegritylevel', `(OI)(CI)${level}`], { encoding: 'utf8', windowsHide: true });
+    const m = icacls(medium, 'medium');
+    if (m.status !== 0) {
+      t.skip(`this process cannot set a Medium label: ${(m.stderr || m.stdout).trim().slice(-120)}`);
+      return;
+    }
+    assert.equal(icacls(cache, 'low').status, 0, 'the cache folder labelled Low');
+    const victim = path.join(medium, 'victim.txt');
+    fs.writeFileSync(victim, 'before');
+    fs.writeFileSync(path.join(cache, 'in.txt'), 'in');
+    const low = lowRunner(path.join(root, 'bin'));
+    const at = (n: string) => path.join(cache, n);
+    const gone = (p: string) => { try { fs.lstatSync(p); return false; } catch { return true; } };
+    const tryLow = (what: string, line: string, made: string) => {
+      const r = low(line);
+      assert.equal(r.launch, undefined, `the launcher ran (${what}): ${r.launch}`);
+      return { status: r.status, made: !gone(made), out: r.out.trim().slice(-200) };
+    };
+
+    const w = tryLow('a write', `echo x> "${at('w.txt')}"`, at('w.txt'));
+    assert.deepEqual([w.status, w.made], [0, true], `the Low process writes the cache folder: ${w.out}`);
+    const hin = tryLow('a hard link inside', `mklink /H "${at('k1')}" "${at('in.txt')}"`, at('k1'));
+    assert.deepEqual([hin.status, hin.made], [0, true], `a hard link inside the folder is made: ${hin.out}`);
+
+    const plants: [string, string, string][] = [
+      ['a file symlink at CACHEDIR.TAG', `mklink "${at('CACHEDIR.TAG')}" "${victim}"`, at('CACHEDIR.TAG')],
+      ['a folder symlink at an entry folder', `mklink /D "${at('0')}" "${path.join(medium, 'dir')}"`, at('0')],
+      ['a junction at an entry folder', `mklink /J "${at('1')}" "${path.join(medium, 'dir')}"`, at('1')],
+      ['a hard link at an entry', `mklink /H "${at('k0')}" "${victim}"`, at('k0')],
+    ];
+    for (const [what, line, made] of plants) {
+      const r = tryLow(what, line, made);
+      assert.equal(r.made, false, `${what} was refused (exit ${r.status}): ${r.out}`);
+      assert.notEqual(r.status, 0, `${what}: mklink failed`);
+    }
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'before');
+    assert.equal(fs.statSync(victim).nlink, 1, 'no second name for the Medium file');
+
+    // Control: the same junction from this Medium process is made, so the test can fail.
+    const c = spawnSync('cmd.exe', ['/d', '/c', 'mklink', '/J', at('2'), path.join(medium, 'dir')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(c.status, 0, `a Medium process makes the junction: ${c.stdout}${c.stderr}`);
+    assert.equal(fs.lstatSync(at('2')).isSymbolicLink(), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
