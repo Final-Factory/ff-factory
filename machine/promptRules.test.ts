@@ -23,6 +23,9 @@ const BEAST = [
 
 const rule = (o: Partial<PromptRule>): PromptRule => ({ there: 'there', profile: 'Private', remote: ['LocalSubnet'], enabled: true, program: 'C:\\x\\finalfactory.exe', id: 'x', name: 'x', ...o });
 
+/** The registry stores refused too: the read stays unread. */
+const NO_REGISTRY = "function Get-Item { param($LiteralPath, $ErrorAction) throw 'Access is denied.' }";
+
 test('w8275: the prompt lines parse with their profile, addresses, state and a rule name holding "|"', () => {
   const rules = parsePromptRules(['sshd none', ...BEAST, 'stale=0'].join('\r\n'));
   assert.equal(rules.length, 68);
@@ -172,7 +175,7 @@ function Get-NetFirewallRule { param($Direction, $Name) ${rules.map((r) => `[psc
   ]);
   // A read that returns nothing (refused, the runner going on) is unread.
   const empty = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'w8275-')), 'empty.ps1');
-  fs.writeFileSync(empty, 'function Get-NetConnectionProfile { param($ErrorAction) }\nfunction Get-NetFirewallApplicationFilter { }\nfunction Get-NetFirewallAddressFilter { }\nfunction Get-NetFirewallRule { param($Direction, $Name) }\n' + firewallCheckScript([], 'F:\\ffw\\tmp', [], [], [], true));
+  fs.writeFileSync(empty, `function Get-NetConnectionProfile { param($ErrorAction) }\nfunction Get-NetFirewallApplicationFilter { }\nfunction Get-NetFirewallAddressFilter { }\nfunction Get-NetFirewallRule { param($Direction, $Name) }\n${NO_REGISTRY}\n` + firewallCheckScript([], 'F:\\ffw\\tmp', [], [], [], true));
   const e = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', empty], { encoding: 'utf8' });
   fs.rmSync(path.dirname(empty), { recursive: true, force: true });
   assert.equal(e.status, 0, e.stderr);
@@ -187,4 +190,48 @@ function Get-NetFirewallRule { param($Direction, $Name) ${rules.map((r) => `[psc
   assert.equal(got.length, 4);
   assert.ok(got.every((x) => x.remote.join() === 'unread'), JSON.stringify(got.map((x) => x.remote)));
   assert.equal(got.filter(promptRuleOpen).map((x) => x.id).join(), 'ed1', 'open only by its Public profile (s0 is disabled)');
+});
+
+
+/**
+ * w8462: the cmdlets refused ("Access is denied" on LothDesktop and LothLaptop), the same rules are read from the
+ * firewall's registry store: each value's fields become the cmdlets' (profiles joined, no profile Any, no address Any).
+ */
+test('w8462: a refused cmdlet read falls back to the registry store', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {
+  const values: [string, string][] = [
+    ['{ed1}', `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Public|App=${RELEASE}|Name=Unity 6000.3.19f1 Editor|`],
+    ['TCP Query User{s0}', `v2.30|Action=Allow|Active=FALSE|Dir=In|Protocol=6|Profile=Public|App=${SLOT0}|Name=finalfactory|`],
+    ['{own}', 'v2.33|Action=Allow|Active=TRUE|Dir=In|RA4=100.64.0.0/255.192.0.0|RA6=fd7a:115c:a1e0::/48|App=F:\\ffw\\players\\slot1-0\\player\\finalfactory.exe|Name=Final Factory player slot1-0|EmbedCtxt=Final Factory player slots|'],
+    ['{home}', 'v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Domain|Profile=Private|RA4=LocalSubnet|RA6=LocalSubnet|App=C:\\Games\\FinalFactory.exe|Name=Final Factory|'],
+    ['{out}', `v2.33|Action=Allow|Active=TRUE|Dir=Out|App=C:\\Games\\FinalFactory.exe|Name=Out rule|`],
+    ['{blk}', 'v2.33|Action=Block|Active=TRUE|Dir=In|Profile=Public|App=C:\\Games\\FinalFactory.exe|Name=Final Factory|'],
+  ];
+  const ps = (s: string) => `'${s.replace(/'/g, "''")}'`;
+  const mocks = `
+function Test-Path { param($LiteralPath) $LiteralPath -notlike '*slot0*' }
+function Get-NetConnectionProfile { param($ErrorAction) throw 'Access is denied.' }
+function Get-NetFirewallApplicationFilter { Write-Error 'Access is denied.' -ErrorAction Continue }
+function Get-NetFirewallAddressFilter { Write-Error 'Access is denied.' -ErrorAction Continue }
+function Get-NetFirewallRule { param($Direction, $Name) Write-Error 'Access is denied.' -ErrorAction Continue }
+$fwValues = [ordered]@{ ${values.map(([k, v]) => `${ps(k)} = ${ps(v)}`).join('; ')} }
+function Get-Item { param($LiteralPath, $ErrorAction)
+  if ($LiteralPath -notlike '*SharedAccess*') { throw 'not there' }
+  $o = [pscustomobject]@{}
+  $o | Add-Member ScriptMethod GetValueNames { @($fwValues.Keys) }
+  $o | Add-Member ScriptMethod GetValue { param($n) $fwValues[$n] }
+  $o
+}
+`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8462-'));
+  const file = path.join(dir, 'check.ps1');
+  fs.writeFileSync(file, mocks + firewallCheckScript([], 'F:\\ffw\\tmp', [], [], [], true));
+  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8' });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^read apps=5 addrs=5 inbound=5 via=registry\r?$/m);
+  assert.deepEqual(parsePromptRules(r.stdout), [
+    { there: 'there', profile: 'Private, Public', remote: ['Any'], enabled: true, program: RELEASE, id: '{ed1}', name: 'Unity 6000.3.19f1 Editor' },
+    { there: 'gone', profile: 'Public', remote: ['Any'], enabled: false, program: SLOT0, id: 'TCP Query User{s0}', name: 'finalfactory' },
+    { there: 'there', profile: 'Domain, Private', remote: ['LocalSubnet'], enabled: true, program: 'C:\\Games\\FinalFactory.exe', id: '{home}', name: 'Final Factory' },
+  ]);
 });
