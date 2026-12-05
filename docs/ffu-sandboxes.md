@@ -741,7 +741,7 @@ reachable. Workers off that LAN build as they did before.
   `off` and `warn` (the default) the folder is a worker's to write, so that route is open there; it was before w8290 too, but
   then only a push to main ran an unfenced server on the folder, and now every CI job does, so the window is wider (and an
   unfenced server may also make `<k0>/<k1>` and write entries through a link planted there, a guess).
-  **Since w8297 that route is closed by fencing the runners, not the workers: slots keep writing the folder** (lothsahn's
+  **Since w8297 that route is closed on macOS and Linux by fencing the runners, not the workers (Windows below): slots keep writing the folder** (lothsahn's
   w8290 choice stands; `sharedLock` `on` by default, which would also have closed it, would have taken the slots' writes
   away). On macOS and Linux ci-actions' `rust-cache.sh` starts the runner's sccache server on the machine folder inside a
   write fence of its own: Linux `python3 -I <FF_COMPILE_CACHE_FENCE> --rw /dev --rw /proc --rw <folders> --` (the daemon's
@@ -785,7 +785,7 @@ reachable. Workers off that LAN build as they did before.
   again it starts on the job's own folder instead (review w8297 round 4 S3, S4). Measured with the reviewer's atomic swap
   (renameat2) of `<root>/cache` for a link racing 200 start steps, the folder there existing and not: 0 moved, 0 made
   there (`test-rust-cache-planted.sh` has the same leg).
-  **Windows has no fence, and the link route stays open there, inside an accepted wider one** (whether w8219's acceptance covers it waits on lothsahn's word; measured on LothDesktop
+  **Windows has no fence, and the link route stays open there, pending lothsahn's word on whether the wider route they accepted covers it** (measured on LothDesktop
   and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`, w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
   file it cannot write (both refused by the integrity label), nor a symbolic link at all, even one to a file in its
   own folder (its token holds no SeCreateSymbolicLinkPrivilege, and Developer Mode's unprivileged route is not open to
@@ -796,7 +796,7 @@ reachable. Workers off that LAN build as they did before.
   such a junction in each slot home when `slotClaudeHome` is `warn` or `on` (`claudeHome.ts`, to the shared transcripts);
   moved in, the runner's unfenced server would write entries through it. That route is not closed on Windows: the
   runner's sccache port, which a Low worker can reach (w8219), already lets it have that Medium server run a compiler
-  path it names, a wider route than any link, which lothsahn accepted there ("Do neither. Close this as an accepted risk
+  path it names, a wider route than any link, which lothsahn accepted there (whether that covers this one waits on their word; "Do neither. Close this as an accepted risk
   and enable the cache on windows", w8219). Closing the link route alone would buy nothing while that one is open;
   closing both means a fence for the Windows runners (follow-up w8365). **Hard links on macOS and
   Linux:** a hard link is the file itself, which a path fence cannot tell from one inside it, so the worker fence refuses
@@ -812,9 +812,8 @@ reachable. Workers off that LAN build as they did before.
   and Linux is follow-up w8365's; on Windows they do, above. Proven on Linux and macOS by
   ci-actions' `test-rust-cache-planted.sh` (a link at `CACHEDIR.TAG`, at the entry folders, and a racing swap, against a
   control with an unfenced server that does write outside, and the machine folder itself swapped for a link to the home
-  folder, after the start step and racing through whole jobs, and racing into the job's temp folder against the sweep)
-  and `server/w8297LinkFence.test.ts` (its live macOS `LINK_RULES` leg runs only on a Mac, by hand: ff-factory's CI has no macOS
-  run of this test, and the leg was not run for w8297, so on macOS the profile's refusal rests on ci-actions' run). On Windows that test asserts the refusals (a Low junction, hard link or symbolic link out of the cache) and
+  folder, after the start step and racing the builds and stop steps, each racing leg checking that a job was on the folder, and racing into the job's temp folder against the sweep)
+  and `server/w8297LinkFence.test.ts` (its live macOS `LINK_RULES` leg runs on GitHub's macOS runner in `worker-update.yml`, which fails if it was skipped). On Windows that test asserts the refusals (a Low junction, hard link or symbolic link out of the cache) and
   only reports the move route as a diagnostic line (MOVED in CI), since that route is open by the choice above. **Left open:** a runner's job runs its own code unfenced, as before (a pull request's, a tag's, a manual,
   culprit or repeat run's: every job's but a push to main's is code not yet merged).
   And any job's server may write the job's own folders (its temp folders, workspace and target): a link a

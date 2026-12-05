@@ -119,7 +119,7 @@ test('live Linux: the worker lock refuses a hard link to a file outside, or in a
 // machine's compile cache, each link to a Medium file or folder is refused (a file symlink at CACHEDIR.TAG, a folder
 // symlink and a junction at entry folders, a hard link at an entry); the same process still writes there and hard-links
 // within it, and this Medium test process makes the same junction, so a refusal is the label's, not a broken run.
-test('live Windows: a Low worker cannot plant a symlink, junction or hard link to a Medium file or folder in a Low folder it writes', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
+test('live Windows: a Low worker cannot make a symlink, junction or hard link to a Medium file or folder in a Low folder it writes (moving in one a Medium process made is reported, not asserted)', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w8297-'));
   try {
     const medium = path.join(root, 'medium');

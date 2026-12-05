@@ -201,7 +201,7 @@ export function runnerPairs(pairs: [string, string][], own: () => string | undef
  * Linux runner given no fence does not use the machine's folder (rust-cache.sh fails closed). macOS: rust-cache.sh uses
  * /usr/bin/sandbox-exec, so no name is given. Windows: none (a worker at Low integrity cannot make such a link,
  * but can move in one a Medium process made in its folder, measured in CI, server/w8297LinkFence.test.ts; a route inside the
- * runner port's, which lothsahn accepted in w8219: docs/ffu-sandboxes.md "The compile cache", follow-up w8365). The cleared pairs of `off` get the name empty.
+ * runner port's, which lothsahn accepted in w8219, pending their word that it covers this: docs/ffu-sandboxes.md "The compile cache", follow-up w8365). The cleared pairs of `off` get the name empty.
  */
 export function withRunnerFence(pairs: [string, string][], platform: NodeJS.Platform, fence: string): [string, string][] {
   if (platform !== 'linux' || !pairs.length) return pairs;

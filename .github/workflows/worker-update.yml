@@ -19,6 +19,7 @@ on:
       - 'shared/machineConfig.ts'
       - 'server/leftovers.test.ts'
       - 'server/w8066SccacheFence.test.ts'
+      - 'server/w8297LinkFence.test.ts'
       - 'server/workerFence.ts'
       - 'server/agentTools.ts'
       - 'server/safeGit.ts'
@@ -103,6 +104,16 @@ jobs:
       - name: Fenced workers reach no sccache server outside the fence on a real Mac (w8066)
         if: runner.os == 'macOS'
         run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 server/w8066SccacheFence.test.ts
+      # w8297: the worker profile's LINK_RULES on a real Mac refuse a hard link to a file outside, or in a read-only folder,
+      # into a folder it writes (sandbox-exec cannot nest, so not in a fenced worker); green only when that leg ran.
+      - name: The macOS worker fence refuses hard links out of its folders on a real Mac (w8297)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec server/w8297LinkFence.test.ts 2>&1 | tee w8297-tests.txt
+          t='live macOS: the worker fence refuses a hard link to a file outside, or in a read-only folder of the root, into a folder it writes; one inside it is made'
+          grep -F "✔ $t" w8297-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
       # w5597: the agent tools publish on a real Mac, against real GitHub: an old-layout machine moves to FF Factory's checkout
       # in <root>/tools-medium, and no hook or script planted where workers write runs (Linux in ci.yml, Windows in windows.yml).
       # w5776: and a broken checkout of it moved aside and cloned again on APFS (server/agentTools.test.ts).
