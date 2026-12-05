@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { firewallCheckScript, parsePromptRules, type PromptRule } from '../server/agentNode.ts';
-import { baselineDrift } from '../shared/machineBaseline.ts';
-import { PROMPT_RULES_SHOWN, helperDrift, helperFlags, helperPrograms, parseHelperBaseline, promptRuleOpen, promptRulesLine, promptRulesReport, promptRulesValue } from './helperBaseline.ts';
+import { PROMPT_RULES_MAX, baselineDrift, sanitizeBaseline } from '../shared/machineBaseline.ts';
+import { PROMPT_RULES_SHOWN, helperBaselineLine, helperDrift, helperFlags, helperPrograms, parseHelperBaseline, promptRuleOpen, promptRulesLine, promptRulesReport, promptRulesValue } from './helperBaseline.ts';
 
 // w8275 (warn only): the inbound Allow rules outside the install's groups on a finalfactory.exe or Unity.exe, as
 // Windows' allow-access prompt leaves them. BEAST's known ones (the ops worker's reads for w8248 and w8424, 2026-12-05):
@@ -14,22 +14,23 @@ const RELEASE = 'F:\\ffw\\tools\\unity-release\\6000.3.19f1\\editor\\unity.exe';
 const SLOT0 = 'F:\\ffw\\players\\slot0\\player\\finalfactory.exe';
 const rydin = (i: number) => `C:\\Users\\rydin\\AppData\\Local\\Temp\\ff-build-${i}\\FinalFactory.exe`;
 const BEAST = [
-  `prompt there|Private, Public|Any|True|${RELEASE}|Unity Editor`,
-  `prompt there|Private, Public|Any|True|${RELEASE}|Unity Editor`,
-  `prompt gone|Private|LocalSubnet|True|${SLOT0}|finalfactory`,
-  `prompt gone|Public|Any|False|${SLOT0}|finalfactory`,
-  ...Array.from({ length: 64 }, (_, i) => `prompt ${i % 2 ? 'gone' : 'there'}|Private|Any|True|${rydin(i)}|finalfactory | copy ${i}`),
+  `prompt there|Private, Public|Any|True|${RELEASE}|TCP Query User{A}${RELEASE}|Unity Editor`,
+  `prompt there|Private, Public|Any|True|${RELEASE}|UDP Query User{B}${RELEASE}|Unity Editor`,
+  `prompt gone|Private|LocalSubnet|True|${SLOT0}|TCP Query User{C}${SLOT0}|finalfactory`,
+  `prompt gone|Public|Any|False|${SLOT0}|UDP Query User{D}${SLOT0}|finalfactory`,
+  ...Array.from({ length: 64 }, (_, i) => `prompt ${i % 2 ? 'gone' : 'there'}|Private|Any|True|${rydin(i)}|{r${i}}|finalfactory | copy ${i}`),
 ];
 
-const rule = (o: Partial<PromptRule>): PromptRule => ({ there: 'there', profile: 'Private', remote: ['LocalSubnet'], enabled: true, program: 'C:\\x\\finalfactory.exe', name: 'x', ...o });
+const rule = (o: Partial<PromptRule>): PromptRule => ({ there: 'there', profile: 'Private', remote: ['LocalSubnet'], enabled: true, program: 'C:\\x\\finalfactory.exe', id: 'x', name: 'x', ...o });
 
 test('w8275: the prompt lines parse with their profile, addresses, state and a rule name holding "|"', () => {
   const rules = parsePromptRules(['sshd none', ...BEAST, 'stale=0'].join('\r\n'));
   assert.equal(rules.length, 68);
-  assert.deepEqual(rules[0], { there: 'there', profile: 'Private, Public', remote: ['Any'], enabled: true, program: RELEASE, name: 'Unity Editor' });
+  assert.deepEqual(rules[0], { there: 'there', profile: 'Private, Public', remote: ['Any'], enabled: true, program: RELEASE, id: `TCP Query User{A}${RELEASE}`, name: 'Unity Editor' });
   assert.deepEqual([rules[3].there, rules[3].enabled], ['gone', false]);
   assert.equal(rules[4].name, 'finalfactory | copy 0', 'the name keeps its "|"');
-  assert.deepEqual(parsePromptRules('prompt unread|||||Access is denied'), [{ there: 'unread', profile: '', remote: [], enabled: false, program: '', name: 'Access is denied' }]);
+  assert.deepEqual(parsePromptRules('prompt unread||||||Access is denied'), [{ there: 'unread', profile: '', remote: [], enabled: false, program: '', id: '', name: 'Access is denied' }]);
+  assert.equal(parsePromptRules(`prompt unknown|Private|unread|True|${rydin(1)}|{u}|x`)[0].there, 'unknown');
   assert.deepEqual(parsePromptRules('ok F:\\a.exe\r\nstale=0'), []);
 });
 
@@ -43,6 +44,7 @@ test('w8275: a prompt rule is open when enabled on the Public profile or to any 
   assert.equal(promptRuleOpen(rule({ profile: '3', remote: ['LocalSubnet'] })), false, 'numeric Domain and Private');
   assert.equal(promptRuleOpen(rule({ profile: 'Private', remote: ['Any'] })), true, 'any address');
   assert.equal(promptRuleOpen(rule({ profile: 'Private', remote: [] })), true, 'no address read is any');
+  assert.equal(promptRuleOpen(rule({ profile: 'Private', remote: ['unread'] })), false, 'a refused address read is not said open');
   assert.equal(promptRuleOpen(rule({ profile: 'Public', remote: ['Any'], enabled: false })), false, 'a disabled rule lets nothing in');
 });
 
@@ -62,8 +64,9 @@ test('w8275: the installer says every rule, open ones first, and that nothing is
   const lines = out.split('\n');
   assert.equal(lines.length, 69, 'a head line and one line per rule');
   assert.match(lines[0], /^WARNING: Windows-prompt firewall rules \(w8275, warn only: nothing is removed until lothsahn's go\): 68 rules on 66 programs, 66 open on Public or to any address, 34 on programs gone\.$/);
-  assert.ok(lines.some((l) => l === `  ${SLOT0} (Private; LocalSubnet; program gone) "finalfactory"`), 'slot0, gone, not open');
-  assert.ok(lines.some((l) => l === `  ${SLOT0} (Public; Any; program gone; disabled) "finalfactory"`));
+  assert.ok(lines.some((l) => l === `  ${SLOT0} (Private; LocalSubnet; program gone) "finalfactory" [TCP Query User{C}${SLOT0}]`), 'slot0, gone, not open, with its id');
+  assert.ok(lines.some((l) => l === `  ${SLOT0} (Public; Any; program gone; disabled) "finalfactory" [UDP Query User{D}${SLOT0}]`));
+  assert.equal(promptRulesReport([rule({ there: 'unknown', remote: ['unread'] })]).split('\n')[1], '  C:\\x\\finalfactory.exe (Private; unread; program not readable) "x" [x]');
   assert.equal(lines.filter((l) => l.includes(RELEASE)).length, 2);
   assert.ok(lines.slice(1, 67).every((l) => l.includes('OPEN')) && !lines.slice(67).some((l) => l.includes('OPEN')), 'open first');
   assert.match(promptRulesReport([]), /: none on a finalfactory\.exe or Unity\.exe/);
@@ -92,12 +95,28 @@ test('w8275: said on list_machines for a Windows daemon that reads it, never dri
 test('w8275: a refused firewall read is said unread, never none', () => {
   // Measured on LothDesktop (2026-12-05) from an agent's account: Get-NetFirewallApplicationFilter "Access is denied",
   // and through the worker's runner the script went on to "read apps=0 addrs=0 inbound=0" with exit 0.
-  const rules = parsePromptRules('read apps=0 addrs=0 inbound=0\r\nprompt unread|||||the firewall read gave no rules (apps=0 inbound=0): the read was refused or failed\r\nstale=0');
+  const rules = parsePromptRules('read apps=0 addrs=0 inbound=0\r\nprompt unread||||||the firewall read gave no rules (apps=0 inbound=0): the read was refused or failed\r\nstale=0');
   const v = promptRulesValue(rules);
   assert.equal(v, 'unread: the firewall read gave no rules (apps=0 inbound=0): the read was refused or failed');
   assert.equal(promptRulesLine('win32', { 'install.promptRules': v }), `Windows-prompt firewall rules (w8275): ${v}`);
   assert.equal(promptRulesReport(rules), 'Windows-prompt firewall rules (w8275): could not read them: the firewall read gave no rules (apps=0 inbound=0): the read was refused or failed');
   assert.match(firewallCheckScript([], 'F:\\ffw\\tmp', [], [], [], true), /if \(-not \$apps\.Count -or -not \$inbound\.Count\) \{ "prompt unread\|/);
+});
+
+test("w8275 (review of #2016): the portal keeps the whole value and every key of a Windows daemon's baseline", () => {
+  const v = promptRulesValue(parsePromptRules(BEAST.join('\n')));
+  assert.ok(v.length <= PROMPT_RULES_MAX, `${v.length} characters`);
+  assert.match(v, /; and 56 more \(the installer's prompt-rules command lists every one\)$/, 'the 12 shown fit');
+  const many = promptRulesValue(Array.from({ length: 40 }, (_, i) => rule({ program: `C:\\Users\\someone\\${'deep\\'.repeat(30)}${i}\\finalfactory.exe`, remote: ['Any'] })));
+  assert.ok(many.length <= PROMPT_RULES_MAX && many.endsWith("more (the installer's prompt-rules command lists every one)"), 'long paths: fewer shown, never cut mid-rule');
+  // 57 feature keys and the install keys, install.healDeclined last: none dropped (it was the 65th at the old cap of 64).
+  const flags: Record<string, string> = Object.fromEntries(Array.from({ length: 57 }, (_, i) => [`feature.f${i}`, 'on']));
+  Object.assign(flags, { 'install.nodeRule': 'tailnet', 'install.slotRules': 'missing 1 of 2', 'install.ffuRules': 'ok', 'install.unityRules': 'ok', 'install.slotFile': 'ok', 'install.portalSsh': 'ok (no sshd)', 'install.promptRules': v, 'install.healDeclined': '2026-12-05' });
+  const kept = sanitizeBaseline({ tools: {}, flags })!.flags;
+  assert.equal(kept['install.promptRules'], v);
+  assert.equal(kept['install.healDeclined'], '2026-12-05');
+  assert.match(helperBaselineLine('win32', kept) ?? '', /declined/);
+  assert.equal(sanitizeBaseline({ tools: {}, flags: { 'install.slotRules': 'x'.repeat(500) } })!.flags['install.slotRules'].length, 160, 'other values keep their cap');
 });
 
 test('w8275: the check says the prompt lines only when asked', () => {
@@ -145,9 +164,9 @@ function Get-NetFirewallRule { param($Direction, $Name) ${rules.map((r) => `[psc
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(parsePromptRules(r.stdout), [
-    { there: 'there', profile: 'Private, Public', remote: ['Any'], enabled: true, program: rules[0][1], name: 'Rule ed1' },
-    { there: 'gone', profile: 'Public', remote: ['Any'], enabled: false, program: SLOT0, name: 'Rule s0' },
-    { there: 'there', profile: 'Private', remote: ['LocalSubnet'], enabled: true, program: ff, name: 'Rule ff' },
+    { there: 'there', profile: 'Private, Public', remote: ['Any'], enabled: true, program: rules[0][1], id: 'ed1', name: 'Rule ed1' },
+    { there: 'gone', profile: 'Public', remote: ['Any'], enabled: false, program: SLOT0, id: 's0', name: 'Rule s0' },
+    { there: 'there', profile: 'Private', remote: ['LocalSubnet'], enabled: true, program: ff, id: 'ff', name: 'Rule ff' },
   ]);
   // A read that returns nothing (refused, the runner going on) is unread.
   const empty = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'w8275-')), 'empty.ps1');

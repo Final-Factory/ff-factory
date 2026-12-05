@@ -863,7 +863,7 @@ export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
  * when the tailnet's adapter is Public (or unread): the pair's home-network half is Private and Domain only, so on
  * BEAST's Public Wi-Fi it blocks nothing the pair lets in. "tailnet public|private" says which was read.
  *
- * w8275 (`prompts`, warn only): one "prompt <there|gone>|<profile>|<remote addresses>|<enabled>|<program>|<rule name>"
+ * w8275 (`prompts`, warn only): one "prompt <there|gone|unknown>|<profile>|<remote addresses>|<enabled>|<program>|<rule id>|<display name>"
  * line per inbound Allow rule outside the install's groups ("Final Factory*") whose program is a finalfactory.exe or a
  * Unity.exe at any path: what Windows' allow-access prompt makes for a player or an editor (a Steam install's included).
  * Only read and said (parsePromptRules); nothing removes them until lothsahn's go (PROMPT_RULES_STAGE).
@@ -982,7 +982,7 @@ ${prompts ? PROMPT_LINES : ''}"stale=$stale"
  */
 const PROMPT_LINES = `# A refused read (an account without the right, through a runner that does not stop on it) reads no rules at all: said
 # as unread, never as none (a real Windows install has hundreds of inbound rules).
-if (-not $apps.Count -or -not $inbound.Count) { "prompt unread|||||the firewall read gave no rules (apps=$($apps.Count) inbound=$($inbound.Count)): the read was refused or failed" }
+if (-not $apps.Count -or -not $inbound.Count) { "prompt unread||||||the firewall read gave no rules (apps=$($apps.Count) inbound=$($inbound.Count)): the read was refused or failed" }
 foreach ($r in $inbound) {
   try {
     $p = $progs[[string]$r.Name]
@@ -990,22 +990,29 @@ foreach ($r in $inbound) {
     $leaf = ($p -split '[\\\\/]')[-1]
     if ($leaf -ne 'finalfactory.exe' -and $leaf -ne 'unity.exe') { continue }
     $pr = $raw[[string]$r.Name]
-    $there = if (Test-Path -LiteralPath ([Environment]::ExpandEnvironmentVariables($pr))) { 'there' } else { 'gone' }
+    # A path the account may not look into throws or reads false: 'unknown' when it throws, so the rule is still listed.
+    try { $there = if (Test-Path -LiteralPath ([Environment]::ExpandEnvironmentVariables($pr))) { 'there' } else { 'gone' } } catch { $there = 'unknown' }
     $ra = $from[[string]$r.Name]
-    if ($null -eq $ra) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @('unread') } }
-    "prompt $there|$([string]$r.Profile)|$(@($ra) -join ',')|$([string]$r.Enabled)|$pr|$([string]$r.DisplayName)"
-  } catch { "prompt unread|||||$($_.Exception.Message -replace '\\s+', ' ')" }
+    if ($null -eq $ra) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @() } }
+    # The address cmdlets ignore Stop: a refused read is empty, never 'Any' (every rule has at least Any).
+    if (-not @($ra).Count) { $ra = @('unread') }
+    "prompt $there|$([string]$r.Profile)|$(@($ra) -join ',')|$([string]$r.Enabled)|$pr|$([string]$r.Name)|$([string]$r.DisplayName)"
+  } catch { "prompt unread||||||$($_.Exception.Message -replace '\\s+', ' ')" }
 }
 `;
 
 /** One Windows-prompt rule (w8275), as a "prompt" line says it. */
 export interface PromptRule {
-  /** The program is on disk ('there'), not ('gone'), or the rule could not be read ('unread'). */
-  there: 'there' | 'gone' | 'unread';
+  /** The program is on disk ('there'), not ('gone'), its path could not be looked at ('unknown'), or the rule could not be read ('unread'). */
+  there: 'there' | 'gone' | 'unknown' | 'unread';
   profile: string;
+  /** The remote addresses; ['unread'] when the read gave none. */
   remote: string[];
   enabled: boolean;
   program: string;
+  /** The rule's Name (its id: what a later enforce stage removes; a prompt's own says its protocol, "TCP Query User{...}..."). */
+  id: string;
+  /** Its display name, or the error of an unread rule. */
   name: string;
 }
 
@@ -1018,8 +1025,8 @@ export function parsePromptRules(out: string): PromptRule[] {
     .filter((l) => l.startsWith('prompt '))
     .map((l) => {
       const f = l.slice('prompt '.length).split('|');
-      const there = f[0] === 'there' || f[0] === 'gone' ? f[0] : 'unread';
-      return { there, profile: f[1] ?? '', remote: (f[2] ?? '').split(',').filter(Boolean), enabled: f[3] === 'True', program: f[4] ?? '', name: f.slice(5).join('|') };
+      const there = f[0] === 'there' || f[0] === 'gone' || f[0] === 'unknown' ? f[0] : 'unread';
+      return { there, profile: f[1] ?? '', remote: (f[2] ?? '').split(',').filter(Boolean), enabled: f[3] === 'True', program: f[4] ?? '', id: f[5] ?? '', name: f.slice(6).join('|') };
     });
 }
 

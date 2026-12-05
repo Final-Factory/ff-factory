@@ -2597,7 +2597,11 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
   // w8275 (warn only): the Windows-prompt rules on finalfactory.exe and Unity.exe copies, listed for lothsahn's review.
-  if (isWin && o.firewall) await sayPromptRules(path.join(l.root, 'tmp'));
+  if (isWin && o.firewall) {
+    await sayPromptRules(path.join(l.root, 'tmp'));
+    // Review of #2016: the firewall step (queued above, run below) still does its clean-up from before w8275.
+    if (!hold) say("  (This list removes nothing. The firewall step below still removes, as before, Windows-prompt rules on the install's own slot and editor programs and under its tmp folder.)");
+  }
   // w6599: the read log's elevated helper (lothsahn: "Run only the read-log helper elevated, as its own task, from a folder
   // only admins can write"), in the same one prompt, on every Windows PC: every install and update makes it (a new helper
   // beside the old one, nothing deleted), and an unattended update heals it when the task is missing. One per PC: its pipe

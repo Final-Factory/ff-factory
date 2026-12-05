@@ -107,7 +107,7 @@ test('w6603 (w6613 review): sandboxCacheTrim compares on/off only; sessionSweep 
 
 test('w6603 (w6613 review): the sanitiser caps keys, and a key with three values lists them all', () => {
   const many = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, 'v']));
-  assert.equal(Object.keys(sanitizeBaseline({ tools: many })!.tools).length, 64);
+  assert.equal(Object.keys(sanitizeBaseline({ tools: many })!.tools).length, 96, "w8275: 96 (a Windows daemon sends 65 flags with install.promptRules and healDeclined)");
   assert.deepEqual(sanitizeBaseline({ tools: { ['x'.repeat(41)]: 'v', 'a.b-c_1': 'v' } })!.tools, { 'a.b-c_1': 'v' });
   const d = baselineDrift(['1', '2', '2', '3'].map((v, i) => ({ id: `m${i}`, platform: 'linux' as const, baseline: { tools: { git: v }, flags: {} } })));
   assert.equal(driftLine('m0', d.get('linux')), 'tool.git 1 (2 on m1, m2; 3 on m3)');

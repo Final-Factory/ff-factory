@@ -102,6 +102,8 @@ const ON_OFF_KEYS: ReadonlySet<string> = new Set(['sandboxCacheTrim']);
 export const BASELINE_TOOLS = ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'agy', 'python', 'agentPython', 'uv', 'rustc', 'cargo'] as const;
 
 const MAX_VALUE = 160;
+/** w8275: install.promptRules carries up to 12 rules (machine/helperBaseline.ts promptRulesValue), so it keeps more. */
+export const PROMPT_RULES_MAX = 1600;
 
 /** A value as one comparable string: JSON with sorted keys, the root and home written as <root> and <home>. */
 export function flagValue(v: unknown, o: { root?: string; home?: string } = {}): string {
@@ -297,15 +299,19 @@ export function driftLine(id: string, drifts: Drift[] | undefined): string | und
     .join('; ');
 }
 
-/** A daemon's reported baseline, kept only as short strings (at most 64 keys a side, 160 characters a value), else undefined. */
+/**
+ * A daemon's reported baseline, kept only as short strings (at most 96 keys a side, 160 characters a value, PROMPT_RULES_MAX
+ * for install.promptRules), else undefined. 96: a Windows daemon sends 57 feature keys and 8 install keys (w8275 made it 64
+ * with install.promptRules, and then install.healDeclined was the 65th, dropped at 64).
+ */
 export function sanitizeBaseline(v: unknown): MachineBaseline | undefined {
   if (!v || typeof v !== 'object') return undefined;
   const side = (x: unknown) =>
     Object.fromEntries(
       Object.entries(x && typeof x === 'object' && !Array.isArray(x) ? (x as Record<string, unknown>) : {})
         .filter(([k, val]) => /^[A-Za-z0-9_.-]{1,40}$/.test(k) && typeof val === 'string')
-        .slice(0, 64)
-        .map(([k, val]) => [k, (val as string).slice(0, MAX_VALUE)]),
+        .slice(0, 96)
+        .map(([k, val]) => [k, (val as string).slice(0, k === 'install.promptRules' ? PROMPT_RULES_MAX : MAX_VALUE)]),
     );
   const b = v as Record<string, unknown>;
   return { tools: side(b.tools), flags: side(b.flags) };

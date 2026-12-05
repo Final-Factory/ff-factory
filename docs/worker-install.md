@@ -1201,11 +1201,14 @@ makes the helpers" above):
   (w8275, warn only) `none`, `unread: <why>`, or the count of inbound Allow rules outside the installer's groups on a
   finalfactory.exe or Unity.exe at any path (what Windows' allow-access prompt makes for a player, a Steam install's
   included, or an editor), how many are open on the Public profile or to any address and how many are on programs gone,
-  then the first 12 (open ones first, editors before players), each with its profile, addresses and state. Never drift
+  then the first 12 that fit in 1600 characters (open ones first, editors before players; the portal keeps that much of
+  this value, 160 of others, and 96 keys a side), each with its profile, addresses and state (`program gone`, or
+  `program not readable` when the account may not look; an address list Windows refused to read is `unread`). Never drift
   and never compared across machines while `PROMPT_RULES_STAGE` is `warn`; nothing removes them until lothsahn's go, and
   that enforce stage (firewall.ps1 removing them, helperDrift counting them) is not built. `install`/`update` on Windows
   says every one under a `WARNING: Windows-prompt firewall rules` line, and `node scripts/worker/worker.ts prompt-rules`
-  lists them alone, read only, as the account running it). Only a positive read
+  lists them alone, read only, as the account running it, each with its rule id; the install's firewall step still
+  removes, as before, such rules on its own slot and editor programs and under its tmp folder). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
   already waits for `claude --version`) and otherwise sends the last finished one, or `install.helpers pending`

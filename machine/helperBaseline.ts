@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { PROMPT_RULES_MAX } from '../shared/machineBaseline.ts';
 import { type PromptRule, agentNodeExe, firewallCheckScript, parseFirewallCheck, parsePromptRules } from '../server/agentNode.ts';
 import { ffuServerExes } from './ffuSlots.ts';
 import { GAME_PORTS_NONE, GAME_PORTS_OK, readGamePorts } from './gamePorts.ts';
@@ -213,6 +214,7 @@ export function promptRuleOpen(r: PromptRule): boolean {
   const pv = r.profile.trim();
   const num = /^\d+$/.test(pv);
   const onPublic = num ? Number(pv) === 0 || (Number(pv) & 4) !== 0 : !pv || pv === 'Any' || /Public/i.test(pv);
+  // An unread address list ('unread') is not counted open; an empty one (an older read) is.
   const anyAddr = !r.remote.length || r.remote.some((a) => /^(any|\*)$/i.test(a));
   return onPublic || anyAddr;
 }
@@ -220,7 +222,7 @@ export function promptRuleOpen(r: PromptRule): boolean {
 /** One prompt rule as list_machines and the installer say it: its program, then its profile, addresses and state. */
 export function promptRuleText(r: PromptRule): string {
   if (r.there === 'unread') return `a rule that could not be read (${r.name})`;
-  const notes = [r.profile || 'Any', r.remote.join(',') || 'Any', ...(r.there === 'gone' ? ['program gone'] : []), ...(r.enabled ? [] : ['disabled']), ...(promptRuleOpen(r) ? ['OPEN'] : [])];
+  const notes = [r.profile || 'Any', r.remote.join(',') || 'Any', ...(r.there === 'gone' ? ['program gone'] : r.there === 'unknown' ? ['program not readable'] : []), ...(r.enabled ? [] : ['disabled']), ...(promptRuleOpen(r) ? ['OPEN'] : [])];
   return `${r.program} (${notes.join('; ')})`;
 }
 
@@ -236,6 +238,7 @@ export function promptRulesSorted(rules: PromptRule[]): PromptRule[] {
 /** How many prompt rules install.promptRules names one by one; the rest are counted (worker.ts prompt-rules lists them all). */
 export const PROMPT_RULES_SHOWN = 12;
 
+
 /** install.promptRules: "none", or the counts and the first PROMPT_RULES_SHOWN rules, open ones first (w8275). */
 export function promptRulesValue(rules: PromptRule[]): string {
   if (!rules.length) return 'none';
@@ -248,9 +251,14 @@ export function promptRulesValue(rules: PromptRule[]): string {
   const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const head = [`${plural(read.length, 'rule')} on ${plural(progs, 'program')}`, `${open} open on Public or to any address`, `${gone} on programs gone`, ...(unread ? [`${unread} unread`] : [])].join(', ');
   const sorted = promptRulesSorted(rules);
-  const shown = sorted.slice(0, PROMPT_RULES_SHOWN).map(promptRuleText);
-  const more = sorted.length - shown.length;
-  return `${head}: ${shown.join('; ')}${more > 0 ? `; and ${more} more (the installer's prompt-rules command lists every one)` : ''}`;
+  // As many of the first PROMPT_RULES_SHOWN as fit in PROMPT_RULES_MAX (the portal keeps that much of this value).
+  const shown: string[] = [];
+  const tail = (n: number) => (n > 0 ? `; and ${n} more (the installer's prompt-rules command lists every one)` : '');
+  for (const t of sorted.slice(0, PROMPT_RULES_SHOWN).map(promptRuleText)) {
+    if (`${head}: ${[...shown, t].join('; ')}${tail(sorted.length - shown.length - 1)}`.length > PROMPT_RULES_MAX) break;
+    shown.push(t);
+  }
+  return `${head}: ${shown.join('; ')}${tail(sorted.length - shown.length)}`;
 }
 
 /**
@@ -261,7 +269,7 @@ export function promptRulesReport(rules: PromptRule[]): string {
   const stage = PROMPT_RULES_STAGE === 'warn' ? "warn only: nothing is removed until lothsahn's go" : 'enforce';
   if (!rules.length) return 'Windows-prompt firewall rules (w8275): none on a finalfactory.exe or Unity.exe outside the install\'s groups.';
   if (rules.every((r) => r.there === 'unread')) return `Windows-prompt firewall rules (w8275): could not read them: ${promptRulesValue(rules).slice('unread: '.length)}`;
-  return [`WARNING: Windows-prompt firewall rules (w8275, ${stage}): ${promptRulesValue(rules).replace(/: .*$/, '')}.`, ...promptRulesSorted(rules).map((r) => `  ${promptRuleText(r)} "${r.name}"`)].join('\n');
+  return [`WARNING: Windows-prompt firewall rules (w8275, ${stage}): ${promptRulesValue(rules).replace(/: .*$/, '')}.`, ...promptRulesSorted(rules).map((r) => `  ${promptRuleText(r)} "${r.name}" [${r.id}]`)].join('\n');
 }
 
 /** The list_machines line for install.promptRules (w8275), on a Windows machine whose daemon reads it. */
