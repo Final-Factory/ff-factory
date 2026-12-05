@@ -40,7 +40,14 @@ test('the script disables tasks, ends listeners and sets registrations aside, an
   assert.match(s, /\$mark = 'ff-ops-runner'/);
   assert.match(s, /if \(IsOps \$c\.FullName\) \{ \[void\]\$ops\.Add/);
   assert.match(s, /if \(IsOps \$d\) \{ \[void\]\$ops\.Add\(\$d\); continue \}/);
-  assert.ok(s.indexOf('foreach ($d in $ops)') < s.indexOf('foreach ($d in $dirs) { if ($a -match'), 'ops skip before the match');
+  assert.ok(s.indexOf('foreach ($d in $ops)') < s.indexOf('foreach ($d in $dirs) { if ((Under $d) -and ($a -match'), 'ops skip before the match');
+  // w8413 third review: a job's children go too (the whole tree), workers before listeners; only folders under the root are
+  // touched (a process or a task outside the install folder is only reported)
+  assert.match(s, /& taskkill\.exe \/PID \$p\.Id \/T \/F/);
+  assert.match(s, /Sort-Object \{ if \(\$_\.p\.Name -eq 'Runner\.Worker'\) \{ 0 \} else \{ 1 \} \}/);
+  assert.match(s, /if \(-not \(Under \$q\.d\)\) \{ continue \}/);
+  assert.match(s, /\$hit = \(\$a -match \[regex\]::Escape\(\$root \+ '\\'\)\) -and/);
+  assert.ok(s.indexOf('taskkill.exe') < s.indexOf('Stop-Process'), 'Stop-Process only where taskkill fails');
   // a listener counts only from <folder>\bin with run.cmd beside bin; registrations renamed only under the root
   assert.match(s, /\(Split-Path \$bin -Leaf\) -ne 'bin' -or -not \(Test-Path -LiteralPath \(Join-Path \$d 'run\.cmd'\)\)/);
   assert.match(s, /if \(-not \(Under \$d\)\) \{ "outside/);

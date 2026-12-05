@@ -8,13 +8,15 @@
 // (loadRunners.ts HOLD_LAPSE_MS) and resumes a suspended listener for 10 minutes a week (RECONNECT_AFTER_MS), when it may take
 // a job. A machine named here:
 //   - never starts, revives, adopts, places or re-points a runner: the daemon's RunnerEnv, LoadGate, host guard, RunnerAdopt,
-//     RunnerPlace and RunnerStart are gated by noCiRunnersWhy (machine/daemon.ts);
-//   - stops the ones it finds (NoCiRunners below, a first look 5 s after the daemon starts, then every 10 minutes): every
-//     scheduled task that starts one is disabled, every Runner.Listener and Runner.Worker
-//     whose path shows a runner folder (bin\Runner.*.exe, run.cmd beside bin) is ended (a job it
-//     runs then fails on GitHub), and the registration files (REGISTRATION_FILES) of each runner under the worker root are
-//     set aside under a .no-ci-w8413 name in the same folder, so neither a task enabled again by hand nor run.cmd can connect
-//     it. Nothing is deleted: a person who lifts the rule renames them back. A listener the daemon cannot see the path of (one
+//     RunnerPlace and RunnerStart are gated by noCiRunnersWhy (machine/daemon.ts), and RunnerUnits' hook restart (Linux;
+//     its failed or stuck unit heal is not, so no Linux machine is in the table);
+//   - stops the ones it finds under the worker root (NoCiRunners below, a first look 5 s after the daemon starts, then every
+//     10 minutes): the registration files (REGISTRATION_FILES) of each runner are set aside under a .no-ci-w8413 name in the
+//     same folder, so neither a task enabled again by hand nor run.cmd can connect it; every Runner.Worker, then
+//     Runner.Listener, whose path shows such a runner folder (bin\Runner.*.exe, run.cmd beside bin) is ended with its process
+//     tree (a job's build tools too; the job then fails on GitHub); and the scheduled tasks that start one are disabled. A
+//     runner outside the root is only reported. Nothing is deleted: to lift the rule, remove the table line, then rename
+//     the files back (while the line is there, the next look sets them aside again). A listener the daemon cannot see the path of (one
 //     run elevated or as a service) is counted and said, not ended.
 // An operations runner (its folder holds benchRunners.ts OPS_RUNNER_MARK) is not a CI runner: it takes FF Factory's deploys,
 // never a build or test job, and is left alone.
@@ -38,7 +40,8 @@ export function noCiRunnersWhy(machine: string | undefined): string | undefined 
 /** The suffix a set-aside registration file gets (a second set-aside the same file adds the time after it). */
 export const SET_ASIDE = '.no-ci-w8413';
 /** The registration files a runner connects with. */
-export const REGISTRATION_FILES = ['.runner', '.credentials', '.credentials_rsaparams', '.runner_migrated', '.credentials_migrated'] as const;
+export { REGISTRATION_FILES } from './runnerMove.ts';
+import { REGISTRATION_FILES } from './runnerMove.ts';
 /** How deep below <root>\\sandboxes the script looks for an ffu-runners folder (runnerAdopt.ts SEARCH_DEPTH's). */
 export const WALK_DEPTH = 4;
 /** The first look after the daemon starts, then the period. */
@@ -114,8 +117,19 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `    try { Move-Item -LiteralPath $f -Destination $to -ErrorAction Stop; "set-aside\`t$f\`t$to" } catch { "set-aside-failed\`t$f\`t$($_.Exception.Message)" }`,
     `  }`,
     `}`,
-    // 2. end each listener and worker of those folders, wherever they are (after the set-aside, so one that relaunches finds no registration)
-    `foreach ($q in $procs) { $p = $q.p; try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)" } catch { "stop-failed\`t$($p.Name)\`t$($p.Id)\`t$($_.Exception.Message)" } }`,
+    // 2. end each listener and worker of the folders under the root (after the set-aside, so one that relaunches finds no
+    // registration), each with its whole process tree (taskkill /T): a job's build tools run as children of Runner.Worker
+    // and would go on heating the computer after the worker alone was ended. Workers first, then listeners, so a listener's
+    // tree kill finds no worker gone already; Stop-Process only where taskkill fails. A runner outside the root is only
+    // reported (the set-aside's "outside" line): nothing outside the install folder is touched.
+    `foreach ($q in @($procs | Sort-Object { if ($_.p.Name -eq 'Runner.Worker') { 0 } else { 1 } })) {`,
+    `  $p = $q.p`,
+    `  if (-not (Under $q.d)) { continue }`,
+    `  if ($p.HasExited) { "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)"; continue }`,
+    `  $out = & taskkill.exe /PID $p.Id /T /F 2>&1`,
+    `  if ($LASTEXITCODE -eq 0) { "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)"; continue }`,
+    `  try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)" } catch { "stop-failed\`t$($p.Name)\`t$($p.Id)\`t$(@($out)[0]) / $($_.Exception.Message)" }`,
+    `}`,
     // 3. the scheduled tasks that start one: their action names one of the folders, or a runner's run.cmd or listener;
     // never one that names an operations runner's folder (its folder is in Arguments: conhost ... cd /d <folder> &&
     // run.cmd). Last, so a Task Scheduler that hangs, or one task it cannot read, never keeps the set-aside or the kill from
@@ -131,8 +145,8 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `  foreach ($d in $ops) { if ($a -match (& $esc $d)) { $isOps = $true; break } }`,
     `  if ($isOps) { continue }`,
     `  $hit = $false`,
-    `  foreach ($d in $dirs) { if ($a -match (& $esc $d)) { $hit = $true; break } }`,
-    `  if (-not $hit) { $hit = $a -match '(?i)Runner\\.Listener\\.exe|\\\\ffu-runners\\\\' }`,
+    `  foreach ($d in $dirs) { if ((Under $d) -and ($a -match (& $esc $d))) { $hit = $true; break } }`,
+    `  if (-not $hit) { $hit = ($a -match [regex]::Escape($root + '\\')) -and ($a -match '(?i)Runner\\.Listener\\.exe|\\\\ffu-runners\\\\') }`,
     `  if ($hit -and $t.State -ne 'Disabled') { try { Disable-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null; "task-disabled\`t$($t.TaskPath)$($t.TaskName)" } catch { "task-failed\`t$($t.TaskPath)$($t.TaskName)\`t$($_.Exception.Message)" } }`,
     `}`,
     `if ($unseen) { "unseen\`t$unseen" }`,

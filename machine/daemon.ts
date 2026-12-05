@@ -1414,7 +1414,7 @@ export class Daemon {
         root: cfg.root,
         powershell: (script) =>
           new Promise((resolve) =>
-            execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 120_000 }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
+            execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 120_000, windowsHide: true }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
           ),
         log: (line) => log(line),
       });
@@ -7437,7 +7437,7 @@ export class Daemon {
         const reply = (ok: boolean, state: 'adopted' | 'already' | 'refused' | 'failed', text: string) => this.send({ type: 'ffu_runner_adopt_result', id: msg.id, ok, state, text });
         const problem = runnerAdoptMsgProblem(msg as unknown as Record<string, unknown>);
         if (problem || !this.runnerAdopter) {
-          const text = problem ?? 'this daemon adopts no runner (not a Windows machine with a runner profile)';
+          const text = problem ?? (noCiRunnersWhy(this.cfg.id) ? `this daemon adopts no runner: ${noCiRunnersWhy(this.cfg.id)}` : 'this daemon adopts no runner (not a Windows machine with a runner profile)');
           log(adoptRefusedLine(text));
           return reply(false, 'refused', text);
         }

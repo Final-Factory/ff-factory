@@ -1045,9 +1045,11 @@ because the machine standard heal raises daemon.json's runner modes again at eac
   under way either (`never`: a move's keep-up or put-back would start a runner); RunnerAdopt is not offered
   (`RunnerAdopt.offered` is false) and refuses an `ffu_runner_adopt` anyway. Its ADOPT_PROFILES entry stays as the record
   of what it was.
-- **A look that stops them** (`NoCiRunners`, 5 s after the daemon starts, then every 10 minutes): every scheduled task
-  that starts a runner is disabled (never deleted), every `Runner.Listener` and `Runner.Worker` whose path shows a runner folder (`bin` with `run.cmd` beside it) is ended
-  (a job it runs then fails on GitHub), and each runner's registration files under the worker root (`.runner`,
+- **A look that stops them** (`NoCiRunners`, 5 s after the daemon starts, then every 10 minutes), for runners under the
+  worker root only (one outside it is reported, never touched): every scheduled task that starts one is disabled (never
+  deleted), every `Runner.Worker` and then `Runner.Listener` whose path shows a runner folder (`bin` with `run.cmd` beside
+  it) is ended with its whole process tree (`taskkill /T /F`, so a job's build tools stop too; the job then fails on
+  GitHub), and each runner's registration files under the worker root (`.runner`,
   `.credentials`, `.credentials_rsaparams`, `.runner_migrated`, `.credentials_migrated`) are renamed with a `.no-ci-w8413`
   suffix in the same folder (a time after it when that name is taken), so neither a task enabled by hand nor `run.cmd` can
   connect it. It looks in `<root>\ffu-runners`, in any `ffu-runners` folder up to four folders below `<root>\sandboxes`
