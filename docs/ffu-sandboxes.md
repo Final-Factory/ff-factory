@@ -882,7 +882,15 @@ reachable. Workers off that LAN build as they did before.
   logged once). The daemon gives its agents the setting as `FF_COMPILE_CACHE_CARGO_ENV` (JSON, only with the cache on). The
   rest of the shared set is `CARGO_INCREMENTAL=0` (`take`'s own) and `CARGO_HOME`: the slot's own (`<root>/cache/cargo`, or
   its lease's) and a base dir of the slot's server, so its value is stripped to the same text as CI's (the ci-actions
-  rust-cache action exports `CARGO_HOME` and lists it in its base dirs too). A test fills with
+  rust-cache action exports `CARGO_HOME` and lists it in its base dirs too). Stripping the variable is not enough on its own
+  (w8324, measured on BEAST): a proc-macro's rustc metadata records the absolute paths of its registry sources, and sccache
+  hashes a proc-macro by that metadata, so a slot with its own cargo home missed every crate that uses a derive macro and every
+  crate after those, 138 of 429 Rust compiles against CI's entries. On Windows `take` therefore also exports
+  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=<its cargo home>=/cargo`, as ffu's `ci.yml` sets it with
+  the runner's cargo home on the gate, `check` and `test`, and in repeat.yml and culprit.yml, on Windows; the path in it is a base dir, so the value hashes the same
+  on both sides. Remapped on both sides a clean build hit 423 of 427 real Rust compiles (the 4 misses: khronos_api's generated
+  sources and gl_generator, ring's C objects and sdl3-sys's CMake build carry their target folder's path). Linux and macOS do not
+  set it yet: CI there would change FFBox's warm workspaces' fingerprints. A test fills with
   CI's environment from one folder and hits from a slot's in another (real sccache, `FF_TEST_SCCACHE`), and misses when
   `CARGO_PROFILE_DEV_DEBUG` is left out.
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
