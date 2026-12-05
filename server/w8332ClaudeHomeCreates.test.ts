@@ -119,7 +119,9 @@ for (const [kind, gate] of kinds) {
       t.diagnostic(`${process.platform} ${kind}: threw ${r.threw}, planted ${r.planted}, X made: ${fs.existsSync(s.x)}`);
       assert.equal(fs.existsSync(s.x), false, `createOnly made X through a ${kind}`);
       assert.equal(r.threw, 'EEXIST');
-      assert.deepEqual(fs.readdirSync(s.dir).filter((n) => n.endsWith('.new')), [], 'no temp left behind');
+      // a link at a temp's name is the race's own plant after createOnly removed its temp, not a temp left behind
+      const left = fs.readdirSync(s.dir).filter((n) => n.endsWith('.new') && !fs.lstatSync(path.join(s.dir, n)).isSymbolicLink());
+      assert.deepEqual(left, [], 'no temp left behind');
     } finally {
       s.done();
     }
