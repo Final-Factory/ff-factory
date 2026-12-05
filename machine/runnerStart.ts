@@ -267,8 +267,9 @@ export function pointEntry(platform: PlacePlatform, text: string, startFile: str
 export interface StartIo {
   read(p: string): string | undefined;
   /**
-   * Makes p, a new file, with text: never over an existing name and never through a link at it (open 'wx'); a file it
-   * made and could not finish it removes itself, so a throw means nothing of its own is left at p (w8349).
+   * Makes p, a new file, with text, never over an existing name (open 'wx'). On Windows 'wx' still follows a junction or a
+   * dangling file symlink at p and makes its target, so callers pass a name nobody can guess (writeOver's random temp),
+   * never a fixed one. A file it made and could not finish it tries to remove before it throws (w8349).
    */
   write(p: string, text: string): void;
   mkdir(p: string): void;

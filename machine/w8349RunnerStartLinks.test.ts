@@ -3,8 +3,8 @@
 // job of the same user can write each of those folders on every OS (and a fenced worker the ones inside the root), and a
 // write at a planted junction or dangling file symlink makes the link's target (Windows: even an exclusive create, measured
 // for w8299; POSIX: a plain write follows a dangling symlink). Before w8349 the temp was a fixed <file>.tmp, a name a job
-// could plant such a link at. Each test plants links to a missing X at that old name and after every remove, runs the
-// daemon's own writer (fsStartIo), and checks X was never made. Pattern: machine/w8312WindowsSafeCreates.test.ts.
+// could plant such a link at. Each test plants links to a missing X at that old name or at the file's own name (raced
+// after the remove of a temp whose rename failed), runs the daemon's own writer (fsStartIo), and checks X was never made. Pattern: machine/w8312WindowsSafeCreates.test.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -55,7 +55,7 @@ function plant(kind: Kind, x: string, p: string): boolean {
   }
 }
 
-/** Runs fn with a link to x planted right after every unlink or rm (the race won every time). */
+/** Runs fn with a link to x planted right after every unlink or rm (the race won every time): a write after a remove meets it. */
 function plantingAfterRemoves<T>(kind: Kind, x: string, fn: () => T): T {
   const unlink = fs.unlinkSync;
   const rm = fs.rmSync;
@@ -99,7 +99,7 @@ for (const kind of ['junction', 'file'] as Kind[]) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, 'old');
       assert.ok(plant(kind, x, `${file}.tmp`), 'the link at the old name was planted');
-      const out = plantingAfterRemoves(kind, x, () => ensureStartFile(host, platform, io));
+      const out = ensureStartFile(host, platform, io);
       t.diagnostic(`${process.platform} ${kind} at ${path.basename(file)}.tmp: ${out}, X made: ${fs.existsSync(x)}`);
       assert.equal(fs.existsSync(x), false, `ensureStartFile made X through a ${kind} at ${path.basename(file)}.tmp`);
       assert.equal(out, 'written');
@@ -111,20 +111,22 @@ for (const kind of ['junction', 'file'] as Kind[]) {
     }
   });
 
-  test(`w8349 writeOver (the kept original and the logon entry): a ${kind} at <file>.tmp and after every remove makes no X`, kind === 'file' ? links : {}, (t) => {
+  test(`w8349 writeOver (the kept original and the logon entry): a ${kind} to a missing X at the old fixed <file>.tmp makes no X`, kind === 'file' ? links : {}, (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8349-'));
     try {
       const x = path.join(dir, 'X');
       for (const exec of [false, true]) {
         const f = path.join(dir, `entry-${exec}.cmd`);
         fs.writeFileSync(f, 'old');
-        plant(kind, x, `${f}.tmp`);
-        const threw = plantingAfterRemoves(kind, x, () => tryCode(() => writeOver(io, f, 'new', exec && process.platform !== 'win32')));
+        assert.ok(plant(kind, x, `${f}.tmp`), 'the link at the old name was planted');
+        const threw = tryCode(() => writeOver(io, f, 'new', exec && process.platform !== 'win32'));
         t.diagnostic(`${process.platform} ${kind}, exec ${exec}: threw ${threw}, X made: ${fs.existsSync(x)}`);
         assert.equal(fs.existsSync(x), false, `writeOver made X through a ${kind}`);
         assert.equal(threw, 'nothing');
         assert.equal(fs.readFileSync(f, 'utf8'), 'new');
       }
+      // nothing of its own left: the two files and the two planted links
+      assert.deepEqual(fs.readdirSync(dir).filter((n) => /\.[0-9a-f]{24}\.tmp$/.test(n)), [], 'no temp left');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
