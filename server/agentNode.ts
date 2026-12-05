@@ -996,13 +996,14 @@ foreach ($r in $inbound) {
     $full = [Environment]::ExpandEnvironmentVariables($pr)
     if ($seenPath.ContainsKey($full)) { $there = $seenPath[$full] }
     elseif ($full.StartsWith('\\\\') -or $full.StartsWith('//')) { $there = 'unknown' }
+    elseif ($full -match '^[A-Za-z]:' -and $(try { ([IO.DriveInfo]::new($full.Substring(0, 2))).DriveType -eq 'Network' } catch { $true })) { $there = 'unknown' }
     else { try { $there = if (Test-Path -LiteralPath $full) { 'there' } else { 'gone' } } catch { $there = 'unknown' } }
     $seenPath[$full] = $there
     $ra = $from[[string]$r.Name]
-    if ($null -eq $ra) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @() } }
+    if ($null -eq $ra -and $addrs.Count) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @() } }
     # The address cmdlets ignore Stop: a refused read is empty, never 'Any' (every rule has at least Any).
     if (-not @($ra).Count) { $ra = @('unread') }
-    "prompt $there|$([string]$r.Profile)|$(@($ra) -join ',')|$([string]$r.Enabled)|$pr|$([string]$r.Name -replace '[\\r\\n|]+', ' ')|$([string]$r.DisplayName -replace '[\\r\\n]+', ' ')"
+    "prompt $there|$([string]$r.Profile)|$(@($ra) -join ',')|$([string]$r.Enabled)|$($pr -replace '[\\r\\n|]+', ' ')|$([string]$r.Name -replace '[\\r\\n|]+', ' ')|$([string]$r.DisplayName -replace '[\\r\\n]+', ' ')"
   } catch { "prompt unread|||||$($r.Name -replace '[\\r\\n|]+', ' ')|$($_.Exception.Message -replace '\\s+', ' ')" }
 }
 `;

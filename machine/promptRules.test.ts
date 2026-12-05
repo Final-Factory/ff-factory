@@ -81,7 +81,7 @@ test('w8275: said on list_machines for a Windows daemon that reads it, never dri
   assert.equal(helperDrift(flags, 'enforce').filter((d) => d.startsWith('promptRules 68 rules')).length, 1, 'enforce would make it drift');
   assert.equal(helperFlags(P, parseHelperBaseline([...base, 'stale=0'].join('\r\n')), true, 'ok')['install.promptRules'], 'none');
   assert.equal(helperFlags(P, undefined, true, 'ok')['install.promptRules'], 'unread: the firewall read failed', 'a failed read is said');
-  assert.match(promptRulesLine('win32', flags)!, /^Windows-prompt firewall rules \(w8275, warn only: nothing is removed until lothsahn's go\): 68 rules on 66 programs/);
+  assert.match(promptRulesLine('win32', flags)!, /^Windows-prompt firewall rules \(w8275, warn only: this list removes nothing until lothsahn's go; the firewall step still removes such rules on the install's own slot and editor programs, as before\): 68 rules on 66 programs/);
   assert.equal(promptRulesLine('win32', { 'install.promptRules': 'none' }), 'Windows-prompt firewall rules (w8275): none');
   assert.equal(promptRulesLine('win32', {}), undefined, 'an older daemon says nothing');
   assert.equal(promptRulesLine('darwin', { 'install.promptRules': 'none' }), undefined);

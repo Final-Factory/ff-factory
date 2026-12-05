@@ -244,7 +244,7 @@ export const PROMPT_RULES_SHOWN = 12;
 export function promptRulesValue(rules: PromptRule[]): string {
   if (!rules.length) return 'none';
   const read = rules.filter((r) => r.there !== 'unread');
-  if (!read.length) return `unread: ${[...new Set(rules.map((r) => r.name))].join('; ')}`;
+  if (!read.length) return `unread: ${[...new Set(rules.map((r) => r.name))].join('; ')}`.slice(0, PROMPT_RULES_MAX);
   const progs = new Set(read.map((r) => r.program.toLowerCase())).size;
   const open = read.filter(promptRuleOpen).length;
   const gone = read.filter((r) => r.there === 'gone').length;
@@ -278,7 +278,7 @@ export function promptRulesLine(platform: string | undefined, flags: Record<stri
   const v = flags?.['install.promptRules'];
   if (platform !== 'win32' || !v) return undefined;
   if (v === 'none' || v.startsWith('unread')) return `Windows-prompt firewall rules (w8275): ${v}`;
-  return `Windows-prompt firewall rules (w8275, ${PROMPT_RULES_STAGE === 'warn' ? "warn only: nothing is removed until lothsahn's go" : 'enforce'}): ${v}`;
+  return `Windows-prompt firewall rules (w8275, ${PROMPT_RULES_STAGE === 'warn' ? "warn only: this list removes nothing until lothsahn's go; the firewall step still removes such rules on the install's own slot and editor programs, as before" : 'enforce'}): ${v}`;
 }
 
 /** w8386: the word for programs an enabled Block rule beats (a Windows prompt's; firewall.ps1's rebuild removes it for its own paths). */
