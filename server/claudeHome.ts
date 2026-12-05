@@ -29,10 +29,10 @@
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { isLink, removeLink } from './fsLink.ts';
+import { createOnly, isLink, removeLink } from './fsLink.ts';
 
 /** The folder the daemon moved its agents from (the person's ~/.claude); set only by moveClaudeHome. */
 export const LEGACY_VAR = 'FF_CLAUDE_LEGACY_DIR';
@@ -409,15 +409,27 @@ export function readOwnJson(file: string): Record<string, unknown> | undefined {
   }
 }
 
-/** `content` written to `file` by a new name beside it ('wx': never through a link a worker planted there) renamed in. */
-function writeBeside(file: string, content: string, stamp: string): void {
-  const tmp = `${file}.writing-${process.pid}-${stamp}`;
+/**
+ * `content` written to `file` by a new name beside it, renamed in. The name has 24 random hex characters (w8332): a worker
+ * can write the folder, and on Windows 'wx' follows a junction or a dangling file link planted at a name it could guess (the
+ * pid and a time, before) and makes its target (measured in CI, w8299). Only a temp this call made is removed on failure.
+ */
+export function writeBeside(file: string, content: string, stamp: string): void {
+  const tmp = `${file}.writing-${stamp}-${randomBytes(12).toString('hex')}`;
+  let made = false;
   try {
-    fs.writeFileSync(tmp, content, { flag: 'wx' });
+    const fd = fs.openSync(tmp, 'wx');
+    made = true;
+    try {
+      fs.writeFileSync(fd, content);
+    } finally {
+      fs.closeSync(fd);
+    }
     // A rename replaces the name only: a link standing at `file` goes, what it led to is never touched.
     fs.renameSync(tmp, file);
+    made = false;
   } finally {
-    fs.rmSync(tmp, { force: true });
+    if (made) fs.rmSync(tmp, { force: true });
   }
 }
 
@@ -1128,7 +1140,7 @@ export function carrySettings(legacy: string, dir: string): string {
   } catch {
     // none, or not JSON: nothing to carry; the marker still goes, so a later one of the person's is not taken
     try {
-      fs.writeFileSync(marker, `${new Date().toISOString()} no legacy settings.json\n`, { flag: 'wx' });
+      createOnly(marker, `${new Date().toISOString()} no legacy settings.json\n`); // w8332: never through a planted link
     } catch {
       // read-only: tried again next start
     }
@@ -1155,7 +1167,7 @@ export function carrySettings(legacy: string, dir: string): string {
   }
   try {
     if (keys.length) writeBeside(to, JSON.stringify(dst, null, 2) + '\n', String(Date.now()));
-    fs.writeFileSync(marker, `${new Date().toISOString()} carried from ${from}: ${keys.join(', ') || 'nothing new'}\n`, { flag: 'wx' });
+    createOnly(marker, `${new Date().toISOString()} carried from ${from}: ${keys.join(', ') || 'nothing new'}\n`);
   } catch (e) {
     return `not carried (${(e as Error).message})`;
   }
