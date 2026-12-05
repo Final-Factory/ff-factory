@@ -601,6 +601,27 @@ it running, mid-turn or idle. The next daemon takes it back.
   message reaches the running process, and the restart comes with a later one. The first message of a process on other
   code than its last opens with an `[updated]` line (`updatedNote`): its system prompt and guard are the current ones,
   and where they differ from what it read earlier in the conversation, they win.
+- **Never while a night runs under it** (w8417). The nightly e2e run is a process of its worker's tree (`nohup ... &
+  disown` under its Bash tool), and on Windows of the agent's job object, which lets no process break away: stopping the
+  worker's idle process for the w1166 restart ended the night. That happened on LothDesktop on 2026-11-26, 11-27, 11-28 (w6962),
+  12-03 (w7915, w7932) and 12-05 (w8414: at 09:33:25Z the portal restarted worker 1dd88208 onto c4214e6 during w8398's
+  night). Now each daemon's `stats` report (every 15 s) carries `longRuns`: the live agents whose checkout (their spec's
+  cwd) a running night is in, read from the same state files a branch switch refuses on (`nightsIn`,
+  machine/switchHolds.ts; status "running", its pid alive, no older than 36 h), on every OS (machine/longRunHold.ts).
+  While its machine's report (no older than 5 minutes) names a worker, the portal holds the w1166 restart and the account
+  move (w1076) of it (`Agents.nightHolds`, logged once per night: "is not moved onto ... while night ... runs under its
+  process"). Its messages then go to the process it has, on the code it started on, and the move comes with its first
+  message after the night. The daemon holds its own restage too (`restageIfOther`), and the idle reap keeps it (`keepIdle`).
+  The moves of its work to another computer hold too (w8425, `MoveFacts.longRun` in server/resumeMove.ts `moveDecision`):
+  the w2046 room move fires on machine load as well ("N agents mid-turn on X", by the portal's count or its daemon's
+  refusal; in a test it moved a worker with a night at the first drain past MOVE_AFTER_MS after a daemon's refusal, and
+  past the w5942 home wait after the portal counted the cap full). Its message now waits for a seat on its own computer
+  and goes to the process it has. The deploy move (w5328) decides there too and resumes it where it is; the timed
+  pre-empt (`preemptVerdict`, a worker with no request left included) and the w3507 reclaim (`reclaimHold`) leave it be. This does not keep a night through a stop someone asks for, a pause, a usage
+  limit, a crash, an away move (its computer offline past the grace: its report is stale by then), a w2079 hand-over
+  of all its requests to other workers, a dispatcher's `stop_agent` (with `move_to` or not) or the w1668 urgent seat clearing.
+  The daemon-run route that takes the night out of the worker's tree is w6367 (`longRuns` in daemon.json, Windows,
+  [worker-fence.md](worker-fence.md)).
 - **A restart on new code starts a new host** (w2625). A host keeps its loaded code (`LOADED_CODE`, machine/VERSION) and
   the worker tools of the spec it started with (`toolsOf`, a hash of the tools its `CATALOG` serves), and its `host.json`
   says both. On 2026-10-30 w2618's worker bcd8d4e5 on BEAST had a host started at 19:51:45 MDT, during the daemon update

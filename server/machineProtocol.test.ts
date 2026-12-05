@@ -235,7 +235,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w8091 (no bump): `disk_usage_now` (portal to daemon) and `disk_usage_result` (daemon to portal), both new; an older daemon
 // has no case for disk_usage_now and drops it (the portal's disk_usage tool times out after 30 s and says the daemon is
 // older), and an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '43464a0bf7c4c409' };
+// w8417 (no bump): `longRuns` on `stats` (daemon to portal): the live agents a night runs under, optional; an older portal
+// drops it, and from an older daemon none comes, so the portal holds no move (as before).
+const DECIDED = { protocol: 9, fingerprint: '8f85583cfd0b3de6' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

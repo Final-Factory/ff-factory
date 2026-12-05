@@ -327,6 +327,7 @@ export function cacheLines(d: FfuSlotDeps, id: string, cargoHome?: string, fresh
   return compileCacheLines({
     slot: id,
     checkout: slotCheckout(d.root, id),
+    targetDir: slotTarget(d.root, id),
     ...(cargoHome ? { cargoHome } : {}),
     platform: c.platform ?? process.platform,
     arch: c.arch ?? process.arch,

@@ -2578,8 +2578,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // w6913, "Close it to tailscale on all workers now") and ffu-server; with the admin key, in the same one prompt. Every
   // install and every update takes this step (w6913: updating is running the installer again); root.json lists the
   // groups only once the step has made them, so a declined prompt never leaves a record of rules that are not there.
-  // w8386: with the machine's own unity_editor_root and unity_path (BEAST's sandboxes run unity-release's editor, which no
-  // Hub list names), as the daemon's check reads them (helperBaseline.ts readHelperBaseline).
+  // w8386: with the machine's own unity_editor_root and unity_path when daemon.json sets them (an editor no Hub list
+  // names), as the daemon's check reads them (helperBaseline.ts readHelperBaseline).
   const editors = isWin && o.firewall ? unityEditors(f.probe.home, undefined, undefined, editorWhereOf(o, l.daemon)) : [];
   const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
   const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);

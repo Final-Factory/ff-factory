@@ -340,12 +340,31 @@ export const readableDir = (dir: string): boolean => {
   }
 };
 
+/**
+ * The slot's SCCACHE_BASEDIRS: its checkout, its CARGO_HOME, and (w8324) the folder that holds its target when that folder is
+ * named `target`, so its paths strip the way a CI checkout's `<checkout>/target` does (sccache strips the longest base dir, so
+ * the checkout, inside that folder, still strips to its own relative paths). Measured on BEAST, a clean slot build against the
+ * CI-seeded cache: 361 Rust hits / 68 misses without it, 400 / 29 with it.
+ */
+export function slotBasedirs(i: Pick<CompileCacheLinesInput, 'checkout' | 'cargoHome' | 'targetDir'>): string[] {
+  const t = i.targetDir ? fwd(i.targetDir).replace(/\/+$/, '') : undefined;
+  const holder = t && path.posix.basename(t) === 'target' ? path.posix.dirname(t) : undefined;
+  return [i.checkout, ...(i.cargoHome ? [i.cargoHome] : []), ...(holder ? [holder] : [])].map(fwd);
+}
+
 export interface CompileCacheLinesInput {
   /** The slot's id (`slot3`): on Windows its number picks its port among env.ports. */
   slot: string;
   /** The slot's checkout, and the CARGO_HOME it builds with, as written in the other exports ('/'-separated). */
   checkout: string;
   cargoHome?: string;
+  /**
+   * w8324: the slot's CARGO_TARGET_DIR ('/'-separated). When its folder is named `target`, the folder that holds it is a base dir
+   * too: CI builds with no CARGO_TARGET_DIR, so its target is `<checkout>/target`, inside its base dir, and the OUT_DIR paths of
+   * build scripts (`<target>/<profile>/build/<crate>-<hash>/out`) strip to `target/...`. A slot's target sits beside its checkout
+   * (`slotN/target`, outside it), so without this they kept the slot's own path and missed every CI entry that named one.
+   */
+  targetDir?: string;
   platform: NodeJS.Platform;
   /** w8433: the CPU (process.arch by default), which names the host target's RUSTFLAGS variable the remap goes in. */
   arch?: string;
@@ -453,7 +472,7 @@ const spell = (x: string, platform: NodeJS.Platform) => {
 };
 const sameDir = (a: string, b: string, platform: NodeJS.Platform) => spell(a, platform) === spell(b, platform);
 
-/** Whether the server's `basedirs` are the slot's SCCACHE_BASEDIRS (its checkout and CARGO_HOME, so one slot's and no other's). */
+/** Whether the server's `basedirs` are the slot's SCCACHE_BASEDIRS (its checkout, CARGO_HOME and target's folder, so one slot's and no other's). */
 function sameBasedirs(got: unknown, want: string | undefined, platform: NodeJS.Platform): boolean {
   if (!want || !Array.isArray(got) || !got.every((x) => typeof x === 'string')) return false;
   const w = want.split(platform === 'win32' ? ';' : ':').filter(Boolean).map((x) => spell(x, platform)).sort();
@@ -466,8 +485,8 @@ function sameBasedirs(got: unknown, want: string | undefined, platform: NodeJS.P
  * (effective_cache_mode the one the slot's SCCACHE_LOCAL_RW_MODE asks for, "ReadWrite" or "ReadOnly": it is null when the program found no server and printed empty stats with exit 0), the
  * pinned version, and its place the slot's. On the local level alone that is cache_location, `Local disk: "<SCCACHE_DIR>"`. With
  * a remote level (the slot's conf file, SCCACHE_CONF, holds one) cache_location is only "Multi-level (2 levels)", which names no folder, so the
- * identity is the server's `basedirs` (sccache adds a trailing slash to each) against the slot's SCCACHE_BASEDIRS, its own
- * checkout, on both paths: since w8290 a runner's server writes the same folder in the same mode, so only its basedirs (the
+ * identity is the server's `basedirs` (sccache adds a trailing slash to each) against the slot's SCCACHE_BASEDIRS (its own
+ * checkout, CARGO_HOME and, since w8324, its target's folder: a server of the slot's older list is refused, so `take` starts it again), on both paths: since w8290 a runner's server writes the same folder in the same mode, so only its basedirs (the
  * runner's checkout) tell it from the slot's. A server of the other mode (one from before w8290, or from before sharedLock
  * changed) is refused, so `take` starts the slot's again. A server of another place or another checkout is refused. `ms` caps it. Never throws.
  */
@@ -663,7 +682,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   const sep = i.platform === 'win32' ? ';' : ':';
   const writable = (i.dirWritable ?? writableDir)(dir);
   if (!writable) i.say(`ffu-slot: the compile cache folder ${fwd(dir)} is not writable from this slot: this build reads it and writes nothing there\n`);
-  const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), at, i.env.gb, writable);
+  const local = slotLocalPairs(dir, slotBasedirs(i).join(sep), at, i.env.gb, writable);
   // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
   // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check
   // with no timeout, runs again after every miss, READ_ONLY too: a stalled server would hang the build, so it is off (the probe

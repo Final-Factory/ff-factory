@@ -30,6 +30,7 @@ import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { StallProfiler } from '../server/stallProfile.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
+import { raiseDaemonPriority } from './daemonPriority.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfReboot, writeAlive, type PortalUnreachable } from './selfReboot.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile } from '../server/safeGit.ts';
@@ -70,6 +71,7 @@ import { isLightId, LightFolders } from './lightFolders.ts';
 import { SandboxPool, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
+import { longRunHolds, type LongRunHold } from './longRunHold.ts';
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
@@ -3378,6 +3380,8 @@ export class Daemon {
     // w5973 (w5998's review): the trusted bench copy is fetched at start, so the first tickets find it.
     if (this.cfg.root) void refreshTrustedBenchAsync({ appDir: appDirOfConfig(this.cfg), background: true }, this.cfg.root);
     this.timers.push(setInterval(loopLabel('timer warmScopeProbes', () => void warmScopeProbes()), 60_000));
+    // w8416: a machine whose cores are all busy starved this loop past the portal's 45 s ping (BEAST, 2026-12-05); run above Normal.
+    log(raiseDaemonPriority());
     this.loopWatch = new LoopWatch({ log: (l) => log(l), who: 'the daemon', stallLogMs: DAEMON_STALL_LOG_MS }).start();
     // w6555: BEAST's loop was held 891 s on 2026-11-27 (w6546) and its log said nothing until it ended; this thread says it during.
     const fw = freezeWatchSettings(this.cfg.freezeWatch);
@@ -4279,7 +4283,8 @@ export class Daemon {
       // Its ffu build slots (w5912): the machine view and list_sandboxes show who holds each, and which holds are stale.
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
-      this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census() });
+      // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
+      this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds() });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -7040,6 +7045,11 @@ export class Daemon {
       // w6287: an adopted host's agent keeps the sharedLock environment it started on; restaged between turns when on.
       lockEnv: () => this.lockEnvFor(holder.e?.spec?.sandbox),
       restageMode: () => restageModeOf(this.cfg.hostRestage),
+      // w8417: a night running in its checkout keeps its agent from a restage, which would end the night with it.
+      longRun: () => {
+        const cwd = holder.e?.spec?.cwd;
+        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c))[0]?.what : undefined;
+      },
       editorUp: () => {
         const sb = holder.e?.spec?.sandbox;
         return sb ? this.pool.editorUp(sb) : undefined;
@@ -7158,6 +7168,29 @@ export class Daemon {
 
   private liveCount() {
     return [...this.entries.values()].filter((e) => e.s.live).length;
+  }
+
+  /** w8417: the nights running in a checkout, from this machine's nightly roots (any OS). */
+  private nightsUnder(checkout: string) {
+    const platform = machinePlatformOf(process.platform);
+    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
+    return nightsIn({ roots, checkout, platform, alive: isAlive, now: Date.now() });
+  }
+
+  /**
+   * w8417: its live agents whose checkout a night runs in, with each stats report: the portal skips the between-turns moves
+   * (w1166 new code, w1076 another account, which a w1745 token switch's resend takes) that would stop their process and the night with it.
+   */
+  private longRunHolds(): LongRunHold[] {
+    try {
+      return longRunHolds(
+        [...this.entries].map(([session, e]) => ({ session, cwd: e.spec?.cwd, live: e.s.live })),
+        (cwd) => this.nightsUnder(cwd),
+      );
+    } catch (e) {
+      log(`long-run holds (w8417): ${(e as Error).message}`);
+      return [];
+    }
   }
 
   /**
