@@ -274,6 +274,13 @@ The profile (`seatbeltProfile`): `(allow default)`, `(deny file-write*)`, then a
 | `~/Library/Logs/Unity`, `~/Library/Unity/licenses` | the licensing client's logs and entitlement cache |
 | `~/Library/Caches/com.unity3d.UnityEditor` | Unity's per-user GI cache, Bee cache and `CurlRequestCache.db`: a fenced player build logged "Failed to create GICache directory at the default location" 81,224 times |
 
+Hard links follow writes (w8297): `(deny file-link)` comes with `(deny file-write*)` and every allow or deny of writes
+below carries `file-link` too, so a worker can make a hard link only to a file where it may write. Seatbelt checks
+`file-link` on the link's source; with `(allow default)` a worker could give a file outside the root a second name inside
+it, and a process outside the fence that writes that name (a CI runner's sccache server rewriting `CACHEDIR.TAG` in the
+machine compile cache) would write the file. Landlock refuses such a link by itself, Windows' integrity label too
+(docs/ffu-sandboxes.md "The compile cache"). Test: `server/w8297LinkFence.test.ts`, live on macOS and Linux in CI.
+
 and then takes write back from `<CLAUDE_CONFIG_DIR>/projects` but the process's own conversation (`<id>.jsonl` in any
 project folder and its `<id>/` folder; w5563, docs/transcript-seal.md), and from `<root>/daemon`, `<root>/secrets`,
 `<root>/claude-medium` (the Medium agents' Claude folder, w5543), `<root>/cache-medium` (their uv cache, w5565),

@@ -122,8 +122,8 @@ export function ownTranscriptRules(o: OwnTranscript): string[] {
   const p = rx(o.projects);
   return [
     ";; other conversations' transcripts are read-only (w5563, docs/transcript-seal.md)",
-    `(deny file-write* (subpath ${lit(o.projects)}))`,
-    `(allow file-write* (regex #"^${p}/[^/]+/${o.sid}\\.jsonl$") (regex #"^${p}/[^/]+/${o.sid}(/|$)"))`,
+    `(deny file-link file-write* (subpath ${lit(o.projects)}))`,
+    `(allow file-link file-write* (regex #"^${p}/[^/]+/${o.sid}\\.jsonl$") (regex #"^${p}/[^/]+/${o.sid}(/|$)"))`,
   ];
 }
 
@@ -185,6 +185,17 @@ export function sccacheRules(root: string, holder?: string): string[] {
 }
 
 
+/**
+ * w8297: a hard link's source must be a file the worker may write. Seatbelt checks file-link on the link's source, and
+ * `(allow default)` allowed it everywhere, so a worker could hard-link a file it may only read (in the home folder, say) into
+ * a folder it writes: a hard link is the same file, so a process that writes the link's path (the CI runners' sccache server
+ * on the machine's compile cache folder, rewriting CACHEDIR.TAG) writes that file, and a path fence cannot tell. So every
+ * link is refused, then given back wherever writes are (each `(allow file-write*` of the profile carries file-link, each deny
+ * too). Measured on CI's macOS runner (ci-actions test-rust-cache-planted.sh, server/w8297LinkFence.test.ts). A tool that
+ * hard-links from a read-only place falls back to a copy (git's local clone without --local, pnpm, cargo).
+ */
+export const LINK_RULES = [';; hard links only from where writes are allowed (w8297)', '(deny file-link)'];
+
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
   const extra = (f.extraWritable ?? []).filter((p) => mac.isAbsolute(p));
@@ -193,8 +204,9 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     '(allow default)',
     ';; Every file write is refused, except below. Later rules win.',
     '(deny file-write*)',
+    ...LINK_RULES,
     ';; only the root folders workers write (w5569): a portal, an instances folder or a new root folder stays read-only',
-    '(allow file-write*',
+    '(allow file-link file-write*',
     ...(f.open ?? openChildren(f.root)).map((c) => `  (subpath ${lit(mac.join(f.root, c))})`),
     ')',
     ';; device nodes every shell writes to',
@@ -202,9 +214,9 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     '  (literal "/dev/dtracehelper") (literal "/dev/random") (literal "/dev/urandom")',
     '  (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/[0-9]+$"))',
     ';; per-user Darwin temp and cache folders: system frameworks (Metal, CoreServices) write there with no setting',
-    `(allow file-write* (subpath ${lit(f.darwinTemp)}) (subpath ${lit(f.darwinCache)}))`,
+    `(allow file-link file-write* (subpath ${lit(f.darwinTemp)}) (subpath ${lit(f.darwinCache)}))`,
     ';; named exceptions with no setting (docs/worker-root.md 2.7)',
-    '(allow file-write*',
+    '(allow file-link file-write*',
     `  (subpath ${lit(home('.ff-factory/unity-slots'))})`,
     `  (subpath ${lit(home('.unity-mcp'))})`,
     ...extra.map((p) => `  (subpath ${lit(p)})`),
@@ -221,7 +233,7 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     `  (subpath ${lit(home('Library/Caches/com.unity3d.UnityEditor'))}))`,
     ...(own ? ownTranscriptRules(own) : []),
     ';; inside the root, read-only for workers',
-    '(deny file-write*',
+    '(deny file-link file-write*',
     ...READ_ONLY_IN_ROOT.subpaths.map((p) => `  (subpath ${lit(mac.join(f.root, p))})`),
     ...READ_ONLY_IN_ROOT.files.map((p) => `  (literal ${lit(mac.join(f.root, p))})`),
     ...(f.appDir && f.appDir !== mac.join(f.root, 'daemon') ? [`  (subpath ${lit(f.appDir)})`] : []),

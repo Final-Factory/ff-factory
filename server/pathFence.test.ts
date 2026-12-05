@@ -44,8 +44,8 @@ test('w5863: the enforced shims folder is one both fences already keep read-only
   // Seatbelt is macOS's, so its profile takes a POSIX root on every runner (path.resolve adds a drive letter on Windows).
   const f: WorkerFence = { kind: 'seatbelt', root: '/home/u/ffw', home: '/Users/u', darwinTemp: '/private/var/folders/x/T', darwinCache: '/private/var/folders/x/C' };
   const sb = seatbeltProfile(f);
-  const deny = sb.lastIndexOf('(deny file-write*');
-  assert.ok(deny > sb.indexOf('(allow file-write*'), 'the deny comes after the allows (later rules win)');
+  const deny = sb.lastIndexOf('(deny file-link file-write*\n');
+  assert.ok(deny > sb.indexOf('(allow file-link file-write*'), 'the deny comes after the allows (later rules win)');
   assert.ok(sb.slice(deny).includes(`(subpath "${path.posix.join('/home/u/ffw', 'tools-medium')}")`), 'tools-medium is in the deny block');
 });
 

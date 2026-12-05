@@ -740,7 +740,27 @@ reachable. Workers off that LAN build as they did before.
   link at that name), so a folder a worker can write lets the worker have a runner overwrite files outside the fence. Under
   `off` and `warn` (the default) the folder is a worker's to write, so that route is open there; it was before w8290 too, but
   then only a push to main ran an unfenced server on the folder, and now every CI job does, so the window is wider (and an
-  unfenced server may also make `<k0>/<k1>` and write entries through a link planted there, a guess). It is a follow-up (fence the runners' sccache, or a patched one that follows no link).
+  unfenced server may also make `<k0>/<k1>` and write entries through a link planted there, a guess).
+  **Since w8297 that route is closed by fencing the runners, not the workers: slots keep writing the folder** (lothsahn's
+  w8290 choice stands; `sharedLock` `on` by default, which would also have closed it, would have taken the slots' writes
+  away). On macOS and Linux ci-actions' `rust-cache.sh` starts the runner's sccache server on the machine folder inside a
+  write fence of its own: Linux `python3 -I <FF_COMPILE_CACHE_FENCE> --rw /dev --rw /proc --rw <folders> --` (the daemon's
+  `machine/ff-landlock.py`, which the daemon names in the runner cache file, `withRunnerFence`), macOS `sandbox-exec` with
+  `(allow default)(deny file-write*)` and the same folders. The folders are the machine folder, the job's temp folder,
+  its workspace and its target: a link planted in the cache can lead only into the job's own folders, with sccache's fixed
+  `CACHEDIR.TAG` text or an entry. Landlock's rules hold on the folder itself, not the path, so a link swapped in while the
+  server runs is refused too. Where no fence can be made the job does not use the machine folder (fails closed, its own
+  folder only). The job's own `SCCACHE_DIR` is its own folder, so a server a client starts by itself never gets the
+  machine folder. The stop step's copy and trim run in a fence that writes only the machine folder and the job's temp.
+  **Windows needs no fence** (measured on LothDesktop, w8297): a Low-integrity worker cannot make a symlink, a junction or
+  a mount point to a folder it cannot write, nor a hard link to such a file (each refused). **Hard links on macOS and
+  Linux:** a hard link is the file itself, which a path fence cannot tell from one inside it, so the worker fence refuses
+  to make one to a file it cannot write: Landlock refuses a link across folders that are not both granted (every ABI);
+  macOS Seatbelt checks `file-link` on the source, which `(allow default)` allowed, so since w8297 the worker profile
+  denies it and gives it back only where it allows writes (`LINK_RULES`, docs/worker-fence.md). Proven on each OS by
+  ci-actions' `test-rust-cache-planted.sh` (a link at `CACHEDIR.TAG`, at the entry folders, and a racing swap, against a
+  control with an unfenced server that does write outside) and `server/w8297LinkFence.test.ts`. **Left open:** a runner's
+  job runs a pull request's own code unfenced, as before; the fence keeps the cache from being a lever, not the job.
   `worker.ts tools` makes it.
   **Several writers on one folder.** sccache 0.20.1's disk level expects one server per folder (upstream #407: sharing one
   disk cache across servers is "not a supported use case"). Each server indexes the folder at its first compile (measured:

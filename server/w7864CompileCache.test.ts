@@ -2419,7 +2419,7 @@ test('runnerWorkFolder: .runner\'s workFolder resolved against the runner\'s fol
   assert.equal(at({ 'V:\\ffw\\r1\\.runner': '{"workFolder":"W:\\\\jobs"}' }, 'win32', 'V:\\ffw\\r1'), 'W:\\jobs');
 });
 
-test('runnerCacheText: the five names, one KEY=value line each, nothing while there is no sccache placed', () => {
+test('runnerCacheText: the six names, one KEY=value line each, nothing while there is no sccache placed', () => {
   assert.equal(runnerCacheText([]), undefined, 'not ready');
   assert.equal(runnerCacheText(COMPILE_CACHE_ENV.map((k) => [k, ''])), undefined, 'off');
   assert.equal(runnerCacheText([['FF_SCCACHE', '/s/sccache'], ['FF_COMPILE_CACHE_DIR', '/c'], ['FF_COMPILE_CACHE_GB', '10'], ['FF_COMPILE_CACHE_URL', '']]), 'FF_COMPILE_CACHE_DIR=/c\nFF_COMPILE_CACHE_GB=10\nFF_SCCACHE=/s/sccache\n', 'no url, no port: those lines are not there');
@@ -2428,8 +2428,9 @@ test('runnerCacheText: the five names, one KEY=value line each, nothing while th
     'FF_COMPILE_CACHE_URL=http://h:1\nFF_COMPILE_CACHE_DIR=D:\\ffw\\cache\\sccache\nFF_COMPILE_CACHE_GB=7\nFF_SCCACHE=D:\\ffw\\tools\\sccache.exe\nFF_SCCACHE_PORT=4301\n',
     'the fixed order, whatever the pairs\' order; a Windows path as it is',
   );
-  assert.deepEqual(RUNNER_CACHE_NAMES, ['FF_COMPILE_CACHE_URL', 'FF_COMPILE_CACHE_DIR', 'FF_COMPILE_CACHE_GB', 'FF_SCCACHE', 'FF_SCCACHE_PORT']);
-  assert.ok(RUNNER_CACHE_NAMES.every((k) => (COMPILE_CACHE_ENV as readonly string[]).includes(k) || k === 'FF_SCCACHE_PORT'));
+  assert.deepEqual(RUNNER_CACHE_NAMES, ['FF_COMPILE_CACHE_URL', 'FF_COMPILE_CACHE_DIR', 'FF_COMPILE_CACHE_GB', 'FF_SCCACHE', 'FF_SCCACHE_PORT', 'FF_COMPILE_CACHE_FENCE']);
+  assert.ok(RUNNER_CACHE_NAMES.every((k) => (COMPILE_CACHE_ENV as readonly string[]).includes(k) || k === 'FF_SCCACHE_PORT' || k === 'FF_COMPILE_CACHE_FENCE'));
+  assert.equal(runnerCacheText([['FF_SCCACHE', '/s'], ['FF_COMPILE_CACHE_FENCE', '/app/machine/ff-landlock.py']]), 'FF_SCCACHE=/s\nFF_COMPILE_CACHE_FENCE=/app/machine/ff-landlock.py\n', 'w8297: the fence is written last');
   assert.equal(runnerCacheText([['FF_SCCACHE', '/s'], ['FF_COMPILE_CACHE_DIR', '/a\nFF_SCCACHE=/evil']]), 'FF_SCCACHE=/s\n', 'a value with a line break is left out, never a second line');
   assert.equal(RUNNER_CACHE_FILE, '.ff-compile-cache.env');
 });

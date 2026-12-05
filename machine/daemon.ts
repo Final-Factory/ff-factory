@@ -149,7 +149,7 @@ import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResum
 import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerPort } from './compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -1835,7 +1835,8 @@ export class Daemon {
         serves: (root) => isFfuRunner(readRegistration(root)),
         runners: async () => (await placeRunners()).filter((r) => owners.mine(r.root, process.platform === 'linux' ? 'runner units' : 'runner env')),
         // w8066: none where a fenced worker could still reach a runner's server (runnerCacheSafe): the file is then removed
-        env: (root) => (this.runnerCacheSafe() ? withRunnerPort(runnerPairs(compileEnv(), runnerSccache), root, compilePorts, process.platform) : []),
+        // w8297: on Linux with the fence the job's server and stop step run in (withRunnerFence)
+        env: (root) => (this.runnerCacheSafe() ? withRunnerPort(withRunnerFence(runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK), root, compilePorts, process.platform) : []),
         log,
       });
     }

@@ -193,6 +193,21 @@ export function runnerPairs(pairs: [string, string][], own: () => string | undef
 }
 
 /**
+ * w8297: on Linux, runnerPairs' pairs plus FF_COMPILE_CACHE_FENCE, the daemon's own ff-landlock.py (FF_LANDLOCK, in the app
+ * folder, which no worker can write). ci-actions' rust-cache.sh runs the job's sccache server on the machine's folder, and its
+ * stop step's copy and trim, in that fence, writing only that folder and the job's own: a link a worker planted in the folder
+ * under sharedLock off or warn (at CACHEDIR.TAG, at an entry folder, or swapped in during the job) leads them nowhere else. A
+ * Linux runner given no fence does not use the machine's folder (rust-cache.sh fails closed). macOS: rust-cache.sh uses
+ * /usr/bin/sandbox-exec, so no name is given. Windows: none is needed (a worker at Low integrity cannot make such a link,
+ * measured on LothDesktop: docs/ffu-sandboxes.md "The compile cache"). The cleared pairs of `off` get the name empty.
+ */
+export function withRunnerFence(pairs: [string, string][], platform: NodeJS.Platform, fence: string): [string, string][] {
+  if (platform !== 'linux' || !pairs.length) return pairs;
+  const on = pairs.some(([k, v]) => k === 'FF_SCCACHE' && v);
+  return [...pairs, ['FF_COMPILE_CACHE_FENCE', on ? fence : '']];
+}
+
+/**
  * compileCacheEnv's pairs plus this runner's FF_SCCACHE_PORT (empty when the pairs are the cleared ones of `off`; left out when
  * no port could be given, so the runner's own stays); no pairs, no port. The port is the runner folder's entry of the machine's registry, allocated on first use.
  */
