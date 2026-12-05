@@ -32,7 +32,7 @@ test('w5746: the status folder of a worker-started editor is one every worker fe
   const profile = seatbeltProfile({ kind: 'seatbelt', root: '/r', home: '/Users/u', darwinTemp: '/t', darwinCache: '/c', readOff: true });
   assert.match(profile, /\(subpath "\/Users\/u\/\.unity-mcp"\)/);
   assert.match(profile, /\(subpath "\/r\/home"\)/);
-  const deny = profile.slice(profile.lastIndexOf('(deny file-write*'));
+  const deny = profile.slice(profile.lastIndexOf('(deny file-link file-write*\n'));
   assert.doesNotMatch(deny, /unity-mcp|"\/r\/home"/);
 });
 

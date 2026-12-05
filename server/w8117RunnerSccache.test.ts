@@ -84,6 +84,6 @@ test('a swapped and restamped tools/ program never reaches a runner\'s env file:
 
 test('the daemon writes the runners\' files from runnerPairs with its own copy', () => {
   const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
-  assert.match(src, /env: \(root\) => \(this\.runnerCacheSafe\(\) \? withRunnerPort\(runnerPairs\(compileEnv\(\), runnerSccache\), root, compilePorts, process\.platform\)/);
+  assert.match(src, /env: \(root\) => \(this\.runnerCacheSafe\(\) \? withRunnerPort\(withRunnerFence\(runnerPairs\(compileEnv\(\), runnerSccache\), process\.platform, FF_LANDLOCK\), root, compilePorts, process\.platform\)/);
   assert.match(src, /const runnerSccache = daemonOwnSccache\(appDirOfConfig\(cfg\),/);
 });

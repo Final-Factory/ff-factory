@@ -724,15 +724,15 @@ reachable. Workers off that LAN build as they did before.
   ffu build writes it** since w8290: the CI runners' jobs (ci-actions' `rust-cache` action, READ_WRITE for every job; a push to
   main still fills a private folder first, uploads it and copies it in) and the slots' sccache servers (READ_WRITE, capped at
   daemon.json's `gb`). **Who deletes in it.** A slot's server evicts to the cap; it runs inside its holder's fence, so it
-  can delete only what that worker could. A runner's server, which runs outside any fence, never evicts there (its cap is
+  can delete only what that worker could. A runner's server (in a write fence on macOS and Linux since w8297, below; in none on Windows) never evicts there (its cap is
   1000000G): sccache deletes by the paths it indexed, and a link a worker swapped in after the index was made would have it
   delete outside the folder (review w8290, read from the sccache 0.20.1 source: lru_disk_cache removes by the indexed path). The job's stop step holds the folder to `gb` instead (ci-actions `rust-cache.sh`
   trim_files): from inside the folder, it lists only sccache's entry layout (`<k0>/<k1>/<64-hex key>` and `preprocessor/<k0>/<k1>/<key>`) with a `find` that
   follows no link, and deletes each file from inside its own folder, so neither a link in the folder nor a name with a
   newline in it takes a delete outside (checks, not locks: where a worker can write the folder, one that swaps a link in and
-  out while the trim runs can still redirect one, measured 10 in 16,595, as it can sccache's own writes; part of the
-  follow-up below); the copy of a main push writes the same way, to a fresh random temp name opened with noclobber
-  (which refuses a regular file or a link to one there), then hard-linked to its key. A machine folder that is itself a link is not used. **Under `sharedLock` on the folder stays locked** like the seeds
+  out while the trim runs can still redirect one, measured 10 in 16,595, as it can sccache's own writes; since w8297 the
+  write fence keeps any such redirect in the folder and the job's own folders on macOS and Linux, below); the copy of a main push writes the same way, to a fresh random temp name opened with noclobber
+  (which refuses a regular file or a link to one there), then renamed over its key (since w8297: a rename replaces a link there and never follows it). A machine folder that is itself a link is not used. **Under `sharedLock` on the folder stays locked** like the seeds
   (`SHARED_LOCK_CACHE_DIRS`), and a slot there reads it only: `take` tries to make and remove an empty folder in it, inside
   its fence, and when it cannot, the server is READ_ONLY with a cap of 1000000G, as every slot was before w8290 (it says
   "is locked (shared_lock on)"). Why not unlocked under `on` (review w8290, measured with sccache 0.20.1): an unfenced
@@ -740,7 +740,92 @@ reachable. Workers off that LAN build as they did before.
   link at that name), so a folder a worker can write lets the worker have a runner overwrite files outside the fence. Under
   `off` and `warn` (the default) the folder is a worker's to write, so that route is open there; it was before w8290 too, but
   then only a push to main ran an unfenced server on the folder, and now every CI job does, so the window is wider (and an
-  unfenced server may also make `<k0>/<k1>` and write entries through a link planted there, a guess). It is a follow-up (fence the runners' sccache, or a patched one that follows no link).
+  unfenced server may also make `<k0>/<k1>` and write entries through a link planted there, a guess).
+  **Since w8297 that route is closed on macOS and Linux by fencing the runners, not the workers (Windows below): slots keep writing the folder** (lothsahn's
+  w8290 choice stands; `sharedLock` `on` by default, which would also have closed it, would have taken the slots' writes
+  away). On macOS and Linux ci-actions' `rust-cache.sh` starts the runner's sccache server on the machine folder inside a
+  write fence of its own: Linux `python3 -I <FF_COMPILE_CACHE_FENCE> --rw /dev --rw /proc --rw <folders> --` (the daemon's
+  `machine/ff-landlock.py`, which the daemon names in the runner cache file, `withRunnerFence`), macOS `sandbox-exec` with
+  `(allow default)(deny file-write*)` and the same folders. The folders are the machine folder, the job's temp folder,
+  its workspace and its target (and `/dev`, `/proc` on Linux, the Darwin temp and cache folders on macOS, and the job's
+  TMPDIR, which FF Factory's runners set to a folder of their own): a link
+  planted in the cache can lead the server only there, the job's own folders, with sccache's fixed `CACHEDIR.TAG` text or
+  an entry (see "Left open" below). The machine folder's physical path is checked (refused if a link
+  made it differ from its grandparent's physical path and the two names: neither the folder nor the one that holds it,
+  `<root>/cache`, may be a link, since a macOS worker may write `<root>/cache` under `off` or `warn` and a swap there
+  would have moved the whole job to a folder of its choosing, measured on Linux with an atomic swap, review w8297 round 3)
+  and is then the fence's exact folder, never resolved again. On Linux it is granted with `--rw-nofollow`, which refuses
+  a link only at the last part of the path (each start of the server, the sweep, the copy and the trim runs the fence
+  again): a link at `<root>/cache` itself it does not see, and what keeps that swap out there is that a worker may not
+  rename `<root>/cache` (EACCES, measured by the review w8297 round 4), not the fence; the test's leg that swaps it passes
+  on Linux by its timing (the reviewer, holding each swap 2 ms, saw 1 of 150 runs moved with no such permission check),
+  so it does not prove the fence there. On macOS Seatbelt checks the path a write resolves to, so a link swapped in for
+  the folder or the one above it leads where the profile does not reach (from how Seatbelt checks, not measured with a
+  race on macOS). A fence must also refuse
+  a write in the folder that holds the machine folder before it is used (review w8297 B1: a fence built around where a
+  swapped link led would have granted the home folder). Before the server starts, and before the breaker starts it
+  again, a sweep in the narrow fence (the folder and a new empty folder of the fence's own in the job's temp folder, for
+  its count file) removes every file with a second name (a hard link made before the worker fences refused them), every
+  symbolic link, FIFO or other non-file, by `find -delete` (each by its name in the folder find holds open, never by its
+  path again: review w8297 N1 had `-exec rm` follow a folder swapped meanwhile into the job's temp folder), and writes
+  `CACHEDIR.TAG` (and `preprocessor/CACHEDIR.TAG`) with sccache's own bytes, through a new temp file renamed over the name
+  (a rename replaces a link there, never follows it: review w8297 N2), so the server, which rewrites it only when they
+  differ (lazily, at its first lookup), leaves it; on macOS the server's profile also denies writes to those two files. A system the script does not know gets no fence and
+  so no machine folder. Landlock's rules hold on the folder itself, not the path, so a link swapped in while the server
+  runs is refused too. The server's fence also grants the job's workspace and an absolute `CARGO_TARGET_DIR` set before
+  the start step: a target folder named only in `.cargo/config.toml` (no ffu workflow does) or set by a later step,
+  outside those, is not writable to the fenced compilers, and the build fails rather than writes outside. Where no fence can be made the job does not use the machine folder (fails closed, its own
+  folder only). The job's own `SCCACHE_DIR` is its own folder, so a server a client starts by itself never gets the
+  machine folder. The stop step's copy and trim run in a fence that writes only the machine folder and a new empty folder
+  of its own, and only on the physical path the start step handed on: if the folder or one above it now resolves anywhere
+  else, they leave it as it is (review w8297 S6). The start step makes a missing folder inside a fence that may write only the
+  folder that holds it, by the same checked physical path, so a link swapped in meanwhile leads the mkdir nowhere. A
+  sweep that does not finish in its time limit, finds the folder at another physical path or leaves such an entry behind
+  fails, and the folder is then unused: at the start the job keeps its own folder, and when the breaker starts the server
+  again it starts on the job's own folder instead (review w8297 round 4 S3, S4). Measured with the reviewer's atomic swap
+  (renameat2) of `<root>/cache` for a link racing 200 start steps, the folder there existing and not: 0 moved, 0 made
+  there (`test-rust-cache-planted.sh` has the same leg).
+  **Windows has no fence, and the link route stays open there, pending lothsahn's word on whether the wider route they accepted covers it** (measured on LothDesktop
+  and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`, w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
+  file it cannot write (both refused by the integrity label), nor a symbolic link at all, even one to a file in its
+  own folder (its token holds no SeCreateSymbolicLinkPrivilege, and Developer Mode's unprivileged route is not open to
+  it: measured in CI on GitHub's Windows runner with Developer Mode on, the test's diagnostic line). But it can move one that a
+  Medium process made in a Low folder of its own into the cache folder: measured in CI (review w8297 round 5 B1, the
+  test's diagnostic line), both a junction to a Medium folder, which takes its folder's Low label, and a hard link to a
+  Medium file, whose own Medium label does not stop the rename (the folder that holds it grants that). The daemon makes
+  such a junction in each slot home when `slotClaudeHome` is `warn` or `on` (`claudeHome.ts`, to the shared transcripts);
+  moved in, the runner's unfenced server would write entries through it. That route is not closed on Windows: the
+  runner's sccache port, which a Low worker can reach (w8219), already lets it have that Medium server run a compiler
+  path it names, a wider route than any link, which lothsahn accepted there (whether that covers this one waits on their word; "Do neither. Close this as an accepted risk
+  and enable the cache on windows", w8219). Closing the link route alone would buy nothing while that one is open;
+  closing both means a fence for the Windows runners (follow-up w8365). **Hard links on macOS and
+  Linux:** a hard link is the file itself, which a path fence cannot tell from one inside it, so the worker fence refuses
+  to make one to a file it cannot write: Landlock refuses a link across folders that are not both granted (every ABI);
+  macOS Seatbelt checks `file-link` on the source, which `(allow default)` allowed, so since w8297 the worker profile
+  denies it and gives it back only where it allows writes (`LINK_RULES`, docs/worker-fence.md). That is defence in depth:
+  on GitHub's macOS runner the hard link was refused under the profile as it was before w8297 too (measured, ci-actions
+  `test-rust-cache-planted.sh`), so whether an older profile ever let one through is not shown. The sweep is for links
+  workers can no longer reach, not for one a worker still holds: a hard link a worker made before the fences refused
+  it, kept in its own folder and renamed over `CACHEDIR.TAG` after the sweep, leads the fenced server's tag write to that
+  file (review w8297 round 4 B1), but that file is one the worker can already write through its own name for the link,
+  so it gains nothing (Linux, measured by the reviewer). Whether such links exist across the worker folders on macOS
+  and Linux is follow-up w8365's; on Windows they do, above. Proven on Linux and macOS by
+  ci-actions' `test-rust-cache-planted.sh` (a link at `CACHEDIR.TAG`, at the entry folders, and a racing swap, against a
+  control with an unfenced server that does write outside, and the machine folder itself swapped for a link to the home
+  folder, after the start step and racing the builds and stop steps, the two legs that race them checking that a job's server or copy was on the folder (the push copies landed under the entry-folder race on Linux only, so the copy is barely raced), and racing into the job's temp folder against the sweep)
+  and `server/w8297LinkFence.test.ts` (its live macOS `LINK_RULES` leg runs on GitHub's macOS runner in `worker-update.yml`, which fails if it was skipped). On Windows that test asserts the refusals (a Low junction, hard link or symbolic link out of the cache) and
+  only reports the move route as a diagnostic line (MOVED in CI), since whether that route stays open waits on lothsahn's word, above. **Left open:** a runner's job runs its own code unfenced, as before (a pull request's, a tag's, a manual,
+  culprit or repeat run's: every job's but a push to main's is code not yet merged).
+  And any job's server may write the job's own folders (its temp folders, workspace and target): a link a
+  worker re-plants in the machine folder after the sweep (at `CACHEDIR.TAG` or an entry folder), or a swap of the folder
+  itself while the server runs, can lead that server's tag or entry writes into them, and its deletes of `.sccachetmp*` files at its start (review
+  w8297 N3, round 4 N2). Beyond the job's
+  folders that fence grants only what workers may already write (`/dev` and `/proc` on Linux, the user's Darwin temp and
+  cache folders on macOS), and the writes are sccache's own: the fixed tag text, which can truncate a file there to it (a
+  denial of service, also of a workspace or target a later main push on the same runner reuses), or an entry; the job's
+  own unfenced code could write all of it already; on macOS the deny on `CACHEDIR.TAG` names the
+  path, and Seatbelt checks the resolved one, so it narrows nothing against a link there. So the fence keeps the machine
+  folder from leading a runner outside the job, not a job from being changed by a worker.
   `worker.ts tools` makes it.
   **Several writers on one folder.** sccache 0.20.1's disk level expects one server per folder (upstream #407: sharing one
   disk cache across servers is "not a supported use case"). Each server indexes the folder at its first compile (measured:

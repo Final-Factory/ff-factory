@@ -117,6 +117,7 @@ on:
       - 'server/sandboxes.test.ts'
       - 'server/sandboxes.ts'
       - 'server/toolsLabelsWin.test.ts'
+      - 'server/w8297LinkFence.test.ts'
       - 'server/sharedLock.test.ts'
       - 'server/removeTree.test.ts'
       - 'server/fakeRdTest.ts'

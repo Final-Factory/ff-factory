@@ -8,7 +8,7 @@ import { ownFolderUnder, pinnedOps, readRegularText, writeFresh, type PinnedOp }
  * ci-actions' rust-cache.sh reads it at the start of each job. Nothing is put in the runner's .env or service and nothing is ever
  * restarted for it: a change reaches the next job, and a port that is allocated late appears in the file later.
  *
- * KEY=value lines, the five names below only, a name with no value left out. The file is there only while the cache is on and the
+ * KEY=value lines, the six names below only, a name with no value left out. The file is there only while the cache is on and the
  * sccache is placed (FF_SCCACHE has a value); it is deleted when the cache is off or the program is not ready.
  *
  * Only a runner this daemon serves is given one: its folder AND its resolved work folder both inside the worker root, and (when the
@@ -28,8 +28,8 @@ import { ownFolderUnder, pinnedOps, readRegularText, writeFresh, type PinnedOp }
  */
 
 export const RUNNER_CACHE_FILE = '.ff-compile-cache.env';
-/** The names the file may hold (ci-actions' rust-cache.sh accepts these and no others). */
-export const RUNNER_CACHE_NAMES = ['FF_COMPILE_CACHE_URL', 'FF_COMPILE_CACHE_DIR', 'FF_COMPILE_CACHE_GB', 'FF_SCCACHE', 'FF_SCCACHE_PORT'] as const;
+/** The names the file may hold (ci-actions' rust-cache.sh accepts these and no others). FF_COMPILE_CACHE_FENCE (w8297): on Linux, the daemon's own ff-landlock.py, which the job's sccache server on the machine's folder and its stop step's copy and trim run in (withRunnerFence). */
+export const RUNNER_CACHE_NAMES = ['FF_COMPILE_CACHE_URL', 'FF_COMPILE_CACHE_DIR', 'FF_COMPILE_CACHE_GB', 'FF_SCCACHE', 'FF_SCCACHE_PORT', 'FF_COMPILE_CACHE_FENCE'] as const;
 
 /** The runner's work folder: `.runner`'s "workFolder" resolved against the runner's folder, `_work` when it says none. Undefined when `.runner` is not there (not a configured runner). */
 export function runnerWorkFolder(root: string, platform: NodeJS.Platform = process.platform, read: (file: string) => string | undefined = readText): string | undefined {
