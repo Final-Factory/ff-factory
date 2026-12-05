@@ -768,9 +768,9 @@ reachable. Workers off that LAN build as they did before.
   machine folder. The stop step's copy and trim run in a fence that writes only the machine folder and the job's temp.
   **Windows needs no fence** (measured on LothDesktop and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`,
   w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
-  file it cannot write (both refused by the integrity label), nor a symbolic link at all (its token holds no
-  SeCreateSymbolicLinkPrivilege; the test records that and whether Developer Mode, which lets unprivileged callers make
-  one, is on; whether Windows lets a Low token use Developer Mode's route is not measured). The runner's sccache
+  file it cannot write (both refused by the integrity label), nor a symbolic link at all, even one to a file in its
+  own folder (its token holds no SeCreateSymbolicLinkPrivilege, and Developer Mode's unprivileged route is not open to
+  it: measured in CI on GitHub's Windows runner with Developer Mode on, the test's diagnostic line). The runner's sccache
   port, which a Low worker can reach (w8219), is a wider route than any link and is accepted there. **Hard links on macOS and
   Linux:** a hard link is the file itself, which a path fence cannot tell from one inside it, so the worker fence refuses
   to make one to a file it cannot write: Landlock refuses a link across folders that are not both granted (every ABI);
