@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, cargoHomeRemapVar, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -30,7 +30,11 @@ import { reservePort } from './testPorts.ts';
  */
 
 /** What a take that sets up no cache says: nothing of an earlier take stays in the shell. */
-const unsetFor = (platform: NodeJS.Platform) => `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES, ...(platform === 'win32' ? [CARGO_HOME_REMAP_VAR] : [])].join(' ')}`;
+/** w8433: the remap's variable is named in it on every OS (on Linux it is CI's own, already there); `lines()` takes as x64. */
+const unsetFor = (platform: NodeJS.Platform, arch = 'x64') => {
+  const v = cargoHomeRemapVar(platform, arch);
+  return `unset RUSTC_WRAPPER ${[...SLOT_SCCACHE_NAMES, ...COMPILE_CACHE_CI_CARGO_NAMES, ...(v && !COMPILE_CACHE_CI_CARGO_NAMES.includes(v) ? [v] : [])].join(' ')}`;
+};
 /** The unset of `lines()`, which takes as Windows; a take of the real platform (process.platform) has `unsetFor` of its own. */
 const UNSET = unsetFor('win32');
 const OK = { ready: () => ({ ok: true, why: 'stamped' }) };
@@ -64,6 +68,7 @@ function lines(o: Partial<CompileCacheLinesInput> = {}) {
     checkout: '/w/ffu-sandboxes/slot3/ffu',
     cargoHome: '/w/cache/cargo',
     platform: 'win32',
+    arch: 'x64',
     env: ENV,
     probe: (u) => (probed.push(u), true),
     dirOk: () => true,
@@ -2037,7 +2042,9 @@ test('ciCargoEnv: CI\'s check job env is the same on every platform, the linker 
   for (const platform of ['linux', 'darwin', 'win32'] as const) {
     const o = lines({ platform, holder: HOLDER, env: { ...ENV, url: 'http://h:1' } }).out;
     assert.ok(o.includes('export CARGO_PROFILE_DEV_DEBUG=line-tables-only'), `${platform}\n${o.join('\n')}`);
-    assert.ok(o.some((l) => l === "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), `${platform}\n${o.join('\n')}`);
+    // w8433: on Linux the cargo home's remap follows CI's linker flag in the same variable, as ffu's step appends it
+    const flags = `-C link-arg=-Wl,--compress-debug-sections=zlib${platform === 'linux' ? ' --remap-path-prefix=/w/cache/cargo=/cargo' : ''}`;
+    assert.ok(o.some((l) => l === `export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='${flags}'`), `${platform}\n${o.join('\n')}`);
     assert.equal(lines({ platform, env: { ...ENV, sccache: '/s', dir: '' } }).out[0], unsetFor(platform), `${platform}: configured, not set up: unset names both`);
   }
 });
@@ -2061,29 +2068,52 @@ test('take: the cargoEnv names are exported after the cache lines, only with the
   for (const l of web) assert.ok(cleared.has(/^export (\w+)=/.exec(l)![1]!), l);
 });
 
-test('the cargo home remap (w8324): Windows alone exports --remap-path-prefix for the slot\'s cargo home as /cargo, the other OSes none; with no cache it is unset on Windows; the name is not a cargoEnv one', () => {
+test('the cargo home remap (w8324, w8433): every OS exports --remap-path-prefix for the slot\'s cargo home as /cargo in the host target\'s RUSTFLAGS, after what cargoEnv has there; with no cache it is unset; the Windows name is not a cargoEnv one', () => {
+  assert.equal(CARGO_HOME_REMAP_VAR, 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('win32', 'x64'), CARGO_HOME_REMAP_VAR);
+  assert.equal(cargoHomeRemapVar('linux', 'x64'), 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('linux', 'arm64'), 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('darwin', 'arm64'), 'CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('darwin', 'x64'), 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS');
+  assert.equal(cargoHomeRemapVar('linux', 'ia32'), undefined, 'a CPU with no triple here: no remap');
+  assert.equal(cargoHomeRemapVar('freebsd', 'x64'), undefined);
   const cargoHome = 'F:\\ffw\\cache\\slots\\agent1\\cargo';
   const want = `export ${CARGO_HOME_REMAP_VAR}='--remap-path-prefix=F:/ffw/cache/slots/agent1/cargo=/cargo'`;
-  assert.equal(CARGO_HOME_REMAP_VAR, 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS');
   const win = lines({ platform: 'win32', cargoHome });
   assert.ok(win.out.includes(want), win.out.join('\n'));
   assert.equal(win.out.at(-1), want, 'after the cargoEnv names');
-  for (const platform of ['linux', 'darwin'] as const) {
-    const o = lines({ platform, cargoHome, tmp: tmpDir('w8324-'), holder: HOLDER, sock: SOCK }).out;
-    assert.ok(o.length > 1, `${platform}: the cache is set up`);
-    assert.ok(!o.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), platform);
-    const off = lines({ platform, cargoHome, env: { ...ENV, dir: '' } }).out;
-    assert.equal(off.length, 1);
-    assert.ok(off[0]!.startsWith('unset RUSTC_WRAPPER ') && !off[0]!.includes(CARGO_HOME_REMAP_VAR), `${platform}: not in the unset`);
+  assert.ok(win.out.includes("export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), 'Windows: the Linux variable is CI\'s, untouched');
+  // Linux: appended to CI's linker flag, never in its place; macOS (arm64): a variable of its own
+  const home = '/home/u/ffw/cache/slots/agent6/cargo';
+  const remap = `--remap-path-prefix=${home}=/cargo`;
+  const linux = lines({ platform: 'linux', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+  assert.ok(linux.includes(`export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib ${remap}'`), linux.join('\n'));
+  assert.ok(!linux.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), 'Linux: not the Windows variable');
+  assert.equal(linux.filter((l) => l.includes('--remap-path-prefix')).length, 1, 'once');
+  const linuxArm = lines({ platform: 'linux', arch: 'arm64', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+  assert.ok(linuxArm.includes(`export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS='${remap}'`), linuxArm.join('\n'));
+  const mac = lines({ platform: 'darwin', arch: 'arm64', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+  assert.equal(mac.at(-1), `export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='${remap}'`, mac.join('\n'));
+  assert.ok(mac.includes("export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-Wl,--compress-debug-sections=zlib'"), 'macOS: the Linux variable is CI\'s, untouched');
+  // a daemon.json cargoEnv that sets the host target's flags keeps them, the remap after
+  const own = lines({ platform: 'darwin', arch: 'arm64', cargoHome: home, tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK, env: { ...ENV, cargoEnv: { CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: '-C target-cpu=native' } } }).out;
+  assert.ok(own.includes(`export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='-C target-cpu=native ${remap}'`), own.join('\n'));
+  // no cache: the variable is unset with the rest, on every OS
+  for (const [platform, v] of [['win32', CARGO_HOME_REMAP_VAR], ['linux', 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS'], ['darwin', 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS']] as const) {
+    for (const ch of [cargoHome, undefined]) {
+      const off = lines({ platform, cargoHome: ch, env: { ...ENV, dir: '' } }).out;
+      assert.equal(off.length, 1);
+      assert.deepEqual(off, [unsetFor(platform)], `${platform} ${ch}`);
+      assert.equal(off[0]!.split(' ').filter((n) => n === v).length, 1, `${platform}: ${v} once in ${off[0]}`);
+    }
   }
   const none = lines({ platform: 'win32', cargoHome: undefined });
   assert.ok(none.out.length > 1, 'the cache is set up');
-  assert.ok(!none.out.some((l) => l.includes(CARGO_HOME_REMAP_VAR)), 'no cargo home: no remap');
-  const off = lines({ platform: 'win32', cargoHome: undefined, env: { ...ENV, dir: '' } }).out;
-  assert.equal(off.length, 1);
-  assert.ok(off[0]!.startsWith('unset RUSTC_WRAPPER ') && off[0]!.split(' ').at(-1) === CARGO_HOME_REMAP_VAR, off[0]);
-  const spaced = lines({ platform: 'win32', cargoHome: 'F:\a b\cargo' }).out;
-  assert.ok(spaced.length > 1 && !spaced.some((l) => l.startsWith(`export ${CARGO_HOME_REMAP_VAR}=`)), 'a cargo home with whitespace is not remapped: cargo would split the flag');
+  assert.ok(!none.out.some((l) => l.includes('--remap-path-prefix')), 'no cargo home: no remap');
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    const spaced = lines({ platform, cargoHome: '/a b/cargo', tmp: tmpDir('w8433-'), holder: HOLDER, sock: SOCK }).out;
+    assert.ok(spaced.length > 1 && !spaced.some((l) => l.includes('--remap-path-prefix')), `${platform}: a cargo home with whitespace is not remapped: cargo would split the flag`);
+  }
   const r = compileCacheCargoEnv({ cargoEnv: { [CARGO_HOME_REMAP_VAR]: 'x' } });
   assert.deepEqual(r.env, {}, 'left out');
   assert.ok(r.problem && r.problem.includes(CARGO_HOME_REMAP_VAR), String(r.problem));
