@@ -54,7 +54,7 @@ import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
-import { daemonStartingSince } from './daemonStartLog.ts';
+import { DAEMON_START_HOLD_MS, daemonStartingSince } from './daemonStartLog.ts';
 
 const PING_MS = 20_000;
 /** w5916: how often the portal looks whether a machine's hold changed, and how often it repeats a hold that did not. */
@@ -159,10 +159,11 @@ export const OFFLINE_ALERT_MS = { value: 30 * 60_000 };
  * the machine's own daemon log (read over ssh) shows a start after the drop that still writes (skewMs allows for the two
  * clocks): on 2026-12-02 LothDesktop's daemon took 26 min to start under a full CPU (w7646). And ssh must have answered
  * without a break for reachMs (answers no more than reachGapMs apart): on 2026-12-03 the m3, asleep for a day, answered ssh
- * when a person woke it, 4 s before its daemon dialled. Warn-only first: 'warn' says what it would do; 'enforce' does it; 'off'.
- * FF_DAEMON_BACKSTOP overrides. Exported for tests.
+ * when a person woke it, 4 s before its daemon dialled. It was warn-only first ('warn' says what it would do); since w6806's
+ * look at the warn lines (2026-11-28 to 12-05) it enforces ('enforce' does it); 'off' turns it off. FF_DAEMON_BACKSTOP
+ * overrides (FF_DAEMON_BACKSTOP=off is the off switch). Exported for tests.
  */
-export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000, dialMs: 5 * 60_000, skewMs: 2 * 60_000, reachMs: 5 * 60_000, reachGapMs: 2 * 60_000 };
+export const DAEMON_BACKSTOP = { mode: 'enforce' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000, dialMs: 5 * 60_000, skewMs: 2 * 60_000, reachMs: 5 * 60_000, reachGapMs: 2 * 60_000 };
 export function backstopMode(): 'off' | 'warn' | 'enforce' {
   const env = process.env.FF_DAEMON_BACKSTOP;
   return env === 'off' || env === 'warn' || env === 'enforce' ? env : DAEMON_BACKSTOP.mode;
@@ -1545,10 +1546,11 @@ export class MachineManager {
     // w6806: a daemon that started after the drop and still writes its log is starting, not stuck: LothDesktop on 2026-12-02
     // took 26 min to connect under a full CPU, and each restart began its start again (w7646). A daemon stuck mid-exit
     // (w6784) started before the drop, so it never counts, whatever it still writes. A read that fails leaves the old rule.
+    // A start DAEMON_START_HOLD_MS (45 min) old or older holds no more (w7711's review): the slowest seen took 26 min.
     const dropped = Math.min(this.offlineSince.get(m.id)!, Date.parse(m.lastSeen ?? '') || now);
     try {
       const log = await this.daemonLogTail(m);
-      if (daemonStartingSince(log.text, dropped - DAEMON_BACKSTOP.skewMs, log.now)) return this.backstopHold(m.id, 'its daemon started after the drop and still writes its log: it is starting');
+      if (daemonStartingSince(log.text, dropped - DAEMON_BACKSTOP.skewMs, log.now, DAEMON_START_HOLD_MS)) return this.backstopHold(m.id, 'its daemon started after the drop and still writes its log: it is starting');
     } catch (e) {
       console.warn(`[machines] backstop: ${m.id}: could not read its daemon log (${(e as Error).message}); going by the rest`);
     }

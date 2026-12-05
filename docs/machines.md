@@ -190,9 +190,11 @@ reboots ("Build the live stage now; it gets its own independent review before it
 computer, never redeployed over ssh). BEAST stayed offline from 07:41Z on 2026-11-28 until a person acted. So for a root
 install's daemon that has been offline 10 minutes, has not dialled the portal for 5 minutes, and whose computer answers
 ssh, the portal runs one `machine_daemon restart` at most every 30 minutes (`server/machines.ts` `backstop`,
-`DAEMON_BACKSTOP`). On Windows that asks its supervisor for a fresh daemon, as above. It is warn-only first: it posts
-`[machines] backstop (w6784, warn-only): ... would run machine_daemon restart` instead. `FF_DAEMON_BACKSTOP=enforce` in
-the portal's environment (or `DAEMON_BACKSTOP.mode`) makes it act, and `off` turns it off. It leaves alone a daemon
+`DAEMON_BACKSTOP`). On Windows that asks its supervisor for a fresh daemon, as above. It ran warn-only from 2026-11-28
+to w6806's enforce PR, posting `[machines] backstop (w6784, warn-only): ... would run machine_daemon restart` instead;
+it enforces now and posts `[machines] backstop (w6784): <id> was offline N min while ssh reached it; ran machine_daemon
+restart: ...` (or that the restart failed). `FF_DAEMON_BACKSTOP=off` in the portal's environment turns it off, and
+`warn` puts it back to warn-only (`DAEMON_BACKSTOP.mode` is the default). It leaves alone a daemon
 stopped on purpose, relocated or waiting for its installer, a computer ssh does not reach, and a `noSsh` install (w4674).
 It holds while an update job over the daemon's link is under way (that job waits for, restarts or rolls back its own
 daemon, w7646), and while the daemon's own log, read over ssh, shows a start after the drop that still writes (below).
@@ -220,7 +222,9 @@ What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
   of them, with a stamped line under `DAEMON_BUSY_MS` (5 min) old (`server/daemonStartLog.ts`, shared with the update
   job's `daemonLogWatch`). `skewMs` (2 min) allows for the two clocks. A daemon stuck mid-exit started before the drop,
   so it never counts, whatever it still writes. A crash loop does not count either, and a log it cannot read leaves the
-  rule as it was. The journal says once per reason why it holds: `[machines] backstop: <id> is offline; holding: ...`.
+  rule as it was. Since the enforce PR the hold lasts only while that newest start is under `DAEMON_START_HOLD_MS`
+  (45 min) old (w7711's review): the slowest start seen took 26 min, and a daemon still writing at 45 min without
+  connecting is stuck in its start. The update job's own `daemonLogWatch` passes no cap. The journal says once per reason why it holds: `[machines] backstop: <id> is offline; holding: ...`.
 - **A computer that just woke is not stuck (the third look, 2026-12-02 to 12-04).** In two days under the holds above
   there was one warning, and it was wrong. The m3 (a Mac worker root install) had been asleep since 2026-12-02 or earlier
   (the portal could not reach it at 18:54Z on 12-03) and warned at 20:29:25Z on 2026-12-03. A person woke it: its daemon
@@ -235,8 +239,15 @@ What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
 - **Agents keep running through a restart because agent hosts are detached (w605), not because of a check.** Measured on
   BEAST on 2026-10-07 ("Why detached" below): node's own job ends only its plain children, and Task Scheduler's stop ends
   only the task's process. `controlDaemon`'s live-agent refusal does not fire for an offline machine (its count is 0).
-  Before enforce, run `machine_daemon restart` once on a root install (BEAST) with an agent running there, and check that
-  the supervisor brings the daemon back and the agent runs on.
+  Checked again before enforce (w6806, 2026-12-05): BEAST's update job restarted its daemon (offline 14:04:03Z, connected
+  14:05:23Z) with 4 agents alive there. Worker 4ef5da11's turn ran straight through: one of its tool calls ran from
+  14:04:43Z to 14:05:20Z, and the next began at 14:06:39Z in the same turn.
+- **Enforced (the fourth look, 2026-12-04 to 12-05).** In the 30 hours after the woken-computer hold deployed (15:34Z on
+  12-04) the backstop warned for nothing. It held 48 times while an update job was under way, on every worker machine,
+  and none led to a warning. It never held for ssh answering only lately or for a start, and every daemon log read
+  worked. Across all looks since 2026-11-28 every warning was wrong, and each one's cause now holds: a portal that fails
+  (the dial hold), a slow start (the start hold), a computer just woken (the ssh window). BEAST's case on 11-28, the one
+  it is for, passes all of them. So the default became `enforce` (w6806's enforce PR, with lothsahn's go).
 
 **The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
 (`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,

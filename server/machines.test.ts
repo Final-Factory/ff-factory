@@ -1968,6 +1968,31 @@ test('machine: a self_reboot message lands on the machine, sanitized, and its el
   ]);
 });
 
+/**
+ * w6806: these tests read the warn line as what the backstop would do, so they run it warn-only (the default is enforce
+ * since w6806's look at the warn lines); a leg that enforces sets DAEMON_BACKSTOP.mode itself, and this puts the default back.
+ */
+function warnMode(t: { after(fn: () => void): void }) {
+  const was = DAEMON_BACKSTOP.mode;
+  DAEMON_BACKSTOP.mode = 'warn';
+  t.after(() => (DAEMON_BACKSTOP.mode = was));
+}
+
+test('w6806: the offline backstop enforces by default, and FF_DAEMON_BACKSTOP=off turns it off', async (t) => {
+  const { backstopMode } = await import('./machines.ts');
+  const env = process.env.FF_DAEMON_BACKSTOP;
+  t.after(() => (env === undefined ? delete process.env.FF_DAEMON_BACKSTOP : (process.env.FF_DAEMON_BACKSTOP = env)));
+  delete process.env.FF_DAEMON_BACKSTOP;
+  assert.equal(DAEMON_BACKSTOP.mode, 'enforce');
+  assert.equal(backstopMode(), 'enforce');
+  for (const v of ['off', 'warn', 'enforce'] as const) {
+    process.env.FF_DAEMON_BACKSTOP = v;
+    assert.equal(backstopMode(), v);
+  }
+  process.env.FF_DAEMON_BACKSTOP = 'nonsense';
+  assert.equal(backstopMode(), 'enforce', 'an unknown value keeps the default');
+});
+
 /** w6806: lets the backstop act on the first ssh answer (DAEMON_BACKSTOP.reachMs 0) for the test, as before the m3's look. */
 function noReachWait(t: { after(fn: () => void): void }) {
   const was = DAEMON_BACKSTOP.reachMs;
@@ -1979,6 +2004,7 @@ test('machine: the offline backstop (w6784) warns, then enforced restarts, a dae
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
   noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2004,9 +2030,7 @@ test('machine: the offline backstop (w6784) warns, then enforced restarts, a dae
   assert.equal(warns().length, 1, 'at most every 30 min');
   assert.deepEqual(restarts, []);
   // Enforced: one restart, then not again within 30 min.
-  const was = DAEMON_BACKSTOP.mode;
-  DAEMON_BACKSTOP.mode = 'enforce';
-  t.after(() => (DAEMON_BACKSTOP.mode = was));
+  DAEMON_BACKSTOP.mode = 'enforce'; // warnMode puts the default back
   assert.deepEqual(await mm.watchOffline(t0 + 42 * 60_000, ssh), ['mx']);
   assert.deepEqual(restarts, ['mx restart']);
   assert.ok(reports.some((r) => /backstop \(w6784\): mx was offline 42 min while ssh reached it; ran machine_daemon restart: restarted/.test(r)), reports.join('\n'));
@@ -2025,6 +2049,7 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
   const { mm, store, sessions, daemon, token, cleanup } = await setup();
   t.after(cleanup);
   noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2077,9 +2102,7 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
   mm2.update('mx', { noSsh: undefined, root: undefined });
   const deploys: string[] = [];
   mm2.deployMachine = ((a: { id: string }) => (deploys.push(a.id), undefined)) as never;
-  const was = DAEMON_BACKSTOP.mode;
-  DAEMON_BACKSTOP.mode = 'enforce';
-  t.after(() => (DAEMON_BACKSTOP.mode = was));
+  DAEMON_BACKSTOP.mode = 'enforce'; // warnMode puts the default back
   assert.deepEqual(await mm2.watchOffline(t0 + 300 * 60_000, ssh), ['mx']);
   assert.deepEqual(await mm2.watchOffline(t0 + 312 * 60_000, ssh), [], 'between tries: nothing');
   assert.deepEqual(deploys, ['mx']);
@@ -2091,6 +2114,7 @@ test('w6806: the offline backstop holds for a daemon that started after the drop
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
   noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2153,6 +2177,7 @@ test('w6806: the offline backstop holds for a daemon that started after the drop
 test('w6806: the offline backstop waits for ssh to answer without a break for 5 min: a computer just woken dials within seconds (the m3, 2026-12-03)', async (t) => {
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2208,4 +2233,11 @@ test('w6806: daemonStartingSince reads a start after a point in time that still 
   assert.equal(daemonStartingSince(started + 'unstamped only\n', since, since + 60_000), true, 'its start line itself is recent');
   assert.equal(daemonStartingSince(`${iso(since - 1)} probe guard: on\n${iso(now - 1000)} x\n`, since, now), false, 'started before');
   assert.equal(daemonStartingSince('', since, now), false);
+  // w6806 (w7711's review): with the backstop's cap, a start 45 min old or older is stuck in its start, however it writes.
+  const { DAEMON_START_HOLD_MS } = await import('./daemonStartLog.ts');
+  const late = since + 50_000 + DAEMON_START_HOLD_MS;
+  const writing = started + `${iso(late - 30_000)} slot homes: agent4 started\n`;
+  assert.equal(daemonStartingSince(writing, since, late - 60_000, DAEMON_START_HOLD_MS), true, 'under 45 min');
+  assert.equal(daemonStartingSince(writing, since, late, DAEMON_START_HOLD_MS), false, '45 min: no more a start');
+  assert.equal(daemonStartingSince(writing, since, late), true, 'the update job passes no cap');
 });
