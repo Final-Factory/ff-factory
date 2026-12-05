@@ -2180,6 +2180,17 @@ No pair-run leg goes there either (`shared/capacity.ts` `unfitWhy`, used by pair
 STATE flag). Its daemon's bench queue is unchanged (it follows `no_timed_runs` alone), so a worker already there may still
 time its editor.
 
+**A computer that takes no build or test work** (w8420; `server/machines.ts` `NO_BUILD_WORK`, in code so no machine record
+or update lifts it unsaid; lothlaptop is the only one, with lothsahn's standing rule: "LothLaptop takes no build or test
+work. It shuts off (overheats) when our work runs on it"). Only read-only agent work goes there: an agent slot that reads,
+with no build, no test and no timing. Game-repo work never has room there (`busyReasons`, so no game placement, room
+move, away move or `moveWorker` names it); FFU work passes it over in `pickComputer` and its room fit never shows an ffu
+slot to take; no ffu move offer names it (`server/ffuMove.ts`); timed work skips it through `timedPlacementRefusalOf`
+and `machines.noTimedRuns` (timed_place, timed_run's small worker, the capacity line's "Next timed work"); `unfitWhy`
+keeps timed, pair, player-build, Live view and window work off it (`shared/capacity.ts` `buildWorkOf`); and a start pinned
+there for any of that is refused back to the caller. Its CI runners are the daemon's (`machine/noCiRunners.ts`
+`NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line.
+
 **Where a timed leg runs: the worker asks first** (w1969; lothsahn, 2026-10-24: "Why are these on the big machines and not
 scheduled for m3 or even biscuit? The scheduler should favor running exclusive locks on machines with a small number of
 slots", then "Maybe every time a worker needs an exclusive lock it should ask the dispatcher?"). An exclusive bench turn idles

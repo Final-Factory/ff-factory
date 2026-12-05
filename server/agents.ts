@@ -73,7 +73,7 @@ import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
-import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noPlayersOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
+import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
 import { describeTurnTimings, turnTimings } from './turnTiming.ts';
@@ -142,7 +142,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -8255,6 +8255,8 @@ A report is for a person who asked for one, and people want very few. File one w
         ...(timedPlacementRefusalOf(m) ? { noTimedRuns: timedPlacementRefusalOf(m) } : {}),
         // It runs no game players (w4621): no pair-run leg goes there either.
         ...(noPlayersOf(m) ? { noPlayers: noPlayersOf(m) } : {}),
+        // It takes no build or test work (w8420, LothLaptop): no game room, no ffu slot, no timed, player or window work.
+        ...(noBuildWorkOf(m) ? { noBuildWork: noBuildWorkOf(m) } : {}),
         // When it dropped, while offline (w2048): a timed leg waits out a blip, not an outage.
         ...(!this.machines.isOnline(m.id) && m.lastSeen ? { offlineSince: m.lastSeen } : {}),
       });
@@ -8785,6 +8787,11 @@ A report is for a person who asked for one, and people want very few. File one w
             // w2544: no new work on a computer away (offline or paused) past the grace, unless the request names it.
             const awayNo = pinOn ? this.awayProblem(pinOn, w) : undefined;
             if (awayNo) throw new Error(awayNo);
+            // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
+            // work still does.
+            const noBuild = pinOn ? noBuildWorkOf(pinOn) : undefined;
+            const buildWhat = noBuild && !(a.extra_agent && !w) ? (a.pair_sandboxes?.length ? 'a pair run (game players on two computers)' : buildWorkOf(w ? { ...w, needs } : undefined, a.prompt)) : undefined;
+            if (noBuild && buildWhat) throw new Error(`${noBuildWorkText(pinOn!, noBuild, buildWhat)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
             // w4868: work that draws a window never starts on a computer whose screen is locked (unfitWhy says the same).
             const lockedNo = pinOn && w && needsWindow(w, a.prompt) ? windowLacks(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
             if (lockedNo) throw new Error(`${w!.id} draws a window (a capture, a screenshot, play mode, the FFU client's window; read from its words, or decide_work window true) and ${lockedNo}: a window there draws no frames (w4868, lothsahn: "Only run work on m3 it can do with the screen locked"). Start it on a computer whose screen is unlocked, or leave it Queued (decide_work queue): it waits for one, never for a person. If it runs headless (batchmode, EditMode tests, code), say so with decide_work window false and start it here.`);

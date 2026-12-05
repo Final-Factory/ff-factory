@@ -244,6 +244,25 @@ export function noPlayersOf(m: Pick<Machine, 'id' | 'noPlayers'>): string | unde
 }
 
 /**
+ * The machines that take no build or test work (w8420): no game-repo work (a game sandbox, its editor), no FFU work (an ffu
+ * build slot), no timed or bench run, no game player or pair leg, no player build, no Live view, nothing that draws a window.
+ * Read-only agent work (an agent slot, reading, no build, no test, no timing) still goes there. Placement, the capacity lines,
+ * timed_place, timed_run, the ffu move offers, a room or away move and start_agent all read it. In code, not a machine record,
+ * so no add_machine or update can lift it unsaid; lifting one is a PR that removes its line. LothLaptop: lothsahn's standing
+ * rule (w8413, w8420): its four ffu runners and a placed game worker took it to 93-94% CPU and it shut off at 08:51Z on
+ * 2026-12-05. Its CI runners are the daemon's (machine/noCiRunners.ts NO_CI_RUNNERS, w8413).
+ */
+export const NO_BUILD_WORK: Readonly<Record<string, string>> = {
+  lothlaptop: 'lothsahn\'s standing rule: "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it"; read-only agent work is fine (w8420)',
+};
+
+/** Why a machine takes no build or test work (w8420), or undefined when it takes it. */
+export function noBuildWorkOf(m: Pick<Machine, 'id'> | string | undefined): string | undefined {
+  const id = typeof m === 'string' ? m : m?.id;
+  return id && Object.hasOwn(NO_BUILD_WORK, id) ? NO_BUILD_WORK[id] : undefined;
+}
+
+/**
  * Why placement sends no timed work to a machine (w1861, w4621): its own no-timed-runs reason, else its no-players one, since
  * a timed leg runs built players (an A/B of two builds) and timed_place cannot tell an editor-only one apart. Placement only:
  * the machine's own bench queue still follows noTimedRunsOf alone, so a worker already there may time its editor.
@@ -251,6 +270,9 @@ export function noPlayersOf(m: Pick<Machine, 'id' | 'noPlayers'>): string | unde
 export function timedPlacementRefusalOf(m: Pick<Machine, 'id' | 'noTimedRuns' | 'noPlayers'>): string | undefined {
   const no = noTimedRunsOf(m);
   if (no) return no;
+  // w8420: timed work is build and test work
+  const nb = noBuildWorkOf(m);
+  if (nb) return `it takes no build or test work: ${nb}`;
   const np = noPlayersOf(m);
   return np ? `it runs no game players, and a timed leg runs them: ${np}; w4621` : undefined;
 }
@@ -1341,9 +1363,10 @@ export class MachineManager {
     const m = this.store.machines.get(id);
     // w1894: no timed leg starts while a person plays there (it would time their game, and its turn would close nothing new)
     const play = this.personPlayOf(id);
-    const why = (m && noTimedRunsOf(m)) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
+    const nb = noBuildWorkOf(id);
+    const why = (m && noTimedRunsOf(m)) || (nb ? `it takes no build or test work: ${nb}` : undefined) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
     if (!why) return undefined;
-    const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o));
+    const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o) && !noBuildWorkOf(o));
     const elsewhere = [...others.filter((o) => this.isOnline(o.id)), ...others.filter((o) => !this.isOnline(o.id))].map((o) => o.id);
     return { why, elsewhere };
   }
