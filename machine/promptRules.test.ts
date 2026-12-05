@@ -177,4 +177,14 @@ function Get-NetFirewallRule { param($Direction, $Name) ${rules.map((r) => `[psc
   fs.rmSync(path.dirname(empty), { recursive: true, force: true });
   assert.equal(e.status, 0, e.stderr);
   assert.match(promptRulesValue(parsePromptRules(e.stdout)), /^unread: the firewall read gave no rules \(apps=0 inbound=0\)/);
+  // Rules and programs read, the address read refused (empty): each rule's addresses unread, never Any (third review of #2016).
+  const noAddr = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'w8275-')), 'noaddr.ps1');
+  fs.writeFileSync(noAddr, mocks.replace(/function Get-NetFirewallAddressFilter \{[^\n]*\}/, 'function Get-NetFirewallAddressFilter { }') + firewallCheckScript([], 'F:\\ffw\\tmp', [], [], [], true));
+  const a = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', noAddr], { encoding: 'utf8' });
+  fs.rmSync(path.dirname(noAddr), { recursive: true, force: true });
+  assert.equal(a.status, 0, a.stderr);
+  const got = parsePromptRules(a.stdout);
+  assert.equal(got.length, 4);
+  assert.ok(got.every((x) => x.remote.join() === 'unread'), JSON.stringify(got.map((x) => x.remote)));
+  assert.equal(got.filter(promptRuleOpen).map((x) => x.id).join(), 'ed1', 'open only by its Public profile (s0 is disabled)');
 });
