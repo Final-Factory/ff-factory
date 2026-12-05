@@ -1,4 +1,5 @@
-// w7026: two per-machine settings for a computer that powers off under its timed legs (LothLaptop, an ASUS ROG laptop):
+// w8420: the small timed computer here was lothlaptop, which now takes no build or test work (NO_BUILD_WORK); lunalaptop stands in (it sorts where lothlaptop did).
+// w7026: two per-machine settings for a computer that powers off under its timed legs (LunaLaptop, an ASUS ROG laptop):
 // playerMaxFps caps the frame rate of every player its legs start, and playerRefusedArgs lists launch flags no player
 // there is started with (every leg of its three hard power-offs was started with -force-device-index 1, its Radeon iGPU).
 // The daemon's side of both is machine/w7026PlayerMaxFps.test.ts.
@@ -112,10 +113,10 @@ test('w7026: refusedArgIn matches a refused flag as a whole token, case-insensit
 /** A portal with the laptop (a small worker that takes timed runs) and a play-only desk; `refuse` is the laptop's playerRefusedArgs. */
 function portal(t: { after(fn: () => void): void }, refuse?: string[]) {
   const machines = [
-    { id: 'lothlaptop', platform: 'win32', sandboxRoot: 'C:/ffw/sandboxes', ...(refuse ? { playerRefusedArgs: refuse } : {}) },
+    { id: 'lunalaptop', platform: 'win32', sandboxRoot: 'C:/ffw/sandboxes', ...(refuse ? { playerRefusedArgs: refuse } : {}) },
     { id: 'desk', platform: 'win32', playOnly: 'play only' },
   ] as unknown as Machine[];
-  const online = new Set(['lothlaptop']);
+  const online = new Set(['lunalaptop']);
   const tr = new TimedRuns({
     dataDir: tmpDir('w7026tr-', t),
     store: { get: () => undefined, begin: () => ({ uploadId: 'up1', chunkBytes: 1024 }) } as unknown as AttachmentStore,
@@ -124,7 +125,7 @@ function portal(t: { after(fn: () => void): void }, refuse?: string[]) {
     offers: () => true,
     post: () => true,
     deliver: async () => {},
-    smallWorker: (m) => (m.id === 'lothlaptop' ? { agents: 1 } : undefined),
+    smallWorker: (m) => (m.id === 'lunalaptop' ? { agents: 1 } : undefined),
   });
   const plan = (args: string[], machine?: string) =>
     JSON.parse(
@@ -144,23 +145,23 @@ function portal(t: { after(fn: () => void): void }, refuse?: string[]) {
 test('w7026: the portal refuses a timed run whose variant holds a flag the named computer refuses, and takes the same run elsewhere', (t) => {
   const { plan } = portal(t, ['-force-device-index']);
   for (const args of [['-force-device-index', '1'], ['-ffX', '-force-device-index', '2']]) {
-    assert.throws(() => plan(args, 'lothlaptop'), (e: Error) => /^w7026: lothlaptop never starts a player with -force-device-index \(variant base\)/.test(e.message) && /place the run on another computer/.test(e.message), args.join(' '));
+    assert.throws(() => plan(args, 'lunalaptop'), (e: Error) => /^w7026: lunalaptop never starts a player with -force-device-index \(variant base\)/.test(e.message) && /place the run on another computer/.test(e.message), args.join(' '));
   }
   // the same order on a computer without the key
   assert.equal(plan(['-force-device-index', '1'], 'desk').machine, 'desk');
   // a flag it does not list passes (the order's own check takes only -ff switches and -force-device-index N, so case and glued-value matching are refusedArgIn's test above)
-  assert.equal(plan(['-ffX'], 'lothlaptop').machine, 'lothlaptop');
+  assert.equal(plan(['-ffX'], 'lunalaptop').machine, 'lunalaptop');
 });
 
 test('w7026: without the key the same order is accepted for the laptop; with it, no default pick lands there', (t) => {
   const none = portal(t);
-  assert.equal(none.plan(['-force-device-index', '1'], 'lothlaptop').machine, 'lothlaptop');
-  assert.equal(none.plan(['-force-device-index', '1']).machine, 'lothlaptop', 'online and ahead of the offline desk');
+  assert.equal(none.plan(['-force-device-index', '1'], 'lunalaptop').machine, 'lunalaptop');
+  assert.equal(none.plan(['-force-device-index', '1']).machine, 'lunalaptop', 'online and ahead of the offline desk');
   const refusing = portal(t, ['-force-device-index']);
-  assert.equal(refusing.plan(['-ffX']).machine, 'lothlaptop');
+  assert.equal(refusing.plan(['-ffX']).machine, 'lunalaptop');
   assert.equal(refusing.plan(['-force-device-index', '1']).machine, 'desk', 'skipped in the default pick, although the desk is offline');
   const only = portal(t, ['-force-device-index']);
-  (only.tr as unknown as { d: { machines: () => Machine[] } }).d.machines = () => [{ id: 'lothlaptop', platform: 'win32', sandboxRoot: 'C:/x', playerRefusedArgs: ['-force-device-index'] } as unknown as Machine];
-  assert.throws(() => only.plan(['-force-device-index', '1']), /no computer that takes a timed run takes this one: w7026: lothlaptop never starts a player with -force-device-index/);
+  (only.tr as unknown as { d: { machines: () => Machine[] } }).d.machines = () => [{ id: 'lunalaptop', platform: 'win32', sandboxRoot: 'C:/x', playerRefusedArgs: ['-force-device-index'] } as unknown as Machine];
+  assert.throws(() => only.plan(['-force-device-index', '1']), /no computer that takes a timed run takes this one: w7026: lunalaptop never starts a player with -force-device-index/);
   assert.equal(refusedVariantText({ id: 'x', refusedArgs: ['-a'] }, [{ name: 'v', args: ['-A'] }])?.startsWith('w7026: x never starts a player with -a'), true);
 });

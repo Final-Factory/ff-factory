@@ -1,3 +1,4 @@
+// w8420: the small timed computer here was lothlaptop, which now takes no build or test work (NO_BUILD_WORK); lunalaptop stands in (it sorts where lothlaptop did).
 // w1996: big computers build, small computers time. lothsahn, 2026-10-24: "figure out how to efficiently use the machines
 // with a small number of slots for jobs that do exclusive locks and the machines with a large number of slots to do builds
 // and functional runs. We're wasting system resources like crazy locking beast down to a single timing job."
@@ -27,19 +28,19 @@ const tmp = (t: { after(fn: () => void): void }, tag: string) => {
 
 const GB = 1024 ** 3;
 const box = (id: string, maxAgents: number, platform: string, o: Partial<Computer> = {}): Computer => ({ id, online: true, live: 1, midTurn: 0, maxAgents, sandboxes: 1, maxSandboxes: Math.max(1, Math.ceil(maxAgents / 2)), freeSandboxes: 1, memUsedBytes: 16 * GB, memTotalBytes: 64 * GB, editors: 0, maxEditors: 2, platform, ...o });
-const fleet = () => [box('beast', 6, 'win32', { live: 6 }), box('lothdesktop', 10, 'win32', { live: 9 }), box('lothlaptop', 1, 'win32', { live: 1 }), box('m3', 2, 'darwin'), box('biscuit', 4, 'linux'), box('m5', 4, 'darwin', { live: 0, noTimedRuns: 'Ben' })];
+const fleet = () => [box('beast', 6, 'win32', { live: 6 }), box('lothdesktop', 10, 'win32', { live: 9 }), box('lunalaptop', 1, 'win32', { live: 1 }), box('m3', 2, 'darwin'), box('biscuit', 4, 'linux'), box('m5', 4, 'darwin', { live: 0, noTimedRuns: 'Ben' })];
 const at = (id: string) => fleet().find((c) => c.id === id)!;
 
 test('w1996: timed_run goes to small worker computers too, play-only first, then the fewest runs ahead and agent slots; Windows only', (tc) => {
   const machines = [
     { id: 'beast', platform: 'win32', sandboxRoot: 'F:/ffw/sandboxes' },
-    { id: 'lothlaptop', platform: 'win32', sandboxRoot: 'C:/ffw/sandboxes' },
+    { id: 'lunalaptop', platform: 'win32', sandboxRoot: 'C:/ffw/sandboxes' },
     { id: 'm3', platform: 'darwin', sandboxRoot: '/ffw/sandboxes' },
     { id: 'desktop-coosego', platform: 'win32', playOnly: 'lothsahn: "desktop-coosego is installed in play only mode"' },
     { id: 'm5', platform: 'darwin', sandboxRoot: '/ffw/sandboxes' },
   ] as unknown as Machine[];
-  const agents: Record<string, number> = { beast: 6, lothlaptop: 1, m3: 2, m5: 4 };
-  const online = new Set(['beast', 'lothlaptop', 'm3', 'm5']);
+  const agents: Record<string, number> = { beast: 6, lunalaptop: 1, m3: 2, m5: 4 };
+  const online = new Set(['beast', 'lunalaptop', 'm3', 'm5']);
   const tr = new TimedRuns({
     dataDir: tmp(tc, 'w1996tr-'),
     store: {} as AttachmentStore,
@@ -52,12 +53,12 @@ test('w1996: timed_run goes to small worker computers too, play-only first, then
     smallWorker: (m) => (m.id !== 'm5' && agents[m.id] <= 4 ? { agents: agents[m.id] } : undefined),
   });
   const t = tr.targets();
-  assert.deepEqual(t.map((x) => `${x.id}:${x.kind}`).sort(), ['desktop-coosego:play-only', 'lothlaptop:small', 'm3:small']);
+  assert.deepEqual(t.map((x) => `${x.id}:${x.kind}`).sort(), ['desktop-coosego:play-only', 'lunalaptop:small', 'm3:small']);
   // desktop-coosego is offline: an online small one goes first; the Mac takes no Windows player
-  assert.deepEqual(tr.windowsTargets().map((x) => x.id), ['lothlaptop', 'desktop-coosego']);
+  assert.deepEqual(tr.windowsTargets().map((x) => x.id), ['lunalaptop', 'desktop-coosego']);
   online.add('desktop-coosego');
-  assert.deepEqual(tr.windowsTargets().map((x) => x.id), ['desktop-coosego', 'lothlaptop'], 'a play-only turn idles nobody');
-  assert.match(tr.capacityLine() ?? '', /^Timed-run computers \(w1946, w1996: .*\): desktop-coosego \(play-only, online; free\), lothlaptop \(small, 1 agent slot, online; free\)\.$/);
+  assert.deepEqual(tr.windowsTargets().map((x) => x.id), ['desktop-coosego', 'lunalaptop'], 'a play-only turn idles nobody');
+  assert.match(tr.capacityLine() ?? '', /^Timed-run computers \(w1946, w1996: .*\): desktop-coosego \(play-only, online; free\), lunalaptop \(small, 1 agent slot, online; free\)\.$/);
   // the fewest runs ahead, then the fewest agent slots
   const T = (id: string, kind: TimedTarget['kind'], runs: number, a: number): TimedTarget => ({ id, kind, online: true, offers: true, runs: Array.from({ length: runs }) as never, why: '', agents: a });
   assert.deepEqual(rankTargets([T('b', 'small', 1, 1), T('a', 'small', 0, 3), T('p', 'play-only', 2, 0)]).map((x) => x.id), ['p', 'a', 'b']);
@@ -65,10 +66,10 @@ test('w1996: timed_run goes to small worker computers too, play-only first, then
 
 test('w1996: a computer a person holds is shown but never picked for a timed run', (t) => {
   const machines = [
-    { id: 'lothlaptop', platform: 'win32', sandboxRoot: 'C:/ffw/sandboxes' },
+    { id: 'lunalaptop', platform: 'win32', sandboxRoot: 'C:/ffw/sandboxes' },
     { id: 'desktop-coosego', platform: 'win32', playOnly: 'play only' },
   ] as unknown as Machine[];
-  const holds: Record<string, string> = { lothlaptop: 'lothsahn using it, 2026-10-24: hold until he says it\'s free' };
+  const holds: Record<string, string> = { lunalaptop: 'lothsahn using it, 2026-10-24: hold until he says it\'s free' };
   const tr = new TimedRuns({
     dataDir: tmp(t, 'w1996held-'),
     store: {} as AttachmentStore,
@@ -81,40 +82,40 @@ test('w1996: a computer a person holds is shown but never picked for a timed run
     held: (id) => holds[id],
   });
   const target = (named?: string) => (tr as unknown as { target(n: unknown): string }).target(named);
-  assert.deepEqual(tr.windowsTargets().map((x) => x.id), ['desktop-coosego', 'lothlaptop']);
+  assert.deepEqual(tr.windowsTargets().map((x) => x.id), ['desktop-coosego', 'lunalaptop']);
   assert.equal(target(), 'desktop-coosego');
-  assert.throws(() => target('lothlaptop'), /lothlaptop is held \(lothsahn using it.*no timed run goes there until the hold is lifted/);
-  assert.match(tr.capacityLine() ?? '', /lothlaptop \(small, 1 agent slot, held \(lothsahn using it/);
+  assert.throws(() => target('lunalaptop'), /lunalaptop is held \(lothsahn using it.*no timed run goes there until the hold is lifted/);
+  assert.match(tr.capacityLine() ?? '', /lunalaptop \(small, 1 agent slot, held \(lothsahn using it/);
   holds['desktop-coosego'] = 'paused from its tray app';
   assert.throws(() => target(), /every computer that takes a timed run is held now .*via "leg"/);
-  delete holds.lothlaptop;
-  assert.equal(target(), 'lothlaptop', 'the hold lifted, it takes runs again');
+  delete holds.lunalaptop;
+  assert.equal(target(), 'lunalaptop', 'the hold lifted, it takes runs again');
 });
 
 test('w1996: on a big computer a timed leg with no via goes to a timed_run computer, built here; via leg keeps the hand-off', () => {
-  const d = decideTimedPlace({ here: at('beast'), places: fleet(), timedRun: ['lothlaptop'] });
+  const d = decideTimedPlace({ here: at('beast'), places: fleet(), timedRun: ['lunalaptop'] });
   assert.equal(d.verdict, 'elsewhere');
-  assert.equal(d.timedRun, 'lothlaptop');
+  assert.equal(d.timedRun, 'lunalaptop');
   assert.equal(d.choose, true);
-  assert.match(d.why, /^beast has 6 agent slots \(6 live now\): an exclusive turn there idles all the others; a Windows player A\/B goes to lothlaptop by timed_run, built here/);
+  assert.match(d.why, /^beast has 6 agent slots \(6 live now\): an exclusive turn there idles all the others; a Windows player A\/B goes to lunalaptop by timed_run, built here/);
   // the worker said what it is: a player A/B, or something else timed
-  assert.equal(decideTimedPlace({ here: at('lothdesktop'), places: fleet(), via: 'timed_run', timedRun: ['lothlaptop'] }).choose, undefined);
-  const leg = decideTimedPlace({ here: at('beast'), places: fleet(), via: 'leg', timedRun: ['lothlaptop'] });
+  assert.equal(decideTimedPlace({ here: at('lothdesktop'), places: fleet(), via: 'timed_run', timedRun: ['lunalaptop'] }).choose, undefined);
+  const leg = decideTimedPlace({ here: at('beast'), places: fleet(), via: 'leg', timedRun: ['lunalaptop'] });
   assert.equal(leg.timedRun, undefined);
-  assert.deepEqual(leg.needs, ['lothlaptop', 'm3']); // biscuit (4 slots) is large since w2055
+  assert.deepEqual(leg.needs, ['lunalaptop', 'm3']); // biscuit (4 slots) is large since w2055
   // a Mac player goes as a leg (timed_run plays Windows players); a small computer times its own; the asker is never its own target
-  assert.equal(decideTimedPlace({ here: at('beast'), places: fleet(), platform: 'darwin', timedRun: ['lothlaptop'] }).timedRun, undefined);
-  assert.equal(decideTimedPlace({ here: at('lothlaptop'), places: fleet(), timedRun: ['lothlaptop'] }).verdict, 'here');
+  assert.equal(decideTimedPlace({ here: at('beast'), places: fleet(), platform: 'darwin', timedRun: ['lunalaptop'] }).timedRun, undefined);
+  assert.equal(decideTimedPlace({ here: at('lunalaptop'), places: fleet(), timedRun: ['lunalaptop'] }).verdict, 'here');
   // a play-only computer up and no small one online: the A/B still leaves BEAST
   const lone = decideTimedPlace({ here: at('beast'), places: fleet().filter((c) => c.maxAgents > 4), timedRun: ['desktop-coosego'] });
   assert.equal(lone.timedRun, 'desktop-coosego');
   // same_machine and the release lane still keep it here
-  assert.equal(decideTimedPlace({ here: at('beast'), places: fleet(), timedRun: ['lothlaptop'], sameMachine: 'the base ran here' }).verdict, 'here');
-  assert.equal(decideTimedPlace({ here: at('beast'), places: fleet(), timedRun: ['lothlaptop'], exempt: 'release' }).verdict, 'here');
+  assert.equal(decideTimedPlace({ here: at('beast'), places: fleet(), timedRun: ['lunalaptop'], sameMachine: 'the base ran here' }).verdict, 'here');
+  assert.equal(decideTimedPlace({ here: at('beast'), places: fleet(), timedRun: ['lunalaptop'], exempt: 'release' }).verdict, 'here');
   // the guard then refuses a local exclusive ticket, naming timed_run and the way back to a leg
   const until = new Date(Date.now() + 3_600_000).toISOString();
-  const no = checkTimedAsk('bash scripts/bench/probe_ab_win.sh', { mark: { required: true, why: 'beast has 6 agent slots' }, verdict: { verdict: 'elsewhere', why: d.why, until, timedRun: 'lothlaptop' } });
-  assert.match(no ?? '', /lothlaptop by timed_run: build the players here \(shared tickets\) and call timed_run \(for a leg that is no Windows player A\/B, call timed_place again with via "leg"\)/);
+  const no = checkTimedAsk('bash scripts/bench/probe_ab_win.sh', { mark: { required: true, why: 'beast has 6 agent slots' }, verdict: { verdict: 'elsewhere', why: d.why, until, timedRun: 'lunalaptop' } });
+  assert.match(no ?? '', /lunalaptop by timed_run: build the players here \(shared tickets\) and call timed_run \(for a leg that is no Windows player A\/B, call timed_place again with via "leg"\)/);
 });
 
 test('w1996: a borrowed player-slot pair is one no live lease holds; it is leased for the turn and marked so the sandbox refills it', (t) => {
@@ -279,13 +280,13 @@ test('w1996: a stopped worker waiting on a computer that takes no timed runs is 
   const line = 'waiting for a sandbox on m5 for the timed runs; then PRs for the Steam Input and hover card fixes';
   assert.equal(noTimedWaitOf(line, f.noTimed), 'm5');
   assert.equal(noTimedWaitOf('waiting on M5 for the bench A/B', f.noTimed), 'm5', 'any case, any timing word');
-  assert.equal(noTimedWaitOf('waiting for a sandbox on lothlaptop for the timed runs', f.noTimed), undefined, 'a computer that takes timed runs');
+  assert.equal(noTimedWaitOf('waiting for a sandbox on lunalaptop for the timed runs', f.noTimed), undefined, 'a computer that takes timed runs');
   assert.equal(noTimedWaitOf('waiting for a sandbox on m5 for the clip', f.noTimed), undefined, 'untimed work may wait on m5');
-  assert.equal(noTimedWaitOf('the timed runs are done on lothlaptop; m5 builds the Mac player', f.noTimed), undefined, 'no wait');
+  assert.equal(noTimedWaitOf('the timed runs are done on lunalaptop; m5 builds the Mac player', f.noTimed), undefined, 'no wait');
   assert.equal(noTimedWaitOf('waiting for a sandbox on m50 for the timed runs', f.noTimed), undefined, 'a whole id only');
   const told = noTimedWaitNotice('w1789', line, 'm5', f.noTimed.m5, f.takes);
   assert.ok(!f.takes.includes('m5'));
-  assert.equal(f.takes[0], 'lothlaptop', 'the smallest computer with room first');
+  assert.equal(f.takes[0], 'lunalaptop', 'the smallest computer with room first');
   assert.match(told, /m5 takes no timed or exclusive-lock work \(Ben; w1861\)/);
   assert.match(told, new RegExp(`smallest computer first: ${f.takes.join(' > ')}\\.`));
   assert.match(told, /Call timed_place now/);

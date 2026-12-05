@@ -367,6 +367,8 @@ export interface RoomFit {
   noTimedRuns?: string;
   /** Why it runs no game players (w4621, Machine.noPlayers; m3 by default): a pair run, whose every leg runs one, never goes there. */
   noPlayers?: string;
+  /** Why it takes no build or test work (w8420, server/machines.ts NO_BUILD_WORK; LothLaptop): only read-only agent work goes there. */
+  noBuildWork?: string;
   /** Its Steam client as its daemon reported it (w2459); absent: not reported, which no pair that needs Steam fits. */
   steam?: SteamClient;
   /** Its desktop session (w2459, shared/desktop.ts): a pair run that clicks the game's menus goes only where it is unlocked. */
@@ -560,6 +562,27 @@ export function legacyUnfitWhy(pair: Pick<WorkPair, 'legacyData'>, id: string, f
 }
 
 /**
+ * w8420: what makes `w` build or test work, which a computer that takes none (server/machines.ts NO_BUILD_WORK, LothLaptop:
+ * lothsahn, "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it") never gets; undefined
+ * for read-only agent work (an agent slot, not FFU, no player, no timing, no window), which still goes there. `text`: the
+ * start's prompt, read with the request's words.
+ */
+export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedMark' | 'timedLeg' | 'repo' | 'windowMark' | 'liveView' | 'build'>> & { pair?: unknown }) | undefined, text = ''): string | undefined {
+  if (!w) return 'game-repo work (a game sandbox and its Unity editor)';
+  if (needsOf(w) === 'game') return 'game-repo work (a game sandbox and its Unity editor)';
+  if (isCargoRepo(w.repo)) return 'FFU work (an ffu build slot, cargo builds and tests)';
+  if (w.pair) return 'a pair run (game players on two computers)';
+  if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe)';
+  if (needsLive(w, text)) return 'Live view work (an editor with a window)';
+  if (needsBuild(w, text)) return 'a player build';
+  if (needsWindow(w, text)) return 'work that draws a window';
+  return undefined;
+}
+
+/** The one refusal line for build or test work on a computer that takes none (w8420). */
+export const noBuildWorkText = (id: string, why: string, what: string) => `${id} takes no build or test work (${why}${/\bw8420\b/.test(why) ? '' : '; w8420'}), and this is ${what}: only read-only agent work goes there`;
+
+/**
  * Why computer `id` cannot take `w` although it has room (w1944), or undefined when it can: timed work on a computer that
  * takes no timed runs (m5, w1861/w1872) or on another platform than the one its words name (w1628), and an MP scenario on a
  * Mac (needsMpPeers). w1944 (2026-10-23 22:13 UTC): list_work flagged w1941 and w1942, two urgent MP scenario fixes, "Queued
@@ -576,6 +599,11 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
     if (why) return why;
   }
   if (!f) return undefined;
+  // w8420: a computer that takes no build or test work (LothLaptop) takes read-only agent work only.
+  if (f.noBuildWork) {
+    const what = buildWorkOf(w);
+    if (what) return noBuildWorkText(id, f.noBuildWork, what);
+  }
   // w4621: every leg of a pair run runs a game player (or an FFU client), which a no-players computer (the m3) never runs.
   if (w.pair && f.noPlayers) return `${id} runs no game players (${f.noPlayers}), and every leg of a pair run runs one`;
   // w5965: a player from before w5297 (the 0.50 line) writes the owner's own data folder, which a fenced worker cannot

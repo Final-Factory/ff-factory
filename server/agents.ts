@@ -73,7 +73,7 @@ import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
-import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noPlayersOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
+import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
 import { describeTurnTimings, turnTimings } from './turnTiming.ts';
@@ -142,7 +142,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -358,7 +358,7 @@ export const FF1_STILLS_RULE = `FF1 reference stills (w7865: FF1 at High for an 
 const HAND_UP_TOOL = `Hand up follow-up requests you wrote (w2969): you cannot file a request (only a person's orchestrator has request_work), so a design whose approval says to build it in stages, a follow-up a person asked for, or work you found that needs its own request goes here, one item per request with its title and its whole brief. Your requester's orchestrator is sent them and files each (related to your request), or asks its person first. Your DONE is kept and your request closes by itself once they are filed or its person closes it. To wait on one, end your turn "<id>: still open: blocked on the follow-up I handed up": once filed it is your request's blocker, and its close resumes you with its id (w6397), at once with its outcome if it closed already (w7433); read_work shows each follow-up filed for you with its id and state. Never write "I couldn't file" or "someone needs to file" in a report instead: call this.`;
 const REQUEST_PAIR_TOOL = `Ask for a check that needs several computers at once (w1945): a two-machine multiplayer or determinism check, a host and its clients. It files ONE pair request whose legs the dispatcher starts together, a new worker on each computer, as soon as that many computers have room at once (never one leg at a time), and Blocks your request on its report, as blocked_on with reports does: commit and push, then end your turn with a "wNNN: still open: blocked on <the pair request>" line. Your sandbox is released at once for other work while you wait, and the host leg's result (a line "For wNNN:") resumes you. what: one line; brief: what the legs run (the branch or commit, the scenario, what passes, where the result goes), since each leg is a new worker; an ffnightly.py run of a pull request's player passes --scenarios-from <its commit>, so a scenario renamed with the content is the one played, and a Linux relay client takes a lab whose relay peer says "headless": true (lab.pair-m5-relay-linux.json; w4286); legs: 1 by default, one computer running the host and client side by side (an ffnightly.py MP scenario on the default lab, lab.win.json or lab.linux.json: a second leg would only repeat it), and 2 by default when the request names a reason to need computers at once: cross_os, steam, timed, split, or a pair lab (lab.pair-...) or pair_relay in what or brief (w4618); pass two or more only for such a check (a count you pass stands, and a Queued run with no reason and no count passed is cut to one leg); on Windows or Linux with the head's player built, run such a check in your own sandbox instead of filing it (w4596); cross_os only for the reasons it names (w1692; a Mac only ever hosts, leg 1, and takes no leg at all when every leg runs an MP scenario's host and client on its own computer, as ffnightly.py does unless the brief names a pair lab (lab.pair-...) or pair_relay: the game's player_slots.py refuses a multiplayer client on a Mac, w3697); timed when a leg takes timing measurements (never on the m5); steam (w2459) when the legs need Steam (a lobby, a Steam host or join): its legs then go only on computers whose Steam client is signed in, a different Steam account on each, and while too few computers are, it is Blocked on Steam with each computer and what it lacks named (words such as "lobby" or "Steam join" in what or brief set it too; steam "none" says they do not). One open pair run per request: asked again, you wait on the one there is, unless it is spent (w2041): a leg already reported, a leg's computer is offline or its worker errored, or you pass retry: true. Then that run is cancelled and a fresh one is filed, with new legs on other computers than the failed ones (avoid adds computers you saw fail, such as one whose Tailscale is stuck), and only the fresh run's report resumes you. pr and commit (w2057): the pull request and the head commit the legs run (default: the pull request named in what or brief, else your request's one open pull request). A pull request with an open pair run (yours or one an orchestrator filed) is never run twice: you wait on that one. One whose pair run finished on that commit is answered with its result and nothing is filed (retry: true runs it again). When the run finishes, its result comes with your resume. Never ask an orchestrator in your report for a pair run: nobody reads that as a filing.`;
 
-export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE you take an exclusive bench ticket for it (w1969, lothsahn: "every time a worker needs an exclusive lock it should ask the dispatcher"): an exclusive turn idles every other slot of its computer, so a leg goes to a computer of the timing classes, small or medium, by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (server/placement.ts sizeClass, w2055); never one that takes no timed runs or runs no game players (w1861, w4621). The Capacity line (list_sandboxes, system_status) shows each computer's class. On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and the bench scripts (probe_ab_win.sh, cpu_budget_run.sh, ...) until you asked; a small or medium one needs no ask (server/timedAsk.ts timedAskMark, w4627). It answers "here" (take your ticket as before; it holds 12 h) or "elsewhere". Elsewhere for a Windows player A/B (w1996: a save played by two builds, probe_ab_win.sh's legs) names a computer for timed_run: build both players here under shared tickets, call timed_run, and that computer's daemon times them under its own exclusive ticket, with no new worker and no rebuild there. Elsewhere for anything else timed (via "leg": a snippet timed in the editor, a Performance test, a profiler capture, a Mac player): FF Factory files the leg as its own request, Queued for the small computers (a large or xlarge one only when none of them can take it: offline past a wait that grows with the fleet's load, held, or without a game sandbox; w2048), whose new worker builds and times BOTH sides there and reports to you, and Blocks your request on that report (as request_pair does): commit and push, then end your turn. Each worker gets its own leg, and each different brief, platform or machine another (w2900: parallel rows of one request each ask for theirs); only your own repeat of the same ask waits on the leg you already have. what: the leg in one line; brief: what it runs, as a new worker needs it (the branch and the commit of each side, the save, the script and its settings, what to report); platform: windows or mac when the leg needs one (default any); machine (w2521): the one computer the leg must run on for a hardware reason (its display, its GPU, its OS; "lothlaptop" for the G-SYNC/VRR screen): it runs there or waits Queued there, never on an idle or bigger computer ("must run on X" in the request's constraints, or in what, brief or same_machine, pins it the same way); same_machine: only when its numbers must come from THIS computer (a side of the A/B already ran here), and why; via: timed_run for a Windows player A/B, leg for anything else (unset: timed_run when a computer takes one, and the answer says when to ask again with leg). cancel (w2442): a timed run id ("tr_..."), of your request or of one it names, to stop it instead of asking: its player ends, its bench ticket goes back and its worker is told why (what: the reason). status (w3405): a timed run id, to read where it stands instead of asking: the run it waits behind on its daemon, which plays one at a time (its state stays sent meanwhile), what that one waits for and since when, and a free computer to move to once that wait passes one turn.`;
+export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE you take an exclusive bench ticket for it (w1969, lothsahn: "every time a worker needs an exclusive lock it should ask the dispatcher"): an exclusive turn idles every other slot of its computer, so a leg goes to a computer of the timing classes, small or medium, by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (server/placement.ts sizeClass, w2055); never one that takes no timed runs or runs no game players (w1861, w4621). The Capacity line (list_sandboxes, system_status) shows each computer's class. On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and the bench scripts (probe_ab_win.sh, cpu_budget_run.sh, ...) until you asked; a small or medium one needs no ask (server/timedAsk.ts timedAskMark, w4627). It answers "here" (take your ticket as before; it holds 12 h) or "elsewhere". Elsewhere for a Windows player A/B (w1996: a save played by two builds, probe_ab_win.sh's legs) names a computer for timed_run: build both players here under shared tickets, call timed_run, and that computer's daemon times them under its own exclusive ticket, with no new worker and no rebuild there. Elsewhere for anything else timed (via "leg": a snippet timed in the editor, a Performance test, a profiler capture, a Mac player): FF Factory files the leg as its own request, Queued for the small computers (a large or xlarge one only when none of them can take it: offline past a wait that grows with the fleet's load, held, or without a game sandbox; w2048), whose new worker builds and times BOTH sides there and reports to you, and Blocks your request on that report (as request_pair does): commit and push, then end your turn. Each worker gets its own leg, and each different brief, platform or machine another (w2900: parallel rows of one request each ask for theirs); only your own repeat of the same ask waits on the leg you already have. what: the leg in one line; brief: what it runs, as a new worker needs it (the branch and the commit of each side, the save, the script and its settings, what to report); platform: windows or mac when the leg needs one (default any); machine (w2521): the one computer the leg must run on for a hardware reason (its display, its GPU, its OS; "m5" for a Mac; never "lothlaptop", which takes no timed run (w8420)): it runs there or waits Queued there, never on an idle or bigger computer ("must run on X" in the request's constraints, or in what, brief or same_machine, pins it the same way); same_machine: only when its numbers must come from THIS computer (a side of the A/B already ran here), and why; via: timed_run for a Windows player A/B, leg for anything else (unset: timed_run when a computer takes one, and the answer says when to ask again with leg). cancel (w2442): a timed run id ("tr_..."), of your request or of one it names, to stop it instead of asking: its player ends, its bench ticket goes back and its worker is told why (what: the reason). status (w3405): a timed run id, to read where it stands instead of asking: the run it waits behind on its daemon, which plays one at a time (its state stays sent meanwhile), what that one waits for and since when, and a free computer to move to once that wait passes one turn.`;
 
 const MESSAGE_PAIR_TOOL = `For a leg of a pair run (w1945): send a message to the workers of the other legs of your pair run (where the host listens and on which commit, that a client joined, that your leg failed). It reaches them as a message, which resumes a leg that ended its turn; their messages come back to you the same way.`;
 
@@ -1115,6 +1115,16 @@ export class Agents {
         const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
         return open.length > 0 && open.every((w) => needsOf(w) === 'agent');
       },
+      // w8420: agent work that still builds or tests (FFU, a pair run, a timed leg, window work) is not resumed on a
+      // computer that takes no build or test work.
+      buildWork: (info) => {
+        const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
+        for (const w of open) {
+          const what = buildWorkOf(w);
+          if (what) return what;
+        }
+        return undefined;
+      },
       reserved: (id) => this.builds.seats(id),
       seats: (id) => {
         const m = store.machines.get(id);
@@ -1423,12 +1433,17 @@ export class Agents {
             machine_cleanup: async (a) => this.workerCleanup(info, m, a.dry_run === true),
             message_pair: async (a) => this.messagePair(info, a),
             unity: async (a) => {
+              // w8420: no editor starts on a computer that takes no build or test work (a compile, a window).
+              const nbU = a.action === 'start' || a.action === 'restart' ? noBuildWorkOf(m.id) : undefined;
+              if (nbU) return `Refused: ${noBuildWorkText(m.id, nbU, 'a Unity editor (a compile and a window)')}.`;
               const benched = a.action === 'start' || a.action === 'restart' ? this.liveBenchWait(info, m.id, 'start its editor') : undefined;
               // clear_batch carries the worker's session: its own stalled builds go by the owner rules (w1874).
               const out = benched ?? machines.unity(m.id, a.action as 'status' | 'start' | 'stop' | 'restart' | 'clear_batch', a.force === true, sb, info.id);
               return a.action === 'start' || a.action === 'restart' || a.action === 'stop' ? this.noteEditorStart(info.id, m.id, sb, out) : out;
             },
             live_view: async (a) => {
+              const nbL = a.action === 'start' ? noBuildWorkOf(m.id) : undefined;
+              if (nbL) return `Refused: ${noBuildWorkText(m.id, nbL, 'Live view work (an editor with a window)')}.`;
               if (!this.liveHub) return 'The live view is off on this portal.';
               const benched = a.action === 'start' ? this.liveBenchWait(info, m.id, 'start a Live view', true) : undefined;
               if (benched) return benched;
@@ -5505,9 +5520,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // w5942: a computer whose daemon just refused a start at its cap is no target, whatever the portal's count says.
     for (const [id, why] of Object.entries(this.moveGuard.refusals(Date.now()))) if (id !== placeId(info.machineId!)) held[id] ??= why;
+    const noBuild = noBuildWorkOf(info.machineId!);
     return {
       machine: info.machineId!,
       released: !!r,
+      ...(noBuild ? { noBuild } : {}),
       ...(branch ? { branch } : {}),
       ...(git ? { git } : {}),
       canSave: this.machines.canSaveWork(info.machineId!),
@@ -6470,6 +6487,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!place) throw new Error(`${target} is not a computer that takes workers (list_machines)`);
     const held = holdReason(target, this.placement());
     if (held) throw new Error(`${held}; ${sessionId} stays on ${from}`);
+    // w8420: nothing is moved to a computer that takes no build or test work (game work never has room there), checked before
+    // a pin is saved so a refused move leaves none
+    const nbTo = noBuildWorkOf(target);
+    if (nbTo) throw new Error(`${target} takes no build or test work (${nbTo}): workers are not moved there; ${sessionId} stays on ${from}`);
     // w2544: the person named this computer: each request it serves is pinned there, so the timing order lets it go.
     if (pinWords?.trim()) for (const w of this.openWorkOf(info)) this.orchestrators.pinByPerson(w, target, pinWords);
     const awayNo = this.openWorkOf(info).map((w) => this.awayProblem(target, w)).find(Boolean);
@@ -7100,13 +7121,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w5924: a light agent folder (agent-only work) is a plain folder: no game checkout, no editor, no switch_branch.
     const light = isLight(sb);
     const extra = (m.protectedPaths ?? []).filter((p) => p !== m.repoPath);
+    // w8420: a worker on a computer that takes no build or test work is told so in its first words
+    const nbWhy = noBuildWorkOf(m);
+    const noBuildLine = nbWhy ? `\n\n**This computer takes no build or test work** (w8420: ${nbWhy}). Work here only by reading: no build (cargo, Unity, npm run build, a player), no test run (npm test, cargo test, EditMode or PlayMode tests), no timing or bench run, no game player and nothing that draws a window. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '';
     const hostLine = m.local
       ? `\n- This ${mac} is also FF Factory's own host: it runs the portal (the dashboard) and ${extra.length ? `the protected paths ${extra.map((p) => `\`${p}\``).join(', ')} (among them the live multiplayer game other agents are playing)` : 'other work'}. Never read-modify-write a protected path, never touch its Unity editor or its processes, and never stop FF Factory's processes (node, claude): the harness blocks writes and shell commands that name them.`
       : '';
     return `
 # You are running inside an FF ${light ? 'light agent folder' : 'Sandbox'} on ${m.local ? "FF Factory's own host" : `one of the user's ${mac}s`}
 
-${light ? `You are a Claude Code agent in a light agent folder of your own on the machine **${m.id}**, started from FF Factory, the user's control room. Your work needs only an agent slot (w5924): this is a plain folder, with no ${project.name} checkout and no Unity editor, and game sandboxes and other agents' folders run beside it on this ${mac}.` : `You are a Claude Code agent in an isolated sandbox of the ${project.name} repo on the machine **${m.id}**, started from FF Factory, the user's control room. Up to ${max} agents may work in this sandbox and other sandboxes run beside it on this ${mac}.`} A person or an orchestrator agent sends your messages, and each says whose it is. Nobody watches your terminal: a person reads your final message of each turn.${hostLine}
+${light ? `You are a Claude Code agent in a light agent folder of your own on the machine **${m.id}**, started from FF Factory, the user's control room. Your work needs only an agent slot (w5924): this is a plain folder, with no ${project.name} checkout and no Unity editor, and game sandboxes and other agents' folders run beside it on this ${mac}.` : `You are a Claude Code agent in an isolated sandbox of the ${project.name} repo on the machine **${m.id}**, started from FF Factory, the user's control room. Up to ${max} agents may work in this sandbox and other sandboxes run beside it on this ${mac}.`} A person or an orchestrator agent sends your messages, and each says whose it is. Nobody watches your terminal: a person reads your final message of each turn.${hostLine}${noBuildLine}
 ${ownerLine(this.cfg)}
 ${light ? `- Light folder: **${sb.id}** (\`${m.id}/${sb.id}\`; its label is its name and never changes)
 - Folder: \`${sb.path}\`, empty when it was made. Clone the repository your request is on here or in your temp folder ($TMPDIR, which survives a move), and work only there and in $TMPDIR. FFU (Rust) builds still take an ffu slot (\`ffu-slot take\`, "Disk space" below). Never \`mcp__machine__unity\` or \`switch_branch\` here (both refuse): switch branches in your own clone with git. Leave nothing here you have not pushed: once your requests close and no agent is in it, FF Factory deletes this folder, and it refuses while a repository in it holds unpushed commits, uncommitted files or a stash.` : `- Sandbox: **${sb.id}** (\`${m.id}/${sb.id}\`; its label is its name and never changes)
@@ -7588,6 +7612,9 @@ A report is for a person who asked for one, and people want very few. File one w
       // w5878: nor on a computer a person drained (hold_machine), unless the request is pinned there or the drain lets it through.
       const drained = drainOf(m, this.orchestrators.now().getTime()) && !namesMachine(this.pinOf(w)?.ids, placeId(l.machine)) ? holdReason(l.machine, this.placement(), [w.id]) : undefined;
       if (drained) throw new Error(`${leg}: ${drained}. Nothing was started.`);
+      // w8420: a pair leg runs a game player: never on a computer that takes no build or test work, pinned or not
+      const noBuild = noBuildWorkOf(l.machine);
+      if (noBuild) throw new Error(`${leg}: ${noBuildWorkText(l.machine, noBuild, 'a pair run (game players on two computers)')}. Nothing was started.`);
       if (w.pair?.avoid?.includes(l.machine)) throw new Error(`${leg}: ${w.id} is a retry of ${w.pair.retryOf ?? 'a pair run'}, whose leg failed on ${l.machine}: its legs go on other computers (w2041). Nothing was started.`);
       try {
         this.sharedSandboxProblem(l.ref, undefined, w.id, false, 'game');
@@ -8297,6 +8324,8 @@ A report is for a person who asked for one, and people want very few. File one w
         ...(timedPlacementRefusalOf(m) ? { noTimedRuns: timedPlacementRefusalOf(m) } : {}),
         // It runs no game players (w4621): no pair-run leg goes there either.
         ...(noPlayersOf(m) ? { noPlayers: noPlayersOf(m) } : {}),
+        // It takes no build or test work (w8420, LothLaptop): no game room, no ffu slot, no timed, player or window work.
+        ...(noBuildWorkOf(m) ? { noBuildWork: noBuildWorkOf(m) } : {}),
         // When it dropped, while offline (w2048): a timed leg waits out a blip, not an outage.
         ...(!this.machines.isOnline(m.id) && m.lastSeen ? { offlineSince: m.lastSeen } : {}),
       });
@@ -8815,6 +8844,11 @@ A report is for a person who asked for one, and people want very few. File one w
             }
             // w2544: a person named this computer for it: pinned there, so the timing order and later moves keep it there.
             const pinOn = this.machineOf(a.sandbox, a.machine);
+            // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
+            // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
+            const noBuild = pinOn ? noBuildWorkOf(pinOn) : undefined;
+            const buildWhat = noBuild ? (a.pair_sandboxes?.length ? 'a pair run (game players on two computers)' : buildWorkOf(w ? { ...w, needs } : undefined, a.prompt)) : undefined;
+            if (noBuild && buildWhat) throw new Error(`${noBuildWorkText(pinOn!, noBuild, buildWhat)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
             if (a.pin_words?.trim()) {
               if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
               this.orchestrators.pinByPerson(w, pinOn, a.pin_words);
@@ -9053,6 +9087,10 @@ ${w.repo ?? ''}
             // the requests the worker already has go on.
             const reserved = item && !linked ? this.reservedProblem(w.info.machineId, item) : undefined;
             if (reserved) throw new Error(reserved);
+            // w8420: nor is build or test work handed to a worker on a computer that takes none (LothLaptop)
+            const nbHere = item ? noBuildWorkOf(w.info.machineId) : undefined;
+            const nbWhat = nbHere && item ? buildWorkOf(item, text) : undefined;
+            if (nbHere && nbWhat) throw new Error(`${noBuildWorkText(w.info.machineId!, nbHere, nbWhat)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
             // A request the worker is not on (w740): related to what it did, it goes to this session (a fix for what it shipped,
             // the next step, a correction to its PR); unrelated, it starts a NEW session in the same sandbox. Related means a
             // concrete signal (Orchestrators.relationTo); nothing tying them is unrelated. The dispatcher may overrule either
@@ -9251,6 +9289,9 @@ ${w.repo ?? ''}
               // w7650: the daemon's named runner adoption, answered by it directly (no ops worker job, no shell).
               if (!machine || !runner || (work_ids ?? []).length !== 1) throw new Error("ffu_runner_adopt takes machine, runner and exactly one work_ids entry: the person's own open request that asks for it");
               const s = this.ops.runnerAdoptCheck(caller, { machine, workId: work_ids![0], runner });
+              // w8420: a computer that takes no build or test work runs no CI runner either (w8413 stops its runners).
+              const nbRun = noBuildWorkOf(s.machine);
+              if (nbRun) throw new Error(`${s.machine} takes no build or test work (${nbRun}): no CI runner is adopted there`);
               const token = githubTokens()?.forMachine(s.machine, s.userId, `ffu_runner_adopt ${s.runner}`);
               return `${s.machine}: ${await this.machines.runnerAdopt(s.machine, s.runner, s.why, token)}`;
             }

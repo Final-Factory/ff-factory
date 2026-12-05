@@ -1,3 +1,4 @@
+// w8420: these runs time on lothdesktop now; lothlaptop takes no timed run, and a run queued for it fails at dispatch.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -84,14 +85,14 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, run
     ({ id, what: 'w2363 A/B', requests: ['w2363'], session: '604e4321', variants: [], save: { id: save ? 'att_save' : 'att_gone', name: 'bench.zip', size: 1, sha256: SHA('5') }, pieceIds: { [SHA('1')]: 'att_p1', [SHA('2')]: 'att_p2' }, settings: { ...TIMED_DEFAULTS } }) as unknown as TimedRunOrder;
   fs.mkdirSync(path.join(dir, 'portal'));
   const now = new Date().toISOString();
-  fs.writeFileSync(path.join(dir, 'portal', 'timed-runs.json'), JSON.stringify({ runs: runs.map((r) => ({ id: r.id, session: '604e4321', requests: ['w2363'], what: 'w2363 A/B', from: 'lothdesktop', machine: 'lothlaptop', state: r.state, createdAt: now, updatedAt: now, order: order(r.id, r.save !== false) })), pieces: {} }));
+  fs.writeFileSync(path.join(dir, 'portal', 'timed-runs.json'), JSON.stringify({ runs: runs.map((r) => ({ id: r.id, session: '604e4321', requests: ['w2363'], what: 'w2363 A/B', from: 'lothdesktop', machine: 'lothdesktop', state: r.state, createdAt: now, updatedAt: now, order: order(r.id, r.save !== false) })), pieces: {} }));
   let online = false;
   const posted: { type: string; id?: string }[] = [];
   const logs: string[] = [];
   const tr = new TimedRuns({
     dataDir: path.join(dir, 'portal'),
     store: { get: (id: string) => files[id], grant: () => {}, forget: () => {}, begin: () => ({ uploadId: 'u', chunkBytes: 1 }) } as unknown as AttachmentStore,
-    machines: () => [{ id: 'lothlaptop', platform: 'win32', playOnly: 'test' } as unknown as Machine],
+    machines: () => [{ id: 'lothdesktop', platform: 'win32', playOnly: 'test' } as unknown as Machine],
     isOnline: () => online,
     offers: () => true,
     post: (_id, msg) => (posted.push(msg as never), true),
@@ -105,7 +106,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, run
     agents.orchestrators.moveOff(store.work.get('w2363')!, from, 'moved: it moves to beast (test)');
     if (to) agents.orchestrators.linkWorker('w2363', worker(to), `started worker ${to} in beast/slot3: moved from worker ${from}`);
   };
-  const done = (id: string) => tr.onReport('lothlaptop', { type: 'timed_run_done', id, ok: true, summary: 'base 16.2 ms, fix 14.9 ms', legs: [{ ok: true } as never] });
+  const done = (id: string) => tr.onReport('lothdesktop', { type: 'timed_run_done', id, ok: true, summary: 'base 16.2 ms, fix 14.9 ms', legs: [{ ok: true } as never] });
   const settle = () => new Promise((r) => setTimeout(r, 20));
   const log = () => store.work.get('w2363')!.log.join('\n');
   return { store, agents, tr, sent, posted, logs, move, done, settle, log, worker, online: (v: boolean) => (online = v) };
@@ -115,15 +116,15 @@ test('w2411: a run queued when its request moves still goes out, and its result 
   const x = await setup(t, [{ id: 'tr_0ed821dfd1', state: 'queued' }]);
   x.move('604e4321', '858983f7');
   assert.equal(x.tr.get('tr_0ed821dfd1')?.state, 'queued', 'the move drops nothing');
-  // lothlaptop comes back: the run goes out as filed
+  // lothdesktop comes back: the run goes out as filed
   x.online(true);
-  x.tr.onHello('lothlaptop', []);
+  x.tr.onHello('lothdesktop', []);
   assert.equal(x.tr.get('tr_0ed821dfd1')?.state, 'sent');
   assert.deepEqual(x.posted.map((p) => p.type), ['timed_run']);
   x.done('tr_0ed821dfd1');
   await x.settle();
   assert.deepEqual(x.sent.map((s) => s.to), ['858983f7'], 'to the worker on w2363 now, not 604e4321');
-  assert.match(x.sent[0].text, /^\[for w2363\] This timed run was filed by worker 604e4321, which the request was moved off since; its result is yours\.\n\[timed run tr_0ed821dfd1 on lothlaptop\] done: 1 of 1 legs/);
+  assert.match(x.sent[0].text, /^\[for w2363\] This timed run was filed by worker 604e4321, which the request was moved off since; its result is yours\.\n\[timed run tr_0ed821dfd1 on lothdesktop\] done: 1 of 1 legs/);
   assert.match(x.log(), /timed run tr_0ed821dfd1's result went to worker 858983f7, which holds w2363 now \(filed by worker 604e4321, moved off since\)/);
   assert.deepEqual(x.tr.get('tr_0ed821dfd1')?.delivered && { to: x.tr.get('tr_0ed821dfd1')!.delivered!.to, moved: x.tr.get('tr_0ed821dfd1')!.delivered!.moved }, { to: '858983f7', moved: true });
 });
@@ -133,7 +134,7 @@ test('w2411: a run that is running when its request moves reports to the new wor
   x.online(true);
   x.move('604e4321', '858983f7');
   // its daemon still reports it: the portal waits for it there, so nothing is cancelled
-  x.tr.onReport('lothlaptop', { type: 'timed_run_status', id: 'tr_84cc11005b', state: 'running', line: 'fix round 2' });
+  x.tr.onReport('lothdesktop', { type: 'timed_run_status', id: 'tr_84cc11005b', state: 'running', line: 'fix round 2' });
   assert.equal(x.posted.filter((p) => p.type === 'timed_run_cancel').length, 0);
   x.done('tr_84cc11005b');
   await x.settle();
@@ -187,11 +188,11 @@ test('w2411: a queued run whose build is gone fails and says so on its request',
   const x = await setup(t, [{ id: 'tr_00000000aa', state: 'queued', save: false }]);
   x.move('604e4321', '858983f7');
   x.online(true);
-  x.tr.onHello('lothlaptop', []);
+  x.tr.onHello('lothdesktop', []);
   await x.settle();
   assert.equal(x.tr.get('tr_00000000aa')?.state, 'failed');
-  assert.equal(x.posted.length, 0, 'nothing sent to lothlaptop');
-  assert.match(x.log(), /timed run tr_00000000aa for lothlaptop FAILED before it started: the build it needs is gone from the portal \(1 of its 3 pieces deleted, 555555555555…, the save among them\)/);
+  assert.equal(x.posted.length, 0, 'nothing sent to lothdesktop');
+  assert.match(x.log(), /timed run tr_00000000aa for lothdesktop FAILED before it started: the build it needs is gone from the portal \(1 of its 3 pieces deleted, 555555555555…, the save among them\)/);
   assert.match(x.sent[0]?.text ?? '', /FAILED: 0 of 0 legs with numbers; the build it needs is gone/);
   assert.equal(x.sent[0]?.to, '858983f7');
 });
