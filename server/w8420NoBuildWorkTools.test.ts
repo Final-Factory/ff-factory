@@ -71,3 +71,27 @@ test('w8420: a timed leg cannot be pinned to that computer, and the daemon is to
   assert.deepEqual(machines.noTimedRuns('pc')?.elsewhere.includes('pc'), false);
   assert.equal(machines.noTimedRuns('beast'), undefined);
 });
+
+test('w8420: a start there of game or FFU work is refused before its pin is saved; read-only agent work starts there', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1', needs: 'agent' }, { id: 'w2', needs: 'game' }, { id: 'w3', needs: 'agent', repo: 'Final-Factory/ffu' }]);
+  pcTakesNoBuildWork(t);
+  for (const [id, re] of [['w2', /game-repo work/], ['w3', /FFU work/]] as const) {
+    const where = id === 'w2' ? { sandbox: 'pc/alpha' } : { machine: 'pc' };
+    const r = await call(dispatcher().info, 'start_agent', { ...where, prompt: 'Fix it', title: `${id}: fix`, work_id: id, pin_words: 'lothsahn: "run it on pc"' });
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /pc takes no build or test work/);
+    assert.match(r.text, re);
+    assert.equal(store.work.get(id)!.machinePin, undefined, `${id}: a refused start leaves no pin`);
+    assert.deepEqual(store.work.get(id)!.sessionIds, []);
+  }
+  const a = await startedFor(env, 'w1');
+  assert.equal(store.sessions.get(a.id)!.machineId, 'pc', 'read-only agent work starts there by name');
+  // decide_work link: no build or test request is linked to that worker either (review of #2011, B3)
+  const link = await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'link', note: 'Already on it.', session_ids: [a.id], title: 'game fix' });
+  assert.equal(link.isError, true, link.text);
+  assert.match(link.text, /pc takes no build or test work.*w2 is not linked/);
+  assert.ok(!store.work.get('w2')!.sessionIds.includes(a.id));
+});

@@ -6428,6 +6428,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!place) throw new Error(`${target} is not a computer that takes workers (list_machines)`);
     const held = holdReason(target, this.placement());
     if (held) throw new Error(`${held}; ${sessionId} stays on ${from}`);
+    // w8420: nothing is moved to a computer that takes no build or test work (game work never has room there), checked before
+    // a pin is saved so a refused move leaves none
+    const nbTo = noBuildWorkOf(target);
+    if (nbTo) throw new Error(`${target} takes no build or test work (${nbTo}): workers are not moved there; ${sessionId} stays on ${from}`);
     // w2544: the person named this computer: each request it serves is pinned there, so the timing order lets it go.
     if (pinWords?.trim()) for (const w of this.openWorkOf(info)) this.orchestrators.pinByPerson(w, target, pinWords);
     const awayNo = this.openWorkOf(info).map((w) => this.awayProblem(target, w)).find(Boolean);
@@ -8781,6 +8785,11 @@ A report is for a person who asked for one, and people want very few. File one w
             }
             // w2544: a person named this computer for it: pinned there, so the timing order and later moves keep it there.
             const pinOn = this.machineOf(a.sandbox, a.machine);
+            // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
+            // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
+            const noBuild = pinOn ? noBuildWorkOf(pinOn) : undefined;
+            const buildWhat = noBuild && !(a.extra_agent && !w) ? (a.pair_sandboxes?.length ? 'a pair run (game players on two computers)' : buildWorkOf(w ? { ...w, needs } : undefined, a.prompt)) : undefined;
+            if (noBuild && buildWhat) throw new Error(`${noBuildWorkText(pinOn!, noBuild, buildWhat)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
             if (a.pin_words?.trim()) {
               if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
               this.orchestrators.pinByPerson(w, pinOn, a.pin_words);
@@ -8793,11 +8802,6 @@ A report is for a person who asked for one, and people want very few. File one w
             // w2544: no new work on a computer away (offline or paused) past the grace, unless the request names it.
             const awayNo = pinOn ? this.awayProblem(pinOn, w) : undefined;
             if (awayNo) throw new Error(awayNo);
-            // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
-            // work still does.
-            const noBuild = pinOn ? noBuildWorkOf(pinOn) : undefined;
-            const buildWhat = noBuild && !(a.extra_agent && !w) ? (a.pair_sandboxes?.length ? 'a pair run (game players on two computers)' : buildWorkOf(w ? { ...w, needs } : undefined, a.prompt)) : undefined;
-            if (noBuild && buildWhat) throw new Error(`${noBuildWorkText(pinOn!, noBuild, buildWhat)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
             // w4868: work that draws a window never starts on a computer whose screen is locked (unfitWhy says the same).
             const lockedNo = pinOn && w && needsWindow(w, a.prompt) ? windowLacks(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
             if (lockedNo) throw new Error(`${w!.id} draws a window (a capture, a screenshot, play mode, the FFU client's window; read from its words, or decide_work window true) and ${lockedNo}: a window there draws no frames (w4868, lothsahn: "Only run work on m3 it can do with the screen locked"). Start it on a computer whose screen is unlocked, or leave it Queued (decide_work queue): it waits for one, never for a person. If it runs headless (batchmode, EditMode tests, code), say so with decide_work window false and start it here.`);
@@ -9025,7 +9029,7 @@ ${w.repo ?? ''}
             const reserved = item && !linked ? this.reservedProblem(w.info.machineId, item) : undefined;
             if (reserved) throw new Error(reserved);
             // w8420: nor is build or test work handed to a worker on a computer that takes none (LothLaptop)
-            const nbHere = item && !linked ? noBuildWorkOf(w.info.machineId) : undefined;
+            const nbHere = item ? noBuildWorkOf(w.info.machineId) : undefined;
             const nbWhat = nbHere && item ? buildWorkOf(item, text) : undefined;
             if (nbHere && nbWhat) throw new Error(`${noBuildWorkText(w.info.machineId!, nbHere, nbWhat)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
             // A request the worker is not on (w740): related to what it did, it goes to this session (a fix for what it shipped,

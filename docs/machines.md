@@ -2189,9 +2189,12 @@ slot to take; no ffu move offer names it (`server/ffuMove.ts`); timed work skips
 and `machines.noTimedRuns` (timed_place, timed_run's small worker, the capacity line's "Next timed work"); `unfitWhy`
 keeps timed, pair, player-build, Live view and window work off it (`shared/capacity.ts` `buildWorkOf`); a start pinned
 there for any of that is refused back to the caller, and so are a pair run's leg there (pinned or not) and a `message_agent`
-that hands a worker there a new request of that kind. Agent work goes there only when no other computer has room
-(`pickComputer`, whose line then says "read-only work only there"), since most agent work runs a repo's tests, and a
-worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`). The timed run queue
+or a `decide_work` link that gives a worker there a request of that kind; a refused start saves no pin. Placement never
+picks it for any work (`pickComputer`: agent work too, with "never lothlaptop (...)" in its line), since most agent work
+runs a repo's tests and a resume move, an away move or a lost worker's restart cannot tell read-only work; `moveWorker`
+moves nothing there. Read-only agent work goes there only when it is started there by name (start_agent with machine
+"lothlaptop"), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
+The ffu move pass still reads its slot report, so a worker waiting there for a slot is offered a move off it. The timed run queue
 never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
 `NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line.
 

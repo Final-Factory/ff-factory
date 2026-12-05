@@ -68,7 +68,8 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { minPriorityText } from '../shared/capacity.ts';
+import { buildWorkOf, minPriorityText, noBuildWorkText } from '../shared/capacity.ts';
+import { noBuildWorkOf } from './machines.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
@@ -4874,6 +4875,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         // One session serves one person (w1076): never link a request to a worker on another person's request.
         const clash = this.accountClash(w, sid);
         if (clash) throw new Error(`${clash}. A request runs on its own person's tokens (w1076): give it its own session (start_agent with work_id "${w.id}", or message_agent with work_id, which starts a new session in that worker's sandbox).`);
+        // w8420: no build or test request is linked to a worker on a computer that takes none (LothLaptop)
+        const nb = noBuildWorkOf(s.machineId);
+        const nbWhat = nb ? buildWorkOf(w) : undefined;
+        if (nb && nbWhat) throw new Error(`${noBuildWorkText(s.machineId!, nb, nbWhat)}. ${w.id} is not linked to ${this.workerLine(sid)}: start a worker for it on another computer.`);
         const other = this.handsOf(sid).filter((h) => h.id !== w.id);
         const rel = other.length ? this.relationTo(w, sid) : undefined;
         if (rel && !rel.related) {

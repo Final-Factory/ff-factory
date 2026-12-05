@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { NO_BUILD_WORK, noBuildWorkOf, timedPlacementRefusalOf } from './machines.ts';
 import { busyReasons, capacityLines, fitOf, hasAgentRoom, hasRoom, pickComputer, pickTimed, timedLine, type Computer } from './placement.ts';
 import { ffuMovePass } from './ffuMove.ts';
+import { moveDecision, type MoveFacts } from './resumeMove.ts';
 import { buildWorkOf, unfitWhy } from '../shared/capacity.ts';
 import type { FfuSlotsReport, SessionInfo } from '../shared/types.ts';
 
@@ -51,7 +52,6 @@ test('w8420: no game room on LothLaptop (so no game placement, room move or away
   assert.equal(pickComputer(fleet(), undefined, {}, 'game'), undefined, 'game work waits; it never names lothlaptop');
   assert.equal(pickComputer(fleet(), 'lothlaptop', {}, 'game'), undefined, 'not even as the last computer used');
   assert.equal(pickComputer(fleet(), undefined, { prefer: ['lothlaptop'] }, 'game'), undefined, 'not even preferred');
-  assert.equal(pickComputer(fleet(), undefined, {}, 'agent')?.pick.id, 'lothlaptop', 'read-only agent work goes there when nothing else has room');
 });
 
 test('w8420: FFU work never goes to LothLaptop, even with an ffu slot free and agent room; it goes elsewhere or waits', () => {
@@ -117,17 +117,41 @@ test('w8420: the ffu move pass never offers LothLaptop as a place to move to', (
     );
   const desk = box('lothdesktop', 10, 'win32', { ffuSlotsFull: 'all 4 held' });
   assert.deepEqual(pass([desk, laptop()]), [], 'lothlaptop has 4 free slots and room, and is never offered');
+  // its own waiters are still offered a move off it (its report is kept; review of #2011, B1)
+  const off = ffuMovePass(
+    {
+      places: [laptop({ ffuSlotFree: false, ffuSlotsFull: 'all 4 held' }), box('m5', 4, 'darwin', { ffuSlotFree: true, agentSeats: 2 })],
+      statsOf: (id) => ({ ffuSlots: id === 'lothlaptop' ? { ...report(0), waiters: [{ ...waiters[0], session: 'onlaptop' }] } : report(4) }),
+      session: (id) => ({ id, kind: 'worker', status: 'idle', machineId: 'lothlaptop', machineSandbox: 'a', pendingPermissions: [] }) as unknown as SessionInfo,
+      openWork: () => [{ id: 'w9002', title: 'ffu work' }],
+      told: new Map(),
+      report: () => undefined,
+    },
+    NOW,
+  );
+  assert.deepEqual(off, ['onlaptop']);
   assert.equal(said.length, 0);
   assert.deepEqual(pass([desk, laptop(), box('m5', 4, 'darwin', { ffuSlotFree: true, agentSeats: 2 })]), ['good']);
   assert.match(said[0] ?? '', /move_to "m5"/);
   assert.doesNotMatch(said[0] ?? '', /lothlaptop"/);
 });
 
-test('w8420: agent work goes to LothLaptop only when no other computer has room, and the line says read-only work only there', () => {
+test('w8420: placement never picks LothLaptop for agent work either (a move or a restart cannot tell read-only work); it goes elsewhere or waits', () => {
   const open = [box('beast', 6, 'win32', { agentSeats: 2 }), laptop()];
   const p = pickComputer(open, 'lothlaptop', { prefer: ['lothlaptop'] }, 'agent')!;
-  assert.equal(p.pick.id, 'beast', 'another computer with room comes first, even preferred or last used');
-  const q = pickComputer(fleet(), undefined, {}, 'agent')!;
-  assert.equal(q.pick.id, 'lothlaptop');
-  assert.match(q.why, /read-only work only there: it takes no build or test work \(lothsahn/);
+  assert.equal(p.pick.id, 'beast', 'even preferred or last used');
+  assert.match(p.why, /never lothlaptop \(it takes no build or test work/);
+  assert.equal(pickComputer(fleet(), undefined, {}, 'agent'), undefined, 'nothing else has room: it waits');
+});
+
+test('w8420: a resume or away move never goes to LothLaptop, agent or game work; an ordinary laptop in its place is picked (control)', () => {
+  for (const kind of ['agent', 'game'] as const) {
+    for (const away of [undefined, 'beast (offline 6 min)']) {
+      const facts = (other: Computer): MoveFacts => ({ machine: 'beast', released: true, branch: 'w1-fix', canSave: true, requests: [{ id: 'w1', priority: 'normal', kind }], places: [full(box('beast', 6, 'win32')), other], prefs: {}, ...(away ? { away } : {}) });
+      const d = moveDecision(facts(laptop()));
+      assert.ok(!('move' in d && d.move.to === 'lothlaptop'), `${kind}, away ${away}: ${JSON.stringify(d)}`);
+      const c = moveDecision(facts(box('otherlaptop', 4, 'win32', { ffuSlotFree: true, agentSeats: 2 })));
+      assert.ok('move' in c && c.move.to === 'otherlaptop', `control ${kind}, away ${away}: ${JSON.stringify(c)}`);
+    }
+  }
 });
