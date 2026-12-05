@@ -41,7 +41,9 @@ test('unlinkLfsObjects: a linked object becomes a file of its own; the main clon
     fs.mkdirSync(path.dirname(objPath(mine, d)), { recursive: true });
     fs.linkSync(objPath(store, d), objPath(mine, d));
 
-    const res = await unlinkLfsObjects(slot);
+    const scratch = path.join(root, 'daemon-tmp');
+    fs.mkdirSync(scratch);
+    const res = await unlinkLfsObjects(slot, undefined, scratch);
     assert.equal(res.linked, 2);
     assert.equal(res.replaced, 1);
     assert.equal(res.skipped.length, 1);
@@ -60,7 +62,8 @@ test('unlinkLfsObjects: a linked object becomes a file of its own; the main clon
     const left = fs.readdirSync(path.dirname(objPath(mine, d))).concat(fs.readdirSync(path.dirname(objPath(mine, a))));
     assert.deepEqual(left.filter((n) => n.includes('w8365')), []);
 
-    const again = await unlinkLfsObjects(slot);
+    assert.deepEqual(fs.readdirSync(scratch), [], 'the scratch folder is emptied');
+    const again = await unlinkLfsObjects(slot, undefined, scratch);
     assert.equal(again.replaced, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -73,6 +76,30 @@ test('unlinkLfsObjects: a worktree (a .git file) and a folder without LFS object
     fs.writeFileSync(path.join(root, '.git'), 'gitdir: elsewhere\n');
     assert.deepEqual(await unlinkLfsObjects(root), { linked: 0, replaced: 0, skipped: [] });
     assert.deepEqual(await unlinkLfsObjects(path.join(root, 'none')), { linked: 0, replaced: 0, skipped: [] });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('unlinkLfsObjects: a folder swapped for a junction or link to the main clone\'s store is not walked or written', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w8365-lfs3-'));
+  try {
+    const store = path.join(root, 'repo', 'lfs', 'objects');
+    const slot = path.join(root, 'slot1');
+    const mine = path.join(slot, '.git', 'lfs', 'objects');
+    fs.mkdirSync(mine, { recursive: true });
+    const a = put(store, 'asset a');
+    // The store's object has a second name elsewhere in the store, so it would be swept if the walk got there.
+    fs.linkSync(objPath(store, a), path.join(store, 'second'));
+    // The slot's `ab` folder is a junction (Windows) or a symbolic link to the store's.
+    fs.symlinkSync(path.join(store, a.slice(0, 2)), path.join(mine, a.slice(0, 2)), process.platform === 'win32' ? 'junction' : 'dir');
+    const before = fs.statSync(objPath(store, a), { bigint: true }).ino;
+    const scratch = path.join(root, 'daemon-tmp');
+    fs.mkdirSync(scratch);
+    const res = await unlinkLfsObjects(slot, undefined, scratch);
+    assert.equal(res.replaced, 0);
+    assert.equal(fs.statSync(objPath(store, a), { bigint: true }).ino, before, 'the store keeps its own file');
+    assert.equal(fs.statSync(objPath(store, a)).nlink, 2);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

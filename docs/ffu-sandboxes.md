@@ -1003,8 +1003,11 @@ reachable. Workers off that LAN build as they did before.
     from there before it would copy (git-lfs `lfs/util.go` LinkOrCopy: `os.Link`, a copy only when that fails; no setting
     turns it off). The daemon's checkouts in a slot (provision's `reset --hard`, a switch) may make the link; a Low
     worker's own cannot (w8297). Since w8365 `machine/lfsUnlink.ts` replaces each such object with a clone of its own,
-    after provision's checkout, after a switch, and once per slot at each daemon start: the clone must hash to the
-    object's id before it is renamed over the link, so a name swapped for a symbolic link copies no other file. The rest
+    after provision's checkout, after a switch, and once per slot at each daemon start. The clone is made in the daemon's
+    own temp folder (`<root>/tmp-daemon`, same volume, closed to workers) and must hash to the object's id before it is
+    renamed over the link, so a name swapped for a symbolic link shows the worker no copy of another file; every folder on
+    the way is checked to be a real folder (not a link or junction) before it is read and again before the rename; and a
+    slot whose sweep left something is swept again only after 6 hours, not at every tick (w8387's review). The rest
     stay inside one area and give nothing: the uv cache's own links (`cache/slots/<slot>/uv`, 51,928), cargo's
     `target/release` and `deps` copies of one binary in each ffu slot, rustup's proxies in `ffu-runners/cargo/bin`,
     `tools/git-session/<id>`'s links to one tool file, git objects inside test clones in one agent's temp folder, and 3

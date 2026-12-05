@@ -38,6 +38,9 @@ import type { DiskLevel, GitStatus, MachineSandboxIdleClosed, MachineSandboxUnit
 import { describeCounted, type CensusAgent } from '../server/agentCensus.ts';
 import { liveRunWarning, type LiveRunAction } from './liveRunGuard.ts';
 
+/** w8365: how long a slot repo whose LFS link sweep left something waits before the tick sweeps it again. */
+export const LFS_SWEEP_RETRY_MS = 6 * 60 * 60_000;
+
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const GB = 1024 ** 3;
 /** What a sandbox's Library re-import writes, about (w3482: 18 GB for slot1 on LothDesktop, 2026-11-07, measured there). */
@@ -532,8 +535,12 @@ export class SandboxPool {
   /** When a conversion at a placement last failed or timed out, per sandbox: placements skip it for CONVERT_BACKOFF_MS (w6086, finding 1). */
   private readonly convertFailedAt = new Map<string, number>();
   private ticking = false;
-  /** w8365: the slot repos whose LFS objects were given copies of their own since this daemon started, and whether a sweep runs. */
-  private readonly lfsUnlinked = new Set<string>();
+  /**
+   * w8365: when each slot repo's LFS objects were last swept, and whether that sweep left nothing; whether a sweep runs.
+   * A sweep that left something is tried again only after LFS_SWEEP_RETRY_MS (w8387's review, point 1: an object that keeps
+   * failing, which a worker can plant cheaply, must not be copied and hashed again at every 30 s tick).
+   */
+  private readonly lfsSwept = new Map<string, { at: number; clean: boolean }>();
   private lfsSweeping = false;
   /** w7744: the main clone's own fetch of origin (machine/storeFetch.ts); made at the first tick of a pool with settings. */
   private storeFetcher?: StoreFetcher;
@@ -1721,20 +1728,27 @@ export class SandboxPool {
   private async unlinkLfs(r: Rec, signal?: AbortSignal): Promise<void> {
     try {
       const res = await unlinkLfsObjects(r.path, signal);
-      if (res.linked) this.o.log?.(`sandbox ${r.id}: ${lfsUnlinkWords(res)}`);
-      if (!res.skipped.length) this.lfsUnlinked.add(r.id);
+      if (res.linked || res.skipped.length) this.o.log?.(`sandbox ${r.id}: ${lfsUnlinkWords(res)}`);
+      this.lfsSwept.set(r.id, { at: this.d.now(), clean: !res.skipped.length });
     } catch (e) {
+      this.lfsSwept.set(r.id, { at: this.d.now(), clean: false });
       this.o.log?.(`sandbox ${r.id}: the LFS link sweep failed: ${(e as Error).message}`);
     }
   }
 
   /**
    * w8365: once per daemon start, each ready slot repo's LFS objects get their own copies, one sandbox at a time behind the
-   * tick (slot repos made before w8365 hold the links already; a sweep that left some is tried again at a later tick).
+   * tick (slot repos made before w8365 hold the links already). A sweep that left some is tried again after
+   * LFS_SWEEP_RETRY_MS; provision and a switch sweep their sandbox whenever they run.
    */
   private sweepLfsLinks() {
     if (this.lfsSweeping) return;
-    const todo = [...this.recs.values()].filter((r) => r.status === 'ready' && !this.lfsUnlinked.has(r.id) && isSlotRepo(r.path));
+    const now = this.d.now();
+    const due = (id: string) => {
+      const l = this.lfsSwept.get(id);
+      return !l || (!l.clean && now - l.at >= LFS_SWEEP_RETRY_MS);
+    };
+    const todo = [...this.recs.values()].filter((r) => r.status === 'ready' && due(r.id) && isSlotRepo(r.path));
     if (!todo.length) return;
     this.lfsSweeping = true;
     void (async () => {
