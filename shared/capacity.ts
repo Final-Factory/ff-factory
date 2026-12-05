@@ -580,7 +580,7 @@ export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'no
 }
 
 /** The one refusal line for build or test work on a computer that takes none (w8420). */
-export const noBuildWorkText = (id: string, why: string, what: string) => `${id} takes no build or test work (${why}; w8420), and this is ${what}: only read-only agent work goes there`;
+export const noBuildWorkText = (id: string, why: string, what: string) => `${id} takes no build or test work (${why}${/\bw8420\b/.test(why) ? '' : '; w8420'}), and this is ${what}: only read-only agent work goes there`;
 
 /**
  * Why computer `id` cannot take `w` although it has room (w1944), or undefined when it can: timed work on a computer that

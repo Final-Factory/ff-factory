@@ -697,6 +697,14 @@ function spread(open: Computer[], last: string | undefined, kind: NeedKind): { p
  * (w1098) only an agent slot; both go through hasRoomFor.
  */
 export function pickComputer(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, kind: NeedKind = 'game', workflows = false, live: boolean | FirstKind = false): { pick: Computer; why: string } | undefined {
+  if (kind === 'agent' && !prefs.ffu && places.some((p) => p.noBuildWork) && places.some((p) => !p.noBuildWork)) {
+    // w8420: agent work goes to a computer that takes no build or test work only when no other has room (most agent work
+    // runs a repo's tests), and the line says it is for read-only work there
+    const p = pickComputer(places.filter((x) => !x.noBuildWork), last, prefs, kind, workflows, live);
+    if (p) return p;
+    const q = pickComputer(places.filter((x) => x.noBuildWork), last, prefs, kind, workflows, live);
+    return q && { pick: q.pick, why: `${q.why}; read-only work only there: it takes no build or test work (${q.pick.noBuildWork})` };
+  }
   if (prefs.ffu) {
     // w8420: FFU work never goes to a computer that takes no build or test work, whatever else has room: it waits instead
     const never = places.filter((p) => p.noBuildWork);

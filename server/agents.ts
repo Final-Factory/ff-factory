@@ -7058,13 +7058,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w5924: a light agent folder (agent-only work) is a plain folder: no game checkout, no editor, no switch_branch.
     const light = isLight(sb);
     const extra = (m.protectedPaths ?? []).filter((p) => p !== m.repoPath);
+    // w8420: a worker on a computer that takes no build or test work is told so in its first words
+    const nbWhy = noBuildWorkOf(m);
+    const noBuildLine = nbWhy ? `\n\n**This computer takes no build or test work** (w8420: ${nbWhy}). Work here only by reading: no build (cargo, Unity, npm run build, a player), no test run (npm test, cargo test, EditMode or PlayMode tests), no timing or bench run, no game player and nothing that draws a window. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '';
     const hostLine = m.local
       ? `\n- This ${mac} is also FF Factory's own host: it runs the portal (the dashboard) and ${extra.length ? `the protected paths ${extra.map((p) => `\`${p}\``).join(', ')} (among them the live multiplayer game other agents are playing)` : 'other work'}. Never read-modify-write a protected path, never touch its Unity editor or its processes, and never stop FF Factory's processes (node, claude): the harness blocks writes and shell commands that name them.`
       : '';
     return `
 # You are running inside an FF ${light ? 'light agent folder' : 'Sandbox'} on ${m.local ? "FF Factory's own host" : `one of the user's ${mac}s`}
 
-${light ? `You are a Claude Code agent in a light agent folder of your own on the machine **${m.id}**, started from FF Factory, the user's control room. Your work needs only an agent slot (w5924): this is a plain folder, with no ${project.name} checkout and no Unity editor, and game sandboxes and other agents' folders run beside it on this ${mac}.` : `You are a Claude Code agent in an isolated sandbox of the ${project.name} repo on the machine **${m.id}**, started from FF Factory, the user's control room. Up to ${max} agents may work in this sandbox and other sandboxes run beside it on this ${mac}.`} A person or an orchestrator agent sends your messages, and each says whose it is. Nobody watches your terminal: a person reads your final message of each turn.${hostLine}
+${light ? `You are a Claude Code agent in a light agent folder of your own on the machine **${m.id}**, started from FF Factory, the user's control room. Your work needs only an agent slot (w5924): this is a plain folder, with no ${project.name} checkout and no Unity editor, and game sandboxes and other agents' folders run beside it on this ${mac}.` : `You are a Claude Code agent in an isolated sandbox of the ${project.name} repo on the machine **${m.id}**, started from FF Factory, the user's control room. Up to ${max} agents may work in this sandbox and other sandboxes run beside it on this ${mac}.`} A person or an orchestrator agent sends your messages, and each says whose it is. Nobody watches your terminal: a person reads your final message of each turn.${hostLine}${noBuildLine}
 ${ownerLine(this.cfg)}
 ${light ? `- Light folder: **${sb.id}** (\`${m.id}/${sb.id}\`; its label is its name and never changes)
 - Folder: \`${sb.path}\`, empty when it was made. Clone the repository your request is on here or in your temp folder ($TMPDIR, which survives a move), and work only there and in $TMPDIR. FFU (Rust) builds still take an ffu slot (\`ffu-slot take\`, "Disk space" below). Never \`mcp__machine__unity\` or \`switch_branch\` here (both refuse): switch branches in your own clone with git. Leave nothing here you have not pushed: once your requests close and no agent is in it, FF Factory deletes this folder, and it refuses while a repository in it holds unpushed commits, uncommitted files or a stash.` : `- Sandbox: **${sb.id}** (\`${m.id}/${sb.id}\`; its label is its name and never changes)
@@ -7546,6 +7549,9 @@ A report is for a person who asked for one, and people want very few. File one w
       // w5878: nor on a computer a person drained (hold_machine), unless the request is pinned there or the drain lets it through.
       const drained = drainOf(m, this.orchestrators.now().getTime()) && !namesMachine(this.pinOf(w)?.ids, placeId(l.machine)) ? holdReason(l.machine, this.placement(), [w.id]) : undefined;
       if (drained) throw new Error(`${leg}: ${drained}. Nothing was started.`);
+      // w8420: a pair leg runs a game player: never on a computer that takes no build or test work, pinned or not
+      const noBuild = noBuildWorkOf(l.machine);
+      if (noBuild) throw new Error(`${leg}: ${noBuildWorkText(l.machine, noBuild, 'a pair run (game players on two computers)')}. Nothing was started.`);
       if (w.pair?.avoid?.includes(l.machine)) throw new Error(`${leg}: ${w.id} is a retry of ${w.pair.retryOf ?? 'a pair run'}, whose leg failed on ${l.machine}: its legs go on other computers (w2041). Nothing was started.`);
       try {
         this.sharedSandboxProblem(l.ref, undefined, w.id, false, 'game');
@@ -9018,6 +9024,10 @@ ${w.repo ?? ''}
             // the requests the worker already has go on.
             const reserved = item && !linked ? this.reservedProblem(w.info.machineId, item) : undefined;
             if (reserved) throw new Error(reserved);
+            // w8420: nor is build or test work handed to a worker on a computer that takes none (LothLaptop)
+            const nbHere = item && !linked ? noBuildWorkOf(w.info.machineId) : undefined;
+            const nbWhat = nbHere && item ? buildWorkOf(item, text) : undefined;
+            if (nbHere && nbWhat) throw new Error(`${noBuildWorkText(w.info.machineId!, nbHere, nbWhat)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
             // A request the worker is not on (w740): related to what it did, it goes to this session (a fix for what it shipped,
             // the next step, a correction to its PR); unrelated, it starts a NEW session in the same sandbox. Related means a
             // concrete signal (Orchestrators.relationTo); nothing tying them is unrelated. The dispatcher may overrule either

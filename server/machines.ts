@@ -258,7 +258,7 @@ export const NO_BUILD_WORK: Readonly<Record<string, string>> = {
 
 /** Why a machine takes no build or test work (w8420), or undefined when it takes it. */
 export function noBuildWorkOf(m: Pick<Machine, 'id'> | string | undefined): string | undefined {
-  const id = typeof m === 'string' ? m : m?.id;
+  const id = (typeof m === 'string' ? m : m?.id)?.toLowerCase();
   return id && Object.hasOwn(NO_BUILD_WORK, id) ? NO_BUILD_WORK[id] : undefined;
 }
 

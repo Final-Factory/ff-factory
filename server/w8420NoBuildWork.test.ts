@@ -51,7 +51,7 @@ test('w8420: no game room on LothLaptop (so no game placement, room move or away
   assert.equal(pickComputer(fleet(), undefined, {}, 'game'), undefined, 'game work waits; it never names lothlaptop');
   assert.equal(pickComputer(fleet(), 'lothlaptop', {}, 'game'), undefined, 'not even as the last computer used');
   assert.equal(pickComputer(fleet(), undefined, { prefer: ['lothlaptop'] }, 'game'), undefined, 'not even preferred');
-  assert.equal(pickComputer(fleet(), undefined, {}, 'agent')?.pick.id, 'lothlaptop', 'read-only agent work goes there');
+  assert.equal(pickComputer(fleet(), undefined, {}, 'agent')?.pick.id, 'lothlaptop', 'read-only agent work goes there when nothing else has room');
 });
 
 test('w8420: FFU work never goes to LothLaptop, even with an ffu slot free and agent room; it goes elsewhere or waits', () => {
@@ -90,7 +90,7 @@ test('w8420: unfitWhy keeps build, test, timed, player, Live view and window wor
   ];
   for (const [o, re] of cases) {
     const why = unfitWhy(work(o) as Parameters<typeof unfitWhy>[0], 'lothlaptop', fit);
-    assert.match(why ?? '', /^lothlaptop takes no build or test work \(lothsahn.*w8420\), and this is .*: only read-only agent work goes there$/, JSON.stringify(o));
+    assert.match(why ?? '', /^lothlaptop takes no build or test work \(lothsahn.*w8420\)+, and this is .*: only read-only agent work goes there$/, JSON.stringify(o));
     assert.match(why ?? '', re, JSON.stringify(o));
     assert.equal(unfitWhy(work(o) as Parameters<typeof unfitWhy>[0], 'beast', fit) === why, false);
   }
@@ -121,4 +121,13 @@ test('w8420: the ffu move pass never offers LothLaptop as a place to move to', (
   assert.deepEqual(pass([desk, laptop(), box('m5', 4, 'darwin', { ffuSlotFree: true, agentSeats: 2 })]), ['good']);
   assert.match(said[0] ?? '', /move_to "m5"/);
   assert.doesNotMatch(said[0] ?? '', /lothlaptop"/);
+});
+
+test('w8420: agent work goes to LothLaptop only when no other computer has room, and the line says read-only work only there', () => {
+  const open = [box('beast', 6, 'win32', { agentSeats: 2 }), laptop()];
+  const p = pickComputer(open, 'lothlaptop', { prefer: ['lothlaptop'] }, 'agent')!;
+  assert.equal(p.pick.id, 'beast', 'another computer with room comes first, even preferred or last used');
+  const q = pickComputer(fleet(), undefined, {}, 'agent')!;
+  assert.equal(q.pick.id, 'lothlaptop');
+  assert.match(q.why, /read-only work only there: it takes no build or test work \(lothsahn/);
 });

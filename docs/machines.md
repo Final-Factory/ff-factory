@@ -2187,8 +2187,12 @@ with no build, no test and no timing. Game-repo work never has room there (`busy
 move, away move or `moveWorker` names it); FFU work passes it over in `pickComputer` and its room fit never shows an ffu
 slot to take; no ffu move offer names it (`server/ffuMove.ts`); timed work skips it through `timedPlacementRefusalOf`
 and `machines.noTimedRuns` (timed_place, timed_run's small worker, the capacity line's "Next timed work"); `unfitWhy`
-keeps timed, pair, player-build, Live view and window work off it (`shared/capacity.ts` `buildWorkOf`); and a start pinned
-there for any of that is refused back to the caller. Its CI runners are the daemon's (`machine/noCiRunners.ts`
+keeps timed, pair, player-build, Live view and window work off it (`shared/capacity.ts` `buildWorkOf`); a start pinned
+there for any of that is refused back to the caller, and so are a pair run's leg there (pinned or not) and a `message_agent`
+that hands a worker there a new request of that kind. Agent work goes there only when no other computer has room
+(`pickComputer`, whose line then says "read-only work only there"), since most agent work runs a repo's tests, and a
+worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`). The timed run queue
+never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
 `NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line.
 
 **Where a timed leg runs: the worker asks first** (w1969; lothsahn, 2026-10-24: "Why are these on the big machines and not
