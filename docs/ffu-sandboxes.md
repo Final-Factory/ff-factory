@@ -1007,8 +1007,8 @@ reachable. Workers off that LAN build as they did before.
   - Slot builds with CI's three values but CRLF sources read none of the ffu_\* entries CI's check jobs had written there.
   - Then `crates/ffu-lint` and the root `Cargo.toml` were checked out with LF and `cargo build -p ffu-lint` was run with
     CI's values. That hit CI's entry: sccache showed 1 hit and 0 misses (not saved), the output was
-    `-3c2b8f13fed23395`, and the entry's mtime (sccache sets it on a hit) moved. ffu-lint has no dependencies, so the other 22 crates are expected
-    to behave the same but were not measured.
+    `-3c2b8f13fed23395`, and the entry's mtime (sccache sets it on a hit) moved. ffu-lint has no dependencies, the easiest case: the other 22 crates
+    were not measured.
 
   Two ways remain to make slots hit. Both need LF checkouts of the whole slot first (on Windows; slots elsewhere are probably
   LF already, a guess, not measured):
@@ -1016,7 +1016,7 @@ reachable. Workers off that LAN build as they did before.
     share a key, and take's exports reach every cargo command in a slot. A release build, another feature set or a single
     package would then fail on any warning in a workspace crate.
     - ffu's release `ffu-headless` already warns: `MENU_EMBOLDEN` is never used in
-      crates/ffu-ui/src/text.rs (check-release on b8af90cc0d), so such a build would fail today.
+      crates/ffu-ui/src/text.rs (check-release on b8af90cc0d), so such a build would fail today (inferred, not run).
     - Exporting CI's values only for the `cargo test --workspace` build would avoid that, but `take` sets a shell's
       environment, not one command's.
     - It may also be slower, since `--test` builds and binaries are never cached and would be linted every time. Clean
