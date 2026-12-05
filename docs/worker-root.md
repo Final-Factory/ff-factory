@@ -462,10 +462,10 @@ agents to `<root>/claude`, in four parts that landed together:
    ff-agents with a skills folder, each agent launch runs with `CLAUDE_CONFIG_DIR` unset (`agentClaudeEnv` in
    `server/launch.ts` `buildOptions`), on the legacy folder as before, so skills load either way. The person's own
    `~/.claude` plugins are no longer updated by the publish: they are theirs.
-3. **Resume.** Before a conversation's process resumes (`server/sessions.ts` `launchResumed`), `carryTranscript` copies its
-   `<id>.jsonl` and `<id>/` folder (subagents, tool results) from the legacy `projects/<cwd>/` into the new one; it copies,
-   never moves, and the session's log says so. `cliTranscriptPath` looks in both folders. An agent already running in an
-   agent host keeps the folder it started with until its process ends.
+3. **Resume.** `cliTranscriptPath` looks for a transcript in both folders. Until w8360 `carryTranscript` also copied a
+   resumed conversation's `<id>.jsonl` and `<id>/` folder from the legacy `projects/` into the new one; it ran only when the
+   agent's environment carried `FF_CLAUDE_LEGACY_DIR`, which none has since w5559, so it was removed rather than fenced
+   against links a worker could plant in its own `projects/`.
 4. **Settings and config.** `settings.json` is carried once (marker `<root>/claude/.ff-settings-carried`) by the daemon's
    start or the tools publish, whichever runs first: keys the new file lacks, never `enabledPlugins`,
    `extraKnownMarketplaces`, credential helpers (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
