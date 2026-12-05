@@ -165,8 +165,8 @@ test('load gate: an old suspended entry resumes only a listener of its runner th
       plantOld(s.root, LOAD_GATE_STATE, {
         closed: false,
         suspended: [
-          { pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-12-04T11:00:00Z' },
-          { pid: 999, root: `${R}/ffu-lothdesktop-1`, at: '2026-12-04T11:00:00Z' }, // not that runner's listener
+          { pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-12-01T00:00:00Z' },
+          { pid: 999, root: `${R}/ffu-lothdesktop-1`, at: '2026-12-01T00:00:00Z' }, // not that runner's listener
           { pid: 'x', root: 1 },
         ],
       });
@@ -189,7 +189,7 @@ test('load gate: a forged old suspended entry never stops a hold from draining a
     plantOld(s.root, LOAD_GATE_STATE, {
       closed: false,
       suspended: [
-        { pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-12-04T11:00:00Z' },
+        { pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-12-01T00:00:00Z' },
         { pid: 4102, root: `${R}/ffu-lothdesktop-2`, at: '2099-01-01T00:00:00Z' }, // a future time is never taken
       ],
     });
@@ -208,11 +208,11 @@ test('load gate: a forged old suspended entry never stops a hold from draining a
 test('load gate: migration happens once; a file put back at the old place is never read', () => {
   const s = scratch();
   try {
-    plantOld(s.root, LOAD_GATE_STATE, { closed: true, suspended: [] });
-    assert.equal(readLoadGateFile(s.root)?.closed, true);
-    plantOld(s.root, LOAD_GATE_STATE, { closed: false, suspended: [], startOnLift: ['C:/evil'] });
+    plantOld(s.root, LOAD_GATE_STATE, { closed: true, suspended: [{ pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-12-01T00:00:00Z' }] });
+    assert.deepEqual(readLoadGateFile(s.root)?.suspended.map((p) => p.pid), [4101]);
+    plantOld(s.root, LOAD_GATE_STATE, { closed: false, suspended: [{ pid: 777, root: 'C:/evil', at: '2026-12-01T00:00:00Z' }], startOnLift: ['C:/evil'] });
     const again = readLoadGateFile(s.root);
-    assert.equal(again?.closed, true, 'read from tmp-daemon');
+    assert.deepEqual(again?.suspended.map((p) => p.pid), [4101], 'read from tmp-daemon');
     assert.equal(again?.startOnLift, undefined);
   } finally {
     s.done();
@@ -227,6 +227,7 @@ const PROCS: WinProc[] = [
   { pid: 40, ppid: 1, cmd: 'Runner.Worker.exe' }, // a CI job's
   { pid: 41, ppid: 1, cmd: 'svchost.exe' }, // nobody's: no FF environment
   { pid: 42, ppid: 1, cmd: 'other.exe' }, // an agent's tool of another root
+  { pid: 23, ppid: 20, cmd: '"C:\\Unity\\Editor\\Unity.exe" -batchmode' }, // a batch Unity an agent started: never raised from the old record
 ];
 
 function ciFirst(root: string, o: { noEnv?: boolean } = {}) {
@@ -276,7 +277,7 @@ test('ci first: an old entry is raised back only for an agent\'s tool of this ro
     await r.cf.tick();
     assert.deepEqual(r.set, [[22, P.PRIORITY_NORMAL]], 'only 22, and only to Normal');
     for (const pid of [40, 41, 42]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid} untouched`);
-    assert.match(r.lines.join('\n'), /4 entries of the old <root>\/tmp record name no agent's tool of this root still running: dropped/);
+    assert.match(r.lines.join('\n'), /4 entries of the old <root>\/tmp record name no agent's tool of this root still running/);
     assert.equal(loweredFile(s.root), path.join(s.root, 'tmp-daemon', 'ci-first-lowered.json'));
     assert.equal(fs.existsSync(oldDaemonStateFile(s.root, LOWERED_STATE)), false);
   } finally {
@@ -304,7 +305,6 @@ test('ci first: migration happens once; a record put back at the old place is ne
 test('ci first: an old entry is kept marked old in tmp-daemon, and what the daemon itself wrote is raised as before', async () => {
   const s = scratch();
   try {
-    plantOld(s.root, LOWERED_STATE, { '22@122': { prev: P.PRIORITY_NORMAL, at: 500 } });
     plantOld(s.root, LOWERED_STATE, { '22@122': { prev: P.PRIORITY_LOW, at: 500 } }); // a forged Idle: put back to Normal all the same
     assert.deepEqual(readLowered(s.root), { '22@122': { prev: P.PRIORITY_NORMAL, at: 500, old: true } }, 'kept marked old in tmp-daemon');
     assert.deepEqual(readLowered(s.root)['22@122'].old, true, 'still old when read back from tmp-daemon');
@@ -335,13 +335,50 @@ test('ci first: a migration whose write fails keeps the old record in memory, an
   }
 });
 
-test('ci first: no environment reader, no raise for an old entry', async () => {
+test('ci first: with no environment to read, an old entry in a live agent host\'s tree is still raised to Normal; one outside it, or a Unity, is not', async () => {
+  const s = scratch();
+  try {
+    plantOld(s.root, LOWERED_STATE, {
+      '22@122': { prev: P.PRIORITY_NORMAL, at: 500 }, // under host 20 (Git Bash's children show no environment)
+      '23@123': { prev: P.PRIORITY_NORMAL, at: 500 }, // a batch Unity under host 20
+      '41@141': { prev: P.PRIORITY_NORMAL, at: 500 }, // in no host's tree
+    });
+    const r = ciFirst(s.root, { noEnv: true });
+    await r.cf.tick();
+    assert.deepEqual(r.set, [[22, P.PRIORITY_NORMAL]]);
+    assert.match(r.lines.join('\n'), /2 entries of the old <root>\/tmp record name no agent's tool/);
+  } finally {
+    s.done();
+  }
+});
+
+test('daemon state: an old file the daemon cannot read is left in place for a person and never read as state', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'POSIX modes, not as root' : false }, () => {
   const s = scratch();
   try {
     plantOld(s.root, LOWERED_STATE, { '22@122': { prev: P.PRIORITY_NORMAL, at: 500 } });
-    const r = ciFirst(s.root, { noEnv: true });
-    await r.cf.tick();
-    assert.deepEqual(r.set, []);
+    const was = path.join(s.root, 'tmp', LOWERED_STATE);
+    fs.chmodSync(was, 0o000);
+    const lines: string[] = [];
+    try {
+      assert.deepEqual(readDaemonState(s.root, LOWERED_STATE, (l) => lines.push(l)), { text: undefined, old: false });
+      assert.ok(fs.existsSync(was), 'left in place');
+    } finally {
+      fs.chmodSync(was, 0o600);
+    }
+    assert.match(lines.join('\n'), /left in place and never read/);
+    assert.deepEqual(readDaemonState(s.root, LOWERED_STATE), { text: undefined, old: false }, 'the marker closes it');
+  } finally {
+    s.done();
+  }
+});
+
+test('load gate: a forged closed gate in the old file is not taken', () => {
+  const s = scratch();
+  try {
+    plantOld(s.root, LOAD_GATE_STATE, { closed: true, since: '2026-12-01T00:00:00Z', suspended: [] });
+    const { g } = gate(s.root);
+    assert.equal(g.state().closed, false);
+    assert.equal(g.state().since, undefined);
   } finally {
     s.done();
   }

@@ -7,10 +7,11 @@
   - The old file is read once when the new one is missing (a regular file only), removed, and a `<name>.migrated`
     marker closes the old place for good (machine/daemonState.ts, the w7241 pattern).
   - What came from the old file is acted on only where the daemon can check it is its own: no heal marks at all (a
-    forged one kept a unit from its heal); of the load gate's file only `closed` and the suspended listeners, resumed at
+    forged one kept a unit from its heal); of the load gate's file only the suspended listeners (the gate starts open), resumed at
     the first look (only while the pid is that runner's listener and no timed run paused it) and suspended again if the
     gate or a hold wants them, never the hold (the portal repeats it within minutes) or the runners to start on a lift
     (named in the log instead); ci-first entries are put back to Normal only for a process that still runs with the
-    recorded start time and shows an agent's tool of this root.
+    recorded start time and is an agent's tool of this root (by its environment or a live agent host's tree, never a
+    Unity). Until the portal repeats a hold after the upgrade, a held machine's runners may take a job.
   - The clean-up's temp-old rule no longer ages these files, runnerEnv's `runner-env.json` and `runner-env/` (w8340) or
     the markers out of `tmp-daemon`.

@@ -47,10 +47,16 @@ export function readDaemonState(root: string, name: string, log?: (line: string)
   if (fs.existsSync(daemonStateMarker(root, name))) return { text: undefined, old: false };
   const was = oldDaemonStateFile(root, name);
   const text = readRegularText(was);
-  try {
-    fs.unlinkSync(was); // unlink takes a link away, never what it leads to
-  } catch {
-    // gone already, a folder, or held: the marker closes it either way
+  if (text === undefined && fs.existsSync(was)) {
+    // there but not read (a link, a FIFO, a folder, or a file the daemon may not read): left for a person to look at;
+    // the marker closes it, so it is never read as state
+    log?.(`daemon state: ${was} is there but is not a regular file the daemon can read: left in place and never read (w8348)`);
+  } else if (text !== undefined) {
+    try {
+      fs.unlinkSync(was); // unlink takes a link away, never what it leads to
+    } catch {
+      // gone already or held: the marker closes it either way
+    }
   }
   mark(root, name);
   if (text !== undefined) log?.(`daemon state: ${was} read once and removed; what the daemon keeps of it is in ${file} (w8348)`);

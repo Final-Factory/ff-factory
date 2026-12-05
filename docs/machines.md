@@ -2727,7 +2727,11 @@ LothDesktop and Beast, not just when BEAST is full").
       "runners stopped by hold (actions-runner, ffu-lothdesktop-1, ffu-lothdesktop-2)". From the daemon's `runner_hold` report.
     - **A restart keeps them stopped.** The hold and the suspended pids are kept in `<root>/tmp-daemon/ci-load-gate.json` (w8348), each pid
       written before its suspend, so a daemon that dies between the two still resumes it. A restarted daemon keeps them
-      suspended until the portal speaks; a restarted portal sends the hold again at the connect.
+      suspended until the portal speaks; a restarted portal sends the hold again at the connect. The one exception is the w8348
+      upgrade, the first start after the file moved from `<root>/tmp`: the old file's hold is not taken (a worker could
+      write it), and its suspended listeners are resumed at the first look. Until the portal's `runner_hold` arrives, a
+      held machine's runners may take a job, and an automatic rollback to a daemon older than w8348 finds no state in
+      `<root>/tmp` (the marker means the moved file is never read again either).
     - **The lift always brings them back, with nobody at the machine.** The portal sends `why: null` at once (a config change,
       `hold_machine` lift), and at every connect, so a hold lifted while the link was down lifts when it comes back. Each
       suspended listener is resumed. If the portal is gone for good, the daemon lets a hold it has not heard repeated for 12 h

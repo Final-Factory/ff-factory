@@ -463,8 +463,8 @@ export const loadGateFile = (root: string) => daemonStateFile(root, LOAD_GATE_ST
 
 /**
  * The gate's kept state. w8348: read once from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts); a worker
- * may have written that file, so of it only `closed`, `since` and the suspended listeners are taken (an `at` that parses and is
- * not in the future), each marked old: the first look resumes it, only while its pid is that runner's listener and no timed
+ * may have written that file, so of it only the suspended listeners are taken (an `at` that parses and is not in the
+ * future), each marked old; the gate starts open (a forged `closed` would drain the gated runners): the first look resumes it, only while its pid is that runner's listener and no timed
  * run paused it, and suspends it again if the gate or a hold wants it. Its hold is not
  * taken (the portal repeats its word within minutes) and its startOnLift is not (start() runs a runner folder's run.cmd: a
  * forged folder would be run as the daemon); each dropped runner is named in the log, to start by its own service.
@@ -480,7 +480,7 @@ export function readLoadGateFile(root: string, log: (t: string) => void = () => 
       .map((p) => ({ pid: p.pid, root: p.root, at: p.at, ...(p.mustResume === true ? { mustResume: true } : {}), old: true as const }));
     const lift = Array.isArray(s?.startOnLift) ? s.startOnLift.filter((r) => typeof r === 'string') : [];
     if (lift.length) log(`ci load gate: the old <root>/tmp/${LOAD_GATE_STATE} named ${lift.length} runner(s) to start when the hold lifts (${lift.join(', ').slice(0, 300)}): not taken from a file a worker can write; start each by its own service if it is down (w8348)`);
-    const out: LoadGateState = { closed: s?.closed === true, ...(typeof s?.since === 'string' ? { since: s.since } : {}), suspended };
+    const out: LoadGateState = { closed: false, suspended }; // the gate closes again by itself under load
     writeLoadGateFile(root, out, log);
     return out;
   } catch {

@@ -403,20 +403,37 @@ export class WinCiFirst {
    * tool of this root, not a CI runner's or job's (envOf): what this daemon lowers. Any other old entry is dropped here, so
    * nothing is raised for it or for what it started (a worker could have named any process there, with any priority).
    */
-  private async ownOld<R extends { k: string; pid: number; start: number; old?: true }>(all: R[]): Promise<R[]> {
+  private async ownOld<R extends { k: string; pid: number; start: number; old?: true }>(all: R[], procs: WinProc[]): Promise<R[]> {
     const olds = all.filter((r) => r.old);
     if (!olds.length) return all;
     const pids = [...new Set(olds.map((r) => r.pid))];
     let ok = new Set<string>();
     try {
-      const [facts, envs] = await Promise.all([this.d.facts(pids), this.d.envOf ? this.d.envOf(pids) : Promise.resolve(new Map())]);
+      // a process in a live agent host's tree is an agent's tool too, read environment or not (Git Bash's children show
+      // none, machine/leftovers.ts): walked by parent pid, then again by start time, as the lowering walks it
+      const hosts = this.d.hosts().map((h) => h.pid);
+      const loose = agentTrees(hosts, procs, new Set([this.d.self]), new Map(procs.map((p) => [p.pid, 0])));
+      const [facts, envs] = await Promise.all([
+        this.d.facts([...new Set([...pids, ...hosts, ...[...loose.values()].flat()])]),
+        this.d.envOf ? this.d.envOf(pids) : Promise.resolve(new Map()),
+      ]);
       const startOf = new Map(facts.map((f) => [f.pid, f.startedAt]));
+      const started = new Map(facts.filter((f) => f.startedAt !== undefined).map((f) => [f.pid, f.startedAt!]));
+      const inHost = new Set([...agentTrees(hosts, procs, new Set([this.d.self]), started).values()].flat());
       const root = this.d.root;
+      const procOf = new Map(procs.map((p) => [p.pid, p]));
+      // a Unity editor or batch run, or what one started, is never raised from the old record (the bench's lowerBuild may hold it at Idle)
+      const unity = (pid: number) => {
+        for (let p = procOf.get(pid), i = 0; p && i < 64; p = procOf.get(p.ppid), i++) if (isUnity(p)) return true;
+        return false;
+      };
       ok = new Set(
         olds
           .filter((r) => {
+            if (startOf.get(r.pid) !== r.start || unity(r.pid)) return false;
+            if (inHost.has(r.pid)) return true;
             const e = envs.get(r.pid) as { session?: string; root?: string; ci?: boolean } | undefined;
-            return startOf.get(r.pid) === r.start && !!root && !!e?.session && !e.ci && !!e.root && sameRoot(e.root, root);
+            return !!root && !!e?.session && !e.ci && !!e.root && sameRoot(e.root, root);
           })
           .map((r) => r.k),
       );
@@ -426,7 +443,7 @@ export class WinCiFirst {
     const drop = olds.filter((r) => !ok.has(r.k));
     if (drop.length) {
       for (const r of drop) delete this.lowered[r.k];
-      this.d.log(`ci first: ${drop.length} entr${drop.length === 1 ? 'y' : 'ies'} of the old <root>/tmp record name no agent's tool of this root still running: dropped, nothing raised for ${drop.length === 1 ? 'it' : 'them'} (w8348)`);
+      this.d.log(`ci first: ${drop.length} entr${drop.length === 1 ? 'y' : 'ies'} of the old <root>/tmp record name no agent's tool of this root still running (by its environment or a live agent host's tree): dropped, nothing raised for ${drop.length === 1 ? 'it' : 'them'} (w8348)`);
     }
     return all.filter((r) => !r.old || ok.has(r.k));
   }
@@ -434,7 +451,7 @@ export class WinCiFirst {
   private async raise(procs: WinProc[], why: string, s: WinCiFirstSettings, cutoff: number): Promise<number> {
     const all = Object.entries(this.lowered).map(([k, l]) => ({ k, pid: Number(k.split('@')[0]), start: Number(k.split('@')[1]), ...l }));
     if (!all.length || !this.d.setPriority) return 0;
-    const rec = await this.ownOld(all);
+    const rec = await this.ownOld(all, procs);
     const pids = [...new Set(rec.map((r) => r.pid))];
     const stop = new Set<number>([this.d.self, ...this.d.hosts().map((h) => h.pid)]);
     // by parent pid alone, from recorded pids that ended too (what they started runs on with their pid as its parent)
