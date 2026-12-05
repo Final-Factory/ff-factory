@@ -10,8 +10,9 @@ import { runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from './
  * disk level at `<root>/cache/sccache` and, when a LAN cache server is configured and answers, a WebDAV level behind it.
  * Every build writes the disk level, the slots here included (w8290, lothsahn 2026-12-04: "Accept the risk, let every build write
  * to it."): a build that was tampered with can leave an entry that a later build on the same machine reuses, an accepted risk.
- * Except a slot while the shared lock is in effect "on": the folder stays locked then (an unfenced sccache, a CI runner's, follows
- * links a worker could plant in a folder it writes, review w8290), and the slot reads it only (writableDir).
+ * Under the shared lock "on" too (w8290, lothsahn 2026-12-05: "Fix the caches and just make them work"); a slot that still
+ * cannot write it (writableDir) reads it only. w8297 fences the CI runners' sccache on macOS and Linux against links a worker
+ * could plant there; Windows runners are unfenced, an accepted risk (follow-up w8365).
  * Only CI builds of merged main write the remote level; the slots' remote level is READ_ONLY, always.
  *
  * daemon.json `compileCache` (machine.json's daemon section) is the one setting: `url` the LAN cache server (absent: no remote
@@ -643,7 +644,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   }
   const sep = i.platform === 'win32' ? ';' : ':';
   const writable = (i.dirWritable ?? writableDir)(dir);
-  if (!writable) i.say(`ffu-slot: the compile cache folder ${fwd(dir)} is locked (shared_lock on): this build reads it and writes nothing there\n`);
+  if (!writable) i.say(`ffu-slot: the compile cache folder ${fwd(dir)} is not writable from this slot: this build reads it and writes nothing there\n`);
   const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), at, i.env.gb, writable);
   // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
   // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check

@@ -732,18 +732,18 @@ reachable. Workers off that LAN build as they did before.
   newline in it takes a delete outside (checks, not locks: where a worker can write the folder, one that swaps a link in and
   out while the trim runs can still redirect one, measured 10 in 16,595, as it can sccache's own writes; since w8297 the
   write fence keeps any such redirect in the folder and the job's own folders on macOS and Linux, below); the copy of a main push writes the same way, to a fresh random temp name opened with noclobber
-  (which refuses a regular file or a link to one there), then renamed over its key (since w8297: a rename replaces a link there and never follows it). A machine folder that is itself a link is not used. **Under `sharedLock` on the folder stays locked** like the seeds
-  (`SHARED_LOCK_CACHE_DIRS`), and a slot there reads it only: `take` tries to make and remove an empty folder in it, inside
-  its fence, and when it cannot, the server is READ_ONLY with a cap of 1000000G, as every slot was before w8290 (it says
-  "is locked (shared_lock on)"). Why not unlocked under `on` (review w8290, measured with sccache 0.20.1): an unfenced
-  sccache server, a runner's, follows links inside its folder, in READ_ONLY mode too (it rewrites `CACHEDIR.TAG` through a
-  link at that name), so a folder a worker can write lets the worker have a runner overwrite files outside the fence. Under
-  `off` and `warn` (the default) the folder is a worker's to write, so that route is open there; it was before w8290 too, but
-  then only a push to main ran an unfenced server on the folder, and now every CI job does, so the window is wider (and an
-  unfenced server may also make `<k0>/<k1>` and write entries through a link planted there, a guess).
+  (which refuses a regular file or a link to one there), then renamed over its key (since w8297: a rename replaces a link there and never follows it). A machine folder that is itself a link is not used. **Under `sharedLock` on the folder is written too** (w8290, lothsahn 2026-12-05: "Fix the caches and just make them
+  work"; it was locked like the seeds before, and every slot on BEAST, biscuit and LothDesktop read it only): it is a worker
+  child of `cache` (`WORKER_CACHE_CHILDREN`), the daemon makes it before it labels, and on Windows an earlier "on" left it
+  and its entries Medium, so it is walked Low once (`lowIntegrity.ts`, links skipped). `take` still tries to make and remove
+  an empty folder in it, inside its fence, and a slot that cannot is READ_ONLY with a cap of 1000000G (it says "is not
+  writable from this slot"). Why it was locked (review w8290, measured with sccache 0.20.1): an unfenced sccache server,
+  a runner's, follows links inside its folder, in READ_ONLY mode too (it rewrites `CACHEDIR.TAG` through a link at that
+  name), so a folder a worker can write lets the worker have a runner overwrite files outside the fence; the risk
+  lothsahn accepted (2026-12-04, "Accept the risk, let every build write to it"), and an unfenced server may also make
+  `<k0>/<k1>` and write entries through a link planted there (a guess).
   **Since w8297 that route is closed on macOS and Linux by fencing the runners, not the workers (Windows below): slots keep writing the folder** (lothsahn's
-  w8290 choice stands; `sharedLock` `on` by default, which would also have closed it, would have taken the slots' writes
-  away). On macOS and Linux ci-actions' `rust-cache.sh` starts the runner's sccache server on the machine folder inside a
+  w8290 choice stands, under `sharedLock` `on` too since w8290's unlock). On macOS and Linux ci-actions' `rust-cache.sh` starts the runner's sccache server on the machine folder inside a
   write fence of its own: Linux `python3 -I <FF_COMPILE_CACHE_FENCE> --rw /dev --rw /proc --rw <folders> --` (the daemon's
   `machine/ff-landlock.py`, which the daemon names in the runner cache file, `withRunnerFence`), macOS `sandbox-exec` with
   `(allow default)(deny file-write*)` and the same folders. The folders are the machine folder, the job's temp folder,
@@ -858,7 +858,7 @@ reachable. Workers off that LAN build as they did before.
 - **Server ports** (`machine/compileCachePorts.ts`). Every runner and every slot has its own sccache server, so its own port,
   and a computer can run several FF Factory instances (BEAST runs three) that share one port space. A port is given once,
   the lowest free one of 4300 to 4999 except 4369 (Erlang's epmd, which RabbitMQ or CouchDB on the machine may run), and written in a registry file inside the worker install, never in the account's home
-  (that is C: on Windows): `<outermost worker root>/cache/sccache-ports/ports.json`, under a lock file (`ports.json.lock`) beside it, in a folder of its own that the shared lock covers (`SHARED_LOCK_CACHE_DIRS`, like `cache/sccache`): a fenced worker can write a file directly in `cache` on macOS (Seatbelt denies the locked paths and no literal for `cache`) and on Linux (Landlock opens the children of `cache` that are not locked), so it could write a port into the registry or take its lock. It is not inside `cache/sccache`, which sccache reads as its disk cache and where a file it never reads is the first it evicts. The outermost root is found
+  (that is C: on Windows): `<outermost worker root>/cache/sccache-ports/ports.json`, under a lock file (`ports.json.lock`) beside it, in a folder of its own that the shared lock covers (`SHARED_LOCK_CACHE_DIRS`; `cache/sccache` itself is written by the slots since w8290): a fenced worker can write a file directly in `cache` on macOS (Seatbelt denies the locked paths and no literal for `cache`) and on Linux (Landlock opens the children of `cache` that are not locked), so it could write a port into the registry or take its lock. It is not inside `cache/sccache`, which sccache reads as its disk cache and where a file it never reads is the first it evicts. The outermost root is found
   by walking up from the instance's worker root while the parent, or past an instance's container folder the grandparent,
   is itself a worker root (a `root.json` or a `daemon` folder, as `machine/runnerOwner.ts` recognises instances); BEAST's
   `F:\ffw`, `F:\ffw\ben-factory\worker` and `F:\ffw\math-factory\worker` so share `F:\ffw\cache\sccache-ports\ports.json`, and a
