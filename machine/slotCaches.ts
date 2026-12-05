@@ -33,7 +33,7 @@ import path from "node:path";
 import { sharedCacheDir } from "./sharedCaches.ts";
 import { isLinkAt, plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
 import { sharedLockParents, sharedLockRel } from "./sharedLockPaths.ts";
-import { isLink } from "../server/fsLink.ts";
+import { isLink, linkSame } from "../server/fsLink.ts";
 
 export type SharedLockSetting = "off" | "warn" | "on";
 
@@ -525,9 +525,10 @@ export async function mergeBack(
       if (e.dir) fs.renameSync(tmp, dst);
       else {
         // a file a worker swapped for a link, or a hard link to a file elsewhere, while the copy ran goes no further
-        const st = fs.lstatSync(tmp);
-        if (!st.isFile() || st.nlink !== 1) continue;
-        fs.linkSync(tmp, dst);
+        const st = fs.lstatSync(tmp, { bigint: true });
+        if (!st.isFile() || st.nlink !== 1n) continue;
+        // w8365: and the seed's new name is that file, not one a link swapped in after this look leads to (macOS's link follows it)
+        if (!linkSame(tmp, dst, st)) continue;
         fs.rmSync(tmp, { force: true });
       }
       // w5615: under "on" the moved entry is still a worker's (its own labels, a link swapped in): lockIn, or it goes again.

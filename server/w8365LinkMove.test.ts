@@ -3,7 +3,9 @@
 // w8297LinkFence.test.ts shows a Low worker cannot MAKE a hard link to a Medium file. This asks the other route: a hard link a
 // Medium process already made inside a Low folder, to a Medium-only file. Can a Low worker rename it into the cache folder
 // (at CACHEDIR.TAG, which the server rewrites through whatever is at that name), so that a Medium writer then writes the
-// Medium file through it? A rename opens the file itself for DELETE, and the file carries the Medium label.
+// Medium file through it? Measured on GitHub's Windows runner (run 47485077325): yes. A rename or delete needs DELETE on the
+// file OR FILE_DELETE_CHILD on its folder, and the Low folder grants the second, so the file's Medium label does not stop it.
+// This test pins that fact, which is why the daemon makes no hard link into a folder a worker may write (w8365).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -12,7 +14,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { lowRunner } from './lowRunTest.ts';
 
-test('live Windows: a Low worker cannot move or delete a hard link to a Medium file that a Medium process made in its Low folder', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
+test('live Windows: a Low worker CAN move or delete a hard link to a Medium file that a Medium process made in its Low folder', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w8365-'));
   try {
     const medium = path.join(root, 'medium');
@@ -30,14 +32,13 @@ test('live Windows: a Low worker cannot move or delete a hard link to a Medium f
     fs.writeFileSync(victim, 'before');
     const label = spawnSync('icacls', [victim], { encoding: 'utf8', windowsHide: true }).stdout ?? '';
     assert.match(label, /Mandatory Label\\Medium Mandatory Level/, `the victim carries the Medium label: ${label}`);
-    // The Medium process (this one) makes the links in the worker's Low folder: one to move, one to delete, and a control the
-    // worker made of its own file there.
-    const planted = path.join(worker, 'planted');
-    const planted2 = path.join(worker, 'planted2');
-    fs.linkSync(victim, planted);
-    fs.linkSync(victim, planted2);
-    assert.equal(fs.statSync(victim).nlink, 3);
-    fs.writeFileSync(path.join(cache, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n');
+    // The Medium process (this one) makes three links in the worker's Low folder: one to move over CACHEDIR.TAG, one to move
+    // to a new name, one to delete.
+    const [p1, p2, p3] = ['planted1', 'planted2', 'planted3'].map((n) => path.join(worker, n));
+    for (const p of [p1, p2, p3]) fs.linkSync(victim, p);
+    assert.equal(fs.statSync(victim).nlink, 4);
+    const tag = path.join(cache, 'CACHEDIR.TAG');
+    fs.writeFileSync(tag, 'Signature: 8a477f597d28d172789f06886806bc55\n');
 
     const low = lowRunner(path.join(root, 'bin'));
     const run = (what: string, line: string) => {
@@ -45,29 +46,80 @@ test('live Windows: a Low worker cannot move or delete a hard link to a Medium f
       assert.equal(r.launch, undefined, `the launcher ran (${what}): ${r.launch}`);
       return { status: r.status, out: r.out.trim().slice(-200) };
     };
-    const tag = path.join(cache, 'CACHEDIR.TAG');
-    const same = (p: string) => { try { return fs.statSync(p, { bigint: true }).ino === fs.statSync(victim, { bigint: true }).ino; } catch { return false; } };
+    const same = (p: string) => {
+      try {
+        return fs.statSync(p, { bigint: true }).ino === fs.statSync(victim, { bigint: true }).ino;
+      } catch {
+        return false;
+      }
+    };
 
-    // Controls: the worker writes and moves its own file in the same folders, so a refusal below is the label's.
-    const own = run('own write', `echo own> "${path.join(worker, 'own.txt')}"`);
-    assert.equal(own.status, 0, own.out);
-    const ownMove = run('own move', `move /Y "${path.join(worker, 'own.txt')}" "${path.join(cache, 'own.txt')}"`);
-    assert.deepEqual([ownMove.status, fs.existsSync(path.join(cache, 'own.txt'))], [0, true], `the worker moves its own file into the cache: ${ownMove.out}`);
-    const write = run('write through the link', `echo x> "${planted}"`);
+    // Control: the label holds for writes. The worker cannot write the Medium file through a link.
+    const write = run('write through the link', `echo x> "${p1}"`);
     assert.notEqual(fs.readFileSync(victim, 'utf8').trim(), 'x', `the worker cannot write the Medium file through the link (exit ${write.status}): ${write.out}`);
 
-    // The question: rename the link over CACHEDIR.TAG, and into a new name in the cache.
-    const over = run('move over CACHEDIR.TAG', `move /Y "${planted}" "${tag}"`);
-    const fresh = run('move to a new name', `move /Y "${planted}" "${path.join(cache, 'k0')}"`);
-    const del = run('delete', `del /F /Q "${planted2}"`);
-    t.diagnostic(`w8365: move over CACHEDIR.TAG exit ${over.status}, tag is the Medium file: ${same(tag)} (${over.out}); move to a new name exit ${fresh.status}, made: ${same(path.join(cache, 'k0'))} (${fresh.out}); delete exit ${del.status}, gone: ${!fs.existsSync(planted2)} (${del.out}); victim links ${fs.statSync(victim).nlink}`);
-    assert.equal(same(tag), false, 'CACHEDIR.TAG is not the Medium file');
-    assert.equal(same(path.join(cache, 'k0')), false, 'no name in the cache leads to the Medium file');
-    assert.equal(fs.existsSync(planted), true, 'the link stays where the Medium process made it');
-    assert.equal(fs.existsSync(planted2), true, 'nor can the worker delete it');
-    // What the runner's Medium server would then do: write CACHEDIR.TAG. It writes the tag, not the Medium file.
+    // The gain: it moves the link over CACHEDIR.TAG and to a new name, and deletes the third.
+    const over = run('move over CACHEDIR.TAG', `move /Y "${p1}" "${tag}"`);
+    const fresh = run('move to a new name', `move /Y "${p2}" "${path.join(cache, 'k0')}"`);
+    const del = run('delete', `del /F /Q "${p3}"`);
+    t.diagnostic(`w8365: move over CACHEDIR.TAG exit ${over.status} (${over.out}); move to a new name exit ${fresh.status} (${fresh.out}); delete exit ${del.status} (${del.out}); victim links ${fs.statSync(victim).nlink}`);
+    assert.equal(same(tag), true, `CACHEDIR.TAG is now the Medium file: ${over.out}`);
+    assert.equal(same(path.join(cache, 'k0')), true, `a new name in the cache leads to the Medium file: ${fresh.out}`);
+    assert.equal(fs.existsSync(p3), false, `the worker deleted a name the Medium process made: ${del.out}`);
+    // What the runner's Medium server then does: write CACHEDIR.TAG by name. It writes the Medium file.
     fs.writeFileSync(tag, 'Signature: 8a477f597d28d172789f06886806bc55\n');
-    assert.equal(fs.readFileSync(victim, 'utf8'), 'before');
+    assert.match(fs.readFileSync(victim, 'utf8'), /^Signature:/, 'a Medium write by name to CACHEDIR.TAG lands in the Medium file');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// linkSame (server/fsLink.ts): the daemon's links in folders a worker writes check that the new name is the file they meant.
+test('linkSame: a source swapped for a symbolic link leaves no second name for the file it leads to', async (t) => {
+  const { linkSame } = await import('./fsLink.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w8365-ls-'));
+  try {
+    const victim = path.join(root, 'victim');
+    fs.writeFileSync(victim, 'protected');
+    const own = path.join(root, 'own');
+    fs.writeFileSync(own, 'mine');
+    const want = fs.lstatSync(own, { bigint: true });
+    // The plain case: the link is the file.
+    assert.equal(linkSame(own, path.join(root, 'ok'), want), true);
+    assert.equal(fs.lstatSync(path.join(root, 'ok'), { bigint: true }).ino, want.ino);
+    // The race: `own` is now a symbolic link to the victim. macOS link() follows it; Linux and Windows link the symlink.
+    fs.unlinkSync(own);
+    try {
+      fs.symlinkSync(victim, own);
+    } catch (e) {
+      t.skip(`no symbolic link here: ${(e as Error).message}`);
+      return;
+    }
+    const dst = path.join(root, 'dst');
+    assert.equal(linkSame(own, dst, want), false);
+    assert.equal(fs.existsSync(dst) && fs.lstatSync(dst).isFile() && fs.lstatSync(dst).ino === fs.lstatSync(victim).ino, false, 'no name of the victim is left at dst');
+    assert.equal(fs.statSync(victim).nlink, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('linkSame: a file of one name another process put at dst after the link is left alone', async (t) => {
+  const { linkSame } = await import('./fsLink.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w8365-ls2-'));
+  const real = fs.linkSync;
+  try {
+    const own = path.join(root, 'own');
+    fs.writeFileSync(own, 'mine');
+    const want = fs.lstatSync(own, { bigint: true });
+    const dst = path.join(root, 'lock');
+    t.mock.method(fs, 'linkSync', (a: fs.PathLike, b: fs.PathLike) => {
+      real(a, b);
+      fs.rmSync(b);
+      fs.writeFileSync(b, 'the new holder');
+    });
+    assert.equal(linkSame(own, dst, want), false);
+    assert.equal(fs.readFileSync(dst, 'utf8'), 'the new holder');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

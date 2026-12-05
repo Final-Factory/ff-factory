@@ -419,3 +419,30 @@ export function createOnly(file: string, text: string): void {
     }
   }
 }
+
+/**
+ * w8365: hard-link `src` at `dst`, then check that `dst` is the file `want` names (its dev and file id, bigint, taken from
+ * the descriptor or lstat the caller made it with). macOS link() follows a symbolic link at `src` (xnu link.2), so a worker
+ * that swaps `src` for a link in a folder it writes, between the caller's look and this link, would have the daemon make
+ * `dst` a second name for any file the link leads to, one the worker may not write, in a folder it may. False when `dst` is
+ * not that file; it is then removed at once when it has another name (such a link always does: the file it leads to keeps
+ * its own), and left when it is a file of one name, which another process put there after the link (a lock's new holder).
+ * A failed link throws, as linkSync does.
+ */
+export function linkSame(src: string, dst: string, want: { dev: bigint; ino: bigint }): boolean {
+  fs.linkSync(src, dst);
+  let st: fs.BigIntStats | undefined;
+  try {
+    st = fs.lstatSync(dst, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (st.isFile() && st.dev === want.dev && st.ino === want.ino) return true;
+  if (st.isFile() && st.nlink < 2n) return false;
+  try {
+    fs.unlinkSync(dst);
+  } catch {
+    // gone already
+  }
+  return false;
+}
