@@ -14,6 +14,8 @@ import WebSocket from 'ws';
 import { AgentSession, isMidTurn, midTurnRefusal, othersMidTurn, type OptionsFactory, type SessionHandle, type SessionSink } from '../server/sessions.ts';
 import { bus, type DistributiveOmit } from '../server/store.ts';
 import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, type WorkerFence } from '../server/workerFence.ts';
+import { procPlaces } from '../server/procPlaces.ts';
+import { holdersScript, parseHolders } from '../server/agentNodeHolders.ts';
 import { probeFence, probeFenceAsync } from './fenceProbe.ts';
 import { integrityArgv, lowSlotStatus, measureAgentIntegrity, slotStatusArgv } from './agentIntegrity.ts';
 import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
@@ -42,7 +44,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
-import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
+import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
@@ -5768,6 +5770,10 @@ export class Daemon {
                 if (error && /^spawn .* ENOENT/m.test(error)) return { error: `${error} (${w.cmd} is ${fs.existsSync(w.cmd) ? 'there' : 'gone or delete-pending'} now)` };
                 return error ? { error } : { bytes: prunedBytes(out) };
               },
+              // w8448: a refresh leaves a clone a process runs from alone; a rename Windows refuses names who holds a file in it
+              // open (the open-handle finder sees the processes below Medium integrity: the Low workers).
+              places: () => procPlaces(),
+              ...(process.platform === 'win32' ? { openHolders: (dir: string) => openHoldersOf(dir) } : {}),
               log: (l) => log(l),
             })
           : null;
@@ -8093,4 +8099,14 @@ function ciHookRestartMode(cfg: DaemonConfig, real: boolean): ReturnType<typeof 
 function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode> {
   const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
   return runnerHealMode(file ? file.runnerEnvHeal : cfg.configFile ? 'warn' : cfg.runnerEnvHeal);
+}
+
+/**
+ * w8448: the processes below Medium integrity holding a file in `dir` open (Windows, after a refused rename of a slot's
+ * clone), as "pid <n> <name>" lines, with how many such processes it could not read; or why the read failed.
+ */
+async function openHoldersOf(dir: string): Promise<{ holders: string[]; unread: number } | { error: string }> {
+  const script = Buffer.from(holdersScript([dir], [process.pid], false), 'utf16le').toString('base64');
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', script], { timeoutMs: 5 * 60_000 });
+  return openHoldersAnswer(r, parseHolders);
 }

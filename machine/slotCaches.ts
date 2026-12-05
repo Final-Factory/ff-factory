@@ -34,6 +34,7 @@ import { sharedCacheDir } from "./sharedCaches.ts";
 import { isLinkAt, plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
 import { sharedLockParents, sharedLockRel } from "./sharedLockPaths.ts";
 import { isLink, linkSame } from "../server/fsLink.ts";
+import type { ProcPlace } from "../server/procPlaces.ts";
 
 export type SharedLockSetting = "off" | "warn" | "on";
 
@@ -266,6 +267,79 @@ export interface SlotCachesDeps {
    * throw counts as true. Missing: only the list decides (tests).
    */
   stillThere?: (id: string) => boolean;
+  /**
+   * w8448: this machine's processes with their executable and, where the OS shows it, working folder (server/procPlaces.ts;
+   * Windows shows no working folder), or undefined when the list cannot be read. Read once per refresh: a clone one of them
+   * runs from is left as it was. Missing: none known (tests).
+   */
+  places?: () => Promise<readonly ProcPlace[] | undefined>;
+  /**
+   * w8448: after the OS refused to rename a clone, the processes holding a file in it open, as lines naming them, or undefined
+   * when they cannot be read (Windows: the open-handle finder of server/agentNodeHolders.ts, which sees only the processes
+   * below Medium integrity, the Low workers): their names and how many of those processes it could not read, or why the read
+   * failed. Missing: not looked for (macOS, Linux, tests).
+   */
+  openHolders?: (dir: string) => Promise<{ holders: string[]; unread: number } | { error: string }>;
+  /** w8448: the OS whose rename errors are read (default process.platform). */
+  platform?: NodeJS.Platform;
+  /** w8448: the rename of a clone (fs.renameSync; tests stand in a refusal). */
+  rename?: (from: string, to: string) => void;
+}
+
+
+/**
+ * w8448: whether a rename's error may mean a process holds a file in the folder. Windows refuses to rename a folder with any
+ * file in it open: libuv reports ERROR_ACCESS_DENIED as EPERM (BEAST, 2026-12-05, agent11's cargo clone) and a sharing or
+ * lock violation as EBUSY; its EACCES (elevation required, a file it cannot reach) is never a held file. macOS and Linux
+ * rename a folder in use; there only EBUSY (a mount point) is that, and EPERM or EACCES is a real permission failure.
+ */
+export function busyRename(code: string | undefined, platform: NodeJS.Platform): boolean {
+  return code === "EBUSY" || (platform === "win32" && code === "EPERM");
+}
+
+/** w8448: "pid <n> …" lines, one per pid (the first kept: the process list's names the program's path). */
+export function byPid(names: readonly string[]): string[] {
+  const seen = new Set<string>();
+  return names.filter((n) => {
+    const pid = /^pid (\d+)/.exec(n)?.[1] ?? n;
+    if (seen.has(pid)) return false;
+    seen.add(pid);
+    return true;
+  });
+}
+
+/**
+ * w8448: the open-handle finder's answer (server/agentNodeHolders.ts holdersScript, run by the daemon on Windows): its
+ * holders as "pid <n> <name>" lines and how many processes it could not read, or why it failed.
+ */
+export function openHoldersAnswer(
+  r: { code: number; stdout: string; stderr: string; timedOut?: boolean },
+  parse: (out: string) => { pid: number; name: string }[] | undefined,
+): { holders: string[]; unread: number } | { error: string } {
+  if (r.timedOut) return { error: "it did not answer in time" };
+  const got = r.code === 0 ? parse(r.stdout) : undefined;
+  if (!got) return { error: `${r.code}: ${(r.stderr || r.stdout).replace(/\s+/g, " ").trim().slice(-200)}` };
+  const unread = Number(/unread=(\d+)/.exec(r.stdout)?.[1] ?? 0);
+  return { holders: byPid(got.map((h) => `pid ${h.pid} ${h.name}`)), unread };
+}
+
+const HOLDERS_SHOWN = 5;
+/** At most HOLDERS_SHOWN names, then how many more. */
+export function holderList(names: readonly string[]): string {
+  const more = names.length - HOLDERS_SHOWN;
+  return names.slice(0, HOLDERS_SHOWN).join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
+/**
+ * w8448: the processes of a process list whose executable or working folder lies in `dir`, as "pid <n> <exe>" lines (the
+ * working folder named when it is what matched).
+ */
+export function placesIn(dir: string, places: readonly ProcPlace[]): string[] {
+  return places.flatMap((p) => {
+    if (p.exe && inFolder(dir, p.exe)) return [`pid ${p.pid} ${p.exe}`];
+    if (p.cwd && inFolder(dir, p.cwd)) return [`pid ${p.pid} ${p.exe ?? "?"} (working in ${p.cwd})`];
+    return [];
+  });
 }
 
 export const REFRESH_MS = 24 * 3600_000;
@@ -1108,6 +1182,57 @@ export class SlotCaches {
     /** Caches whose copy was dropped, the folder there kept (review w6394). */
     const left: string[] = [];
     const failed: string[] = [];
+    /**
+     * w8448: caches a refresh left as they were because a process holds a file in them (BEAST, 2026-12-05: agent11's cargo
+     * rename failed with EPERM, logged as "tried again in 60 min"). Kept, not failed: the next daily refresh tries them again.
+     */
+    const busy: string[] = [];
+    /** w8448: caches whose fresh copy could not be renamed in (Windows: antivirus scanning it): the old clone was put back. */
+    const freshHeld: string[] = [];
+    /** w8448: caches whose clone the OS refused to move aside while nothing was found holding it: kept, not called in use. */
+    const refused: string[] = [];
+    const rename = this.d.rename ?? fs.renameSync;
+    const platform = this.d.platform ?? process.platform;
+    /** The process list, read once per refresh (and again after a refused rename). */
+    let places: Promise<readonly ProcPlace[] | undefined> | undefined;
+    const readPlaces = (again = false) => {
+      if (!places || again) places = this.d.places ? this.d.places().catch(() => undefined) : Promise.resolve(undefined);
+      return places;
+    };
+    /**
+     * Why a rename the OS refused was refused: the processes found holding it (`found`), or what was looked at, and what
+     * may refuse it that was not looked at. Never a cause it did not find (review w8448).
+     */
+    const whatHolds = async (code: string, folder: string): Promise<{ text: string; found: boolean }> => {
+      const list = await readPlaces(true);
+      const open = this.d.openHolders
+        ? await this.d.openHolders(folder).catch((e: Error) => ({ error: e.message }))
+        : undefined;
+      const names = byPid([...(list ? placesIn(folder, list) : []), ...(open && "holders" in open ? open.holders : [])]);
+      const n = open && "holders" in open ? open.unread : 0;
+      const unread = n ? `${n} process${n === 1 ? "" : "es"} below Medium integrity could not be read` : "";
+      // Off Windows a process running from a folder never stops its rename: there it is named, and the mount point said.
+      if (names.length && platform !== "win32")
+        return { found: false, text: `${code} renaming it; a process runs from it (${holderList(names)}); it or a folder in it may be a mount point` };
+      if (names.length) return { found: true, text: `${code} renaming it; in use by ${holderList(names)}${unread ? `; ${unread}` : ""}` };
+      const looked = [
+        !list
+          ? "the process list could not be read"
+          : platform === "win32"
+            ? "no process found running its program in it"
+            : "no process of this user found running its program or working in it",
+        ...(!open
+          ? []
+          : "error" in open
+            ? [`the open files could not be read (${open.error.slice(0, 200)})`]
+            : [`no process below Medium integrity found holding a file in it open${unread ? ` (${unread})` : ""}`]),
+      ];
+      const may =
+        platform === "win32"
+          ? `a process not looked at (antivirus, an indexer${this.d.openHolders ? ", one at Medium integrity or above" : ""}) may hold a file in it open, or its permissions refuse the rename`
+          : "it or a folder in it may be a mount point";
+      return { found: false, text: `${code} renaming it; ${looked.join(", and ")}; ${may}` };
+    };
     for (const t of this.seeds()) {
       const own = path.join(dir, t.dir);
       const seed = path.join(seedRoot, t.dir);
@@ -1143,6 +1268,22 @@ export class SlotCaches {
         this.step = `${sandbox}: removing what an earlier ${t.dir} clone left`;
         for (const p of [fresh, gone])
           if (fs.existsSync(p)) await this.d.removeTree(p);
+        // review w8448: the daemon's removeTree does not throw when rd or rm left a folder; one still there would make the
+        // renames below fail (Windows: EPERM onto an existing folder) and look like a clone in use. A stuck .ff-old- is only
+        // in the way when there is a clone to move onto it; a missing clone is still made, as before.
+        for (const p of fs.existsSync(own) ? [fresh, gone] : [fresh])
+          if (fs.existsSync(p)) throw new Error(`${path.basename(p)}, left by an earlier pass, could not be removed`);
+        // w8448: a clone a process runs from is left as it was (merged back above: that only reads it); no copy is made.
+        if (refresh && fs.existsSync(own)) {
+          this.step = `${sandbox}: looking for processes running from its ${t.dir} clone`;
+          const list = await readPlaces();
+          const held = list ? placesIn(own, list) : [];
+          if (held.length) {
+            busy.push(`${t.dir} (in use by ${holderList(held)})`);
+            tools.push(t.dir);
+            continue;
+          }
+        }
         fs.mkdirSync(path.dirname(own), { recursive: true });
         if (fs.existsSync(seed)) {
           // Review w6374: like the merge-back above, never through a link a worker planted under off or warn.
@@ -1161,8 +1302,35 @@ export class SlotCaches {
           tools.push(t.dir);
           continue;
         }
-        if (fs.existsSync(own)) fs.renameSync(own, gone);
-        fs.renameSync(fresh, own);
+        if (fs.existsSync(own)) {
+          try {
+            rename(own, gone);
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (!busyRename(code, platform)) throw e;
+            this.step = `${sandbox}: finding what holds its ${t.dir} clone`;
+            const why = await whatHolds(code!, own);
+            this.step = `${sandbox}: dropping its fresh ${t.dir} copy (its clone could not be moved)`;
+            await this.d.removeTree(fresh);
+            (why.found ? busy : refused).push(`${t.dir} (${why.text})`);
+            tools.push(t.dir);
+            continue;
+          }
+        }
+        try {
+          rename(fresh, own);
+        } catch (e) {
+          // Windows: antivirus scanning the fresh copy holds it. The old clone goes back; if that fails too, the catch below.
+          const code = (e as NodeJS.ErrnoException).code;
+          if (!busyRename(code, platform) || fs.existsSync(own) || !fs.existsSync(gone)) throw e;
+          rename(gone, own);
+          this.step = `${sandbox}: finding what holds its fresh ${t.dir} copy`;
+          freshHeld.push(`${t.dir} (${(await whatHolds(code!, fresh)).text})`);
+          this.step = `${sandbox}: dropping its fresh ${t.dir} copy (it is in use)`;
+          await this.d.removeTree(fresh);
+          tools.push(t.dir);
+          continue;
+        }
         this.step = `${sandbox}: removing its old ${t.dir} clone`;
         if (fs.existsSync(gone)) await this.d.removeTree(gone);
         tools.push(t.dir);
@@ -1175,7 +1343,7 @@ export class SlotCaches {
         if (fs.existsSync(fresh))
           await this.d.removeTree(fresh).catch(() => undefined);
         if (!fs.existsSync(own) && fs.existsSync(gone))
-          fs.renameSync(gone, own);
+          rename(gone, own);
         if (fs.existsSync(own)) tools.push(t.dir);
       }
     }
@@ -1194,8 +1362,10 @@ export class SlotCaches {
     const secs = ((this.now() - t0) / 1000).toFixed(1);
     const what = completing
       ? `completed from the shared seed in ${secs} s: made ${madeNow.join(", ") || "none"}${kept.length ? `; already there: ${kept.join(", ")}` : ""} (${tools.length} of ${this.seeds().length} caches now, w6284)`
-      : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${tools.join(", ")})`;
-    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
+      : refresh && !madeNow.length
+        ? `nothing made again from the shared seed (${secs} s)`
+        : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${(refresh ? madeNow : tools).join(", ")})`;
+    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
     this.d.log(line);
     return line;
   }
