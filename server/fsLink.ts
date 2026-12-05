@@ -389,3 +389,33 @@ export function writeFresh(file: string, text: string, rename = false): void {
     throw e;
   }
 }
+
+/**
+ * Makes `file` with `text` only if nothing is at its name, never through what is there: on POSIX `wx` (O_CREAT|O_EXCL never
+ * follows a link); on Windows, where `wx` follows a junction or a file link to a missing target and makes that target
+ * (measured in CI, w8299, w8312), the file is made under a name with 24 random hex characters and hard-linked to `file` (a
+ * hard link creates nothing through a taken name, dangling link or junction included: EEXIST), then the temp is removed.
+ * Throws EEXIST when something, a link included, is at the name (w8332).
+ */
+export function createOnly(file: string, text: string): void {
+  if (process.platform !== 'win32') {
+    fs.writeFileSync(file, text, { flag: 'wx' });
+    return;
+  }
+  const own = `${file}.${crypto.randomBytes(12).toString('hex')}.new`;
+  const fd = fs.openSync(own, 'wx');
+  try {
+    try {
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.linkSync(own, file);
+  } finally {
+    try {
+      fs.unlinkSync(own);
+    } catch {
+      // held a moment (a scanner): a stray .new beside it, never a failed write
+    }
+  }
+}
