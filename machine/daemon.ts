@@ -155,7 +155,7 @@ import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slo
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
-import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
+import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
@@ -1963,15 +1963,7 @@ export class Daemon {
               ),
           }
         : {}),
-      io: {
-        read: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined),
-        write: (p, text) => fs.writeFileSync(p, text),
-        mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
-        rename: (a, b) => fs.renameSync(a, b),
-        remove: (p) => fs.rmSync(p, { force: true }),
-        chmod: (p) => fs.chmodSync(p, 0o755),
-        executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
-      },
+      io: fsStartIo,
       log: (line) => log(line),
       mode: () => {
         const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
