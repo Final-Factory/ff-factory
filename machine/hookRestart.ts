@@ -8,7 +8,7 @@
 // never restarted twice for one. daemon.json ciHookRestart: "enforce" (unset), "warn" (logs "would restart" only), "off".
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLink } from '../server/fsLink.ts';
+import { REGULAR_READ_CAP, isLink, openRegular } from '../server/fsLink.ts';
 
 export const HOOK_ENV_VAR = 'ACTIONS_RUNNER_HOOK_JOB_STARTED';
 /** A listener counts as started before .env changed only when it started this much earlier (clock and mtime rounding). */
@@ -33,18 +33,45 @@ export interface HookEnv {
   mtime: number;
 }
 
+/**
+ * w8300: a runner's `.env` as a regular file only, with its text and its mtime from the same opened descriptor (openRegular:
+ * no link or junction followed, no FIFO waited on, at most 1 MiB). A job can write the runner's folder and the daemon reads on
+ * its event loop. Undefined when it is missing; a link, a FIFO or anything else there is thrown as refused, as is a system error.
+ */
+export function readRunnerEnv(file: string): { text: string; mtime: number } | undefined {
+  const o = openRegular(file, REGULAR_READ_CAP);
+  if ('missing' in o) return undefined;
+  if ('refused' in o) throw new Error(o.refused);
+  try {
+    const mtime = fs.fstatSync(o.fd).mtimeMs;
+    const b = Buffer.allocUnsafe(o.size);
+    let got = 0;
+    while (got < o.size) {
+      const n = fs.readSync(o.fd, b, got, o.size - got, null);
+      if (n === 0) break;
+      got += n;
+    }
+    return { text: b.subarray(0, got).toString('utf8'), mtime };
+  } finally {
+    fs.closeSync(o.fd);
+  }
+}
+
 /** The job-started hook a runner's .env names, with when .env last changed, when its bench-hook copy is there too. */
 export function readHookEnv(root: string): HookEnv | undefined {
   const file = path.join(root, '.env');
   try {
+    // w8300: read as a regular file only (readRunnerEnv), the mtime from the same descriptor
+    const env = readRunnerEnv(file);
+    if (!env) return undefined;
     // as runnerEnv.ts envFileValues (LoadAndSetEnv): KEY=VALUE lines, the last of a key winning; not imported, which would
     // make runnerEnv -> runnerUnits -> this -> runnerEnv a cycle
     let value: string | undefined;
-    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) if (line.startsWith(`${HOOK_ENV_VAR}=`)) value = line.slice(HOOK_ENV_VAR.length + 1);
+    for (const line of env.text.split(/\r?\n/)) if (line.startsWith(`${HOOK_ENV_VAR}=`)) value = line.slice(HOOK_ENV_VAR.length + 1);
     // w8254: a bench-hook that is a link or a junction has no copy, as for the refresh and the bench pause; the copy is a file
     const dir = path.join(root, 'bench-hook');
     if (!value || isLink(dir) || !fs.lstatSync(path.join(dir, 'bench_queue.py'), { throwIfNoEntry: false })?.isFile()) return undefined;
-    return { value, mtime: fs.statSync(file).mtimeMs };
+    return { value, mtime: env.mtime };
   } catch {
     return undefined;
   }

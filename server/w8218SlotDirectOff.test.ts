@@ -36,7 +36,7 @@ test('slotLocalPairs: SCCACHE_DIRECT=false whatever the server\'s address (a Win
   for (const at of [{ port: 4703 }, { uds: '/tmp/s/slot3.sock' }]) {
     const pairs = Object.fromEntries(slotLocalPairs('/w/cache/sccache', '/w/ffu', at));
     assert.equal(pairs.SCCACHE_DIRECT, 'false', JSON.stringify(at));
-    assert.equal(pairs.SCCACHE_LOCAL_RW_MODE, 'READ_ONLY');
+    assert.equal(pairs.SCCACHE_LOCAL_RW_MODE, 'READ_WRITE');
   }
 });
 
