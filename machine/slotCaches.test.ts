@@ -524,6 +524,68 @@ test("w8448: on macOS and Linux EPERM is a real failure, not a clone in use; any
   }
 });
 
+test("w8448: a held clone still gives its new entries to the seed, and what an earlier pass left is removed", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    places: async () => [{ pid: 42, exe: path.join(slotCacheDir(p.root, "slot1"), "uv", "bin", "cargo") }],
+  });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  put(path.join(dir, "uv", "archive-v0", "shared", "f"), "from slot1");
+  put(path.join(dir, ".ff-new-uv", "x"));
+  put(path.join(dir, ".ff-old-uv", "x"));
+  p.clock.t += REFRESH_MS + QUIET_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /kept as it was, in use: uv \(in use by pid 42 /);
+  assert.match(line, /[1-9]\d* new entr(y|ies) merged back first/);
+  assert.equal(fs.readFileSync(seedDir(p.root, "uv", "archive-v0", "shared", "f"), "utf8"), "from slot1");
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => /^\.ff-(new|old)-/.test(n)), []);
+});
+
+test("w8448: a leftover .ff-old- folder that could not be removed is a failure, never a clone in use", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    platform: "win32",
+    places: async () => [],
+    // Windows refuses a rename onto an existing folder with EPERM
+    rename: (from, to) => {
+      if (fs.existsSync(to)) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`), { code: "EPERM" });
+      fs.renameSync(from, to);
+    },
+  });
+  await p.caches.tick();
+  const dir = slotCacheDir(p.root, "slot1");
+  put(path.join(dir, ".ff-old-uv", "x"));
+  (p.caches as unknown as { d: { removeTree: (d: string) => Promise<void> } }).d.removeTree = async (d) => {
+    if (path.basename(d) !== ".ff-old-uv") fs.rmSync(d, { recursive: true, force: true });
+  };
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /failed: uv \(\.ff-old-uv, left by an earlier pass, could not be removed\)/);
+  assert.doesNotMatch(line, /refused|in use/);
+  assert.ok(fs.existsSync(path.join(dir, "uv")), "the clone stays");
+});
+
+test("w8448: off Windows, a process found in a clone whose rename got EBUSY is named but not called the cause", async (t) => {
+  let refusedYet = false;
+  const refusing = refuse("EBUSY");
+  const p = pool(t, [{ id: "slot1", idle: true }], {
+    platform: "linux",
+    rename: (from, to) => {
+      try {
+        refusing(from, to);
+      } catch (e) {
+        refusedYet = true;
+        throw e;
+      }
+    },
+    places: async () => (refusedYet ? [{ pid: 8, exe: "/bin/sh", cwd: path.join(slotCacheDir(p.root, "slot1"), "uv") }] : []),
+  });
+  await p.caches.tick();
+  p.clock.t += REFRESH_MS + 1_000;
+  const line = (await p.caches.tick())!;
+  assert.match(line, /the OS refused to move it aside: uv \(EBUSY renaming it; a process runs from it \(pid 8 \/bin\/sh \(working in [^)]*\)\); it or a folder in it may be a mount point\)/);
+  assert.doesNotMatch(line, /in use/);
+});
+
 test("w8448: openHoldersAnswer reads the finder's holders and unread count, and says why a read failed", () => {
   const parse = (out: string) => (/^read /m.test(out) ? [{ pid: 3, name: "cargo" }, { pid: 3, name: "cargo" }, { pid: 4, name: "rustc" }] : undefined);
   assert.deepEqual(openHoldersAnswer({ code: 0, stdout: "read low=4 handles=900 unread=1\n", stderr: "" }, parse), {
@@ -532,6 +594,9 @@ test("w8448: openHoldersAnswer reads the finder's holders and unread count, and 
   });
   assert.deepEqual(openHoldersAnswer({ code: 0, stdout: "half an answer", stderr: "" }, parse), { error: "0: half an answer" });
   assert.deepEqual(openHoldersAnswer({ code: 1, stdout: "", stderr: "Add-Type:\n  failed" }, parse), { error: "1: Add-Type: failed" });
+  assert.deepEqual(openHoldersAnswer({ code: -1, stdout: "", stderr: "Command failed: powershell.exe AAAA=", timedOut: true }, parse), {
+    error: "it did not answer in time",
+  });
 });
 
 test("w8448: on macOS and Linux EBUSY keeps the clone and names a mount point, not an open file", async (t) => {
