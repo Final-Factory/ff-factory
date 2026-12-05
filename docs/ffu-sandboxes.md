@@ -747,8 +747,13 @@ reachable. Workers off that LAN build as they did before.
   write fence of its own: Linux `python3 -I <FF_COMPILE_CACHE_FENCE> --rw /dev --rw /proc --rw <folders> --` (the daemon's
   `machine/ff-landlock.py`, which the daemon names in the runner cache file, `withRunnerFence`), macOS `sandbox-exec` with
   `(allow default)(deny file-write*)` and the same folders. The folders are the machine folder, the job's temp folder,
-  its workspace and its target: a link planted in the cache can lead only into the job's own folders, with sccache's fixed
-  `CACHEDIR.TAG` text or an entry. Landlock's rules hold on the folder itself, not the path, so a link swapped in while the
+  its workspace and its target (and `/dev`, `/proc` on Linux, the Darwin temp and cache folders on macOS, and the job's
+  TMPDIR, which FF Factory's runners set to a folder of their own): a link planted in the cache can lead only there, with
+  sccache's fixed `CACHEDIR.TAG` text or an entry. The machine folder's physical path is read once, refused if a link
+  made it differ from its parent's path and its name, and only that path is fenced and given to the server, so a link
+  swapped in for the folder afterwards leads where the fence does not reach. Hard links already in the folder (made
+  before the worker fences refused them) are removed at the start, inside the fence. A system the script does not know
+  gets no fence and so no machine folder. Landlock's rules hold on the folder itself, not the path, so a link swapped in while the
   server runs is refused too. Where no fence can be made the job does not use the machine folder (fails closed, its own
   folder only). The job's own `SCCACHE_DIR` is its own folder, so a server a client starts by itself never gets the
   machine folder. The stop step's copy and trim run in a fence that writes only the machine folder and the job's temp.
