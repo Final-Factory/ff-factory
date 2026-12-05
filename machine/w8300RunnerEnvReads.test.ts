@@ -1,0 +1,158 @@
+// w8300 (w8254 follow-up): the daemon's readers of a runner's `.env` read it as a regular file only. A job can write the
+// runner's folder; a FIFO planted at `.env` must be refused without the daemon waiting on it, and a link to another file must
+// not be followed. Each FIFO read runs in a child with a 10 s limit, so a reader that blocks fails the test instead of hanging it.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { readActiveHook } from './benchRunners.ts';
+import { readHookEnv, readRunnerEnv } from './hookRestart.ts';
+import { runnerEnvOps } from './runnerEnv.ts';
+
+const posix = { skip: process.platform === 'win32' ? 'Windows has no FIFOs' : false };
+
+/** Whether this process may make a file symlink: always on POSIX; on Windows with Developer Mode or admin (the CI job can). */
+function canSymlink(): boolean {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8300-probe-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a'), '');
+    fs.symlinkSync(path.join(dir, 'a'), path.join(dir, 'b'), 'file');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+const links = { skip: canSymlink() ? false : 'no file symlinks here (Windows without Developer Mode or admin)' };
+
+const HOOK = '/ffw/runner/bench-hook/job_started.sh';
+const ENV = `LANG=C\nACTIONS_RUNNER_HOOK_JOB_STARTED=${HOOK}\n`;
+const COPY = 'QUEUE = ("daemon", "bench.queue")\n';
+
+function mkfifo(p: string): void {
+  const r = spawnSync('mkfifo', [p]);
+  assert.equal(r.status, 0, `mkfifo ${p}: ${String(r.stderr)}`);
+}
+
+/** Runs `expr` (with `m` the module at `rel`) in a child node and answers what it printed; fails when the child takes over 10 s. */
+function inChild(rel: string, expr: string, arg: string): string {
+  const url = pathToFileURL(path.join(import.meta.dirname, rel)).href;
+  const code = `import(${JSON.stringify(url)}).then((m) => { let out; try { out = JSON.stringify(${expr}); } catch (e) { out = 'threw: ' + e.message; } process.stdout.write(String(out)); process.exit(0); });`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, arg], { timeout: 10_000, encoding: 'utf8' });
+  assert.equal(r.error, undefined, `the read did not finish within 10 s (it waited on the FIFO): ${String(r.error)}`);
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+}
+
+/** A runner folder with an installed bench-hook copy, and a file elsewhere whose text names the hook. */
+function planted(): { root: string; target: string; done: () => void } {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8300-'));
+  const root = path.join(base, 'runner');
+  fs.mkdirSync(path.join(root, 'bench-hook'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'bench-hook', 'bench_queue.py'), COPY);
+  const target = path.join(base, 'elsewhere.env');
+  fs.writeFileSync(target, ENV);
+  return { root, target, done: () => fs.rmSync(base, { recursive: true, force: true }) };
+}
+
+test('benchRunners readActiveHook: a FIFO at .env is refused without waiting on it', posix, () => {
+  const t = planted();
+  try {
+    mkfifo(path.join(t.root, '.env'));
+    assert.equal(inChild('benchRunners.ts', 'm.readActiveHook(process.argv[1])', t.root), 'undefined');
+    assert.equal(readActiveHook(t.root), undefined);
+  } finally {
+    t.done();
+  }
+});
+
+test('benchRunners readActiveHook: a link at .env is not followed; a regular .env naming the hook is read', links, () => {
+  const t = planted();
+  try {
+    const env = path.join(t.root, '.env');
+    assert.equal(readActiveHook(t.root), undefined, 'no .env: no active hook');
+    fs.symlinkSync(t.target, env, 'file');
+    assert.equal(readActiveHook(t.root), undefined, 'a link to a .env naming the hook is not followed');
+    fs.rmSync(env);
+    fs.writeFileSync(env, ENV);
+    assert.equal(readActiveHook(t.root), COPY);
+  } finally {
+    t.done();
+  }
+});
+
+test('hookRestart readHookEnv: a FIFO at .env is refused without waiting on it', posix, () => {
+  const t = planted();
+  try {
+    mkfifo(path.join(t.root, '.env'));
+    assert.equal(inChild('hookRestart.ts', 'm.readHookEnv(process.argv[1])', t.root), 'undefined');
+    assert.equal(readHookEnv(t.root), undefined);
+  } finally {
+    t.done();
+  }
+});
+
+test('hookRestart readHookEnv: a link at .env is not followed; a regular one gives the hook and its own mtime', links, () => {
+  const t = planted();
+  try {
+    const env = path.join(t.root, '.env');
+    // the target is older than the link: a followed link would answer the target's mtime
+    fs.utimesSync(t.target, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+    fs.symlinkSync(t.target, env, 'file');
+    assert.equal(readHookEnv(t.root), undefined, 'a link to a .env naming the hook is not followed');
+    fs.rmSync(env);
+    fs.writeFileSync(env, ENV);
+    const when = new Date('2026-12-01T12:00:00Z');
+    fs.utimesSync(env, when, when);
+    assert.deepEqual(readHookEnv(t.root), { value: HOOK, mtime: fs.lstatSync(env).mtimeMs });
+    assert.equal(readHookEnv(t.root)?.mtime, when.getTime());
+  } finally {
+    t.done();
+  }
+});
+
+test('hookRestart readRunnerEnv: a FIFO is thrown as refused in a child within 10 s; a link is thrown; missing is undefined', posix, () => {
+  const t = planted();
+  try {
+    const env = path.join(t.root, '.env');
+    assert.equal(readRunnerEnv(env), undefined);
+    mkfifo(env);
+    assert.match(inChild('hookRestart.ts', 'm.readRunnerEnv(process.argv[1])', env), /^threw: .*FIFO/);
+    fs.rmSync(env);
+    fs.symlinkSync(t.target, env, 'file');
+    assert.throws(() => readRunnerEnv(env), /link/);
+    fs.rmSync(env);
+    fs.writeFileSync(env, 'x'.repeat(1024 * 1024 + 1));
+    assert.throws(() => readRunnerEnv(env), /more than/);
+  } finally {
+    t.done();
+  }
+});
+
+test('runnerEnv (Windows ops): configured, configure, current and seen refuse a link at .env and never write through it', links, async () => {
+  const t = planted();
+  const workerRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'w8300-root-'));
+  try {
+    const ops = runnerEnvOps({ platform: 'win32', workerRoot, home: workerRoot, uid: 0, exec: async () => '2026-12-04T00:00:00Z' });
+    const r = { name: 'runner', root: t.root };
+    const env = path.join(t.root, '.env');
+    assert.deepEqual(await ops.configured(r), new Map(), 'no .env: nothing configured');
+    fs.symlinkSync(t.target, env, 'file');
+    await assert.rejects(ops.configured(r), /link/);
+    await assert.rejects(ops.configure(r, [['A', '1']]), /link/);
+    await assert.rejects(ops.current(r, 4242, []), /link/);
+    await assert.rejects(ops.seen!(r, 4242, []), /link/);
+    assert.equal(fs.readFileSync(t.target, 'utf8'), ENV, 'the link target is untouched');
+    assert.equal(fs.existsSync(path.join(workerRoot, 'tmp', 'runner-env', 'runner.env.orig')), false, 'nothing copied through the link');
+    fs.rmSync(env);
+    fs.writeFileSync(env, ENV);
+    assert.equal((await ops.configured(r))?.get('ACTIONS_RUNNER_HOOK_JOB_STARTED'), HOOK);
+  } finally {
+    t.done();
+    fs.rmSync(workerRoot, { recursive: true, force: true });
+  }
+});

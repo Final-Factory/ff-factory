@@ -37,7 +37,7 @@ import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
-import { HOOK_ENV_VAR, type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
+import { HOOK_ENV_VAR, type HookEnv, readRunnerEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
 
@@ -835,17 +835,15 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       return out;
     },
     configured: async (r) => {
-      try {
-        return envFileValues(fs.readFileSync(envFile(r), 'utf8'));
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
-        throw e;
-      }
+      // w8300: as a regular file only (readRunnerEnv): a link or a junction there is refused, not followed
+      const env = readRunnerEnv(envFile(r));
+      return env ? envFileValues(env.text) : new Map();
     },
     configure: async (r, want) => {
       const file = envFile(r);
+      // w8300: read first, so a link or a junction at .env is refused before keepOriginal's copy could follow it
+      const text = readRunnerEnv(file)?.text;
       keepOriginal(workerRoot!, r.name, file, '.env');
-      const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
       const tmp = envTempFile(file, workerRoot!);
       try {
         fs.writeFileSync(tmp, withEnv(text, want, platform));
@@ -859,10 +857,14 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
     current: async (r, pid) => {
       const started = Date.parse((await ps(winStartTimeScript(pid))).trim());
       if (!Number.isFinite(started)) return undefined;
-      return started > fs.statSync(envFile(r)).mtimeMs;
+      const env = readRunnerEnv(envFile(r));
+      return env ? started > env.mtime : undefined;
     },
     // Windows shows no other process's environment: the .env it has not read is named by when it last changed
-    seen: async (r) => `.env changed at ${new Date(fs.statSync(envFile(r)).mtimeMs).toISOString()} after it started`,
+    seen: async (r) => {
+      const env = readRunnerEnv(envFile(r));
+      return env ? `.env changed at ${new Date(env.mtime).toISOString()} after it started` : undefined;
+    },
     // config.cmd --runasservice leaves .service: RunnerService.exe runs that listener, not run.cmd's loop
     unrestartable: async (r) => (fs.existsSync(path.join(r.root, '.service')) ? 'it runs as a Windows service, which takes .env at its next start' : undefined),
     restart: async (_r, pid) => {
