@@ -141,10 +141,11 @@ export function isNewlyMissing(entry: string, before: string[]): boolean {
   if (old === entry) return false;
   // w8276: "slotRules home network on public networks" alone is the same rules as "missing N of M (home network on public
   // networks)" with nothing missing, so it counts as 0 missing (fewer, not new). "half a pair N of M" is counted against
-  // an earlier half a pair, so a sandbox or editor removed since (a smaller M) is not new (review of #1989).
+  // an earlier half a pair, so a sandbox or editor removed since (a smaller M) is not new (review of #1989); "blocked by a
+  // Windows rule N of M" (w8386) against an earlier blocked, so fewer blocked after a decline is not new (review of #2002).
   const count = (s: string): [string, number] | undefined => {
     if (/^\S+ home network on public networks$/.test(s)) return ['missing', 0];
-    const m = /^\S+ (missing|half a pair) (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s);
+    const m = /^\S+ (missing|half a pair|blocked by a Windows rule) (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s);
     return m ? [m[1], Number(m[2])] : undefined;
   };
   const n = count(entry), o = count(old);

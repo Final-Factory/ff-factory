@@ -94,6 +94,10 @@ test('w8276 enforce stage: slot and editor rules that take the home network on a
   // The rules alone after a declined prompt that also had one missing: fewer, not new; and the reverse is new.
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['slotRules missing 1 of 4 (home network on public networks)']), false);
   assert.equal(isNewlyMissing('slotRules missing 1 of 4 (home network on public networks)', ['slotRules home network on public networks']), true);
+  // w8386: blocked is counted against an earlier blocked (review of #2002)
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules blocked by a Windows rule 2 of 3']), false, 'fewer blocked is not new');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 2 of 3', ['unityRules blocked by a Windows rule 1 of 3']), true, 'more blocked is new');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules missing 1 of 3']), true, 'blocked after missing is new');
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['slotRules home network on public networks']), false);
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['nodeRule any address']), true, 'a warn-stage decline never named it');
   // An open rule is still said first.
@@ -397,16 +401,26 @@ test("w8386: the editors include the machine's unity_editor_root and unity_path 
     fs.mkdirSync(path.join(dir, 'daemon'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'daemon', 'daemon.json'), `\uFEFF${JSON.stringify({ unityEditorRoot: release, unityPath: own })}`);
     const { editorWhere, unityEditors } = await import('./helperBaseline.ts');
-    assert.deepEqual(editorWhere(dir), { editorRoot: release, unityPath: own });
+    assert.deepEqual(editorWhere(path.join(dir, 'daemon')), { editorRoot: release, unityPath: own });
     assert.deepEqual(editorWhere(path.join(dir, 'nowhere')), {}, 'no daemon.json: nothing');
     const env = { APPDATA: path.join(dir, 'appdata'), ProgramFiles: path.join(dir, 'pf') };
-    assert.deepEqual(unityEditors(dir, 'win32', env, editorWhere(dir)), [own, exe]);
+    assert.deepEqual(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))), [own, exe]);
     // The same exe from the Hub's list in another case is one entry (one pair of rules, not two).
     fs.mkdirSync(path.join(env.APPDATA, 'UnityHub'), { recursive: true });
     fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.toUpperCase()] }] }));
-    assert.equal(unityEditors(dir, 'win32', env, editorWhere(dir)).length, 2);
+    assert.equal(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))).length, 2);
     assert.deepEqual(unityEditors(dir, 'win32', env).map((e) => e.toLowerCase()), [exe.toLowerCase()], 'without the machine config, only the Hub');
-    // The daemon's read names them (readHelperBaseline reads daemon.json beside the root).
+    // A root on its Dev Drive keeps the daemon's folder in the anchor (layoutOf): the installer reads that daemon.json,
+    // not one under the root (review of #2002).
+    const anchor = path.join(dir, 'anchor'), root = path.join(dir, 'devdrive');
+    fs.mkdirSync(path.join(anchor, 'daemon'), { recursive: true });
+    fs.writeFileSync(path.join(anchor, 'daemon', 'daemon.json'), JSON.stringify({ unityEditorRoot: release }));
+    const { layoutOf, editorWhereOf } = await import('../scripts/worker/worker.ts');
+    const l = layoutOf(root, anchor);
+    assert.deepEqual(editorWhereOf({}, l.daemon), { editorRoot: release }, 'the anchor\'s daemon.json');
+    assert.deepEqual(editorWhereOf({ unityPath: own }, l.daemon), { editorRoot: release, unityPath: own }, 'an option adds to it');
+    assert.deepEqual(editorWhereOf({ unityEditorRoot: path.join(dir, 'x') }, l.daemon), { editorRoot: path.join(dir, 'x') }, 'an option wins');
+    // The fallback read (no `where`) reads daemon.json under the root.
     let script = '';
     await readHelperBaseline({ root: dir, pairs: 1, key: false, platform: 'win32', env, ps: async (s) => ((script = s), '') });
     assert.ok(script.toLowerCase().includes(exe.toLowerCase()) && script.includes(own), 'the check names the release editor and unity_path');

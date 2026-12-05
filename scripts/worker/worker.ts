@@ -1280,8 +1280,8 @@ async function requireSupervisor(l: Layout, service: string, started: boolean): 
 export { unityEditors };
 
 /** w8386: the Unity locations an install's rules cover: this run's --unity-editor-root and --unity-path over daemon.json's. */
-export function editorWhereOf(o: { unityEditorRoot?: string; unityPath?: string }, root: string, read?: (f: string) => string): EditorWhere {
-  return { ...editorWhere(root, read), ...(o.unityEditorRoot ? { editorRoot: o.unityEditorRoot } : {}), ...(o.unityPath ? { unityPath: o.unityPath } : {}) };
+export function editorWhereOf(o: { unityEditorRoot?: string; unityPath?: string }, daemonDir: string, read?: (f: string) => string): EditorWhere {
+  return { ...editorWhere(daemonDir, read), ...(o.unityEditorRoot ? { editorRoot: o.unityEditorRoot } : {}), ...(o.unityPath ? { unityPath: o.unityPath } : {}) };
 }
 
 /** Give paths made by an elevated run to `owner` (Windows; `recursive`: every file under them). Exported for migrate.ts. */
@@ -2580,7 +2580,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // groups only once the step has made them, so a declined prompt never leaves a record of rules that are not there.
   // w8386: with the machine's own unity_editor_root and unity_path (BEAST's sandboxes run unity-release's editor, which no
   // Hub list names), as the daemon's check reads them (helperBaseline.ts readHelperBaseline).
-  const editors = isWin && o.firewall ? unityEditors(f.probe.home, undefined, undefined, editorWhereOf(o, l.root)) : [];
+  const editors = isWin && o.firewall ? unityEditors(f.probe.home, undefined, undefined, editorWhereOf(o, l.daemon)) : [];
   const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
   const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);
   // Groups made but never listed (w6913 fifth review: a prompt accepted as its wait ran out, a read-back that failed) are
@@ -4023,7 +4023,7 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
       if (isLinux && readLogInstanceOf(m.service) && readLogUnitState(process.getuid!(), unitName(m.service), readLogHelper().sha) !== 'current') drift.push('readLogUnit missing');
       return drift;
     }
-    const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
+    const flags = await readHelperBaseline({ root: l.root, where: editorWhere(l.daemon), pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
     const drift = helperDrift(flags);
     // w6599: the read log's task, readable unelevated (its rights give Authenticated Users read)
     // w7218: and its folder admin-only, else `readLogTask folder-not-admin-only`, a drift of its own, so it is asked for again
@@ -4720,7 +4720,7 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   const sfx = m.firewallSuffix ? ` ${m.firewallSuffix}` : '';
   try {
     say(`Windows Firewall: ${what}; making the install's rules again.`);
-    const editors = unityEditors(undefined, undefined, undefined, editorWhere(l.root));
+    const editors = unityEditors(undefined, undefined, undefined, editorWhere(l.daemon));
     say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, editors, m.firewallSuffix) }], { root: l.root, strict: true })).trim());
     // Everything firewall.ps1 makes is listed, as the install lists it (w6913 fourth review), so the uninstall removes it all.
     recordFirewallGroups(l, m, m.slots, editors, m.firewallSuffix);

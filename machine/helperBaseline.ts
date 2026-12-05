@@ -315,10 +315,13 @@ export interface EditorWhere {
   unityPath?: string;
 }
 
-/** The install's daemon.json Unity locations (`<root>/daemon/daemon.json`); empty when unread. */
-export function editorWhere(root: string, read: (f: string) => string = (f) => fs.readFileSync(f, 'utf8')): EditorWhere {
+/**
+ * The install's daemon.json Unity locations; empty when unread. `daemonDir` is the install's daemon folder (Layout.daemon):
+ * a root on its Dev Drive keeps it in the anchor, not under the root (layoutOf, review of #2002).
+ */
+export function editorWhere(daemonDir: string, read: (f: string) => string = (f) => fs.readFileSync(f, 'utf8')): EditorWhere {
   try {
-    const j = JSON.parse(read(path.join(root, 'daemon', 'daemon.json')).replace(/^\uFEFF/, '')) as { unityEditorRoot?: unknown; unityPath?: unknown };
+    const j = JSON.parse(read(path.join(daemonDir, 'daemon.json')).replace(/^\uFEFF/, '')) as { unityEditorRoot?: unknown; unityPath?: unknown };
     return { ...(typeof j.unityEditorRoot === 'string' && j.unityEditorRoot ? { editorRoot: j.unityEditorRoot } : {}), ...(typeof j.unityPath === 'string' && j.unityPath ? { unityPath: j.unityPath } : {}) };
   } catch {
     return {};
@@ -401,7 +404,7 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
  */
 export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; where?: EditorWhere; env?: NodeJS.ProcessEnv; read?: (f: string) => string }): Promise<Record<string, string>> {
   if ((o.platform ?? process.platform) !== 'win32') return {};
-  const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env, o.where ?? editorWhere(o.root, o.read)));
+  const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env, o.where ?? editorWhere(path.join(o.root, 'daemon'), o.read)));
   const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'))).catch(() => '');
   const flags = helperFlags(p, parseHelperBaseline(out), o.key, o.suffix ? undefined : slotFileState(winSlotConfig(o.env), o.root, o.pairs, o.read));
   const declined = readHealRecord(o.root, o.read);
