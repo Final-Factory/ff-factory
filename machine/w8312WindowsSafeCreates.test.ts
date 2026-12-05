@@ -1,9 +1,9 @@
 // w8312, w8313: every writer the host uses in a folder a worker or a job can write makes its file without following a link,
 // on Windows too, where an exclusive create ('wx', O_CREAT|O_EXCL) at a junction or a dangling file symlink to a missing X
 // makes X (measured in CI for w8299). Each test plants such a link to a missing X after every remove the writer does and at
-// every name a worker could guess, then checks that X was never made. A planted link may make a writer fail (that is a
-// refusal, not a write); it may never make X.
-import { test } from 'node:test';
+// every old temp name a worker could guess (the writers' temps are random now), then checks that X was never made. A
+// planted link may make a writer fail (that is a refusal, not a write); it may never make X.
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -36,12 +36,14 @@ type Kind = 'junction' | 'file';
  * Plants a link of `kind` to the missing `x` at every name the writer removes, right after it is removed (the race won every
  * time), for the run of `fn`. `x` must stay missing: a write through any planted link makes it.
  */
-function plantingAfterRemoves<T>(kind: Kind, x: string, fn: (plant: (p: string) => void) => T): T {
+function plantingAfterRemoves<T>(kind: Kind, x: string, fn: (plant: (p: string) => void) => T): { out: T; planted: number } {
+  let planted = 0;
   const plant = (p: string) => {
     try {
       fs.symlinkSync(x, p, kind);
+      planted++;
     } catch {
-      // a name there already
+      // a name there already, or its folder gone
     }
   };
   const unlink = fs.unlinkSync;
@@ -69,7 +71,7 @@ function plantingAfterRemoves<T>(kind: Kind, x: string, fn: (plant: (p: string) 
     }
   };
   try {
-    return fn(plant);
+    return { out: fn(plant), planted };
   } finally {
     fs.unlinkSync = unlink;
     fs.rmSync = rm;
@@ -89,6 +91,8 @@ function tryCode(fn: () => void): string {
 const fileWriters: [string, (f: string) => void, (f: string) => string[]][] = [
   // [what, write, the names a worker could guess beside f (the writer's old temp names)]
   ['writeNew (workerCopy)', (f) => writeNew(f, 'new'), () => []],
+  // writeFileSafe removes nothing on its way (a rename replaces the old file), so nothing is planted for it here: the link
+  // at its name is the test below
   ['writeFileSafe (workerCopy)', (f) => writeFileSafe(f, 'new'), () => []],
   ['writeOwn (workerIsolation)', (f) => void writeOwn(f, 'new'), () => []],
   ['writeFresh (fsLink)', (f) => writeFresh(f, 'new'), (f) => [`${f}.${process.pid}.tmp`]],
@@ -96,31 +100,35 @@ const fileWriters: [string, (f: string) => void, (f: string) => string[]][] = [
   ['writeTextAtomic (hookRefresh)', (f) => writeTextAtomic(f, 'new\n', false), (f) => [`${f}.ff-refresh-${process.pid}`]],
 ];
 
-function fileWritersMakeNoX(t: { diagnostic: (s: string) => void }, kind: Kind) {
+async function fileWritersMakeNoX(t: TestContext, kind: Kind) {
+  // one subtest per writer, so a writer that makes X never hides how the next one does
   for (const [what, write, guessable] of fileWriters) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8312-'));
-    try {
-      const x = path.join(dir, 'X');
-      const f = path.join(dir, 'file');
-      fs.writeFileSync(f, 'old');
-      const threw = plantingAfterRemoves(kind, x, (plant) => {
-        for (const g of guessable(f)) plant(g);
-        return tryCode(() => write(f));
-      });
-      t.diagnostic(`${process.platform} ${kind} ${what}: threw ${threw}, X made: ${fs.existsSync(x)}`);
-      assert.equal(fs.existsSync(x), false, `${what} made X through a planted ${kind}`);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    await t.test(what, (st) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8312-'));
+      try {
+        const x = path.join(dir, 'X');
+        const f = path.join(dir, 'file');
+        fs.writeFileSync(f, 'old');
+        const { out: threw, planted } = plantingAfterRemoves(kind, x, (plant) => {
+          for (const g of guessable(f)) plant(g);
+          return tryCode(() => write(f));
+        });
+        st.diagnostic(`${process.platform} ${kind} ${what}: threw ${threw}, planted ${planted}, X made: ${fs.existsSync(x)}`);
+        if (!what.startsWith('writeFileSafe')) assert.ok(planted > 0, `no ${kind} was planted for ${what}: the race was never run`);
+        assert.equal(fs.existsSync(x), false, `${what} made X through a planted ${kind}`);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
   }
 }
 
-test('w8312 writers and writeFresh/writeTextAtomic: a junction to a missing X planted after every remove and at guessable names makes no X', (t) => {
-  fileWritersMakeNoX(t, 'junction');
+test('w8312 writers and writeFresh/writeTextAtomic: a junction to a missing X planted after every remove and at guessable names makes no X', async (t) => {
+  await fileWritersMakeNoX(t, 'junction');
 });
 
-test('w8313: a dangling file symlink to a missing X planted after every remove and at guessable names makes no X', links, (t) => {
-  fileWritersMakeNoX(t, 'file');
+test('w8313: a dangling file symlink to a missing X planted after every remove and at guessable names makes no X', links, async (t) => {
+  await fileWritersMakeNoX(t, 'file');
 });
 
 test('w8312 writers: a dangling link already at the name is replaced, never followed', links, (t) => {
@@ -188,41 +196,43 @@ test('runnerEnv configure (Windows ops): junctions to a missing X after every re
     const env = path.join(runner, '.env');
     fs.writeFileSync(env, 'PATH=a\n');
     const x = path.join(base, 'X');
+    fs.mkdirSync(path.join(workerRoot, 'tmp', 'runner-env'), { recursive: true });
     const ops = runnerEnvOps({ platform: 'win32', workerRoot, home: workerRoot, uid: 0, exec: async () => '' });
+    // configure is async: the fs functions are patched by hand around the await (plantingAfterRemoves is for sync writers)
     const unlink = fs.unlinkSync;
     const rm = fs.rmSync;
+    const rmdir = fs.rmdirSync;
+    let planted = 0;
     const plant = (p: string) => {
       try {
         fs.symlinkSync(x, p, 'junction');
+        planted++;
       } catch {
         // a name there already
       }
     };
-    fs.unlinkSync = (p: fs.PathLike) => {
+    const after = <A extends unknown[]>(f: (p: fs.PathLike, ...a: A) => void) => (p: fs.PathLike, ...a: A) => {
       try {
-        unlink(p);
+        f(p, ...a);
       } finally {
         plant(String(p));
       }
     };
-    fs.rmSync = (p: fs.PathLike, o?: fs.RmOptions) => {
-      try {
-        rm(p, o);
-      } finally {
-        plant(String(p));
-      }
-    };
+    fs.unlinkSync = after(unlink);
+    fs.rmSync = after(rm);
+    fs.rmdirSync = after(rmdir);
     let threw = 'nothing';
     try {
-      plant(envTempFile(env, workerRoot));
-      plant(path.join(workerRoot, 'tmp', 'runner-env', 'runner.env.orig.new'));
+      plant(envTempFile(env, workerRoot)); // the name before w8300: no random part
       await ops.configure({ name: 'runner', root: runner }, [['A', '1']]);
     } catch (e) {
       threw = (e as NodeJS.ErrnoException).code ?? String(e);
     } finally {
       fs.unlinkSync = unlink;
       fs.rmSync = rm;
+      fs.rmdirSync = rmdir;
     }
+    assert.ok(planted > 1, `the guessable name and the temps after their removal were planted (${planted})`);
     t.diagnostic(`${process.platform}: configure threw ${threw}, X made: ${fs.existsSync(x)}`);
     assert.equal(fs.existsSync(x), false, 'configure made X through a planted junction');
     assert.match(fs.readFileSync(env, 'utf8'), /A=1/);

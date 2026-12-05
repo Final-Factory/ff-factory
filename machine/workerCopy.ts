@@ -88,10 +88,10 @@ export function plainDirAt(dir: string, base: string, rel: string): boolean {
 }
 
 /**
- * Write a file without following a link at its name: a link (or file) there is removed first, then the file is made new.
- * On POSIX `wx` (O_CREAT|O_EXCL) never follows a link and fails if one was planted in between. On Windows `wx` follows a
- * junction or a file link to a missing target and makes that target (measured in CI, w8299), so there the file is made under
- * a random name beside it and renamed in (writeFileSafe, w8312).
+ * Write a file without following a link at its name. On POSIX a link (or file) there is removed first, then the file is made
+ * new with `wx` (O_CREAT|O_EXCL), which never follows a link and fails if one was planted in between. On Windows `wx` follows
+ * a junction or a file link to a missing target and makes that target (measured in CI, w8299), so there the file is made
+ * under a random name beside it and renamed over the name (writeFileSafe, w8312), which replaces a link, never follows it.
  */
 export function writeNew(file: string, data: string): void {
   if (process.platform === 'win32') return writeFileSafe(file, data);

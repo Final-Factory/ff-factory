@@ -258,7 +258,7 @@ test('runnerEnv (Windows ops): configure never writes through a link planted at 
     assert.equal(fs.readFileSync(secret, 'utf8'), 'SECRET=1\n', 'the temp link target is untouched');
     assert.equal(fs.existsSync(path.join(path.dirname(t.target), 'nowhere')), false, 'nothing written through the keep link');
     assert.equal(fs.existsSync(path.join(path.dirname(t.target), 'nowhere-tmp')), false, 'nothing written through the dangling link');
-    assert.ok(fs.readdirSync(t.root).every((f) => !/\.ff-tmp-[0-9a-f]{8}-\d+-[0-9a-f]{24}$/.test(f) || f.endsWith('-000000000000')), 'no temp of configure left behind');
+    assert.ok(fs.readdirSync(t.root).every((f) => !/\.ff-tmp-[0-9a-f]{8}-\d+-[0-9a-f]{24}$/.test(f)), 'no temp of configure left behind');
     assert.ok(!fs.lstatSync(env).isSymbolicLink());
     assert.match(fs.readFileSync(env, 'utf8'), /A=1/);
   } finally {

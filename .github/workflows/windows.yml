@@ -122,6 +122,7 @@ on:
       - 'server/fakeRdTest.ts'
       - 'server/lowRunTest.ts'
       - 'server/fsLink.ts'
+      - 'server/workerIsolation.ts'
       - 'server/agentNode.test.ts'
       - 'server/agentNode.ts'
       - 'server/storeLock.test.ts'

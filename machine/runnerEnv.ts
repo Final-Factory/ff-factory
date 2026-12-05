@@ -724,8 +724,13 @@ export function keepOriginal(workerRoot: string, name: string, file: string, ext
     const own = `${keep}.new-${randomBytes(12).toString('hex')}`;
     let made = false;
     try {
-      fs.writeFileSync(own, text, { flag: 'wx' });
+      const fd = fs.openSync(own, 'wx');
       made = true;
+      try {
+        fs.writeFileSync(fd, text);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.linkSync(own, keep);
     } catch {
       // EEXIST: kept already; a file system with no hard links or a full disk: no .orig this time, never a failed configure
