@@ -1056,7 +1056,7 @@ reachable. Workers off that LAN build as they did before.
     322 s, so the 18 s gap is noise. So these legs show no time gain for (a): a guess is that linting the uncached `--test` builds and
     binaries costs about what the 13 hits save. Not settled either way.
 
-  **Decision: waiting on lothsahn's choice of (a), (b) or (c).** Recommended (c): neither, as measured above. A worker who wants CI's lint locally runs it on purpose, as
+  **Decision (lothsahn, 2026-12-05): (c), neither.** Slots keep plain rustc and CI writes no extra entries, as measured above. A worker who wants CI's lint locally runs it on purpose, as
   ffu's `docs/testing.md` says (`cargo clippy --all-targets` or the wrapper form).
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
