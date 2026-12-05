@@ -147,8 +147,10 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   const addrFailed = (e: string) => !!read && read.addressesFailed.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
   const of = (all: string[], narrow = false) => {
     if (!read) return 'unread';
-    // w8386: a program not on disk runs nothing, so it is neither counted nor reported (BEAST's ffu slots that a cargo
-    // profile never built read "missing 8 of 12"); its rules stay so the first build raises no prompt.
+    // w8386: a program not on disk runs nothing, so it is left out of the missing, blocked, unread and half counts (BEAST's
+    // ffu slots that a cargo profile never built read "missing 8 of 12"); its rules stay so the first build raises no
+    // prompt. An open, unread or public rule on it is still said (review of #2002): helper_heal warn's hold reads those
+    // words, and a rebuild would narrow that rule.
     const list = all.filter((e) => !has(read.absent ?? [], e));
     // An open or unread address-checked rule (the tailnet's, or the tailnet's and the home network's) is said before a
     // missing one beside it (w6913 fifth review): helper_heal warn's hold reads these words, and a rebuild for the missing
@@ -157,11 +159,11 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     // said as a note on the value, whatever else it says (review of #1972: a missing rule beside it must not hide it from
     // helper_heal warn's hold, as the rebuild for the missing one narrows it), and alone when nothing else is off. w8276
     // (lothsahn's go for the enforce stage): that is drift, so helper_heal on asks its one prompt and the rebuild narrows it.
-    const pub = narrow && list.some((e) => has(read.public ?? [], e)) ? PUBLIC_NOTE : '';
-    const wide = narrow ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
-    if (wide) return `any address ${wide} of ${list.length}`;
-    const failed = narrow ? list.filter((e) => addrFailed(e)).length : 0;
-    if (failed) return `unread ${failed} of ${list.length}${pub}`;
+    const pub = narrow && all.some((e) => has(read.public ?? [], e)) ? PUBLIC_NOTE : '';
+    const wide = narrow ? all.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
+    if (wide) return `any address ${wide} of ${all.length}`;
+    const failed = narrow ? all.filter((e) => addrFailed(e)).length : 0;
+    if (failed) return `unread ${failed} of ${all.length}${pub}`;
     const off = list.filter((e) => has(read.missing, e) && !has(read.blocked ?? [], e)).length;
     if (off) return `missing ${off} of ${list.length}${pub}`;
     // w8386: an enabled Block rule beats its allow rules (Windows' allow-access prompt leaves them, outside the installer's
@@ -178,11 +180,10 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     if (half) return `half a pair ${half} of ${list.length}`;
     return 'ok';
   };
-  // w8386 (review of #2002): the node is the install's own and always there, so one not on disk reads missing as before
-  // (a rebuild's question), not unread (helper_heal warn's hold).
+  // w8386: the node is read as before whether or not it is on disk (the tools run places it after the install makes its rule).
   // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
   // and missing at once, and it is the wide one a rebuild would narrow.
-  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.blocked ?? [], p.node) ? BLOCKED : has(read.missing, p.node) || has(read.absent ?? [], p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
+  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.blocked ?? [], p.node) ? BLOCKED : has(read.missing, p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
     'install.slotRules': of(p.slots, true),

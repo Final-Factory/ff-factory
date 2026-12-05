@@ -853,7 +853,7 @@ test('w8386: the firewall read, run, skips a program not on disk and says a Bloc
   // BEAST's "ffuRules missing 8 of 12": an ffu slot's cargo profile never built is absent, never missing.
   const gone = parseFirewallCheck(runCheck(ffu, tail, { absent: true }));
   assert.deepEqual([gone?.absent, gone?.missing, gone?.blocked], [[ffu], [], []]);
-  assert.ok(!/^ok /m.test(runCheck(ffu, tail, { absent: true })), 'absent is not ok either: it is not counted');
+  assert.ok(/^ok /m.test(runCheck(ffu, tail, { absent: true })), 'its usual line is still said (helperFlags leaves it out of the count)');
   // Windows' allow-access prompt on a Public network leaves a Block on the profile left unticked. On the Public profile
   // alone it stops nothing the pair lets in while the tailnet's adapter is Private (BEAST: Wi-Fi Public, Tailscale Private).
   const pubOnly = runCheck(ffu, tail, { block: 'Public' });
@@ -872,8 +872,9 @@ test('w8386: the firewall read, run, skips a program not on disk and says a Bloc
     const r = parseFirewallCheck(runCheck(ffu, tail, { block, tailnet }));
     assert.deepEqual([r?.missing, r?.blocked], [[ffu], [ffu]], why);
   }
-  // A Block on a program not on disk is still absent: nothing runs from it.
-  assert.deepEqual(parseFirewallCheck(runCheck(ffu, tail, { block: 'Any', absent: true }))?.blocked, []);
+  // A Block on a program not on disk is said too; helperFlags leaves the absent program out of the count.
+  const both = parseFirewallCheck(runCheck(ffu, tail, { block: 'Any', absent: true }));
+  assert.deepEqual([both?.absent, both?.blocked], [[ffu], [ffu]]);
 });
 
 test('w6948: the firewall read, run, passes a slot rule from the tailnet and LocalSubnet and finds a wider one', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {

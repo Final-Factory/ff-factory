@@ -145,6 +145,8 @@ export function isNewlyMissing(entry: string, before: string[]): boolean {
   // Windows rule N of M" (w8386) against an earlier blocked, so fewer blocked after a decline is not new (review of #2002).
   const count = (s: string): [string, number] | undefined => {
     if (/^\S+ home network on public networks$/.test(s)) return ['missing', 0];
+    // The node has no count: blocked and missing are its one program without a working allow (review of #2002).
+    if (/^\S+ (missing|blocked by a Windows rule)$/.test(s)) return ['missing', 1];
     const m = /^\S+ (missing|half a pair|blocked by a Windows rule) (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s);
     // blocked counts as missing (review of #2002): the same programs without a working allow, so a decline recorded
     // as missing before w8386 is not asked again for the same count under the new word.

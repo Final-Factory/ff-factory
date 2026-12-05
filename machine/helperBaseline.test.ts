@@ -99,6 +99,8 @@ test('w8276 enforce stage: slot and editor rules that take the home network on a
   assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 2 of 3', ['unityRules blocked by a Windows rule 1 of 3']), true, 'more blocked is new');
   assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules missing 1 of 3']), false, 'blocked after the same missing is not new');
   assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 2 of 3', ['unityRules missing 1 of 3']), true, 'more is new');
+  assert.equal(isNewlyMissing('nodeRule blocked by a Windows rule', ['nodeRule missing']), false, 'the node: blocked after missing is not new');
+  assert.equal(isNewlyMissing('nodeRule missing', ['nodeRule blocked by a Windows rule']), false);
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['slotRules home network on public networks']), false);
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['nodeRule any address']), true, 'a warn-stage decline never named it');
   // An open rule is still said first.
@@ -367,9 +369,12 @@ test('w8386: a program not on disk is neither counted nor reported; one a Window
   assert.equal(helperFlags(P, parseHelperBaseline(cut), true, 'ok')['install.ffuRules'], 'missing 2 of 6');
   const allThere = answer({ sshd: 'Running' }).split('\r\n').filter((l) => !absent.some((e) => l === `ok ${e}` || l.startsWith(`from ${e} `))).join('\r\n').replace('stale=0', `${absent.map((e) => `absent ${e}`).join('\r\n')}\r\nstale=0`);
   assert.equal(helperFlags(P, parseHelperBaseline(allThere), true, 'ok')['install.ffuRules'], 'ok', 'the rest have their rules: ok');
-  // The node is the install's own: one not on disk reads missing as before, not unread (helper_heal warn's hold; review of #2002).
-  const noNode = answer({ sshd: 'Running' }).split('\r\n').filter((l) => l !== `ok ${P.node}` && !l.startsWith(`from ${P.node} `)).join('\r\n').replace('stale=0', `absent ${P.node}\r\nstale=0`);
-  assert.equal(helperFlags(P, parseHelperBaseline(noNode), true, 'ok')['install.nodeRule'], 'missing');
+  // The node is read by its rule as before, on disk or not (the tools run places it after the install; review of #2002).
+  const noNode = answer({ sshd: 'Running' }).replace('stale=0', `absent ${P.node}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(noNode), true, 'ok')['install.nodeRule'], 'tailnet');
+  // An open rule on a program not on disk is still said, so helper_heal warn holds the rebuild that would narrow it.
+  const openAbsent = answer({ sshd: 'Running', wide: [P.ffu[0]] }).replace('stale=0', `absent ${P.ffu[0]}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(openAbsent), true, 'ok')['install.ffuRules'], `any address 1 of ${P.ffu.length}`);
   // A Windows prompt's Block rule beats the allow: said as its own value, drift the heal's rebuild fixes (firewall.ps1
   // Add-Allow removes a Block outside its groups for its own exact paths).
   const blocked = answer({ sshd: 'Running', missing: [P.unity[0]] }).replace('stale=0', `blocked ${P.unity[0]}\r\nstale=0`);

@@ -855,10 +855,11 @@ export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
  * between the two, or a pre-w8248 combined rule, which is on Public too). An editor (`twoPairs`) has a pair per protocol,
  * TCP and UDP, so it needs two of each; a slot one (reviews of #1989: an install that stopped after the editor's TCP pair).
  *
- * w8386: "absent <path>" for a program not on disk (an ffu slot not made yet, a cargo profile never built), never
- * "missing": nothing runs from it, and the installer keeps its rules so the first build raises no prompt. "blocked
- * <path>" beside "missing <path>" when an enabled Block rule beats its allow (Windows' allow-access prompt makes them,
- * outside the installer's groups, which the installer never deletes). A Block on the Public profile alone counts only
+ * w8386: "absent <path>" beside the program's usual lines when it is not on disk (an ffu slot not made yet, a cargo
+ * profile never built): helperFlags leaves it out of the missing and blocked counts (nothing runs from it, and the
+ * installer keeps its rules so the first build raises no prompt), yet an open rule on it is still seen (review of #2002).
+ * "blocked <path>" beside "missing <path>" when an enabled Block rule beats its allow (Windows' allow-access prompt makes
+ * them, outside the installer's groups; firewall.ps1 Add-Allow removes them for its own exact paths). A Block on the Public profile alone counts only
  * when the tailnet's adapter is Public (or unread): the pair's home-network half is Private and Domain only, so on
  * BEAST's Public Wi-Fi it blocks nothing the pair lets in. "tailnet public|private" says which was read.
  */
@@ -898,7 +899,7 @@ foreach ($r in $inbound) {
 "read apps=$($apps.Count) addrs=$($addrs.Count) inbound=$($inbound.Count)"
 foreach ($e in @(${exes.map(q).join(', ')})) {
   $k = $e.ToLowerInvariant()
-  if (-not (Test-Path -LiteralPath $e)) { "absent $e"; continue }
+  if (-not (Test-Path -LiteralPath $e)) { "absent $e" }
   if ($allow[$k] -and -not $block[$k]) { "ok $e" } else { "missing $e"; if ($block[$k]) { "blocked $e" } }
 }
 $tailnet = @(${TAILNET_FORMS.map(q).join(', ')})
