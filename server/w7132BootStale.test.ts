@@ -133,6 +133,11 @@ test('w7132: a slot filled before the last boot is filled again, not kept; one f
   const m = JSON.parse(fs.readFileSync(path.join(w.slot, 'slot.json'), 'utf8'));
   assert.equal(linkInto(w.build, w.slot, w.v.files, w.key, 'tr_b', { boot: m.filled * 1000 + 40_000 }), 'linked', 'the machine booted 40 s after the fill');
   // a build folder laid out again (its files new) leaves the slot's old links behind: refilled
+  // It comes later than the slot's copies, as it does in use (minutes or days later). Within the test's few milliseconds,
+  // Linux's coarse file clock (a kernel tick) can stamp the new build files with the copies' own mtime, so a copy "written
+  // after it" still held: 'kept' on ubuntu CI (w8290's run 47504530210). The copies are dated ten seconds back instead.
+  const before = new Date(Date.now() - 10_000);
+  for (const f of w.v.files) fs.utimesSync(path.join(w.slot, 'player', f.path), before, before);
   fs.rmSync(path.join(w.build, '.timed-build'));
   assert.equal(await layOut(w.v, w.build, w.cache), 'written');
   assert.equal(linkInto(w.build, w.slot, w.v.files, w.key, 'tr_c'), 'linked', 'not the build folder\'s files any more');
