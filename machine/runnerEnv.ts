@@ -37,7 +37,7 @@ import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
-import { presentAt } from '../server/fsLink.ts';
+import { ownFolderUnder, presentAt, writeFresh } from '../server/fsLink.ts';
 import { HOOK_ENV_VAR, type HookEnv, readRunnerEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
@@ -710,38 +710,49 @@ export function envTempFile(file: string, workerRoot: string, pid: number = proc
   return `${file}.ff-tmp-${createHash('sha1').update(workerRoot.toLowerCase()).digest('hex').slice(0, 8)}-${pid}`;
 }
 
-/** The original, kept once: <worker root>/tmp/runner-env/<name><ext>.orig. */
-export function keepOriginal(workerRoot: string, name: string, file: string, ext: string, text?: string) {
+/**
+ * The original, kept once: <worker root>/tmp/runner-env/<name><ext>.orig. A worker can write <worker root>/tmp (w8340), so the
+ * runner-env folder is checked as a real folder of its own under the root (a junction or a link planted there would take the
+ * copy elsewhere), and without `text` the file (a plist) is read as a regular file and kept by the same route as a read text:
+ * a copy by path to the keep name followed a dangling link there and made its target.
+ */
+export function keepOriginal(workerRoot: string, name: string, file: string, ext: string, text?: string | Buffer) {
   const dir = path.join(workerRoot, 'tmp', 'runner-env');
   const keep = path.join(dir, `${name.replace(/[^\w.-]/g, '_')}${ext}.orig`);
-  if (text !== undefined) {
-    // w8300: `text` is the file as already read (as a regular file only): kept as it is, never copied again by path, which
-    // would follow a link swapped in since the read. Written under an own random name and hard-linked into place: a link at
-    // the keep name, dangling or not, answers EEXIST and is never followed (Windows' 'wx' follows a dangling file symlink,
-    // measured on windows.yml for #1988; the pattern of compileCachePorts.ts, w8234), and anything there counts as kept.
-    if (presentAt(keep)) return;
-    fs.mkdirSync(dir, { recursive: true });
-    const own = `${keep}.new-${randomBytes(12).toString('hex')}`;
-    let made = false;
+  if (text === undefined) {
     try {
-      const fd = fs.openSync(own, 'wx');
-      made = true;
-      try {
-        fs.writeFileSync(fd, text);
-      } finally {
-        fs.closeSync(fd);
-      }
-      fs.linkSync(own, keep);
+      if (!fs.lstatSync(file).isFile()) return;
+      text = fs.readFileSync(file);
     } catch {
-      // EEXIST: kept already; a file system with no hard links or a full disk: no .orig this time, never a failed configure
-    } finally {
-      if (made) fs.rmSync(own, { force: true }); // w8312: only our own, never a file at a name taken by chance
+      return; // no file to keep
     }
-    return;
   }
-  if (fs.existsSync(keep) || !fs.existsSync(file)) return;
-  fs.mkdirSync(dir, { recursive: true });
-  fs.copyFileSync(file, keep);
+  // w8300: `text` is the file as already read (as a regular file only): kept as it is, never copied again by path, which
+  // would follow a link swapped in since the read. Written under an own random name and hard-linked into place: a link at
+  // the keep name, dangling or not, answers EEXIST and is never followed (Windows' 'wx' follows a dangling file symlink,
+  // measured on windows.yml for #1988; the pattern of compileCachePorts.ts, w8234), and anything there counts as kept.
+  if (presentAt(keep)) return;
+  try {
+    ownFolderUnder(workerRoot, dir, { make: true });
+  } catch {
+    return; // a link or a junction at runner-env (or under it): no .orig this time, never a failed configure
+  }
+  const own = `${keep}.new-${randomBytes(12).toString('hex')}`;
+  let made = false;
+  try {
+    const fd = fs.openSync(own, 'wx');
+    made = true;
+    try {
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.linkSync(own, keep);
+  } catch {
+    // EEXIST: kept already; a file system with no hard links or a full disk: no .orig this time, never a failed configure
+  } finally {
+    if (made) fs.rmSync(own, { force: true }); // w8312: only our own, never a file at a name taken by chance
+  }
 }
 
 /** The real operations on this machine: launchd plists on macOS, .env files and scheduled tasks on Windows. */
@@ -764,9 +775,11 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
     writeState: (s: RunnerEnvState) => {
       if (!workerRoot) return;
       const file = runnerEnvStateFile(workerRoot);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(`${file}.tmp`, JSON.stringify(s));
-      fs.renameSync(`${file}.tmp`, file);
+      // w8340: <worker root>/tmp is a folder a worker can write. Its fixed `${file}.tmp` was written with a plain 'w', which
+      // follows a link a worker planted there (on any OS) and writes the state into its target. The folder is checked as a
+      // real folder of its own under the root, and the file made under a random name ('wx') and renamed in (writeFresh).
+      ownFolderUnder(workerRoot, path.dirname(file), { make: true });
+      writeFresh(file, JSON.stringify(s), true);
     },
   };
   const listens = (r: EnvRunner, c: RunnerCensus) => c.listeners.some((l) => sameRoot(l.root, r.root, platform));
