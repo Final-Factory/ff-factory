@@ -305,9 +305,10 @@ export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = pr
   }
   // One entry per program: Windows paths compare without case (a Hub list and the folder scan may name one exe twice),
   // each in backslash form, as the installer writes its rules and the check compares them (review of #2002: a Hub list's
-  // forward-slash path must not win the dedupe and read missing forever).
+  // forward-slash path must not win the dedupe and read missing forever). Only on a Windows host: the tests that pass
+  // 'win32' on Linux CI keep their posix temp paths.
   const seen = new Set<string>();
-  return [...out].map((p) => (isWin ? path.win32.normalize(p) : p)).filter((p) => (isWin ? /unity\.exe$/i.test(p) : true)).filter((p) => {
+  return [...out].map((p) => (isWin && path.sep === '\\' ? path.win32.normalize(p) : p)).filter((p) => (isWin ? /unity\.exe$/i.test(p) : true)).filter((p) => {
     const k = isWin ? path.win32.resolve(p).toLowerCase() : p;
     if (seen.has(k)) return false;
     seen.add(k);
