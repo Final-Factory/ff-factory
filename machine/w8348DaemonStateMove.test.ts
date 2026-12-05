@@ -230,7 +230,7 @@ const PROCS: WinProc[] = [
   { pid: 23, ppid: 20, cmd: '"C:\\Unity\\Editor\\Unity.exe" -batchmode' }, // a batch Unity an agent started: never raised from the old record
 ];
 
-function ciFirst(root: string, o: { noEnv?: boolean } = {}) {
+function ciFirst(root: string, o: { noEnv?: boolean; envThrows?: boolean } = {}) {
   const prio = new Map<number, number>(PROCS.map((p) => [p.pid, P.PRIORITY_BELOW_NORMAL]));
   const set: [number, number][] = [];
   const lines: string[] = [];
@@ -247,7 +247,7 @@ function ciFirst(root: string, o: { noEnv?: boolean } = {}) {
     priorityOf: (pid) => prio.get(pid),
     facts: async (pids) => pids.filter((p) => prio.has(p)).map((p): ProcFact => ({ pid: p, startedAt: 100 + p, cpuMs: 0 })),
     machineBusyMs: () => 0,
-    envOf: o.noEnv ? undefined : async (pids) => new Map(pids.flatMap((p) => (env[p] ? [[p, env[p]] as const] : []))),
+    envOf: o.noEnv ? undefined : o.envThrows ? async () => { throw new Error('WMI busy'); } : async (pids) => new Map(pids.flatMap((p) => (env[p] ? [[p, env[p]] as const] : []))),
     root: ROOT,
     self: 5,
     mode: 'off',
@@ -347,6 +347,18 @@ test('ci first: with no environment to read, an old entry in a live agent host\'
     await r.cf.tick();
     assert.deepEqual(r.set, [[22, P.PRIORITY_NORMAL]]);
     assert.match(r.lines.join('\n'), /2 entries of the old <root>\/tmp record name no agent's tool/);
+  } finally {
+    s.done();
+  }
+});
+
+test('ci first: an environment read that fails still raises an old entry in a live agent host\'s tree to Normal', async () => {
+  const s = scratch();
+  try {
+    plantOld(s.root, LOWERED_STATE, { '22@122': { prev: P.PRIORITY_NORMAL, at: 500 }, '41@141': { prev: P.PRIORITY_NORMAL, at: 500 } });
+    const r = ciFirst(s.root, { envThrows: true });
+    await r.cf.tick();
+    assert.deepEqual(r.set, [[22, P.PRIORITY_NORMAL]]);
   } finally {
     s.done();
   }

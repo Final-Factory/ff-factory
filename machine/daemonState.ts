@@ -3,7 +3,8 @@
 // ci-load-gate.json and ciFirstWin's ci-first-lowered.json were in <worker root>/tmp, which a worker can write, and were read
 // back as the daemon's own: a worker could forge what the daemon then acts on (start a runner from a folder it named, raise a
 // process's priority, keep a unit from its heal). The w7241 pattern (machine/runnerMove.ts placeStateStore): the old file is
-// read once, as a regular file only, when the new one is not there, then removed, and a marker beside the new file closes the
+// read once, as a regular file only, when the new one is not there, then removed (one that is there but cannot be read is
+// left for a person), and a marker beside the new file closes the
 // old place for good. What came from the old place is answered with `old: true`: the caller acts on it only where it can check
 // the entry is its own (each module's read says how).
 import fs from 'node:fs';
@@ -38,7 +39,9 @@ function mark(root: string, name: string) {
 
 /**
  * The state's text: the new file when it is there; otherwise, until the marker is there, the old file once (a regular file
- * only, never through a link or a FIFO), which is then removed and the marker written. The caller writes what it keeps of an
+ * only, never through a link or a FIFO), which is then removed (left in place when it could not be read) and the marker
+ * written either way: unlike runnerEnv's (w8340), which looks again at an unreadable file, nothing here is worth a second
+ * look (the state is soon written anew and that closes the old place too). The caller writes what it keeps of an
  * old text back with writeDaemonState once it has checked it; the old text itself is never copied to the new place.
  */
 export function readDaemonState(root: string, name: string, log?: (line: string) => void): DaemonStateRead {

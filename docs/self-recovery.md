@@ -334,8 +334,8 @@ and no timed run paused it) and suspended again by the same look if the gate or 
 portal repeats it) or its runners to start on the lift (start runs a folder's run.cmd; they are named in the log
 instead); ci-first's entries are put back to Normal (never the recorded priority) only while the process runs with the
 recorded start time and is an agent's tool of this root (its environment says so, or it is in a live agent host's tree,
-never a Unity or what one started), and dropped otherwise. An old file the daemon cannot read is left in place for a
-person and never read. The clean-up's temp-old rule never ages
+never a Unity or what one started), and dropped otherwise. Unlike runner-env's, an old file the daemon cannot read is
+left in place for a person and marked, never read (the state is soon written anew, which closes the old place anyway). The clean-up's temp-old rule never ages
 these files, runnerEnv's or the markers out of `tmp-daemon`. Tests: `machine/w8348DaemonStateMove.test.ts`,
 `machine/w8340RunnerEnvCheckoutPin.test.ts`.
 

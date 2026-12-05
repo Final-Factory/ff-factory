@@ -216,8 +216,9 @@ const NORMAL = 0;
  * The record of what enforcing lowered under this worker root ({} when there is none or it does not parse). w8348: read once
  * from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts); a worker may have written that file, so each of
  * its entries is marked old and put back to Normal, whatever priority it names. raise() acts on an old entry only while
- * that process still runs with the start time recorded and its environment shows an agent's tool of this root (envOf), the
- * processes this daemon lowers; any other old entry is dropped, nothing raised for it or what it started.
+ * that process still runs with the start time recorded and is an agent's tool of this root (its environment says so, or it
+ * is in a live agent host's tree, never a Unity or a CI job's), and only from Idle to Normal; any other old entry is
+ * dropped, nothing raised for it or what it started.
  */
 export function readLowered(root: string, log?: (line: string) => void): Lowered {
   try {
@@ -399,8 +400,10 @@ export class WinCiFirst {
    */
   /**
    * w8348: of these recorded entries, the ones to act on: every entry this daemon wrote, and an entry taken from the old
-   * <root>/tmp record (old) only while its process runs with the start time recorded and its environment shows an agent's
-   * tool of this root, not a CI runner's or job's (envOf): what this daemon lowers. Any other old entry is dropped here, so
+   * <root>/tmp record (old) only while its process runs with the start time recorded and is an agent's tool of this root:
+   * its environment shows this root and a session, or it is in a live agent host's tree (walked wider than the lowering's
+   * walk: harmless, since a raise only moves a process at the lowered priority to Normal), never a Unity or what one started,
+   * nor one whose environment says CI. Any other old entry is dropped here, so
    * nothing is raised for it or for what it started (a worker could have named any process there, with any priority).
    */
   private async ownOld<R extends { k: string; pid: number; start: number; old?: true }>(all: R[], procs: WinProc[]): Promise<R[]> {
@@ -415,7 +418,7 @@ export class WinCiFirst {
       const loose = agentTrees(hosts, procs, new Set([this.d.self]), new Map(procs.map((p) => [p.pid, 0])));
       const [facts, envs] = await Promise.all([
         this.d.facts([...new Set([...pids, ...hosts, ...[...loose.values()].flat()])]),
-        this.d.envOf ? this.d.envOf(pids) : Promise.resolve(new Map()),
+        this.d.envOf ? this.d.envOf(pids).catch(() => new Map()) : Promise.resolve(new Map()), // no environment: the host tree still counts
       ]);
       const startOf = new Map(facts.map((f) => [f.pid, f.startedAt]));
       const started = new Map(facts.filter((f) => f.startedAt !== undefined).map((f) => [f.pid, f.startedAt!]));
@@ -431,8 +434,9 @@ export class WinCiFirst {
         olds
           .filter((r) => {
             if (startOf.get(r.pid) !== r.start || unity(r.pid)) return false;
-            if (inHost.has(r.pid)) return true;
             const e = envs.get(r.pid) as { session?: string; root?: string; ci?: boolean } | undefined;
+            if (e?.ci) return false;
+            if (inHost.has(r.pid)) return true;
             return !!root && !!e?.session && !e.ci && !!e.root && sameRoot(e.root, root);
           })
           .map((r) => r.k),

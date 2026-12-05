@@ -546,8 +546,8 @@ export const runnerUnitsStateFile = (workerRoot: string) => daemonStateFile(work
 /**
  * The kept restarts, by unit. w8348: read once from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts),
  * and nothing of that old file is taken: a worker may have written it, and a forged mark for one of this daemon's own units
- * (its key can be predicted) kept that unit from its heal (review of w8348). The cost: at most one more restart of an idle
- * listener for a key it was restarted for before the update. Throws on a file that does not parse (loadHeals says so).
+ * (its key can be predicted) kept that unit from its heal (review of w8348). The cost: each unit's heal cap (3 in 24 hours)
+ * starts again at the update. Throws on a file that does not parse (loadHeals says so).
  */
 export function readUnitHeals(workerRoot: string, log?: (line: string) => void): Record<string, HealMark[]> | undefined {
   const { text, old } = readDaemonState(workerRoot, RUNNER_UNITS_STATE, log);
