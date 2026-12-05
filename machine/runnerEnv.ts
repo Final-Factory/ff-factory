@@ -37,7 +37,7 @@ import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
-import { ownFolderUnder, presentAt, writeFresh } from '../server/fsLink.ts';
+import { REGULAR_READ_CAP, isLink, openRegular, ownFolderUnder, presentAt, writeFresh } from '../server/fsLink.ts';
 import { HOOK_ENV_VAR, type HookEnv, readRunnerEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
@@ -322,26 +322,35 @@ export class RunnerEnv {
     // on only for a runner runners() reports (the LaunchAgents plists on macOS, the registered runner folders on Windows)
     // with the same name, root and plist: a forged entry is never a way to start what it names. Entries written to
     // tmp-daemon, which no worker writes, keep w6853's rule (a runner of another instance this one restarted is started).
+    // One that names no runner it knows is dropped at once (it would otherwise hold off the move, revive and step for that
+    // root); runners() throwing leaves them for the next look (their times are clamped to the migration's, migrateOldState,
+    // so GIVE_UP_MS still ends them). Neither runners() throws for a folder it cannot read or a plist plutil fails on: it
+    // leaves that runner out, so a real restart moved over in that look is dropped, not started (named in
+    // docs/self-recovery.md).
     let known: EnvRunner[] | undefined;
     if (s.restarting.some((e) => e.old)) {
       try {
         known = await this.d.runners(census);
       } catch (err) {
         this.sayOnce('recover/runners', `could not list its runners to recover (${(err as Error).message})`);
-        known = [];
       }
     }
     const p = this.d.platform;
     for (const e of [...s.restarting]) {
-      const r: EnvRunner | undefined = !e.old
-        ? { name: e.name, root: e.root, ...(e.plist ? { plist: e.plist } : {}) }
-        : known?.find((k) => k.name === e.name && sameRoot(k.root, e.root, p) && (k.plist ?? '') === (e.plist ?? ''));
-      if (!r) {
-        this.sayOnce(`${e.name}/unknown`, `${e.name} (${e.root}) is in its restart list but is no runner it knows: not started (w8340)`);
+      if (e.old && !known) {
         if (now - e.at > GIVE_UP_MS) {
           s.restarting = s.restarting.filter((x) => x !== e);
           changed = true;
         }
+        continue;
+      }
+      const r: EnvRunner | undefined = !e.old
+        ? { name: e.name, root: e.root, ...(e.plist ? { plist: e.plist } : {}) }
+        : known?.find((k) => k.name === e.name && sameRoot(k.root, e.root, p) && (k.plist ?? '') === (e.plist ?? ''));
+      if (!r) {
+        this.d.log(`runner env: ${e.name} (${e.root}) was in the old state file's restart list but is no runner it knows: dropped, not started (w8340)`);
+        s.restarting = s.restarting.filter((x) => x !== e);
+        changed = true;
         continue;
       }
       // w6853: a runner this daemon restarted is brought back by it even if it is not its own: it is the one that stopped it
@@ -734,6 +743,47 @@ export type RunnerEnvOps = Pick<RunnerEnvDeps, 'runners' | 'tempDir' | 'configur
 export const runnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp-daemon', 'runner-env.json');
 /** w8340: where the state file was before; read once, when the new one is missing, then removed. */
 export const oldRunnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-env.json');
+/**
+ * w8340 review: once there, the old state file is never read again, whatever the first look found (w7241's pattern,
+ * runnerMove.ts placeStateMarkerOf). Kept out of the clean-up's temp-old rule with the state file (server/cleanup.ts).
+ */
+export const runnerEnvMarkerFile = (workerRoot: string) => path.join(workerRoot, 'tmp-daemon', 'runner-env.migrated');
+
+/**
+ * w8340 review: the old state file's text as state a worker may have written: restart entries need a name, a root and a
+ * finite time, their times are clamped to `now` (a time in the future never ran out, GIVE_UP_MS), each is marked old
+ * (recover() starts it only for a runner runners() reports, and drops it at once otherwise); `done` keeps text values only;
+ * the heal and revive marks are not carried (their day's limits start again). Undefined for text that is not such state.
+ */
+export function migrateOldState(text: string, now: number): RunnerEnvState | undefined {
+  let j: unknown;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return undefined;
+  const o = j as { restarting?: unknown; done?: unknown };
+  const restarting: RestartEntry[] = [];
+  for (const e of Array.isArray(o.restarting) ? (o.restarting as Record<string, unknown>[]) : []) {
+    if (!e || typeof e !== 'object' || typeof e.name !== 'string' || typeof e.root !== 'string') continue;
+    if (typeof e.at !== 'number' || !Number.isFinite(e.at)) continue;
+    restarting.push({
+      name: e.name,
+      root: e.root,
+      ...(typeof e.plist === 'string' ? { plist: e.plist } : {}),
+      at: Math.min(e.at, now),
+      pid: typeof e.pid === 'number' && Number.isFinite(e.pid) ? e.pid : 0,
+      ...(typeof e.startedAt === 'number' && Number.isFinite(e.startedAt) ? { startedAt: Math.min(e.startedAt, now) } : {}),
+      old: true,
+    });
+  }
+  const done: Record<string, string> = {};
+  if (o.done && typeof o.done === 'object' && !Array.isArray(o.done)) {
+    for (const [k, v] of Object.entries(o.done as Record<string, unknown>)) if (typeof v === 'string') done[k] = v;
+  }
+  return { restarting, done };
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -793,21 +843,33 @@ export function keepOriginal(workerRoot: string, name: string, file: string, ext
  * a link swapped in between a look and a read by path is never followed into what it leads to. Undefined for a link, a
  * folder or nothing there.
  */
-export function readRegular(file: string): Buffer | undefined {
-  let fd: number;
+export function readRegular(file: string, cap: number = REGULAR_READ_CAP): Buffer | undefined {
   try {
-    if (fs.lstatSync(file).isSymbolicLink()) return undefined;
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    return readRegularOrThrow(file, cap);
   } catch {
     return undefined;
   }
+}
+
+/**
+ * As readRegular, but a system error (EACCES, EBUSY, a failed read) is thrown, not read as nothing there: the state
+ * move writes its once-per-machine marker only when the old file was read, missing or refused (w8340 review).
+ */
+export function readRegularOrThrow(file: string, cap: number = REGULAR_READ_CAP): Buffer | undefined {
+  // w8340 review: fsLink's openRegular (w8106): O_NONBLOCK too, so a FIFO swapped in never holds the daemon, and a size cap
+  const o = openRegular(file, cap);
+  if (!('fd' in o)) return undefined;
   try {
-    if (!fs.fstatSync(fd).isFile()) return undefined;
-    return fs.readFileSync(fd);
-  } catch {
-    return undefined;
+    const b = Buffer.alloc(o.size);
+    let got = 0;
+    while (got < o.size) {
+      const n = fs.readSync(o.fd, b, got, o.size - got, null);
+      if (n === 0) break;
+      got += n;
+    }
+    return b.subarray(0, got);
   } finally {
-    fs.closeSync(fd);
+    fs.closeSync(o.fd);
   }
 }
 
@@ -828,25 +890,33 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
       }
-      // w8340: read once from <root>/tmp where it was before (a restart under way while the daemon updates is still
-      // recovered), written to the new place and removed there. Its restart entries are marked old: recover() starts one
-      // only for a runner runners() reports, so an entry a worker forged there names nothing new.
+      // w8340: read from <root>/tmp where it was before (a restart under way while the daemon updates is still
+      // recovered), once per machine: a marker beside the new file closes the old place for good, whatever this look found
+      // (w7241's pattern). What it held is read as a worker may have written it (migrateOldState): recover() starts one of
+      // its restart entries only for a runner runners() reports.
+      const marker = runnerEnvMarkerFile(workerRoot);
+      if (presentAt(marker) || isLink(marker)) return undefined;
       const old = oldRunnerEnvStateFile(workerRoot);
-      const bytes = readRegular(old);
-      if (bytes === undefined) return undefined;
-      let s: RunnerEnvState | undefined;
+      let bytes: Buffer | undefined;
       try {
-        s = JSON.parse(bytes.toString('utf8')) as RunnerEnvState;
-        if (Array.isArray(s?.restarting)) s.restarting = s.restarting.map((e) => ({ ...e, old: true }));
-        ownFolderUnder(workerRoot, path.dirname(file), { make: true });
-        writeFresh(file, JSON.stringify(s), true);
+        bytes = readRegularOrThrow(old);
       } catch {
-        // not JSON, or not written: read as no state, as before; the next state written goes to the new place
+        return undefined; // could not be read now (EACCES, EBUSY): no marker, looked at again next time
       }
+      const s = bytes === undefined ? undefined : migrateOldState(bytes.toString('utf8'), Date.now());
       try {
-        fs.unlinkSync(old);
+        ownFolderUnder(workerRoot, path.dirname(file), { make: true });
+        if (s) writeFresh(file, JSON.stringify(s), true);
+        writeFresh(marker, 'the old <root>/tmp/runner-env.json is never read again (w8340)\n', true);
       } catch {
-        // gone already, or held: never read again once the new file is there
+        return s; // not written: the old file is left and looked at again next time
+      }
+      if (bytes !== undefined) {
+        try {
+          fs.unlinkSync(old);
+        } catch {
+          // held a moment: never read again, the marker is there
+        }
       }
       return s;
     },

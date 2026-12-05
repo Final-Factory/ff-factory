@@ -311,8 +311,19 @@ ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
 The state file and the kept originals were in `<root>/tmp` until w8340, a folder a worker can write: a forged restart
 entry there was started by recovery (on macOS a `launchctl bootstrap` of the plist it named). They are in `tmp-daemon` now,
-which no worker writes. The old `<root>/tmp/runner-env.json` is read once when the new file is missing, moved and
-removed; its restart entries are started only for a runner `runners()` reports with the same name, folder and plist.
+which no worker writes. The old `<root>/tmp/runner-env.json` is looked at once per machine, when the new file is
+missing: read as a regular file only (no link, no FIFO, at most 1 MB), moved and removed, and a marker
+(`tmp-daemon/runner-env.migrated`) closes the old place for good, whatever that look found (w7241's pattern). What it
+held is read as a worker may have written it: restart entries need a name, a folder and a finite time, their times are
+clamped to the move's, the heal and revive marks are not carried. Its restart entries are started only for a runner
+`runners()` reports with the same name, folder and plist; one it does not know is dropped at the first look. The clean-up
+never ages out `runner-env.json`, the marker or `runner-env/`. An old file that cannot be read at that look (EACCES,
+EBUSY) gets no marker and is looked at again. What the move cannot cover: a restart under way during the update whose
+runner `runners()` leaves out at that look (a plist plutil fails on, a folder it cannot read; on Windows a runner of
+another instance outside `<root>/ffu-runners`, since the census lists live listeners only) is dropped, not started; and
+a forged entry naming a runner `runners()` does report, one a person booted out on purpose included, starts that runner
+once (from its own plist and folder, not the entry's). "No worker writes `tmp-daemon`" holds for fenced workers; an
+unfenced writer (a CI job, or a worker with the macOS fence off) could already start a plist itself.
 The daemon's other state files there (`runner-units.json`, `ci-load-gate.json`, `ci-first-lowered.json`) moved to
 `tmp-daemon` too (w8348, `machine/daemonState.ts`): the old file in `<root>/tmp` is read once when the new one is missing
 (a regular file only), removed, and a `<name>.migrated` marker closes the old place for good. What came from there is
