@@ -7,8 +7,8 @@ import { tmpDir } from './testTmp.ts';
  * w8218: a slot's sccache server runs with no preprocessor (direct) mode. sccache 0.20.1 creates `<SCCACHE_DIR>/preprocessor`
  * for it even when READ_ONLY; on BEAST the Low-fenced worker may not create a folder in the Medium-labelled machine cache, so
  * every C/C++ compile of an ffu build (meshopt's cc-rs step) failed with a cache error (73 of them, measured by w8090).
- * SCCACHE_DIRECT=false gave 0 errors there. It holds for every slot server, on every OS, with and without the remote level; the
- * price is that slots compile the few C/C++ files themselves (the mode changes their object key, and the runners keep it on).
+ * SCCACHE_DIRECT=false gave 0 errors there. It holds for every slot server, on every OS, with and without the remote level. The
+ * mode changes the C/C++ object key, so ffu's CI runs with it off too (w8432), for the slots to share the runners' C/C++ keys.
  */
 
 const ENV = { sccache: '/w/tools/sccache-0.20.1/sccache', dir: '/w/cache/sccache', gb: 10, ports: { '3': 4703 } };
