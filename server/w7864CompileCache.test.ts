@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, SLOT_CACHE_SIZE, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -65,6 +65,7 @@ function lines(o: Partial<CompileCacheLinesInput> = {}) {
     env: ENV,
     probe: (u) => (probed.push(u), true),
     dirOk: () => true,
+    dirWritable: () => true,
     sccacheOk: () => true,
     start: (exe, env) => (started.push({ exe, env }), true),
     say: (s) => void said.push(s),
@@ -111,13 +112,13 @@ test('slotCacheEnv reads the FF_* names; empty or odd ones are unset', () => {
   assert.deepEqual(slotCacheEnv({ FF_SCCACHE: '', FF_COMPILE_CACHE_URL: '', FF_COMPILE_CACHE_GB: 'x' }), {});
 });
 
-test('take (Windows, a port per slot): the local level alone, READ_ONLY, the slot\'s own server port, the checkout and CARGO_HOME as the base dirs; the server started first', () => {
+test('take (Windows, a port per slot): the local level alone, READ_WRITE at the machine\'s cap (w8290), the slot\'s own server port, the checkout and CARGO_HOME as the base dirs; the server started first', () => {
   const { out, said, probed, started } = lines();
   assert.deepEqual(out, [
     "export RUSTC_WRAPPER='/w/tools/sccache-0.20.1/sccache'",
     "export SCCACHE_DIR='/w/cache/sccache'",
-    'export SCCACHE_CACHE_SIZE=1000000G',
-    'export SCCACHE_LOCAL_RW_MODE=READ_ONLY',
+    'export SCCACHE_CACHE_SIZE=10G',
+    'export SCCACHE_LOCAL_RW_MODE=READ_WRITE',
     "export SCCACHE_BASEDIRS='/w/ffu-sandboxes/slot3/ffu;/w/cache/cargo'",
     'export SCCACHE_SERVER_PORT=4703',
     'export SCCACHE_IDLE_TIMEOUT=600',
@@ -178,13 +179,31 @@ test('take on macOS: the server is a path socket in the holder\'s own folder of 
   assert.equal(slotServerAddr({ platform: 'darwin', tmp, sock: `/${'x'.repeat(50)}`, holder: HOLDER }) !== undefined, true, 'a path that fits');
 });
 
-test('take: a slot\'s cap is far above the folder\'s (a READ_ONLY server whose cap is below it panics at start), whatever gb says', () => {
+test('take: a slot\'s cap is the machine\'s, daemon.json\'s gb, as the runners\' is (w8290: the slot writes and evicts in the folder)', () => {
   for (const gb of [1, 10, 100_000]) {
     const l = lines({ env: { ...ENV, gb } }).out.find((x) => x.startsWith('export SCCACHE_CACHE_SIZE='))!;
-    assert.equal(l, `export SCCACHE_CACHE_SIZE=${SLOT_CACHE_SIZE}`);
+    assert.equal(l, `export SCCACHE_CACHE_SIZE=${gb}G`);
   }
-  assert.ok(Number(SLOT_CACHE_SIZE.replace(/G$/, '')) >= 1000 * 100_000 / 100, 'at least 1000G, and far above the largest gb the setting takes (100000)');
-  assert.match(SLOT_CACHE_SIZE, /^\d+G$/);
+  const { gb: _, ...noGb } = ENV;
+  assert.ok(lines({ env: noGb }).out.includes('export SCCACHE_CACHE_SIZE=10G'), 'no gb given: the default 10');
+  for (const gb of [undefined, 0, Number.NaN]) assert.equal(slotCacheSize(gb), '10G');
+  assert.equal(slotCacheSize(4.7), '4G');
+});
+
+test('take (w8290): where the slot may not write the folder (shared_lock on) it reads it only, READ_ONLY at 1000000G as before w8290, and says so', (t) => {
+  const locked = lines({ dirWritable: () => false });
+  assert.ok(locked.out.includes('export SCCACHE_LOCAL_RW_MODE=READ_ONLY') && locked.out.includes('export SCCACHE_CACHE_SIZE=1000000G'), JSON.stringify(locked.out));
+  assert.equal(locked.started[0].env.SCCACHE_LOCAL_RW_MODE, 'READ_ONLY');
+  assert.ok(locked.said.some((s) => s.includes('is locked (shared_lock on): this build reads it and writes nothing there')), JSON.stringify(locked.said));
+  // the real check: a folder this process may write is written; one it may not (no write bit) is read only, and leaves nothing
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8290-'));
+  t.after(() => { fs.chmodSync(dir, 0o755); fs.rmSync(dir, { recursive: true, force: true }); });
+  assert.equal(writableDir(dir), true);
+  assert.deepEqual(fs.readdirSync(dir), [], 'the probe leaves nothing');
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    fs.chmodSync(dir, 0o555);
+    assert.equal(writableDir(dir), false);
+  }
 });
 
 test('take: SCCACHE_ALLOW_INCREMENTAL=1 on the local level, the remote one and in the server\'s environment (CARGO_INCREMENTAL=1 is refused by sccache without it)', () => {
@@ -230,9 +249,9 @@ test('take: a server that answers puts the WebDAV level in the slot\'s conf file
   assert.equal(started[0]!.env.SCCACHE_SKIP_CACHE_CHECK, 'true', 'and without its own check of the level, which runs again after every miss with no timeout');
   assert.equal(started[0]!.env.SCCACHE_CACHE_READ_TIMEOUT_SECS, '2');
   for (const o of [lines(), lines({ env: { ...ENV, url: 'http://h:1' } })]) {
-    assert.ok(o.out.includes('export SCCACHE_LOCAL_RW_MODE=READ_ONLY'));
+    assert.ok(o.out.includes('export SCCACHE_LOCAL_RW_MODE=READ_WRITE'), 'the disk level is written (w8290)');
     assert.ok(o.out.includes('export SCCACHE_IGNORE_SERVER_IO_ERROR=1'));
-    assert.ok(!o.out.some((l) => /RW_MODE=READ_WRITE|TOKEN/.test(l)), 'a slot never writes');
+    assert.ok(!o.out.some((l) => /WEBDAV|TOKEN/.test(l)), 'the remote level is only in the conf file, READ_ONLY, with no token');
   }
   assert.ok(!lines().out.some((l) => /SKIP_CACHE_CHECK|READ_TIMEOUT|SCCACHE_CONF/.test(l)), 'no url: no conf file and no remote level\'s variables');
 });
@@ -334,7 +353,7 @@ test('take on Windows: the base dirs are joined with ; and every path is written
  * something already listens on exits 2 ("Address in use"), on a free one exits 0 and leaves a server (here a child process that
  * answers and ends itself after 20 s); `--show-stats` asks the server on the port, waits for its answer however long that takes,
  * and with nothing listening prints empty stats, effective_cache_mode null, and exits 0 (commands.rs:810-820); `--stop-server`
- * stops it (exit 2 with none). The server answers with its mode (FAKE_CACHE_MODE, default ReadOnly), version (FAKE_VERSION),
+ * stops it (exit 2 with none). The server answers with its mode (FAKE_CACHE_MODE, default the one its SCCACHE_LOCAL_RW_MODE names, else ReadOnly), version (FAKE_VERSION),
  * cache_location (SCCACHE_DIR, or FAKE_LOCATION as the program spells it; with a SCCACHE_CONF file that has a [cache.multilevel] table it is "Multi-level (2 levels)", as the
  * real one says, which names no folder), `basedirs` (SCCACHE_BASEDIRS, each with a trailing slash, as measured) and the TMPDIR it started with, as `tmpdir`.
  * FAKE_MODE `hang`: `--start-server` never returns. FAKE_ARGV_LOG (or `argvLog`, which outlives the daemon's minimal environment, w8105): every run appends its arguments to that file (what the daemon ran).
@@ -369,7 +388,7 @@ if (arg === '--server') {
   let multi = false;
   try { multi = /^\\[cache\\.multilevel\\]/m.test(fs.readFileSync(process.env.SCCACHE_CONF, 'utf8')); } catch {}
   const sep = process.platform === 'win32' ? ';' : ':';
-  const body = JSON.stringify({ version: process.env.FAKE_VERSION || '0.20.1', effective_cache_mode: process.env.FAKE_CACHE_MODE || 'ReadOnly', cache_location: multi ? 'Multi-level (2 levels)' : 'Local disk: "' + (process.env.FAKE_LOCATION || process.env.SCCACHE_DIR) + '"', basedirs: process.env.FAKE_BASEDIRS_JSON ? JSON.parse(process.env.FAKE_BASEDIRS_JSON) : (process.env.SCCACHE_BASEDIRS ?? '').split(sep).filter(Boolean).map((x) => x + '/'), tmpdir: process.env.TMPDIR || null });
+  const body = JSON.stringify({ version: process.env.FAKE_VERSION || '0.20.1', effective_cache_mode: process.env.FAKE_CACHE_MODE || (process.env.SCCACHE_LOCAL_RW_MODE === 'READ_WRITE' ? 'ReadWrite' : 'ReadOnly'), cache_location: multi ? 'Multi-level (2 levels)' : 'Local disk: "' + (process.env.FAKE_LOCATION || process.env.SCCACHE_DIR) + '"', basedirs: process.env.FAKE_BASEDIRS_JSON ? JSON.parse(process.env.FAKE_BASEDIRS_JSON) : (process.env.SCCACHE_BASEDIRS ?? '').split(sep).filter(Boolean).map((x) => x + '/'), tmpdir: process.env.TMPDIR || null });
   const srv = net.createServer((c) => {
     c.on('error', () => {});
     c.on('data', (d) => { if (String(d).startsWith('stop')) { c.end('stopped\\n'); process.exit(0); } c.end(body + '\\n'); });
@@ -413,7 +432,7 @@ function fakeStats(exe: string, at: SlotServerAddr): { effective_cache_mode: str
 
 /** A stand-in server of its own at `at` (env: FAKE_CACHE_MODE, TMPDIR, SCCACHE_DIR ...), stopped when the test ends. */
 function fakeServerAt(t: { after: (f: () => void) => void }, exe: string, at: SlotServerAddr, env: Record<string, string>): void {
-  const r = spawnSync(exe, ['--start-server'], { env: { ...process.env, ...atEnv(at), ...env }, timeout: 5000 });
+  const r = spawnSync(exe, ['--start-server'], { env: { ...process.env, SCCACHE_BASEDIRS: SLOT_BASEDIRS, ...atEnv(at), ...env }, timeout: 5000 });
   assert.equal(r.status, 0, 'the stand-in server starts');
   stopAtEnd(t, exe, at);
 }
@@ -421,7 +440,8 @@ function fakeServerAt(t: { after: (f: () => void) => void }, exe: string, at: Sl
 /** A stand-in server of its own on a free port, stopped when the test ends. */
 async function fakeServer(t: { after: (f: () => void) => void }, exe: string, env: Record<string, string>): Promise<number> {
   const port = await takePort();
-  fakeServerAt(t, exe, { port }, env);
+  // a slot's server is READ_WRITE where it may write the folder (w8290), as slotEnv's is: a test names another mode itself
+  fakeServerAt(t, exe, { port }, { SCCACHE_LOCAL_RW_MODE: 'READ_WRITE', ...env });
   return port;
 }
 
@@ -463,7 +483,9 @@ async function answeringListener(t: { after: (f: () => void) => void }): Promise
 /** A port no other test takes (server/testPorts.ts) and nothing listens on. */
 const takePort = reservePort;
 
-const slotEnv = (dir: string, port: number, extra: Record<string, string> = {}) => ({ SCCACHE_SERVER_PORT: String(port), SCCACHE_DIR: dir, SCCACHE_LOCAL_RW_MODE: 'READ_ONLY', ...extra });
+/** The base dirs a stand-in server and a slot's environment have unless a test gives others: since w8290 they tell a slot's server from a runner's on the same folder. */
+const SLOT_BASEDIRS = '/w/slot1/ffu';
+const slotEnv = (dir: string, port: number, extra: Record<string, string> = {}) => ({ SCCACHE_SERVER_PORT: String(port), SCCACHE_DIR: dir, SCCACHE_LOCAL_RW_MODE: 'READ_WRITE', SCCACHE_BASEDIRS: SLOT_BASEDIRS, ...extra });
 
 /** A listener that accepts connections at `at` and never answers (a port's, or a socket's: the kernel completes the handshake). */
 async function muteAt(t: { after: (f: () => void) => void }, at: SlotServerAddr): Promise<void> {
@@ -503,20 +525,27 @@ test('startSccacheServer: a start that gets no server, exit 0 with empty stats (
   assert.match(said.join(''), /WARNING: no sccache server could be had on (port|socket|abstract socket)/);
 });
 
-test('slotServerOk: only a live ReadOnly server of the pinned version on the slot\'s folder; a ReadWrite one (a runner\'s, pointed at) is refused', { ...posixOnly }, async (t) => {
+test('slotServerOk: only a live server of the pinned version on the slot\'s folder with the slot\'s base dirs, in the mode take would start it with now (ReadWrite where the slot may write the folder, w8290; ReadOnly where it is locked); a runner\'s on the same folder (its own checkout) is refused', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-ident-', t);
   const exe = fakeSccache(dir);
-  const ok = await fakeServer(t, exe, { SCCACHE_DIR: dir });
+  const ok = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite' });
   assert.equal(slotServerOk(exe, slotEnv(dir, ok)), true);
-  const rw = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite' });
-  assert.equal(slotServerOk(exe, slotEnv(dir, rw)), false, 'READ_WRITE on the slot port');
-  assert.equal(startSccacheServer(exe, slotEnv(dir, rw), 1000), false, 'the start exits 2, and what is there is refused');
+  const ro = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadOnly' });
+  assert.equal(slotServerOk(exe, slotEnv(dir, ro)), false, 'a ReadOnly one (from before w8290, or from while the folder was locked) is not reused where the slot may write');
+  assert.equal(slotServerOk(exe, slotEnv(dir, ro, { SCCACHE_LOCAL_RW_MODE: 'READ_ONLY' })), true, 'it is where the folder is locked');
+  assert.equal(slotServerOk(exe, slotEnv(dir, ok, { SCCACHE_LOCAL_RW_MODE: 'READ_ONLY' })), false, 'a ReadWrite one is not reused where the folder is now locked (review w8290)');
+  const runner = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite', SCCACHE_BASEDIRS: '/w/actions-runner/_work/ffu/ffu' });
+  assert.equal(slotServerOk(exe, slotEnv(dir, runner)), false, 'a runner\'s READ_WRITE server on the same folder, pointed at the slot port');
+  assert.equal(startSccacheServer(exe, slotEnv(dir, runner), 1000), false, 'the start exits 2, and what is there is refused');
+  const odd = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'Other' });
+  assert.equal(slotServerOk(exe, slotEnv(dir, odd)), false, 'another mode');
   const old = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_VERSION: '0.19.0' });
   assert.equal(slotServerOk(exe, slotEnv(dir, old)), false, 'another version');
   const other = await fakeServer(t, exe, { SCCACHE_DIR: path.join(dir, 'elsewhere') });
   assert.equal(slotServerOk(exe, slotEnv(dir, other)), false, 'another folder');
   const none = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: '' });
-  assert.equal(slotServerOk(exe, slotEnv(dir, none)), true, 'an unset FAKE_CACHE_MODE is the default, ReadOnly');
+  assert.equal(slotServerOk(exe, slotEnv(dir, none)), true, 'an unset FAKE_CACHE_MODE is the mode its SCCACHE_LOCAL_RW_MODE names');
+  assert.equal(slotServerOk(exe, slotEnv(dir, ok, { SCCACHE_BASEDIRS: '' })), false, 'no base dirs to compare with');
   // the program spells a Windows folder with its backslashes doubled, and a drive in either case
   const win = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_LOCATION: 'D:\\\\ffw\\\\cache\\\\sccache' });
   assert.equal(slotServerOk(exe, slotEnv('d:/ffw/cache/sccache', win), 2000, 'win32'), true);
@@ -538,7 +567,7 @@ test('slotServerOk with a remote level: the slot\'s conf file says whether one i
   assert.equal(slotServerOk(exe, slotEnv(dir, mine, { SCCACHE_CONF: confFile })), false, 'no base dirs to compare with');
   assert.equal(slotServerOk(exe, slotEnv(dir, mine)), false, 'a remote-level server is not the answer to a local-only slot (its cache_location names no folder)');
   const rw = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite', ...chain });
-  assert.equal(slotServerOk(exe, slotEnv(dir, rw, chain)), false, 'READ_WRITE is refused with a remote level too');
+  assert.equal(slotServerOk(exe, slotEnv(dir, rw, chain)), true, 'READ_WRITE on the disk level (w8290) with a remote level too');
   const old = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_VERSION: '0.19.0', ...chain });
   assert.equal(slotServerOk(exe, slotEnv(dir, old, chain)), false);
   const local = await fakeServer(t, exe, { SCCACHE_DIR: dir, SCCACHE_BASEDIRS: chain.SCCACHE_BASEDIRS });
@@ -617,7 +646,7 @@ test('take stops the server of another holder or one that does not answer as thi
 test('cacheLines passes the session as the holder of the slot\'s server', () => {
   const root = tmpDir('w7864-holderdeps-');
   const stops: SlotServerAddr[] = [];
-  const deps = (platform: NodeJS.Platform) => ({ root, session: 'sess-1', say: () => {}, cache: { env: ENV, platform, sccacheOk: () => true, dirOk: () => true, start: () => true, stop: (_e: string, at: SlotServerAddr) => void stops.push(at) } }) as unknown as FfuSlotDeps;
+  const deps = (platform: NodeJS.Platform) => ({ root, session: 'sess-1', say: () => {}, cache: { env: ENV, platform, sccacheOk: () => true, dirOk: () => true, dirWritable: () => true, start: () => true, stop: (_e: string, at: SlotServerAddr) => void stops.push(at) } }) as unknown as FfuSlotDeps;
   const d = deps('win32');
   assert.ok(cacheLines(d, 'slot3', '/w/cache/cargo', true).length > 0);
   assert.equal(fs.readFileSync(path.join(slotDir(root, 'slot3'), 'sccache-tmp', 'server-holder'), 'utf8'), 'sess-1');
@@ -718,7 +747,7 @@ test('take: the server gets the slot\'s own temp folder, not the taker\'s (an ag
 
 test('take: a temp folder that cannot be made is no cache, warned; the folder is not exported to the build', () => {
   const said: string[] = [];
-  const out = compileCacheLines({ sock: SOCK, slot: 'slot3', checkout: '/w/ffu-sandboxes/slot3/ffu', platform: 'win32', env: ENV, dirOk: () => true, sccacheOk: () => true, start: () => true, tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => { throw new Error('EACCES'); }, say: (m) => void said.push(m) });
+  const out = compileCacheLines({ sock: SOCK, slot: 'slot3', checkout: '/w/ffu-sandboxes/slot3/ffu', platform: 'win32', env: ENV, dirOk: () => true, dirWritable: () => true, sccacheOk: () => true, start: () => true, tmp: '/w/ffu-sandboxes/slot3/sccache-tmp', mkdir: () => { throw new Error('EACCES'); }, say: (m) => void said.push(m) });
   assert.deepEqual(out, [UNSET]);
   assert.match(said[0]!, /WARNING: the slot's compile cache temp folder \/w\/ffu-sandboxes\/slot3\/sccache-tmp cannot be made/);
   const own = path.join(tmpDir('w7864-tmpenv-'), 'sccache-tmp');
@@ -879,7 +908,7 @@ test('realFfuSlotDeps carries the FF_* the daemon gave the agent into the take, 
   d.cache = { ...d.cache!, platform: 'win32', start: () => true };
   const l = cacheLines(d, 'slot1', '/w/cargo');
   assert.ok(l.includes(`export SCCACHE_DIR='${cache.replace(/\\/g, '/')}'`), l.join('\n'));
-  assert.ok(l.includes(`export SCCACHE_CACHE_SIZE=${SLOT_CACHE_SIZE}`));
+  assert.ok(l.includes('export SCCACHE_CACHE_SIZE=4G'), 'the machine\'s cap, FF_COMPILE_CACHE_GB (w8290)');
   assert.ok(l.includes('export SCCACHE_SERVER_PORT=4701'), 'the port the daemon gave the agent');
   assert.ok(l.some((x) => x.startsWith('export SCCACHE_BASEDIRS=') && x.includes(slotCheckout(root, 'slot1').replace(/\\/g, '/'))));
   const sock = cacheLines({ ...d, session: 'sess-1', cache: { ...d.cache, platform: 'linux' } }, 'slot1', '/w/cargo');
@@ -2236,7 +2265,7 @@ const chainEnv = (dir: string) => {
   return { SCCACHE_CONF: conf, SCCACHE_BASEDIRS: '/w/slot1/ffu:/w/cache/cargo' };
 };
 
-test('realBreakerDeps (stand-in program): a server is the slot\'s with the remote level when it is ReadOnly, holds the slot\'s checkout among its base dirs and says Multi-level; nothing listening, another\'s and a ReadWrite one are not found, and no server is started', { ...posixOnly }, async (t) => {
+test('realBreakerDeps (stand-in program): a server is the slot\'s with the remote level when it is ReadWrite (w8290) or ReadOnly, holds the slot\'s checkout among its base dirs and says Multi-level; nothing listening, another slot\'s, a runner\'s and another mode are not found, and no server is started', { ...posixOnly }, async (t) => {
   const dir = tmpDir('w7864-breaker-', t);
   const exe = fakeSccache(dir);
   const d = realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
@@ -2248,7 +2277,11 @@ test('realBreakerDeps (stand-in program): a server is the slot\'s with the remot
   assert.deepEqual(await d.inspect(slot(local)), { remote: false });
   assert.equal(await d.inspect(slot(remote, 'slot2')), undefined, 'another slot\'s checkout: not this slot\'s server');
   const rw = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite', ...sccacheChain });
-  assert.equal(await d.inspect(slot(rw)), undefined, 'a runner\'s READ_WRITE server on the port is not left to the breaker');
+  assert.deepEqual(await d.inspect(slot(rw)), { remote: true }, 'a slot server writes the disk level since w8290');
+  const runner = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'ReadWrite', ...sccacheChain, SCCACHE_BASEDIRS: '/w/actions-runner/_work/ffu/ffu' });
+  assert.equal(await d.inspect(slot(runner)), undefined, 'a runner\'s server on the port (its own checkout) is not left to the breaker');
+  const odd = await fakeServer(t, exe, { SCCACHE_DIR: dir, FAKE_CACHE_MODE: 'Other', ...sccacheChain });
+  assert.equal(await d.inspect(slot(odd)), undefined, 'another mode');
   const free = await takePort();
   assert.equal(await d.inspect(slot(free)), undefined);
   assert.equal(await listening(free), false, 'asking started nothing');
@@ -2283,7 +2316,8 @@ test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf f
   assert.ok(ran.length >= 2);
   assert.ok(ran.every((l) => /^(--show-stats --stats-format=json|--stop-server)$/.test(l)), `ran: ${ran.join(' | ')}`);
   // the server the slot's own client starts next, from the file the breaker left, has the local level alone (what the take's check expects too)
-  const next = spawnSync(exe, ['--start-server'], { env: { ...process.env, ...env, SCCACHE_SERVER_PORT: String(port) }, timeout: 5000 });
+  // (with the shell's environment take set up, READ_WRITE among it)
+  const next = spawnSync(exe, ['--start-server'], { env: { ...process.env, ...env, SCCACHE_LOCAL_RW_MODE: 'READ_WRITE', SCCACHE_SERVER_PORT: String(port) }, timeout: 5000 });
   assert.equal(next.status, 0);
   stopAtEnd(t, exe, { port });
   assert.deepEqual(await d.inspect(slot), { remote: false }, 'local-only without the daemon having started it');
@@ -2780,7 +2814,7 @@ function chmodTree(p: string, dir: number, file: number) {
 
 const run = (exe: string, args: string[], env: Record<string, string | undefined>) => spawnSync(exe, args, { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60_000 });
 
-test('real sccache: the slot\'s server starts READ_ONLY on a folder it cannot write, with the huge cap, and hits; CARGO_INCREMENTAL=1 builds', { ...realOnly }, async (t) => {
+test('real sccache (w8290): the slot\'s server hits the runners\' entry and writes its own misses to the machine folder, which another slot then hits; on a folder it cannot write the build still succeeds; CARGO_INCREMENTAL=1 builds', { ...realOnly }, async (t) => {
   const dir = tmpDir('w7864-real-', t);
   const cache = path.join(dir, 'cache');
   const crate = path.join(dir, 'crate');
@@ -2793,25 +2827,46 @@ test('real sccache: the slot\'s server starts READ_ONLY on a folder it cannot wr
   const rw = { RUSTC_WRAPPER: REAL!, SCCACHE_DIR: cache, SCCACHE_SERVER_PORT: String(await takePort()), SCCACHE_CACHE_SIZE: '1G', SCCACHE_BASEDIRS: dir, CARGO_INCREMENTAL: '0', ...ciCargoEnv() };
   assert.equal(cargo('t-rw', rw).status, 0);
   run(REAL!, ['--stop-server'], rw);
-  // and nothing can write or delete there
-  chmodTree(cache, 0o555, 0o444);
+  const entries = () => fs.readdirSync(cache, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !e.name.startsWith('.')).length;
+  const filled = entries();
+  assert.ok(filled >= 1, 'the runner wrote an entry');
   const env: Record<string, string> = { RUSTC_WRAPPER: REAL! };
   const slotTmp = path.join(dir, 'slot-tmp');
   const { at, ports } = await liveAddr(slotTmp);
-  try {
+  const takeEnv = (fresh: boolean) => {
     const said: string[] = [];
-    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
-    assert.deepEqual(said, []);
-    assert.equal(out[0], `export RUSTC_WRAPPER='${REAL!.replace(/\\/g, '/')}'`, 'the server came up, so the wrapper is printed');
+    const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh, say: (s) => void said.push(s) });
+    const e: Record<string, string> = { RUSTC_WRAPPER: REAL! };
     for (const l of out.slice(1)) {
       const m = /^export (\w+)=(.*)$/.exec(l)!;
-      env[m[1]!] = m[2]!.replace(/^'(.*)'$/, '$1');
+      e[m[1]!] = m[2]!.replace(/^'(.*)'$/, '$1');
     }
+    return { out, said, e };
+  };
+  try {
+    const first = takeEnv(true);
+    assert.deepEqual(first.said, []);
+    assert.equal(first.out[0], `export RUSTC_WRAPPER='${REAL!.replace(/\\/g, '/')}'`, 'the server came up, so the wrapper is printed');
+    Object.assign(env, first.e);
+    assert.equal(env.SCCACHE_LOCAL_RW_MODE, 'READ_WRITE');
+    assert.equal(env.SCCACHE_CACHE_SIZE, '10G');
     const hit = cargo('t-ro', { ...env, CARGO_INCREMENTAL: '0' });
     assert.equal(hit.status, 0, hit.stderr);
     const stats = run(REAL!, ['--show-stats'], env).stdout;
     assert.match(stats, /Cache hits\s+1\b/, stats);
-    assert.match(stats, /Cache misses\s+0\b/, 'a hit from the runners\' entry, nothing written');
+    assert.match(stats, /Cache misses\s+0\b/, 'a hit from the runners\' entry');
+    // the slot's own miss is written to the machine folder (w8290) ...
+    fs.writeFileSync(path.join(crate, 'src', 'lib.rs'), 'pub fn f() -> u32 { 8 }\n');
+    const miss = cargo('t-w', { ...env, CARGO_INCREMENTAL: '0' });
+    assert.equal(miss.status, 0, miss.stderr);
+    assert.match(run(REAL!, ['--show-stats'], env).stdout, /Cache misses\s+1\b/);
+    run(REAL!, ['--stop-server'], atEnv(at));
+    assert.ok(entries() > filled, `the slot wrote its entry (${filled} before, ${entries()} after)`);
+    // ... and a fresh server (the next slot or build) hits it
+    Object.assign(env, takeEnv(true).e);
+    const again = cargo('t-w2', { ...env, CARGO_INCREMENTAL: '0' });
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(run(REAL!, ['--show-stats'], env).stdout, /Cache hits\s+1\b/, 'the slot\'s own entry, hit from a new server');
     // a worker's shell exports CARGO_INCREMENTAL=1 for a quick edit loop: the build still succeeds
     const inc = cargo('t-inc', { ...env, CARGO_INCREMENTAL: '1' });
     assert.equal(inc.status, 0, inc.stderr);
@@ -2820,6 +2875,13 @@ test('real sccache: the slot\'s server starts READ_ONLY on a folder it cannot wr
     const refused = cargo('t-no', { ...without, CARGO_INCREMENTAL: '1' });
     assert.notEqual(refused.status, 0);
     assert.match(refused.stderr, /incremental compilation is prohibited/);
+    // a folder the slot cannot write (a Windows fence before its relabel, say): the build goes on
+    run(REAL!, ['--stop-server'], atEnv(at));
+    chmodTree(cache, 0o555, 0o444);
+    const shut = takeEnv(true);
+    fs.writeFileSync(path.join(crate, 'src', 'lib.rs'), 'pub fn f() -> u32 { 9 }\n');
+    const b = cargo('t-shut', { ...(shut.out.length > 1 ? shut.e : {}), CARGO_INCREMENTAL: '0' });
+    assert.equal(b.status, 0, `${shut.said.join('')}${b.stderr}`);
   } finally {
     run(REAL!, ['--stop-server'], atEnv(at)); // always the slot's own address, never the default one's server, which is not ours
     chmodTree(cache, 0o755, 0o644);
@@ -2842,7 +2904,7 @@ test('real sccache: the slot\'s address held by a listener that never answers: t
   assert.ok(took < 8000, `took ${took} ms`);
 });
 
-test('real sccache: a server left with a deleted TMPDIR is replaced by the next take and builds; a READ_WRITE server on the slot port is refused', { ...realOnly }, async (t) => {
+test('real sccache: a server left with a deleted TMPDIR is replaced by the next take and builds; a runner\'s server (its own checkout) on the slot port is refused', { ...realOnly }, async (t) => {
   const dir = tmpDir('w7864-real-ident-', t);
   const cache = path.join(dir, 'cache');
   const crate = path.join(dir, 'crate');
@@ -2860,10 +2922,10 @@ test('real sccache: a server left with a deleted TMPDIR is replaced by the next 
     const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: dir, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh, say: (m) => void said.push(m) });
     return { out, said };
   };
-  // a READ_WRITE server (a runner's, or one a process started) is on the slot's port
-  assert.equal(run(REAL!, ['--start-server'], { ...base, SCCACHE_LOCAL_RW_MODE: 'READ_WRITE' }).status, 0);
+  // a runner's server (READ_WRITE on the same folder since w8290 too, but its own checkout as base dir) is on the slot's port
+  assert.equal(run(REAL!, ['--start-server'], { ...base, SCCACHE_LOCAL_RW_MODE: 'READ_WRITE', SCCACHE_BASEDIRS: path.join(dir, 'runner') }).status, 0);
   const rw = take(false);
-  assert.deepEqual(rw.out, [UNSET], 'not printed: the build would write');
+  assert.deepEqual(rw.out, [UNSET], 'not printed: the build would talk to another checkout\'s server');
   assert.equal(rw.said.length, 1);
   // a take stops it and starts the slot's own
   const fresh = take(true);
@@ -2916,7 +2978,7 @@ test('real sccache: with a reachable cache server the slot\'s server runs disk,w
   assert.deepEqual((await store.paths()).slice(0, 2), ['/v1/health', '/cache/Final-Factory_ffu/.sccache_check']);
   const s1 = stats('A');
   assert.equal(s1.cache_location, 'Multi-level (2 levels)');
-  assert.equal(s1.effective_cache_mode, 'ReadOnly');
+  assert.equal(s1.effective_cache_mode, 'ReadWrite', 'measured (w8290): a READ_WRITE disk level and a READ_ONLY WebDAV one say ReadWrite');
   assert.ok(s1.basedirs.every((b) => b.endsWith('/')), 'the trailing slash the program adds');
   // the same holder again: its working server is answered as this slot's and kept (the stand-in test above counts the stops)
   const again = take('A', store.url);
@@ -2961,7 +3023,8 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
   try {
     const said: string[] = [];
     const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: slot.co, cargoHome: slot.cargo, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
-    assert.deepEqual(said, []);
+    // the folder is read-only here (as under shared_lock on): the slot reads it only (w8290)
+    assert.deepEqual(said, [`ffu-slot: the compile cache folder ${cache.replace(/\\/g, '/')} is locked (shared_lock on): this build reads it and writes nothing there\n`]);
     const env: Record<string, string> = {};
     for (const l of out.slice(1)) {
       const m = /^export (\w+)=(.*)$/.exec(l)!;
@@ -3032,7 +3095,7 @@ test('real sccache: a cache server that accepts and never answers: the breaker s
   assert.equal(run(REAL!, ['--start-server'], { ...shellEnv, TMPDIR: tmp }).status, 0);
   const s = stats();
   assert.match(s.cache_location, /^Local disk/, 'the same port, now the local level alone, though the shell still has the remote level\'s other variables');
-  assert.equal(s.effective_cache_mode, 'ReadOnly');
+  assert.equal(s.effective_cache_mode, 'ReadWrite');
   assert.ok(s.basedirs.some((x) => x.includes('co')), 'the same base dirs');
   assert.equal(log.length, 1, log.join('\n'));
   assert.match(log[0]!, /did not answer 2 health checks in a row: slot1 on the local level alone/);

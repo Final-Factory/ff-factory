@@ -5,7 +5,7 @@
  *
  * The servers (w7864, w8066, w8117):
  * - an ffu slot's: started by `ffu-slot take` (or by its build's own sccache client, from the shell `take` set up), inside the
- *   holder's fence; READ_ONLY; idle timeout 600 s; stopped by `release` and the slot sweep. On Windows on the slot's registry
+ *   holder's fence; READ_WRITE on the disk level since w8290; idle timeout 600 s; stopped by `release` and the slot sweep. On Windows on the slot's registry
  *   port, on macOS and Linux on its holder's UNIX socket (compileCache.ts slotServerAddr);
  * - a CI runner's: started by the job's ci-actions `rust-cache` start step on the runner's registry port (FF_SCCACHE_PORT of the
  *   runner's .ff-compile-cache.env), stopped by its `stop` step (`if: always()`); a job killed before it leaves its server to
