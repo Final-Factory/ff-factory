@@ -13,7 +13,7 @@
  *    only; the editor's outbound reads back as Any;
  * 2. the prompt's any-address rule on slot1-1 is gone;
  * 3. the install's own unelevated check (agentNode.ts firewallCheckScript, as helperBaseline reads it) finds none missing,
- *    wide, or taking the home network on a Public network (w8248);
+ *    wide, taking the home network on a Public network (w8248), or half a pair (w8276);
  * 4. the control drew the prompt's signal (a new rule for its path, Security event 5031, or firewall event 2011), else the
  *    runner cannot show a prompt and the run proves nothing;
  * 5. the slots and the editor drew none: no new rule for their paths, no 5031, no 2011.

@@ -802,16 +802,18 @@ test('w5581: the firewall read lists the tailnet-only paths an allow rule does n
  * values BEAST's real ones gave (the ops worker's elevated read, 2026-11-25: RemoteAddress the string 'Any'). The earlier
  * tests only matched the script's text, and the check it held said "tailnet only" for BEAST's wide rule on every run.
  */
-function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean; profile?: string; pair?: { remote: string[]; profile: string } } = {}): string {
+function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean; profile?: string; pair?: { remote: string[]; profile: string }; more?: { remote: string[]; profile: string }[] } = {}): string {
   const rule = '{a7aa1dbe-357d-42e0-9480-e0ae525264e7}';
   // w8276: a second rule for the same program (firewall.ps1's pair), in every bulk read.
   const two = '{b8bb2ecf-468e-53f1-a591-f1bf636375f8}';
+  // More rules for the same program (an editor's second pair, TCP and UDP), after the pair.
+  const more = [...(opts.pair ? [{ id: two, ...opts.pair }] : []), ...(opts.more ?? []).map((r, i) => ({ id: `{c9cc3fd0-579f-64a2-b6a2-0${i}c0a74748609}`, ...r }))];
   const ra = (xs: string[]) => (xs.length === 1 ? `'${xs[0]}'` : arr(xs));
   const arr = (xs: string[]) => `@(${xs.map((x) => `'${x}'`).join(',')})`;
   const mocks = `
-function Get-NetFirewallApplicationFilter { @([pscustomobject]@{ InstanceID = '${rule}'; Program = '${node}' }, ${opts.pair ? `[pscustomobject]@{ InstanceID = '${two}'; Program = '${node}' }, ` : ''}[pscustomobject]@{ InstanceID = 'other'; Program = 'C:/other.exe' }) }
-function Get-NetFirewallAddressFilter { param([Parameter(ValueFromPipeline = $true)] $InputObject) process { if ($InputObject) { [pscustomobject]@{ InstanceID = '${rule}'; RemoteAddress = ${remote.length === 1 ? `'${remote[0]}'` : arr(remote)} } } } end { if (-not $InputObject) { ${opts.inBulk === false ? '' : `[pscustomobject]@{ InstanceID = '${rule}'; RemoteAddress = ${remote.length === 1 ? `'${remote[0]}'` : arr(remote)} };`} ${opts.pair ? `[pscustomobject]@{ InstanceID = '${two}'; RemoteAddress = ${ra(opts.pair.remote)} };` : ''} [pscustomobject]@{ InstanceID = 'other'; RemoteAddress = 'Any' } } } }
-function Get-NetFirewallRule { param($Direction, $Name) [pscustomobject]@{ Name = '${rule}'; Enabled = 'True'; Action = 'Allow'; Group = 'Final Factory agent node'; Profile = '${opts.profile ?? 'Any'}' }${opts.pair ? `; if (-not $Name) { [pscustomobject]@{ Name = '${two}'; Enabled = 'True'; Action = 'Allow'; Group = 'Final Factory player slots'; Profile = '${opts.pair.profile}' } }` : ''} }
+function Get-NetFirewallApplicationFilter { @([pscustomobject]@{ InstanceID = '${rule}'; Program = '${node}' }, ${more.map((r) => `[pscustomobject]@{ InstanceID = '${r.id}'; Program = '${node}' }, `).join('')}[pscustomobject]@{ InstanceID = 'other'; Program = 'C:/other.exe' }) }
+function Get-NetFirewallAddressFilter { param([Parameter(ValueFromPipeline = $true)] $InputObject) process { if ($InputObject) { [pscustomobject]@{ InstanceID = '${rule}'; RemoteAddress = ${remote.length === 1 ? `'${remote[0]}'` : arr(remote)} } } } end { if (-not $InputObject) { ${opts.inBulk === false ? '' : `[pscustomobject]@{ InstanceID = '${rule}'; RemoteAddress = ${remote.length === 1 ? `'${remote[0]}'` : arr(remote)} };`} ${more.map((r) => `[pscustomobject]@{ InstanceID = '${r.id}'; RemoteAddress = ${ra(r.remote)} };`).join(' ')} [pscustomobject]@{ InstanceID = 'other'; RemoteAddress = 'Any' } } } }
+function Get-NetFirewallRule { param($Direction, $Name) [pscustomobject]@{ Name = '${rule}'; Enabled = 'True'; Action = 'Allow'; Group = 'Final Factory agent node'; Profile = '${opts.profile ?? 'Any'}' }${more.length ? `; if (-not $Name) { ${more.map((r) => `[pscustomobject]@{ Name = '${r.id}'; Enabled = 'True'; Action = 'Allow'; Group = 'Final Factory player slots'; Profile = '${r.profile}' }`).join('; ')} }` : ''} }
 function Get-Process { param($ErrorAction) ${opts.procsThrow ? "throw 'Access is denied';" : ''} ${opts.running === false ? '' : `[pscustomobject]@{ Id = 42; Path = '${node}' };`} [pscustomobject]@{ Id = 4; Path = $null } }
 function Get-NetTCPConnection { param($State, $OwningProcess, $ErrorAction) if ($State -eq 'Listen') { [pscustomobject]@{ LocalPort = 8891 } } else { foreach ($p in ${arr(opts.peers ?? ['127.0.0.1', '100.86.157.116'])}) { [pscustomobject]@{ LocalPort = 8891; RemoteAddress = $p } }; [pscustomobject]@{ LocalPort = 50000; RemoteAddress = '8.8.8.8' } } }
 `;
@@ -884,6 +886,12 @@ test('w8276: the firewall read says a slot or editor that lacks half of its pair
   // The pre-w8248 combined rule: public, and half (no tailnet-only rule).
   const before = parseFirewallCheck(runCheck(slot, ['LocalSubnet', ...tail], { home: true }));
   assert.deepEqual([before?.public, before?.half], [[slot], [slot]]);
+  // An editor's two pairs (TCP and UDP) are pooled per program: a UDP home rule missing is half (review of #1989).
+  const ed = 'F:\\Unity\\Editor\\Unity.exe';
+  const lan = { remote: ['LocalSubnet'], profile: 'Domain, Private' };
+  const tcpPlusUdpTail = { home: true, pair: lan, more: [{ remote: tail, profile: 'Any' }] };
+  assert.deepEqual(parseFirewallCheck(runCheck(ed, tail, tcpPlusUdpTail))?.half, [ed], 'a TCP pair and a UDP tailnet rule');
+  assert.deepEqual(parseFirewallCheck(runCheck(ed, tail, { ...tcpPlusUdpTail, more: [...tcpPlusUdpTail.more, lan] }))?.half, [], 'both pairs');
   // The node's check (tailnet only) never says half.
   assert.deepEqual(parseFirewallCheck(runCheck('F:\\ffw\\tools\\node\\node.exe', tail))?.half, []);
 });

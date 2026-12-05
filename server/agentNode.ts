@@ -852,7 +852,8 @@ export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
  * w8248 keeps the home network to Private and Domain networks, since on a Public one (airport wifi) LocalSubnet is
  * everyone on it. w8276: "half <path>" when its allow rules lack either half of the pair firewall.ps1 makes: one from the
  * tailnet only on every profile, and one taking LocalSubnet on the Private and Domain profiles (an install that failed
- * between the two, or a pre-w8248 combined rule, which is on Public too).
+ * between the two, or a pre-w8248 combined rule, which is on Public too). An editor has a pair per protocol (TCP and UDP),
+ * so the read counts them: as many tailnet rules as home ones, and at least one (review of #1989).
  */
 export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = []): string {
   const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
@@ -920,7 +921,7 @@ $homeNet = @(${HOME_FORMS.map(q).join(', ')})
 foreach ($e in ${home}) {
   $k = $e.ToLowerInvariant()
   try {
-    $isWide = $false; $isPublic = $false; $hasTail = $false; $hasHome = $false
+    $isWide = $false; $isPublic = $false; $nTail = 0; $nHome = 0
     $mine = @($rules[$k] | Where-Object { $_ })
     foreach ($n in $mine) {
       $ra = $from[$n]
@@ -933,12 +934,12 @@ foreach ($e in ${home}) {
       $onAll = if ($num) { ([int]$pv -eq 0) -or (([int]$pv -band 7) -eq 7) } else { (-not $pv) -or $pv -eq 'Any' -or ($pv -match 'Domain' -and $pv -match 'Private' -and $pv -match 'Public') }
       $onHome = if ($num) { ([int]$pv -eq 0) -or (([int]$pv -band 3) -eq 3) } else { (-not $pv) -or $pv -eq 'Any' -or ($pv -match 'Domain' -and $pv -match 'Private') }
       if ($onPublic -and @($ra) -contains 'LocalSubnet') { $isPublic = $true }
-      if ($onAll -and @($ra).Count -and -not @($ra | Where-Object { $tailnet -notcontains $_ }).Count) { $hasTail = $true }
-      if ($onHome -and @($ra) -contains 'LocalSubnet') { $hasHome = $true }
+      if ($onAll -and @($ra).Count -and -not @($ra | Where-Object { $tailnet -notcontains $_ }).Count) { $nTail++ }
+      if ($onHome -and @($ra) -contains 'LocalSubnet') { $nHome++ }
     }
     if ($isWide) { "wide $e" }
     if ($isPublic) { "public $e" }
-    if ($mine.Count -and -not ($hasTail -and $hasHome)) { "half $e" }
+    if ($mine.Count -and -not ($nTail -and $nTail -eq $nHome)) { "half $e" }
   } catch { "wide $e"; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
 }
 "stale=$stale"
