@@ -980,12 +980,14 @@ reachable. Workers off that LAN build as they did before.
 - **The ffu_\* crates go through clippy-driver, as in CI (w8431).** ffu's `ci.yml` builds and tests with
   `RUSTC=rustc RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__` on the gate,
   `check`, `check-oracle` and `test` (w7943: the test build is the clippy run), so cargo compiles the workspace's own crates with
-  clippy-driver there. sccache 0.20.1 puts the compiler's own digest in the key, so plain rustc's key for an ffu_\* crate never
-  equals CI's: a slot that built with rustc missed every workspace crate however warm the cache. `take` therefore exports the
+  clippy-driver there. clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps, and sccache 0.20.1
+  hashes every env-dep's value into the key, so plain rustc's key for an ffu_\* crate never equals CI's: a slot that built with
+  rustc missed every workspace crate however warm the cache. (Not the compiler's bytes: sccache hashes the sysroot's libraries
+  and `-vV`, the same for rustc and clippy-driver; review w8431.) `take` therefore exports the
   same three names, with the cache on and `clippy-driver` on PATH (`COMPILE_CACHE_CI_CLIPPY_ENV`; without it the slot says so
   and unsets them). `RUSTC=rustc` is not cosmetic: sccache drops the wrapper's first argument only when it is exactly `rustc`.
-  `CLIPPY_ARGS` must be CI's exact value: sccache does **not** hash it, so a slot with a laxer value would write entries under
-  CI's keys that skip the lint, and CI's `-D warnings` would pass on them. The other way round, CI writing a second set of plain
+  `CLIPPY_ARGS` must be CI's exact value to hit: another value is another key (so a laxer slot cannot pass CI's lint on its
+  entries, it only misses). The other way round, CI writing a second set of plain
   rustc entries, was weighed and left: it is a second build of the whole workspace per job, on machines that are short of CPU,
   for about 23 rlibs (binaries, proc-macros and `--test` builds are never cached), and the workers' own route
   (ffu's `docs/testing.md`) already builds this way. What it costs a worker: a build with a clippy warning fails, as CI would;

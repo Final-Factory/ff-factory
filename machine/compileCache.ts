@@ -103,15 +103,17 @@ export const CARGO_HOME_REMAP_VAR = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLA
 export const cargoHomeRemap = (cargoHome: string): string => `--remap-path-prefix=${fwd(cargoHome)}=/cargo`;
 
 /**
- * w8431: ffu's CI builds every debug test build with clippy inside (ci.yml gate, check, check-oracle and test, repeat.yml,
- * postmerge_check.sh; ffu w7943): clippy-driver is cargo's workspace wrapper, so sccache's compiler for the 23 ffu_* workspace
- * crates is clippy-driver, whose binary's digest is in the key, not rustc. A slot that built them with plain rustc missed CI's
+ * w8431: ffu's CI builds every debug test build with clippy inside (ci.yml gate, check, check-oracle and test, repeat.yml;
+ * ffu w7943): clippy-driver is cargo's workspace wrapper for the 23 ffu_* workspace crates. clippy-driver's dep-info lists
+ * CLIPPY_ARGS and CLIPPY_CONF_DIR as env-deps, and sccache 0.20.1 hashes every env-dep's value into the key (rust.rs
+ * parse_env_dep_info and the key's env_deps loop), so a slot that built them with plain rustc (no such env-deps) missed CI's
  * entries for every one of them (BEAST, ffu c57bc215b: 400 Rust hits and 29 misses, 23 of them the workspace crates; measured
- * by w8324). So a slot builds them as CI does, and a slot's `cargo test` is also CI's clippy, failing on a warning as the gate
- * does (ffu docs/testing.md tells a worker to build so locally). `RUSTC_WORKSPACE_WRAPPER= cargo ...` builds without it.
+ * by w8324). (The compiler's own bytes are not the difference: sccache hashes the sysroot's libraries and `-vV`, the same for
+ * both.) So a slot builds them as CI does, with CI's exact CLIPPY_ARGS (another value is another key, a miss, never a hit on
+ * CI's entries), and a slot's `cargo test` is also CI's clippy, failing on a warning as the gate does (ffu docs/testing.md
+ * tells a worker to build so locally). `RUSTC_WORKSPACE_WRAPPER= cargo ...` builds without it.
  * RUSTC=rustc as in ci.yml (w8290): sccache 0.20.1 drops clippy-driver's first argument only when it is exactly "rustc", and
- * under rustup cargo hands the wrapper the toolchain's full path. sccache 0.20.1 does not hash CLIPPY_ARGS (only the CARGO_*
- * variables), so the value must be exactly CI's: entries a slot writes with laxer lints would pass CI's gate unlinted.
+ * under rustup cargo hands the wrapper the toolchain's full path.
  * The other way is CI writing plain rustc entries too: a second whole workspace build in every job, for the 23 rlibs alone
  * (sccache caches no test harness or binary), and nothing a slot writes would then help CI. Exported only with the cache on,
  * as the cargoEnv names are, and only where clippy-driver is on PATH: without it every workspace compile would fail.
@@ -770,7 +772,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     return none();
   }
   // w8431: the workspace crates through clippy-driver, as CI builds them (COMPILE_CACHE_CI_CLIPPY_ENV)
-  const clippy = (i.clippyOk ?? (() => clippyDriverOnPath(i.platform)))();
+  const clippy = (i.clippyOk ?? (() => clippyDriverOnPath()))(); // this process's own PATH, so its own platform
   if (!clippy) i.say(`ffu-slot: no clippy-driver on PATH: this slot builds the ffu_* crates with plain rustc, which misses CI's compile cache entries for them\n`);
   const clippyPairs: [string, string][] = clippy ? Object.entries(COMPILE_CACHE_CI_CLIPPY_ENV) : [];
   return [

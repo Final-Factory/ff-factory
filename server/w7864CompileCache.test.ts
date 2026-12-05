@@ -2068,8 +2068,8 @@ test('take: the cargoEnv names are exported after the cache lines, only with the
   for (const l of web) assert.ok(cleared.has(/^export (\w+)=/.exec(l)![1]!), l);
 });
 
-test('w8431: a slot builds the ffu_* crates through clippy-driver with exactly CI\'s CLIPPY_ARGS (sccache 0.20.1 hashes the driver, not CLIPPY_ARGS), only with the cache on and clippy-driver on PATH', () => {
-  // the values ffu's ci.yml has in the gate, check, check-oracle and test jobs (and postmerge_check.sh)
+test('w8431: a slot builds the ffu_* crates through clippy-driver with exactly CI\'s CLIPPY_ARGS (sccache 0.20.1 hashes clippy-driver\'s env-deps, CLIPPY_ARGS among them), only with the cache on and clippy-driver on PATH', () => {
+  // the values ffu's ci.yml has in the gate, check, check-oracle and test jobs
   assert.deepEqual(COMPILE_CACHE_CI_CLIPPY_ENV, { RUSTC: 'rustc', RUSTC_WORKSPACE_WRAPPER: 'clippy-driver', CLIPPY_ARGS: '-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__' });
   for (const platform of ['linux', 'darwin', 'win32'] as const) {
     const o = lines({ platform, holder: HOLDER, tmp: tmpDir('w8431-'), sock: SOCK }).out;
