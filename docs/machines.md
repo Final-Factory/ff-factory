@@ -1123,7 +1123,7 @@ thresholds) and its folders may differ. Each daemon reports, in its hello (probe
 - with the flags, the helpers the installer put outside its root. On Windows they are read from the machine itself,
   unelevated (w6913, machine/helperBaseline.ts, docs/worker-install.md "The helper baseline"): `install.nodeRule`,
   `install.slotRules`, `install.ffuRules`, `install.unityRules`, `install.slotFile` and `install.portalSsh`, each `ok`
-  (`tailnet` for the node rule) when the machine has what the installer gives every Windows worker (w8248: `ok (home network on public networks)` for a slot or editor rule from before w8248 that takes the home network on a Public network too, not drift, and that note after a `missing` or `unread` value beside one; list_machines says them); list_machines also
+  (`tailnet` for the node rule) when the machine has what the installer gives every Windows worker (w8276, the enforce stage of w8248: `home network on public networks` for a slot or editor rule from before w8248 that takes the home network on a Public network too, drift the heal fixes, and that note in brackets after a `missing` or `unread` value beside one; `half a pair <n> of <m>` for a slot or editor lacking a rule of its pair, or with one on the wrong profile; an editor has a pair for TCP and one for UDP); list_machines also
   says `helpers off the baseline (w6913): ...` for a Windows machine off it, and when its heal prompt was declined. On macOS and Linux they are read
   from the machine too (`readUnixHelpers`, the same check on every OS): `install.slotFile` (`~/.config/finalfactory/player-slots.json`
   points at this root's players with its pair count; a test install, which writes none, is `ok (a test install makes none)`)
