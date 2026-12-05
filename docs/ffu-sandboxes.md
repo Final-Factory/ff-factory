@@ -1003,23 +1003,20 @@ reachable. Workers off that LAN build as they did before.
     from there before it would copy (git-lfs `lfs/util.go` LinkOrCopy: `os.Link`, a copy only when that fails; no setting
     turns it off). The daemon's checkouts in a slot (provision's `reset --hard`, a switch) may make the link; a Low
     worker's own cannot (w8297). Since w8365 `machine/lfsUnlink.ts` replaces each such object with a clone of its own,
-    after provision's checkout, after a switch, and once per slot at each daemon start. **A worker's own git-lfs makes no
-    such link (w8403).** Measured before the fix with real git and git-lfs (`machine/lfsRefHidden.test.ts`; git-lfs
-    3.8.1 on m5's macOS, and GitHub's Linux and Windows runners): after the sweep, a worker-side `git checkout -- f`,
-    `git restore`, `git lfs checkout` and `git lfs pull` each hard-linked the object it needed from the main clone's store
-    (4 of 4, on every OS), so the name stayed until the next switch or daemon start. git-lfs finds that store only as
-    `dirname(<alternates line>)/lfs/objects` (`fs/fs.go` existsAlternate), so a slot's alternate is now written as
-    `<repo>/.git/objects/` with a trailing `/` (`storeAlternate` in machine/slotRepo.ts): git strips the slash and reads
-    the same objects, while git-lfs looks for `<repo>/.git/objects/lfs/objects`, finds nothing and copies from GitHub
-    instead (0 of 4 linked, every OS). The daemon's own checkouts (provision's `reset --hard`, switch_branch) get the store
-    back through `GIT_ALTERNATE_OBJECT_DIRECTORIES` (`storeLfsEnv`), so they stay warm and take no space, and the sweep
-    still follows them. A slot repo made before w8403 has its alternate rewritten (`hideStoreLfs`) at its first sweep, at
-    the daemon start. What this does not stop: a worker that rewrites its slot's alternates, or links a file by hand, on
-    purpose; that is the fence's business, not git-lfs's. The clone is made in the daemon's
+    after provision's checkout, after a switch, and once per slot at each daemon start. The clone is made in the daemon's
     own temp folder (`<root>/tmp-daemon`, same volume, closed to workers) and must hash to the object's id before it is
     renamed over the link, so a name swapped for a symbolic link shows the worker no copy of another file; every folder on
     the way is checked to be a real folder (not a link or junction) before it is read and again before the rename; and a
-    slot whose sweep left something is swept again only after 6 hours, not at every tick (w8387's review). The rest
+    slot whose sweep left something is swept again only after 6 hours, not at every tick (w8387's review). A worker's own `git lfs pull`, `git lfs checkout`,
+    `git checkout -- <file>` or `git restore` between those sweeps tries the same link (w8403, measured: unfenced, 4 of 4
+    on macOS, Linux and Windows). Fenced, with the store lock on (machine/storeLock.ts, the main clone read-only to
+    workers), the kernel refuses it and git-lfs copies the object from the main clone instead: warm, nothing downloaded,
+    one name per object (`machine/lfsWorkerLink.test.ts`: Landlock on Linux and the Low label on Windows in CI, Seatbelt on
+    macOS where sandbox-exec can run; measured live on m5 under the deployed worker profile, a link to a file the fence
+    keeps read-only fails with EPERM). With the store lock off a worker may write the main clone's objects directly, so a
+    link gives it nothing more. So the gap is closed by the fences, and the alternates path stays as it is: hiding the
+    store from git-lfs (an alternate written with a trailing slash) would also stop the copy and send each miss to GitHub.
+    The rest
     stay inside one area and give nothing: the uv cache's own links (`cache/slots/<slot>/uv`, 51,928), cargo's
     `target/release` and `deps` copies of one binary in each ffu slot, rustup's proxies in `ffu-runners/cargo/bin`,
     `tools/git-session/<id>`'s links to one tool file, git objects inside test clones in one agent's temp folder, and 3
