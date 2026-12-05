@@ -31,6 +31,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ownFolderUnder, writeFresh } from '../server/fsLink.ts';
 import type { RunnerCensus } from './benchRunners.ts';
 import type { Proc } from './unity.ts';
 import { sameRoot as sameRootOn } from './leftovers.ts';
@@ -230,10 +231,9 @@ export function writeLowered(root: string, l: Lowered) {
     fs.rmSync(file, { force: true });
     return;
   }
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(l));
-  fs.renameSync(tmp, file);
+  // w8340: never through a link a worker planted in <root>/tmp (a fixed `${file}.<pid>.tmp` written with 'w' before)
+  ownFolderUnder(root, path.dirname(file), { make: true });
+  writeFresh(file, JSON.stringify(l), true);
 }
 
 const isUnity = (p: WinProc) => /^unity(\.exe)?$/i.test(p.name ?? '') || /(^|[\\/"])unity\.exe"?(\s|$)/i.test(p.cmd);

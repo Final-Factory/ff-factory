@@ -10,7 +10,7 @@
 //   node RunnerService.js keeps Runner.Listener alive. The listener's environment is the plist's EnvironmentVariables, read
 //   when launchd loads the job: .NET opens its pipes at start, before the listener reads its .env, so only the plist reaches
 //   them. Each runner's plist gets TMPDIR (runnerEnvTempDir) and DOTNET_EnableDiagnostics=0 (plutil -replace; the original is
-//   kept once under <root>/tmp/runner-env/), and a job launchd loaded without them is reloaded once while its listener is
+//   kept once under <root>/tmp-daemon/runner-env/, w8340), and a job launchd loaded without them is reloaded once while its listener is
 //   idle: launchctl bootout, then bootstrap. The plist is outside ffw (it is the runner service's own configuration).
 // - Windows (LothDesktop: V:\ffw\ffu-runners\ffu-lothdesktop-1, -2; BEAST: its ffu runners): a scheduled task each,
 //   `conhost --headless cmd /c cd /d <dir> && run.cmd` (ffu tools/ci-runners/install-ffu-runner.ps1). Runner.Listener reads
@@ -23,7 +23,7 @@
 //   and run.cmd stops (MessageListener.cs _sessionConflictRetryLimit). On LothDesktop on 2026-11-02 two such conflicts
 //   cleared in 1.5 and 2.5 minutes (ffu-lothdesktop-1/_diag/Runner_20261102-214855-utc.log, -2's Runner_20261102-214156).
 //
-// Recovery needs nobody (lothsahn's lockout rule): every runner restarted is kept in <root>/tmp/runner-env.json before its
+// Recovery needs nobody (lothsahn's lockout rule): every runner restarted is kept in <root>/tmp-daemon/runner-env.json (w8340) before its
 // restart, and until it is seen back for RESTART_SETTLE_MS (past those 4 minutes) the daemon looks each pass: one gone for
 // two looks (an unloaded launchd job; no listener for that folder) is started again (launchctl bootstrap; its scheduled task
 // or run.cmd, machine/hostGuard.ts runnerRestartScript), every START_EVERY_MS, never while a hold has the machine's runners,
@@ -62,6 +62,8 @@ export interface RestartEntry {
   pid: number;
   /** The last time recovery started it again: the settle and first-look clocks count from it (a second exit 5). */
   startedAt?: number;
+  /** w8340: read from the old state file in <root>/tmp, which a worker can write: started only for a runner runners() reports. */
+  old?: boolean;
 }
 
 export interface RunnerEnvState {
@@ -316,8 +318,32 @@ export class RunnerEnv {
   private async recover(s: RunnerEnvState, census: RunnerCensus): Promise<boolean> {
     let changed = false;
     const now = this.d.now();
+    // w8340 review: an entry carried over from the old state file in <root>/tmp (old), a folder a worker can write, is acted
+    // on only for a runner runners() reports (the LaunchAgents plists on macOS, the registered runner folders on Windows)
+    // with the same name, root and plist: a forged entry is never a way to start what it names. Entries written to
+    // tmp-daemon, which no worker writes, keep w6853's rule (a runner of another instance this one restarted is started).
+    let known: EnvRunner[] | undefined;
+    if (s.restarting.some((e) => e.old)) {
+      try {
+        known = await this.d.runners(census);
+      } catch (err) {
+        this.sayOnce('recover/runners', `could not list its runners to recover (${(err as Error).message})`);
+        known = [];
+      }
+    }
+    const p = this.d.platform;
     for (const e of [...s.restarting]) {
-      const r: EnvRunner = { name: e.name, root: e.root, ...(e.plist ? { plist: e.plist } : {}) };
+      const r: EnvRunner | undefined = !e.old
+        ? { name: e.name, root: e.root, ...(e.plist ? { plist: e.plist } : {}) }
+        : known?.find((k) => k.name === e.name && sameRoot(k.root, e.root, p) && (k.plist ?? '') === (e.plist ?? ''));
+      if (!r) {
+        this.sayOnce(`${e.name}/unknown`, `${e.name} (${e.root}) is in its restart list but is no runner it knows: not started (w8340)`);
+        if (now - e.at > GIVE_UP_MS) {
+          s.restarting = s.restarting.filter((x) => x !== e);
+          changed = true;
+        }
+        continue;
+      }
       // w6853: a runner this daemon restarted is brought back by it even if it is not its own: it is the one that stopped it
       let alive = false;
       try {
@@ -698,7 +724,16 @@ export interface RunnerEnvOpsInput {
 
 export type RunnerEnvOps = Pick<RunnerEnvDeps, 'runners' | 'tempDir' | 'configured' | 'configure' | 'current' | 'seen' | 'unrestartable' | 'restart' | 'alive' | 'start' | 'readState' | 'writeState'>;
 
-export const runnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-env.json');
+/**
+ * w8340: the state file, in the daemon's own temp folder (tmp-daemon, w6000), which no worker writes (writeLock.ts,
+ * workerFence.ts). It was <root>/tmp/runner-env.json, which a worker can write: recovery would start the runner a forged
+ * entry named (on macOS `launchctl bootstrap` of its plist). The old file is read once when the new one is missing, moved
+ * to the new place and removed (oldRunnerEnvStateFile), its restart entries marked old: recover() starts one of those only
+ * for a runner runners() reports.
+ */
+export const runnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp-daemon', 'runner-env.json');
+/** w8340: where the state file was before; read once, when the new one is missing, then removed. */
+export const oldRunnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-env.json');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -711,21 +746,19 @@ export function envTempFile(file: string, workerRoot: string, pid: number = proc
 }
 
 /**
- * The original, kept once: <worker root>/tmp/runner-env/<name><ext>.orig. A worker can write <worker root>/tmp (w8340), so the
- * runner-env folder is checked as a real folder of its own under the root (a junction or a link planted there would take the
- * copy elsewhere), and without `text` the file (a plist) is read as a regular file and kept by the same route as a read text:
+ * The original, kept once: <worker root>/tmp-daemon/runner-env/<name><ext>.orig (w8340: in <root>/tmp before, which a worker
+ * can write; one there could change the copy a person restores by hand). The runner-env folder is still checked as a real
+ * folder of its own under the root (a junction or a link at it would take the copy elsewhere), and without `text` the file
+ * (a plist) is opened, checked as a regular file and read through that handle, then kept by the same route as a read text:
  * a copy by path to the keep name followed a dangling link there and made its target.
  */
 export function keepOriginal(workerRoot: string, name: string, file: string, ext: string, text?: string | Buffer) {
-  const dir = path.join(workerRoot, 'tmp', 'runner-env');
+  const dir = path.join(workerRoot, 'tmp-daemon', 'runner-env');
   const keep = path.join(dir, `${name.replace(/[^\w.-]/g, '_')}${ext}.orig`);
   if (text === undefined) {
-    try {
-      if (!fs.lstatSync(file).isFile()) return;
-      text = fs.readFileSync(file);
-    } catch {
-      return; // no file to keep
-    }
+    const read = readRegular(file);
+    if (read === undefined) return; // no file to keep, or not a regular file
+    text = read;
   }
   // w8300: `text` is the file as already read (as a regular file only): kept as it is, never copied again by path, which
   // would follow a link swapped in since the read. Written under an own random name and hard-linked into place: a link at
@@ -755,6 +788,29 @@ export function keepOriginal(workerRoot: string, name: string, file: string, ext
   }
 }
 
+/**
+ * w8340 review: `file`'s bytes if it is a regular file, read through one handle (O_NOFOLLOW where the OS has it, then fstat):
+ * a link swapped in between a look and a read by path is never followed into what it leads to. Undefined for a link, a
+ * folder or nothing there.
+ */
+export function readRegular(file: string): Buffer | undefined {
+  let fd: number;
+  try {
+    if (fs.lstatSync(file).isSymbolicLink()) return undefined;
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) return undefined;
+    return fs.readFileSync(fd);
+  } catch {
+    return undefined;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** The real operations on this machine: launchd plists on macOS, .env files and scheduled tasks on Windows. */
 export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
   const { platform, workerRoot } = o;
@@ -766,18 +822,40 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
     },
     readState: () => {
       if (!workerRoot) return undefined;
+      const file = runnerEnvStateFile(workerRoot);
       try {
-        return JSON.parse(fs.readFileSync(runnerEnvStateFile(workerRoot), 'utf8')) as RunnerEnvState;
-      } catch {
-        return undefined;
+        return JSON.parse(fs.readFileSync(file, 'utf8')) as RunnerEnvState;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
       }
+      // w8340: read once from <root>/tmp where it was before (a restart under way while the daemon updates is still
+      // recovered), written to the new place and removed there. Its restart entries are marked old: recover() starts one
+      // only for a runner runners() reports, so an entry a worker forged there names nothing new.
+      const old = oldRunnerEnvStateFile(workerRoot);
+      const bytes = readRegular(old);
+      if (bytes === undefined) return undefined;
+      let s: RunnerEnvState | undefined;
+      try {
+        s = JSON.parse(bytes.toString('utf8')) as RunnerEnvState;
+        if (Array.isArray(s?.restarting)) s.restarting = s.restarting.map((e) => ({ ...e, old: true }));
+        ownFolderUnder(workerRoot, path.dirname(file), { make: true });
+        writeFresh(file, JSON.stringify(s), true);
+      } catch {
+        // not JSON, or not written: read as no state, as before; the next state written goes to the new place
+      }
+      try {
+        fs.unlinkSync(old);
+      } catch {
+        // gone already, or held: never read again once the new file is there
+      }
+      return s;
     },
     writeState: (s: RunnerEnvState) => {
       if (!workerRoot) return;
       const file = runnerEnvStateFile(workerRoot);
-      // w8340: <worker root>/tmp is a folder a worker can write. Its fixed `${file}.tmp` was written with a plain 'w', which
-      // follows a link a worker planted there (on any OS) and writes the state into its target. The folder is checked as a
-      // real folder of its own under the root, and the file made under a random name ('wx') and renamed in (writeFresh).
+      // w8340: its fixed `${file}.tmp` was written with a plain 'w' in <root>/tmp, which a worker can write, and followed a
+      // link planted there. Now in tmp-daemon, and still written as if a link could be there: the folder checked as a real
+      // folder of its own under the root, the file made under a random name ('wx') and renamed in (writeFresh).
       ownFolderUnder(workerRoot, path.dirname(file), { make: true });
       writeFresh(file, JSON.stringify(s), true);
     },

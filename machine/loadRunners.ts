@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ownFolderUnder, writeFresh } from '../server/fsLink.ts';
 import { holdsJob, listenerLog, runnerCensus, type ListenerLog, type RunnerCensus } from './benchRunners.ts';
 import { startedText } from './hostGuard.ts';
 import type { Proc } from './unity.ts';
@@ -466,10 +467,9 @@ export function readLoadGateFile(root: string): LoadGateState | undefined {
 export function writeLoadGateFile(root: string, s: LoadGateState, log: (t: string) => void = () => undefined) {
   const file = loadGateFile(root);
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(s));
-    fs.renameSync(tmp, file);
+    // w8340: never through a link a worker planted in <root>/tmp (a fixed `${file}.<pid>.tmp` written with 'w' before)
+    ownFolderUnder(root, path.dirname(file), { make: true });
+    writeFresh(file, JSON.stringify(s), true);
   } catch (e) {
     log(`ci load gate: could not write ${file}: ${(e as Error).message}`);
   }

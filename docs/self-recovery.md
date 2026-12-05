@@ -288,7 +288,7 @@ runner writes `clr-debug-pipe-*`, `dotnet-diagnostic-*` or a job's scratch into 
   enough for macOS's 104-byte socket paths) and `DOTNET_EnableDiagnostics=0`, written with `plutil -replace`. The plist
   is the only place that reaches .NET's pipes: they open when the runtime starts, before the listener reads `.env`. This
   writes outside the root, in the runner service's own configuration. The original is kept once in
-  `<root>/tmp/runner-env/`.
+  `<root>/tmp-daemon/runner-env/` (in `<root>/tmp` before w8340).
 - **Windows.** Each runner (the census' listeners and `<root>\ffu-runners\*` holding `.runner`) gets `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_EnableDiagnostics=0` in its `.env`, which Runner.Listener loads into its own environment at start
   (`LoadAndSetEnv`) and its workers inherit. A runner on C: would be written there too, said in the log.
@@ -300,7 +300,7 @@ and still idle in a fresh census just before. macOS restarts it with `launchctl 
 SIGTERM to `runsvc.sh` would stop it for good). Windows ends the listener with exit code 2, which `run-helper.cmd`
 answers by launching a new one in the same scheduled task.
 
-Recovery needs nobody: the restart is written to `<root>/tmp/runner-env.json` first. A restarted runner with no
+Recovery needs nobody: the restart is written to `<root>/tmp-daemon/runner-env.json` first. A restarted runner with no
 listener on two looks a minute or more after its restart (a launchd job that did not load; a Windows listener that gave
 up on "A session for this runner already exists" after its 4 minutes of retries and exited 5) is started again:
 `launchctl kickstart` or `bootstrap`, or its scheduled task or `run.cmd` (`runnerRestartScript`). That is tried at most
@@ -308,6 +308,16 @@ every 10 minutes, never while a hold has the machine's runners or the load gate 
 up to 24 hours, then said and dropped. One seen back 6 minutes after its restart is done, and is never restarted again
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
+
+The state file and the kept originals were in `<root>/tmp` until w8340, a folder a worker can write: a forged restart
+entry there was started by recovery (on macOS a `launchctl bootstrap` of the plist it named). They are in `tmp-daemon` now,
+which no worker writes. The old `<root>/tmp/runner-env.json` is read once when the new file is missing, moved and
+removed; its restart entries are started only for a runner `runners()` reports with the same name, folder and plist.
+The state files still in `<root>/tmp` (`runner-units.json`, `ci-load-gate.json`, `ci-first-lowered.json`) are written
+under a random name and renamed in, after a check that `tmp` is a real folder of the root (`ownFolderUnder`, then
+`writeFresh`), so no link planted there is written through. Left open: a worker can still swap `tmp` for a link in the
+moment between that check and the write, and those three files can still be edited by a worker (they are read back as
+the daemon's own state); moving them to `tmp-daemon` is a follow-up. Tests: `machine/w8340RunnerEnvCheckoutPin.test.ts`.
 
 ### A runner whose live environment drifted is healed (w7013)
 
@@ -321,7 +331,7 @@ while the listener is idle, restarts it once for that value. A value it was alre
 running; a different one earns one more restart; at most 3 restarts for its environment per runner in 24 hours, the
 first one included, on every OS. On Linux the first restart is still for `TMPDIR` alone (w5834): a listener with the right
 `TMPDIR` but `DOTNET_EnableDiagnostics` on is a heal, so it obeys the setting below. The restarts are kept in
-`<root>/tmp/runner-env.json` (macOS, Windows) or `<root>/tmp/runner-units.json` (Linux, w7046), so a daemon restart never
+`<root>/tmp-daemon/runner-env.json` (macOS, Windows) or `<root>/tmp/runner-units.json` (Linux, w7046), so a daemon restart never
 repeats one and the 3 a day hold across it; Linux's w5834 first restart may come once per daemon run, but never for a value
 a kept restart was already for. Only the owning install heals (w6853), never under a load-gate hold (a just-started or
 reconnecting listener is neither paused nor busy, w7046), and never a busy, paused or operations runner (`ff-ops-runner`,
@@ -340,7 +350,7 @@ value is named and counts as `warn`), beside `runner ownership:`. The heal still
 `<root>/ffu-runners/<dir>` (its `.runner` there) that has no listener for two looks in a row (a minute apart): the daemon
 starts it with its scheduled task, else its `run.cmd` (hostGuard.ts `runnerRestartScript`, which refuses if a listener or
 job already runs from it), at most every 10 minutes and 4 times in 24 hours (kept as `revived` in
-`<root>/tmp/runner-env.json`, so a daemon restart does not reset it), then it says `left for a person`. Never under a
+`<root>/tmp-daemon/runner-env.json`, so a daemon restart does not reset it), then it says `left for a person`. Never under a
 load-gate hold, while a runner move names the folder, while a job still runs from it, for a Windows service, for one whose
 restart for its temp folder is under way (that one is the recovery's above), or when its `.runner` name has a listener in
 another folder. `"warn"` logs `would start it again` once; `"off"` does nothing. Lines end `(w8040)`. Before it, recovery
