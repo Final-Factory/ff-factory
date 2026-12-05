@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, slotBasedirs, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -107,6 +107,13 @@ test('compileCacheEnv: the four FF_* names once the sccache is placed; none befo
   const bad: string[] = [];
   compileCacheEnv(root, { url: 'nope' }, 'linux', { ...OK, why: (w) => bad.push(w) });
   assert.match(bad[0]!, /^compileCache: url "nope"/);
+});
+
+test('w8324: slotBasedirs adds the folder that holds a target named `target` (a CI target is <checkout>/target), and nothing for another name', () => {
+  assert.deepEqual(slotBasedirs({ checkout: '/w/s/slot2/ffu', cargoHome: '/w/cargo', targetDir: '/w/s/slot2/target' }), ['/w/s/slot2/ffu', '/w/cargo', '/w/s/slot2']);
+  assert.deepEqual(slotBasedirs({ checkout: 'F:\\ffw\\s\\slot2\\ffu', targetDir: 'F:\\ffw\\s\\slot2\\target\\' }), ['F:/ffw/s/slot2/ffu', 'F:/ffw/s/slot2'], 'Windows spelling, a trailing separator');
+  assert.deepEqual(slotBasedirs({ checkout: '/w/s/slot2/ffu', targetDir: '/tmp/ffu-target' }), ['/w/s/slot2/ffu'], 'a target of another name strips nothing like CI\'s');
+  assert.deepEqual(slotBasedirs({ checkout: '/w/s/slot2/ffu' }), ['/w/s/slot2/ffu']);
 });
 
 test('slotCacheEnv reads the FF_* names; empty or odd ones are unset', () => {
@@ -914,6 +921,7 @@ test('realFfuSlotDeps carries the FF_* the daemon gave the agent into the take, 
   assert.ok(l.includes('export SCCACHE_CACHE_SIZE=4G'), 'the machine\'s cap, FF_COMPILE_CACHE_GB (w8290)');
   assert.ok(l.includes('export SCCACHE_SERVER_PORT=4701'), 'the port the daemon gave the agent');
   assert.ok(l.some((x) => x.startsWith('export SCCACHE_BASEDIRS=') && x.includes(slotCheckout(root, 'slot1').replace(/\\/g, '/'))));
+  assert.ok(l.includes(`export SCCACHE_BASEDIRS='${[slotCheckout(root, 'slot1'), '/w/cargo', slotDir(root, 'slot1')].map((x) => x.replace(/\\/g, '/')).join(';')}'`), 'w8324: the folder that holds the slot\'s target is a base dir too');
   const sock = cacheLines({ ...d, session: 'sess-1', cache: { ...d.cache, platform: 'linux' } }, 'slot1', '/w/cargo');
   assert.ok(sock.some((x) => x.startsWith("export SCCACHE_SERVER_UDS='\\x00ffw-sccache-")), 'off Windows the socket of the session that takes it');
   assert.ok(!sock.some((x) => x.startsWith('export SCCACHE_SERVER_PORT=')));
