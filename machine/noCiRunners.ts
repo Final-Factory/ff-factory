@@ -12,10 +12,11 @@
 //     its failed or stuck unit heal is not, so no Linux machine is in the table);
 //   - stops the ones it finds under the worker root (NoCiRunners below, a first look 5 s after the daemon starts, then every
 //     10 minutes): the registration files (REGISTRATION_FILES) of each runner are set aside under a .no-ci-w8413 name in the
-//     same folder, so neither a task enabled again by hand nor run.cmd can connect it; every Runner.Worker, then
+//     same folder, so neither a task nor run.cmd can connect it; every Runner.Worker, then
 //     Runner.Listener, whose path shows such a runner folder (bin\Runner.*.exe, run.cmd beside bin) is ended with its process
-//     tree (a job's build tools too; the job then fails on GitHub); and the scheduled tasks that start one are disabled. A
-//     runner outside the root is only reported. Nothing is deleted: to lift the rule, remove the table line, then rename
+//     tree (a job's build tools too; the job then fails on GitHub). The scheduled tasks that start one are only reported,
+//     never changed: Task Scheduler keeps them on C:, which w8413 never touches, and with the registration set aside a task
+//     that starts one connects nothing. A runner outside the root is only reported. Nothing is deleted: to lift the rule, remove the table line, then rename
 //     the files back (while the line is there, the next look sets them aside again). A listener the daemon cannot see the path of (one
 //     run elevated or as a service) is counted and said, not ended.
 // An operations runner (its folder holds benchRunners.ts OPS_RUNNER_MARK) is not a CI runner: it takes FF Factory's deploys,
@@ -57,9 +58,9 @@ export function plainWinRoot(root: string): string | undefined {
 /**
  * The Windows script: find this machine's runners (the folders under <root>\ffu-runners and any ffu-runners up to WALK_DEPTH
  * folders below <root>\sandboxes that hold a registration or a listener, and the folder of every Runner.Listener or
- * Runner.Worker that runs, wherever it is), disable each scheduled task that starts one, end each listener and worker, and set
- * each registration under the root aside. An operations runner's folder and tasks are skipped. One tab-separated line per thing
- * it did or could not do: task-disabled, task-failed, tasks-failed, stopped, stop-failed, set-aside (from, to),
+ * Runner.Worker that runs, wherever it is), set each registration under the root aside, end each listener and worker under
+ * the root, and report (never change) each scheduled task that starts one. An operations runner's folder and tasks are
+ * skipped. One tab-separated line per thing it did or saw: task-left, tasks-failed, stopped, stop-failed, set-aside (from, to),
  * set-aside-failed, outside, unseen; and a last `runners` line with how many runner folders it found. Prints nothing else,
  * exits 0 unless PowerShell itself fails.
  */
@@ -102,7 +103,7 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `foreach ($p in $all) {`,
     `  if (-not $p.Path) { $unseen++; continue }`,
     `  $bin = Split-Path $p.Path -Parent; $d = Split-Path $bin -Parent`,
-    `  if ((Split-Path $bin -Leaf) -ne 'bin' -or -not (Test-Path -LiteralPath (Join-Path $d 'run.cmd'))) { $unseen++; continue }`,
+    `  if ((Split-Path $bin -Leaf) -notmatch '^bin(\\.[\\d.]+)?$' -or -not (Test-Path -LiteralPath (Join-Path $d 'run.cmd'))) { $unseen++; continue }`,
     `  if (IsOps $d) { [void]$ops.Add($d); continue }`,
     `  [void]$dirs.Add($d); $procs += @{ p = $p; d = $d }`,
     `}`,
@@ -132,8 +133,9 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `}`,
     // 3. the scheduled tasks that start one: their action names one of the folders, or a runner's run.cmd or listener;
     // never one that names an operations runner's folder (its folder is in Arguments: conhost ... cd /d <folder> &&
-    // run.cmd). Last, so a Task Scheduler that hangs, or one task it cannot read, never keeps the set-aside or the kill from
-    // running; once the registration is set aside a task that starts one connects nothing.
+    // run.cmd). Reported, never changed: Task Scheduler's store is on C:, which w8413 never touches, and once the
+    // registration is set aside a task that starts one connects nothing (and the next look ends what it started). Last, so
+    // a Task Scheduler that hangs never keeps the set-aside or the kill from running.
     `$tasks = @()`,
     all
       ? `$tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue -ErrorVariable te); if ($te) { "tasks-failed\`t$(@($te)[0].Exception.Message)" }`
@@ -147,7 +149,7 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `  $hit = $false`,
     `  foreach ($d in $dirs) { if ((Under $d) -and ($a -match (& $esc $d))) { $hit = $true; break } }`,
     `  if (-not $hit) { $hit = ($a -match [regex]::Escape($root + '\\')) -and ($a -match '(?i)Runner\\.Listener\\.exe|\\\\ffu-runners\\\\') }`,
-    `  if ($hit -and $t.State -ne 'Disabled') { try { Disable-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null; "task-disabled\`t$($t.TaskPath)$($t.TaskName)" } catch { "task-failed\`t$($t.TaskPath)$($t.TaskName)\`t$($_.Exception.Message)" } }`,
+    `  if ($hit -and $t.State -ne 'Disabled') { "task-left\`t$($t.TaskPath)$($t.TaskName)" }`,
     `}`,
     `if ($unseen) { "unseen\`t$unseen" }`,
     `"runners\`t$($dirs.Count)"`,
@@ -169,13 +171,13 @@ export function parseNoCiOut(out: string): NoCiLook {
     const f = raw.trim().split('\t');
     const what = f[0];
     if (what === 'runners') look.runners = Number(f[1]) || 0;
-    else if (what === 'task-disabled') look.did.push(`disabled scheduled task ${f[1]}`);
     else if (what === 'stopped') look.did.push(`ended ${f[1]} ${f[2]} in ${f[3]}`);
     else if (what === 'set-aside') look.did.push(`set ${f[1]} aside as ${f[2] || f[1] + SET_ASIDE}`);
     else if (what === 'unseen') look.blind.push(`${f[1]} Runner.Listener or Runner.Worker process(es) whose folder this daemon cannot see (run elevated, as a service, or not in a runner's bin folder) were not ended`);
+    else if (what === 'task-left') look.blind.push(`scheduled task ${f[1]} starts a runner: left enabled (Task Scheduler keeps it on C:, which this never changes); with its registration set aside it connects nothing, and the next look ends what it starts`);
     else if (what === 'tasks-failed') look.blind.push(`could not list the scheduled tasks: ${f.slice(1).join(' ')}`);
-    else if (what === 'outside') look.blind.push(`runner folder ${f[1]} is outside the worker root: its listener is ended, its registration left as it is`);
-    else if (what === 'task-failed' || what === 'stop-failed' || what === 'set-aside-failed') look.failed.push(f.slice(1).join(' '));
+    else if (what === 'outside') look.blind.push(`runner folder ${f[1]} is outside the worker root: its listener left running and its registration left as it is (nothing outside the install folder is touched)`);
+    else if (what === 'stop-failed' || what === 'set-aside-failed') look.failed.push(f.slice(1).join(' '));
   }
   return look;
 }
@@ -189,7 +191,7 @@ export interface NoCiRunnersDeps {
   log(line: string): void;
 }
 
-/** The daemon's look at a machine that runs no CI runner (w8413): stops and disables what it finds, says what it did. */
+/** The daemon's look at a machine that runs no CI runner (w8413): sets aside and ends what it finds under the worker root, says what it did and saw. */
 export class NoCiRunners {
   private readonly d: NoCiRunnersDeps;
   private saidIdle = false;

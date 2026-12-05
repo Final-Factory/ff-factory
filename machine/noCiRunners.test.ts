@@ -27,10 +27,13 @@ test('the script takes only a plain drive-letter root', () => {
   }
 });
 
-test('the script disables tasks, ends listeners and sets registrations aside, and deletes nothing', () => {
+test('the script ends listeners and sets registrations aside, reports tasks without changing them, and deletes nothing', () => {
   const s = noCiScript('V:\\ffw');
   assert.match(s, /\$root = 'V:\\ffw'/);
-  assert.match(s, /Disable-ScheduledTask -InputObject \$t/);
+  assert.match(s, /"task-left/);
+  // w8413 fourth review: a task is never changed (Task Scheduler keeps it on C:); a self-updated runner's bin.<version> is a runner's folder
+  assert.doesNotMatch(s, /(Disable|Set)-ScheduledTask|schtasks/i);
+  assert.ok(s.includes("-notmatch '^bin(\\.[\\d.]+)?$'"), 'bin or bin.<version>');
   assert.match(s, /Get-Process -Name Runner\.Listener,Runner\.Worker/);
   assert.match(s, /Stop-Process -Id \$p\.Id -Force/);
   assert.match(s, /Move-Item -LiteralPath \$f -Destination \$to/);
@@ -49,7 +52,7 @@ test('the script disables tasks, ends listeners and sets registrations aside, an
   assert.match(s, /\$hit = \(\$a -match \[regex\]::Escape\(\$root \+ '\\'\)\) -and/);
   assert.ok(s.indexOf('taskkill.exe') < s.indexOf('Stop-Process'), 'Stop-Process only where taskkill fails');
   // a listener counts only from <folder>\bin with run.cmd beside bin; registrations renamed only under the root
-  assert.match(s, /\(Split-Path \$bin -Leaf\) -ne 'bin' -or -not \(Test-Path -LiteralPath \(Join-Path \$d 'run\.cmd'\)\)/);
+  assert.match(s, /\(Split-Path \$bin -Leaf\) -notmatch '[^']*' -or -not \(Test-Path -LiteralPath \(Join-Path \$d 'run\.cmd'\)\)/);
   assert.match(s, /if \(-not \(Under \$d\)\) \{ "outside/);
   // the sandboxes walk never follows a junction or symlink and stops 4 folders down
   assert.equal(s.match(/ReparsePoint\) \{ continue \}/g)?.length, 2);
@@ -67,7 +70,7 @@ test('the script disables tasks, ends listeners and sets registrations aside, an
 
 test('parseNoCiOut reads what the script did', () => {
   const out = [
-    'task-disabled\t\\ffu-lothlaptop-1',
+    'task-left\t\\ffu-lothlaptop-1',
     'stopped\tRunner.Listener\t4101\tV:\\ffw\\ffu-runners\\ffu-lothlaptop-1',
     'set-aside\tV:\\ffw\\ffu-runners\\ffu-lothlaptop-1\\.runner\tV:\\ffw\\ffu-runners\\ffu-lothlaptop-1\\.runner.no-ci-w8413-20261205100000',
     'stop-failed\tRunner.Worker\t4102\tAccess is denied',
@@ -79,21 +82,21 @@ test('parseNoCiOut reads what the script did', () => {
   const look = parseNoCiOut(out);
   assert.equal(look.runners, 4);
   assert.deepEqual(look.did, [
-    'disabled scheduled task \\ffu-lothlaptop-1',
     'ended Runner.Listener 4101 in V:\\ffw\\ffu-runners\\ffu-lothlaptop-1',
     `set V:\\ffw\\ffu-runners\\ffu-lothlaptop-1\\.runner aside as V:\\ffw\\ffu-runners\\ffu-lothlaptop-1\\.runner${SET_ASIDE}-20261205100000`,
   ]);
   assert.deepEqual(look.failed, ['Runner.Worker 4102 Access is denied']);
-  assert.equal(look.blind.length, 3);
+  assert.equal(look.blind.length, 4);
+  assert.match(look.blind.shift()!, /^scheduled task \\ffu-lothlaptop-1 starts a runner: left enabled/);
   assert.match(look.blind[0], /^1 Runner\.Listener or Runner\.Worker process\(es\) whose folder this daemon cannot see/);
   assert.match(look.blind[1], /could not list the scheduled tasks: Access is denied/);
-  assert.match(look.blind[2], /C:\\actions-runner is outside the worker root/);
+  assert.match(look.blind[2], /C:\\actions-runner is outside the worker root: its listener left running/);
 });
 
 test('the look: runs only on a banned Windows machine, says what it did, says an idle look once', async () => {
   const lines: string[] = [];
   const scripts: string[] = [];
-  let out = 'task-disabled\t\\ffu-lothlaptop-3\nstopped\tRunner.Listener\t9\tV:\\ffw\\ffu-runners\\ffu-lothlaptop-3\nruns\nrunners\t4\n';
+  let out = 'task-left\t\\ffu-lothlaptop-3\nstopped\tRunner.Listener\t9\tV:\\ffw\\ffu-runners\\ffu-lothlaptop-3\nruns\nrunners\t4\n';
   const mk = (machine: string, platform: NodeJS.Platform, root: string | undefined) =>
     new NoCiRunners({ machine, platform, root, log: (l) => lines.push(l), powershell: async (s) => (scripts.push(s), { code: 0, out, err: '' }) });
   // another machine: nothing run, nothing said
@@ -112,8 +115,8 @@ test('the look: runs only on a banned Windows machine, says what it did, says an
   const look = await n.tick();
   assert.equal(scripts.length, 1);
   assert.equal(look?.runners, 4);
-  assert.match(lines[0], /^no ci runners: disabled scheduled task \\ffu-lothlaptop-3 \(lothsahn/);
-  assert.match(lines[1], /^no ci runners: ended Runner\.Listener 9 in V:\\ffw\\ffu-runners\\ffu-lothlaptop-3/);
+  assert.match(lines[0], /^no ci runners: ended Runner\.Listener 9 in V:\\ffw\\ffu-runners\\ffu-lothlaptop-3/);
+  assert.match(lines[1], /^no ci runners: scheduled task \\ffu-lothlaptop-3 starts a runner: left enabled/);
   // an idle look is said once, not every 10 minutes
   out = 'runners\t4\n';
   lines.length = 0;
