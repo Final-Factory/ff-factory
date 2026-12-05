@@ -220,8 +220,9 @@ test("w7394: carrySettings' marker is never written through a link standing at i
   const legacy = path.join(w.base, 'legacy');
   fs.mkdirSync(legacy);
   fs.writeFileSync(path.join(legacy, 'settings.json'), JSON.stringify({ theme: 'dark' }));
-  // a dangling link: existsSync says no marker, and a plain write would make `target`
-  assert.match(carrySettings(legacy, dir), /^not carried/);
+  // a dangling link: existsSync says no marker, and a plain write would make `target`. Since w8332 anything at the
+  // marker's name, a link too, counts as the marker: nothing is carried and nothing is tried again
+  assert.equal(carrySettings(legacy, dir), 'carried before');
   assert.ok(!fs.existsSync(target), 'nothing written where the link leads');
 });
 

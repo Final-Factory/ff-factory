@@ -200,6 +200,8 @@ test("w6865: a node folder the daemon's walk left No-Read-Up on (BEAST's tools\\
     // A second check finds nothing to repair.
     assert.deepEqual(await agentsCannotRun(dir, path.join(root, 'probe2'), { exec: (c, a) => run(c, a), say: () => {}, platform: 'win32' }, process.version), { repaired: undefined });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    // The copied node.exe was just run (at Low and by the probes): Windows refuses to remove a folder while a process still
+    // holds an exe in it, and the clean-up once lost that race (EPERM on the folder, PR #1994's run 47477671567, w8332).
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 });
