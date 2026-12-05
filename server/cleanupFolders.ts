@@ -62,6 +62,12 @@ export interface CleanupFacts {
   librarySeed?: string;
   /** Free space was below the soft threshold at the daemon's last clean-up pass: a finished worker's bulk goes after minutes, not a day (w2223). */
   low?: boolean;
+  /**
+   * w8391: the daemon trims the Library seed's stale cache entries itself on every clean-up pass (machine/daemon.ts
+   * trimSeedLibrary). A worker's `remove` of one failed with EPERM on m3 (422 rows, 8.3 GB): the shared lock (w5615) keeps
+   * `seed` read-only to fenced workers on every OS (Seatbelt, Landlock, Windows labels). Set: ff-leftovers lists them as one KEEP row.
+   */
+  seedTrim?: boolean;
 }
 
 export interface FolderRow {
@@ -413,6 +419,10 @@ const seedStale = (seed: string) => async () => (await staleCacheEntries(path.di
 
 const insideEntryWhy = (e: StaleEntry) => `part of a stale BuildCache entry (${e.path}): only the whole entry goes, since a build fails on an entry missing one of its files (w1211, w5309)`;
 
+/** w8391: why a stale seed entry is no DELETE row where the daemon trims the seed itself (CleanupFacts.seedTrim). */
+export const SEED_TRIM_WHY =
+  "the daemon's clean-up pass trims the Library seed's stale cache entries itself (w8391): the shared lock keeps the seed read-only to workers on every OS (w5615), so `ff-leftovers remove` would fail with EPERM; on a disk clean-up request of this machine, mcp__machine__machine_cleanup runs that pass now";
+
 /** The pool's Library seed when ff-leftovers may judge it (w5280): inside the install folder, not a sandbox's, not a project's own Library. */
 export function seedLibrary(f: CleanupFacts): string | undefined {
   // The pool's setting, else the install's own seed/Library (w5280: m5's pool names no seed since the portal record lost it,
@@ -451,6 +461,7 @@ export async function judgeSeedLibraryPath(p: string, f: CleanupFacts, ctx?: Slo
   const { hit, inside } = staleHit(p, await memoStale('seed', seed, now, seedStale(seed)));
   if (inside) return row('keep', insideEntryWhy(inside));
   if (!hit) return row('keep', 'not stale: the newest Burst player builds, the manifests and the newest BuildCache folders stay (cacheTrim.ts)');
+  if (f.seedTrim) return row('keep', `${SEED_TRIM_WHY} (it is a stale entry: ${hit.why})`);
   return row('delete', `a stale entry of the Library seed's ${path.relative(seed, p).split(/[\\/]/)[0]}: ${hit.why}; no process names the seed (rebuildable, w5280)`);
 }
 
@@ -779,8 +790,11 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   }
   // w5280: the Library seed's stale entries, while no process names it (judgeSeedLibraryPath judges each again).
   const seed = seedLibrary(f);
-  if (seed && o.slots?.procs && !o.slots.procs.some((c) => mentions(c, seed))) for (const e of await memoStale('seed', seed, now, seedStale(seed))) paths.push(e.path);
+  const seedTrimmed = seed && f.seedTrim ? await memoStale('seed', seed, now, seedStale(seed)) : undefined;
+  if (seed && !f.seedTrim && o.slots?.procs && !o.slots.procs.some((c) => mentions(c, seed))) for (const e of await memoStale('seed', seed, now, seedStale(seed))) paths.push(e.path);
   const rows: FolderPlan = [];
+  // w8391: one row for them all, not one KEEP row per entry.
+  if (seed && seedTrimmed?.length) rows.push({ path: seed, kind: 'seed-library', verdict: 'keep', why: `${seedTrimmed.length} stale cache entries (${Math.round(seedTrimmed.reduce((n, e) => n + e.bytes, 0) / 1_048_576)} MB) not listed one by one: ${SEED_TRIM_WHY}` });
   let emptySlots = 0;
   for (const p of paths) {
     const r = await judgeWithGit(p, f, now, o.slots, o);
@@ -804,7 +818,8 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   const mode = o.sizes ?? 'delete';
   if (mode !== 'none') {
     // Measured together (w5168): each row's bytes are what deleting it alone frees, the plan's what deleting every DELETE row frees.
-    const measured = rows.filter((r) => mode === 'all' || r.verdict === 'delete');
+    // w8391: never the seed's summary row (its path is the whole seed Library, its entries the daemon's to trim).
+    const measured = rows.filter((r) => (mode === 'all' || r.verdict === 'delete') && !(r.kind === 'seed-library' && r.verdict === 'keep' && norm(r.path) === norm(seedLibrary(f) ?? '')));
     const { each, together } = await freeableBytes(measured.map((r) => r.path), { inTotal: measured.map((r) => r.verdict === 'delete') });
     measured.forEach((r, i) => {
       r.bytes = each[i]!.freed;
