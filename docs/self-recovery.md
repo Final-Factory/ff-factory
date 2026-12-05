@@ -560,7 +560,7 @@ entry is read again right before the write and left for the next look if it chan
 RunnerEnv may have written it). The original is kept once in `<root>/tmp/runner-start/<entry name>.orig` (read and
 kept as UTF-8 text), and both are written beside and renamed over (each write, the start file's too, through a new
 `<file>.<24 hex>.tmp` opened exclusively, never a fixed name a CI job could plant a link at, w8349; the start file and
-the original are read and written pinned under the host folder and the worker root, so a link or a junction planted at
+the original are written pinned under the host folder and the worker root (read after a check of the folder), so a link or a junction planted at
 `<host>/runner-start` or `<root>/tmp/runner-start` is refused and the look tried again later, never written through,
 w8373):
 

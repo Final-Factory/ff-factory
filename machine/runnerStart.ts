@@ -285,10 +285,11 @@ export interface StartIo {
   /** POSIX only: whether the file has its execute bit; a file with the right bytes but no bit gets chmod again. */
   executable?(p: string): boolean;
   /**
-   * w8373: reads `name` in `folder`, a folder under `root` reached through real folders only (fsLink.ts ownFolderUnder), and
-   * only a regular file there (never through a link at the name); undefined when the file is missing; throws when the folder
-   * or the file is a link, a junction or not what it should be. With writeIn, the start file and the kept original are read
-   * and written through these two, never through a link planted at their folder.
+   * w8373: reads `name` in `folder` once the folder is checked to be under `root` through real folders only (fsLink.ts
+   * ownFolderUnder), then by path, and only a regular file (never through a link at the name). Not pinned like writeIn: a link
+   * swapped in after the check can make it read another file, which only decides whether a write is made, never where.
+   * undefined when the folder or the file is missing, or when something other than a regular file is at the name (then the
+   * write replaces it by its rename, as before w8373); throws when the folder is a link, a junction or not a folder.
    */
   readIn?(root: string, folder: string, name: string): string | undefined;
   /**
@@ -335,7 +336,7 @@ export const fsStartIo: StartIo = {
       throw e;
     }
     const r = readRegularFile(path.join(real, name));
-    if ('refused' in r) throw new Error(`${path.join(folder, name)}: ${r.refused}`);
+    // a link or anything not a regular file at the name: never read through, and written over (its rename replaces it)
     return 'text' in r ? r.text : undefined;
   },
   writeIn: (root, folder, name, text, exec) => pinnedOps(root, folder, { make: true }, [{ op: 'write', name, text, rename: true, ...(exec ? { mode: 0o755 } : {}) }]),
@@ -372,7 +373,7 @@ export function writeOver(io: StartIo, file: string, text: string, exec: boolean
 
 /**
  * Writes the standard file when it is missing or differs (converging an edit), through a random temp and a rename. Never throws.
- * With io.readIn and io.writeIn (the daemon's), it is read and written pinned under the host folder (w8373): a link or a
+ * With io.readIn and io.writeIn (the daemon's), it is written pinned under the host folder, after a read in a checked folder (w8373): a link or a
  * junction planted at <host>/runner-start (a CI job of the same user can write it) fails the look, and a file whose execute
  * bit is gone is written again rather than chmod by path.
  */
@@ -458,7 +459,7 @@ export interface RunnerStartDeps {
   idle?(r: PlacedRunner): Promise<boolean>;
   /** Where an entry's original is kept (<root>/tmp/runner-start); undefined: no entry is rewritten. */
   keepDir?: string;
-  /** The worker root keepDir is under: with io.writeIn the keep is read and written pinned under it (w8373). */
+  /** The worker root keepDir is under: with io.writeIn the keep is written pinned under it, after a read in a checked folder (w8373). */
   keepRoot?: string;
   /** Linux: systemctl --user daemon-reload after a unit is rewritten. */
   reload?(): Promise<void>;
@@ -571,7 +572,7 @@ export class RunnerStart {
         const keep = this.keep(e.file);
         const { io, keepRoot } = this.d;
         if (io.readIn && io.writeIn && keepRoot) {
-          // w8373: read and written pinned under the worker root, never through a link planted at <root>/tmp/runner-start
+          // w8373: written pinned under the worker root (read after a check of the folder), never through a link planted at <root>/tmp/runner-start
           // (a fenced worker can write <root>/tmp on Windows, a same-user CI job on every OS)
           const name = p0(this.d.platform).basename(keep);
           if (io.readIn(keepRoot, this.d.keepDir!, name) === undefined) await io.writeIn(keepRoot, this.d.keepDir!, name, e.text, false);

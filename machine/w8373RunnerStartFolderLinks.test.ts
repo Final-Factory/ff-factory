@@ -143,3 +143,57 @@ test('w8373 RunnerStart: with real folders the original is kept and the entry po
     clean(root);
   }
 });
+
+/** Whether this process may make a file symlink: always on POSIX; on Windows with Developer Mode or admin (the CI job can). */
+function canSymlink(): boolean {
+  const dir = fresh();
+  try {
+    fs.writeFileSync(path.join(dir, 'a'), '');
+    fs.symlinkSync(path.join(dir, 'a'), path.join(dir, 'b'), 'file');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('w8373 ensureStartFile: a file symlink at the start file\'s own name is never read through; it is replaced by the file', { skip: canSymlink() ? false : 'no file symlinks here (Windows without Developer Mode or admin)' }, async () => {
+  const top = fresh();
+  try {
+    const host = path.join(top, 'host');
+    const file = startFileOf(host, platform);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // the link leads to a file with the right text: a read through it would say 'same' and leave the link standing
+    const other = path.join(top, 'other');
+    fs.writeFileSync(other, startFileText(platform), { mode: 0o755 });
+    fs.symlinkSync(other, file, 'file');
+    assert.equal(await ensureStartFile(host, platform, fsStartIo), 'written');
+    assert.equal(fs.lstatSync(file).isSymbolicLink(), false, 'the link was replaced by a file of its own');
+    assert.equal(fs.readFileSync(file, 'utf8'), startFileText(platform));
+    assert.equal(fs.readFileSync(other, 'utf8'), startFileText(platform), 'the link\'s target is untouched');
+  } finally {
+    clean(top);
+  }
+});
+
+test('w8373 RunnerStart: an entry changed while its original is kept is left as it was (read again after the keep)', async () => {
+  const root = fresh();
+  try {
+    const t = look(root);
+    const io = (t.rs as unknown as { d: { io: typeof fsStartIo } }).d;
+    const edited = `${t.direct}rem edited meanwhile\r\n`;
+    io.io = {
+      ...fsStartIo,
+      writeIn: async (r, folder, name, text, exec) => {
+        await fsStartIo.writeIn!(r, folder, name, text, exec);
+        if (name.endsWith('.orig')) fs.writeFileSync(t.file, edited);
+      },
+    };
+    await t.rs.tick();
+    assert.equal(fs.readFileSync(t.file, 'utf8'), edited, 'the change made meanwhile is not undone');
+    assert.ok(t.lines.some((l) => l.includes('changed while this look ran')));
+  } finally {
+    clean(root);
+  }
+});
