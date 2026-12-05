@@ -180,7 +180,8 @@ test('live Windows: a Low worker cannot plant a symlink, junction or hard link t
     // Review w8297 round 5 B1: a link a Medium process made in a Low folder of a worker's (as the daemon makes a slot
     // home's projects junction, claudeHome.ts) is not the worker's to make, but may be its to move. Moved into the cache
     // folder, the runner's server (Medium, no fence on Windows) would write through it. The line below
-    // reports whether a Low worker can move each (measured in CI on GitHub's Windows runner).
+    // reports whether a Low worker can move each: both were moved in CI on GitHub's Windows runner (accepted with the
+    // runner port's wider route, w8219; docs/ffu-sandboxes.md "The compile cache").
     const home = path.join(root, 'home');
     fs.mkdirSync(home);
     assert.equal(icacls(home, 'low').status, 0, 'the worker home labelled Low');

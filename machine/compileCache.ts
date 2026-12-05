@@ -199,9 +199,9 @@ export function runnerPairs(pairs: [string, string][], own: () => string | undef
  * own): a link a worker planted in the folder under sharedLock off or warn (at CACHEDIR.TAG, at an entry folder, or swapped in
  * during the job) leads them outside the job nowhere. A
  * Linux runner given no fence does not use the machine's folder (rust-cache.sh fails closed). macOS: rust-cache.sh uses
- * /usr/bin/sandbox-exec, so no name is given. Windows: none is needed (a worker at Low integrity cannot make such a link,
- * measured on LothDesktop, and in CI on GitHub's Windows runner with Developer Mode on, server/w8297LinkFence.test.ts:
- * docs/ffu-sandboxes.md "The compile cache"). The cleared pairs of `off` get the name empty.
+ * /usr/bin/sandbox-exec, so no name is given. Windows: none (a worker at Low integrity cannot make such a link,
+ * but can move in one a Medium process made in its folder, measured in CI, server/w8297LinkFence.test.ts; a route inside the
+ * runner port's, which lothsahn accepted in w8219: docs/ffu-sandboxes.md "The compile cache", follow-up w8365). The cleared pairs of `off` get the name empty.
  */
 export function withRunnerFence(pairs: [string, string][], platform: NodeJS.Platform, fence: string): [string, string][] {
   if (platform !== 'linux' || !pairs.length) return pairs;

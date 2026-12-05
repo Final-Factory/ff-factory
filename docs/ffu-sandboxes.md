@@ -785,12 +785,20 @@ reachable. Workers off that LAN build as they did before.
   again it starts on the job's own folder instead (review w8297 round 4 S3, S4). Measured with the reviewer's atomic swap
   (renameat2) of `<root>/cache` for a link racing 200 start steps, the folder there existing and not: 0 moved, 0 made
   there (`test-rust-cache-planted.sh` has the same leg).
-  **Windows needs no fence** (measured on LothDesktop and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`,
-  w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
+  **Windows has no fence, and the link route stays open there, inside an accepted wider one** (measured on LothDesktop
+  and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`, w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
   file it cannot write (both refused by the integrity label), nor a symbolic link at all, even one to a file in its
   own folder (its token holds no SeCreateSymbolicLinkPrivilege, and Developer Mode's unprivileged route is not open to
-  it: measured in CI on GitHub's Windows runner with Developer Mode on, the test's diagnostic line). The runner's sccache
-  port, which a Low worker can reach (w8219), is a wider route than any link and is accepted there. **Hard links on macOS and
+  it: measured in CI on GitHub's Windows runner with Developer Mode on, the test's diagnostic line). But it can move one that a
+  Medium process made in a Low folder of its own into the cache folder: measured in CI (review w8297 round 5 B1, the
+  test's diagnostic line), both a junction to a Medium folder, which takes its folder's Low label, and a hard link to a
+  Medium file, whose own Medium label does not stop the rename (the folder that holds it grants that). The daemon makes
+  such a junction in each slot home when `slotClaudeHome` is `warn` or `on` (`claudeHome.ts`, to the shared transcripts);
+  moved in, the runner's unfenced server would write entries through it. That route is not closed on Windows: the
+  runner's sccache port, which a Low worker can reach (w8219), already lets it have that Medium server run a compiler
+  path it names, a wider route than any link, which lothsahn accepted there ("Do neither. Close this as an accepted risk
+  and enable the cache on windows", w8219). Closing the link route alone would buy nothing while that one is open;
+  closing both means a fence for the Windows runners (follow-up w8365). **Hard links on macOS and
   Linux:** a hard link is the file itself, which a path fence cannot tell from one inside it, so the worker fence refuses
   to make one to a file it cannot write: Landlock refuses a link across folders that are not both granted (every ABI);
   macOS Seatbelt checks `file-link` on the source, which `(allow default)` allowed, so since w8297 the worker profile
@@ -800,9 +808,8 @@ reachable. Workers off that LAN build as they did before.
   workers can no longer reach, not for one a worker still holds: a hard link a worker made before the fences refused
   it, kept in its own folder and renamed over `CACHEDIR.TAG` after the sweep, leads the fenced server's tag write to that
   file (review w8297 round 4 B1), but that file is one the worker can already write through its own name for the link,
-  so it gains nothing (Linux, measured by the reviewer). Whether such links exist across the worker folders, and whether
-  on Windows a link a Medium-integrity process made in a Low folder could be moved in by a Low worker (the runner there
-  is not fenced), is a follow-up of w8297's, not checked here. Proven on each OS by
+  so it gains nothing (Linux, measured by the reviewer). Whether such links exist across the worker folders on macOS
+  and Linux is follow-up w8365's; on Windows they do, above. Proven on each OS by
   ci-actions' `test-rust-cache-planted.sh` (a link at `CACHEDIR.TAG`, at the entry folders, and a racing swap, against a
   control with an unfenced server that does write outside, and the machine folder itself swapped for a link to the home
   folder, after the start step and racing through whole jobs, and racing into the job's temp folder against the sweep)
