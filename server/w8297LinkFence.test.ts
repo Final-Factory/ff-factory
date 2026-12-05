@@ -51,8 +51,19 @@ except OSError as e:
 
 /** A root with a folder workers write and one they may only read, and a file outside the root (the home folder's stand-in). */
 function layout(prefix: string) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join('/tmp', prefix)));
-  const out = fs.realpathSync(fs.mkdtempSync(path.join('/tmp', `${prefix}out-`)));
+  // /tmp, outside the macOS temp and cache folders the fence grants; a fenced worker writes no /tmp, so its own temp
+  // folder then (review w8297 round 9). One parent for both, so a link between them is never refused as cross-device.
+  let base: string;
+  try {
+    base = fs.mkdtempSync(path.join('/tmp', prefix));
+  } catch {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  }
+  base = fs.realpathSync(base);
+  const root = path.join(base, 'root');
+  const out = path.join(base, 'out');
+  fs.mkdirSync(root);
+  fs.mkdirSync(out);
   const work = path.join(root, 'cache', 'sccache');
   const ro = path.join(root, 'daemon');
   for (const d of [work, ro]) fs.mkdirSync(d, { recursive: true });
@@ -62,7 +73,7 @@ function layout(prefix: string) {
   fs.writeFileSync(path.join(work, 'own'), 'own\n');
   const probe = path.join(root, 'probe.py');
   fs.writeFileSync(probe, PROBE);
-  return { root, out, work, ro, victim, probe, done: () => [root, out].forEach((d) => fs.rmSync(d, { recursive: true, force: true })) };
+  return { root, out, work, ro, victim, probe, done: () => fs.rmSync(base, { recursive: true, force: true }) };
 }
 
 async function verdicts(argv: (probeArgs: string[]) => string[], l: ReturnType<typeof layout>) {
@@ -114,7 +125,7 @@ test('live Linux: the worker lock refuses a hard link to a file outside, or in a
 });
 
 // Windows: no fence on the runner. A Low worker cannot make the link (below), but can move in one a Medium process made
-// (the last leg), a route inside the runner port's accepted in w8219. Measured before on LothDesktop; live here
+// (the last leg), a route open on Windows pending lothsahn's word on whether the runner port's, accepted in w8219, covers it. Measured before on LothDesktop; live here
 // with a worker's token (lowRunTest.ts LOWRUN: the Low label, SeChangeNotify the only privilege). In a Low folder like the
 // machine's compile cache, each link to a Medium file or folder is refused (a file symlink at CACHEDIR.TAG, a folder
 // symlink and a junction at entry folders, a hard link at an entry); the same process still writes there and hard-links
@@ -181,8 +192,8 @@ test('live Windows: a Low worker cannot make a symlink, junction or hard link to
     // Review w8297 round 5 B1: a link a Medium process made in a Low folder of a worker's (as the daemon makes a slot
     // home's projects junction, claudeHome.ts) is not the worker's to make, but may be its to move. Moved into the cache
     // folder, the runner's server (Medium, no fence on Windows) would write through it. The line below
-    // reports whether a Low worker can move each: both were moved in CI on GitHub's Windows runner (accepted with the
-    // runner port's wider route, w8219; docs/ffu-sandboxes.md "The compile cache").
+    // reports whether a Low worker can move each: both were moved in CI on GitHub's Windows runner (open pending lothsahn's
+    // word on whether the runner port's wider route, accepted in w8219, covers it; docs/ffu-sandboxes.md "The compile cache").
     const home = path.join(root, 'home');
     fs.mkdirSync(home);
     assert.equal(icacls(home, 'low').status, 0, 'the worker home labelled Low');

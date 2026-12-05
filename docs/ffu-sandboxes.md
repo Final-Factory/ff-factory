@@ -724,15 +724,15 @@ reachable. Workers off that LAN build as they did before.
   ffu build writes it** since w8290: the CI runners' jobs (ci-actions' `rust-cache` action, READ_WRITE for every job; a push to
   main still fills a private folder first, uploads it and copies it in) and the slots' sccache servers (READ_WRITE, capped at
   daemon.json's `gb`). **Who deletes in it.** A slot's server evicts to the cap; it runs inside its holder's fence, so it
-  can delete only what that worker could. A runner's server, which runs outside any fence, never evicts there (its cap is
+  can delete only what that worker could. A runner's server (in a write fence on macOS and Linux since w8297, below; in none on Windows) never evicts there (its cap is
   1000000G): sccache deletes by the paths it indexed, and a link a worker swapped in after the index was made would have it
   delete outside the folder (review w8290, read from the sccache 0.20.1 source: lru_disk_cache removes by the indexed path). The job's stop step holds the folder to `gb` instead (ci-actions `rust-cache.sh`
   trim_files): from inside the folder, it lists only sccache's entry layout (`<k0>/<k1>/<64-hex key>` and `preprocessor/<k0>/<k1>/<key>`) with a `find` that
   follows no link, and deletes each file from inside its own folder, so neither a link in the folder nor a name with a
   newline in it takes a delete outside (checks, not locks: where a worker can write the folder, one that swaps a link in and
-  out while the trim runs can still redirect one, measured 10 in 16,595, as it can sccache's own writes; part of the
-  follow-up below); the copy of a main push writes the same way, to a fresh random temp name opened with noclobber
-  (which refuses a regular file or a link to one there), then hard-linked to its key. A machine folder that is itself a link is not used. **Under `sharedLock` on the folder stays locked** like the seeds
+  out while the trim runs can still redirect one, measured 10 in 16,595, as it can sccache's own writes; since w8297 the
+  write fence keeps any such redirect in the folder and the job's own folders on macOS and Linux, below); the copy of a main push writes the same way, to a fresh random temp name opened with noclobber
+  (which refuses a regular file or a link to one there), then renamed over its key (since w8297: a rename replaces a link there and never follows it). A machine folder that is itself a link is not used. **Under `sharedLock` on the folder stays locked** like the seeds
   (`SHARED_LOCK_CACHE_DIRS`), and a slot there reads it only: `take` tries to make and remove an empty folder in it, inside
   its fence, and when it cannot, the server is READ_ONLY with a cap of 1000000G, as every slot was before w8290 (it says
   "is locked (shared_lock on)"). Why not unlocked under `on` (review w8290, measured with sccache 0.20.1): an unfenced
@@ -812,9 +812,9 @@ reachable. Workers off that LAN build as they did before.
   and Linux is follow-up w8365's; on Windows they do, above. Proven on Linux and macOS by
   ci-actions' `test-rust-cache-planted.sh` (a link at `CACHEDIR.TAG`, at the entry folders, and a racing swap, against a
   control with an unfenced server that does write outside, and the machine folder itself swapped for a link to the home
-  folder, after the start step and racing the builds and stop steps, each racing leg checking that a job was on the folder, and racing into the job's temp folder against the sweep)
+  folder, after the start step and racing the builds and stop steps, the two legs that race them checking that a job's server or copy was on the folder (the push copies landed under the entry-folder race on Linux only, so the copy is barely raced), and racing into the job's temp folder against the sweep)
   and `server/w8297LinkFence.test.ts` (its live macOS `LINK_RULES` leg runs on GitHub's macOS runner in `worker-update.yml`, which fails if it was skipped). On Windows that test asserts the refusals (a Low junction, hard link or symbolic link out of the cache) and
-  only reports the move route as a diagnostic line (MOVED in CI), since that route is open by the choice above. **Left open:** a runner's job runs its own code unfenced, as before (a pull request's, a tag's, a manual,
+  only reports the move route as a diagnostic line (MOVED in CI), since whether that route stays open waits on lothsahn's word, above. **Left open:** a runner's job runs its own code unfenced, as before (a pull request's, a tag's, a manual,
   culprit or repeat run's: every job's but a push to main's is code not yet merged).
   And any job's server may write the job's own folders (its temp folders, workspace and target): a link a
   worker re-plants in the machine folder after the sweep (at `CACHEDIR.TAG` or an entry folder), or a swap of the folder
