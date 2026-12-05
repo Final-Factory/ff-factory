@@ -5512,6 +5512,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       ...(git ? { git } : {}),
       canSave: this.machines.canSaveWork(info.machineId!),
       benchHeld: !r && !!sb?.path && benchLockIn(this.machines.statsOf(info.machineId!)?.benchLock, sb.path),
+      ...(() => {
+        const night = this.machines.longRunOf(info.machineId!, info.id);
+        return night ? { longRun: night } : {};
+      })(),
       requests: reqs.map((w) => {
         const legs = w.pair?.started?.legs ?? [];
         const mine = legs.findIndex((l) => l.session === info.id);
