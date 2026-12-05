@@ -972,7 +972,7 @@ reachable. Workers off that LAN build as they did before.
   crate after those, 138 of 429 Rust compiles against CI's entries. On Windows `take` therefore also exports
   `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=<its cargo home>=/cargo`, as ffu's `ci.yml` sets it with
   the runner's cargo home on the gate, `check` and `test`, and in repeat.yml and culprit.yml, on Windows; the path in it is a base dir, so the value hashes the same
-  on both sides. Remapped on both sides, a clean build hit 423 of 427 real Rust compiles against entries written from another cargo home, not against CI's, which had no remap then, in PR #1997 (its 4 misses: khronos_api's generated
+  on both sides. Remapped on both sides, a clean build hit 423 of 427 real Rust compiles in PR #1997, against entries from another cargo home (not CI's: CI had no remap then; the 4 misses: khronos_api's generated
   sources and gl_generator, ring's C objects and sdl3-sys's CMake build carry their target folder's path). Since w8433 `take` sets
   it on every OS, in the host target's variable (`cargoHomeRemapVar`: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` on Linux,
   `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS` on an ARM Mac), **after** what that variable already has (on Linux CI's linker
@@ -992,11 +992,12 @@ reachable. Workers off that LAN build as they did before.
   build of the 23 ffu_\* rlibs never shares CI's sccache 0.20.1 keys for them, for three reasons:
   - **The slot's files have CRLF line endings; CI's have LF.** sccache hashes the bytes of each file a crate reads
     (sources, the root `Cargo.toml`, and `include_str!` and `include_bytes!` data). `take` checks a slot out with the
-    worker's git, and on Windows that is FF Factory's PortableGit, whose `etc/gitconfig` sets `core.autocrlf=true`
-    (`V:/ffw/tools/git` on LothDesktop). The runners use the machine's Git for Windows, set to `input`. ffu's
+    worker's git. For a Low worker on Windows that is FF Factory's PortableGit, whose `etc/gitconfig` sets
+    `core.autocrlf=true` (`V:/ffw/tools/git` on LothDesktop, `server/agentGit.ts`). The runners use the machine's Git for
+    Windows. ffu's
     `.gitattributes` has no rule for `.rs` or `.toml`. On LothDesktop every slot's `crates/ffu-lint/src/lib.rs` had 82 CRs
-    and the runner checkout's had none. Registry dependencies are the same bytes on both sides, so apart from the four
-    path-bound misses above they hit.
+    and the runner checkout's had none. Registry dependencies are the same bytes on both sides, so they are expected to
+    hit (not measured against CI here).
   - **clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps**, and sccache hashes every env-dep's
     value.
   - **Cargo hashes the `RUSTC_WORKSPACE_WRAPPER` string into a workspace crate's `-C metadata`**, and sccache keeps that in
@@ -1006,15 +1007,15 @@ reachable. Workers off that LAN build as they did before.
   - Slot builds with CI's three values but CRLF sources read none of the ffu_\* entries CI's check jobs had written there.
   - Then `crates/ffu-lint` and the root `Cargo.toml` were checked out with LF and `cargo build -p ffu-lint` was run with
     CI's values. That hit CI's entry: sccache showed 1 hit and 0 misses (not saved), the output was
-    `-3c2b8f13fed23395`, and the entry's read time moved. ffu-lint has no dependencies, so the other 22 crates are expected
+    `-3c2b8f13fed23395`, and the entry's mtime (sccache sets it on a hit) moved. ffu-lint has no dependencies, so the other 22 crates are expected
     to behave the same but were not measured.
 
-  Two ways remain to make slots hit. Both need LF checkouts of the whole slot first, and only on Windows (PortableGit is
-  Windows only):
+  Two ways remain to make slots hit. Both need LF checkouts of the whole slot first (on Windows; slots elsewhere are probably
+  LF already, a guess, not measured):
   - **(a) Slots build like CI.** This breaks builds CI never lints. `CLIPPY_ARGS` must be CI's exact `-D warnings` value to
     share a key, and take's exports reach every cargo command in a slot. A release build, another feature set or a single
     package would then fail on any warning in a workspace crate.
-    - ffu's release `ffu-headless` (the hashcheck and crosscheck runs) already warns: `MENU_EMBOLDEN` is never used in
+    - ffu's release `ffu-headless` already warns: `MENU_EMBOLDEN` is never used in
       crates/ffu-ui/src/text.rs (check-release on b8af90cc0d), so such a build would fail today.
     - Exporting CI's values only for the `cargo test --workspace` build would avoid that, but `take` sets a shell's
       environment, not one command's.
