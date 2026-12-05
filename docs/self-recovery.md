@@ -1858,6 +1858,17 @@ entries of free sandboxes and the seed to show as DELETE in `ff-leftovers folder
   misjudged it: w5198 counted 5 GB of JIT "older than 14 days" by write time, while by access time slot3 had none idle and slot1
   93 of 177 (327 MB). The seed's 1,589 bundles were all read in some sandbox within 14 days, so the seed's JIT stays whole.
 
+**The daemon trims the seed itself (w8391).** On m3, 2026-12-05, `ff-leftovers remove` failed with EPERM on all 422 stale
+`seed/Library/BuildCache` rows `folders` listed (8.3 GB), and ENOTEMPTY on one more. The cause was not the files (owned by the user,
+writable, no flags) but the fence: the shared lock (w5615, machine/sharedLockPaths.ts) keeps `seed` read-only to fenced workers on
+every OS (Seatbelt on macOS, Landlock on Linux, the Medium label on Windows); measured from a worker, even `touch seed/x` is
+"Operation not permitted". So the seed's stale entries are now the daemon's: every clean-up pass (and a `machine_cleanup` pass)
+runs `trimSeedLibrary` (machine/daemon.ts), the released-sandbox rule (`trimLibraryCaches`: the newest build's entries, the newest
+2 GB of BuildCache and the newest two Burst player builds stay; JIT never goes) as a marked daemon write in the locked folder,
+skipped while a sandbox's Library is copied from the seed (`SandboxPool.copyingFromSeed`) or any process names it. The daemon
+writes `seedTrim: true` into the clean-up facts; with it `folders` lists the stale entries as one KEEP row on the seed and `check`
+judges each KEEP, so no worker is shown a DELETE row it cannot delete. A daemon without it keeps the w5280 rows.
+
 ## 6. Crash-safe data files
 
 On 2026-09-30 BEAST hard-crashed (a WHEA hardware error) while the server was saving `data/state.json`. The save wrote a

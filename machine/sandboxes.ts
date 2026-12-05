@@ -518,6 +518,10 @@ export class SandboxPool {
   private lastGitAt = 0;
   private lastReseedLookAt = 0;
   private reseeding = false;
+  /** w8391: copies from the Library seed in flight (a new sandbox's, a reseed's): the daemon's seed trim waits for them. */
+  private seedCopies = 0;
+  /** w8391: the daemon is trimming the Library seed: no copy from it starts until it ends (beginSeedTrim, endSeedTrim). */
+  private seedTrimming = false;
   private lastConvertLookAt = 0;
   private converting = false;
   /** convertIdle's last reason to pass each worktree sandbox by (w5614): logged when it changes, not every look. */
@@ -609,6 +613,25 @@ export class SandboxPool {
     if (r && this.recs.get(r.id) !== r) return; // removed meanwhile
     this.save();
     this.o.onChange();
+  }
+
+  /** w8391: whether a sandbox's Library is being copied from the seed now; the daemon trims the seed only when not. */
+  copyingFromSeed(): boolean {
+    return this.seedCopies > 0 || this.reseeding;
+  }
+
+  /**
+   * w8391: the daemon's seed trim starts only when no copy from the seed runs, and no copy starts while it runs (a copy reading
+   * an entry the trim removes brings half an entry over, the w1211 build failure). False: a copy runs, trim later.
+   */
+  beginSeedTrim(): boolean {
+    if (this.copyingFromSeed() || this.seedTrimming) return false;
+    this.seedTrimming = true;
+    return true;
+  }
+
+  endSeedTrim(): void {
+    this.seedTrimming = false;
   }
 
   /** Every sandbox, for the portal (small: at most maxSandboxes). */
@@ -955,7 +978,18 @@ export class SandboxPool {
           step(`copying the warm Library from ${src} (a few minutes)`);
           // The configured seed is cleaned on purpose and keeps its caches (a warm start); any other source (the main clone's, a sandbox's)
           // may carry the BuildCache and BurstCache it grew over days: those stay behind (w898, 4.8-12.7 GB each on lothdesktop).
-          await this.d.copyTree(src, path.join(r.path, 'Library'), signal, settings.librarySeedCopy, src === settings.librarySeed ? undefined : LIBRARY_CACHES);
+          // w8391: never while the daemon trims the seed (its trim gives up after TRIM_DEFAULTS.timeoutMs); no await between the
+          // look and the count, so a trim cannot start in between.
+          if (this.seedTrimming) step('waiting for the daemon to finish trimming the Library seed (at most 10 min)');
+          while (this.seedTrimming && !signal.aborted) await new Promise((res) => setTimeout(res, 2_000));
+          signal.throwIfAborted();
+          step(`copying the warm Library from ${src} (a few minutes)`);
+          this.seedCopies++;
+          try {
+            await this.d.copyTree(src, path.join(r.path, 'Library'), signal, settings.librarySeedCopy, src === settings.librarySeed ? undefined : LIBRARY_CACHES);
+          } finally {
+            this.seedCopies--;
+          }
           // The copy keeps the other project's script-to-class mappings: the first editor start reimports the scripts.
           const common = await this.d.git(['-C', r.path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { signal });
           if (common.code !== 0) throw new Error(`could not find the repo's git folder (${common.code}): ${tail(common.stderr)}`);
@@ -1387,7 +1421,7 @@ export class SandboxPool {
     const s = this.settings;
     const now = this.d.now();
     if (days <= 0 || !s?.librarySeed || !(s.librarySeedCopy === 'clone' || process.platform === 'darwin')) return;
-    if (this.reseeding || now - this.lastReseedLookAt < 10 * 60_000) return;
+    if (this.reseeding || this.seedTrimming || now - this.lastReseedLookAt < 10 * 60_000) return;
     this.lastReseedLookAt = now;
     if (!hasLibraryFiles(s.librarySeed)) return;
     for (const r of this.recs.values()) {
@@ -1400,6 +1434,7 @@ export class SandboxPool {
       if (a.busy || now - a.lastActivityMs < days * 86_400_000) continue;
       const stale = await staleUnityLibraries([r.path], days, now, 0);
       if (!stale.length) continue;
+      if (this.seedTrimming) return; // w8391: the daemon began trimming the seed during the look above
       this.reseeding = true;
       void this.reseed(r, s.librarySeed, s.librarySeedCopy, stale[0].days).finally(() => (this.reseeding = false));
       return;
