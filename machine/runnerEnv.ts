@@ -31,12 +31,13 @@
 // never while a worker runs under it, its log says busy, a bench turn or the load gate holds it suspended, or it cooled
 // less than COOLDOWN_MS. An operations runner (ff-ops-runner, the deploy route) gets its configuration but is never
 // restarted: it takes it at its next start. Every failure is said once and changes nothing else: no agent waits on this.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
+import { presentAt } from '../server/fsLink.ts';
 import { HOOK_ENV_VAR, type HookEnv, readRunnerEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
@@ -713,20 +714,25 @@ export function envTempFile(file: string, workerRoot: string, pid: number = proc
 export function keepOriginal(workerRoot: string, name: string, file: string, ext: string, text?: string) {
   const dir = path.join(workerRoot, 'tmp', 'runner-env');
   const keep = path.join(dir, `${name.replace(/[^\w.-]/g, '_')}${ext}.orig`);
-  if (fs.existsSync(keep)) return;
-  // w8300: `text` is the file as already read (as a regular file only): kept as it is, never copied again by path, which
-  // would follow a link swapped in since the read
   if (text !== undefined) {
+    // w8300: `text` is the file as already read (as a regular file only): kept as it is, never copied again by path, which
+    // would follow a link swapped in since the read. Written under an own random name and hard-linked into place: a link at
+    // the keep name, dangling or not, answers EEXIST and is never followed (Windows' 'wx' follows a dangling file symlink,
+    // measured on windows.yml for #1988; the pattern of compileCachePorts.ts, w8234), and anything there counts as kept.
+    if (presentAt(keep)) return;
     fs.mkdirSync(dir, { recursive: true });
+    const own = `${keep}.new-${randomBytes(6).toString('hex')}`;
     try {
-      fs.writeFileSync(keep, text, { flag: 'wx' });
-    } catch (e) {
-      // something already at the keep name (a dangling link included): counted as kept, never written through or blocking configure
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      fs.writeFileSync(own, text, { flag: 'wx' });
+      fs.linkSync(own, keep);
+    } catch {
+      // EEXIST: kept already; a file system with no hard links or a full disk: no .orig this time, never a failed configure
+    } finally {
+      fs.rmSync(own, { force: true });
     }
     return;
   }
-  if (!fs.existsSync(file)) return;
+  if (fs.existsSync(keep) || !fs.existsSync(file)) return;
   fs.mkdirSync(dir, { recursive: true });
   fs.copyFileSync(file, keep);
 }
@@ -857,11 +863,10 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       // w8300: read as a regular file only (a link or a junction at .env is refused), and the original kept from that text
       const text = readRunnerEnv(file)?.text;
       if (text !== undefined) keepOriginal(workerRoot!, r.name, file, '.env', text);
-      const tmp = envTempFile(file, workerRoot!);
+      // w8300: the temp sits in the job-writable runner folder: a random part, so no job can plant a link at its name first
+      // (a name a job can guess could be a dangling link, which Windows' 'wx' follows), and made fresh ('wx')
+      const tmp = `${envTempFile(file, workerRoot!)}-${randomBytes(6).toString('hex')}`;
       try {
-        // w8300: the temp sits in the job-writable runner folder: whatever is planted at its name is unlinked, then it is
-        // made fresh ('wx', O_EXCL: a link planted again is refused, never written through)
-        fs.rmSync(tmp, { force: true });
         fs.writeFileSync(tmp, withEnv(text, want, platform), { flag: 'wx' });
         fs.renameSync(tmp, file);
       } catch (e) {

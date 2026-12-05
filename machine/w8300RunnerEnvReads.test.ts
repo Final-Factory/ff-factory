@@ -246,7 +246,9 @@ test('runnerEnv (Windows ops): configure never writes through a link planted at 
     fs.writeFileSync(env, 'PATH=a\n');
     const secret = path.join(path.dirname(t.target), 'secret');
     fs.writeFileSync(secret, 'SECRET=1\n');
+    // a link at the name a job could guess (the writer's name without the random part), and a dangling one beside it
     fs.symlinkSync(secret, envTempFile(env, workerRoot), 'file');
+    fs.symlinkSync(path.join(path.dirname(t.target), 'nowhere-tmp'), `${envTempFile(env, workerRoot)}-000000000000`, 'file');
     // a dangling link at the keep name: counted as kept, configure goes on
     const keepDir = path.join(workerRoot, 'tmp', 'runner-env');
     fs.mkdirSync(keepDir, { recursive: true });
@@ -255,6 +257,8 @@ test('runnerEnv (Windows ops): configure never writes through a link planted at 
     await ops.configure({ name: 'runner', root: t.root }, [['A', '1']]);
     assert.equal(fs.readFileSync(secret, 'utf8'), 'SECRET=1\n', 'the temp link target is untouched');
     assert.equal(fs.existsSync(path.join(path.dirname(t.target), 'nowhere')), false, 'nothing written through the keep link');
+    assert.equal(fs.existsSync(path.join(path.dirname(t.target), 'nowhere-tmp')), false, 'nothing written through the dangling link');
+    assert.ok(fs.readdirSync(t.root).every((f) => !/\.ff-tmp-[0-9a-f]{8}-\d+-[0-9a-f]{12}$/.test(f) || f.endsWith('-000000000000')), 'no temp of configure left behind');
     assert.ok(!fs.lstatSync(env).isSymbolicLink());
     assert.match(fs.readFileSync(env, 'utf8'), /A=1/);
   } finally {
