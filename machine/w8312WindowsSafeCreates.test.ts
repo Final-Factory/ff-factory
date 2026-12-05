@@ -88,21 +88,22 @@ function tryCode(fn: () => void): string {
   }
 }
 
-const fileWriters: [string, (f: string) => void, (f: string) => string[]][] = [
-  // [what, write, the names a worker could guess beside f (the writer's old temp names)]
-  ['writeNew (workerCopy)', (f) => writeNew(f, 'new'), () => []],
-  // writeFileSafe removes nothing on its way (a rename replaces the old file), so nothing is planted for it here: the link
-  // at its name is the test below
-  ['writeFileSafe (workerCopy)', (f) => writeFileSafe(f, 'new'), () => []],
-  ['writeOwn (workerIsolation)', (f) => void writeOwn(f, 'new'), () => []],
-  ['writeFresh (fsLink)', (f) => writeFresh(f, 'new'), (f) => [`${f}.${process.pid}.tmp`]],
-  ['writeFresh rename (fsLink)', (f) => writeFresh(f, 'new', true), (f) => [`${f}.${process.pid}.tmp`]],
-  ['writeTextAtomic (hookRefresh)', (f) => writeTextAtomic(f, 'new\n', false), (f) => [`${f}.ff-refresh-${process.pid}`]],
+const win = process.platform === 'win32';
+const fileWriters: [string, (f: string) => void, (f: string) => string[], boolean][] = [
+  // [what, write, the names a worker could guess beside f (the writers' old temp names), whether it removes something on its
+  // way here, so a plant must land]. writeFileSafe, and writeNew on Windows (which is writeFileSafe there), remove nothing
+  // on success (a rename replaces the old file): the link at their name is the tests below.
+  ['writeNew (workerCopy)', (f) => writeNew(f, 'new'), () => [], !win],
+  ['writeFileSafe (workerCopy)', (f) => writeFileSafe(f, 'new'), () => [], false],
+  ['writeOwn (workerIsolation)', (f) => void writeOwn(f, 'new'), () => [], true],
+  ['writeFresh (fsLink)', (f) => writeFresh(f, 'new'), (f) => [`${f}.${process.pid}.tmp`], true],
+  ['writeFresh rename (fsLink)', (f) => writeFresh(f, 'new', true), (f) => [`${f}.${process.pid}.tmp`], true],
+  ['writeTextAtomic (hookRefresh)', (f) => writeTextAtomic(f, 'new\n', false), (f) => [`${f}.ff-refresh-${process.pid}`], true],
 ];
 
 async function fileWritersMakeNoX(t: TestContext, kind: Kind) {
   // one subtest per writer, so a writer that makes X never hides how the next one does
-  for (const [what, write, guessable] of fileWriters) {
+  for (const [what, write, guessable, removes] of fileWriters) {
     await t.test(what, (st) => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8312-'));
       try {
@@ -114,7 +115,7 @@ async function fileWritersMakeNoX(t: TestContext, kind: Kind) {
           return tryCode(() => write(f));
         });
         st.diagnostic(`${process.platform} ${kind} ${what}: threw ${threw}, planted ${planted}, X made: ${fs.existsSync(x)}`);
-        if (!what.startsWith('writeFileSafe')) assert.ok(planted > 0, `no ${kind} was planted for ${what}: the race was never run`);
+        if (removes) assert.ok(planted > 0, `no ${kind} was planted for ${what}: the race was never run`);
         assert.equal(fs.existsSync(x), false, `${what} made X through a planted ${kind}`);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -142,6 +143,14 @@ test('w8312 writers: a dangling link already at the name is replaced, never foll
         const threw = tryCode(() => write(f));
         t.diagnostic(`${process.platform} ${kind} at the name, ${what}: threw ${threw}, X made: ${fs.existsSync(x)}`);
         assert.equal(fs.existsSync(x), false, `${what} made X through a ${kind} at its name`);
+        if (threw === 'nothing') assert.equal(fs.readFileSync(f, 'utf8').replace(/\n$/, ''), 'new', `${what}: the link replaced by the file`);
+        // again with a link planted after every remove: the remove of the link at the name (writeFileSafe's rmdir of a
+        // junction on Windows) is raced too
+        fs.rmSync(f, { recursive: true, force: true });
+        fs.symlinkSync(x, f, kind);
+        const again = plantingAfterRemoves(kind, x, () => tryCode(() => write(f)));
+        t.diagnostic(`${process.platform} ${kind} at the name, raced, ${what}: threw ${again.out}, planted ${again.planted}, X made: ${fs.existsSync(x)}`);
+        assert.equal(fs.existsSync(x), false, `${what} made X through a ${kind} at its name, raced`);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
