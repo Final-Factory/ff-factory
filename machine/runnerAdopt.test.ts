@@ -303,6 +303,8 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
   const d: RunnerAdoptDeps = {
     machine: 'lothlaptop',
     root,
+    // the adoption's own steps, tested as they were before w8413 banned CI runners there (the ban: its own test below)
+    noCi: () => undefined,
     expectSha: sha(SCRIPT),
     fetchScript: async (tok) => {
       calls.push(`fetch ${tok ?? '-'}`);
@@ -461,8 +463,17 @@ test('refusals: no profile, a listener in the source, a target nobody runs, no r
     };
     assert.match((await run({ machine: 'beast' })).text, /beast has no runner profile/);
     assert.equal(RunnerAdopt.offered('beast'), false);
-    assert.equal(RunnerAdopt.offered('lothlaptop'), true);
+    // w8413: lothlaptop has a profile but runs no CI runner, so it offers no adoption
+    assert.equal(RunnerAdopt.offered('lothlaptop'), false);
     assert.equal(RunnerAdopt.offered('constructor'), false);
+    // w8413: the daemon's own ban (no noCi override) refuses lothlaptop before anything is fetched, run or copied
+    {
+      const { d, calls } = fakeDeps(root);
+      const r = await new RunnerAdopt({ ...d, noCi: undefined }).adopt(NAME, 'w');
+      assert.equal(r.state, 'refused');
+      assert.match(r.text, /lothlaptop runs no CI runner .*LothLaptop takes no build or test work.*: ffu-lothlaptop-1 is not adopted/);
+      assert.ok(!calls.some((c) => !c.startsWith('log ')), calls.join('; '));
+    }
     const inSource = await run({ listeningIn: [source] });
     assert.equal(inSource.state, 'refused');
     assert.match(inSource.text, /listens in .*end it first/);

@@ -39,6 +39,7 @@ function world(
     exists?: (p: string) => boolean;
     state?: PlaceState;
     listeners?: { pid: number; root: string; busy?: boolean }[];
+    never?: string;
   } = {},
 ) {
   let now = 1_000_000;
@@ -82,6 +83,7 @@ function world(
     exists: o.exists ?? (() => false),
     log: (l) => lines.push(l),
     mode: () => mode,
+    never: () => o.never,
     move: {
       ops,
       census,
@@ -294,6 +296,20 @@ test('a moved runner that no listener runs for at two looks in a row is started 
   await w.place.tick();
   await w.place.tick();
   assert.deepEqual(w.steps, []);
+});
+
+test('w8413: a machine that runs no CI runner carries on no move: a moved runner with no listener is never started, under any mode', async () => {
+  const w = world({ listeners: [], exists: (p) => p === NEW, state: entry('done'), never: 'LothLaptop takes no build or test work' });
+  for (const m of ['move', 'warn', 'off'] as const) {
+    w.setMode(m);
+    await w.place.tick();
+    await w.place.tick();
+  }
+  assert.deepEqual(w.steps, []);
+  const p = world({ listeners: [], exists: (x) => x === NEW || x === OLD, state: entry('putback'), never: 'no' });
+  await p.place.tick();
+  await p.place.tick();
+  assert.deepEqual(p.steps, []);
 });
 
 test('a verified move whose old folder runs again (a reboot before its Startup file was pointed) is put back, not finished', async () => {

@@ -1,0 +1,232 @@
+// w8413: machines that run no CI runner, ffu's or the game's, ever: lothsahn's standing rule for LothLaptop ("LothLaptop takes
+// no build or test work. It shuts off (overheats) when our work runs on it"). On 2026-12-05 its four ffu runners
+// (ffu-lothlaptop-1..4, adopted by w7643 and w7959) ran four ffu gate builds at once, its CPU went to 93-94% (the portal's
+// placement lines, 08:49-08:50Z), and it stopped answering at about 08:50:44Z; three gate jobs died with it.
+//
+// The rule lives here, in the daemon's own code, not in daemon.json or the portal's config: an update's machine standard heal
+// raises daemon.json's runner modes again (shared/machineStandard.ts), and a portal hold lapses after 12 h without the portal
+// (loadRunners.ts HOLD_LAPSE_MS) and resumes a suspended listener for 10 minutes a week (RECONNECT_AFTER_MS), when it may take
+// a job. A machine named here:
+//   - never starts, revives, adopts, places or re-points a runner: the daemon's RunnerEnv, LoadGate, host guard, RunnerAdopt,
+//     RunnerPlace and RunnerStart are gated by noCiRunnersWhy (machine/daemon.ts);
+//   - stops the ones it finds (NoCiRunners below, a first look 5 s after the daemon starts, then every 10 minutes): every
+//     scheduled task that starts one is disabled, every Runner.Listener and Runner.Worker
+//     whose path shows a runner folder (bin\Runner.*.exe, run.cmd beside bin) is ended (a job it
+//     runs then fails on GitHub), and the registration files (REGISTRATION_FILES) of each runner under the worker root are
+//     set aside under a .no-ci-w8413 name in the same folder, so neither a task enabled again by hand nor run.cmd can connect
+//     it. Nothing is deleted: a person who lifts the rule renames them back. A listener the daemon cannot see the path of (one
+//     run elevated or as a service) is counted and said, not ended.
+// An operations runner (its folder holds benchRunners.ts OPS_RUNNER_MARK) is not a CI runner: it takes FF Factory's deploys,
+// never a build or test job, and is left alone.
+//
+// The GitHub registrations themselves are removed by an organization admin (the vault's GitHub tokens read runners only,
+// docs/vault.md "Self-hosted runners (organization)": Read-only). Until then they stay offline: GitHub gives a job only to an
+// online runner, and removes a self-hosted runner that has not connected for 14 days by itself.
+import { OPS_RUNNER_MARK } from './benchRunners.ts';
+
+/** The machines that run no CI runner, by daemon id, with whose rule it is. Lifting one is a PR that removes its line. */
+export const NO_CI_RUNNERS: Readonly<Record<string, string>> = {
+  lothlaptop: 'lothsahn\'s standing rule: "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it" (w8413)',
+};
+
+/** Why this machine runs no CI runner, or undefined when it may run them. */
+export function noCiRunnersWhy(machine: string | undefined): string | undefined {
+  const id = machine?.toLowerCase();
+  return id && Object.hasOwn(NO_CI_RUNNERS, id) ? NO_CI_RUNNERS[id] : undefined;
+}
+
+/** The suffix a set-aside registration file gets (a second set-aside the same file adds the time after it). */
+export const SET_ASIDE = '.no-ci-w8413';
+/** The registration files a runner connects with. */
+export const REGISTRATION_FILES = ['.runner', '.credentials', '.credentials_rsaparams', '.runner_migrated', '.credentials_migrated'] as const;
+/** How deep below <root>\\sandboxes the script looks for an ffu-runners folder (runnerAdopt.ts SEARCH_DEPTH's). */
+export const WALK_DEPTH = 4;
+/** The first look after the daemon starts, then the period. */
+export const FIRST_LOOK_MS = 5_000;
+export const LOOK_EVERY_MS = 10 * 60_000;
+
+/** A worker root the script takes: a plain path on a drive letter (a whitelist, as hostGuard.ts runnerRestartScript's). */
+export function plainWinRoot(root: string): string | undefined {
+  const win = root.replace(/\//g, '\\').replace(/\\+$/, '');
+  return /^[a-z]:\\[A-Za-z0-9 _.\\-]+$/i.test(win) ? win : undefined;
+}
+
+/**
+ * The Windows script: find this machine's runners (the folders under <root>\ffu-runners and any ffu-runners up to WALK_DEPTH
+ * folders below <root>\sandboxes that hold a registration or a listener, and the folder of every Runner.Listener or
+ * Runner.Worker that runs, wherever it is), disable each scheduled task that starts one, end each listener and worker, and set
+ * each registration under the root aside. An operations runner's folder and tasks are skipped. One tab-separated line per thing
+ * it did or could not do: task-disabled, task-failed, tasks-failed, stopped, stop-failed, set-aside (from, to),
+ * set-aside-failed, outside, unseen; and a last `runners` line with how many runner folders it found. Prints nothing else,
+ * exits 0 unless PowerShell itself fails.
+ */
+export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): string {
+  const win = plainWinRoot(root);
+  if (!win) throw new Error(`${root} is not a plain worker root on a drive letter`);
+  // filesOnly: the runner folders under the root and their registrations, no process and no task (the Windows test's: on
+  // GitHub's runner the tasks and the listener are CI's own)
+  const all = !o.filesOnly;
+  return [
+    `$ErrorActionPreference = 'Continue'`,
+    `$root = '${win}'`,
+    `$mark = '${OPS_RUNNER_MARK}'`,
+    `function IsOps($d) { $d -and (Test-Path -LiteralPath (Join-Path $d $mark)) }`,
+    `function Under($d) { $d.StartsWith($root + '\\', [StringComparison]::OrdinalIgnoreCase) }`,
+    `$dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
+    `$ops = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
+    // the runner homes: <root>\ffu-runners and any ffu-runners up to ${WALK_DEPTH} folders below <root>\sandboxes (w7643's
+    // were in a worker's folder), walked by hand so a junction or symlink is never followed
+    `$homes = @(Join-Path $root 'ffu-runners')`,
+    `$walk = New-Object 'System.Collections.Generic.Queue[object]'`,
+    `$walk.Enqueue(@{ p = (Join-Path $root 'sandboxes'); n = 0 })`,
+    `while ($walk.Count) {`,
+    `  $w = $walk.Dequeue()`,
+    `  foreach ($c in @(Get-ChildItem -LiteralPath $w.p -Directory -ErrorAction SilentlyContinue)) {`,
+    `    if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }`,
+    `    if ($c.Name -eq 'ffu-runners') { $homes += $c.FullName } elseif ($w.n -lt ${WALK_DEPTH - 1}) { $walk.Enqueue(@{ p = $c.FullName; n = $w.n + 1 }) }`,
+    `  }`,
+    `}`,
+    `foreach ($h in $homes) { foreach ($c in @(Get-ChildItem -LiteralPath $h -Directory -ErrorAction SilentlyContinue)) {`,
+    `  if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }`,
+    `  if (IsOps $c.FullName) { [void]$ops.Add($c.FullName); continue }`,
+    `  if ((Test-Path -LiteralPath (Join-Path $c.FullName '.runner')) -or (Test-Path -LiteralPath (Join-Path $c.FullName '.runner_migrated')) -or (Test-Path -LiteralPath (Join-Path $c.FullName 'bin\\Runner.Listener.exe'))) { [void]$dirs.Add($c.FullName) }`,
+    `} }`,
+    // the folder of every listener and worker that runs (a runner outside the root too): <folder>\bin\Runner.*.exe with a
+    // run.cmd beside bin, and not an operations runner's
+    all ? `$all = @(Get-Process -Name Runner.Listener,Runner.Worker -ErrorAction SilentlyContinue)` : `$all = @()`,
+    `$procs = @()`,
+    `$unseen = 0`,
+    `foreach ($p in $all) {`,
+    `  if (-not $p.Path) { $unseen++; continue }`,
+    `  $bin = Split-Path $p.Path -Parent; $d = Split-Path $bin -Parent`,
+    `  if ((Split-Path $bin -Leaf) -ne 'bin' -or -not (Test-Path -LiteralPath (Join-Path $d 'run.cmd'))) { $unseen++; continue }`,
+    `  if (IsOps $d) { [void]$ops.Add($d); continue }`,
+    `  [void]$dirs.Add($d); $procs += $p`,
+    `}`,
+    // 1. the scheduled tasks that start one: their action names one of the folders, or a runner's run.cmd or listener; never
+    // one that names an operations runner's folder (its folder is in Arguments: conhost ... cd /d <folder> && run.cmd)
+    `$tasks = @()`,
+    all
+      ? `try { $tasks = @(Get-ScheduledTask -ErrorAction Stop) } catch { "tasks-failed\`t$($_.Exception.Message)" }`
+      : `# no tasks in the files-only form`,
+    `$esc = { param($d) [regex]::Escape($d) + '(?![\\w.-])' }`,
+    `foreach ($t in $tasks) {`,
+    `  $a = (($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ')`,
+    `  $isOps = $false`,
+    `  foreach ($d in $ops) { if ($a -match (& $esc $d)) { $isOps = $true; break } }`,
+    `  if ($isOps) { continue }`,
+    `  $hit = $false`,
+    `  foreach ($d in $dirs) { if ($a -match (& $esc $d)) { $hit = $true; break } }`,
+    `  if (-not $hit) { $hit = $a -match '(?i)Runner\\.Listener\\.exe|\\\\ffu-runners\\\\' }`,
+    `  if ($hit -and $t.State -ne 'Disabled') { try { Disable-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null; "task-disabled\`t$($t.TaskPath)$($t.TaskName)" } catch { "task-failed\`t$($t.TaskPath)$($t.TaskName)\`t$($_.Exception.Message)" } }`,
+    `}`,
+    // 2. set each registration under the root aside, never deleted (a folder outside the root is only reported)
+    `foreach ($d in $dirs) {`,
+    `  if (-not (Under $d)) { "outside\`t$d"; continue }`,
+    `  foreach ($n in ${REGISTRATION_FILES.map((f) => `'${f}'`).join(',')}) {`,
+    `    $f = Join-Path $d $n`,
+    `    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }`,
+    `    $to = $f + '${SET_ASIDE}'`,
+    `    if (Test-Path -LiteralPath $to) { $to = $to + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }`,
+    `    try { Move-Item -LiteralPath $f -Destination $to -ErrorAction Stop; "set-aside\`t$f\`t$to" } catch { "set-aside-failed\`t$f\`t$($_.Exception.Message)" }`,
+    `  }`,
+    `}`,
+    // 3. end each listener and worker of those folders, wherever they are (after the set-aside, so one that relaunches finds no registration)
+    `foreach ($p in $procs) { try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; "stopped\`t$($p.Name)\`t$($p.Id)\`t$(Split-Path (Split-Path $p.Path -Parent) -Parent)" } catch { "stop-failed\`t$($p.Name)\`t$($p.Id)\`t$($_.Exception.Message)" } }`,
+    `if ($unseen) { "unseen\`t$unseen" }`,
+    `"runners\`t$($dirs.Count)"`,
+  ].join('\n');
+}
+
+/** What one look did, read from the script's lines. */
+export interface NoCiLook {
+  runners: number;
+  did: string[];
+  failed: string[];
+  /** What it could not look at or act on (listeners without a path, tasks it could not list, folders outside the root). */
+  blind: string[];
+}
+
+export function parseNoCiOut(out: string): NoCiLook {
+  const look: NoCiLook = { runners: 0, did: [], failed: [], blind: [] };
+  for (const raw of out.split(/\r?\n/)) {
+    const f = raw.trim().split('\t');
+    const what = f[0];
+    if (what === 'runners') look.runners = Number(f[1]) || 0;
+    else if (what === 'task-disabled') look.did.push(`disabled scheduled task ${f[1]}`);
+    else if (what === 'stopped') look.did.push(`ended ${f[1]} ${f[2]} in ${f[3]}`);
+    else if (what === 'set-aside') look.did.push(`set ${f[1]} aside as ${f[2] || f[1] + SET_ASIDE}`);
+    else if (what === 'unseen') look.blind.push(`${f[1]} Runner.Listener or Runner.Worker process(es) whose folder this daemon cannot see (run elevated, as a service, or not in a runner's bin folder) were not ended`);
+    else if (what === 'tasks-failed') look.blind.push(`could not list the scheduled tasks: ${f.slice(1).join(' ')}`);
+    else if (what === 'outside') look.blind.push(`runner folder ${f[1]} is outside the worker root: its listener is ended, its registration left as it is`);
+    else if (what === 'task-failed' || what === 'stop-failed' || what === 'set-aside-failed') look.failed.push(f.slice(1).join(' '));
+  }
+  return look;
+}
+
+export interface NoCiRunnersDeps {
+  machine: string | undefined;
+  platform: NodeJS.Platform;
+  root: string | undefined;
+  /** Runs a PowerShell script; resolves with its exit code and output. */
+  powershell(script: string): Promise<{ code: number; out: string; err: string }>;
+  log(line: string): void;
+}
+
+/** The daemon's look at a machine that runs no CI runner (w8413): stops and disables what it finds, says what it did. */
+export class NoCiRunners {
+  private readonly d: NoCiRunnersDeps;
+  private saidIdle = false;
+  private saidSkip = false;
+  private lastFail = '';
+  private said = new Set<string>();
+  private running = false;
+  constructor(d: NoCiRunnersDeps) {
+    this.d = d;
+  }
+
+  /** Whether this machine runs no CI runner. */
+  get on(): boolean {
+    return !!noCiRunnersWhy(this.d.machine);
+  }
+
+  async tick(): Promise<NoCiLook | undefined> {
+    const why = noCiRunnersWhy(this.d.machine);
+    if (!why || this.running) return undefined;
+    const say = (line: string) => this.d.log(`no ci runners: ${line}`);
+    const win = this.d.platform === 'win32' && this.d.root ? plainWinRoot(this.d.root) : undefined;
+    if (!win) {
+      if (!this.saidSkip) say(`${this.d.machine} runs no CI runner (${why}), but this daemon cannot look for one here (${this.d.platform === 'win32' ? `worker root ${this.d.root ?? 'unset'} is not a plain path on a drive letter` : `not Windows`}); the daemon starts and restarts none, but nothing here stops one a unit or a person starts`);
+      this.saidSkip = true;
+      return undefined;
+    }
+    this.running = true;
+    try {
+      const r = await this.d.powershell(noCiScript(win));
+      if (r.code !== 0) {
+        const text = (r.err || r.out || `exit ${r.code}`).trim().slice(0, 300);
+        if (text !== this.lastFail) say(`the look failed: ${text}; tried again in ${LOOK_EVERY_MS / 60_000} min`);
+        this.lastFail = text;
+        return undefined;
+      }
+      this.lastFail = '';
+      const look = parseNoCiOut(r.out);
+      for (const x of look.did) say(`${x} (${why})`);
+      // a failure or a blind spot is said once while it lasts, not every 10 minutes
+      const now = new Set<string>();
+      for (const x of look.failed) now.add(`could not: ${x.slice(0, 300)}; tried again every ${LOOK_EVERY_MS / 60_000} min`);
+      for (const x of look.blind) now.add(x.slice(0, 300));
+      for (const x of now) if (!this.said.has(x)) say(x);
+      this.said = now;
+      const quiet = !look.did.length && !look.failed.length;
+      if (quiet && !this.saidIdle) say(`${this.d.machine} runs no CI runner (${why}): ${look.runners} runner folder(s) here, ${look.blind.length ? 'those under the worker root can neither start nor connect (see the lines above for what it could not see or reach)' : 'none can start or connect'}`);
+      this.saidIdle = quiet;
+      return look;
+    } catch (e) {
+      say(`the look failed: ${(e as Error).message.slice(0, 300)}`);
+      return undefined;
+    } finally {
+      this.running = false;
+    }
+  }
+}
