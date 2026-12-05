@@ -980,7 +980,10 @@ export class SandboxPool {
           // may carry the BuildCache and BurstCache it grew over days: those stay behind (w898, 4.8-12.7 GB each on lothdesktop).
           // w8391: never while the daemon trims the seed (its trim gives up after TRIM_DEFAULTS.timeoutMs); no await between the
           // look and the count, so a trim cannot start in between.
+          if (this.seedTrimming) step('waiting for the daemon to finish trimming the Library seed (at most 10 min)');
           while (this.seedTrimming && !signal.aborted) await new Promise((res) => setTimeout(res, 2_000));
+          signal.throwIfAborted();
+          step(`copying the warm Library from ${src} (a few minutes)`);
           this.seedCopies++;
           try {
             await this.d.copyTree(src, path.join(r.path, 'Library'), signal, settings.librarySeedCopy, src === settings.librarySeed ? undefined : LIBRARY_CACHES);
