@@ -294,7 +294,8 @@ for (const [what, hold] of [
     const t0 = Date.now();
     sessions.drain(t0);
     for (const at of [t0 + MOVE_AFTER_MS + 1000, t0 + HOME_WAIT_MS + MOVE_AFTER_MS + 1000, t0 + 3 * HOME_WAIT_MS]) {
-      // The night is reported afresh each drain, as the daemon's stats every 15 s keep it (LONG_RUN_FRESH_MS).
+      // The night is reported with each drain, as the daemon's stats every 15 s keep it (its freshness, LONG_RUN_FRESH_MS, is
+      // tested in orchestratorsWaits.test.ts w8417).
       report(at);
       pushed();
       sessions.drain(at);

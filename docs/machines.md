@@ -614,10 +614,12 @@ it running, mid-turn or idle. The next daemon takes it back.
   message after the night. The daemon holds its own restage too (`restageIfOther`), and the idle reap keeps it (`keepIdle`).
   The moves of its work to another computer hold too (w8425, `MoveFacts.longRun` in server/resumeMove.ts `moveDecision`):
   the w2046 room move fires on machine load as well ("N agents mid-turn on X", by the portal's count or its daemon's
-  refusal; a test measured it moving a worker 21 s after a daemon's refusal and 921 s after the portal counted the cap
-  full), and the deploy move (w5328) and the timed pre-empt decide there too. Its message waits for a seat on its own
-  computer, and goes to the process it has. This does not keep a night through a stop someone asks for, a pause, a usage
-  limit, a crash, or an away move (its computer offline past the grace: its report is stale by then).
+  refusal; in a test it moved a worker with a night at the first drain past MOVE_AFTER_MS after a daemon's refusal, and
+  past the w5942 home wait after the portal counted the cap full). Its message now waits for a seat on its own computer
+  and goes to the process it has. The deploy move (w5328) decides there too and resumes it where it is; the timed
+  pre-empt (`preemptVerdict`, a worker with no request left included) and the w3507 reclaim (`reclaimHold`) leave it be. This does not keep a night through a stop someone asks for, a pause, a usage
+  limit, a crash, an away move (its computer offline past the grace: its report is stale by then), a w2079 hand-over
+  of all its requests to other workers, a dispatcher's `stop_agent` (with `move_to` or not) or the w1668 urgent seat clearing.
   The daemon-run route that takes the night out of the worker's tree is w6367 (`longRuns` in daemon.json, Windows,
   [worker-fence.md](worker-fence.md)).
 - **A restart on new code starts a new host** (w2625). A host keeps its loaded code (`LOADED_CODE`, machine/VERSION) and

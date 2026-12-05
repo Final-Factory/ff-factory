@@ -5514,7 +5514,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       benchHeld: !r && !!sb?.path && benchLockIn(this.machines.statsOf(info.machineId!)?.benchLock, sb.path),
       ...(() => {
         const night = this.machines.longRunOf(info.machineId!, info.id);
-        return night ? { longRun: night } : {};
+        // Its name only ("night 2026-12-05 (w8398)"): the step and attempt change through the night, and the stay line with them
+        // would log and save the queue again at each step.
+        return night ? { longRun: night.split(',')[0] } : {};
       })(),
       requests: reqs.map((w) => {
         const legs = w.pair?.started?.legs ?? [];
@@ -6032,6 +6034,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (isMidTurn(info) || info.pendingPermissions.length) return { stays: 'it is mid-turn (a worker is never interrupted; it can move after its turn)' };
     if (info.turns === 0 && !info.sdkSessionId) return { stays: 'it is starting' };
     if (this.roomMoving.has(info.id) || this.handing.has(`${info.machineId}/${sb.id}`)) return { stays: 'it is being moved already' };
+    // w8425: before the release of a worker with no request left: a stop ends a night under its process (w8414).
+    const night = this.machines.longRunOf(info.machineId!, info.id);
+    if (night) return { stays: `${night.split(',')[0]} runs under its process (w8425)` };
     const reqs = this.openWorkOf(info);
     const special = reqs.find((w) => w.timedLeg || w.pair);
     if (special) return { stays: `${special.id} is ${special.timedLeg ? 'a timed leg' : 'a pair run'}` };
@@ -6140,6 +6145,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const ex = this.benchPriorities(info.machineId!)[info.id]?.exempt;
     if (ex) return ex === 'approved' ? `${info.id} has a person-approved bench turn` : `${info.id} is the nightly`;
     if (this.liveHub?.running(info.id)) return `${info.id}'s Live view is up`;
+    // w8425: its sandbox is not reclaimed while a night runs under its process (keepIdle would refuse the stop anyway).
+    const night = this.machines.longRunOf(info.machineId!, info.id);
+    if (night) return `${night.split(',')[0]} runs under ${info.id}'s process (w8425)`;
     const st = this.machines.statsOf(info.machineId!);
     if (sb.path && benchLockIn(st?.benchLock, sb.path)) return 'a timed run from it holds the bench lock';
     const u = st?.unity;

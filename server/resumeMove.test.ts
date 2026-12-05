@@ -90,9 +90,10 @@ test('it stays, saying why, when the work truly needs its own computer', () => {
   }
 });
 
-test('w8425: a night holds only a live process: a released worker, or one whose computer is away, moves as before', () => {
-  const night = 'night 2026-12-05 (w8398), pid 58300';
-  assert.ok('move' in moveDecision(facts({ longRun: night, released: true })));
+test('w8425: a night holds a live worker whose sandbox was released too; one whose computer is away moves as before', () => {
+  const night = 'night 2026-12-05 (w8398)';
+  const d = moveDecision(facts({ longRun: night, released: true }));
+  assert.ok('stay' in d && /runs under its process \(w8425\)/.test(d.stay), JSON.stringify(d));
   assert.ok('move' in moveDecision(facts({ longRun: night, released: false, git: { upstream: 'origin/w1891-roundrobin-belt-output', ahead: 0, dirty: 0, untracked: 0 }, away: 'offline for 40 min' })));
 });
 
