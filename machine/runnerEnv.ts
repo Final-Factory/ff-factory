@@ -721,14 +721,21 @@ export function keepOriginal(workerRoot: string, name: string, file: string, ext
     // measured on windows.yml for #1988; the pattern of compileCachePorts.ts, w8234), and anything there counts as kept.
     if (presentAt(keep)) return;
     fs.mkdirSync(dir, { recursive: true });
-    const own = `${keep}.new-${randomBytes(6).toString('hex')}`;
+    const own = `${keep}.new-${randomBytes(12).toString('hex')}`;
+    let made = false;
     try {
-      fs.writeFileSync(own, text, { flag: 'wx' });
+      const fd = fs.openSync(own, 'wx');
+      made = true;
+      try {
+        fs.writeFileSync(fd, text);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.linkSync(own, keep);
     } catch {
       // EEXIST: kept already; a file system with no hard links or a full disk: no .orig this time, never a failed configure
     } finally {
-      fs.rmSync(own, { force: true });
+      if (made) fs.rmSync(own, { force: true }); // w8312: only our own, never a file at a name taken by chance
     }
     return;
   }
@@ -865,12 +872,20 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       if (text !== undefined) keepOriginal(workerRoot!, r.name, file, '.env', text);
       // w8300: the temp sits in the job-writable runner folder: a random part, so no job can plant a link at its name first
       // (a name a job can guess could be a dangling link, which Windows' 'wx' follows), and made fresh ('wx')
-      const tmp = `${envTempFile(file, workerRoot!)}-${randomBytes(6).toString('hex')}`;
+      // w8312: 24 random hex characters (12 bytes), as every such temp (w8299); removed on failure only if this call made it
+      const tmp = `${envTempFile(file, workerRoot!)}-${randomBytes(12).toString('hex')}`;
+      let made = false;
       try {
-        fs.writeFileSync(tmp, withEnv(text, want, platform), { flag: 'wx' });
+        const fd = fs.openSync(tmp, 'wx');
+        made = true;
+        try {
+          fs.writeFileSync(fd, withEnv(text, want, platform));
+        } finally {
+          fs.closeSync(fd);
+        }
         fs.renameSync(tmp, file);
       } catch (e) {
-        fs.rmSync(tmp, { force: true });
+        if (made) fs.rmSync(tmp, { force: true });
         throw e;
       }
     },
