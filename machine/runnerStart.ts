@@ -14,6 +14,8 @@
 // (winStartsOnly); a pointer already standard is never written (cmd reads a batch file by offset), the original kept once in <root>/tmp/runner-start/, the new text written
 // beside and renamed over it. Nothing is restarted: the new entry runs at the next logon. daemon.json runnerStart "warn"
 // only says what it would change, "off" does nothing.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { checkFolder, namesRoot } from './runnerMove.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
@@ -264,10 +266,14 @@ export function pointEntry(platform: PlacePlatform, text: string, startFile: str
 
 export interface StartIo {
   read(p: string): string | undefined;
+  /**
+   * Makes p, a new file, with text: never over an existing name and never through a link at it (open 'wx'); a file it
+   * made and could not finish it removes itself, so a throw means nothing of its own is left at p (w8349).
+   */
   write(p: string, text: string): void;
   mkdir(p: string): void;
   rename(from: string, to: string): void;
-  /** Removes a leftover <file>.tmp after a failed write or rename; an error of its own is ignored. */
+  /** Removes a temp writeOver made, after a failed chmod or rename; an error of its own is ignored. */
   remove?(p: string): void;
   /** POSIX only: makes the file 0755. */
   chmod?(p: string): void;
@@ -275,26 +281,63 @@ export interface StartIo {
   executable?(p: string): boolean;
 }
 
+/** The daemon's StartIo on the real file system (machine/daemon.ts). */
+export const fsStartIo: StartIo = {
+  read: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined),
+  write: (p, text) => {
+    const fd = fs.openSync(p, 'wx');
+    try {
+      try {
+        fs.writeFileSync(fd, text);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e) {
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // gone already; the write's own error is the one said
+      }
+      throw e;
+    }
+  },
+  mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
+  rename: (a, b) => fs.renameSync(a, b),
+  remove: (p) => fs.unlinkSync(p),
+  chmod: (p) => fs.chmodSync(p, 0o755),
+  executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
+};
+
 export type EnsureResult = 'same' | 'written' | `failed: ${string}`;
 
-/** Writes `text` to `file` through <file>.tmp and a rename (a power cut leaves the old file or the new one); throws. */
-function writeOver(io: StartIo, file: string, text: string, exec: boolean) {
-  const tmp = `${file}.tmp`;
+/**
+ * Writes `text` to `file` through a new temp beside it and a rename (a power cut leaves the old file or the new one); throws.
+ * The temp's name is random (<file>.<24 hex>.tmp) and made exclusively (io.write): the folders it writes in (the host
+ * folder's runner-start, <root>/tmp/runner-start, the Startup folder or the unit's) a CI job of the same user can write,
+ * and on Windows an exclusive create at a planted junction or dangling file symlink makes the link's target (w8299, w8312),
+ * so a fixed <file>.tmp was a name to plant one at (w8349). Only a temp this call made is removed.
+ */
+export function writeOver(io: StartIo, file: string, text: string, exec: boolean) {
+  const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
+  let made = false;
   try {
     io.write(tmp, text);
+    made = true;
     if (exec) io.chmod?.(tmp);
     io.rename(tmp, file);
   } catch (e) {
-    try {
-      io.remove?.(tmp);
-    } catch {
-      // the write's own error is the one said
+    if (made) {
+      try {
+        io.remove?.(tmp);
+      } catch {
+        // the write's own error is the one said
+      }
     }
     throw e;
   }
 }
 
-/** Writes the standard file when it is missing or differs (converging an edit), through <file>.tmp and a rename. Never throws. */
+/** Writes the standard file when it is missing or differs (converging an edit), through a random temp and a rename. Never throws. */
 export function ensureStartFile(host: string, platform: PlacePlatform, io: StartIo): EnsureResult {
   try {
     const file = startFileOf(host, platform);
