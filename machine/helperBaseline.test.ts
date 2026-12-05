@@ -361,7 +361,7 @@ test('helperFlagsFor: the hello waits only so long for the read, then answers th
   resetHelperFlags();
 });
 
-test('w8386: a program not on disk is neither counted nor reported; one a Windows Block rule beats is said apart and never asks', async () => {
+test('w8386: a program not on disk is not counted as missing or blocked, though an open rule on it is said; one a Windows Block rule beats is said apart and never asks', async () => {
   // BEAST, 2026-12-05: "ffuRules missing 8 of 12" with 6 of the 12 ffu-server paths never built. Absent ones are not counted.
   const absent = P.ffu.slice(0, 6);
   const out = answer({ sshd: 'Running', missing: [P.ffu[6], P.ffu[7]] }).replace('stale=0', `${absent.map((e) => `absent ${e}`).join('\r\n')}\r\nstale=0`);
