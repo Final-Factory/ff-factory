@@ -48,7 +48,7 @@ login, restarts if it dies, and reconnects by itself: every ~2 s for the first t
 ends at once), then backing off to 30 s; a ping every 20 s, and a dead connection is dropped after 45 s
 without a pong. Either side judges the other only on a heartbeat that ran on time: a beat that comes more than 10 s late
 means its own event loop was blocked, so it pings and judges on the next beat (`linkBeat`, `server/loopWatch.ts`; the
-portal since w1377, the daemon since w4926, after BEAST dropped eight times in 96 minutes on 2026-11-20). The daemon's own
+portal since w1377, the daemon since w4926, after BEAST dropped eight times in 96 minutes on 2026-11-20). The daemon's side beat (w8416, `machine/linkBeat.ts`, `server/sideBeat.ts`) keeps the link through a main loop held inside one long native call, which no stack read or priority reaches (BEAST, 2026-12-05: 45 to 186 s inside a file call while CPU-hog legs ran): a thread of its own POSTs `/machine/beat` `{ mainAgeMs }` with the machine's token every 10 s once the main loop is 15 s late, and the portal keeps a link whose pongs stopped while that beat is under 30 s old and the hold under 170 s (`SIDE_KEEP_MS`, just under the freeze watch's kill). Its log lines are `link beat: ...` in daemon.log and `the link is kept (w8416)` in the portal's; `FF_LINK_BEAT=off` turns the thread off. The daemon's own
 loop watch writes `event loop: blocked for N s ...: the daemon answered nothing meanwhile` to daemon.log for any block of
 5 s or more, and a 10-minute summary line. That line comes only once the block is over, so the freeze watch
 (`machine/freezeWatch.ts`, w6555) says it during one: a thread of the daemon's own, with an event loop of its own, reads a

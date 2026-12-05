@@ -2739,6 +2739,14 @@ const server = http.createServer(async (req, res) => {
         res,
       );
     }
+    // w8416: a daemon's side beat while its main loop is held (server/sideBeat.ts): its own token, nothing else.
+    if (url.pathname === '/machine/beat') {
+      const machineId = machines.authenticate(req.headers.authorization);
+      if (!machineId || !store.machines.has(machineId)) return send(res, 401, { error: 'a valid machine token is required' });
+      if (req.method !== 'POST') return send(res, 405, { error: 'POST /machine/beat' });
+      const r = machines.sideBeat(machineId, await readJson(req, 4096));
+      return send(res, r.error ? 400 : 200, r);
+    }
     // A worker install asking about itself, or leaving (w513, docs/worker-install.md): its own token, nothing else.
     if (url.pathname === '/machine/whoami' || url.pathname === '/machine/unenroll' || url.pathname === '/machine/stopping') {
       const machineId = machines.authenticate(req.headers.authorization);
