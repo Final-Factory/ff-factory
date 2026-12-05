@@ -865,7 +865,7 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     - If labelLow cannot keep `tools\low`, `tools\unity-low` or a shims folder Medium, the log says `WARNING` and the fence
       stays on; `tools\low` is then swept before every run of a copy (`LowCopies.folderCheck`).
     - Whatever was planted while the folders were still Low goes at the daemon's start, each with a `WARNING`: in
-      `tools\low` everything not named as a copy (`LOW_COPY_NAME`, `claude|node|gh-<size>-<mtime>[-<n>].exe`), so no DLL beside a copy
+      `tools\low` everything not named as a copy (`LOW_COPY_NAME`, `claude|node|gh|uv|uvx-<size>-<mtime>[-<n>].exe`, and never a copy the same daemon run made, w8447), so no DLL beside a copy
       is loaded by it; a copy's name that cannot be read (a folder, a locked file) is removed and the copy made; in
       `tools\unity-low` everything but the junctions just checked, since the daemon starts `<that folder>\<version>\Unity.exe`
       (`fencedEditorBin`). A junction is removed itself, never what it leads to (`removeEntry`). A `tools\unity-low` the

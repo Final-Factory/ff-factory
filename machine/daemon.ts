@@ -1054,7 +1054,7 @@ export class Daemon {
   private welcomed = false;
   /** Where the `unity-slot` commands are, once written (first on agents' PATH). */
   private slotBin?: string;
-  /** w5838: the Low copies of claude, node and gh, checked against their sources before each run (lowIntegrity.ts LowCopies). */
+  /** w5838: the Low copies of claude, node, gh and uv, checked against their sources before each run (lowIntegrity.ts LowCopies). */
   private lowCopies?: LowCopies;
   /** w6322: a Low copy made or checked (it may make one again) writes <root>/tools/low, the daemon's write there. */
   private asLowWrite<T>(folders: string[], f: () => T): T {
@@ -5764,6 +5764,8 @@ export class Daemon {
                 const w = await this.uvRunAs(dir, true)(uv, ['--no-config', 'cache', 'prune', '--cache-dir', dir]);
                 if ('refuse' in w) return { error: w.refuse };
                 const { out, error } = await runQuiet(w.cmd, w.argv, UV_PRUNE_TIMEOUT_MS);
+                // w8447: a spawn ENOENT says whether the program was there a moment after, so a next one shows its cause.
+                if (error && /^spawn .* ENOENT/m.test(error)) return { error: `${error} (${w.cmd} is ${fs.existsSync(w.cmd) ? 'there' : 'gone or delete-pending'} now)` };
                 return error ? { error } : { bytes: prunedBytes(out) };
               },
               log: (l) => log(l),
