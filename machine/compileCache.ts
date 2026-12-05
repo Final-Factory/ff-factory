@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pinnedSccacheReady, sccacheLayout } from '../server/agentSccache.ts';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from './compileCachePorts.ts';
 
 /**
@@ -276,7 +276,10 @@ get('/v1/health', ${ms}).then((s) => (s >= 200 && s < 300 ? get('/cache/' + proc
  */
 export const writableDir = (dir: string): boolean => {
   try {
-    fs.rmdirSync(fs.mkdtempSync(path.join(dir, '.ff-write-probe-')));
+    // a plain mkdir of a random name, not mkdtemp: the folder is the machine's cache, not the system temp (w6000's census)
+    const probe = path.join(dir, `.ff-write-probe-${process.pid}-${randomBytes(6).toString('hex')}`);
+    fs.mkdirSync(probe);
+    fs.rmdirSync(probe);
     return true;
   } catch {
     return false;
