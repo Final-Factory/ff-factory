@@ -748,10 +748,13 @@ reachable. Workers off that LAN build as they did before.
   `machine/ff-landlock.py`, which the daemon names in the runner cache file, `withRunnerFence`), macOS `sandbox-exec` with
   `(allow default)(deny file-write*)` and the same folders. The folders are the machine folder, the job's temp folder,
   its workspace and its target (and `/dev`, `/proc` on Linux, the Darwin temp and cache folders on macOS, and the job's
-  TMPDIR: on Linux FF Factory's runners set it to a folder of their own; on macOS it is the Darwin temp folder): a link
+  TMPDIR, which FF Factory's runners set to a folder of their own): a link
   planted in the cache can lead the server only there, the job's own folders, with sccache's fixed `CACHEDIR.TAG` text or
   an entry (see "Left open" below). The machine folder's physical path is checked (refused if a link
-  made it differ from its parent's path and its name) and is then the fence's exact folder: never resolved again, and on
+  made it differ from its grandparent's physical path and the two names: neither the folder nor the one that holds it,
+  `<root>/cache`, may be a link, since a macOS worker may write `<root>/cache` under `off` or `warn` and a swap there
+  would have moved the whole job to a folder of its choosing, measured on Linux with an atomic swap, review w8297 round 3)
+  and is then the fence's exact folder: never resolved again, and on
   Linux granted with `--rw-nofollow`, which grants nothing when the path has become a link by the time a fence starts
   (each start of the server, the sweep, the copy and the trim runs the fence again); on macOS Seatbelt checks the path a
   write resolves to, so a link swapped in for the folder leads where the profile does not reach. A fence must also refuse
@@ -771,8 +774,11 @@ reachable. Workers off that LAN build as they did before.
   folder only). The job's own `SCCACHE_DIR` is its own folder, so a server a client starts by itself never gets the
   machine folder. The stop step's copy and trim run in a fence that writes only the machine folder and a new empty folder
   of its own, and only on the physical path the start step handed on: if the folder or one above it now resolves anywhere
-  else, they leave it as it is (review w8297 S6). The start step makes a missing folder from inside the one that holds it,
-  entered by its physical path and only if that is still its path.
+  else, they leave it as it is (review w8297 S6). The start step makes a missing folder inside a fence that may write only the
+  folder that holds it, by the same checked physical path, so a link swapped in meanwhile leads the mkdir nowhere. A
+  sweep that does not finish in its time limit leaves the folder unused. Measured with the reviewer's atomic swap
+  (renameat2) of `<root>/cache` for a link racing 200 start steps, the folder there existing and not: 0 moved, 0 made
+  there (`test-rust-cache-planted.sh` has the same leg).
   **Windows needs no fence** (measured on LothDesktop and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`,
   w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
   file it cannot write (both refused by the integrity label), nor a symbolic link at all, even one to a file in its
@@ -791,9 +797,11 @@ reachable. Workers off that LAN build as they did before.
   and `server/w8297LinkFence.test.ts`. **Left open:** a runner's job runs a pull request's own code unfenced, as before.
   And a pull request job's server may write the job's own folders (its temp folders, workspace and target): a link a
   worker re-plants in the machine folder after the sweep (at `CACHEDIR.TAG` or an entry folder), or a swap of the folder
-  itself while the server runs, can lead that server's tag or entry writes into them (review w8297 N3). That reaches no
-  file outside the job, nothing a main push builds (a main push's server writes a folder of its own, which no worker can
-  write), and nothing the job's own unfenced code could not already write; on macOS the deny on `CACHEDIR.TAG` names the
+  itself while the server runs, can lead that server's tag or entry writes into them (review w8297 N3). Beyond the job's
+  folders that fence grants only what workers may already write (`/dev` and `/proc` on Linux, the user's Darwin temp and
+  cache folders on macOS), and the writes are sccache's own: the fixed tag text, which can truncate a file there to it (a
+  denial of service, also of a workspace or target a later main push on the same runner reuses), or an entry; the job's
+  own unfenced code could write all of it already; on macOS the deny on `CACHEDIR.TAG` names the
   path, and Seatbelt checks the resolved one, so it narrows nothing against a link there. So the fence keeps the machine
   folder from leading a runner outside the job, not a pull request's job from being changed.
   `worker.ts tools` makes it.
