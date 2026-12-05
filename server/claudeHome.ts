@@ -32,7 +32,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { createOnly, isLink, removeLink } from './fsLink.ts';
+import { createOnly, isLink, ownFolderUnder, presentAt, removeLink } from './fsLink.ts';
 
 /** The folder the daemon moved its agents from (the person's ~/.claude); set only by moveClaudeHome. */
 export const LEGACY_VAR = 'FF_CLAUDE_LEGACY_DIR';
@@ -192,7 +192,7 @@ function prepareSlotHome(workerDir: string, slot: string, legacy: string | undef
   const shared = path.join(workerDir, 'projects');
   if (!fs.existsSync(shared)) fs.mkdirSync(shared, { recursive: true });
   // Only when there is something to do: a child process per launch costs about 0.1 s.
-  const work = (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) || !slotProjectsLinked(dir, workerDir) || (medium && pluginVersions(workerDir, (p) => fs.readFileSync(p, 'utf8')) && !slotHomeReady(dir, workerDir));
+  const work = (legacy && !presentAt(path.join(dir, CARRIED_MARKER))) || !slotProjectsLinked(dir, workerDir) || (medium && pluginVersions(workerDir, (p) => fs.readFileSync(p, 'utf8')) && !slotHomeReady(dir, workerDir));
   return { dir, did, ...(work ? { work: { abs: dir, workerDir, legacy, medium, now, ...(owner ? { owner } : {}) } } : {}) };
 }
 
@@ -324,7 +324,7 @@ export function fillSlotHome(o: SlotHomeWork): string[] {
   const here = realOf('.');
   if (!base || here !== keyOf(path.join(base, SLOT_HOMES_CHILD, path.basename(o.abs)))) throw new Error(`${o.abs} is not a folder of its own (a link swapped in?): left as it is, and the slot stays on the shared home`);
   const did: string[] = [];
-  if (o.legacy && !fs.existsSync(CARRIED_MARKER)) did.push(`settings.json ${carrySettings(o.legacy, '.')}`);
+  if (o.legacy && !presentAt(CARRIED_MARKER)) did.push(`settings.json ${carrySettings(o.legacy, '.')}`);
   const shared = path.join(o.workerDir, 'projects');
   if (!slotProjectsLinked('.', o.workerDir)) {
     const l = 'projects';
@@ -1194,17 +1194,49 @@ export function carryTranscript(cwd: string, sessionId: string, env: Env, home: 
     if (src) {
       const f = path.basename(path.dirname(src));
       const dest = path.join(own, f);
-      fs.mkdirSync(dest, { recursive: true });
+      // w8332: a worker can write this home, so the project folder must be a real folder of its own under projects (a junction
+      // planted at its name would take the copy elsewhere), and a link at the side folder's name is refused, never copied into
+      fs.mkdirSync(own, { recursive: true });
+      ownFolderUnder(own, dest, { make: true });
       const side = path.join(projects, f, sessionId);
-      if (fs.existsSync(side)) fs.cpSync(side, path.join(dest, sessionId), { recursive: true, force: false, errorOnExist: false });
-      // the transcript last, through a temporary name: a half copy is never what the CLI resumes
-      const tmp = path.join(dest, `.${sessionId}.jsonl.carry`);
-      fs.copyFileSync(src, tmp);
-      fs.renameSync(tmp, path.join(dest, `${sessionId}.jsonl`));
+      const sideDest = path.join(dest, sessionId);
+      if (isLink(sideDest)) throw new Error(`${sideDest} is a link or a junction: the transcript was not copied`);
+      if (fs.existsSync(side)) fs.cpSync(side, sideDest, { recursive: true, force: false, errorOnExist: false });
+      // the transcript last, through a temporary name: a half copy is never what the CLI resumes. The name has 24 random hex
+      // characters and is made with 'wx' (w8332: the fixed `.<id>.jsonl.carry` could hold a planted link, which a copy by
+      // path follows, and on Windows 'wx' too), the bytes copied through its descriptor, and only a temp made here removed.
+      const tmp = path.join(dest, `.${sessionId}.jsonl.${randomBytes(12).toString('hex')}.carry`);
+      let made = false;
+      try {
+        const out = fs.openSync(tmp, 'wx');
+        made = true;
+        try {
+          copyInto(src, out);
+        } finally {
+          fs.closeSync(out);
+        }
+        fs.renameSync(tmp, path.join(dest, `${sessionId}.jsonl`));
+        made = false;
+      } finally {
+        if (made) fs.rmSync(tmp, { force: true });
+      }
       return src;
     }
   }
   return undefined;
+}
+
+/** Copies the file `src` into the open descriptor `out`, a megabyte at a time. */
+function copyInto(src: string, out: number): void {
+  const fd = fs.openSync(src, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    for (let n = fs.readSync(fd, buf, 0, buf.length, null); n > 0; n = fs.readSync(fd, buf, 0, buf.length, null)) {
+      for (let off = 0; off < n; ) off += fs.writeSync(out, buf, off, n - off);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** <projects>/<folder>/<id>.jsonl: the working directory's folder first, then any (a long path's hashed name, a moved sandbox). */
