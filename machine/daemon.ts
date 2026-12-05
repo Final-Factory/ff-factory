@@ -8101,11 +8101,13 @@ function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode>
 
 /**
  * w8448: the processes below Medium integrity holding a file in `dir` open (Windows, after a refused rename of a slot's
- * clone), as "pid <n> <name>" lines; undefined when the read failed.
+ * clone), as "pid <n> <name>" lines, with how many such processes it could not read; or why the read failed.
  */
-async function openHoldersOf(dir: string): Promise<string[] | undefined> {
+async function openHoldersOf(dir: string): Promise<{ holders: string[]; unread: number } | { error: string }> {
   const script = Buffer.from(holdersScript([dir], [process.pid], false), 'utf16le').toString('base64');
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', script], { timeoutMs: 5 * 60_000 });
   const got = r.code === 0 ? parseHolders(r.stdout) : undefined;
-  return got && [...new Set(got.map((h) => `pid ${h.pid} ${h.name}`))];
+  if (!got) return { error: `${r.code}: ${(r.stderr || r.stdout).replace(/\s+/g, ' ').trim().slice(-200)}` };
+  const unread = Number(/unread=(\d+)/.exec(r.stdout)?.[1] ?? 0);
+  return { holders: [...new Set(got.map((h) => `pid ${h.pid} ${h.name}`))], unread };
 }

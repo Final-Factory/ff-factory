@@ -275,9 +275,10 @@ export interface SlotCachesDeps {
   /**
    * w8448: after the OS refused to rename a clone, the processes holding a file in it open, as lines naming them, or undefined
    * when they cannot be read (Windows: the open-handle finder of server/agentNodeHolders.ts, which sees only the processes
-   * below Medium integrity, the Low workers). Missing: not looked for (macOS, Linux, tests).
+   * below Medium integrity, the Low workers): their names and how many of those processes it could not read, or why the read
+   * failed. Missing: not looked for (macOS, Linux, tests).
    */
-  openHolders?: (dir: string) => Promise<string[] | undefined>;
+  openHolders?: (dir: string) => Promise<{ holders: string[]; unread: number } | { error: string }>;
   /** w8448: the OS whose rename errors are read (default process.platform). */
   platform?: NodeJS.Platform;
   /** w8448: the rename of a clone (fs.renameSync; tests stand in a refusal). */
@@ -291,13 +292,13 @@ export interface ProcPlaceLike {
 }
 
 /**
- * w8448: whether a rename's error means a process holds a file in the folder. Windows refuses to rename a folder with any
- * file in it open (EPERM, EBUSY or EACCES: BEAST, 2026-12-05, agent11's cargo clone). macOS and Linux rename a folder in
- * use; there only EBUSY (a mount point) is that, and EPERM or EACCES is a real permission failure.
+ * w8448: whether a rename's error may mean a process holds a file in the folder. Windows refuses to rename a folder with any
+ * file in it open: libuv reports ERROR_ACCESS_DENIED as EPERM (BEAST, 2026-12-05, agent11's cargo clone) and a sharing or
+ * lock violation as EBUSY; its EACCES (elevation required, a file it cannot reach) is never a held file. macOS and Linux
+ * rename a folder in use; there only EBUSY (a mount point) is that, and EPERM or EACCES is a real permission failure.
  */
 export function busyRename(code: string | undefined, platform: NodeJS.Platform): boolean {
-  if (code === "EBUSY") return true;
-  return platform === "win32" && (code === "EPERM" || code === "EACCES");
+  return code === "EBUSY" || (platform === "win32" && code === "EPERM");
 }
 
 const HOLDERS_SHOWN = 5;
@@ -1164,6 +1165,8 @@ export class SlotCaches {
      * rename failed with EPERM, logged as "tried again in 60 min"). Kept, not failed: the next daily refresh tries them again.
      */
     const busy: string[] = [];
+    /** w8448: caches whose fresh copy could not be renamed in (Windows: antivirus scanning it): the old clone was put back. */
+    const freshHeld: string[] = [];
     const rename = this.d.rename ?? fs.renameSync;
     const platform = this.d.platform ?? process.platform;
     /** The process list, read once per refresh (and again after a refused rename). */
@@ -1172,17 +1175,23 @@ export class SlotCaches {
       if (!places || again) places = this.d.places ? this.d.places().catch(() => undefined) : Promise.resolve(undefined);
       return places;
     };
-    /** Why a rename the OS refused was refused: the processes found in it, or what was looked at and found nothing. */
+    /**
+     * Why a rename the OS refused was refused: the processes found holding it, or what was looked at, and that what found
+     * nothing leaves a process not looked at or the folder's permissions.
+     */
     const whatHolds = async (code: string, dir: string): Promise<string> => {
       const list = await readPlaces(true);
-      const open = this.d.openHolders ? await this.d.openHolders(dir).catch(() => undefined) : undefined;
-      const names = [...new Set([...(list ? placesIn(dir, list) : []), ...(open ?? [])])];
-      if (names.length) return `${code} renaming it; in use by ${holderList(names)}`;
+      const open = this.d.openHolders
+        ? await this.d.openHolders(dir).catch((e: Error) => ({ error: e.message }))
+        : undefined;
+      const names = [...new Set([...(list ? placesIn(dir, list) : []), ...(open && "holders" in open ? open.holders : [])])];
+      const unread = open && "holders" in open && open.unread ? `; ${open.unread} process${open.unread === 1 ? "" : "es"} below Medium integrity could not be read` : "";
+      if (names.length) return `${code} renaming it; in use by ${holderList(names)}${unread}`;
       const looked = [
         list ? `no process runs its program${platform === "win32" ? "" : " or works"} in it` : "the process list could not be read",
-        ...(this.d.openHolders ? [open ? "none below Medium integrity holds a file in it open" : "the open files could not be read"] : []),
+        ...(!open ? [] : "error" in open ? [`the open files could not be read (${open.error.slice(0, 200)})`] : [`no process below Medium integrity holds a file in it open${unread ? ` (${unread.slice(2)})` : ""}`]),
       ];
-      return `${code} renaming it; ${looked.join(", and ")}: a process not looked at holds a file in it open (antivirus, an indexer${this.d.openHolders ? ", one at Medium integrity or above" : ""})`;
+      return `${code} renaming it; ${looked.join(", and ")}: nothing found holding it; a process not looked at (antivirus, an indexer${this.d.openHolders ? ", one at Medium integrity or above" : ""}) may hold a file in it open, or its permissions refuse the rename`;
     };
     for (const t of this.seeds()) {
       const own = path.join(dir, t.dir);
@@ -1253,9 +1262,11 @@ export class SlotCaches {
           } catch (e) {
             const code = (e as NodeJS.ErrnoException).code;
             if (!busyRename(code, platform)) throw e;
+            this.step = `${sandbox}: finding what holds its ${t.dir} clone`;
+            const why = await whatHolds(code!, own);
             this.step = `${sandbox}: dropping its fresh ${t.dir} copy (its clone is in use)`;
             await this.d.removeTree(fresh);
-            busy.push(`${t.dir} (${await whatHolds(code!, own)})`);
+            busy.push(`${t.dir} (${why})`);
             tools.push(t.dir);
             continue;
           }
@@ -1267,8 +1278,9 @@ export class SlotCaches {
           const code = (e as NodeJS.ErrnoException).code;
           if (!busyRename(code, platform) || fs.existsSync(own) || !fs.existsSync(gone)) throw e;
           rename(gone, own);
+          this.step = `${sandbox}: finding what holds its fresh ${t.dir} copy`;
+          freshHeld.push(`${t.dir} (${await whatHolds(code!, fresh)})`);
           this.step = `${sandbox}: dropping its fresh ${t.dir} copy (it is in use)`;
-          busy.push(`${t.dir} (its fresh copy: ${await whatHolds(code!, fresh)})`);
           await this.d.removeTree(fresh);
           tools.push(t.dir);
           continue;
@@ -1305,7 +1317,7 @@ export class SlotCaches {
     const what = completing
       ? `completed from the shared seed in ${secs} s: made ${madeNow.join(", ") || "none"}${kept.length ? `; already there: ${kept.join(", ")}` : ""} (${tools.length} of ${this.seeds().length} caches now, w6284)`
       : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${(refresh ? madeNow : tools).join(", ") || "none"})`;
-    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
+    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
     this.d.log(line);
     return line;
   }
