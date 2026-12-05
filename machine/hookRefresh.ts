@@ -40,7 +40,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { envFileValues, withEnv } from './runnerEnv.ts';
-import { isLink, readRegularFile } from '../server/fsLink.ts';
+import { isLink, pinnedOps, readRegularFile } from '../server/fsLink.ts';
 
 export type HookRefreshMode = 'off' | 'warn' | 'enforce';
 
@@ -133,8 +133,9 @@ export interface HookRefreshDeps {
   ownershipEnforced(): boolean;
   /** A file's text, undefined when it does not exist; throws on any other failure. */
   read(file: string): string | undefined;
-  /** Replace a file's text whole (write beside it, rename over it), keeping it executable when exec. */
-  write(file: string, text: string, exec: boolean): void;
+  /** Replace a file's text whole (write beside it, rename over it), keeping it executable when exec. The daemon's is
+   * pinnedHookWrite (w8299): the folder it checks is the folder it writes. */
+  write(file: string, text: string, exec: boolean): void | Promise<void>;
   log(line: string): void;
   now(): number;
   /** w7315: daemon.json ciHookInstall (hookInstallMode), read at each look; absent: "off" (no first install; the daemon passes hookInstallMode, enforce when unset). */
@@ -145,8 +146,8 @@ export interface HookRefreshDeps {
   exists?(file: string): boolean;
   /** Windows: the python the hook runs bench_queue.py with (<root>\tools\python\python.exe), undefined when absent. */
   python?(): string | undefined;
-  /** Makes the hook folder (fs.mkdirSync recursive when absent). */
-  mkdir?(dir: string): void;
+  /** Makes the hook folder (fs.mkdirSync recursive when absent; the daemon's is pinnedHookDir, w8299). */
+  mkdir?(dir: string): void | Promise<void>;
   /** w7315: told after an install changed a runner's .env, so runner env looks at its listener again (Windows restarts). */
   envChanged?(root: string): void;
 }
@@ -223,7 +224,7 @@ export class HookRefresh {
       // cut short, or a .env rewritten since) is installed again (and still refreshed as before), and a .env naming
       // another hook is someone else's
       if (named === undefined || named.trim() === '') {
-        const f = this.install(root, src);
+        const f = await this.install(root, src);
         if (f) done.push(f);
         if (!installed) continue;
       } else if (!installed) {
@@ -258,7 +259,7 @@ export class HookRefresh {
           } else if (!this.d.ownershipEnforced()) {
             this.sayOnce(key, `owners ${was}`, `ci hook refresh: would refresh runner ${root}'s ${HOOK_DIR}/${f.name} (${was}) from the game repo's origin/master (${Buffer.byteLength(want)} bytes), but runner ownership is warn-only here (daemon.json runnerOwnership, w6853): left as it was until it is enforced (w6898)`);
           } else {
-            this.d.write(file, want, f.name.endsWith('.sh'));
+            await this.d.write(file, want, f.name.endsWith('.sh'));
             this.said.delete(key);
             this.d.log(`ci hook refresh: runner ${root}'s ${HOOK_DIR}/${f.name} refreshed from the game repo's origin/master (${was} -> ${Buffer.byteLength(want)} bytes); its next job's hook runs it (w6847)`);
           }
@@ -275,7 +276,7 @@ export class HookRefresh {
    * w7315: the first install on a runner with no hook (what the game repo's install_ci_runner_hook.sh does, except that a
    * Windows .env's PATH is never rewritten). Answers the runner's .env when it installed (or would, in warn), else undefined.
    */
-  private install(root: string, src: Record<string, HookSource>): string | undefined {
+  private async install(root: string, src: Record<string, HookSource>): Promise<string | undefined> {
     const mode = this.d.installMode?.() ?? 'off';
     if (mode === 'off') return undefined;
     const key = `${root} install`;
@@ -317,12 +318,12 @@ export class HookRefresh {
         return envFile;
       }
       if (isLink(dir)) return no(`its ${HOOK_DIR} is a link or a junction (w8254)`);
-      if (this.d.mkdir) this.d.mkdir(dir);
+      if (this.d.mkdir) await this.d.mkdir(dir);
       else fs.mkdirSync(dir, { recursive: true });
       // the hook files first (bench_queue.py, which the refresh reads as "there", last of them), .env last of all: the
       // runner is never pointed at a hook that is not all there, and a cut-short install is retried (no .env line)
-      for (const [f, text, exec] of [...files.slice(1), files[0]]) this.d.write(f, text, exec);
-      this.d.write(envFile, withEnv(envText, [hookVar], plat), false);
+      for (const [f, text, exec] of [...files.slice(1), files[0]]) await this.d.write(f, text, exec);
+      await this.d.write(envFile, withEnv(envText, [hookVar], plat), false);
       this.said.delete(key);
       this.d.envChanged?.(root);
       this.d.log(`ci hook install: runner ${root}'s ci-park hook installed: ${what}; its listener reads .env at its next start${win ? ' (runner env restarts it once idle under daemon.json runnerEnvHeal enforce)' : ' (runner env or runner units restart it once idle under daemon.json ciHookRestart enforce, w7320)'} (w7315)`);
@@ -364,30 +365,66 @@ export function readText(file: string): string | undefined {
   throw new Error(r.refused);
 }
 
-/** How writeTextAtomic opens its temp: a new file only (O_EXCL refuses any name there, a link or a FIFO included, without
- * following or opening it), never through a link, never waiting (O_NOFOLLOW, O_NONBLOCK: 0 on Windows, which has neither). */
+/**
+ * The folder a pinned write starts from: `root` as `folder` spells it, else its real path (a link above the worker root is the
+ * machine's own, macOS /var), so the levels below it are each looked at; undefined when `folder` is under neither.
+ */
+function pinBase(root: string, folder: string): string | undefined {
+  const under = (r: string) => {
+    const rel = path.relative(path.resolve(r), path.resolve(folder));
+    return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`);
+  };
+  if (under(root)) return root;
+  try {
+    const real = fs.realpathSync.native(root);
+    return under(real) ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * w8299: the daemon's hook write. `file` is written by its plain name in its folder from a child whose working folder walked
+ * there from the worker root one real folder at a time (pinnedOps): a runner folder or its bench-hook swapped for a link or a
+ * junction after the refresh's or the install's look is refused (the walk) or never reached (the child is already in the folder
+ * it checked), so nothing lands outside the runner's own folder. Fresh temp, rename over the name, the old regular file's mode
+ * kept (0775 exec, else 0664, for a new one), executable wherever readable when exec: as writeTextAtomic.
+ */
+export function pinnedHookWrite(workerRoot: string | undefined, file: string, text: string, exec: boolean): Promise<void> {
+  const dir = path.dirname(file);
+  const base = workerRoot && pinBase(workerRoot, dir);
+  if (!base) return Promise.reject(new Error(`${dir} is not inside this install's worker root ${workerRoot ?? '(none)'}`));
+  return pinnedOps(base, dir, {}, [{ op: 'write', name: path.basename(file), text, rename: true, mode: exec ? 0o775 : 0o664, keepMode: true, exec }]);
+}
+
+/** w8299: the daemon's install makes the bench-hook folder one level at a time inside the runner's checked folder (pinnedOps). */
+export function pinnedHookDir(workerRoot: string | undefined, dir: string): Promise<void> {
+  const base = workerRoot && pinBase(workerRoot, dir);
+  if (!base) return Promise.reject(new Error(`${dir} is not inside this install's worker root ${workerRoot ?? '(none)'}`));
+  return pinnedOps(base, dir, { make: true }, []);
+}
+
+/** How writeTextAtomic opens its temp: a new file only (on POSIX O_EXCL refuses any name there, a link or a FIFO included,
+ * without following or opening it), never through a link, never waiting (O_NOFOLLOW, O_NONBLOCK: 0 on Windows, which has
+ * neither, and where O_EXCL follows a junction or a link to a missing target and makes it: w8299, so the temp's name is random). */
 const FRESH_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
 /**
  * Write beside the file, then rename over it: a reader sees the old text or the new one whole. The old file's mode is kept
  * when it is a regular file (a new one, or a link or anything else at the name, gets 0775 when exec, else 0664), executable
- * wherever it is readable when exec. The temp `<file>.ff-refresh-<pid>` is made fresh (w8254): a job can write the hook's
- * folder, so whatever is planted at that name (a link, a FIFO, a file) is unlinked first, never written through or waited on,
- * and one planted again before the open fails it (EEXIST). The rename replaces a link at `file` itself, never its target.
+ * wherever it is readable when exec. The temp `<file>.ff-refresh-<random>` is made fresh (w8254, w8299): a job can write the
+ * hook's folder, but cannot know the temp's name before it is made, so nothing can be planted there (a link at a name made with
+ * O_EXCL is refused on POSIX and followed on Windows); a name taken by chance fails the write (EEXIST), never written through
+ * or waited on. The rename replaces a link at `file` itself, never its target.
  */
 export function writeTextAtomic(file: string, text: string, exec: boolean) {
-  const tmp = `${file}.ff-refresh-${process.pid}`;
+  const tmp = `${file}.ff-refresh-${crypto.randomBytes(12).toString('hex')}`;
   let made = false;
   try {
     let mode = exec ? 0o775 : 0o664;
     const st = fs.lstatSync(file, { throwIfNoEntry: false });
     if (st?.isFile()) mode = st.mode & 0o7777;
     if (exec) mode |= 0o100 | ((mode & 0o044) >> 2);
-    try {
-      fs.unlinkSync(tmp); // a link goes, never what it leads to; a FIFO goes unopened
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
     const fd = fs.openSync(tmp, FRESH_FLAGS, mode);
     made = true;
     try {

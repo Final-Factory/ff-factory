@@ -78,7 +78,7 @@ export function helperPrograms(root: string, pairs: number, unity: string[]): He
  */
 export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
-  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity]);
+  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity);
 }
 
 /** What helperBaselineScript read, or undefined when its output could not be read. */
@@ -90,6 +90,8 @@ export interface HelperRead {
   wide: string[];
   /** w8248: the slots and editors with an allow rule from LocalSubnet on the Public profile ("public <path>"). */
   public: string[];
+  /** w8276: the slots and editors whose allow rules lack one half of firewall.ps1's pair ("half <path>"). Optional: an older read has none. */
+  half?: string[];
   /** The address-checked programs (tailnet only, or tailnet and home network) whose rule addresses were read ("from <path> <addresses>", not "from <path> unread: ..."). */
   addressesRead: string[];
   /** The "from <path> unread: ..." lines: an address read that failed. */
@@ -105,7 +107,7 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
   // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
   // and a stopped one (OpenSSH Server installed and left Manual) gets no key, so judging it "missing" would ask every update.
-  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, wide: seen.wide, public: seen.public, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
+  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, wide: seen.wide, public: seen.public, half: seen.half, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
@@ -144,10 +146,10 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     // An open or unread address-checked rule (the tailnet's, or the tailnet's and the home network's) is said before a
     // missing one beside it (w6913 fifth review): helper_heal warn's hold reads these words, and a rebuild for the missing
     // one would narrow the open one.
-    // w8248's warn stage: a slot or editor rule that takes the home network on a Public network too (an install from
-    // before w8248) is said as a note on the value, whatever else it says (review of #1972: a missing rule beside it must
-    // not hide it from helper_heal warn's hold, as the rebuild for the missing one narrows it), and as "ok (...)" when
-    // nothing else is off, so helperDrift keeps it out of the heal until lothsahn's go for the enforce stage.
+    // w8248: a slot or editor rule that takes the home network on a Public network too (an install from before w8248) is
+    // said as a note on the value, whatever else it says (review of #1972: a missing rule beside it must not hide it from
+    // helper_heal warn's hold, as the rebuild for the missing one narrows it), and alone when nothing else is off. w8276
+    // (lothsahn's go for the enforce stage): that is drift, so helper_heal on asks its one prompt and the rebuild narrows it.
     const pub = narrow && list.some((e) => has(read.public ?? [], e)) ? PUBLIC_NOTE : '';
     const wide = narrow ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
     if (wide) return `any address ${wide} of ${list.length}`;
@@ -157,7 +159,12 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     if (off) return `missing ${off} of ${list.length}${pub}`;
     const unread = list.filter((e) => !has(read.ok, e) || (narrow && !narrowRead(e))).length;
     if (unread) return `unread ${unread} of ${list.length}${pub}`;
-    return pub ? PUBLIC_HOME : 'ok';
+    if (pub) return PUBLIC_HOME;
+    // w8276 (third review of #1972): a program with only one of the pair (the tailnet's on every profile, the home
+    // network's on Private and Domain) reads every allow rule as fine, yet cannot be reached on one kind of network.
+    const half = narrow ? list.filter((e) => has(read.half ?? [], e)).length : 0;
+    if (half) return `half a pair ${half} of ${list.length}`;
+    return 'ok';
   };
   // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
   // and missing at once, and it is the wide one a rebuild would narrow.
@@ -174,22 +181,12 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
 }
 
 /**
- * w8248's warn value: a slot or editor rule that takes the home network on a Public network too (an install from before
- * w8248). No count, so every machine still on it reads the same (review of #1972: a count made cross-machine noise).
+ * w8248: a slot or editor rule that takes the home network on a Public network too (an install from before w8248). No
+ * count, so every machine still on it reads the same (review of #1972: a count made cross-machine noise). Drift since
+ * w8276's enforce stage: it no longer starts with "ok".
  */
 export const PUBLIC_NOTE = ' (home network on public networks)';
-export const PUBLIC_HOME = `ok${PUBLIC_NOTE}`;
-
-/**
- * The flags at w8248's warn value or with its note ("missing 1 of 2 (home network on public networks)"), as "<flag> home network on public networks": not drift (the heal asks no one for them),
- * but said on list_machines and the update's line, and helper_heal warn's or off's hold reads them, since firewall.ps1's
- * rebuild narrows them (review of #1972).
- */
-export function publicHomeWarnings(flags: Record<string, string>): string[] {
-  return Object.entries(flags)
-    .filter(([k, v]) => HELPER_KEYS.includes(k) && v.endsWith(PUBLIC_NOTE))
-    .map(([k]) => `${k.slice('install.'.length)} home network on public networks`);
-}
+export const PUBLIC_HOME = 'home network on public networks';
 
 /** The flags helperFlags writes (an older daemon's install.firewallGroups and yes/no portalSsh are not read as drift). */
 export const HELPER_KEYS = ['install.nodeRule', 'install.slotRules', 'install.ffuRules', 'install.unityRules', 'install.slotFile', 'install.portalSsh'];
@@ -231,13 +228,10 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   if (flags?.['install.helpers'] === 'pending') return 'helpers not read yet (w6913): the firewall read outlasted the hello; the next hello brings it';
   if (!flags?.['install.nodeRule']) return undefined;
   const drift = helperDrift(flags);
-  // w8248's warn stage: said, never drift; the next elevated install or update narrows them.
-  const pub = publicHomeWarnings(flags);
-  const pubLine = pub.length ? `take the home network on public networks too (w8248, an install from before it; the next elevated install or update narrows them where helper_heal is on): ${pub.map((w) => w.split(' ')[0]).join(', ')}` : undefined;
-  if (!drift.length) return pubLine && `helper rules ${pubLine}`;
+  if (!drift.length) return undefined;
   // lothsahn (w6913): "if declined, don't ask again until something new is missing"; the card keeps saying so.
   const declined = flags['install.healDeclined'];
-  return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator step was declined, failed or left this off on ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}${pubLine ? `; rules that ${pubLine}` : ''}`;
+  return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator step was declined, failed or left this off on ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}`;
 }
 
 /**

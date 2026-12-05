@@ -139,9 +139,16 @@ export function isNewlyMissing(entry: string, before: string[]): boolean {
   const old = before.find((b) => b.split(' ')[0] === key);
   if (old === undefined) return true;
   if (old === entry) return false;
-  const count = (s: string) => /^\S+ missing (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s)?.[1];
+  // w8276: "slotRules home network on public networks" alone is the same rules as "missing N of M (home network on public
+  // networks)" with nothing missing, so it counts as 0 missing (fewer, not new). "half a pair N of M" is counted against
+  // an earlier half a pair, so a sandbox or editor removed since (a smaller M) is not new (review of #1989).
+  const count = (s: string): [string, number] | undefined => {
+    if (/^\S+ home network on public networks$/.test(s)) return ['missing', 0];
+    const m = /^\S+ (missing|half a pair) (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s);
+    return m ? [m[1], Number(m[2])] : undefined;
+  };
   const n = count(entry), o = count(old);
-  if (n !== undefined && o !== undefined) return Number(n) > Number(o);
+  if (n && o && n[0] === o[0]) return n[1] > o[1];
   return true;
 }
 
@@ -163,7 +170,8 @@ export function healNote(before: string[] | undefined, after: string[] | undefin
  * so with any of them read as open to any address, or not read, it would narrow a rule warn is to leave alone: the update
  * and the tools run's repair then rebuild nothing, even elevated. On (the default), an install, and an update whose rules
  * read narrowed or missing make the rules as before. w8248: a slot or editor rule that takes the home network on a Public
- * network too (publicHomeWarnings, passed beside the drift) holds it as well, since the rebuild narrows it (review of #1972).
+ * network too ("slotRules home network on public networks", drift since w8276, or that note after another value) holds it
+ * as well, since the rebuild narrows it (review of #1972).
  */
 export function warnHoldsFirewall(update: boolean, heal: HelperHealSetting, drift: string[] | undefined): string | undefined {
   if (!update || heal === 'on') return undefined;
