@@ -89,21 +89,24 @@ test('a pointed entry is still found as its runner: Linux unit, macOS plist, and
   assert.equal(swapRoot(pointerText('linux', SH, '/old/r'), '/old/r', '/h/ffu-runners/r', 'linux'), pointerText('linux', SH, '/h/ffu-runners/r'));
 });
 
+/** The random part of a writeOver temp (24 hex), said as <r> so the calls read the same every run. */
+const said = (s: string) => s.replace(/\.[0-9a-f]{24}\.tmp/g, '.<r>.tmp');
+
 function fakeIo(files: Record<string, string>) {
   const calls: string[] = [];
   const io: StartIo = {
     read: (p) => files[p],
     write: (p, t) => {
-      calls.push(`write ${p}`);
+      calls.push(said(`write ${p}`));
       files[p] = t;
     },
     mkdir: (p) => void calls.push(`mkdir ${p}`),
     rename: (a, b) => {
-      calls.push(`rename ${a} ${b}`);
+      calls.push(said(`rename ${a} ${b}`));
       files[b] = files[a]!;
       delete files[a];
     },
-    chmod: (p) => void calls.push(`chmod ${p}`),
+    chmod: (p) => void calls.push(said(`chmod ${p}`)),
     executable: () => true,
   };
   return { io, files, calls };
@@ -151,7 +154,7 @@ test('RunnerStart (enforce): a busy runner is pointed once idle; the original ke
   await t.rs.tick();
   assert.equal(t.f.files[ENTRY], pointerText('win32', WFILE, BEAST_R.root));
   assert.equal(t.f.files[`${KEEP}\\ffu-runner.cmd.orig`], DIRECT);
-  assert.deepEqual(t.f.calls, [`mkdir ${KEEP}`, `write ${KEEP}\\ffu-runner.cmd.orig.tmp`, `rename ${KEEP}\\ffu-runner.cmd.orig.tmp ${KEEP}\\ffu-runner.cmd.orig`, `write ${ENTRY}.tmp`, `rename ${ENTRY}.tmp ${ENTRY}`]);
+  assert.deepEqual(t.f.calls, [`mkdir ${KEEP}`, `write ${KEEP}\\ffu-runner.cmd.orig.<r>.tmp`, `rename ${KEEP}\\ffu-runner.cmd.orig.<r>.tmp ${KEEP}\\ffu-runner.cmd.orig`, `write ${ENTRY}.<r>.tmp`, `rename ${ENTRY}.<r>.tmp ${ENTRY}`]);
   assert.deepEqual(t.lines.slice(2), [
     `runner start: ffu-runner (${BEAST_R.root}): pointed its logon entry ${ENTRY} at ${WFILE}, the original kept in ${KEEP}\\ffu-runner.cmd.orig; it takes effect at the next logon, nothing was restarted (w7181)`,
     `runner start: ffu-runner (${BEAST_R.root}): starts through the standard file (w7115)`,

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRoot as isWorkerRoot } from './runnerOwner.ts';
-import { isLink, readRegularFile, REGULAR_READ_CAP } from '../server/fsLink.ts';
+import { isLink, linkSame, readRegularFile, REGULAR_READ_CAP } from '../server/fsLink.ts';
 
 /** Times a Windows refusal to make the lock is tried again with no lock name there (a lock being deleted, or a real denial). */
 const REFUSED_UNNAMED_TRIES = 4;
@@ -363,10 +363,12 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
     // no cache, like a folder that refuses new files).
     for (let attempt = 0; ; attempt++) {
       const own = `${lock}.new-${token}-${attempt}`;
+      let ownId: fs.BigIntStats;
       try {
         const fd = fs.openSync(own, 'wx');
         try {
           fs.writeSync(fd, token);
+          ownId = fs.fstatSync(fd, { bigint: true });
         } finally {
           fs.closeSync(fd);
         }
@@ -380,7 +382,9 @@ export function portRegistry(file: string, d: PortRegistryDeps = {}): PortRegist
         return undefined;
       }
       try {
-        fs.linkSync(own, lock);
+        // w8365: checked to be the file made above. A worker that swapped `own` for a link (sharedLock off: it may write this
+        // folder) would have macOS's link make the kept lock a second name for whatever the link leads to.
+        if (!linkSame(own, lock, ownId)) return undefined;
       } catch (e) {
         const held = (e as NodeJS.ErrnoException).code === 'EEXIST';
         // A Windows refusal is waited out while a lock is there. A lock being deleted is neither lstat'd nor listed (measured on

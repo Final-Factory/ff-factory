@@ -588,7 +588,11 @@ on Linux or macOS gives an empty list that must not read as a runner with no job
 never mid-job (w7181)` and tried at the next look. Nothing is restarted: the new entry takes effect at the next logon. The
 entry is read again right before the write and left for the next look if it changed meanwhile (a runner move or
 RunnerEnv may have written it). The original is kept once in `<root>/tmp/runner-start/<entry name>.orig` (read and
-kept as UTF-8 text), and both are written beside and renamed over:
+kept as UTF-8 text), and both are written beside and renamed over (each write, the start file's too, through a new
+`<file>.<24 hex>.tmp` opened exclusively, never a fixed name a CI job could plant a link at, w8349; the start file and
+the original are written pinned under the host folder and the worker root (read after a check of the folder), so a link or a junction planted at
+`<host>/runner-start` or `<root>/tmp/runner-start` is refused and the look tried again later, never written through,
+w8373):
 
 `runner start: ffu-1 pointed its logon entry C:\Users\...\Startup\ffu-1.cmd at D:\work\ffw\runner-start\start-runner.cmd, the original kept in ...; it takes effect at the next logon, nothing was restarted (w7181)`
 
@@ -1883,6 +1887,17 @@ entries of free sandboxes and the seed to show as DELETE in `ff-leftovers folder
   (a bundle written on Oct 5 read on Nov 13), NTFS on lothdesktop's V: does not, and there nothing is judged idle. Write time
   misjudged it: w5198 counted 5 GB of JIT "older than 14 days" by write time, while by access time slot3 had none idle and slot1
   93 of 177 (327 MB). The seed's 1,589 bundles were all read in some sandbox within 14 days, so the seed's JIT stays whole.
+
+**The daemon trims the seed itself (w8391).** On m3, 2026-12-05, `ff-leftovers remove` failed with EPERM on all 422 stale
+`seed/Library/BuildCache` rows `folders` listed (8.3 GB), and ENOTEMPTY on one more. The cause was not the files (owned by the user,
+writable, no flags) but the fence: the shared lock (w5615, machine/sharedLockPaths.ts) keeps `seed` read-only to fenced workers on
+every OS (Seatbelt on macOS, Landlock on Linux, the Medium label on Windows); measured from a worker, even `touch seed/x` is
+"Operation not permitted". So the seed's stale entries are now the daemon's: every clean-up pass (and a `machine_cleanup` pass)
+runs `trimSeedLibrary` (machine/daemon.ts), the released-sandbox rule (`trimLibraryCaches`: the newest build's entries, the newest
+2 GB of BuildCache and the newest two Burst player builds stay; JIT never goes) as a marked daemon write in the locked folder,
+skipped while a sandbox's Library is copied from the seed (`SandboxPool.copyingFromSeed`) or any process names it. The daemon
+writes `seedTrim: true` into the clean-up facts; with it `folders` lists the stale entries as one KEEP row on the seed and `check`
+judges each KEEP, so no worker is shown a DELETE row it cannot delete. A daemon without it keeps the w5280 rows.
 
 ## 6. Crash-safe data files
 

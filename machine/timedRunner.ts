@@ -256,7 +256,8 @@ export function borrowPair(slotsRoot: string, sandboxIds: string[], n: number, o
 const randomHex = () => createHash('sha256').update(`${process.pid}-${Date.now()}-${Math.random()}`).digest('hex').slice(0, 8);
 
 /**
- * Put build folder `src` (laid out by layOut) into slot `slot`'s player folder by hard links (a copy across volumes), unless
+ * Put build folder `src` (laid out by layOut) into slot `slot`'s player folder by copies (clones where the file system has
+ * them; never hard links, w8365), unless
  * it holds that build from an earlier turn. A player folder of another build goes first (renamed aside, then removed: a
  * rename fails while a player runs from it, and then this throws). The slot's marker names the run's build, so
  * player_slots.py, matching sha and fingerprint, never takes it for one of its own.
@@ -290,22 +291,27 @@ export function linkInto(src: string, slot: string, files: { path: string }[], k
     const from = path.join(src, f.path);
     const to = path.join(dst, f.path);
     fs.mkdirSync(path.dirname(to), { recursive: true });
-    try {
-      fs.linkSync(from, to);
-    } catch {
-      fs.copyFileSync(from, to);
-    }
+    // w8365: a copy, never a hard link. The slot is a worker's to write (players, under sharedLock off or warn) and the build
+    // folder is not (timing): on macOS and Linux a worker would write the build through the slot's name for it, and on
+    // Windows a Low worker may rename a Medium file's name out of its Low folder (measured: w8365LinkMove.test.ts) to where
+    // a Medium process writes by name. A clone where the file system has one (APFS, Btrfs, XFS; ReFS through CopyFile on
+    // Windows 11 24H2), else a full copy.
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_FICLONE);
   }
   fs.writeFileSync(marker, JSON.stringify({ sha: '', fingerprint: fp, state: 'ready', source: `timed run ${run}`, filled: now, used: now }));
   return 'linked';
 }
 
-/** Whether slot file `dst` is still build file `src`: its hard link, or a copy of its size written after it last changed. */
+/**
+ * Whether slot file `dst` is still build file `src`: a copy of its size written after it last changed. A hard link to it (a
+ * fill from before w8365) is not: the slot is filled again with copies, which removes that link from the worker's folder.
+ */
 function stillTheBuilds(src: string, dst: string): boolean {
   try {
-    const s = fs.statSync(src);
-    const d = fs.statSync(dst);
-    if (s.dev === d.dev && s.ino === d.ino) return true;
+    // bigint: a ReFS file id passes 2^53, where two near ids can round to one number (w8365)
+    const s = fs.lstatSync(src, { bigint: true });
+    const d = fs.lstatSync(dst, { bigint: true });
+    if (!s.isFile() || !d.isFile() || (s.dev === d.dev && s.ino === d.ino)) return false;
     return s.size === d.size && d.mtimeMs >= s.mtimeMs;
   } catch {
     return false;

@@ -1,8 +1,6 @@
-import { carryTranscript } from './claudeHome.ts';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { query, type Options, type PermissionResult, type Query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
@@ -1394,13 +1392,6 @@ export class AgentSession implements SessionHandle {
       try {
         mark('its turn to launch');
         if (gone()) return undefined;
-        // w5305: a conversation that began in the legacy ~/.claude resumes in the worker root's folder from a copy of its transcript.
-        try {
-          const from = carryTranscript(cli.cwd, sid, cli.env, os.homedir());
-          if (from) this.store.append(this.info.id, { kind: 'system', text: `Its transcript was copied into ${cli.env.CLAUDE_CONFIG_DIR} from ${path.dirname(from)} to resume there (w5305).` });
-        } catch (e) {
-          this.store.append(this.info.id, { kind: 'error', text: `Could not copy its transcript into ${cli.env.CLAUDE_CONFIG_DIR}: ${(e as Error).message}; Claude Code starts it afresh (w5305).` });
-        }
         const file = cliTranscriptPath(cli.cwd, sid, cli.env);
         // w5563: a transcript changed outside its process since it was sealed is not resumed: a fresh conversation starts.
         const gen = this.sealGen;

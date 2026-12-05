@@ -63,7 +63,7 @@ import { HOST_WATCH, HostWatch, folderLastWrite, lingeringRefusal, realHostProcs
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
 import { MachineGuard, realGuardEffects, runnerRestartScript, type MachineGuardEffects, type MachineGuardSettings } from './hostGuard.ts';
-import type { TrimPolicy } from '../server/cacheTrim.ts';
+import { TRIM_DEFAULTS, staleCacheEntries, trimLibraryCaches, type TrimPolicy } from '../server/cacheTrim.ts';
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
@@ -120,11 +120,11 @@ import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
-import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
+import { editorFolderOf, mentions, ownRecheck, planOwnLeftovers, playerSlotRoots, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
 import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, lowEditorFenceIn, macEditorFenceFor, macEditorStatusDir, realDeps as realUnityDeps, type EditorFence, type LandlockEditorFence, type LowEditorFence, type SeatbeltEditorFence } from './unity.ts';
 import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
-import type { CleanupFacts } from '../server/cleanupFolders.ts';
+import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
@@ -155,7 +155,7 @@ import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slo
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
-import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
+import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
@@ -1954,7 +1954,7 @@ export class Daemon {
           new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
           (root) => readListenerLog(root),
         ),
-      ...(startRoot ? { keepDir: path.join(startRoot, 'tmp', 'runner-start') } : {}),
+      ...(startRoot ? { keepDir: path.join(startRoot, 'tmp', 'runner-start'), keepRoot: startRoot } : {}),
       ...(process.platform === 'linux'
         ? {
             reload: () =>
@@ -1963,15 +1963,7 @@ export class Daemon {
               ),
           }
         : {}),
-      io: {
-        read: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined),
-        write: (p, text) => fs.writeFileSync(p, text),
-        mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
-        rename: (a, b) => fs.renameSync(a, b),
-        remove: (p) => fs.rmSync(p, { force: true }),
-        chmod: (p) => fs.chmodSync(p, 0o755),
-        executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
-      },
+      io: fsStartIo,
       log: (line) => log(line),
       mode: () => {
         const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
@@ -2235,6 +2227,8 @@ export class Daemon {
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
         passOpts.step?.('stray temp', {});
         await this.sweepStrayTemp(opts.dryRun);
+        passOpts.step?.('library seed', {});
+        await this.trimSeedLibrary(opts.dryRun);
         if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
@@ -2810,6 +2804,43 @@ export class Daemon {
     if (r.removed.length) for (const k of r.kept) log(`clean-up: kept ${k.path}: ${k.why}`);
   }
 
+  /**
+   * w8391: the Library seed's stale cache entries, trimmed by the daemon on every clean-up pass by the rule a released sandbox's
+   * Library is trimmed by (server/cacheTrim.ts: the newest build's entries, the newest 2 GB of BuildCache and the newest two Burst
+   * player builds stay, JIT never goes), so the seed stays warm. Workers cannot: the shared lock keeps `seed` read-only to them
+   * on every OS (w5615), and `ff-leftovers remove` of the 422 entries `folders` listed failed with EPERM on m3 (2026-12-05).
+   * Skipped while a sandbox's Library is copied from the seed, or any process names it.
+   */
+  private async trimSeedLibrary(dryRun?: boolean): Promise<void> {
+    if (!this.cfg.root) return;
+    const seed = seedLibrary(this.cleanupFacts());
+    if (!seed) return;
+    const procs = await this.procs().catch(() => undefined);
+    if (!procs) return void log(`clean-up: the Library seed's stale cache entries wait: the running processes could not be read`);
+    const user = procs.find((pr) => mentions(pr.cmd, seed));
+    if (user) return void log(`clean-up: the Library seed's stale cache entries wait: a running process names ${seed} (${user.cmd.slice(0, 160)})`);
+    const project = path.dirname(seed);
+    const deadline = Date.now() + TRIM_DEFAULTS.timeoutMs;
+    if (dryRun) {
+      const { stale } = await staleCacheEntries(project, TRIM_DEFAULTS, () => (Date.now() > deadline ? 'timed out' : undefined)).catch(() => ({ stale: [] }));
+      if (stale.length) log(`clean-up: would trim ${stale.length} stale cache entries (${Math.round(stale.reduce((n, e) => n + e.bytes, 0) / 1e6)} MB) of the Library seed ${seed} (w8391)`);
+      return;
+    }
+    // No await between the pool's look and its mark: a copy from the seed waits for the trim, and the trim for a copy.
+    if (!this.pool.beginSeedTrim()) return void log(`clean-up: the Library seed's stale cache entries wait: a sandbox's Library is being copied from ${seed}`);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), TRIM_DEFAULTS.timeoutMs);
+    try {
+      const r = await asDaemonWrite(this.sharedWrites, this.cfg.root, [seed], () => trimLibraryCaches(project, TRIM_DEFAULTS, { signal: ac.signal }));
+      if (r.files || r.stopped) log(`clean-up: trimmed the Library seed ${seed}: ${r.files} files, ${Math.round(r.removedBytes / 1e6)} MB of stale cache entries removed, ${Math.round(r.keptBytes / 1e6)} MB kept${r.stopped ? ` (stopped: ${r.stopped})` : ''} (w8391)`);
+    } catch (e) {
+      log(`clean-up: the Library seed ${seed} could not be trimmed: ${(e as Error).message}`);
+    } finally {
+      clearTimeout(timer);
+      this.pool.endSeedTrim();
+    }
+  }
+
   /** What a clean-up worker may delete is judged by the ledger's facts, not by a list in its brief (server/cleanupFolders.ts, w1379). */
   private cleanupFacts(): CleanupFacts {
     const c = this.cfg;
@@ -2832,6 +2863,8 @@ export class Daemon {
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
+      // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
+      seedTrim: true,
     };
   }
 

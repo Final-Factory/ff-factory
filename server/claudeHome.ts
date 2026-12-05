@@ -9,8 +9,8 @@
 // 2. `worker.ts tools` (the rollout's tools publish after each verified deploy) installs the plugins into the new folder. Until
 //    <root>/claude/plugins/installed_plugins.json lists ff-agents, each agent launch keeps the legacy folder (agentClaudeEnv), so
 //    skills load either way.
-// 3. A resumed conversation's transcript is copied across before its process starts (carryTranscript); cliTranscriptPath looks
-//    in both folders.
+// 3. cliTranscriptPath looks for a transcript in both folders. (carryTranscript, which copied a resumed conversation's transcript
+//    across, went in w8360: it ran only with FF_CLAUDE_LEGACY_DIR, which no agent's environment has had since w5559.)
 // 4. settings.json is carried across once (carrySettings), without its credentials or its plugin lists; ~/.claude.json's Unity
 //    MCP entry is read from both folders (claudeJsonFiles).
 //
@@ -1184,36 +1184,6 @@ export function carrySettings(legacy: string, dir: string): string {
 
 /** Claude Code's project folder name for a working directory. */
 export const projectSlug = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, '-');
-
-/**
- * Part 3: before a conversation resumes in `env`'s folder, copy its transcript (<id>.jsonl and its <id>/ folder: subagents,
- * tool results) from another folder it is in. Copies, never moves: the legacy folder keeps its copy for an older daemon.
- * Returns where it came from, or undefined when nothing was copied (already there, nowhere else, or no move configured).
- */
-export function carryTranscript(cwd: string, sessionId: string, env: Env, home: string): string | undefined {
-  if (!env[LEGACY_VAR] || !/^[A-Za-z0-9_-]{8,80}$/.test(sessionId)) return undefined;
-  const dirs = claudeDirs(env, home);
-  const own = path.join(dirs[0], 'projects');
-  const slug = projectSlug(cwd);
-  if (findTranscript(own, slug, sessionId)) return undefined;
-  for (const d of dirs.slice(1)) {
-    const projects = path.join(d, 'projects');
-    const src = findTranscript(projects, slug, sessionId);
-    if (src) {
-      const f = path.basename(path.dirname(src));
-      const dest = path.join(own, f);
-      fs.mkdirSync(dest, { recursive: true });
-      const side = path.join(projects, f, sessionId);
-      if (fs.existsSync(side)) fs.cpSync(side, path.join(dest, sessionId), { recursive: true, force: false, errorOnExist: false });
-      // the transcript last, through a temporary name: a half copy is never what the CLI resumes
-      const tmp = path.join(dest, `.${sessionId}.jsonl.carry`);
-      fs.copyFileSync(src, tmp);
-      fs.renameSync(tmp, path.join(dest, `${sessionId}.jsonl`));
-      return src;
-    }
-  }
-  return undefined;
-}
 
 /** <projects>/<folder>/<id>.jsonl: the working directory's folder first, then any (a long path's hashed name, a moved sandbox). */
 export function findTranscript(projects: string, slug: string, sessionId: string): string | undefined {
