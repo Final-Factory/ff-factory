@@ -62,7 +62,7 @@ test('w8420: a worker on that computer is told in its first words to work only b
   });
 });
 
-test('w8420: a timed leg cannot be pinned to that computer, and the daemon is told it takes no timed runs', async (t) => {
+test('w8420: placement and the daemon are told that computer takes no timed runs (so a timed pin there is refused)', async (t) => {
   const { agents, machines } = await twoComputers(t);
   pcTakesNoBuildWork(t);
   const p = (agents as unknown as Agents).places().find((c) => c.id === 'pc');

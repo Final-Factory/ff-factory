@@ -597,6 +597,9 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
       out.reserved!.push({ id: p.id, min: m, for: kinds });
       continue;
     }
+    // w8420: a computer that takes no build or test work is never offered as room (a ledger ping, a queue refusal, the
+    // "queued while room" flag), the same as pickComputer: read-only work goes there only when started there by name.
+    if (p.noBuildWork) continue;
     for (const k of kinds) out[k].push(p.id);
   }
   return out;

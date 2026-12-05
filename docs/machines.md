@@ -2194,7 +2194,10 @@ picks it for any work (`pickComputer`: agent work too, with "never lothlaptop (.
 runs a repo's tests and a resume move, an away move or a lost worker's restart cannot tell read-only work; `moveWorker`
 moves nothing there. Read-only agent work goes there only when it is started there by name (start_agent with machine
 "lothlaptop"), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
-The ffu move pass still reads its slot report, so a worker waiting there for a slot is offered a move off it. The timed run queue
+The ffu move pass still reads its slot report, so a worker waiting there for a slot is offered a move off it. Room now
+(`roomNow`: the ledger's room ping, a queue refusal, the "queued while room" flag) never offers it either, and
+`ffu_runner_adopt` refuses it. The portal cannot tell a test run from reading in a brief (`buildWorkOf` sees game, FFU,
+pair, timed, Live view, build and window needs), so for work started there by name the guard is the brief's first line. The timed run queue
 never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
 `NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line.
 

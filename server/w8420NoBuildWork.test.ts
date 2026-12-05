@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { NO_BUILD_WORK, noBuildWorkOf, timedPlacementRefusalOf } from './machines.ts';
-import { busyReasons, capacityLines, fitOf, hasAgentRoom, hasRoom, pickComputer, pickTimed, timedLine, type Computer } from './placement.ts';
+import { busyReasons, capacityLines, fitOf, hasAgentRoom, hasRoom, pickComputer, pickTimed, roomForWork, roomNow, timedLine, type Computer } from './placement.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { moveDecision, type MoveFacts } from './resumeMove.ts';
 import { buildWorkOf, unfitWhy } from '../shared/capacity.ts';
@@ -52,6 +52,19 @@ test('w8420: no game room on LothLaptop (so no game placement, room move or away
   assert.equal(pickComputer(fleet(), undefined, {}, 'game'), undefined, 'game work waits; it never names lothlaptop');
   assert.equal(pickComputer(fleet(), 'lothlaptop', {}, 'game'), undefined, 'not even as the last computer used');
   assert.equal(pickComputer(fleet(), undefined, { prefer: ['lothlaptop'] }, 'game'), undefined, 'not even preferred');
+});
+
+test('w8420: room now (the ledger ping, a queue refusal, the queued-while-room flag) never offers LothLaptop, for agent work either', () => {
+  const r = roomNow(fleet());
+  assert.deepEqual(r.agent, [], 'no agent room offered there');
+  assert.deepEqual(r.game, []);
+  const brief = { needs: 'agent' as const, title: 'fix the tests', brief: 'run npm test and npm run prepush', notes: [], priority: 'normal' as const };
+  assert.deepEqual(roomForWork(r, brief).ids, []);
+  assert.deepEqual(roomForWork(r, { ...work({}), priority: 'normal' as const }).ids, [], 'read-only work is not offered it either: it goes there only by name');
+  // control: an ordinary laptop with the same room is offered
+  const ctl = roomNow([full(box('beast', 6, 'win32')), box('lunalaptop', 4, 'win32', { agentSeats: 2 })]);
+  assert.deepEqual(ctl.agent, ['lunalaptop']);
+  assert.deepEqual(roomForWork(ctl, brief).ids, ['lunalaptop']);
 });
 
 test('w8420: FFU work never goes to LothLaptop, even with an ffu slot free and agent room; it goes elsewhere or waits', () => {
