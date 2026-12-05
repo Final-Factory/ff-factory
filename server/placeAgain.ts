@@ -482,6 +482,12 @@ export interface PlaceAgainDeps {
    */
   agentOnly?: (s: SessionInfo) => boolean;
   /**
+   * w8420: what build or test work a worker's open requests are (shared/capacity.ts buildWorkOf: FFU work, a timed run, a
+   * player build, Live view or window work, all of which `needs: 'agent'` may be), or undefined when every one only reads.
+   * A worker on a computer that takes no build or test work with such a request is never resumed there. Unset: none.
+   */
+  buildWork?: (s: SessionInfo) => string | undefined;
+  /**
    * Sandboxes of a machine kept for a worker on its way there (w1668: an urgent release's builder moving into slot1,
    * BuildPlans.seats): sandbox to session id. Nobody else is placed there meanwhile, and no new work starts there.
    */
@@ -1357,10 +1363,13 @@ export class PlaceAgain {
    */
   answer(info: SessionInfo): string | undefined {
     if (!info.placeReleased) this.lightDue(info);
-    // w8420: a game worker on a computer that takes no build or test work (LothLaptop) is neither placed again nor resumed
-    // there: its message waits as for room ("no sandbox on ", resumeMove ROOM_WAIT), so the room move takes it elsewhere.
-    const nb = info.machineId && !this.d.isLive(info.id) && !this.agentOnly(info) ? noBuildWorkOf(info.machineId) : undefined;
-    if (nb) return `no sandbox on ${info.machineId} for game work: it takes no build or test work (${nb}; w8420), so this worker moves to another computer`;
+    // w8420: a worker with build or test work (game work, or agent work that is FFU, timed, a player build, Live view or a
+    // window) on a computer that takes none (LothLaptop) is neither placed again nor resumed there: its message waits as for
+    // room ("no sandbox on ", resumeMove ROOM_WAIT, not a seat wait), so the room move takes it to another computer. Only a
+    // worker whose every open request reads only resumes there.
+    const nb = info.machineId && !this.d.isLive(info.id) ? noBuildWorkOf(info.machineId) : undefined;
+    const nbWhat = nb ? (this.agentOnly(info) ? this.d.buildWork?.(info) : 'game work') : undefined;
+    if (nbWhat) return `no sandbox on ${info.machineId} for ${nbWhat}: it takes no build or test work (${nb}; w8420); it resumes on another computer once one has room`;
     const r = info.placeReleased;
     if (!r || !info.machineId || this.d.isLive(info.id)) return undefined;
     const busy = this.placing.get(info.id);

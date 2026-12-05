@@ -1115,6 +1115,16 @@ export class Agents {
         const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
         return open.length > 0 && open.every((w) => needsOf(w) === 'agent');
       },
+      // w8420: agent work that still builds or tests (FFU, timed, a player build, Live view, a window) is not resumed on a
+      // computer that takes no build or test work.
+      buildWork: (info) => {
+        const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
+        for (const w of open) {
+          const what = buildWorkOf(w);
+          if (what) return what;
+        }
+        return undefined;
+      },
       reserved: (id) => this.builds.seats(id),
       seats: (id) => {
         const m = store.machines.get(id);
