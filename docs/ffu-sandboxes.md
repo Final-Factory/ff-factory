@@ -993,7 +993,7 @@ reachable. Workers off that LAN build as they did before.
   match, not that the remap takes the path out of rustc's output: the biscuit measurement shows that). The variable is picked by Node's `process.arch` (an x64 Node under
   Rosetta picks `X86_64_APPLE_DARWIN`, which matches what its x64 cargo builds for). A `cargoEnv` setting for that variable on
   Linux or macOS holds the other flags only: `take` appends the remap itself.
-- **The ffu_\* crates miss CI's entries, and slots keep building them with plain rustc for now (w8431).** ffu's `ci.yml`
+- **Slots check out LF; the ffu_\* crates still miss CI's entries while slots build them with plain rustc (w8431, w8459).** ffu's `ci.yml`
   builds and tests with `RUSTC=rustc RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__`
   on the gate, `check`, `check-oracle` and `test` (w7943: the test build is the clippy run), not on `check-release`. A slot's
   build of the 23 ffu_\* rlibs never shares CI's sccache 0.20.1 keys for them, for three reasons:
@@ -1003,7 +1003,15 @@ reachable. Workers off that LAN build as they did before.
     `core.autocrlf=true` (`V:/ffw/tools/git` on LothDesktop, `server/agentGit.ts`). The runners use the machine's Git for
     Windows. ffu's
     `.gitattributes` has no rule for `.rs` or `.toml`. On LothDesktop every slot's `crates/ffu-lint/src/lib.rs` had 82 CRs
-    and the runner checkout's had none. Registry dependencies are the same bytes on both sides, so they are expected to
+    and the runner checkout's had none. **Fixed by w8459:** `ensureRepo` sets `core.autocrlf=input` in the shared clone
+    (`V:/ffw/ffu-sandboxes/repo`; a clone's own value beats PortableGit's system one, and every slot worktree, a worker's own
+    git in it included, reads it), so slots check out what is committed, as CI does. `input`, not `false`, keeps a CRLF
+    line an editor writes out of a commit; ffu's `*.cmd text eol=crlf` still checks out CRLF. Checkouts made before keep
+    their CRLF copies (git rewrites only the files a checkout changes), so `prepare` (on a clean tree, after rescuing any
+    work) deletes each file `git ls-files --eol` shows `i/lf w/crlf` without an `eol=crlf` rule and checks it out again,
+    once; the first take of an old slot says how many it rewrote, and cargo rebuilds those crates once. A CRLF file whose
+    index stat is stale shows as modified under `input` with an empty diff; the four LothDesktop slots showed the same
+    changes under `true` and `input` (0, 0, 138 and 50 files), so this is a racy-stat case only. Registry dependencies are the same bytes on both sides, so they are expected to
     hit (not measured against CI here).
   - **clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps**, and sccache hashes every env-dep's
     value.
@@ -1017,8 +1025,8 @@ reachable. Workers off that LAN build as they did before.
     `-3c2b8f13fed23395`, and the entry's mtime (sccache sets it on a hit) moved. ffu-lint has no dependencies, the easiest case: the other 22 crates
     were not measured.
 
-  Two ways remain to make slots hit. Both need LF checkouts of the whole slot first (on Windows; slots elsewhere are probably
-  LF already, a guess, not measured):
+  Two ways remain to make slots hit, now that slots are LF (on Windows; slots elsewhere are probably LF already, a guess,
+  not measured):
   - **(a) Slots build like CI.** This breaks builds CI never lints. `CLIPPY_ARGS` must be CI's exact `-D warnings` value to
     share a key, and take's exports reach every cargo command in a slot. A release build, another feature set or a single
     package would then fail on any warning in a workspace crate.
@@ -1033,7 +1041,22 @@ reachable. Workers off that LAN build as they did before.
   - **(b) CI also writes plain-rustc entries.** That is a second build of the 23 rlibs in each such job, on runners that are
     short of CPU. With LF slots it should hit (a prediction, not measured).
 
-  Until a slot checks out LF, neither helps, so neither is in; the LF change is a follow-up of w8431. A worker who wants CI's lint locally runs it on purpose, as
+  Measured with LF slots (w8459, LothDesktop, ffu 415082e84d, clean `cargo test --workspace --all-features --locked
+  --no-run` from an empty target):
+  - **CI's three values (leg LFC): 13 of the 23 ffu_\* rlibs hit CI's entries.** Each hit's cache file was created at
+    01:17, 01:18 or 04:46, when CI's jobs ran, and was read during the leg. The 10 misses were ffu_agent, ffu_bots,
+    ffu_gateway, ffu_headless, ffu_mcp, ffu_oracle, ffu_platform, ffu_render, ffu_server and ffu_ui. Why those 10 missed
+    was not settled (a guess: CI's local entries for them came from jobs with other features or flags than
+    `--all-features`). sccache: 419 Rust hits, 10 misses; 508 s.
+  - **Plain rustc (leg LFP): 1 of 23 hit**, ffu_testdir, from an entry written on this machine at 07:02, not by CI. sccache:
+    407 Rust hits, 22 misses; 526 s.
+  - Hits and misses were split by each cache file's creation time against the leg's start (sccache moves the mtime on
+    a hit, so mtime alone counts both). Registry dependencies hit in both legs.
+  - The legs took 508 s and 526 s: one run each, in order, on a busy machine where two earlier plain legs differed by
+    322 s, so the 18 s gap is noise. So these legs show no time gain for (a): a guess is that linting the uncached `--test` builds and
+    binaries costs about what the 13 hits save. Not settled either way.
+
+  **Decision: waiting on lothsahn's choice of (a), (b) or (c).** Recommended (c): neither, as measured above. A worker who wants CI's lint locally runs it on purpose, as
   ffu's `docs/testing.md` says (`cargo clippy --all-targets` or the wrapper form).
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
