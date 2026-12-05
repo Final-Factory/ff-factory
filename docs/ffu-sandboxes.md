@@ -986,35 +986,42 @@ reachable. Workers off that LAN build as they did before.
   match, not that the remap takes the path out of rustc's output: the biscuit measurement shows that). The variable is picked by Node's `process.arch` (an x64 Node under
   Rosetta picks `X86_64_APPLE_DARWIN`, which matches what its x64 cargo builds for). A `cargoEnv` setting for that variable on
   Linux or macOS holds the other flags only: `take` appends the remap itself.
-- **The ffu_\* crates go through clippy-driver, as in CI (w8431).** ffu's `ci.yml` builds and tests with
-  `RUSTC=rustc RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__` on the gate,
-  `check`, `check-oracle` and `test` (w7943: the test build is the clippy run), so cargo compiles the workspace's own crates with
-  clippy-driver there. Two things put that in the sccache key of an ffu_\* crate, so a slot that built them with plain rustc
-  missed CI's entries for every one of them however warm the cache:
-  - clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps, and sccache 0.20.1 hashes every
-    env-dep's value;
-  - cargo hashes the `RUSTC_WORKSPACE_WRAPPER` string itself into a workspace crate's `-C metadata` (`clippy-driver`,
+- **The ffu_\* crates miss CI's entries, and slots keep building them with plain rustc (w8431, decided).** ffu's `ci.yml`
+  builds and tests with `RUSTC=rustc RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__`
+  on the gate, `check`, `check-oracle` and `test` (w7943: the test build is the clippy run). Two things put that in the
+  sccache 0.20.1 key of a workspace crate, so a slot's plain-rustc build of the 23 ffu_\* rlibs never hits CI's entries for
+  them:
+  - clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps, and sccache hashes every env-dep's
+    value;
+  - cargo hashes the `RUSTC_WORKSPACE_WRAPPER` string into a workspace crate's `-C metadata` (`clippy-driver`,
     `clippy-driver.exe` and a full path each give another), and sccache keeps `-C metadata` in the key.
 
-  So both must be CI's exact strings to hit; another value is another key, a miss, never a hit that skipped CI's lint. (Not
-  the compiler's bytes: sccache hashes the sysroot's libraries and `-vV`, the same for rustc and clippy-driver.) A
-  `clippy.toml` in any folder above a slot's checkout is read by clippy-driver and hashed too: it changes the lints and the
-  keys, so keep none there. `take` exports the three names with the cache on (`COMPILE_CACHE_CI_CLIPPY_ENV`), then a guard
-  line (`CLIPPY_GUARD_LINE`) that runs in the worker's own shell, after the pinned Rust lines, and unsets them, saying so,
-  where `clippy-driver -V` does not run (none on PATH, an off-pin toolchain, a rustup proxy without the component): there the
-  workspace builds with plain rustc and misses. The check is the shell's, not `take`'s, because `take` may run in the daemon
-  (w5616), whose PATH is not the build's. `RUSTC=rustc` is not cosmetic: sccache drops the wrapper's first argument only
-  when it is exactly `rustc`, and under rustup cargo hands it the toolchain's full path.
-  The other way round, CI writing a second set of plain rustc entries, was weighed and left: a second build of the 23
-  workspace rlibs in every job, on machines that are short of CPU (binaries, proc-macros and `--test` builds are never
-  cached). What it costs a worker:
-  - any warning fails a slot build, rustc's own included (`-D warnings`), as in CI;
-  - about 260 s more for a clean `cargo test --workspace --no-run` on LothDesktop (measured, w8431), since the `--test`
-    builds and binaries are linted on every build;
-  - the first build in a slot's target after this change rebuilds every workspace crate (`-C metadata` changed);
-  - `RUSTC_WORKSPACE_WRAPPER= cargo ...` builds without the lint, and misses the cache for the workspace crates. Release
-    builds go through clippy-driver too; CI's Linux `check-release` builds without it, so a Linux slot's release build
-    misses those entries.
+  The compiler's bytes are not a cause: sccache hashes the sysroot's libraries and `-vV`, the same for rustc and
+  clippy-driver. Every other crate hits as before (dependencies are not built through the workspace wrapper).
+
+  Building like CI was tried (PR #2015's first version) and left, for three reasons:
+  - **It is slower** (measured on LothDesktop, ffu 415082e84d, `cargo test --workspace --all-features --locked --no-run`,
+    one run each, on a machine shared with other work, so the times are rough):
+
+    | Build | Rust hits / misses | Time |
+    |---|---|---|
+    | plain rustc, the 23 workspace rlibs changed so all miss (a slot today) | 406 / 23 | 355 s |
+    | plain rustc, nearly all hit | 414 / 15 | 677 s |
+    | clippy-driver with CI's values, nearly all hit (the best case of building like CI) | 410 / 19 | 936 s |
+
+    The `--test` builds and binaries are never cached (217 non-cacheable calls in every leg), so through clippy-driver they
+    are linted on every build. That costs more than compiling the 23 rlibs that the cache would save.
+  - **It breaks builds CI never lints.** `CLIPPY_ARGS` must be CI's exact value to share a key, and it is `-D warnings`.
+    The exports would reach every cargo command in a slot, so every warning in a workspace crate would fail a build: a
+    release build, another feature set, a single package. ffu's release `ffu-headless` (the hashcheck and crosscheck runs)
+    already warns (`MENU_EMBOLDEN` is never used in crates/ffu-ui/src/text.rs, seen in check-release on b8af90cc0d), and CI's
+    `check-release` builds without clippy, so CI stays green while every slot would fail.
+  - **The other way round costs CI**, and helps only those 23 rlibs. CI would write plain-rustc entries too: a second build
+    of them in every job, on machines that are short of CPU.
+
+  A worker who wants CI's lint locally runs it on purpose, as ffu's `docs/testing.md` says (`cargo clippy --all-targets`
+  or the wrapper form): a choice for that one command, not every build in a slot.
+  Look again if sccache learns to cache `--test` builds, or if ffu's CI stops building through clippy-driver.
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
   started the server. So every 5 s, while any slot's server has the remote level (read from the server's own
