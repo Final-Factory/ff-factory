@@ -203,6 +203,8 @@ export interface RunnerPlaceDeps {
   log(text: string): void;
   /** Stage 2: daemon.json runnerPlace, read at every look; unset: "warn". */
   mode?(): PlaceMode;
+  /** w8413: why this machine runs no CI runner (machine/noCiRunners.ts): then no look at all, not even a move under way. */
+  never?(): string | undefined;
   /** Stage 2's operations and what it judges idleness by; without them nothing is moved. */
   move?: PlaceMove;
 }
@@ -265,6 +267,8 @@ export class RunnerPlace {
   private async step() {
     const wr = this.d.workerRoot;
     if (!wr) return;
+    // w8413: a machine that runs no CI runner carries on no move either (a move's keep-up or put-back starts a runner)
+    if (this.d.never?.()) return;
     // a move under way (a daemon that died in one, a put-back not over) is carried on first, whatever the mode says now;
     // no new move starts while one is
     const open = this.d.move ? await this.advance(this.d.move) : false;
