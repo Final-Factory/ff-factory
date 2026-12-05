@@ -278,8 +278,11 @@ Hard links follow writes (w8297): `(deny file-link)` comes with `(deny file-writ
 below carries `file-link` too, so a worker can make a hard link only to a file where it may write. Seatbelt checks
 `file-link` on the link's source; with `(allow default)` a worker could give a file outside the root a second name inside
 it, and a process outside the fence that writes that name (a CI runner's sccache server rewriting `CACHEDIR.TAG` in the
-machine compile cache) would write the file. Landlock refuses such a link by itself, Windows' integrity label too
-(docs/ffu-sandboxes.md "The compile cache"). Test: `server/w8297LinkFence.test.ts`, live on macOS and Linux in CI.
+machine compile cache) would write the file. This is defence in depth: on GitHub's macOS runner the link was refused
+under the profile as it was before these rules too (measured, ci-actions `test-rust-cache-planted.sh`), so no
+measurement shows a profile that let one through. Landlock refuses such a link by itself, Windows' integrity label too
+(docs/ffu-sandboxes.md "The compile cache"). Test: `server/w8297LinkFence.test.ts` checks the profile's rules; its live
+legs run on Linux and Windows in CI and on a Mac by hand (CI has no macOS unit job).
 
 and then takes write back from `<CLAUDE_CONFIG_DIR>/projects` but the process's own conversation (`<id>.jsonl` in any
 project folder and its `<id>/` folder; w5563, docs/transcript-seal.md), and from `<root>/daemon`, `<root>/secrets`,

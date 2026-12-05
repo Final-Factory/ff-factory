@@ -749,22 +749,38 @@ reachable. Workers off that LAN build as they did before.
   `(allow default)(deny file-write*)` and the same folders. The folders are the machine folder, the job's temp folder,
   its workspace and its target (and `/dev`, `/proc` on Linux, the Darwin temp and cache folders on macOS, and the job's
   TMPDIR, which FF Factory's runners set to a folder of their own): a link planted in the cache can lead only there, with
-  sccache's fixed `CACHEDIR.TAG` text or an entry. The machine folder's physical path is read once, refused if a link
-  made it differ from its parent's path and its name, and only that path is fenced and given to the server, so a link
-  swapped in for the folder afterwards leads where the fence does not reach. Hard links already in the folder (made
-  before the worker fences refused them) are removed at the start, inside the fence. A system the script does not know
-  gets no fence and so no machine folder. Landlock's rules hold on the folder itself, not the path, so a link swapped in while the
-  server runs is refused too. Where no fence can be made the job does not use the machine folder (fails closed, its own
+  sccache's fixed `CACHEDIR.TAG` text or an entry. The machine folder's physical path is checked (refused if a link
+  made it differ from its parent's path and its name) and is then the fence's exact folder: never resolved again, and on
+  Linux granted with `--rw-nofollow`, which grants nothing when the path has become a link by the time a fence starts
+  (each start of the server, the sweep, the copy and the trim runs the fence again); on macOS Seatbelt checks the path a
+  write resolves to, so a link swapped in for the folder leads where the profile does not reach. A fence must also refuse
+  a write in the folder that holds the machine folder before it is used (review w8297 B1: a fence built around where a
+  swapped link led would have granted the home folder). Before the server starts, and before the breaker starts it
+  again, a sweep in the narrow fence (the folder and the job's temp) removes every file with a second name (a hard link
+  made before the worker fences refused them), every symbolic link, FIFO or other non-file, and writes `CACHEDIR.TAG` with
+  sccache's own bytes, so the server, which rewrites it only when they differ (lazily, at its first lookup), leaves it;
+  on macOS the server's profile also denies writes to that one file. A system the script does not know gets no fence and
+  so no machine folder. Landlock's rules hold on the folder itself, not the path, so a link swapped in while the server
+  runs is refused too. The server's fence also grants the job's workspace and an absolute `CARGO_TARGET_DIR` set before
+  the start step: a target folder named only in `.cargo/config.toml` (no ffu workflow does) or set by a later step,
+  outside those, is not writable to the fenced compilers, and the build fails rather than writes outside. Where no fence can be made the job does not use the machine folder (fails closed, its own
   folder only). The job's own `SCCACHE_DIR` is its own folder, so a server a client starts by itself never gets the
   machine folder. The stop step's copy and trim run in a fence that writes only the machine folder and the job's temp.
-  **Windows needs no fence** (measured on LothDesktop, w8297): a Low-integrity worker cannot make a symlink, a junction or
-  a mount point to a folder it cannot write, nor a hard link to such a file (each refused). **Hard links on macOS and
+  **Windows needs no fence** (measured on LothDesktop and in CI on GitHub's Windows runner, `server/w8297LinkFence.test.ts`,
+  w8297): a Low-integrity worker cannot make a junction or mount point to a folder it cannot write, nor a hard link to a
+  file it cannot write (both refused by the integrity label), nor a symbolic link at all (its token holds no
+  SeCreateSymbolicLinkPrivilege; the test records that and whether Developer Mode, which lets unprivileged callers make
+  one, is on; whether Windows lets a Low token use Developer Mode's route is not measured). The runner's sccache
+  port, which a Low worker can reach (w8219), is a wider route than any link and is accepted there. **Hard links on macOS and
   Linux:** a hard link is the file itself, which a path fence cannot tell from one inside it, so the worker fence refuses
   to make one to a file it cannot write: Landlock refuses a link across folders that are not both granted (every ABI);
   macOS Seatbelt checks `file-link` on the source, which `(allow default)` allowed, so since w8297 the worker profile
-  denies it and gives it back only where it allows writes (`LINK_RULES`, docs/worker-fence.md). Proven on each OS by
+  denies it and gives it back only where it allows writes (`LINK_RULES`, docs/worker-fence.md). That is defence in depth:
+  on GitHub's macOS runner the hard link was refused under the profile as it was before w8297 too (measured, ci-actions
+  `test-rust-cache-planted.sh`), so whether an older profile ever let one through is not shown. Proven on each OS by
   ci-actions' `test-rust-cache-planted.sh` (a link at `CACHEDIR.TAG`, at the entry folders, and a racing swap, against a
-  control with an unfenced server that does write outside) and `server/w8297LinkFence.test.ts`. **Left open:** a runner's
+  control with an unfenced server that does write outside, and the machine folder itself swapped for a link to the home
+  folder, after the start step and racing through whole jobs) and `server/w8297LinkFence.test.ts`. **Left open:** a runner's
   job runs a pull request's own code unfenced, as before; the fence keeps the cache from being a lever, not the job.
   `worker.ts tools` makes it.
   **Several writers on one folder.** sccache 0.20.1's disk level expects one server per folder (upstream #407: sharing one

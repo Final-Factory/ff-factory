@@ -191,7 +191,9 @@ export function sccacheRules(root: string, holder?: string): string[] {
  * a folder it writes: a hard link is the same file, so a process that writes the link's path (the CI runners' sccache server
  * on the machine's compile cache folder, rewriting CACHEDIR.TAG) writes that file, and a path fence cannot tell. So every
  * link is refused, then given back wherever writes are (each `(allow file-write*` of the profile carries file-link, each deny
- * too). Measured on CI's macOS runner (ci-actions test-rust-cache-planted.sh, server/w8297LinkFence.test.ts). A tool that
+ * too). Defence in depth: on CI's macOS runner the hard link was refused under the profile without these rules too
+ * (ci-actions test-rust-cache-planted.sh), so no measurement shows a profile that let one through; the rules make the
+ * refusal not rest on that. server/w8297LinkFence.test.ts checks the profile's text, and runs live on a Mac. A tool that
  * hard-links from a read-only place falls back to a copy (git's local clone without --local, pnpm, cargo).
  */
 export const LINK_RULES = [';; hard links only from where writes are allowed (w8297)', '(deny file-link)'];

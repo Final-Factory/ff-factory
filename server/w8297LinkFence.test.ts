@@ -163,6 +163,15 @@ test('live Windows: a Low worker cannot plant a symlink, junction or hard link t
     assert.equal(fs.readFileSync(victim, 'utf8'), 'before');
     assert.equal(fs.statSync(victim).nlink, 1, 'no second name for the Medium file');
 
+    // Review w8297 S3: why the symlinks are refused. A symlink to a file inside the Low folder, which the label allows,
+    // shows whether the token may make one at all (SeCreateSymbolicLinkPrivilege, or Developer Mode's unprivileged route);
+    // the junction and the hard link need no privilege, so their refusals are the label's.
+    const own = tryLow('a symlink inside', `mklink "${at('s1')}" "${at('in.txt')}"`, at('s1'));
+    const priv = low('whoami /priv');
+    const dev = spawnSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock', '/v', 'AllowDevelopmentWithoutDevLicense'], { encoding: 'utf8', windowsHide: true });
+    const devOn = /AllowDevelopmentWithoutDevLicense\s+REG_DWORD\s+0x1\b/.test(dev.stdout ?? '');
+    t.diagnostic(`w8297 S3: a Low symlink inside its own folder: ${own.made ? 'made' : 'refused'}; the Low token ${/SeCreateSymbolicLinkPrivilege/.test(priv.out) ? 'holds' : 'lacks'} SeCreateSymbolicLinkPrivilege; Developer Mode ${devOn ? 'on' : 'off'}`);
+
     // Control: the same junction from this Medium process is made, so the test can fail.
     const c = spawnSync('cmd.exe', ['/d', '/c', 'mklink', '/J', at('2'), path.join(medium, 'dir')], { encoding: 'utf8', windowsHide: true });
     assert.equal(c.status, 0, `a Medium process makes the junction: ${c.stdout}${c.stderr}`);
