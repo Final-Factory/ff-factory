@@ -1,11 +1,13 @@
-// w8254 (w8241 follow-up): the CI hook refresh writes a hook file through a temp `<file>.ff-refresh-<pid>` beside it, in a
-// runner's bench-hook folder that a job can write. Whatever is planted at that temp name (a link, a FIFO) is never written
-// through or waited on; a link at the hook file itself is replaced, never written through; and a bench-hook folder that is a
+// w8254 (w8241 follow-up): the CI hook refresh writes a hook file through a temp beside it, in a runner's bench-hook folder
+// that a job can write. The temp was `<file>.ff-refresh-<pid>`; since w8299 its name is random, so nothing can be planted there
+// before it is made (on Windows an exclusive create follows a link to a missing target). Whatever is planted at the old
+// guessable name (a link, a FIFO) is left as it is, never written through or waited on; a link at the hook file itself is replaced, never written through; and a bench-hook folder that is a
 // link or a junction is neither read nor written through. The FIFO case runs in a child with a time limit, so a write that
 // blocks fails the test instead of hanging it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,7 +49,7 @@ function scratch(): { base: string; dir: string; victim: string; done: () => voi
   return { base, dir, victim, done: () => fs.rmSync(base, { recursive: true, force: true }) };
 }
 
-test('writeTextAtomic: a FIFO planted at the temp name is not waited on; the hook is written and nothing is left beside it', posix, () => {
+test('writeTextAtomic: a FIFO planted at the old guessable temp name is not waited on or touched; the hook is written', posix, () => {
   const s = scratch();
   try {
     const file = path.join(s.dir, 'ci_runner_hook.sh');
@@ -60,18 +62,16 @@ test('writeTextAtomic: a FIFO planted at the temp name is not waited on; the hoo
     assert.equal(r.status, 0, `${r.stdout} ${r.stderr}`);
     assert.equal(r.stdout, 'wrote');
     assert.equal(fs.readFileSync(file, 'utf8'), 'new\n');
-    assert.deepEqual(fs.readdirSync(s.dir), ['ci_runner_hook.sh'], 'the FIFO is gone, no temp is left');
-    // and in this process: a FIFO at this pid's temp name
-    mkfifo(`${file}.ff-refresh-${process.pid}`);
-    writeTextAtomic(file, 'newer\n', false);
-    assert.equal(fs.readFileSync(file, 'utf8'), 'newer\n');
-    assert.deepEqual(fs.readdirSync(s.dir), ['ci_runner_hook.sh']);
+    const left = fs.readdirSync(s.dir).filter((n) => n !== 'ci_runner_hook.sh');
+    assert.equal(left.length, 1, `only the planted FIFO is beside the hook, no temp: ${left.join(', ')}`);
+    assert.match(left[0], /^ci_runner_hook\.sh\.ff-refresh-\d+$/);
+    assert.equal(fs.lstatSync(path.join(s.dir, left[0])).isFIFO(), true, 'the FIFO is left as it is');
   } finally {
     s.done();
   }
 });
 
-test('writeTextAtomic: a link planted at the temp name is not written through; the hook becomes a regular file', links, () => {
+test('writeTextAtomic: a link planted at the old guessable temp name is not written through or touched; the hook becomes a regular file', links, () => {
   const s = scratch();
   try {
     const file = path.join(s.dir, 'ci_runner_hook.sh');
@@ -81,39 +81,31 @@ test('writeTextAtomic: a link planted at the temp name is not written through; t
     assert.equal(fs.readFileSync(s.victim, 'utf8'), 'the daemon must never write here\n', 'the link target is untouched');
     assert.equal(fs.lstatSync(file).isFile(), true, 'the hook is a regular file, not the planted link');
     assert.equal(fs.readFileSync(file, 'utf8'), 'new\n');
-    assert.deepEqual(fs.readdirSync(s.dir), ['ci_runner_hook.sh']);
+    assert.deepEqual(fs.readdirSync(s.dir).sort(), ['ci_runner_hook.sh', `ci_runner_hook.sh.ff-refresh-${process.pid}`], 'the planted link is left, no temp');
   } finally {
     s.done();
   }
 });
 
-test('writeTextAtomic: a link planted again between the unlink and the open fails the write (EEXIST), not written through', links, () => {
+test('writeTextAtomic: a link at the temp name it drew (by chance) fails the write (EEXIST), not written through', links, () => {
   const s = scratch();
-  const unlink = fs.unlinkSync;
   try {
     const file = path.join(s.dir, 'ci_runner_hook.sh');
     fs.writeFileSync(file, 'old\n');
-    const tmp = `${file}.ff-refresh-${process.pid}`;
-    // the race: right after writeTextAtomic clears its temp name, a job plants a link there again (once: a cleanup that
-    // removed it would show)
-    let planted = false;
-    fs.unlinkSync = (p: fs.PathLike) => {
-      try {
-        unlink(p);
-      } finally {
-        if (String(p) === tmp && !planted) {
-          planted = true;
-          fs.symlinkSync(s.victim, tmp, 'file');
-        }
-      }
-    };
-    assert.throws(() => writeTextAtomic(file, 'new\n', true), { code: 'EEXIST' });
-    fs.unlinkSync = unlink;
+    // the temp's name is random (w8299); here the draw is fixed so a link can be at it already
+    const tmp = `${file}.ff-refresh-${'00'.repeat(12)}`;
+    fs.symlinkSync(s.victim, tmp, 'file');
+    const draw = crypto.randomBytes;
+    (crypto as { randomBytes: unknown }).randomBytes = (n: number) => Buffer.alloc(n);
+    try {
+      assert.throws(() => writeTextAtomic(file, 'new\n', true), { code: 'EEXIST' });
+    } finally {
+      (crypto as { randomBytes: unknown }).randomBytes = draw;
+    }
     assert.equal(fs.readFileSync(s.victim, 'utf8'), 'the daemon must never write here\n', 'the link target is untouched');
     assert.equal(fs.readFileSync(file, 'utf8'), 'old\n', 'the hook is left as it was');
     assert.equal(fs.lstatSync(tmp).isSymbolicLink(), true, 'the planted link is not this call\'s to remove');
   } finally {
-    fs.unlinkSync = unlink;
     s.done();
   }
 });

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -240,8 +241,12 @@ export function ownFolderUnder(root: string, folder: string, opts: { make?: bool
 /** The folder ownFolderUnder checked: its real path and the identity its last look saw. */
 export type OwnFolder = { real: string; dev: bigint; ino: bigint };
 
-/** One change pinnedOps makes in the folder, by a plain name in it. */
-export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean } | { op: 'remove'; name: string };
+/**
+ * One change pinnedOps makes in the folder, by a plain name in it. A write's `mode` (w8299) is the new file's mode (a umask
+ * does not narrow it: fchmod on macOS and Linux; Windows has no modes), `keepMode` takes it from a regular file already at the
+ * name instead (looked at in the pinned folder, so never a link's target), and `exec` makes it executable wherever readable.
+ */
+export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string };
 
 /**
  * The child pinnedOps runs (plain JavaScript for `node -e`). It moves its own working folder onto the root, then down one level
@@ -253,9 +258,9 @@ export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boole
  * it checked stays as it was (checked again before the changes). Exit 0 done, 3 a level missing (no `make`), 2 refused.
  */
 const PINNED_CHILD = String.raw`
-const fs = require('fs'), path = require('path');
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
 process.on('uncaughtException', (e) => { process.stderr.write('\n' + (e.code || 'Error') + ': ' + e.message); process.exit(1); });
-const a = JSON.parse(process.argv[1]);
+const a = JSON.parse(fs.readFileSync(0, 'utf8')); // stdin: a hook file is past an argument's limit (Linux 128 KB, Windows 32 K)
 const win = process.platform === 'win32';
 const fold = (s) => (win ? s.toLowerCase() : s);
 const no = (why, code = 2) => { process.stderr.write(why); process.exit(code); };
@@ -293,10 +298,22 @@ const unlink = (n) => { try { fs.unlinkSync(n); } catch (e) { if (e.code !== 'EN
 for (const o of a.ops) {
   if (o.name.includes('/') || o.name.includes('\\') || o.name === '.' || o.name === '..') no(o.name + ' is not a plain name');
   if (o.op === 'remove') { unlink(o.name); continue; }
-  if (!o.rename) { unlink(o.name); fs.writeFileSync(o.name, o.text, { flag: 'wx' }); continue; }
-  const tmp = o.name + '.' + process.pid + '.tmp';
-  unlink(tmp);
-  try { fs.writeFileSync(tmp, o.text, { flag: 'wx' }); fs.renameSync(tmp, o.name); } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
+  let mode = o.mode;
+  if (mode !== undefined && o.keepMode) { const st = fs.lstatSync(o.name, { throwIfNoEntry: false }); if (st && st.isFile()) mode = st.mode & 0o7777; }
+  if (mode !== undefined && o.exec) mode |= 0o100 | ((mode & 0o044) >> 2);
+  let made = false;
+  const put = (n) => {
+    const fd = fs.openSync(n, 'wx', mode === undefined ? 0o666 : mode);
+    made = true;
+    try { fs.writeFileSync(fd, o.text); if (mode !== undefined && !win) fs.fchmodSync(fd, mode); } finally { fs.closeSync(fd); }
+  };
+  // POSIX: wx (O_EXCL) never follows a link at the name. Windows: it does (w8299, measured in CI: a junction or a dangling file
+  // symlink to a missing X makes X), so there the file is made only at a temp name nobody can know before it is made, and renamed
+  // in (a rename replaces a file link itself and fails on a junction, which is a folder)
+  if (!o.rename && !win) { unlink(o.name); put(o.name); continue; }
+  if (!o.rename) unlink(o.name);
+  const tmp = o.name + '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
+  try { put(tmp); fs.renameSync(tmp, o.name); } catch (e) { if (made) { try { fs.unlinkSync(tmp); } catch {} } throw e; }
 }
 `;
 
@@ -315,20 +332,25 @@ export function pinnedOps(root: string, folder: string, opts: { make?: boolean }
   const parts = rel === '' ? [] : rel.split(path.sep);
   const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
   return new Promise((resolve, reject) => {
-    execFile(process.execPath, ['-e', PINNED_CHILD, arg], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
+    const child = execFile(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
       reject(Object.assign(new Error(`${folder}: ${why}`), (err as { code?: unknown }).code === 3 ? { code: 'ENOENT' } : {}));
     });
+    // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
+    child.stdin?.on('error', () => {}); // a child that refused before reading (EPIPE): its exit says why
+    child.stdin?.end(arg);
   });
 }
 
 /**
  * Writes `text` to a new file at `file`, never through what is there: a link, a FIFO or a file planted at the name is removed
- * (unlink takes a link away, never what it leads to) and the file made with `wx` (O_CREAT | O_EXCL: refuses any name that is
- * there again, a dangling link included). `rename`: written whole in a temp beside it (`wx` too, a stale temp unlinked first),
- * then renamed over the name (a rename replaces a link itself), so a reader sees the old file or the new, never half. The folder
- * must have been checked with ownFolderUnder.
+ * (unlink takes a link away, never what it leads to) and the file made with `wx` (O_CREAT | O_EXCL: on POSIX refuses any name
+ * that is there again, a dangling link included). `rename`: written whole in a temp beside it, then renamed over the name (a
+ * rename replaces a link itself), so a reader sees the old file or the new, never half. The temp's name is random, so nothing can
+ * be planted at it before it is made. On Windows `wx` follows a junction or a file link to a missing target and makes that
+ * target (w8299, measured in CI), so there the file is only ever made at the random temp and renamed in, `rename` or not. The
+ * folder must have been checked with ownFolderUnder.
  */
 export function writeFresh(file: string, text: string, rename = false): void {
   const unlink = (p: string) => {
@@ -340,19 +362,29 @@ export function writeFresh(file: string, text: string, rename = false): void {
   };
   if (!rename) {
     unlink(file);
-    fs.writeFileSync(file, text, { flag: 'wx' });
-    return;
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(file, text, { flag: 'wx' });
+      return;
+    }
   }
-  const tmp = `${file}.${process.pid}.tmp`;
-  unlink(tmp);
+  const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
+  let made = false;
   try {
-    fs.writeFileSync(tmp, text, { flag: 'wx' });
+    const fd = fs.openSync(tmp, 'wx');
+    made = true;
+    try {
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, file);
   } catch (e) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // gone or never made
+    if (made) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // gone already
+      }
     }
     throw e;
   }

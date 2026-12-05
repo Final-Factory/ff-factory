@@ -103,7 +103,7 @@ test('ownFolderUnder: a link at any part, a file, a path outside the root and a 
   ownFolderUnder(path.join(base, 'root-alias'), path.join(base, 'root-alias', 'slots'));
 });
 
-test('writeFresh: a link or a FIFO planted at the name (or at its temp) is replaced, never written through', { ...posix }, (t) => {
+test('writeFresh: a link or a FIFO planted at the name is replaced, one at a guessable temp name left as it is, neither written through', { ...posix }, (t) => {
   const dir = tmpDir('w8106-write-', t);
   const secret = path.join(dir, 'secret');
   fs.writeFileSync(secret, 'keep');
@@ -114,7 +114,8 @@ test('writeFresh: a link or a FIFO planted at the name (or at its temp) is repla
   assert.equal(fs.readFileSync(secret, 'utf8'), 'keep');
   assert.ok(fs.lstatSync(f).isFile());
   assert.equal(fs.readFileSync(f, 'utf8'), 'new');
-  assert.ok(!fs.existsSync(`${f}.${process.pid}.tmp`));
+  assert.ok(fs.lstatSync(`${f}.${process.pid}.tmp`).isSymbolicLink(), 'the temp name is random (w8299): a link at the old pid-named one is never touched');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['f', `f.${process.pid}.tmp`, 'secret'], 'no temp is left beside it');
   const g = path.join(dir, 'g');
   fs.symlinkSync(secret, g);
   writeFresh(g, 'plain');
