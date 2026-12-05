@@ -462,10 +462,12 @@ agents to `<root>/claude`, in four parts that landed together:
    ff-agents with a skills folder, each agent launch runs with `CLAUDE_CONFIG_DIR` unset (`agentClaudeEnv` in
    `server/launch.ts` `buildOptions`), on the legacy folder as before, so skills load either way. The person's own
    `~/.claude` plugins are no longer updated by the publish: they are theirs.
-3. **Resume.** `cliTranscriptPath` looks for a transcript in both folders. Until w8360 `carryTranscript` also copied a
-   resumed conversation's `<id>.jsonl` and `<id>/` folder from the legacy `projects/` into the new one; it ran only when the
-   agent's environment carried `FF_CLAUDE_LEGACY_DIR`, which none has since w5559, so it was removed rather than fenced
-   against links a worker could plant in its own `projects/`.
+3. **Resume.** `cliTranscriptPath` looks for a transcript in both folders. From w5305 to w5559 (2026-11-23 to 11-25)
+   `carryTranscript` also copied a resumed conversation's `<id>.jsonl` and `<id>/` folder from the legacy `projects/` into the
+   new one. It ran only when the agent's environment carried `FF_CLAUDE_LEGACY_DIR`, which `withoutLoginPaths` has dropped
+   since w5559, so w8360 removed it rather than fence it against links a worker could plant in its own `projects/`. An
+   agent's own environment no longer names the legacy folder, so `cliTranscriptPath` looks there only for the daemon's
+   readers.
 4. **Settings and config.** `settings.json` is carried once (marker `<root>/claude/.ff-settings-carried`) by the daemon's
    start or the tools publish, whichever runs first: keys the new file lacks, never `enabledPlugins`,
    `extraKnownMarketplaces`, credential helpers (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
@@ -609,8 +611,8 @@ machine with no Python 3.10+ at all, which the person's own first uvx fills.
 
 **Checking the switch on a machine** (w5305's rollout). An agent that was already running when its daemon updated is
 adopted with its old environment, so it still writes to and reads skills from `~/.claude`. That proves nothing either
-way. Look at a session that resumed or started after the update instead: `search_transcripts` for `"to resume there
-(w5305)"` (the copy line, per machine), a new session whose tool-result paths sit under `<root>/claude/projects`, and a
+way. Look at a session that resumed or started after the update instead: until w5559 a resume logged a copy line,
+`"to resume there (w5305)"` (`carryTranscript`, removed in w8360, so a new search finds none); now look for a new session whose tool-result paths sit under `<root>/claude/projects`, and a
 `Skill` call or `$FF_SKILLS` read in that session. On 2026-11-23 the evidence was: m5 for all three; on beast, the
 resume of session 18a727ef and new session 3a461250's `ff-agents:ffu-build-test`; on lothdesktop, the resumes of
 1f034014 and f4e700b8 and new session 175a86ee's `$FF_SKILLS` reads; on biscuit, the resume of 7b2e9b25.
