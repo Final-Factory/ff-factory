@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -257,7 +258,7 @@ export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boole
  * it checked stays as it was (checked again before the changes). Exit 0 done, 3 a level missing (no `make`), 2 refused.
  */
 const PINNED_CHILD = String.raw`
-const fs = require('fs'), path = require('path');
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
 process.on('uncaughtException', (e) => { process.stderr.write('\n' + (e.code || 'Error') + ': ' + e.message); process.exit(1); });
 const a = JSON.parse(process.argv[1]);
 const win = process.platform === 'win32';
@@ -305,11 +306,14 @@ for (const o of a.ops) {
     const fd = fs.openSync(n, 'wx', mode);
     try { fs.writeFileSync(fd, o.text); if (!win) fs.fchmodSync(fd, mode); } finally { fs.closeSync(fd); }
   };
-  if (!o.rename) { unlink(o.name); put(o.name); continue; }
-  const tmp = o.name + '.' + process.pid + '.tmp';
-  unlink(tmp);
+  // POSIX: wx (O_EXCL) never follows a link at the name. Windows: it does (w8299, measured in CI: a junction or a dangling file
+  // symlink to a missing X makes X), so there the file is made only at a temp name nobody can know before it is made, and renamed
+  // in (a rename replaces a file link itself and fails on a junction, which is a folder)
+  if (!o.rename && !win) { unlink(o.name); put(o.name); continue; }
+  if (!o.rename) unlink(o.name);
+  const tmp = o.name + '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
   let made = false;
-  try { put(tmp); made = true; fs.renameSync(tmp, o.name); } catch (e) { if (made || e.code !== 'EEXIST') { try { fs.unlinkSync(tmp); } catch {} } throw e; }
+  try { put(tmp); made = true; fs.renameSync(tmp, o.name); } catch (e) { if (made) { try { fs.unlinkSync(tmp); } catch {} } throw e; }
 }
 `;
 
@@ -338,10 +342,12 @@ export function pinnedOps(root: string, folder: string, opts: { make?: boolean }
 
 /**
  * Writes `text` to a new file at `file`, never through what is there: a link, a FIFO or a file planted at the name is removed
- * (unlink takes a link away, never what it leads to) and the file made with `wx` (O_CREAT | O_EXCL: refuses any name that is
- * there again, a dangling link included). `rename`: written whole in a temp beside it (`wx` too, a stale temp unlinked first),
- * then renamed over the name (a rename replaces a link itself), so a reader sees the old file or the new, never half. The folder
- * must have been checked with ownFolderUnder.
+ * (unlink takes a link away, never what it leads to) and the file made with `wx` (O_CREAT | O_EXCL: on POSIX refuses any name
+ * that is there again, a dangling link included). `rename`: written whole in a temp beside it, then renamed over the name (a
+ * rename replaces a link itself), so a reader sees the old file or the new, never half. The temp's name is random, so nothing can
+ * be planted at it before it is made. On Windows `wx` follows a junction or a file link to a missing target and makes that
+ * target (w8299, measured in CI), so there the file is only ever made at the random temp and renamed in, `rename` or not. The
+ * folder must have been checked with ownFolderUnder.
  */
 export function writeFresh(file: string, text: string, rename = false): void {
   const unlink = (p: string) => {
@@ -353,19 +359,24 @@ export function writeFresh(file: string, text: string, rename = false): void {
   };
   if (!rename) {
     unlink(file);
-    fs.writeFileSync(file, text, { flag: 'wx' });
-    return;
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(file, text, { flag: 'wx' });
+      return;
+    }
   }
-  const tmp = `${file}.${process.pid}.tmp`;
-  unlink(tmp);
+  const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
+  let made = false;
   try {
     fs.writeFileSync(tmp, text, { flag: 'wx' });
+    made = true;
     fs.renameSync(tmp, file);
   } catch (e) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // gone or never made
+    if (made) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // gone already
+      }
     }
     throw e;
   }

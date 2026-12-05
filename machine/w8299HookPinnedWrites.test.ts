@@ -10,8 +10,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
-import { HOOK_DIR, HOOK_VAR, HookRefresh, gitBlobId, pinnedHookDir, pinnedHookWrite, readText, type HookRefreshDeps, type HookSource } from './hookRefresh.ts';
-import { pinnedOps } from '../server/fsLink.ts';
+import { HOOK_DIR, HOOK_VAR, HookRefresh, gitBlobId, pinnedHookDir, pinnedHookWrite, readText, writeTextAtomic, type HookRefreshDeps, type HookSource } from './hookRefresh.ts';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { pinnedOps, writeFresh } from '../server/fsLink.ts';
 
 const win = process.platform === 'win32';
 const posix = { skip: win ? 'Windows has no file modes' : false };
@@ -165,6 +167,7 @@ test('the install window: a bench-hook swapped for a junction between the folder
     const lines: string[] = [];
     let swapped = 0;
     const d = deps(s, lines, {
+      platform: 'darwin', // the install's own branch on every OS: its Windows branch wants Git Bash on the .env PATH first
       write: async (f, t, e) => {
         if (!swapped++) swap(s.dir, s.outside);
         await pinnedHookWrite(s.base, f, t, e);
@@ -189,6 +192,7 @@ test('the install window: a bench-hook swapped for a junction after the isLink l
     const lines: string[] = [];
     let writes = 0;
     const d = deps(s, lines, {
+      platform: 'darwin',
       mkdir: async (dir) => {
         swap(dir, s.outside);
         await pinnedHookDir(s.base, dir);
@@ -208,7 +212,7 @@ test('the install window: a bench-hook swapped for a junction after the isLink l
   }
 });
 
-test('the install: without a swap, the pinned folder and writes install the hook as before', { skip: win ? "the install's Windows branch needs Git Bash on the .env PATH and a python (w7315's tests)" : false }, async () => {
+test('the install: without a swap, the pinned folder and writes install the hook as before', async () => {
   const s = scratch();
   try {
     fs.writeFileSync(path.join(s.root, '.env'), 'LANG=C\n');
@@ -218,7 +222,7 @@ test('the install: without a swap, the pinned folder and writes install the hook
     assert.deepEqual(done, [path.join(s.root, '.env')], lines.join('\n'));
     assert.deepEqual(fs.readdirSync(s.dir).sort(), ['bench_queue.py', 'ci_runner_hook.sh', 'worker-root']);
     assert.equal(fs.readFileSync(path.join(s.dir, 'worker-root'), 'utf8'), `${s.base}\n`);
-    assert.equal(fs.statSync(path.join(s.dir, 'ci_runner_hook.sh')).mode & 0o777, 0o775);
+    if (!win) assert.equal(fs.statSync(path.join(s.dir, 'ci_runner_hook.sh')).mode & 0o777, 0o775);
     assert.match(fs.readFileSync(path.join(s.root, '.env'), 'utf8'), new RegExp(`^${HOOK_VAR}=`, 'm'));
   } finally {
     s.done();
@@ -286,20 +290,99 @@ const opens: [string, (t: string) => void][] = [
   ["writeFileSync flag 'wx' (pinnedOps, writeFresh)", (t) => fs.writeFileSync(t, 'x', { flag: 'wx' })],
 ];
 
-test('the Windows probe: an exclusive create at a junction to a missing X fails and makes no X', (t) => {
-  for (const [what, open] of opens) {
-    const r = probe('junction', open);
-    t.diagnostic(`${process.platform} junction, ${what}: threw ${r.threw ?? 'nothing'}, X made: ${r.made}`);
-    assert.notEqual(r.threw, undefined, `${what} at a junction did not fail`);
-    assert.equal(r.made, false, `${what} at a junction made X`);
+test('the Windows probe: an exclusive create at a junction to a missing X (POSIX: fails, no X; Windows: recorded)', (t) => {
+  const rs = opens.map(([what, open]) => ({ what, ...probe('junction', open) }));
+  for (const r of rs) t.diagnostic(`${process.platform} junction, ${r.what}: threw ${r.threw ?? 'nothing'}, X made: ${r.made}`);
+  if (win) return; // Windows follows it and makes X (w8299, CI): the writers never create at a name a job can know there
+  for (const r of rs) {
+    assert.notEqual(r.threw, undefined, `${r.what} did not fail`);
+    assert.equal(r.made, false, `${r.what} made X`);
   }
 });
 
-test('the Windows probe: an exclusive create at a dangling file symlink to a missing X fails and makes no X', links, (t) => {
-  for (const [what, open] of opens) {
-    const r = probe('file', open);
-    t.diagnostic(`${process.platform} file symlink, ${what}: threw ${r.threw ?? 'nothing'}, X made: ${r.made}`);
-    assert.notEqual(r.threw, undefined, `${what} at a file symlink did not fail`);
-    assert.equal(r.made, false, `${what} at a file symlink made X`);
+test('the Windows probe: an exclusive create at a dangling file symlink to a missing X (POSIX: fails, no X; Windows: recorded)', links, (t) => {
+  const rs = opens.map(([what, open]) => ({ what, ...probe('file', open) }));
+  for (const r of rs) t.diagnostic(`${process.platform} file symlink, ${r.what}: threw ${r.threw ?? 'nothing'}, X made: ${r.made}`);
+  if (win) return; // Windows follows it and makes X (w8299, CI): the writers never create at a name a job can know there
+  for (const r of rs) {
+    assert.notEqual(r.threw, undefined, `${r.what} did not fail`);
+    assert.equal(r.made, false, `${r.what} made X`);
+  }
+});
+
+// Windows makes X through a junction or a file link at a name created exclusively (the probe above), so no writer may create a
+// file at a name a job can know before it is made. These two plant a junction to a missing X wherever a job could.
+
+test('writeFresh and writeTextAtomic: a junction to a missing X planted after every unlink and at the old guessable temp names makes no X', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8299-plant-'));
+  const x = path.join(dir, 'X');
+  const plant = (p: string) => {
+    try {
+      fs.symlinkSync(x, p, 'junction');
+    } catch {
+      // a name there already
+    }
+  };
+  const unlink = fs.unlinkSync;
+  fs.unlinkSync = (p: fs.PathLike) => {
+    try {
+      unlink(p);
+    } finally {
+      plant(String(p)); // the race won every time: a job plants a junction right after the writer clears a name
+    }
+  };
+  try {
+    const writers: [string, (f: string) => void][] = [
+      ['writeFresh', (f) => writeFresh(f, 'new')],
+      ['writeFresh-rename', (f) => writeFresh(f, 'new', true)],
+      ['writeTextAtomic', (f) => writeTextAtomic(f, 'new\n', false)],
+    ];
+    for (const [what, write] of writers) {
+      const f = path.join(dir, what);
+      fs.writeFileSync(f, 'old');
+      plant(`${f}.${process.pid}.tmp`);
+      plant(`${f}.ff-refresh-${process.pid}`);
+      let threw: string | undefined;
+      try {
+        write(f);
+      } catch (e) {
+        threw = (e as NodeJS.ErrnoException).code ?? String(e);
+      }
+      t.diagnostic(`${process.platform} ${what}: threw ${threw ?? 'nothing'}, X made: ${fs.existsSync(x)}`);
+      assert.equal(fs.existsSync(x), false, `${what} made X through a planted junction`);
+    }
+  } finally {
+    fs.unlinkSync = unlink;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pinnedOps: a junction to a missing X planted again and again at the name of a plain write makes no X', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8299-loop-'));
+  const dir = path.join(base, 'd');
+  fs.mkdirSync(dir);
+  const x = path.join(base, 'X');
+  // a job in a loop: plant a junction at the write's name whenever the name is free (8 s at most)
+  const planter = spawn(process.execPath, ['-e', "const fs = require('fs'); const [x, p] = process.argv.slice(1); const end = Date.now() + 8000; while (Date.now() < end) { try { fs.symlinkSync(x, p, 'junction'); } catch {} }", x, path.join(dir, 'f')], { stdio: 'ignore' });
+  let wrote = 0;
+  let refused = 0;
+  try {
+    for (let i = 0; i < 20 && !fs.existsSync(x); i++) {
+      try {
+        await pinnedOps(base, dir, {}, [{ op: 'write', name: 'f', text: 't' }]);
+        wrote++;
+      } catch {
+        refused++;
+      }
+    }
+  } finally {
+    planter.kill();
+    if (planter.exitCode === null && planter.signalCode === null) await once(planter, 'exit');
+  }
+  t.diagnostic(`${process.platform}: ${wrote} written, ${refused} refused, X made: ${fs.existsSync(x)}`);
+  try {
+    assert.equal(fs.existsSync(x), false, 'a plain write made X through a planted junction');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });

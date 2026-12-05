@@ -404,30 +404,27 @@ export function pinnedHookDir(workerRoot: string | undefined, dir: string): Prom
   return pinnedOps(base, dir, { make: true }, []);
 }
 
-/** How writeTextAtomic opens its temp: a new file only (O_EXCL refuses any name there, a link or a FIFO included, without
- * following or opening it), never through a link, never waiting (O_NOFOLLOW, O_NONBLOCK: 0 on Windows, which has neither). */
+/** How writeTextAtomic opens its temp: a new file only (on POSIX O_EXCL refuses any name there, a link or a FIFO included,
+ * without following or opening it), never through a link, never waiting (O_NOFOLLOW, O_NONBLOCK: 0 on Windows, which has
+ * neither, and where O_EXCL follows a junction or a link to a missing target and makes it: w8299, so the temp's name is random). */
 const FRESH_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
 /**
  * Write beside the file, then rename over it: a reader sees the old text or the new one whole. The old file's mode is kept
  * when it is a regular file (a new one, or a link or anything else at the name, gets 0775 when exec, else 0664), executable
- * wherever it is readable when exec. The temp `<file>.ff-refresh-<pid>` is made fresh (w8254): a job can write the hook's
- * folder, so whatever is planted at that name (a link, a FIFO, a file) is unlinked first, never written through or waited on,
- * and one planted again before the open fails it (EEXIST). The rename replaces a link at `file` itself, never its target.
+ * wherever it is readable when exec. The temp `<file>.ff-refresh-<random>` is made fresh (w8254, w8299): a job can write the
+ * hook's folder, but cannot know the temp's name before it is made, so nothing can be planted there (a link at a name made with
+ * O_EXCL is refused on POSIX and followed on Windows); a name taken by chance fails the write (EEXIST), never written through
+ * or waited on. The rename replaces a link at `file` itself, never its target.
  */
 export function writeTextAtomic(file: string, text: string, exec: boolean) {
-  const tmp = `${file}.ff-refresh-${process.pid}`;
+  const tmp = `${file}.ff-refresh-${crypto.randomBytes(12).toString('hex')}`;
   let made = false;
   try {
     let mode = exec ? 0o775 : 0o664;
     const st = fs.lstatSync(file, { throwIfNoEntry: false });
     if (st?.isFile()) mode = st.mode & 0o7777;
     if (exec) mode |= 0o100 | ((mode & 0o044) >> 2);
-    try {
-      fs.unlinkSync(tmp); // a link goes, never what it leads to; a FIFO goes unopened
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
     const fd = fs.openSync(tmp, FRESH_FLAGS, mode);
     made = true;
     try {
