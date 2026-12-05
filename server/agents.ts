@@ -1568,6 +1568,9 @@ export class Agents {
     // 202bc503 was stopped as "idle for 61 min", its sandbox released and its scenario batches ended; 58 scenarios were lost).
     const job = i.machineId && !this.workOver(i) ? this.machines.busyJobOf(i.machineId, i.id) : undefined;
     if (job) return `its own background job is still at work on ${i.machineId} (${job.pids.length} process(es), ${job.cpuSec} s of CPU a minute: ${job.what})`;
+    // w8417: a night runs under its process (its daemon's stats, machine/longRunHold.ts); stopping the process ends it.
+    const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
+    if (night) return `${night} runs under its process (w8417)`;
     if (this.sessions.queued().some((q) => q.id === i.id)) return 'a message to it is queued';
     const git = i.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox)?.git : undefined;
     if (git && git.dirty > 0 && !ignoreDirty) return `its sandbox has ${git.dirty} uncommitted change(s)`;
@@ -4155,6 +4158,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private accountMove(s: SessionHandle): string | undefined {
     const why = this.accountMoveWhy(s);
+    // w8417: not while a night runs under it. Here and not in accountMoveWhy, which autoCompact also asks (its "about to
+    // move" keeps a /compact off a used-up token, w1745), and only between turns, so the log names the move it holds.
+    if (why && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)')) return undefined;
     // w1745: remember the token it leaves, so the start that follows is logged as a switch (server/tokenSwitch.ts).
     if (why) this.accountMoving?.(s.info, why);
     return why;
@@ -4164,7 +4170,6 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const i = s.info;
     if (i.kind === 'orchestrator') return this.orchestratorPoolMove(s);
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks) return undefined;
-    if (this.nightHolds(i, 'another Claude account (w1076)')) return undefined;
     // Its process runs on the dispatcher's token, now at its stop line (w1109): between turns it restarts on a token with
     // room (pickPool no longer hands that one to a worker), so a resume never runs another turn there. Never mid-turn:
     // the stop message itself, and anything else sent during that turn, must reach the running process.

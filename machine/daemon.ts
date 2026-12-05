@@ -7167,10 +7167,6 @@ export class Daemon {
     return [...this.entries.values()].filter((e) => e.s.live).length;
   }
 
-  /**
-   * w6378: the runs still living in a sandbox's tree, in words (the holders switch_branch refuses for: a night, a unity-slot
-   * run, a batchmode Unity), for the pool's warn-only look before a trim, release or delete. Empty with liveRunGuard off.
-   */
   /** w8417: the nights running in a checkout, from this machine's nightly roots (any OS). */
   private nightsUnder(checkout: string) {
     const platform = machinePlatformOf(process.platform);
@@ -7180,7 +7176,7 @@ export class Daemon {
 
   /**
    * w8417: its live agents whose checkout a night runs in, with each stats report: the portal skips the between-turns moves
-   * (w1166 new code, w1076 another account, w1745 token retries) that would stop their process and the night with it.
+   * (w1166 new code, w1076 another account, which a w1745 token switch's resend takes) that would stop their process and the night with it.
    */
   private longRunHolds(): LongRunHold[] {
     try {
@@ -7194,6 +7190,10 @@ export class Daemon {
     }
   }
 
+  /**
+   * w6378: the runs still living in a sandbox's tree, in words (the holders switch_branch refuses for: a night, a unity-slot
+   * run, a batchmode Unity), for the pool's warn-only look before a trim, release or delete. Empty with liveRunGuard off.
+   */
   private async liveRunIn(id: string, sandboxPath: string): Promise<string[]> {
     if (liveRunGuardModeOf(this.cfg.liveRunGuard) === 'off') return [];
     const platform = machinePlatformOf(process.platform);

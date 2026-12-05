@@ -50,6 +50,9 @@ export function longRunHolds(agents: Iterable<{ session: string; cwd?: string; l
       }
       seen.set(a.cwd, nights);
     }
+    // Only a night that says its shell's pid and start (scripts/nightly writes both): one without either would hold its
+    // worker's moves until the state file is 36 h old, or for ever with no start (nightsIn checks each only when given).
+    nights = nights.filter((n) => typeof n.pid === 'number' && typeof n.started === 'number');
     if (nights.length) out.push({ session: a.session, what: nights.map(nightWords).join('; ') });
   }
   return out;

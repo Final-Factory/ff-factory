@@ -268,12 +268,13 @@ test('w8417: a night running in a worker\'s checkout: its daemon reports it, the
   const pid = hostPid(id);
   assert.equal(mm.longRunOf('mx', id), undefined, 'no night yet');
 
-  // The night: a live process, and its state file (scripts/nightly/watchdog.py cmd_state) naming the worker's checkout.
+  // The night: a live process, and its state file as scripts/nightly writes it (nightly.sh's builds folder in the worker's
+  // checkout, watchdog.py's float start).
   const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
   t.after(() => void night.kill('SIGKILL'));
   const stateFile = path.join(nightly, 'state', '2026-12-05.json');
   const state = (status: string) =>
-    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Math.floor(Date.now() / 1000), pid: night.pid, checkout: path.join(tmp, 'sb', 'repo') }));
+    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Date.now() / 1000, pid: night.pid, builds: path.join(tmp, 'sb', 'Builds', 'cache') }));
   state('running');
   const reported = () => /^night 2026-12-05 \(w8398\), attempt 1, step BAL-early-economy-gatling, pid \d+$/.test(mm.longRunOf('mx', id) ?? '');
   await until('its daemon reports the night under it', reported, 40_000, logs);
