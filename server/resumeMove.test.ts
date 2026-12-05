@@ -74,6 +74,7 @@ test('timed work moves only to a computer that takes timed runs, small ones firs
 test('it stays, saying why, when the work truly needs its own computer', () => {
   const stays: [Partial<MoveFacts>, RegExp][] = [
     [{ benchHeld: true, released: false }, /bench lock/],
+    [{ longRun: 'night 2026-12-05 (w8398), step BAL-early-economy-gatling, pid 58300', released: false }, /^night 2026-12-05 .* runs under its process \(w8425\)/],
     [{ requests: [req({ pinned: ['beast'] })] }, /pinned to beast/],
     [{ requests: [req({ timedLeg: true })] }, /timed leg/],
     [{ branch: undefined }, /branch is not known/],
@@ -87,6 +88,13 @@ test('it stays, saying why, when the work truly needs its own computer', () => {
     assert.ok('stay' in d, `${JSON.stringify(over)}: ${JSON.stringify(d)}`);
     assert.match(d.stay, why);
   }
+});
+
+test('w8425: a night holds a live worker whose sandbox was released too; one whose computer is away moves as before', () => {
+  const night = 'night 2026-12-05 (w8398)';
+  const d = moveDecision(facts({ longRun: night, released: true }));
+  assert.ok('stay' in d && /runs under its process \(w8425\)/.test(d.stay), JSON.stringify(d));
+  assert.ok('move' in moveDecision(facts({ longRun: night, released: false, git: { upstream: 'origin/w1891-roundrobin-belt-output', ahead: 0, dirty: 0, untracked: 0 }, away: 'offline for 40 min' })));
 });
 
 test('uncommitted work its daemon saves, on a branch whose commits are pushed, moves', () => {
