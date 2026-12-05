@@ -176,6 +176,24 @@ test('live Windows: a Low worker cannot plant a symlink, junction or hard link t
     const c = spawnSync('cmd.exe', ['/d', '/c', 'mklink', '/J', at('2'), path.join(medium, 'dir')], { encoding: 'utf8', windowsHide: true });
     assert.equal(c.status, 0, `a Medium process makes the junction: ${c.stdout}${c.stderr}`);
     assert.equal(fs.lstatSync(at('2')).isSymbolicLink(), true);
+
+    // Review w8297 round 5 B1: a link a Medium process made in a Low folder of a worker's (as the daemon makes a slot
+    // home's projects junction, claudeHome.ts) is not the worker's to make, but may be its to move. Moved into the cache
+    // folder, the runner's server (Medium, no fence on Windows) would write through it. The line below
+    // reports whether a Low worker can move each (measured in CI on GitHub's Windows runner).
+    const home = path.join(root, 'home');
+    fs.mkdirSync(home);
+    assert.equal(icacls(home, 'low').status, 0, 'the worker home labelled Low');
+    const mj = path.join(home, 'store');
+    const mh = path.join(home, 'h.txt');
+    assert.equal(spawnSync('cmd.exe', ['/d', '/c', 'mklink', '/J', mj, path.join(medium, 'dir')], { windowsHide: true }).status, 0, 'a Medium junction in the Low home');
+    assert.equal(spawnSync('cmd.exe', ['/d', '/c', 'mklink', '/H', mh, victim], { windowsHide: true }).status, 0, 'a Medium hard link in the Low home');
+    const label = (p: string) => (spawnSync('icacls', [p], { encoding: 'utf8', windowsHide: true }).stdout ?? '').match(/Mandatory Label\\[^\r\n]*/g)?.join('; ') ?? 'none';
+    const lj = label(mj);
+    const lh = label(mh);
+    const movJ = tryLow('moving the Medium junction', `move "${mj}" "${at('3')}"`, at('3'));
+    const movH = tryLow('moving the Medium hard link', `move "${mh}" "${at('k3')}"`, at('k3'));
+    t.diagnostic(`w8297 round 5 B1: a Low worker moving a Medium-made junction from its Low home into the cache: ${movJ.made ? 'MOVED' : 'refused'} (label ${lj}; ${movJ.out}); a Medium-made hard link to a Medium file: ${movH.made ? 'MOVED' : 'refused'} (label ${lh}; ${movH.out})`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
