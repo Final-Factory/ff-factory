@@ -502,8 +502,9 @@ Windows (`machine/lowIntegrity.ts` `MEDIUM_CHILDREN`) and read-only under the La
   `Agent tools before/after (Medium agents, <dir>):`, which the rollout's parser does not read. Until its
   `installed_plugins.json` lists the plugins, a Medium agent uses `~/.claude` as before w5305, never `<root>/claude`.
 - **Settings** are carried once from `~/.claude` (never from the workers' folder) by the daemon and the tools publish.
-- **Transcripts**: a standing agent resumed after the update has its session copied once from `<root>/claude/projects`
-  (`claudeDirs` order: own, workers', Medium, legacy); the transcript scrubber reads `claude-medium/projects` too.
+- **Transcripts**: `claudeDirs` reads in the order own, workers', Medium, legacy; the transcript scrubber reads
+  `claude-medium/projects` too. Nothing is copied between them (the w5305 copy, `carryTranscript`, was dead before this
+  landed and went in w8360).
 - Proven by `server/claudeHome.test.ts` (a live claude run: a SessionStart hook planted in `<root>/claude` writes no
   marker for a standing spec, the Medium folder's own hook does, and a sandbox spec runs the planted one; RED with the
   launch.ts change reverted) and the live fence tests in `server/writeLock.test.ts` and `server/workerFence.test.ts`.
@@ -612,7 +613,7 @@ machine with no Python 3.10+ at all, which the person's own first uvx fills.
 **Checking the switch on a machine** (w5305's rollout). An agent that was already running when its daemon updated is
 adopted with its old environment, so it still writes to and reads skills from `~/.claude`. That proves nothing either
 way. Look at a session that resumed or started after the update instead: until w5559 a resume logged a copy line,
-`"to resume there (w5305)"` (`carryTranscript`, removed in w8360, so a new search finds none); now look for a new session whose tool-result paths sit under `<root>/claude/projects`, and a
+`"to resume there (w5305)"` (`carryTranscript`, removed in w8360: old lines may still turn up, new ones never); now look for a new session whose tool-result paths sit under `<root>/claude/projects`, and a
 `Skill` call or `$FF_SKILLS` read in that session. On 2026-11-23 the evidence was: m5 for all three; on beast, the
 resume of session 18a727ef and new session 3a461250's `ff-agents:ffu-build-test`; on lothdesktop, the resumes of
 1f034014 and f4e700b8 and new session 175a86ee's `$FF_SKILLS` reads; on biscuit, the resume of 7b2e9b25.
