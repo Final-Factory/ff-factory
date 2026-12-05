@@ -31,13 +31,14 @@
 // never while a worker runs under it, its log says busy, a bench turn or the load gate holds it suspended, or it cooled
 // less than COOLDOWN_MS. An operations runner (ff-ops-runner, the deploy route) gets its configuration but is never
 // restarted: it takes it at its next start. Every failure is said once and changes nothing else: no agent waits on this.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
-import { HOOK_ENV_VAR, type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
+import { presentAt } from '../server/fsLink.ts';
+import { HOOK_ENV_VAR, type HookEnv, readRunnerEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
 
@@ -710,9 +711,27 @@ export function envTempFile(file: string, workerRoot: string, pid: number = proc
 }
 
 /** The original, kept once: <worker root>/tmp/runner-env/<name><ext>.orig. */
-export function keepOriginal(workerRoot: string, name: string, file: string, ext: string) {
+export function keepOriginal(workerRoot: string, name: string, file: string, ext: string, text?: string) {
   const dir = path.join(workerRoot, 'tmp', 'runner-env');
   const keep = path.join(dir, `${name.replace(/[^\w.-]/g, '_')}${ext}.orig`);
+  if (text !== undefined) {
+    // w8300: `text` is the file as already read (as a regular file only): kept as it is, never copied again by path, which
+    // would follow a link swapped in since the read. Written under an own random name and hard-linked into place: a link at
+    // the keep name, dangling or not, answers EEXIST and is never followed (Windows' 'wx' follows a dangling file symlink,
+    // measured on windows.yml for #1988; the pattern of compileCachePorts.ts, w8234), and anything there counts as kept.
+    if (presentAt(keep)) return;
+    fs.mkdirSync(dir, { recursive: true });
+    const own = `${keep}.new-${randomBytes(6).toString('hex')}`;
+    try {
+      fs.writeFileSync(own, text, { flag: 'wx' });
+      fs.linkSync(own, keep);
+    } catch {
+      // EEXIST: kept already; a file system with no hard links or a full disk: no .orig this time, never a failed configure
+    } finally {
+      fs.rmSync(own, { force: true });
+    }
+    return;
+  }
   if (fs.existsSync(keep) || !fs.existsSync(file)) return;
   fs.mkdirSync(dir, { recursive: true });
   fs.copyFileSync(file, keep);
@@ -835,20 +854,20 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       return out;
     },
     configured: async (r) => {
-      try {
-        return envFileValues(fs.readFileSync(envFile(r), 'utf8'));
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
-        throw e;
-      }
+      // w8300: as a regular file only (readRunnerEnv): a link or a junction there is refused, not followed
+      const env = readRunnerEnv(envFile(r));
+      return env ? envFileValues(env.text) : new Map();
     },
     configure: async (r, want) => {
       const file = envFile(r);
-      keepOriginal(workerRoot!, r.name, file, '.env');
-      const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
-      const tmp = envTempFile(file, workerRoot!);
+      // w8300: read as a regular file only (a link or a junction at .env is refused), and the original kept from that text
+      const text = readRunnerEnv(file)?.text;
+      if (text !== undefined) keepOriginal(workerRoot!, r.name, file, '.env', text);
+      // w8300: the temp sits in the job-writable runner folder: a random part, so no job can plant a link at its name first
+      // (a name a job can guess could be a dangling link, which Windows' 'wx' follows), and made fresh ('wx')
+      const tmp = `${envTempFile(file, workerRoot!)}-${randomBytes(6).toString('hex')}`;
       try {
-        fs.writeFileSync(tmp, withEnv(text, want, platform));
+        fs.writeFileSync(tmp, withEnv(text, want, platform), { flag: 'wx' });
         fs.renameSync(tmp, file);
       } catch (e) {
         fs.rmSync(tmp, { force: true });
@@ -859,10 +878,14 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
     current: async (r, pid) => {
       const started = Date.parse((await ps(winStartTimeScript(pid))).trim());
       if (!Number.isFinite(started)) return undefined;
-      return started > fs.statSync(envFile(r)).mtimeMs;
+      const env = readRunnerEnv(envFile(r));
+      return env ? started > env.mtime : undefined;
     },
     // Windows shows no other process's environment: the .env it has not read is named by when it last changed
-    seen: async (r) => `.env changed at ${new Date(fs.statSync(envFile(r)).mtimeMs).toISOString()} after it started`,
+    seen: async (r) => {
+      const env = readRunnerEnv(envFile(r));
+      return env ? `.env changed at ${new Date(env.mtime).toISOString()} after it started` : undefined;
+    },
     // config.cmd --runasservice leaves .service: RunnerService.exe runs that listener, not run.cmd's loop
     unrestartable: async (r) => (fs.existsSync(path.join(r.root, '.service')) ? 'it runs as a Windows service, which takes .env at its next start' : undefined),
     restart: async (_r, pid) => {

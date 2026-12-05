@@ -204,11 +204,9 @@ export function readHookCopy(root: string): string | undefined {
 export function readActiveHook(root: string): string | undefined {
   const text = readHookCopy(root);
   if (text === undefined) return undefined;
-  try {
-    return /^ACTIONS_RUNNER_HOOK_JOB_STARTED=\S/m.test(fs.readFileSync(path.join(root, '.env'), 'utf8')) ? text : undefined;
-  } catch {
-    return undefined;
-  }
+  // w8300: .env as a regular file only (no link followed, no FIFO waited on, 1 MiB cap): a job can write the runner's folder
+  const env = readRegularText(path.join(root, '.env'));
+  return env !== undefined && /^ACTIONS_RUNNER_HOOK_JOB_STARTED=\S/m.test(env) ? text : undefined;
 }
 export function staleHook(text: string | undefined): boolean {
   if (text === undefined) return false; // no hook installed: nothing to warn about here
