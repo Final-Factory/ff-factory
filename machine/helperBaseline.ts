@@ -178,9 +178,11 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     if (half) return `half a pair ${half} of ${list.length}`;
     return 'ok';
   };
+  // w8386 (review of #2002): the node is the install's own and always there, so one not on disk reads missing as before
+  // (a rebuild's question), not unread (helper_heal warn's hold).
   // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
   // and missing at once, and it is the wide one a rebuild would narrow.
-  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.blocked ?? [], p.node) ? BLOCKED : has(read.missing, p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
+  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.blocked ?? [], p.node) ? BLOCKED : has(read.missing, p.node) || has(read.absent ?? [], p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
     'install.slotRules': of(p.slots, true),
@@ -192,13 +194,14 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   };
 }
 
+/** w8386: the word for programs an enabled Block rule beats (a Windows prompt's; firewall.ps1's rebuild removes it for its own paths). */
+export const BLOCKED = 'blocked by a Windows rule';
+
 /**
  * w8248: a slot or editor rule that takes the home network on a Public network too (an install from before w8248). No
  * count, so every machine still on it reads the same (review of #1972: a count made cross-machine noise). Drift since
  * w8276's enforce stage: it no longer starts with "ok".
  */
-/** w8386: the word for programs an enabled Block rule beats (a Windows prompt's; firewall.ps1's rebuild removes it for its own paths). */
-export const BLOCKED = 'blocked by a Windows rule';
 export const PUBLIC_NOTE = ' (home network on public networks)';
 export const PUBLIC_HOME = 'home network on public networks';
 
@@ -299,9 +302,11 @@ export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = pr
       // no Hub folder
     }
   }
-  // One entry per program: Windows paths compare without case (a Hub list and the folder scan may name one exe twice).
+  // One entry per program: Windows paths compare without case (a Hub list and the folder scan may name one exe twice),
+  // each in backslash form, as the installer writes its rules and the check compares them (review of #2002: a Hub list's
+  // forward-slash path must not win the dedupe and read missing forever).
   const seen = new Set<string>();
-  return [...out].filter((p) => (isWin ? /unity\.exe$/i.test(p) : true)).filter((p) => {
+  return [...out].map((p) => (isWin ? path.win32.normalize(p) : p)).filter((p) => (isWin ? /unity\.exe$/i.test(p) : true)).filter((p) => {
     const k = isWin ? path.win32.resolve(p).toLowerCase() : p;
     if (seen.has(k)) return false;
     seen.add(k);

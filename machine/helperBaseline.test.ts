@@ -97,7 +97,8 @@ test('w8276 enforce stage: slot and editor rules that take the home network on a
   // w8386: blocked is counted against an earlier blocked (review of #2002)
   assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules blocked by a Windows rule 2 of 3']), false, 'fewer blocked is not new');
   assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 2 of 3', ['unityRules blocked by a Windows rule 1 of 3']), true, 'more blocked is new');
-  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules missing 1 of 3']), true, 'blocked after missing is new');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules missing 1 of 3']), false, 'blocked after the same missing is not new');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 2 of 3', ['unityRules missing 1 of 3']), true, 'more is new');
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['slotRules home network on public networks']), false);
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['nodeRule any address']), true, 'a warn-stage decline never named it');
   // An open rule is still said first.
@@ -366,6 +367,9 @@ test('w8386: a program not on disk is neither counted nor reported; one a Window
   assert.equal(helperFlags(P, parseHelperBaseline(cut), true, 'ok')['install.ffuRules'], 'missing 2 of 6');
   const allThere = answer({ sshd: 'Running' }).split('\r\n').filter((l) => !absent.some((e) => l === `ok ${e}` || l.startsWith(`from ${e} `))).join('\r\n').replace('stale=0', `${absent.map((e) => `absent ${e}`).join('\r\n')}\r\nstale=0`);
   assert.equal(helperFlags(P, parseHelperBaseline(allThere), true, 'ok')['install.ffuRules'], 'ok', 'the rest have their rules: ok');
+  // The node is the install's own: one not on disk reads missing as before, not unread (helper_heal warn's hold; review of #2002).
+  const noNode = answer({ sshd: 'Running' }).split('\r\n').filter((l) => l !== `ok ${P.node}` && !l.startsWith(`from ${P.node} `)).join('\r\n').replace('stale=0', `absent ${P.node}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(noNode), true, 'ok')['install.nodeRule'], 'missing');
   // A Windows prompt's Block rule beats the allow: said as its own value, drift the heal's rebuild fixes (firewall.ps1
   // Add-Allow removes a Block outside its groups for its own exact paths).
   const blocked = answer({ sshd: 'Running', missing: [P.unity[0]] }).replace('stale=0', `blocked ${P.unity[0]}\r\nstale=0`);
@@ -409,6 +413,10 @@ test("w8386: the editors include the machine's unity_editor_root and unity_path 
     fs.mkdirSync(path.join(env.APPDATA, 'UnityHub'), { recursive: true });
     fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.toUpperCase()] }] }));
     assert.equal(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))).length, 2);
+    // A Hub list's forward-slash path is the rule's backslash form, so it is the one entry the check compares (review of #2002).
+    fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.replace(/\\/g, '/')] }] }));
+    assert.deepEqual(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))), [own, exe]);
+    fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.toUpperCase()] }] }));
     assert.deepEqual(unityEditors(dir, 'win32', env).map((e) => e.toLowerCase()), [exe.toLowerCase()], 'without the machine config, only the Hub');
     // A root on its Dev Drive keeps the daemon's folder in the anchor (layoutOf): the installer reads that daemon.json,
     // not one under the root (review of #2002).

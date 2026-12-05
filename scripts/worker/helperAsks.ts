@@ -146,7 +146,9 @@ export function isNewlyMissing(entry: string, before: string[]): boolean {
   const count = (s: string): [string, number] | undefined => {
     if (/^\S+ home network on public networks$/.test(s)) return ['missing', 0];
     const m = /^\S+ (missing|half a pair|blocked by a Windows rule) (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s);
-    return m ? [m[1], Number(m[2])] : undefined;
+    // blocked counts as missing (review of #2002): the same programs without a working allow, so a decline recorded
+    // as missing before w8386 is not asked again for the same count under the new word.
+    return m ? [m[1] === 'half a pair' ? m[1] : 'missing', Number(m[2])] : undefined;
   };
   const n = count(entry), o = count(old);
   if (n && o && n[0] === o[0]) return n[1] > o[1];
