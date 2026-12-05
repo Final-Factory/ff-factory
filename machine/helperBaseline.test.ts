@@ -399,7 +399,7 @@ test('w8386: a program not on disk is not counted as missing or blocked, though 
 test("w8386: the editors include the machine's unity_editor_root and unity_path (daemon.json), once each", async () => {
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? process.env.TEMP ?? '.', 'w8386-'));
   try {
-    // BEAST: sandboxes run F:\ffw\tools\unity-release\6000.3.19f1\Editor\Unity.exe, which no Hub list names.
+    // A machine whose daemon.json sets unity_editor_root and unity_path to editors no Hub list names.
     const release = path.join(dir, 'tools', 'unity-release');
     const exe = path.join(release, '6000.3.19f1', 'Editor', 'Unity.exe');
     const own = path.join(dir, 'own', 'Unity.exe');
