@@ -161,7 +161,7 @@ import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshS
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
-import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
+import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, pinnedHookDir, pinnedHookWrite, readText, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
@@ -2013,7 +2013,9 @@ export class Daemon {
       owns: (root) => owners.mine(root, 'ci hook refresh'),
       ownershipEnforced: () => owners.enforcing,
       read: (file) => readText(file),
-      write: (file, text, exec) => writeTextAtomic(file, text, exec),
+      // w8299: through a pinned folder, so a bench-hook swapped for a link after the look is never written through
+      write: (file, text, exec) => pinnedHookWrite(cfg.root, file, text, exec),
+      mkdir: (dir) => pinnedHookDir(cfg.root, dir),
       log: (line) => log(line),
       now: () => Date.now(),
       // w7315: the first install on a runner with no hook; daemon.json read at each look, unreadable or broken: warn

@@ -240,8 +240,12 @@ export function ownFolderUnder(root: string, folder: string, opts: { make?: bool
 /** The folder ownFolderUnder checked: its real path and the identity its last look saw. */
 export type OwnFolder = { real: string; dev: bigint; ino: bigint };
 
-/** One change pinnedOps makes in the folder, by a plain name in it. */
-export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean } | { op: 'remove'; name: string };
+/**
+ * One change pinnedOps makes in the folder, by a plain name in it. A write's `mode` (w8299) is the new file's mode (a umask
+ * does not narrow it: fchmod on macOS and Linux; Windows has no modes), `keepMode` takes it from a regular file already at the
+ * name instead (looked at in the pinned folder, so never a link's target), and `exec` makes it executable wherever readable.
+ */
+export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string };
 
 /**
  * The child pinnedOps runs (plain JavaScript for `node -e`). It moves its own working folder onto the root, then down one level
@@ -293,10 +297,19 @@ const unlink = (n) => { try { fs.unlinkSync(n); } catch (e) { if (e.code !== 'EN
 for (const o of a.ops) {
   if (o.name.includes('/') || o.name.includes('\\') || o.name === '.' || o.name === '..') no(o.name + ' is not a plain name');
   if (o.op === 'remove') { unlink(o.name); continue; }
-  if (!o.rename) { unlink(o.name); fs.writeFileSync(o.name, o.text, { flag: 'wx' }); continue; }
+  let mode = o.mode;
+  if (mode !== undefined && o.keepMode) { const st = fs.lstatSync(o.name, { throwIfNoEntry: false }); if (st && st.isFile()) mode = st.mode & 0o7777; }
+  if (mode !== undefined && o.exec) mode |= 0o100 | ((mode & 0o044) >> 2);
+  const put = (n) => {
+    if (mode === undefined) { fs.writeFileSync(n, o.text, { flag: 'wx' }); return; }
+    const fd = fs.openSync(n, 'wx', mode);
+    try { fs.writeFileSync(fd, o.text); if (!win) fs.fchmodSync(fd, mode); } finally { fs.closeSync(fd); }
+  };
+  if (!o.rename) { unlink(o.name); put(o.name); continue; }
   const tmp = o.name + '.' + process.pid + '.tmp';
   unlink(tmp);
-  try { fs.writeFileSync(tmp, o.text, { flag: 'wx' }); fs.renameSync(tmp, o.name); } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
+  let made = false;
+  try { put(tmp); made = true; fs.renameSync(tmp, o.name); } catch (e) { if (made || e.code !== 'EEXIST') { try { fs.unlinkSync(tmp); } catch {} } throw e; }
 }
 `;
 
