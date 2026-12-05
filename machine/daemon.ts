@@ -1954,7 +1954,7 @@ export class Daemon {
           new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
           (root) => readListenerLog(root),
         ),
-      ...(startRoot ? { keepDir: path.join(startRoot, 'tmp', 'runner-start') } : {}),
+      ...(startRoot ? { keepDir: path.join(startRoot, 'tmp', 'runner-start'), keepRoot: startRoot } : {}),
       ...(process.platform === 'linux'
         ? {
             reload: () =>

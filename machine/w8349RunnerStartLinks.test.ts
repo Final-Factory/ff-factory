@@ -91,7 +91,7 @@ function tryCode(fn: () => unknown): string {
 }
 
 for (const kind of ['junction', 'file'] as Kind[]) {
-  test(`w8349 ensureStartFile: a ${kind} to a missing X at the old fixed <file>.tmp makes no X; the start file is written`, kind === 'file' ? links : {}, (t) => {
+  test(`w8349 ensureStartFile: a ${kind} to a missing X at the old fixed <file>.tmp makes no X; the start file is written`, kind === 'file' ? links : {}, async (t) => {
     const host = fs.mkdtempSync(path.join(os.tmpdir(), 'w8349-'));
     try {
       const x = path.join(host, 'X');
@@ -99,7 +99,7 @@ for (const kind of ['junction', 'file'] as Kind[]) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, 'old');
       assert.ok(plant(kind, x, `${file}.tmp`), 'the link at the old name was planted');
-      const out = ensureStartFile(host, platform, io);
+      const out = await ensureStartFile(host, platform, io);
       t.diagnostic(`${process.platform} ${kind} at ${path.basename(file)}.tmp: ${out}, X made: ${fs.existsSync(x)}`);
       assert.equal(fs.existsSync(x), false, `ensureStartFile made X through a ${kind} at ${path.basename(file)}.tmp`);
       assert.equal(out, 'written');

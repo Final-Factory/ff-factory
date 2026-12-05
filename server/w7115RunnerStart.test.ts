@@ -97,48 +97,48 @@ test('startFileText: the same bytes for any appDir; Windows CRLF ASCII without t
   }
 });
 
-test('ensureStartFile: written once, same after, drift rewritten, atomic, chmod on POSIX only', () => {
+test('ensureStartFile: written once, same after, drift rewritten, atomic, chmod on POSIX only', async () => {
   const f = fakeIo();
-  assert.equal(ensureStartFile(LOTH, 'win32', f.io), 'written');
+  assert.equal(await ensureStartFile(LOTH, 'win32', f.io), 'written');
   assert.equal(f.files[FILE], startFileText('win32'));
   assert.deepEqual(f.calls, ['mkdir D:\\work\\ffw\\runner-start', `write ${FILE}.<r>.tmp`, `rename ${FILE}.<r>.tmp ${FILE}`]);
   f.calls.length = 0;
-  assert.equal(ensureStartFile(LOTH, 'win32', f.io), 'same');
+  assert.equal(await ensureStartFile(LOTH, 'win32', f.io), 'same');
   assert.deepEqual(f.calls, []);
   f.files[FILE] = '@echo off\r\nedited\r\n';
-  assert.equal(ensureStartFile(LOTH, 'win32', f.io), 'written');
+  assert.equal(await ensureStartFile(LOTH, 'win32', f.io), 'written');
   assert.equal(f.files[FILE], startFileText('win32'));
 
   const px = fakeIo();
   const sh = '/h/ffw/runner-start/start-runner.sh';
-  assert.equal(ensureStartFile('/h/ffw', 'linux', px.io), 'written');
+  assert.equal(await ensureStartFile('/h/ffw', 'linux', px.io), 'written');
   assert.deepEqual(px.calls, ['mkdir /h/ffw/runner-start', `write ${sh}.<r>.tmp`, `chmod ${sh}.<r>.tmp`, `rename ${sh}.<r>.tmp ${sh}`]);
 
   // the right bytes but the execute bit lost: chmod again, nothing rewritten
   let exec = false;
   const bit = fakeIo({ [sh]: startFileText('linux') }, { executable: () => exec });
-  assert.equal(ensureStartFile('/h/ffw', 'linux', bit.io), 'written');
+  assert.equal(await ensureStartFile('/h/ffw', 'linux', bit.io), 'written');
   assert.deepEqual(bit.calls, [`chmod ${sh}`]);
   exec = true;
   bit.calls.length = 0;
-  assert.equal(ensureStartFile('/h/ffw', 'linux', bit.io), 'same');
+  assert.equal(await ensureStartFile('/h/ffw', 'linux', bit.io), 'same');
   assert.deepEqual(bit.calls, []);
 });
 
-test('ensureStartFile: a failing write is reported, never thrown', () => {
+test('ensureStartFile: a failing write is reported, never thrown', async () => {
   const f = fakeIo({}, { write: () => { throw new Error('EACCES: denied'); } });
-  assert.equal(ensureStartFile(LOTH, 'win32', f.io), 'failed: EACCES: denied');
+  assert.equal(await ensureStartFile(LOTH, 'win32', f.io), 'failed: EACCES: denied');
   const removed: string[] = [];
   const r = fakeIo({}, { rename: () => { throw new Error('EBUSY'); }, remove: (p) => void removed.push(said(p)) });
-  assert.equal(ensureStartFile(LOTH, 'win32', r.io), 'failed: EBUSY');
+  assert.equal(await ensureStartFile(LOTH, 'win32', r.io), 'failed: EBUSY');
   assert.deepEqual(removed, [`${FILE}.<r>.tmp`], 'the temp it made is removed');
   // w8349: a write that made nothing (EEXIST at the temp's name: a planted link or file) never removes what is there
   const kept: string[] = [];
   const x = fakeIo({}, { write: () => { throw new Error('EEXIST'); }, remove: (p) => void kept.push(p) });
-  assert.equal(ensureStartFile(LOTH, 'win32', x.io), 'failed: EEXIST');
+  assert.equal(await ensureStartFile(LOTH, 'win32', x.io), 'failed: EEXIST');
   assert.deepEqual(kept, [], 'a temp it did not make is never removed');
   const g = fakeIo({}, { read: () => { throw new Error('boom'); } });
-  assert.equal(ensureStartFile(LOTH, 'win32', g.io), 'failed: boom');
+  assert.equal(await ensureStartFile(LOTH, 'win32', g.io), 'failed: boom');
 });
 
 test('classifyStart: standard, stale, direct, none, many; Windows not case sensitive', () => {
