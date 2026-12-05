@@ -87,6 +87,10 @@ export interface HelperRead {
   /** Programs read with an allow rule ("ok <path>"). A program on neither list was not read, and is never taken as ok. */
   ok: string[];
   missing: string[];
+  /** w8386: the missing ones an enabled Block rule beats ("blocked <path>"), a Windows prompt's rule outside the installer's groups. Optional: an older read has none. */
+  blocked?: string[];
+  /** w8386: the programs not on disk ("absent <path>"), never counted for or against. Optional: an older read has none. */
+  absent?: string[];
   wide: string[];
   /** w8248: the slots and editors with an allow rule from LocalSubnet on the Public profile ("public <path>"). */
   public: string[];
@@ -107,7 +111,7 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
   // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
   // and a stopped one (OpenSSH Server installed and left Manual) gets no key, so judging it "missing" would ask every update.
-  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, wide: seen.wide, public: seen.public, half: seen.half, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
+  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, blocked: seen.blocked, absent: seen.absent, wide: seen.wide, public: seen.public, half: seen.half, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
@@ -141,8 +145,11 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   const narrowRead = (e: string) => !!read && read.addressesRead.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
   // An address read that failed prints "wide" then "from <path> unread: ..." (firewallCheckScript's catch): unread, not open.
   const addrFailed = (e: string) => !!read && read.addressesFailed.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
-  const of = (list: string[], narrow = false) => {
+  const of = (all: string[], narrow = false) => {
     if (!read) return 'unread';
+    // w8386: a program not on disk runs nothing, so it is neither counted nor reported (BEAST's ffu slots that a cargo
+    // profile never built read "missing 8 of 12"); its rules stay so the first build raises no prompt.
+    const list = all.filter((e) => !has(read.absent ?? [], e));
     // An open or unread address-checked rule (the tailnet's, or the tailnet's and the home network's) is said before a
     // missing one beside it (w6913 fifth review): helper_heal warn's hold reads these words, and a rebuild for the missing
     // one would narrow the open one.
@@ -155,8 +162,13 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
     if (wide) return `any address ${wide} of ${list.length}`;
     const failed = narrow ? list.filter((e) => addrFailed(e)).length : 0;
     if (failed) return `unread ${failed} of ${list.length}${pub}`;
-    const off = list.filter((e) => has(read.missing, e)).length;
+    const off = list.filter((e) => has(read.missing, e) && !has(read.blocked ?? [], e)).length;
     if (off) return `missing ${off} of ${list.length}${pub}`;
+    // w8386: an enabled Block rule beats its allow rules (Windows' allow-access prompt leaves them, outside the installer's
+    // groups): said apart from missing so the cause is plain. It is drift the heal fixes like a missing rule: firewall.ps1
+    // Add-Allow removes a Block outside its groups for its own exact program paths before it makes the allow (w1742).
+    const blocked = list.filter((e) => has(read.blocked ?? [], e)).length;
+    if (blocked) return `${BLOCKED} ${blocked} of ${list.length}${pub}`;
     const unread = list.filter((e) => !has(read.ok, e) || (narrow && !narrowRead(e))).length;
     if (unread) return `unread ${unread} of ${list.length}${pub}`;
     if (pub) return PUBLIC_HOME;
@@ -168,7 +180,7 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   };
   // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
   // and missing at once, and it is the wide one a rebuild would narrow.
-  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.missing, p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
+  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.blocked ?? [], p.node) ? BLOCKED : has(read.missing, p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
     'install.slotRules': of(p.slots, true),
@@ -185,6 +197,8 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
  * count, so every machine still on it reads the same (review of #1972: a count made cross-machine noise). Drift since
  * w8276's enforce stage: it no longer starts with "ok".
  */
+/** w8386: the word for programs an enabled Block rule beats (a Windows prompt's; firewall.ps1's rebuild removes it for its own paths). */
+export const BLOCKED = 'blocked by a Windows rule';
 export const PUBLIC_NOTE = ' (home network on public networks)';
 export const PUBLIC_HOME = 'home network on public networks';
 
@@ -251,9 +265,12 @@ export function gamePortsLine(platform: string, v: string | undefined): string |
  * The Unity editors on this computer (the Hub's lists, its default and chosen install folders), whose play mode needs an
  * allow rule (firewall.ps1 -UnityExe). Moved here from worker.ts so the daemon reads the same list (w6913).
  */
-export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string[] {
+export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, where: EditorWhere = {}): string[] {
   const isWin = platform === 'win32';
   const out = new Set<string>();
+  // w8386: the machine's own unity_path and unity_editor_root first, as machine/unity.ts editorBinary runs them: BEAST's
+  // sandboxes run F:\ffw\tools\unity-release\<version>\Editor\Unity.exe, which no Hub list names.
+  if (where.unityPath && fs.existsSync(where.unityPath)) out.add(where.unityPath);
   const hub = isWin ? path.join(env.APPDATA ?? path.join(home, 'AppData', 'Roaming'), 'UnityHub') : path.join(home, 'Library', 'Application Support', 'UnityHub');
   for (const f of ['editors-v2.json', 'editors.json']) {
     try {
@@ -264,7 +281,7 @@ export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = pr
       // no such list
     }
   }
-  const roots = isWin ? [path.join(env.ProgramFiles ?? 'C:\\Program Files', 'Unity', 'Hub', 'Editor')] : ['/Applications/Unity/Hub/Editor'];
+  const roots = [...(where.editorRoot ? [where.editorRoot] : []), ...(isWin ? [path.join(env.ProgramFiles ?? 'C:\\Program Files', 'Unity', 'Hub', 'Editor')] : ['/Applications/Unity/Hub/Editor'])];
   // The install location chosen in the Hub (LothDesktop: C:\Program Files\Unity\Editor), as machine/unity.ts editorBinary reads it.
   try {
     const chosen = JSON.parse(fs.readFileSync(path.join(hub, 'secondaryInstallPath.json'), 'utf8')) as unknown;
@@ -282,7 +299,30 @@ export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = pr
       // no Hub folder
     }
   }
-  return [...out].filter((p) => (isWin ? /unity\.exe$/i.test(p) : true));
+  // One entry per program: Windows paths compare without case (a Hub list and the folder scan may name one exe twice).
+  const seen = new Set<string>();
+  return [...out].filter((p) => (isWin ? /unity\.exe$/i.test(p) : true)).filter((p) => {
+    const k = isWin ? path.win32.resolve(p).toLowerCase() : p;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/** w8386: where a machine keeps Unity outside the Hub's folders (daemon.json's unityEditorRoot and unityPath, add_machine's unity_editor_root and unity_path). */
+export interface EditorWhere {
+  editorRoot?: string;
+  unityPath?: string;
+}
+
+/** The install's daemon.json Unity locations (`<root>/daemon/daemon.json`); empty when unread. */
+export function editorWhere(root: string, read: (f: string) => string = (f) => fs.readFileSync(f, 'utf8')): EditorWhere {
+  try {
+    const j = JSON.parse(read(path.join(root, 'daemon', 'daemon.json')).replace(/^\uFEFF/, '')) as { unityEditorRoot?: unknown; unityPath?: unknown };
+    return { ...(typeof j.unityEditorRoot === 'string' && j.unityEditorRoot ? { editorRoot: j.unityEditorRoot } : {}), ...(typeof j.unityPath === 'string' && j.unityPath ? { unityPath: j.unityPath } : {}) };
+  } catch {
+    return {};
+  }
 }
 
 /** Where a Mac or Linux install points scripts outside the daemon at its slots (worker.ts macSlotConfig; player_slots.py). */
@@ -359,9 +399,9 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
  * Reads this Windows computer's helper baseline: the install.* flags (helperFlags). `ps` runs a PowerShell script and
  * answers its output (throws when it fails). A Mac or Linux PC is read by readUnixHelpers.
  */
-export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; env?: NodeJS.ProcessEnv; read?: (f: string) => string }): Promise<Record<string, string>> {
+export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; where?: EditorWhere; env?: NodeJS.ProcessEnv; read?: (f: string) => string }): Promise<Record<string, string>> {
   if ((o.platform ?? process.platform) !== 'win32') return {};
-  const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env));
+  const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env, o.where ?? editorWhere(o.root, o.read)));
   const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'))).catch(() => '');
   const flags = helperFlags(p, parseHelperBaseline(out), o.key, o.suffix ? undefined : slotFileState(winSlotConfig(o.env), o.root, o.pairs, o.read));
   const declined = readHealRecord(o.root, o.read);
