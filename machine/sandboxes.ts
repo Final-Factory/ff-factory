@@ -26,6 +26,7 @@ import { armScriptReimport } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
 import type { RawGit } from '../server/isolatedFetch.ts';
+import { lfsUnlinkWords, unlinkLfsObjects } from './lfsUnlink.ts';
 import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
 import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
@@ -531,6 +532,9 @@ export class SandboxPool {
   /** When a conversion at a placement last failed or timed out, per sandbox: placements skip it for CONVERT_BACKOFF_MS (w6086, finding 1). */
   private readonly convertFailedAt = new Map<string, number>();
   private ticking = false;
+  /** w8365: the slot repos whose LFS objects were given copies of their own since this daemon started, and whether a sweep runs. */
+  private readonly lfsUnlinked = new Set<string>();
+  private lfsSweeping = false;
   /** w7744: the main clone's own fetch of origin (machine/storeFetch.ts); made at the first tick of a pool with settings. */
   private storeFetcher?: StoreFetcher;
 
@@ -938,6 +942,8 @@ export class SandboxPool {
       step(`checking out ${r.branch}`);
       const co = await this.d.git(['-C', r.path, 'reset', '--hard', '--quiet'], { timeoutMs: 60 * 60_000, signal });
       if (co.code !== 0) throw new Error(`checkout failed (${co.code}): ${tail(co.stderr || co.stdout)}`);
+      // w8365: git-lfs hard-linked the main clone's objects into a slot repo's .git; give each its own copy.
+      if (isSlotRepo(r.path)) await this.unlinkLfs(r, signal);
       step('sharing the LFS files with the clone (git lfs dedup)');
       this.o.log?.(`sandbox ${r.id}: ${lfsDedupWords(await lfsDedup(this.d.git, r.path, signal))}`);
       if (seedLibrary && !fs.existsSync(path.join(r.path, 'Library'))) {
@@ -1702,12 +1708,40 @@ export class SandboxPool {
       if (foreign.length) res.notes.push(`${foreign.length} untracked file(s) were already here from before, not yours, and a save of ${res.to} leaves them uncommitted (w2988): ${someFiles(foreign)}`);
     }
     if (took) res.notes.unshift(took);
+    if (slot) await this.unlinkLfs(r);
     const gp = this.d.gitPackagesAfterSwitch?.(r.path);
     if (gp) res.notes.push(gp);
     if (slot && res.from && res.from !== res.to) await this.keepInStore(r, res.from);
     this.git.set(id, await this.d.gitStatus(r.path));
     this.changed(r, { branch: res.to });
     return res;
+  }
+
+  /** w8365: replace a slot repo's LFS objects that are second names of the main clone's with copies (machine/lfsUnlink.ts). Never throws. */
+  private async unlinkLfs(r: Rec, signal?: AbortSignal): Promise<void> {
+    try {
+      const res = await unlinkLfsObjects(r.path, signal);
+      if (res.linked) this.o.log?.(`sandbox ${r.id}: ${lfsUnlinkWords(res)}`);
+      if (!res.skipped.length) this.lfsUnlinked.add(r.id);
+    } catch (e) {
+      this.o.log?.(`sandbox ${r.id}: the LFS link sweep failed: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * w8365: once per daemon start, each ready slot repo's LFS objects get their own copies, one sandbox at a time behind the
+   * tick (slot repos made before w8365 hold the links already; a sweep that left some is tried again at a later tick).
+   */
+  private sweepLfsLinks() {
+    if (this.lfsSweeping) return;
+    const todo = [...this.recs.values()].filter((r) => r.status === 'ready' && !this.lfsUnlinked.has(r.id) && isSlotRepo(r.path));
+    if (!todo.length) return;
+    this.lfsSweeping = true;
+    void (async () => {
+      for (const r of todo) await this.unlinkLfs(r);
+    })().finally(() => {
+      this.lfsSweeping = false;
+    });
   }
 
   /**
@@ -1763,6 +1797,7 @@ export class SandboxPool {
       this.trimReleased();
       await this.reseedIdle();
       await this.convertIdle();
+      this.sweepLfsLinks();
     } catch (e) {
       this.o.onEvent({ text: `sandbox pool look failed: ${(e as Error).message}` });
     } finally {
