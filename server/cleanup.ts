@@ -293,13 +293,13 @@ const H = 1;
 const D = 24;
 export { LIBRARY_CACHES };
 
+/** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated'];
+
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that
  * do not exist are fine: they are skipped. Ages are from the last change anywhere inside an entry.
  */
-/** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
-export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated'];
-
 export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRule[] {
   const j = (...a: string[]) => P(a[0]).join(...a);
   const temps = [...new Set([env.tmp, env.agentTemp, env.mediumTemp, env.daemonTemp].filter((x): x is string => !!x))];

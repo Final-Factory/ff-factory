@@ -316,13 +316,15 @@ removed; its restart entries are started only for a runner `runners()` reports w
 The daemon's other state files there (`runner-units.json`, `ci-load-gate.json`, `ci-first-lowered.json`) moved to
 `tmp-daemon` too (w8348, `machine/daemonState.ts`): the old file in `<root>/tmp` is read once when the new one is missing
 (a regular file only), removed, and a `<name>.migrated` marker closes the old place for good. What came from there is
-taken as a worker may have written it: runner-units' heal marks only for units this daemon runs; of the load gate's,
-only `closed` and the suspended listeners (resumed only while the pid is still that runner's listener and no timed run
-paused it), never its hold (the portal repeats it) or its runners to start on the lift (start runs a folder's run.cmd;
-they are named in the log instead); ci-first's entries are raised back only while the process runs with the recorded
-start time and shows an agent's tool of this root, and never above Normal. The clean-up's temp-old rule never ages
+taken as a worker may have written it: none of runner-units' heal marks (a forged mark would keep a unit from its heal;
+losing one costs at most one heal early); of the load gate's, only `closed` and the suspended listeners with a valid pid,
+root and a time not in the future, each resumed at the first look (only while the pid is still that runner's listener
+and no timed run paused it) and suspended again by the same look if the gate or a hold wants it, never its hold (the
+portal repeats it) or its runners to start on the lift (start runs a folder's run.cmd; they are named in the log
+instead); ci-first's entries are put back to Normal (never the recorded priority) only while the process runs with the
+recorded start time and shows an agent's tool of this root, and dropped otherwise. The clean-up's temp-old rule never ages
 these files, runnerEnv's or the markers out of `tmp-daemon`. Tests: `machine/w8348DaemonStateMove.test.ts`,
-Tests: `machine/w8340RunnerEnvCheckoutPin.test.ts`.
+`machine/w8340RunnerEnvCheckoutPin.test.ts`.
 
 ### A runner whose live environment drifted is healed (w7013)
 

@@ -1749,7 +1749,7 @@ export class Daemon {
       hookRestartMode: () => ciHookRestartMode(cfg, real),
       hookEnv: (root) => readHookEnv(root),
       startedAt: (pid) => linuxStartedAt(pid),
-      ...(real && cfg.root ? { readHeals: (owned: (unit: string) => boolean) => readUnitHeals(cfg.root!, owned, Date.now(), log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
+      ...(real && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
           execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),

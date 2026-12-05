@@ -205,7 +205,7 @@ export interface RunnerUnitsDeps {
    * w7046: the restarts for each unit's environment, kept across daemon restarts (runnerUnitsStateFile), so the never-twice
    * memory and HEALS_PER_DAY hold over them as on macOS and Windows. Unset: in memory only.
    */
-  readHeals?(owned: (unit: string) => boolean): Record<string, HealMark[]> | undefined;
+  readHeals?(): Record<string, HealMark[]> | undefined;
   writeHeals?(h: Record<string, HealMark[]>): void;
   /** Runs `systemctl --user <args>`; answers its stdout, or throws. */
   systemctl(args: string[]): Promise<string>;
@@ -258,7 +258,7 @@ export class RunnerUnits {
     if (this.healsLoaded) return;
     this.healsLoaded = true;
     try {
-      for (const [k, v] of Object.entries(this.d.readHeals?.((u) => this.d.units().some((x) => x.unit === u)) ?? {})) if (Array.isArray(v)) this.tmpRestarted.set(k, v);
+      for (const [k, v] of Object.entries(this.d.readHeals?.() ?? {})) if (Array.isArray(v)) this.tmpRestarted.set(k, v);
     } catch (e) {
       this.d.log(`runner units: could not read the kept restarts for runner environments (${(e as Error).message}): starting with none (w7013)`);
     }
@@ -543,30 +543,22 @@ export const RUNNER_UNITS_STATE = 'runner-units.json';
  */
 export const runnerUnitsStateFile = (workerRoot: string) => daemonStateFile(workerRoot, RUNNER_UNITS_STATE);
 
-const marksOf = (v: unknown, now: number): HealMark[] =>
-  (Array.isArray(v) ? v : []).filter((m): m is HealMark => typeof m?.key === 'string' && typeof m?.at === 'number' && Number.isFinite(m.at) && m.at <= now);
-
 /**
- * The kept restarts, by unit. w8348: read once from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts):
- * from there only the marks of a unit `owned` says this daemon runs, each a { key, at } with `at` not in the future, are
- * kept (a worker may have written that file); without `owned` none. Throws on a file that does not parse (loadHeals says so).
+ * The kept restarts, by unit. w8348: read once from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts),
+ * and nothing of that old file is taken: a worker may have written it, and a forged mark for one of this daemon's own units
+ * (its key can be predicted) kept that unit from its heal (review of w8348). The cost: at most one more restart of an idle
+ * listener for a key it was restarted for before the update. Throws on a file that does not parse (loadHeals says so).
  */
-export function readUnitHeals(workerRoot: string, owned?: (unit: string) => boolean, now: number = Date.now(), log?: (line: string) => void): Record<string, HealMark[]> | undefined {
+export function readUnitHeals(workerRoot: string, log?: (line: string) => void): Record<string, HealMark[]> | undefined {
   const { text, old } = readDaemonState(workerRoot, RUNNER_UNITS_STATE, log);
   if (text === undefined) return undefined; // none kept yet
-  const v = JSON.parse(text) as unknown;
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  if (!old) return v as Record<string, HealMark[]>;
-  const out: Record<string, HealMark[]> = {};
-  for (const [unit, marks] of Object.entries(v as Record<string, unknown>)) {
-    const m = owned?.(unit) ? marksOf(marks, now) : [];
-    if (m.length) out[unit] = m;
+  if (old) {
+    log?.(`runner units: the kept restarts in the old <root>/tmp/${RUNNER_UNITS_STATE} are not taken (a worker can write that file); starting with none (w8348)`);
+    writeUnitHeals(workerRoot, {}); // the new place is there now, so the old one is never looked at again
+    return {};
   }
-  const dropped = Object.keys(v as object).filter((u) => !out[u]);
-  if (dropped.length) log?.(`runner units: kept restarts in the old <root>/tmp/${RUNNER_UNITS_STATE} for ${dropped.length} unit(s) this daemon does not run were not taken (w8348)`);
-  // what is kept is written to the new place now, so it is never read as old again
-  writeUnitHeals(workerRoot, out);
-  return out;
+  const v = JSON.parse(text) as unknown;
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, HealMark[]>) : undefined;
 }
 
 export function writeUnitHeals(workerRoot: string, h: Record<string, HealMark[]>): void {

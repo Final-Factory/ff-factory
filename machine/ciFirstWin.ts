@@ -209,13 +209,13 @@ export const LOWERED_STATE = 'ci-first-lowered.json';
 /** w8348: in <worker root>/tmp-daemon, which no worker writes; it was <worker root>/tmp, which a worker can write. */
 export const loweredFile = (root: string) => daemonStateFile(root, LOWERED_STATE);
 
-/** os.setPriority's Normal: a process raised back from an entry of the old file is never put above it (w8348). */
+/** os.setPriority's Normal: what a process of an old-file entry is put back to, whatever the entry says (w8348). */
 const NORMAL = 0;
 
 /**
  * The record of what enforcing lowered under this worker root ({} when there is none or it does not parse). w8348: read once
  * from <worker root>/tmp when tmp-daemon has none (machine/daemonState.ts); a worker may have written that file, so each of
- * its entries is marked old and its priority to raise back to is never above Normal. raise() acts on an old entry only while
+ * its entries is marked old and put back to Normal, whatever priority it names. raise() acts on an old entry only while
  * that process still runs with the start time recorded and its environment shows an agent's tool of this root (envOf), the
  * processes this daemon lowers; any other old entry is dropped, nothing raised for it or what it started.
  */
@@ -231,14 +231,21 @@ export function readLowered(root: string, log?: (line: string) => void): Lowered
       const { host: h, raisedAt: ra, old: o } = l as { host?: unknown; raisedAt?: unknown; old?: unknown };
       if (/^\d+@\d+$/.test(k) && typeof r?.prev === 'number' && typeof r?.at === 'number')
         out[k] = {
-          prev: old ? Math.max(r.prev, NORMAL) : r.prev,
+          prev: old ? NORMAL : r.prev,
           at: r.at,
           ...(typeof h === 'number' ? { host: h } : {}),
           ...(typeof ra === 'number' ? { raisedAt: ra } : {}),
           ...(old || o === true ? { old: true as const } : {}),
         };
     }
-    if (old) writeLowered(root, out); // kept marked old in the new place, so it is never read from the old one again
+    if (old) {
+      try {
+        writeLowered(root, out); // kept marked old in the new place, so it is never read from the old one again
+      } catch (e) {
+        // not written: kept in memory (the old file is gone), written again with the next change (review of w8348)
+        log?.(`ci first: could not keep the old record in ${loweredFile(root)}: ${(e as Error).message.slice(0, 200)}`);
+      }
+    }
     return out;
   } catch {
     return {};
@@ -785,7 +792,9 @@ export class WinCiFirst {
       this.lowered = { ...before };
       for (const c of cands) {
         const was = before[c.k];
-        this.lowered[c.k] = { prev: was?.prev ?? c.prev, at: was?.at ?? now, host: c.host };
+        // w8348: an entry of the old <root>/tmp record is not taken as this daemon's: the priority seen now is kept instead
+        const mine = was && !was.old ? was : undefined;
+        this.lowered[c.k] = { prev: mine?.prev ?? c.prev, at: mine?.at ?? now, host: c.host };
       }
       if (!this.save()) {
         this.lowered = before;

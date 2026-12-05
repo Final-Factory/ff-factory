@@ -6,10 +6,11 @@
   process raised to any priority.
   - The old file is read once when the new one is missing (a regular file only), removed, and a `<name>.migrated`
     marker closes the old place for good (machine/daemonState.ts, the w7241 pattern).
-  - What came from the old file is acted on only where the daemon can check it is its own: heal marks only for units it
-    runs; of the load gate's file only `closed` and the suspended listeners (resumed only while the pid is that runner's
-    listener and no timed run paused it), never the hold (the portal repeats it within minutes) or the runners to start
-    on a lift (named in the log instead); ci-first entries are raised back only for a process that still runs with the
-    recorded start time and shows an agent's tool of this root, and never above Normal.
+  - What came from the old file is acted on only where the daemon can check it is its own: no heal marks at all (a
+    forged one kept a unit from its heal); of the load gate's file only `closed` and the suspended listeners, resumed at
+    the first look (only while the pid is that runner's listener and no timed run paused it) and suspended again if the
+    gate or a hold wants them, never the hold (the portal repeats it within minutes) or the runners to start on a lift
+    (named in the log instead); ci-first entries are put back to Normal only for a process that still runs with the
+    recorded start time and shows an agent's tool of this root.
   - The clean-up's temp-old rule no longer ages these files, runnerEnv's `runner-env.json` and `runner-env/` (w8340) or
     the markers out of `tmp-daemon`.
