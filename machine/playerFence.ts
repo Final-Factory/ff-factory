@@ -38,7 +38,7 @@ export interface PlayerWritable {
   runDir: string;
   /** The build folder the player runs from. */
   buildDir: string;
-  /** The process environment the player gets (FF_GAME_DATA_DIR, FF_PLAYER_HOME). */
+  /** The process environment the player gets (FF_GAME_DATA_DIR, FF_PLAYER_HOME, FF_DETERMINISM_AUDIT_DIR). */
   env: NodeJS.ProcessEnv;
 }
 
@@ -57,12 +57,13 @@ const inside = (p: string, root: string) => {
 
 /**
  * The folders a player may write, resolved, each inside the root: its run folder, its build folder, the game's data root
- * (FF_GAME_DATA_DIR: saves, the automation report, AgentControl) and its player home (FF_PLAYER_HOME: Unity's prefs). A
+ * (FF_GAME_DATA_DIR: saves, the automation report, AgentControl), its player home (FF_PLAYER_HOME: Unity's prefs) and its
+ * determinism audit folder (FF_DETERMINISM_AUDIT_DIR, w8295: the reports a paired audit reads). A
  * data root outside the worker root (a person's own, or an older build's legacy root under the home) stays read-only.
  */
 export function playerWritable(w: PlayerWritable): string[] {
   const root = real(w.root);
-  const want = [w.runDir, w.buildDir, w.env.FF_GAME_DATA_DIR?.trim(), w.env.FF_PLAYER_HOME?.trim()].filter((p): p is string => !!p && path.isAbsolute(p)).map(real);
+  const want = [w.runDir, w.buildDir, w.env.FF_GAME_DATA_DIR?.trim(), w.env.FF_PLAYER_HOME?.trim(), w.env.FF_DETERMINISM_AUDIT_DIR?.trim()].filter((p): p is string => !!p && path.isAbsolute(p)).map(real);
   // The root itself, the daemon's folder and the secrets never, though a setting named them.
   const closed = ['daemon', 'secrets'].map((n) => path.join(root, n));
   return [...new Set(want)].filter((p) => p !== root && inside(p, root) && !closed.some((c) => inside(p, c)));

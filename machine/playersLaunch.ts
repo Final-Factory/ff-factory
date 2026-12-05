@@ -6,7 +6,7 @@
  * - on Windows through the Low node copy (machine/lowIntegrity.ts LowCopies, unity.ts FENCED_LAUNCH_SCRIPT), so the player
  *   runs at Low integrity as the worker would have started it; with no Low copy it is refused, never started Medium;
  * - with no credential in its environment (editorEnv.ts fencedEditorEnv), the display variables, the sandbox's own game data
- *   root (gameData.ts) and the caller's session and sandbox.
+ *   root (gameData.ts), the sandbox's own determinism audit folder (w8295) and the caller's session and sandbox.
  */
 import { spawn } from 'node:child_process';
 import { systemTempEnv } from './daemonTemp.ts';
@@ -23,11 +23,16 @@ const BASICS = ['HOME', 'PATH', 'USER', 'USERPROFILE', 'SystemRoot', 'SYSTEMROOT
 /**
  * The broker player's environment (no credential: fencedEditorEnv drops anything that looks like one). On Windows its TEMP
  * and TMP are `<FF_PLAYER_HOME>/temp` (w7894: the Low player cannot write the user's own temp).
+ *
+ * w8295: `auditDir`, the sandbox's own FF_DETERMINISM_AUDIT_DIR (the one its worker's shell gets, slotCaches.ts
+ * slotCacheEnv), replaces the daemon's machine-wide one. Without it the player wrote its determinism reports to
+ * `<root>/cache/determinism-audit` while the sandbox's audit scripts read `<root>/cache/slots/<sandbox>/determinism-audit`,
+ * and every run_*_audit.sh exited 3 with "missing report(s)" (w8288, LothDesktop slot3).
  */
-export function brokerPlayerEnv(base: NodeJS.ProcessEnv, l: BrokerLaunch, reads: boolean | undefined, platform: NodeJS.Platform = process.platform): Record<string, string> {
+export function brokerPlayerEnv(base: NodeJS.ProcessEnv, l: BrokerLaunch, reads: boolean | undefined, platform: NodeJS.Platform = process.platform, auditDir?: string): Record<string, string> {
   const pick = (names: string[]) => Object.fromEntries(names.filter((n) => typeof base[n] === 'string').map((n) => [n, base[n] as string]));
   const home = playerHomeEnv(base, reads, platform);
-  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1' }).env;
+  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), auditDir ? { FF_DETERMINISM_AUDIT_DIR: auditDir } : undefined, home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1' }).env;
 }
 
 export interface BrokerLauncherDeps {
@@ -38,6 +43,8 @@ export interface BrokerLauncherDeps {
   /** Windows: the Low-labelled node copy, or undefined when none can be made. */
   lowNode?: () => string | undefined;
   base?: NodeJS.ProcessEnv;
+  /** w8295: the sandbox's own determinism audit folder (daemon.ts lockEnvFor), or undefined to keep the daemon's. */
+  sandboxAuditDir?: (sandbox: string) => string | undefined;
   /** Tests: start the (fenced) command, answer its pid. */
   start?: (cmd: string, args: string[], cwd: string, env: Record<string, string>) => Promise<number>;
 }
@@ -58,7 +65,7 @@ export function brokerLauncher(d: BrokerLauncherDeps): (l: BrokerLaunch) => Prom
   const platform = d.platform ?? process.platform;
   const base = d.base ?? process.env;
   return async (l) => {
-    const env = brokerPlayerEnv(base, l, exeReadsGameDataDir(l.exe), platform);
+    const env = brokerPlayerEnv(base, l, exeReadsGameDataDir(l.exe), platform, d.sandboxAuditDir?.(l.sandbox));
     preparePlayerHome(playerHomeEnv(base, exeReadsGameDataDir(l.exe), platform));
     preparePlayerTemp(playerTempEnv(base, platform));
     if (platform === 'win32') {

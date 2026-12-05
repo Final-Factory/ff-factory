@@ -19,7 +19,7 @@ import {
   type PlayersBrokerDeps,
   type PlayersMarker,
 } from "./playersBroker.ts";
-import type { PlayerFence } from "./playerFence.ts";
+import { playerWritable, type PlayerFence } from "./playerFence.ts";
 import { FENCED_LAUNCH_SCRIPT } from "./unity.ts";
 
 /**
@@ -1026,6 +1026,24 @@ test("brokerPlayerEnv drops credentials and names the session, the sandbox and t
     "the sandbox's own data root",
   );
   assert.ok(!Object.values(env).some((v) => v.includes("ghp_")));
+});
+
+test("brokerPlayerEnv: the sandbox's own audit folder replaces the daemon's machine-wide one (w8295)", () => {
+  const base = { PATH: "/bin", FF_DETERMINISM_AUDIT_DIR: "/w/cache/determinism-audit" };
+  const own = path.join("/w/cache/slots/slot3/determinism-audit");
+  assert.equal(brokerPlayerEnv(base, launchOf("/w"), undefined, "linux", own).FF_DETERMINISM_AUDIT_DIR, own,
+    "the player writes its reports where the sandbox's audit scripts read them");
+  assert.equal(brokerPlayerEnv(base, launchOf("/w"), undefined, "linux").FF_DETERMINISM_AUDIT_DIR, "/w/cache/determinism-audit",
+    "no sandbox folder (sharedLock off): the daemon's, as the sandbox's shell has too");
+});
+
+test("playerWritable opens the player's audit folder inside the root (w8295)", () => {
+  const root = path.resolve("/w");
+  const audit = path.join(root, "cache", "slots", "slot3", "determinism-audit");
+  const open = playerWritable({ root, runDir: path.join(root, "players", "slot3-1"), buildDir: path.join(root, "sandboxes", "slot3", "b"), env: { FF_DETERMINISM_AUDIT_DIR: audit } });
+  assert.ok(open.includes(audit), open.join(", "));
+  const outside = playerWritable({ root, runDir: path.join(root, "players", "slot3-1"), buildDir: path.join(root, "b"), env: { FF_DETERMINISM_AUDIT_DIR: path.resolve("/elsewhere/audit") } });
+  assert.ok(!outside.includes(path.resolve("/elsewhere/audit")), "a folder outside the root stays closed");
 });
 
 test("brokerPlayerEnv: a token-shaped value under a kept name is dropped too", () => {
