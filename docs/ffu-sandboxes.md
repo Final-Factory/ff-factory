@@ -973,10 +973,19 @@ reachable. Workers off that LAN build as they did before.
   `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=<its cargo home>=/cargo`, as ffu's `ci.yml` sets it with
   the runner's cargo home on the gate, `check` and `test`, and in repeat.yml and culprit.yml, on Windows; the path in it is a base dir, so the value hashes the same
   on both sides. Remapped on both sides a clean build hit 423 of 427 real Rust compiles (the 4 misses: khronos_api's generated
-  sources and gl_generator, ring's C objects and sdl3-sys's CMake build carry their target folder's path). Linux and macOS do not
-  set it yet: CI there would change FFBox's warm workspaces' fingerprints. A test fills with
+  sources and gl_generator, ring's C objects and sdl3-sys's CMake build carry their target folder's path). Since w8433 `take` sets
+  it on every OS, in the host target's variable (`cargoHomeRemapVar`: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` on Linux,
+  `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS` on an ARM Mac), **after** what that variable already has (on Linux CI's linker
+  flag: `-C link-arg=-Wl,--compress-debug-sections=zlib --remap-path-prefix=<cargo home>=/cargo`), the order ffu's `check` (Linux,
+  biscuit's ffu-gpu runners) and culprit.yml's Linux leg append it in (ffu #1837). Before, a clean biscuit slot build hit 270 of
+  407 Rust compiles against `check (Linux)`'s entries (measured). The Linux gate, check-oracle and check-release do not set it
+  (FFBox's warm workspaces are built without the linker flag, so a slot never shared their keys), and ARM macOS has no CI runner
+  (w6836): a Mac slot's remap only lets slots with different cargo homes share entries. A test fills with
   CI's environment from one folder and hits from a slot's in another (real sccache, `FF_TEST_SCCACHE`), and misses when
-  `CARGO_PROFILE_DEV_DEBUG` is left out.
+  `CARGO_PROFILE_DEV_DEBUG` or the slot's remap is left out (the test crate has no registry dependencies, so it shows the keys
+  match, not that the remap takes the path out of rustc's output: the biscuit measurement shows that). The variable is picked by Node's `process.arch` (an x64 Node under
+  Rosetta picks `X86_64_APPLE_DARWIN`, which matches what its x64 cargo builds for). A `cargoEnv` setting for that variable on
+  Linux or macOS holds the other flags only: `take` appends the remap itself.
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
   started the server. So every 5 s, while any slot's server has the remote level (read from the server's own
