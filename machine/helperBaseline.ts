@@ -272,8 +272,9 @@ export function gamePortsLine(platform: string, v: string | undefined): string |
 export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, where: EditorWhere = {}): string[] {
   const isWin = platform === 'win32';
   const out = new Set<string>();
-  // w8386: the machine's own unity_path and unity_editor_root first, as machine/unity.ts editorBinary runs them: BEAST's
-  // sandboxes run F:\ffw\tools\unity-release\<version>\Editor\Unity.exe, which no Hub list names.
+  // w8386: the machine's own unity_path and unity_editor_root first, when daemon.json sets them, as machine/unity.ts
+  // editorBinary runs them: an editor there may be one no Hub list names. (BEAST sets neither: its tools\unity-low
+  // editor is a junction to the Hub's, and its tools\unity-release folder is an unused copy; w8424.)
   if (where.unityPath && fs.existsSync(where.unityPath)) out.add(where.unityPath);
   const hub = isWin ? path.join(env.APPDATA ?? path.join(home, 'AppData', 'Roaming'), 'UnityHub') : path.join(home, 'Library', 'Application Support', 'UnityHub');
   for (const f of ['editors-v2.json', 'editors.json']) {
