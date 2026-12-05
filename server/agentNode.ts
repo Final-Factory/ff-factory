@@ -1030,11 +1030,20 @@ foreach ($r in $inbound) {
     $pr = $raw[[string]$r.Name]
     # A path the account may not look into throws or reads false: 'unknown' when it throws, so the rule is still listed.
     # A network path (\\\\server\\share, or one an expanded variable makes) is not looked at: it could stall the read.
-    $full = [Environment]::ExpandEnvironmentVariables($pr)
+    # w8483: the same "gone" as firewall.ps1 -RemoveGone (Get-ProgramThere), which removes exactly the rules said gone here:
+    # a path with an environment variable (the elevated account's would differ), one not on a drive letter, on a network
+    # drive or on a drive not present is not looked at.
+    $full = $pr
     if ($seenPath.ContainsKey($full)) { $there = $seenPath[$full] }
-    elseif ($full.StartsWith('\\\\') -or $full.StartsWith('//')) { $there = 'unknown' }
-    elseif ($full -match '^[A-Za-z]:' -and $(try { ([IO.DriveInfo]::new($full.Substring(0, 2))).DriveType -eq 'Network' } catch { $true })) { $there = 'unknown' }
-    else { try { $there = if (Test-Path -LiteralPath $full) { 'there' } else { 'gone' } } catch { $there = 'unknown' } }
+    elseif ($full -match '%' -or $full -notmatch '^[A-Za-z]:[\\\\/]') { $there = 'unknown' }
+    else {
+      try {
+        if (([IO.DriveInfo]::new($full.Substring(0, 2))).DriveType -eq 'Network') { $there = 'unknown' }
+        elseif (-not (Test-Path -LiteralPath $full.Substring(0, 3))) { $there = 'unknown' }
+        elseif (Test-Path -LiteralPath $full) { $there = 'there' }
+        else { $there = 'gone' }
+      } catch { $there = 'unknown' }
+    }
     $seenPath[$full] = $there
     $ra = $from[[string]$r.Name]
     if ($null -eq $ra -and $addrs.Count) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @() } }

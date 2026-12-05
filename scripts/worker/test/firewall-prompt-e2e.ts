@@ -125,6 +125,28 @@ for (const e of [...slots, editor, control]) {
   if (e === control) check(signals > 0, '4. the control (no rule) drew the prompt, so this runner shows one', detail);
   else check(signals === 0, `5. ${e === editor ? 'the editor' : path.basename(path.dirname(path.dirname(e)))} drew no prompt`, detail);
 }
+// 6. w8483: -RemoveGone deletes the prompt rules on a program that is gone, and only those: a rule on a present editor,
+// one in an install group, a Block rule and one on port 22 stay, and the install's own rules are untouched.
+const goneFf = path.join(scratch, 'gone', 'slot3-0', 'player', 'finalfactory.exe');
+const T = 'w8483 e2e';
+const ownIds = () => ps(`@(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { ([string]$_.Group).EndsWith(${q(SUFFIX)}) } | ForEach-Object { $_.Name } | Sort-Object) -join ','`).trim();
+const ownBefore = ownIds();
+ps(`
+New-NetFirewallRule -DisplayName '${T} gone tcp' -Direction Inbound -Program ${q(goneFf)} -Protocol TCP -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName '${T} gone udp' -Direction Inbound -Program ${q(goneFf)} -Protocol UDP -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName '${T} editor there' -Direction Inbound -Program ${q(editor)} -Protocol TCP -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName '${T} gone in a group' -Group 'Final Factory ${T}' -Direction Inbound -Program ${q(goneFf)} -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName '${T} gone block' -Direction Inbound -Program ${q(goneFf)} -Action Block -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName '${T} gone port 22' -Direction Inbound -Program ${q(goneFf)} -Protocol TCP -LocalPort 22 -Action Allow -Profile Any | Out-Null
+`);
+const removeOut = ps(`& ${q(firewall)} -Root ${q(players)} -RemoveGone`).trim();
+console.log(removeOut);
+const left = ps(`@(Get-NetFirewallRule -DisplayName '${T} *' -ErrorAction SilentlyContinue | ForEach-Object { $_.DisplayName })`).split(/\r?\n/).filter(Boolean).sort();
+check(left.join(',') === [`${T} editor there`, `${T} gone block`, `${T} gone in a group`, `${T} gone port 22`].sort().join(','), '6. -RemoveGone deleted the two rules on the gone program and kept the present editor\'s, the group\'s, the Block and the port-22 rule', left.join(' ; '));
+check(/removed: .*\| w8483 e2e gone tcp \|/.test(removeOut) && /removed: .*\| w8483 e2e gone udp \|/.test(removeOut) && /kept \(names port 22 or sshd\): .*w8483 e2e gone port 22/.test(removeOut), '6. it says each rule it removed (id, name, path) and the port-22 one it kept', '');
+check(ownIds() === ownBefore && ownBefore.length > 0, "6. the install's own group rules are not emptied or made again (the same rule ids)", `${ownBefore.split(',').length} before`);
+ps(`Get-NetFirewallRule -DisplayName '${T} *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`);
+
 console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -GroupSuffix ${q(SUFFIX)} -Remove`).trim());
-console.log(failed ? `${failed} FAIL` : 'all PASS');
+console.log(failed ?`${failed} FAIL` : 'all PASS');
 process.exit(failed ? 1 : 0);

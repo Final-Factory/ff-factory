@@ -235,3 +235,64 @@ function Get-Item { param($LiteralPath, $ErrorAction)
     { there: 'there', profile: 'Domain, Private', remote: ['LocalSubnet'], enabled: true, program: 'C:\\Games\\FinalFactory.exe', id: '{home}', name: 'Final Factory' },
   ]);
 });
+
+/**
+ * w8483: firewall.ps1 -RemoveGone, its region run against stand-in cmdlets (the script itself stops unless elevated).
+ * It deletes exactly the rules the reader says gone (port 22 aside), and nothing on a present program, in an install
+ * group, of another action or program, or on a path it cannot judge.
+ */
+test('w8483: -RemoveGone deletes only the rules the reader says gone, never one naming port 22', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {
+  const ps1 = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
+  const region = ps1.slice(ps1.indexOf('# region RemoveGone'), ps1.indexOf('# endregion RemoveGone'));
+  assert.ok(region.includes('function Remove-GonePromptRules'), 'the region is in firewall.ps1');
+  const gone = 'F:\\ffw\\players\\slot0\\player\\finalfactory.exe';
+  const rules: [string, string, string, string][] = [
+    // id, program, group, action
+    ['ed1', RELEASE.replace('editor\\unity.exe', 'Editor\\Unity.exe'), '', 'Allow'],
+    ['s0tcp', gone, '', 'Allow'],
+    ['s0udp', gone.toUpperCase(), '', 'Allow'],
+    ['ued', 'D:\\Old\\slot0\\Editor\\Unity.exe', '', 'Allow'],
+    ['own', gone, 'Final Factory player slots', 'Allow'],
+    ['blk', gone, '', 'Block'],
+    ['unc', '\\\\srv\\slot0\\finalfactory.exe', '', 'Allow'],
+    ['env', '%USERPROFILE%\\slot0\\finalfactory.exe', '', 'Allow'],
+    ['other', 'F:\\slot0\\finalfactory-launcher.exe', '', 'Allow'],
+    ['g22', gone, '', 'Allow'],
+    ['nodrv', 'Q:\\slot0\\finalfactory.exe', '', 'Allow'],
+  ];
+  const mocks = `
+function Test-Path { param($LiteralPath) if ($LiteralPath -like 'Q:*') { return $false } $LiteralPath -notlike '*slot0*' }
+function Get-NetConnectionProfile { param($ErrorAction) [pscustomobject]@{ InterfaceAlias = 'Tailscale'; NetworkCategory = 'Private' } }
+function Get-NetFirewallApplicationFilter { param($ErrorAction) ${rules.map((r) => `[pscustomobject]@{ InstanceID = '${r[0]}'; Program = '${r[1]}' }`).join('; ')} }
+function Get-NetFirewallAddressFilter { ${rules.map((r) => `[pscustomobject]@{ InstanceID = '${r[0]}'; RemoteAddress = 'Any' }`).join('; ')} }
+function Get-NetFirewallRule { param($Direction, $Name, $ErrorAction) ${rules.map((r) => `[pscustomobject]@{ Name = '${r[0]}'; DisplayName = 'Rule ${r[0]}'; Enabled = 'True'; Action = '${r[3]}'; Group = '${r[2]}'; Profile = 'Any' }`).join('; ')} }
+function Get-NetFirewallPortFilter { param([Parameter(ValueFromPipeline)]$InputObject) process { if ($InputObject.Name -eq 'g22') { [pscustomobject]@{ LocalPort = @('22'); RemotePort = @('Any') } } else { [pscustomobject]@{ LocalPort = @('Any'); RemotePort = @('Any') } } } }
+function Remove-NetFirewallRule { param([Parameter(ValueFromPipeline)]$InputObject) process { Write-Output "DELETED $($InputObject.Name)" } }
+`;
+  const say = 'function Say([string]$text) { Write-Output $text }';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8483-'));
+  const run = (name: string, body: string) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, body);
+    return spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8' });
+  };
+  const rm = run('remove.ps1', `${mocks}\n${say}\n${region}\nRemove-GonePromptRules\n`);
+  const read = run('read.ps1', mocks + firewallCheckScript([], 'F:\\ffw\\tmp', [], [], [], true));
+  // Nothing read at all: it refuses, removing nothing.
+  const noApps = mocks.replace(/function Get-NetFirewallApplicationFilter \{[^\n]*\}/, 'function Get-NetFirewallApplicationFilter { param($ErrorAction) }');
+  const none = run('none.ps1', `${noApps}\n${say}\n${region}\nRemove-GonePromptRules\n`);
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(rm.status, 0, rm.stderr);
+  const deleted = [...rm.stdout.matchAll(/^DELETED (\S+)/gm)].map((x) => x[1]);
+  assert.deepEqual(deleted, ['s0tcp', 's0udp', 'ued'], rm.stdout);
+  assert.match(rm.stdout, /removed: s0tcp \| Rule s0tcp \| F:\\ffw\\players\\slot0\\player\\finalfactory\.exe/);
+  assert.match(rm.stdout, /kept \(names port 22 or sshd\): g22/);
+  assert.match(rm.stdout, /OK: removed 3 Windows-prompt rule\(s\) on programs that are gone \(w8483\); kept 5 /);
+  // The same choice as the reader the person reviewed: its gone rules are the deleted ones, plus the port-22 one kept.
+  assert.equal(read.status, 0, read.stderr);
+  const said = parsePromptRules(read.stdout);
+  assert.deepEqual(said.filter((x) => x.there === 'gone').map((x) => x.id).sort(), [...deleted, 'g22'].sort());
+  assert.deepEqual(said.filter((x) => x.there === 'unknown').map((x) => x.id).sort(), ['env', 'nodrv', 'unc']);
+  assert.notEqual(none.status, 0);
+  assert.doesNotMatch(none.stdout, /DELETED/);
+});

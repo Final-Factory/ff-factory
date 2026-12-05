@@ -41,6 +41,14 @@
   rule goes by program and names no port. No UDP: ffu has no UDP socket.
 
   -Remove deletes the four groups' rules, and the config file if it points at -Root.
+
+  -RemoveGone (w8483; lothsahn, w8482: "Remove the rules on programs that no longer exist ... keep the rest") deletes,
+  and only deletes, the Windows-prompt rules whose program is gone: the rules `worker.ts prompt-rules` lists
+  (server/agentNode.ts PROMPT_LINES, the same selection and the same "gone"), inbound Allow outside the "Final Factory*"
+  groups on a finalfactory.exe or Unity.exe, each said with its id, name and path. A rule whose program is there, or
+  whose path is not looked at (a network or UNC path, one with an environment variable, a drive not present, a read
+  that fails), stays, and so does any rule naming port 22 or sshd. The four groups are not emptied or made again and
+  the slot config is not written: nothing else changes.
   Idempotent. Never touches NotifyOnListen (lothsahn, 2026-10-06: the prompts stay on).
 #>
 param(
@@ -53,6 +61,8 @@ param(
     # ffu-server's paths, ';'-separated (w5442).
     [string]$FfuServer = '',
     [switch]$Remove,
+    # w8483: delete only the Windows-prompt rules on programs that are gone (see -RemoveGone above); nothing else.
+    [switch]$RemoveGone,
     [string]$LogFile = '',
     # A test install beside a live one: its own rule groups ("<group> <suffix>") and no slot config (the live one's stays).
     [string]$GroupSuffix = ''
@@ -139,7 +149,49 @@ function New-HomeNetPair([string]$exe, [string]$name, [string]$group, [string]$w
         -RemoteAddress LocalSubnet -Action Allow -Profile $script:HomeProfiles.Split(',') -Description "$why; the home network on Private and Domain networks only (w8248)" | Out-Null
 }
 
+# region RemoveGone (w8483: machine/promptRules.test.ts runs this region against stand-in cmdlets)
+# Whether a rule's program is on disk, as server/agentNode.ts PROMPT_LINES says it: 'there', 'gone', or 'unknown' for a
+# path not looked at. Only 'gone' is ever removed.
+function Get-ProgramThere([string]$p) {
+    if ($p -match '%') { return 'unknown' }
+    if ($p -notmatch '^[A-Za-z]:[\\/]') { return 'unknown' }
+    try {
+        if (([IO.DriveInfo]::new($p.Substring(0, 2))).DriveType -eq 'Network') { return 'unknown' }
+        if (-not (Test-Path -LiteralPath $p.Substring(0, 3))) { return 'unknown' }
+        if (Test-Path -LiteralPath $p) { return 'there' }
+        return 'gone'
+    } catch { return 'unknown' }
+}
+
+function Remove-GonePromptRules {
+    $byId = @{}
+    foreach ($f in @(Get-NetFirewallApplicationFilter -ErrorAction Stop)) { if ($f.Program) { $byId[[string]$f.InstanceID] = [string]$f.Program } }
+    $inbound = @(Get-NetFirewallRule -Direction Inbound -ErrorAction Stop)
+    if (-not $byId.Count -or -not $inbound.Count) { throw "the firewall read gave no rules (apps=$($byId.Count) inbound=$($inbound.Count)); nothing removed" }
+    $where = @{}; $gone = 0; $kept = 0
+    foreach ($r in $inbound) {
+        $pr = $byId[[string]$r.Name]
+        if (-not $pr -or [string]$r.Action -ne 'Allow' -or ([string]$r.Group) -like 'Final Factory*') { continue }
+        $leaf = ($pr.ToLowerInvariant() -split '[\\/]')[-1]
+        if ($leaf -ne 'finalfactory.exe' -and $leaf -ne 'unity.exe') { continue }
+        if (-not $where.ContainsKey($pr)) { $where[$pr] = Get-ProgramThere $pr }
+        if ($where[$pr] -ne 'gone') { $kept++; continue }
+        $ports = @($r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | ForEach-Object { @($_.LocalPort) + @($_.RemotePort) } | ForEach-Object { [string]$_ })
+        if ($ports -contains '22' -or "$($r.Name) $($r.DisplayName)" -match '(?i)sshd|openssh') { Say "  kept (names port 22 or sshd): $($r.Name) | $($r.DisplayName) | $pr"; $kept++; continue }
+        $r | Remove-NetFirewallRule -ErrorAction Stop
+        Say "  removed: $($r.Name) | $($r.DisplayName) | $pr"
+        $gone++
+    }
+    Say "OK: removed $gone Windows-prompt rule(s) on programs that are gone (w8483); kept $kept on programs there or not looked at. Nothing else changed."
+}
+# endregion RemoveGone
+
 try {
+    if ($RemoveGone) {
+        # w8483: delete only; the four groups are not emptied or made again, and the slot config is not written.
+        Remove-GonePromptRules
+        exit 0
+    }
     $old = @(Get-NetFirewallRule -Group $SlotGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $UnityGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $NodeGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $FfuGroup -ErrorAction SilentlyContinue)
     if ($old.Count) { $old | Remove-NetFirewallRule }
     if ($Remove) {

@@ -124,6 +124,8 @@ const FIREWALL_PARAMS: Record<string, 'path' | 'paths' | 'int' | 'switch' | 'uni
   '-StaleUnder': 'path',
   '-FfuServer': 'paths',
   '-Remove': 'switch',
+  // w8483: delete only the Windows-prompt rules on programs that are gone (worker.ts prompt-rules --remove-gone).
+  '-RemoveGone': 'switch',
   '-UnityExe': 'unity',
   '-GroupSuffix': 'suffix',
 };
