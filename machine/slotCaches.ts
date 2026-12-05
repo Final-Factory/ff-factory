@@ -301,6 +301,31 @@ export function busyRename(code: string | undefined, platform: NodeJS.Platform):
   return code === "EBUSY" || (platform === "win32" && code === "EPERM");
 }
 
+/** w8448: "pid <n> …" lines, one per pid (the first kept: the process list's names the program's path). */
+export function byPid(names: readonly string[]): string[] {
+  const seen = new Set<string>();
+  return names.filter((n) => {
+    const pid = /^pid (\d+)/.exec(n)?.[1] ?? n;
+    if (seen.has(pid)) return false;
+    seen.add(pid);
+    return true;
+  });
+}
+
+/**
+ * w8448: the open-handle finder's answer (server/agentNodeHolders.ts holdersScript, run by the daemon on Windows): its
+ * holders as "pid <n> <name>" lines and how many processes it could not read, or why it failed.
+ */
+export function openHoldersAnswer(
+  r: { code: number; stdout: string; stderr: string },
+  parse: (out: string) => { pid: number; name: string }[] | undefined,
+): { holders: string[]; unread: number } | { error: string } {
+  const got = r.code === 0 ? parse(r.stdout) : undefined;
+  if (!got) return { error: `${r.code}: ${(r.stderr || r.stdout).replace(/\s+/g, " ").trim().slice(-200)}` };
+  const unread = Number(/unread=(\d+)/.exec(r.stdout)?.[1] ?? 0);
+  return { holders: byPid(got.map((h) => `pid ${h.pid} ${h.name}`)), unread };
+}
+
 const HOLDERS_SHOWN = 5;
 /** At most HOLDERS_SHOWN names, then how many more. */
 export function holderList(names: readonly string[]): string {
@@ -1167,6 +1192,8 @@ export class SlotCaches {
     const busy: string[] = [];
     /** w8448: caches whose fresh copy could not be renamed in (Windows: antivirus scanning it): the old clone was put back. */
     const freshHeld: string[] = [];
+    /** w8448: caches whose clone the OS refused to move aside while nothing was found holding it: kept, not called in use. */
+    const refused: string[] = [];
     const rename = this.d.rename ?? fs.renameSync;
     const platform = this.d.platform ?? process.platform;
     /** The process list, read once per refresh (and again after a refused rename). */
@@ -1176,36 +1203,39 @@ export class SlotCaches {
       return places;
     };
     /**
-     * Why a rename the OS refused was refused: the processes found holding it, or what was looked at, and that what found
-     * nothing leaves a process not looked at or the folder's permissions.
+     * Why a rename the OS refused was refused: the processes found holding it (`found`), or what was looked at, and what
+     * may refuse it that was not looked at. Never a cause it did not find (review w8448).
      */
-    const whatHolds = async (code: string, dir: string): Promise<string> => {
+    const whatHolds = async (code: string, dir: string): Promise<{ text: string; found: boolean }> => {
       const list = await readPlaces(true);
       const open = this.d.openHolders
         ? await this.d.openHolders(dir).catch((e: Error) => ({ error: e.message }))
         : undefined;
-      const names = [...new Set([...(list ? placesIn(dir, list) : []), ...(open && "holders" in open ? open.holders : [])])];
-      const unread = open && "holders" in open && open.unread ? `; ${open.unread} process${open.unread === 1 ? "" : "es"} below Medium integrity could not be read` : "";
-      if (names.length) return `${code} renaming it; in use by ${holderList(names)}${unread}`;
+      const names = byPid([...(list ? placesIn(dir, list) : []), ...(open && "holders" in open ? open.holders : [])]);
+      const n = open && "holders" in open ? open.unread : 0;
+      const unread = n ? `${n} process${n === 1 ? "" : "es"} below Medium integrity could not be read` : "";
+      if (names.length) return { found: true, text: `${code} renaming it; in use by ${holderList(names)}${unread ? `; ${unread}` : ""}` };
       const looked = [
-        list ? `no process runs its program${platform === "win32" ? "" : " or works"} in it` : "the process list could not be read",
-        ...(!open ? [] : "error" in open ? [`the open files could not be read (${open.error.slice(0, 200)})`] : [`no process below Medium integrity holds a file in it open${unread ? ` (${unread.slice(2)})` : ""}`]),
+        !list
+          ? "the process list could not be read"
+          : platform === "win32"
+            ? "no process found running its program in it"
+            : "no process of this user found running its program or working in it",
+        ...(!open
+          ? []
+          : "error" in open
+            ? [`the open files could not be read (${open.error.slice(0, 200)})`]
+            : [`no process below Medium integrity found holding a file in it open${unread ? ` (${unread})` : ""}`]),
       ];
-      return `${code} renaming it; ${looked.join(", and ")}: nothing found holding it; a process not looked at (antivirus, an indexer${this.d.openHolders ? ", one at Medium integrity or above" : ""}) may hold a file in it open, or its permissions refuse the rename`;
+      const may =
+        platform === "win32"
+          ? `a process not looked at (antivirus, an indexer${this.d.openHolders ? ", one at Medium integrity or above" : ""}) may hold a file in it open, or its permissions refuse the rename`
+          : "it or a folder in it may be a mount point";
+      return { found: false, text: `${code} renaming it; ${looked.join(", and ")}; ${may}` };
     };
     for (const t of this.seeds()) {
       const own = path.join(dir, t.dir);
       const seed = path.join(seedRoot, t.dir);
-      if (refresh && fs.existsSync(own)) {
-        this.step = `${sandbox}: looking for processes running from its ${t.dir} clone`;
-        const list = await readPlaces();
-        const held = list ? placesIn(own, list) : [];
-        if (held.length) {
-          busy.push(`${t.dir} (in use by ${holderList(held)})`);
-          tools.push(t.dir);
-          continue;
-        }
-      }
       if (refresh && t.merge && fs.existsSync(own)) {
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
         this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
@@ -1238,6 +1268,17 @@ export class SlotCaches {
         this.step = `${sandbox}: removing what an earlier ${t.dir} clone left`;
         for (const p of [fresh, gone])
           if (fs.existsSync(p)) await this.d.removeTree(p);
+        // w8448: a clone a process runs from is left as it was (merged back above: that only reads it); no copy is made.
+        if (refresh && fs.existsSync(own)) {
+          this.step = `${sandbox}: looking for processes running from its ${t.dir} clone`;
+          const list = await readPlaces();
+          const held = list ? placesIn(own, list) : [];
+          if (held.length) {
+            busy.push(`${t.dir} (in use by ${holderList(held)})`);
+            tools.push(t.dir);
+            continue;
+          }
+        }
         fs.mkdirSync(path.dirname(own), { recursive: true });
         if (fs.existsSync(seed)) {
           // Review w6374: like the merge-back above, never through a link a worker planted under off or warn.
@@ -1264,9 +1305,9 @@ export class SlotCaches {
             if (!busyRename(code, platform)) throw e;
             this.step = `${sandbox}: finding what holds its ${t.dir} clone`;
             const why = await whatHolds(code!, own);
-            this.step = `${sandbox}: dropping its fresh ${t.dir} copy (its clone is in use)`;
+            this.step = `${sandbox}: dropping its fresh ${t.dir} copy (its clone could not be moved)`;
             await this.d.removeTree(fresh);
-            busy.push(`${t.dir} (${why})`);
+            (why.found ? busy : refused).push(`${t.dir} (${why.text})`);
             tools.push(t.dir);
             continue;
           }
@@ -1279,7 +1320,7 @@ export class SlotCaches {
           if (!busyRename(code, platform) || fs.existsSync(own) || !fs.existsSync(gone)) throw e;
           rename(gone, own);
           this.step = `${sandbox}: finding what holds its fresh ${t.dir} copy`;
-          freshHeld.push(`${t.dir} (${await whatHolds(code!, fresh)})`);
+          freshHeld.push(`${t.dir} (${(await whatHolds(code!, fresh)).text})`);
           this.step = `${sandbox}: dropping its fresh ${t.dir} copy (it is in use)`;
           await this.d.removeTree(fresh);
           tools.push(t.dir);
@@ -1317,7 +1358,7 @@ export class SlotCaches {
     const what = completing
       ? `completed from the shared seed in ${secs} s: made ${madeNow.join(", ") || "none"}${kept.length ? `; already there: ${kept.join(", ")}` : ""} (${tools.length} of ${this.seeds().length} caches now, w6284)`
       : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${(refresh ? madeNow : tools).join(", ") || "none"})`;
-    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
+    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""} (w5615)`;
     this.d.log(line);
     return line;
   }

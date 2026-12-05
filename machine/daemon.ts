@@ -44,7 +44,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
-import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
+import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
@@ -8106,8 +8106,5 @@ function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode>
 async function openHoldersOf(dir: string): Promise<{ holders: string[]; unread: number } | { error: string }> {
   const script = Buffer.from(holdersScript([dir], [process.pid], false), 'utf16le').toString('base64');
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', script], { timeoutMs: 5 * 60_000 });
-  const got = r.code === 0 ? parseHolders(r.stdout) : undefined;
-  if (!got) return { error: `${r.code}: ${(r.stderr || r.stdout).replace(/\s+/g, ' ').trim().slice(-200)}` };
-  const unread = Number(/unread=(\d+)/.exec(r.stdout)?.[1] ?? 0);
-  return { holders: [...new Set(got.map((h) => `pid ${h.pid} ${h.name}`))], unread };
+  return openHoldersAnswer(r, parseHolders);
 }

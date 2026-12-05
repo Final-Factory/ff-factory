@@ -34,6 +34,7 @@ import {
   placesIn,
   holderList,
   busyRename,
+  openHoldersAnswer,
   type SharedLockSetting,
 } from "./slotCaches.ts";
 import { UvCachePruner } from "./sharedCaches.ts";
@@ -449,8 +450,8 @@ test("w8448: on Windows a rename refused with EPERM keeps the clone, says what w
   put(path.join(dir, "uv", "mine"), "in use");
   p.clock.t += REFRESH_MS + 1_000;
   const line = (await p.caches.tick())!;
-  assert.match(line, /kept as it was, in use: uv \(EPERM renaming it; no process runs its program in it, and no process below Medium integrity holds a file in it open: nothing found holding it; a process not looked at \(antivirus, an indexer, one at Medium integrity or above\) may hold a file in it open, or its permissions refuse the rename\)/);
-  assert.doesNotMatch(line, /failed|60 min/);
+  assert.match(line, /kept as it was, the OS refused to move it aside: uv \(EPERM renaming it; no process found running its program in it, and no process below Medium integrity found holding a file in it open; a process not looked at \(antivirus, an indexer, one at Medium integrity or above\) may hold a file in it open, or its permissions refuse the rename\); tried again at the next daily refresh/);
+  assert.doesNotMatch(line, /failed|60 min|in use/, "nothing was found holding it: it is not said to be in use");
   assert.equal(fs.readFileSync(path.join(dir, "uv", "mine"), "utf8"), "in use");
   assert.equal(fs.existsSync(path.join(dir, ".ff-new-uv")), false, "the fresh copy is dropped");
   assert.equal(fs.existsSync(path.join(dir, ".ff-old-uv")), false);
@@ -460,15 +461,26 @@ test("w8448: on Windows a rename refused with EPERM keeps the clone, says what w
 
 test("w8448: on Windows the open-file finder names who holds a refused clone (EPERM or EBUSY), and says what it could not read", async (t) => {
   for (const code of ["EPERM", "EBUSY"]) {
+    // pid 6 shows in the process list only once the rename was refused (it started after the check before the copy), and
+    // the finder names it too: it is named once, by its program's path.
+    let refusedYet = false;
+    const refusing = refuse(code);
     const p = pool(t, [{ id: "slot1", idle: true }], {
       platform: "win32",
-      rename: refuse(code),
-      places: async () => undefined,
+      rename: (from, to) => {
+        try {
+          refusing(from, to);
+        } catch (e) {
+          refusedYet = true;
+          throw e;
+        }
+      },
+      places: async () => (refusedYet ? [{ pid: 6, exe: path.join(slotCacheDir(p.root, "slot1"), "uv", "bin", "cargo.exe") }] : []),
       openHolders: async () => ({ holders: ["pid 5 rust-analyzer", "pid 6 cargo"], unread: 2 }),
     });
     await p.caches.tick();
     p.clock.t += REFRESH_MS + 1_000;
-    assert.match((await p.caches.tick())!, new RegExp(`in use: uv \\(${code} renaming it; in use by pid 5 rust-analyzer, pid 6 cargo; 2 processes below Medium integrity could not be read\\)`));
+    assert.match((await p.caches.tick())!, new RegExp(`in use: uv \\(${code} renaming it; in use by pid 6 [^,]*cargo\\.exe, pid 5 rust-analyzer; 2 processes below Medium integrity could not be read\\)`));
   }
   const q = pool(t, [{ id: "slot1", idle: true }], {
     platform: "win32",
@@ -478,7 +490,7 @@ test("w8448: on Windows the open-file finder names who holds a refused clone (EP
   });
   await q.caches.tick();
   q.clock.t += REFRESH_MS + 1_000;
-  assert.match((await q.caches.tick())!, /uv \(EPERM renaming it; the process list could not be read, and the open files could not be read \(1: Add-Type failed\): nothing found holding it/);
+  assert.match((await q.caches.tick())!, /the OS refused to move it aside: uv \(EPERM renaming it; the process list could not be read, and the open files could not be read \(1: Add-Type failed\); a process not looked at/);
 });
 
 test("w8448: on Windows a fresh copy whose rename in is refused puts the old clone back and drops the copy", async (t) => {
@@ -510,6 +522,23 @@ test("w8448: on macOS and Linux EPERM is a real failure, not a clone in use; any
     assert.match(line, new RegExp(`failed: uv \\(${code}`), `${platform} ${code}`);
     assert.doesNotMatch(line, /in use/);
   }
+});
+
+test("w8448: openHoldersAnswer reads the finder's holders and unread count, and says why a read failed", () => {
+  const parse = (out: string) => (/^read /m.test(out) ? [{ pid: 3, name: "cargo" }, { pid: 3, name: "cargo" }, { pid: 4, name: "rustc" }] : undefined);
+  assert.deepEqual(openHoldersAnswer({ code: 0, stdout: "read low=4 handles=900 unread=1\n", stderr: "" }, parse), {
+    holders: ["pid 3 cargo", "pid 4 rustc"],
+    unread: 1,
+  });
+  assert.deepEqual(openHoldersAnswer({ code: 0, stdout: "half an answer", stderr: "" }, parse), { error: "0: half an answer" });
+  assert.deepEqual(openHoldersAnswer({ code: 1, stdout: "", stderr: "Add-Type:\n  failed" }, parse), { error: "1: Add-Type: failed" });
+});
+
+test("w8448: on macOS and Linux EBUSY keeps the clone and names a mount point, not an open file", async (t) => {
+  const p = pool(t, [{ id: "slot1", idle: true }], { platform: "linux", rename: refuse("EBUSY"), places: async () => [] });
+  await p.caches.tick();
+  p.clock.t += REFRESH_MS + 1_000;
+  assert.match((await p.caches.tick())!, /the OS refused to move it aside: uv \(EBUSY renaming it; no process of this user found running its program or working in it; it or a folder in it may be a mount point\)/);
 });
 
 test("w8448: placesIn names the processes whose executable or working folder is in the folder, and no look-alike", () => {
