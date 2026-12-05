@@ -113,7 +113,8 @@ test('live Linux: the worker lock refuses a hard link to a file outside, or in a
   }
 });
 
-// Windows: no fence on the runner, because a Low worker cannot plant the link. Measured before on LothDesktop; live here
+// Windows: no fence on the runner. A Low worker cannot make the link (below), but can move in one a Medium process made
+// (the last leg), a route inside the runner port's accepted in w8219. Measured before on LothDesktop; live here
 // with a worker's token (lowRunTest.ts LOWRUN: the Low label, SeChangeNotify the only privilege). In a Low folder like the
 // machine's compile cache, each link to a Medium file or folder is refused (a file symlink at CACHEDIR.TAG, a folder
 // symlink and a junction at entry folders, a hard link at an entry); the same process still writes there and hard-links
