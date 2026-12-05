@@ -1092,7 +1092,16 @@ reachable. Workers off that LAN build as they did before.
     own temp folder (`<root>/tmp-daemon`, same volume, closed to workers) and must hash to the object's id before it is
     renamed over the link, so a name swapped for a symbolic link shows the worker no copy of another file; every folder on
     the way is checked to be a real folder (not a link or junction) before it is read and again before the rename; and a
-    slot whose sweep left something is swept again only after 6 hours, not at every tick (w8387's review). The rest
+    slot whose sweep left something is swept again only after 6 hours, not at every tick (w8387's review). A worker's own `git lfs pull`, `git lfs checkout`,
+    `git checkout -- <file>` or `git restore` between those sweeps tries the same link (w8403, measured: unfenced, 4 of 4
+    on macOS, Linux and Windows). Fenced, with the store lock on (machine/storeLock.ts, the main clone read-only to
+    workers), the kernel refuses it and git-lfs copies the object from the main clone instead: warm, nothing downloaded,
+    one name per object (`machine/lfsWorkerLink.test.ts`: Landlock on Linux and the Low label on Windows in CI, Seatbelt on
+    macOS where sandbox-exec can run; measured live on m5 under the deployed worker profile, a link to a file the fence
+    keeps read-only fails with EPERM). With the store lock off a worker may write the main clone's objects directly, so a
+    link gives it nothing more. So the gap is closed by the fences, and the alternates path stays as it is: hiding the
+    store from git-lfs (an alternate written with a trailing slash) would also stop the copy and send each miss to GitHub.
+    The rest
     stay inside one area and give nothing: the uv cache's own links (`cache/slots/<slot>/uv`, 51,928), cargo's
     `target/release` and `deps` copies of one binary in each ffu slot, rustup's proxies in `ffu-runners/cargo/bin`,
     `tools/git-session/<id>`'s links to one tool file, git objects inside test clones in one agent's temp folder, and 3
