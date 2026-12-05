@@ -854,6 +854,14 @@ export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
  * tailnet only on every profile, and one taking LocalSubnet on the Private and Domain profiles (an install that failed
  * between the two, or a pre-w8248 combined rule, which is on Public too). An editor (`twoPairs`) has a pair per protocol,
  * TCP and UDP, so it needs two of each; a slot one (reviews of #1989: an install that stopped after the editor's TCP pair).
+ *
+ * w8386: "absent <path>" beside the program's usual lines when it is not on disk (an ffu slot not made yet, a cargo
+ * profile never built): helperFlags leaves it out of the missing and blocked counts (nothing runs from it, and the
+ * installer keeps its rules so the first build raises no prompt), yet an open rule on it is still seen (review of #2002).
+ * "blocked <path>" beside "missing <path>" when an enabled Block rule beats its allow (Windows' allow-access prompt makes
+ * them, outside the installer's groups; firewall.ps1 Add-Allow removes them for its own exact paths). A Block on the Public profile alone counts only
+ * when the tailnet's adapter is Public (or unread): the pair's home-network half is Private and Domain only, so on
+ * BEAST's Public Wi-Fi it blocks nothing the pair lets in. "tailnet public|private" says which was read.
  */
 export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = [], twoPairs: string[] = []): string {
   const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
@@ -869,18 +877,30 @@ $from = @{}
 $addrs = @(Get-NetFirewallAddressFilter)
 foreach ($a in $addrs) { $from[[string]$a.InstanceID] = @($a.RemoteAddress | ForEach-Object { [string]$_ }) }
 $allow = @{}; $block = @{}; $rules = @{}; $prof = @{}; $stale = 0
+# w8386: a Block rule on the Public profile alone (what Windows' allow-access prompt leaves for the profile left
+# unticked) stops nothing the pair takes while the tailnet's adapter is not Public: the home network's half is Private
+# and Domain only. Any other Block, or one when the tailnet's adapter is Public or unread, beats every allow.
+$tsPublic = $true
+try { $tsp = @(Get-NetConnectionProfile -ErrorAction Stop | Where-Object { [string]$_.InterfaceAlias -like 'Tailscale*' }); if ($tsp.Count) { $tsPublic = @($tsp | Where-Object { [string]$_.NetworkCategory -eq 'Public' }).Count -gt 0 } } catch { $tsPublic = $true }
+"tailnet $(if ($tsPublic) { 'public' } else { 'private' })"
+function Blocks-Us([string]$pv) {
+  if ($pv -match '^\\d+$') { $n = [int]$pv; if ($n -eq 0 -or ($n -band 3) -ne 0) { return $true }; return $tsPublic }
+  if ((-not $pv) -or $pv -eq 'Any' -or $pv -match 'Domain|Private') { return $true }
+  return $tsPublic
+}
 $inbound = @(Get-NetFirewallRule -Direction Inbound)
 foreach ($r in $inbound) {
   $p = $progs[[string]$r.Name]
   if (-not $p) { continue }
   $prof[[string]$r.Name] = [string]$r.Profile
-  if ([string]$r.Enabled -eq 'True') { if ([string]$r.Action -eq 'Allow') { $allow[$p] = 1; $rules[$p] = @($rules[$p]) + [string]$r.Name } elseif ([string]$r.Action -eq 'Block') { $block[$p] = 1 } }
+  if ([string]$r.Enabled -eq 'True') { if ([string]$r.Action -eq 'Allow') { $allow[$p] = 1; $rules[$p] = @($rules[$p]) + [string]$r.Name } elseif ([string]$r.Action -eq 'Block' -and (Blocks-Us ([string]$r.Profile))) { $block[$p] = 1 } }
   if ($p.StartsWith(${q(under)}) -and ([string]$r.Group) -notlike 'Final Factory*') { $stale++ }
 }
 "read apps=$($apps.Count) addrs=$($addrs.Count) inbound=$($inbound.Count)"
 foreach ($e in @(${exes.map(q).join(', ')})) {
   $k = $e.ToLowerInvariant()
-  if ($allow[$k] -and -not $block[$k]) { "ok $e" } else { "missing $e" }
+  if (-not (Test-Path -LiteralPath $e)) { "absent $e" }
+  if ($allow[$k] -and -not $block[$k]) { "ok $e" } else { "missing $e"; if ($block[$k]) { "blocked $e" } }
 }
 $tailnet = @(${TAILNET_FORMS.map(q).join(', ')})
 $procs = $null
@@ -953,11 +973,11 @@ foreach ($e in ${home}) {
  * firewallCheckScript's answer: the paths without an allow rule, the tailnet-only paths an allow rule opens to any
  * address (w5581), and the count of stale temp rules; undefined when unreadable.
  */
-export function parseFirewallCheck(out: string): { missing: string[]; wide: string[]; public: string[]; half: string[]; stale: number; from: string[]; peers: string[]; peersUnknown: string[]; read?: string } | undefined {
+export function parseFirewallCheck(out: string): { missing: string[]; blocked: string[]; absent: string[]; wide: string[]; public: string[]; half: string[]; stale: number; from: string[]; peers: string[]; peersUnknown: string[]; read?: string } | undefined {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trim()).filter(Boolean);
   const stale = lines.map((l) => /^stale=(\d+)$/.exec(l)).find(Boolean);
   if (!stale) return undefined;
   const after = (word: string) => lines.filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1));
   const read = lines.find((l) => l.startsWith('read '))?.slice(5);
-  return { missing: after('missing'), wide: after('wide'), public: after('public'), half: after('half'), stale: Number(stale[1]), from: after('from'), peers: after('peer'), peersUnknown: after('peers'), ...(read ? { read } : {}) };
+  return { missing: after('missing'), blocked: after('blocked'), absent: after('absent'), wide: after('wide'), public: after('public'), half: after('half'), stale: Number(stale[1]), from: after('from'), peers: after('peer'), peersUnknown: after('peers'), ...(read ? { read } : {}) };
 }

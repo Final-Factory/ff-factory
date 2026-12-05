@@ -141,11 +141,16 @@ export function isNewlyMissing(entry: string, before: string[]): boolean {
   if (old === entry) return false;
   // w8276: "slotRules home network on public networks" alone is the same rules as "missing N of M (home network on public
   // networks)" with nothing missing, so it counts as 0 missing (fewer, not new). "half a pair N of M" is counted against
-  // an earlier half a pair, so a sandbox or editor removed since (a smaller M) is not new (review of #1989).
+  // an earlier half a pair, so a sandbox or editor removed since (a smaller M) is not new (review of #1989); "blocked by a
+  // Windows rule N of M" (w8386) against an earlier blocked, so fewer blocked after a decline is not new (review of #2002).
   const count = (s: string): [string, number] | undefined => {
     if (/^\S+ home network on public networks$/.test(s)) return ['missing', 0];
-    const m = /^\S+ (missing|half a pair) (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s);
-    return m ? [m[1], Number(m[2])] : undefined;
+    // The node has no count: blocked and missing are its one program without a working allow (review of #2002).
+    if (/^\S+ (missing|blocked by a Windows rule)$/.test(s)) return ['missing', 1];
+    const m = /^\S+ (missing|half a pair|blocked by a Windows rule) (\d+) of \d+(?: \(home network on public networks\))?$/.exec(s);
+    // blocked counts as missing (review of #2002): the same programs without a working allow, so a decline recorded
+    // as missing before w8386 is not asked again for the same count under the new word.
+    return m ? [m[1] === 'half a pair' ? m[1] : 'missing', Number(m[2])] : undefined;
   };
   const n = count(entry), o = count(old);
   if (n && o && n[0] === o[0]) return n[1] > o[1];

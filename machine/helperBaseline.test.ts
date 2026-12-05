@@ -94,6 +94,13 @@ test('w8276 enforce stage: slot and editor rules that take the home network on a
   // The rules alone after a declined prompt that also had one missing: fewer, not new; and the reverse is new.
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['slotRules missing 1 of 4 (home network on public networks)']), false);
   assert.equal(isNewlyMissing('slotRules missing 1 of 4 (home network on public networks)', ['slotRules home network on public networks']), true);
+  // w8386: blocked is counted against an earlier blocked (review of #2002)
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules blocked by a Windows rule 2 of 3']), false, 'fewer blocked is not new');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 2 of 3', ['unityRules blocked by a Windows rule 1 of 3']), true, 'more blocked is new');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 3', ['unityRules missing 1 of 3']), false, 'blocked after the same missing is not new');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 2 of 3', ['unityRules missing 1 of 3']), true, 'more is new');
+  assert.equal(isNewlyMissing('nodeRule blocked by a Windows rule', ['nodeRule missing']), false, 'the node: blocked after missing is not new');
+  assert.equal(isNewlyMissing('nodeRule missing', ['nodeRule blocked by a Windows rule']), false);
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['slotRules home network on public networks']), false);
   assert.equal(isNewlyMissing('slotRules home network on public networks', ['nodeRule any address']), true, 'a warn-stage decline never named it');
   // An open rule is still said first.
@@ -352,4 +359,103 @@ test('helperFlagsFor: the hello waits only so long for the read, then answers th
   resetHelperFlags();
   assert.deepEqual(await helperFlagsFor(async () => Promise.reject(new Error('boom')), 1000), {}, 'a failed read never throws (and an unread machine says so in its flags, not here)');
   resetHelperFlags();
+});
+
+test('w8386: a program not on disk is not counted as missing or blocked, though an open rule on it is said; one a Windows Block rule beats is said apart and never asks', async () => {
+  // BEAST, 2026-12-05: "ffuRules missing 8 of 12" with 6 of the 12 ffu-server paths never built. Absent ones are not counted.
+  const absent = P.ffu.slice(0, 6);
+  const out = answer({ sshd: 'Running', missing: [P.ffu[6], P.ffu[7]] }).replace('stale=0', `${absent.map((e) => `absent ${e}`).join('\r\n')}\r\nstale=0`);
+  const cut = out.split('\r\n').filter((l) => !absent.some((e) => l === `ok ${e}` || l.startsWith(`from ${e} `))).join('\r\n');
+  assert.equal(helperFlags(P, parseHelperBaseline(cut), true, 'ok')['install.ffuRules'], 'missing 2 of 6');
+  const allThere = answer({ sshd: 'Running' }).split('\r\n').filter((l) => !absent.some((e) => l === `ok ${e}` || l.startsWith(`from ${e} `))).join('\r\n').replace('stale=0', `${absent.map((e) => `absent ${e}`).join('\r\n')}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(allThere), true, 'ok')['install.ffuRules'], 'ok', 'the rest have their rules: ok');
+  // The node is read by its rule as before, on disk or not (the tools run places it after the install; review of #2002).
+  const noNode = answer({ sshd: 'Running' }).replace('stale=0', `absent ${P.node}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(noNode), true, 'ok')['install.nodeRule'], 'tailnet');
+  // An open rule on a program not on disk is still said, so helper_heal warn holds the rebuild that would narrow it.
+  const openAbsent = answer({ sshd: 'Running', wide: [P.ffu[0]] }).replace('stale=0', `absent ${P.ffu[0]}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(openAbsent), true, 'ok')['install.ffuRules'], `any address 1 of ${P.ffu.length}`);
+  // A Windows prompt's Block rule beats the allow: said as its own value, drift the heal's rebuild fixes (firewall.ps1
+  // Add-Allow removes a Block outside its groups for its own exact paths).
+  const blocked = answer({ sshd: 'Running', missing: [P.unity[0]] }).replace('stale=0', `blocked ${P.unity[0]}\r\nstale=0`);
+  const flags = helperFlags(P, parseHelperBaseline(blocked), true, 'ok');
+  assert.equal(flags['install.unityRules'], 'blocked by a Windows rule 1 of 1');
+  assert.deepEqual(helperDrift(flags), ['unityRules blocked by a Windows rule 1 of 1']);
+  const { helperHealDecision } = await import('../scripts/worker/helperAsks.ts');
+  const ask = helperHealDecision({ update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: helperDrift(flags), declined: undefined });
+  assert.equal(ask.run, true, ask.why);
+  const { isNewlyMissing } = await import('../scripts/worker/helperAsks.ts');
+  assert.equal(isNewlyMissing('unityRules blocked by a Windows rule 1 of 1', ['unityRules blocked by a Windows rule 1 of 1']), false, 'declined once: not asked again for the same');
+  // Missing beside blocked: missing is said first.
+  const both = answer({ sshd: 'Running', missing: [P.ffu[8], P.ffu[9]] }).replace('stale=0', `blocked ${P.ffu[9]}\r\nstale=0`);
+  const f2 = helperFlags(P, parseHelperBaseline(both), true, 'ok');
+  assert.equal(f2['install.ffuRules'], 'missing 1 of 12');
+  assert.equal(helperHealDecision({ update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: helperDrift(f2), declined: undefined }).run, true);
+  // The node: blocked is its own value too.
+  const node = answer({ sshd: 'Running', missing: [P.node] }).replace('stale=0', `blocked ${P.node}\r\nstale=0`);
+  assert.equal(helperFlags(P, parseHelperBaseline(node), true, 'ok')['install.nodeRule'], 'blocked by a Windows rule');
+});
+
+test("w8386: the editors include the machine's unity_editor_root and unity_path (daemon.json), once each", async () => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? process.env.TEMP ?? '.', 'w8386-'));
+  try {
+    // BEAST: sandboxes run F:\ffw\tools\unity-release\6000.3.19f1\Editor\Unity.exe, which no Hub list names.
+    const release = path.join(dir, 'tools', 'unity-release');
+    const exe = path.join(release, '6000.3.19f1', 'Editor', 'Unity.exe');
+    const own = path.join(dir, 'own', 'Unity.exe');
+    for (const f of [exe, own]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, '');
+    }
+    fs.mkdirSync(path.join(dir, 'daemon'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'daemon', 'daemon.json'), `\uFEFF${JSON.stringify({ unityEditorRoot: release, unityPath: own })}`);
+    const { editorWhere, unityEditors } = await import('./helperBaseline.ts');
+    assert.deepEqual(editorWhere(path.join(dir, 'daemon')), { editorRoot: release, unityPath: own });
+    assert.deepEqual(editorWhere(path.join(dir, 'nowhere')), {}, 'no daemon.json: nothing');
+    const env = { APPDATA: path.join(dir, 'appdata'), ProgramFiles: path.join(dir, 'pf') };
+    assert.deepEqual(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))), [own, exe]);
+    // The same exe from the Hub's list in another case is one entry (one pair of rules, not two).
+    fs.mkdirSync(path.join(env.APPDATA, 'UnityHub'), { recursive: true });
+    fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.toUpperCase()] }] }));
+    assert.equal(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))).length, 2);
+    // A Hub list's forward-slash path is the rule's backslash form, so it is the one entry the check compares (review of #2002).
+    fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe.replace(/\\/g, '/')] }] }));
+    assert.deepEqual(unityEditors(dir, 'win32', env, editorWhere(path.join(dir, 'daemon'))), [own, exe]);
+    fs.writeFileSync(path.join(env.APPDATA, 'UnityHub', 'editors-v2.json'), JSON.stringify({ data: [{ location: [exe] }] }));
+    assert.deepEqual(unityEditors(dir, 'win32', env).map((e) => e.toLowerCase()), [exe.toLowerCase()], 'without the machine config, only the Hub');
+    // A root on its Dev Drive keeps the daemon's folder in the anchor (layoutOf): the installer reads that daemon.json,
+    // not one under the root (review of #2002).
+    const anchor = path.join(dir, 'anchor'), root = path.join(dir, 'devdrive');
+    fs.mkdirSync(path.join(anchor, 'daemon'), { recursive: true });
+    fs.writeFileSync(path.join(anchor, 'daemon', 'daemon.json'), JSON.stringify({ unityEditorRoot: release }));
+    const { layoutOf, editorWhereOf } = await import('../scripts/worker/worker.ts');
+    const l = layoutOf(root, anchor);
+    assert.deepEqual(editorWhereOf({}, l.daemon), { editorRoot: release }, 'the anchor\'s daemon.json');
+    assert.deepEqual(editorWhereOf({ unityPath: own }, l.daemon), { editorRoot: release, unityPath: own }, 'an option adds to it');
+    assert.deepEqual(editorWhereOf({ unityEditorRoot: path.join(dir, 'x') }, l.daemon), { editorRoot: path.join(dir, 'x') }, 'an option wins');
+    // The fallback read (no `where`) reads daemon.json under the root.
+    let script = '';
+    await readHelperBaseline({ root: dir, pairs: 1, key: false, platform: 'win32', env, ps: async (s) => ((script = s), '') });
+    assert.ok(script.toLowerCase().includes(exe.toLowerCase()) && script.includes(own), 'the check names the release editor and unity_path');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("w8386: the daemon's hello reads the editors of its own unity_editor_root (its config), not only the Hub's", async () => {
+  const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.env.TMPDIR ?? '.', 'w8386cfg-'));
+  try {
+    const exe = path.join(dir, 'unity-release', '6000.3.19f1', 'Editor', 'Unity.exe');
+    fs.mkdirSync(path.dirname(exe), { recursive: true });
+    fs.writeFileSync(exe, '');
+    fs.writeFileSync(path.join(dir, 'root.json'), JSON.stringify({ slots: 1 }));
+    const { probeBaseline } = await import('./baseline.ts');
+    resetHelperFlags();
+    let script = '';
+    await probeBaseline({ run: async () => ({ code: 1, stdout: '', stderr: '' }), cfg: { unityEditorRoot: path.join(dir, 'unity-release') }, root: dir, platform: 'win32', env: {}, ps: async (s) => ((script = s), ''), helperWaitMs: 60_000 });
+    assert.ok(script.includes(exe), 'the check names the editor in unity_editor_root');
+  } finally {
+    resetHelperFlags();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
