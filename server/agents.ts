@@ -1,7 +1,7 @@
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
 import { standardGaps, standardLine } from '../shared/machineStandard.ts';
-import { helperBaselineLine } from '../machine/helperBaseline.ts';
+import { helperBaselineLine, promptRulesLine } from '../machine/helperBaseline.ts';
 import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
@@ -9754,6 +9754,7 @@ ${w.repo ?? ''}
     const parts = [
       pinnedToolsLine(m.platform, m.info?.baseline),
       helperBaselineLine(m.platform, m.info?.baseline?.flags),
+      promptRulesLine(m.platform, m.info?.baseline?.flags),
       m.platform ? driftLine(m.id, drifts) : undefined,
       // w6949 (warn stage): where the daemon and the portal are off the machine's config, and drift the config does not hold.
       machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts), this.machines.mcSyncs.get(m.id)),

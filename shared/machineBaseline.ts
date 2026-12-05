@@ -169,7 +169,8 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
       // A heal's declined date (w6913) is a machine's own history, not a setting: never compared across machines.
       // w7745: a key is compared by the value the daemon runs by (unset counts as its default), never on an OS it does
       // not act on or where it follows the machine's role, and a helper not read yet is no value.
-      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) if (k !== 'install.healDeclined' && comparedOn(os, k, v)) add(`flag.${k}`, effectiveFlag(os, k, v), m.id);
+      // w8275: a machine's Windows-prompt rules are its own list, never a setting to compare.
+      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) if (k !== 'install.healDeclined' && k !== 'install.promptRules' && comparedOn(os, k, v)) add(`flag.${k}`, effectiveFlag(os, k, v), m.id);
       for (const [k, v] of Object.entries(m.portal ?? {})) add(`portal.${k}`, v, m.id);
     }
     const drifts: Drift[] = [];

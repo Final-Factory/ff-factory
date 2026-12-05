@@ -862,8 +862,13 @@ export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
  * them, outside the installer's groups; firewall.ps1 Add-Allow removes them for its own exact paths). A Block on the Public profile alone counts only
  * when the tailnet's adapter is Public (or unread): the pair's home-network half is Private and Domain only, so on
  * BEAST's Public Wi-Fi it blocks nothing the pair lets in. "tailnet public|private" says which was read.
+ *
+ * w8275 (`prompts`, warn only): one "prompt <there|gone>|<profile>|<remote addresses>|<enabled>|<program>|<rule name>"
+ * line per inbound Allow rule outside the install's groups ("Final Factory*") whose program is a finalfactory.exe or a
+ * Unity.exe at any path: what Windows' allow-access prompt makes for a player or an editor (a Steam install's included).
+ * Only read and said (parsePromptRules); nothing removes them until lothsahn's go (PROMPT_RULES_STAGE).
  */
-export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = [], twoPairs: string[] = []): string {
+export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = [], twoPairs: string[] = [], prompts = false): string {
   const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
   const under = `${path.win32.resolve(tmp).replace(/\\+$/, '')}\\`.toLowerCase();
   const narrow = tailnetOnly.length ? `@(${tailnetOnly.map(q).join(', ')})` : '@()';
@@ -872,7 +877,8 @@ export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: st
   return `$ErrorActionPreference = 'Stop'
 $progs = @{}
 $apps = @(Get-NetFirewallApplicationFilter)
-foreach ($f in $apps) { if ($f.Program) { $progs[[string]$f.InstanceID] = ([string]$f.Program).ToLowerInvariant() } }
+$raw = @{}
+foreach ($f in $apps) { if ($f.Program) { $progs[[string]$f.InstanceID] = ([string]$f.Program).ToLowerInvariant(); $raw[[string]$f.InstanceID] = [string]$f.Program } }
 $from = @{}
 $addrs = @(Get-NetFirewallAddressFilter)
 foreach ($a in $addrs) { $from[[string]$a.InstanceID] = @($a.RemoteAddress | ForEach-Object { [string]$_ }) }
@@ -965,8 +971,56 @@ foreach ($e in ${home}) {
     if ($mine.Count -and -not ($nTail -ge $want -and $nHome -ge $want)) { "half $e" }
   } catch { "wide $e"; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
 }
-"stale=$stale"
+${prompts ? PROMPT_LINES : ''}"stale=$stale"
 `;
+}
+
+/**
+ * w8275: the "prompt" lines (firewallCheckScript with `prompts`): every inbound Allow rule outside the install's groups
+ * on a finalfactory.exe or Unity.exe, with its profile, remote addresses, whether it is enabled and whether its program
+ * is still on disk. A program path never holds "|", so it goes before the rule's display name, which may.
+ */
+const PROMPT_LINES = `# A refused read (an account without the right, through a runner that does not stop on it) reads no rules at all: said
+# as unread, never as none (a real Windows install has hundreds of inbound rules).
+if (-not $apps.Count -or -not $inbound.Count) { "prompt unread|||||the firewall read gave no rules (apps=$($apps.Count) inbound=$($inbound.Count)): the read was refused or failed" }
+foreach ($r in $inbound) {
+  try {
+    $p = $progs[[string]$r.Name]
+    if (-not $p -or [string]$r.Action -ne 'Allow' -or ([string]$r.Group) -like 'Final Factory*') { continue }
+    $leaf = ($p -split '[\\\\/]')[-1]
+    if ($leaf -ne 'finalfactory.exe' -and $leaf -ne 'unity.exe') { continue }
+    $pr = $raw[[string]$r.Name]
+    $there = if (Test-Path -LiteralPath ([Environment]::ExpandEnvironmentVariables($pr))) { 'there' } else { 'gone' }
+    $ra = $from[[string]$r.Name]
+    if ($null -eq $ra) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @('unread') } }
+    "prompt $there|$([string]$r.Profile)|$(@($ra) -join ',')|$([string]$r.Enabled)|$pr|$([string]$r.DisplayName)"
+  } catch { "prompt unread|||||$($_.Exception.Message -replace '\\s+', ' ')" }
+}
+`;
+
+/** One Windows-prompt rule (w8275), as a "prompt" line says it. */
+export interface PromptRule {
+  /** The program is on disk ('there'), not ('gone'), or the rule could not be read ('unread'). */
+  there: 'there' | 'gone' | 'unread';
+  profile: string;
+  remote: string[];
+  enabled: boolean;
+  program: string;
+  name: string;
+}
+
+/** The "prompt" lines of firewallCheckScript's answer (w8275); [] when it has none. */
+export function parsePromptRules(out: string): PromptRule[] {
+  return out
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('prompt '))
+    .map((l) => {
+      const f = l.slice('prompt '.length).split('|');
+      const there = f[0] === 'there' || f[0] === 'gone' ? f[0] : 'unread';
+      return { there, profile: f[1] ?? '', remote: (f[2] ?? '').split(',').filter(Boolean), enabled: f[3] === 'True', program: f[4] ?? '', name: f.slice(5).join('|') };
+    });
 }
 
 /**
