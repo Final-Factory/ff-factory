@@ -972,7 +972,7 @@ reachable. Workers off that LAN build as they did before.
   crate after those, 138 of 429 Rust compiles against CI's entries. On Windows `take` therefore also exports
   `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=<its cargo home>=/cargo`, as ffu's `ci.yml` sets it with
   the runner's cargo home on the gate, `check` and `test`, and in repeat.yml and culprit.yml, on Windows; the path in it is a base dir, so the value hashes the same
-  on both sides. Remapped on both sides, a clean build against another slot's entries (not CI's: the ffu_* crates miss those, w8431 below) hit 423 of 427 real Rust compiles (the 4 misses: khronos_api's generated
+  on both sides. Remapped on both sides, a clean build hit 423 of 427 real Rust compiles against entries written from another cargo home (PR #1997; not against CI's, which had no remap then) (the 4 misses: khronos_api's generated
   sources and gl_generator, ring's C objects and sdl3-sys's CMake build carry their target folder's path). Since w8433 `take` sets
   it on every OS, in the host target's variable (`cargoHomeRemapVar`: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` on Linux,
   `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS` on an ARM Mac), **after** what that variable already has (on Linux CI's linker
@@ -986,42 +986,39 @@ reachable. Workers off that LAN build as they did before.
   match, not that the remap takes the path out of rustc's output: the biscuit measurement shows that). The variable is picked by Node's `process.arch` (an x64 Node under
   Rosetta picks `X86_64_APPLE_DARWIN`, which matches what its x64 cargo builds for). A `cargoEnv` setting for that variable on
   Linux or macOS holds the other flags only: `take` appends the remap itself.
-- **The ffu_\* crates miss CI's entries, and slots keep building them with plain rustc (w8431, decided).** ffu's `ci.yml`
+- **The ffu_\* crates miss CI's entries, and slots keep building them with plain rustc for now (w8431).** ffu's `ci.yml`
   builds and tests with `RUSTC=rustc RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__`
-  on the gate, `check`, `check-oracle` and `test` (w7943: the test build is the clippy run). A slot's plain-rustc build of
-  the 23 ffu_\* rlibs never shares CI's sccache 0.20.1 keys for them. Two known causes:
-  - clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps, and sccache hashes every env-dep's
-    value;
-  - cargo hashes the `RUSTC_WORKSPACE_WRAPPER` string into a workspace crate's `-C metadata` (`clippy-driver`,
-    `clippy-driver.exe` and a full path each give another), and sccache keeps `-C metadata` in the key.
+  on the gate, `check`, `check-oracle` and `test` (w7943: the test build is the clippy run), not on `check-release`. A slot's
+  build of the 23 ffu_\* rlibs never shares CI's sccache 0.20.1 keys for them, for three reasons:
+  - **The slot's sources have CRLF line endings; CI's have LF.** sccache hashes each source file's bytes. A slot is a
+    worktree of the shared clone checked out under the machine's `core.autocrlf=true`, and ffu has no `.gitattributes`
+    rule for `.rs` or `.toml`. On LothDesktop, slot1's `crates/ffu-lint/src/lib.rs` had 82 CRs and the runner checkout's
+    had none. Dependencies come from registry tarballs, which are the same bytes on both sides, so they hit.
+  - **clippy-driver's dep-info lists `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as env-deps**, and sccache hashes every env-dep's
+    value.
+  - **Cargo hashes the `RUSTC_WORKSPACE_WRAPPER` string into a workspace crate's `-C metadata`**, and sccache keeps that in
+    the key (`libffu_lint-aae09db23807fd8f` plain, `-3c2b8f13fed23395` through clippy-driver).
 
-  Building like CI does not fix it (measured on LothDesktop, ffu 415082e84d, review w8431). Slot builds with CI's three
-  values, in a slot checkout, read none of the ffu_\* entries that CI's Windows check job wrote into the machine's cache.
-  - `ffu_lint` has no dependencies and no build script. CI's entry for it has the same `-C metadata` as the slot's, and it
-    was never read; the slot build wrote its own beside it.
-  - The same holds for `ffu_sim`, and for every other ffu_\* entry CI wrote that day. The dependencies hit CI's entries in
-    the same builds (400 of them).
+  All three must match. Measured on LothDesktop, ffu 415082e84d:
+  - Slot builds with CI's three values but CRLF sources read none of the ffu_\* entries CI's check jobs had written there.
+  - Then `crates/ffu-lint` and the root `Cargo.toml` were checked out with LF and `cargo build -p ffu-lint` was run with
+    CI's values. That hit CI's entry: 1 hit, 0 misses, output `-3c2b8f13fed23395`, and the entry's read time moved.
 
-  So a third difference between a slot's key and CI's, not found yet, keeps them apart. The cheapest probe: an
-  `SCCACHE_LOG=debug` build of `ffu-lint` with CI's values in a slot, against CI's environment.
-
-  The other two ways were left:
-  - **(a) Slots building like CI** would gain nothing until that third difference is found. It also breaks builds CI
-    never lints. `CLIPPY_ARGS` must be CI's exact `-D warnings` value to share a key, and take's exports reach every cargo
-    command in a slot, so a release build, another feature set or a single package would fail on any warning in a
-    workspace crate.
+  Two ways remain to make slots hit, and both need LF checkouts first:
+  - **(a) Slots build like CI.** This breaks builds CI never lints. `CLIPPY_ARGS` must be CI's exact `-D warnings` value to
+    share a key, and take's exports reach every cargo command in a slot. A release build, another feature set or a single
+    package would then fail on any warning in a workspace crate.
     - ffu's release `ffu-headless` (the hashcheck and crosscheck runs) already warns: `MENU_EMBOLDEN` is never used in
       crates/ffu-ui/src/text.rs (check-release on b8af90cc0d).
-    - CI's `check-release` builds without clippy.
-    - It may also make slot builds slower, since `--test` builds and binaries are never cached and would be linted every
-      time. The legs pointed that way (+259 s and +389 s), but one run each on a busy machine moved a leg by more than
-      that, so this is not settled.
-  - **(b) CI also writing plain-rustc entries** costs every CI job a second build of the 23 rlibs, on machines that are
-    short of CPU, for at most what those 23 cost a slot.
+    - It may also be slower, since `--test` builds and binaries are never cached and would be linted every time. Clean
+      `cargo test --workspace --all-features --no-run` legs took 259 s and 389 s longer through clippy-driver. But that was
+      one run each, in order on a shared cache, on a busy machine where two plain legs differed by 322 s, so this is
+      not settled.
+  - **(b) CI also writes plain-rustc entries.** That is a second build of the 23 rlibs in each such job, on runners that are
+    short of CPU.
 
-  A worker who wants CI's lint locally runs it on purpose, as ffu's `docs/testing.md` says (`cargo clippy --all-targets`
-  or the wrapper form): a choice for that one command, not every build in a slot. Look again once the third difference
-  is known.
+  Until a slot checks out LF, neither helps, so neither is in. A worker who wants CI's lint locally runs it on purpose, as
+  ffu's `docs/testing.md` says (`cargo clippy --all-targets` or the wrapper form).
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
   started the server. So every 5 s, while any slot's server has the remote level (read from the server's own
