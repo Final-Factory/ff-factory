@@ -82,9 +82,10 @@ test('w7032: the steps an install, an update and an uninstall make pass every fi
   assert.deepEqual(checkSteps(GOOD, WIN), []);
   assert.deepEqual(checkSteps([{ kind: 'firewall', args: [...FIREWALL.slice(0, 9), '-Remove'] }], WIN), []);
   // w8483: prompt-rules --remove-gone's step (worker.ts removeGoneArgs).
-  const gone = removeGoneArgs(layoutOf('D:\\work\\ffw'));
+  const gl = layoutOf('D:\\work\\ffw');
+  const gone = removeGoneArgs(gl);
   assert.deepEqual(checkSteps([{ kind: 'firewall', args: gone }], { ...WIN, firewallScript: gone[4] }), []);
-  assert.deepEqual(gone.slice(5), ['-Root', 'D:\\work\\ffw\\players', '-RemoveGone']);
+  assert.deepEqual(gone.slice(5), ['-Root', gl.players, '-RemoveGone']);
   assert.ok(SID_RE.test('S-1-5-18'));
   // w7034 review: an Entra ID account (S-1-12-1-…), a UPN and a non-ASCII name are real accounts, not problems.
   const dd = (user: string, sid: string) => [{ kind: 'dev-drive', args: DEVDRIVE.map((x) => (x === 'LOTHDESKTOP\\loth' ? user : x.startsWith('S-1-5-21') ? sid : x)) }] as ElevatedStep[];
