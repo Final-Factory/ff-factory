@@ -260,6 +260,10 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
     return false;
   };
   const locked = sharedLockRel(false).map(abs).filter((p) => under(p) && !viaLink(p));
+  // w8290: cache/sccache left the lock (lothsahn: "Fix the caches and just make them work"). Under "on" before, it and its
+  // entries were labelled Medium one by one; it is walked Low once now, either way (labelTree skips a folder that reads Low
+  // already, and every link), so the slots' sccache writes it.
+  const opened = [abs('cache/sccache')].filter((p) => under(p) && !viaLink(p) && exists(p));
   if (!i.sharedLock) {
     // Back to Low where "on" left them Medium (labelLow touches one only when it does not read Low). Only the locked folders
     // are walked whole; the parents are labelled alone (review w6355 H1): workers write the rest of `cache` (cache/slots),
@@ -272,9 +276,9 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
     // parent Low while a locked child is still Medium lets a worker rename that child aside and plant a junction in its
     // place before the walk reaches it; a child labelled Low under a Medium parent cannot be swapped.
     for (const p of parents) if (at(p) >= 0) dirs.splice(at(p), 1);
-    for (const p of back) if (at(p) < 0) dirs.push(p);
+    for (const p of [...back, ...opened]) if (at(p) < 0) dirs.push(p);
     dirs.push(...[...parents].sort((a, b) => b.length - a.length));
-    return { trees: back, guard: parents };
+    return { trees: [...back, ...opened], guard: parents };
   }
   const guard: string[] = [];
   // Parents first, from the top: each leaves `dirs` for `medium`, its other children join `dirs` on their own.
@@ -301,7 +305,8 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
     if (k >= 0) dirs.splice(k, 1);
     medium.push(p);
   }
-  return { trees: locked, guard };
+  // A child of the Medium `cache` now, it joined `dirs` with its siblings above (and gets a Low label of its own).
+  return { trees: [...locked, ...opened.filter((p) => at(p) >= 0)], guard };
 }
 
 /**

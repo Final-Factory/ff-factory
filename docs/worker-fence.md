@@ -296,7 +296,7 @@ machine compile cache) would write the file. This is defence in depth: on GitHub
 under the profile as it was before these rules too (measured, ci-actions `test-rust-cache-planted.sh`), so no
 measurement shows a profile that let one through. Landlock refuses such a link by itself, and Windows' integrity label refuses making one,
 though a Low worker can move in one a Medium process made in its folder, an open route on Windows inside the runner
-port's that lothsahn accepted (pending their word that w8219's acceptance covers it; docs/ffu-sandboxes.md "The compile cache", follow-up w8365). Test: `server/w8297LinkFence.test.ts` checks the profile's rules; its live
+port's that lothsahn accepted (within w8219's acceptance, their words of 2026-12-04 and on w8290, recorded on w8297 on 2026-12-05; docs/ffu-sandboxes.md "The compile cache"). Test: `server/w8297LinkFence.test.ts` checks the profile's rules; its live
 legs run in CI on Linux, Windows and macOS (macOS in `worker-update.yml`).
 
 ## Reads: the daemon's folder, secrets and root.json are closed (w5546, every OS)

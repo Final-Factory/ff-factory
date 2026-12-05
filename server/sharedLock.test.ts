@@ -34,14 +34,15 @@ test('one list: the seeds are the slot caches\' folders and the tools are the on
   assert.deepEqual([...SHARED_LOCK_TOOLS].sort(), [...MEDIUM_TOOLS].sort());
   const parents = sharedLockParents();
   assert.deepEqual([...parents.keys()].sort(), ['cache', 'cache/nuget', 'tools']);
-  assert.deepEqual([...parents.get('cache')!].sort(), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache', 'sccache-ports', 'upm', 'uv']);
+  assert.deepEqual([...parents.get('cache')!].sort(), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache-ports', 'upm', 'uv']);
   assert.deepEqual([...parents.get('cache/nuget')!], ['packages']);
   for (const c of WORKER_CACHE_CHILDREN) assert.ok(!parents.get('cache')!.has(c), `${c} stays the workers'`);
-  // w7864: the compile cache's folder is locked like the seeds (only the CI runners, which no fence confines, write it; a
-  // slot's READ_ONLY sccache reads it), no worker child of `cache`, and its program the daemon's alone
-  assert.ok(!(WORKER_CACHE_CHILDREN as readonly string[]).includes('sccache'));
-  assert.ok(parents.get('cache')!.has('sccache') && sharedLockRel(false).includes('cache/sccache'));
-  assert.ok(!(SHARED_SEED_DIRS as readonly string[]).includes('sccache'), 'locked, but no seed: nothing is cloned from it');
+  // w8290 (lothsahn, 2026-12-05: "Fix the caches and just make them work"): the compile cache's folder is a worker child of
+  // `cache` under "on" too, so every slot's sccache writes it; its port registry and its program stay the daemon's alone
+  assert.ok((WORKER_CACHE_CHILDREN as readonly string[]).includes('sccache'));
+  assert.ok(!parents.get('cache')!.has('sccache') && !sharedLockRel(false).includes('cache/sccache'));
+  assert.ok(parents.get('cache')!.has('sccache-ports') && sharedLockRel(false).includes('cache/sccache-ports'));
+  assert.ok(!(SHARED_SEED_DIRS as readonly string[]).includes('sccache'), 'no seed: nothing is cloned from it');
   assert.ok(SHARED_LOCK_TOOLS.includes(SCCACHE_FOLDER) && MEDIUM_TOOLS.includes(SCCACHE_FOLDER), 'the pin\'s folder is the one the lists name');
 });
 
@@ -121,15 +122,17 @@ test('live (macOS): under "on" Seatbelt refuses a rename of cache, cache/nuget a
   assert.deepEqual(on.stdout.trim().split('\n'), ['uv refused', 'mv-cache refused', 'mv-nuget refused', 'mv-uv refused', 'mv-tools refused', 'slots ok', 'tools-git ok']);
 });
 
-test('the compile cache folder is locked like the seeds under "on" (Seatbelt denies writes there) and written under off: only the CI runners write it', (t) => {
+test('the compile cache folder is written under "on" and off (w8290): Seatbelt names its port registry, not the folder', (t) => {
   const root = tmp(t);
   fs.mkdirSync(path.join(root, 'cache', 'sccache'), { recursive: true });
   const fence = (sharedLock: boolean) => fenceFor({ setting: 'seatbelt', root, platform: 'darwin', home: os.homedir(), sharedLock, exists: () => true, getconf: (n) => `/t/${n}` })!;
   // The profile joins macOS paths (path.posix) onto the fence's root, on every OS this test runs on.
   // As the profile writes it: a Seatbelt string literal (backslashes doubled, so a Windows test root matches too).
   const folder = `(subpath "${path.posix.join(fence(true).root, 'cache', 'sccache').replace(/\\/g, '\\\\')}")`;
-  assert.ok(seatbeltProfile(fence(true)).includes(folder), 'under "on" the profile names cache/sccache');
-  assert.ok(!seatbeltProfile(fence(false)).includes(folder), 'under off it does not');
+  const ports = `(subpath "${path.posix.join(fence(true).root, 'cache', 'sccache-ports').replace(/\\/g, '\\\\')}")`;
+  assert.ok(!seatbeltProfile(fence(true)).includes(folder), 'under "on" the profile leaves cache/sccache to the workers');
+  assert.ok(!seatbeltProfile(fence(false)).includes(folder), 'under off too');
+  assert.ok(seatbeltProfile(fence(true)).includes(ports), 'under "on" the port registry stays locked');
 });
 
 test('Linux: "on" leaves players and seed out and opens only the other children of cache, cache/nuget and tools', (t) => {
@@ -150,7 +153,7 @@ test('Linux: "on" leaves players and seed out and opens only the other children 
     for (let k = i + 2; on[k] === '--except'; k += 2) out.push(on[k + 1]);
     return out;
   };
-  assert.deepEqual(children('cache'), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache', 'sccache-ports', 'upm', 'uv']);
+  assert.deepEqual(children('cache'), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache-ports', 'upm', 'uv']);
   assert.deepEqual(children('cache/nuget'), ['packages']);
   // w7004: uv, gh, python and rust (w8273: and agy) are named though this root has none (Mac and Linux keep theirs in the daemon's folder): ff-landlock.py only skips a name it is given.
   assert.deepEqual(children('tools'), ['agy', 'gh', 'git-session', 'low', 'node', 'python', 'rust', 'sccache-0.20.1', 'unity-low', 'uv']);
@@ -182,7 +185,7 @@ test('Windows: neither "on" nor off labels anything through a link at cache/nuge
 
 test('Windows: "on" keeps cache and cache/nuget Medium with their other children Low on their own, and labels the locked folders Medium whole', () => {
   const on = targets(true);
-  for (const rel of ['cache', 'cache/nuget', 'cache/uv', 'cache/pip', 'cache/cargo', 'cache/sccache', 'cache/nuget/packages', 'players', 'seed']) {
+  for (const rel of ['cache', 'cache/nuget', 'cache/uv', 'cache/pip', 'cache/cargo', 'cache/sccache-ports', 'cache/nuget/packages', 'players', 'seed']) {
     const p = path.join(W, ...rel.split('/'));
     assert.ok(on.medium.includes(p), `on: ${rel} Medium`);
     assert.ok(!on.dirs.includes(p), `on: ${rel} not Low`);
@@ -191,6 +194,19 @@ test('Windows: "on" keeps cache and cache/nuget Medium with their other children
   assert.deepEqual(new Set(on.trees), new Set(sharedLockPaths(W, false)));
   // A seed nobody has made yet is still Medium-labelled once it exists (lowTargets names it; labelLow skips a missing one).
   assert.ok(on.medium.includes(path.join(W, 'cache', 'dotnet')));
+});
+
+test('Windows: cache/sccache, Medium under "on" before w8290, is labelled Low whole once, under "on" and off, and never through a link', () => {
+  const sc = path.join(W, 'cache', 'sccache');
+  const withSc = (d: string) => (d === path.join(W, 'cache') ? [...listing[d], 'sccache'] : listing[d] ?? []).map((name) => ({ name, dir: true }));
+  const tg = (sharedLock: boolean, isLink?: (p: string) => boolean) =>
+    lowTargets({ root: W, appDir: path.join(W, 'daemon'), children: kids, toolsChildren: ['node', 'low', 'git'].map((name) => ({ name, dir: true })), exists: () => true, sharedLock, list: withSc, isLink });
+  for (const sharedLock of [true, false]) {
+    const t = tg(sharedLock);
+    assert.ok(t.dirs.includes(sc) && t.trees.includes(sc) && !t.medium.includes(sc), `${sharedLock ? 'on' : 'off'}: Low, walked`);
+    const l = tg(sharedLock, (p) => p === sc);
+    assert.ok(!l.dirs.includes(sc) && !l.trees.includes(sc) && !l.medium.includes(sc), `${sharedLock ? 'on' : 'off'}: a link there is not labelled`);
+  }
 });
 
 test('Windows: off (and warn) labels the locked folders Low again whole and the folders on the way alone, where "on" left them Medium', () => {

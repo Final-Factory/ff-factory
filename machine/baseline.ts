@@ -12,7 +12,7 @@ import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '
 import { pythonExe } from './benchQueue.ts';
 import { pinnedAgentPython } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
-import { readHelperBaseline, readUnixHelpers } from './helperBaseline.ts';
+import { readHelperBaseline, readUnixHelpers, type EditorWhere } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
 import { readJson } from './selfUpdate.ts';
 import { LOCAL, failureDetail, psScript } from '../server/machineDeployWin.ts';
@@ -237,13 +237,13 @@ async function localPs(script: string): Promise<string> {
  * firewall rules, the slot config, the portal's key where an sshd runs), read unelevated; elsewhere root.json's record
  * (installHelpersOf). Empty without a readable root.json.
  */
-export async function installFlags(root: string | undefined, platform: NodeJS.Platform, ps: (script: string) => Promise<string>, env?: NodeJS.ProcessEnv): Promise<Record<string, string>> {
+export async function installFlags(root: string | undefined, platform: NodeJS.Platform, ps: (script: string) => Promise<string>, env?: NodeJS.ProcessEnv, where?: EditorWhere): Promise<Record<string, string>> {
   if (!root || (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux')) return installHelpersOf(root);
   const m = readJson<{ slots?: unknown; firewallSuffix?: unknown }>(path.join(root, 'root.json'));
   if (!m || typeof m.slots !== 'number') return platform === 'win32' ? {} : installHelpersOf(root);
   // A Mac or Linux PC (w6913, "run the same check on Mac and Linux"): its slot config and the portal's key, read itself.
   if (platform !== 'win32') return readUnixHelpers({ root, pairs: m.slots, platform });
-  return readHelperBaseline({ root, pairs: m.slots, key: installHasSsh(root) === true, ps, platform, ...(typeof m.firewallSuffix === 'string' && m.firewallSuffix ? { suffix: m.firewallSuffix } : {}), ...(env ? { env } : {}) });
+  return readHelperBaseline({ root, pairs: m.slots, key: installHasSsh(root) === true, ps, platform, ...(typeof m.firewallSuffix === 'string' && m.firewallSuffix ? { suffix: m.firewallSuffix } : {}), ...(env ? { env } : {}), ...(where ? { where } : {}) });
 }
 
 /** The helper read in flight (one at a time) and the last one that finished, for a hello that could not wait for it. */
@@ -285,11 +285,18 @@ export function resetHelperFlags(): void {
   lastHelpers = undefined;
 }
 
+/** w8386: the daemon's own Unity locations (unity_editor_root, unity_path), whose editors the install's rules must cover. */
+function cfgUnity(cfg: Record<string, unknown>): EditorWhere {
+  const s = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+  const editorRoot = s(cfg.unityEditorRoot), unityPath = s(cfg.unityPath);
+  return { ...(editorRoot ? { editorRoot } : {}), ...(unityPath ? { unityPath } : {}) };
+}
+
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
 export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
   // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
-  const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
+  const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env, cfgUnity(o.cfg)), o.helperWaitMs ?? 15_000);
   const entries = await Promise.all(
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).
