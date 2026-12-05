@@ -982,7 +982,9 @@ reachable. Workers off that LAN build as they did before.
   (FFBox's warm workspaces are built without the linker flag, so a slot never shared their keys), and ARM macOS has no CI runner
   (w6836): a Mac slot's remap only lets slots with different cargo homes share entries. A test fills with
   CI's environment from one folder and hits from a slot's in another (real sccache, `FF_TEST_SCCACHE`), and misses when
-  `CARGO_PROFILE_DEV_DEBUG` is left out.
+  `CARGO_PROFILE_DEV_DEBUG` or the slot's remap is left out. The variable is picked by Node's `process.arch` (an x64 Node under
+  Rosetta picks `X86_64_APPLE_DARWIN`, which matches what its x64 cargo builds for). A `cargoEnv` setting for that variable on
+  Linux or macOS holds the other flags only: `take` appends the remap itself.
 - **The breaker** (`machine/compileCacheBreaker.ts`). A slot server with the remote level reads the LAN cache server on every
   miss, and a server that accepts and never answers holds each read for its timeout, whatever the `take` found when it
   started the server. So every 5 s, while any slot's server has the remote level (read from the server's own
