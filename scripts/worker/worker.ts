@@ -2094,6 +2094,11 @@ export function windowsPathForm(p: string): string {
   return /^[A-Za-z]:[\\/]/.test(p) ? path.win32.normalize(p) : p;
 }
 
+/** firewall.ps1 -RemoveGone's arguments (w8483): delete only the Windows-prompt rules on programs that are gone. */
+export function removeGoneArgs(l: Layout): string[] {
+  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(SRC, 'scripts', 'worker', 'firewall.ps1'), '-Root', l.players, '-RemoveGone'];
+}
+
 export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
   const script = path.join(SRC, 'scripts', 'worker', 'firewall.ps1');
   // The agents' node (w1742, server/agentNode.ts): its path gets its rule before the rollout first puts node there.
@@ -5394,6 +5399,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
   prompt-rules (w8275, Windows: lists every inbound Allow rule outside the install's groups on a finalfactory.exe or
             Unity.exe, what Windows' allow-access prompt makes, with its profile, addresses and whether the program is
             still there; read only, as the account running it (one Windows refuses the read is said unread); nothing is removed)
+            [--remove-gone] (w8483: deletes only the listed rules whose program is gone, through the administrator step
+            (one UAC prompt), by firewall.ps1 -RemoveGone; lists before and after)
   game-ports [--remove] (w8274, Linux and macOS: inbound UDP 7777-9999 from the tailnet only, as install or update
             --game-ports does: a pf anchor (macOS) or an nftables table (Linux) of its own; sudo asks for this computer's
             password; --remove takes them away)
@@ -5690,7 +5697,25 @@ export async function main(argv = process.argv.slice(2)) {
   } else if (cmd === 'prompt-rules') {
     // w8275 (warn only): every Windows-prompt rule on a finalfactory.exe or Unity.exe, read unelevated; nothing removed.
     if (!isWin) throw new Error('prompt-rules: Windows only (Mac and Linux firewall rules are w8274\'s)');
-    await sayPromptRules(os.tmpdir());
+    if (!flags.has('remove-gone')) await sayPromptRules(os.tmpdir());
+    else {
+      // w8483 (lothsahn, w8482): the rules on programs that are gone, and only those, deleted by firewall.ps1 -RemoveGone
+      // through the installer's administrator step (one UAC prompt, none in an elevated session); the list before and after.
+      if (!opts.root) throw new Error(USAGE);
+      const root = path.resolve(opts.root);
+      const m = readManifest(root);
+      if (!m) throw new Error(`prompt-rules --remove-gone: ${root} holds no worker install`);
+      const l = layoutOf(root, anchorOf(m));
+      say('Before:');
+      await sayPromptRules(os.tmpdir());
+      try {
+        say((await elevatedSteps([{ kind: 'firewall', args: removeGoneArgs(l) }], { root: l.root, strict: true })).trim());
+      } finally {
+        // A failed or declined step still says what is left (w8483 review: the error keeps only the log's tail).
+        say('After:');
+        await sayPromptRules(os.tmpdir());
+      }
+    }
   } else if (cmd === 'read-log-helper') {
     // w7024: the Mac's read-log helper alone (install_helpers' equivalent): what the install's administrator step does, run
     // by the person in Terminal when the install or an update could not ask for the password. --remove takes it away.

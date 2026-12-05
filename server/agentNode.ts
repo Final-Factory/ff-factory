@@ -1020,6 +1020,13 @@ ${prompts ? PROMPT_LINES : ''}"stale=$stale"
 const PROMPT_LINES = `# A refused read (an account without the right, through a runner that does not stop on it) reads no rules at all: said
 # as unread, never as none (a real Windows install has hundreds of inbound rules).
 if (-not $apps.Count -or -not $inbound.Count) { "prompt unread||||||the firewall read gave no rules (apps=$($apps.Count) inbound=$($inbound.Count)): the read was refused or failed" }
+# w8483: as firewall.ps1's RemoveGone region (only a fixed drive; no linked folder); a test defines its own first.
+if (-not (Get-Command Get-DriveKind -CommandType Function -ErrorAction SilentlyContinue)) {
+  function Get-DriveKind([string]$d) { [string]([IO.DriveInfo]::new($d)).DriveType }
+}
+if (-not (Get-Command Test-Linked -CommandType Function -ErrorAction SilentlyContinue)) {
+  function Test-Linked([string]$d) { try { [bool]([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) } catch { $true } }
+}
 $seenPath = @{}
 foreach ($r in $inbound) {
   try {
@@ -1030,11 +1037,26 @@ foreach ($r in $inbound) {
     $pr = $raw[[string]$r.Name]
     # A path the account may not look into throws or reads false: 'unknown' when it throws, so the rule is still listed.
     # A network path (\\\\server\\share, or one an expanded variable makes) is not looked at: it could stall the read.
-    $full = [Environment]::ExpandEnvironmentVariables($pr)
+    # w8483: the same "gone" as firewall.ps1 -RemoveGone (Get-ProgramThere), which removes exactly the rules said gone here:
+    # a path with an environment variable (the elevated account's would differ), one not on a drive letter, on a network
+    # drive or on a drive not present is not looked at.
+    $full = $pr
     if ($seenPath.ContainsKey($full)) { $there = $seenPath[$full] }
-    elseif ($full.StartsWith('\\\\') -or $full.StartsWith('//')) { $there = 'unknown' }
-    elseif ($full -match '^[A-Za-z]:' -and $(try { ([IO.DriveInfo]::new($full.Substring(0, 2))).DriveType -eq 'Network' } catch { $true })) { $there = 'unknown' }
-    else { try { $there = if (Test-Path -LiteralPath $full) { 'there' } else { 'gone' } } catch { $there = 'unknown' } }
+    elseif ($full -match '%' -or $full -notmatch '^[A-Za-z]:[\\\\/]') { $there = 'unknown' }
+    else {
+      try {
+        if ((Get-DriveKind $full.Substring(0, 2)) -ne 'Fixed') { $there = 'unknown' }
+        elseif (-not (Test-Path -LiteralPath $full.Substring(0, 3))) { $there = 'unknown' }
+        elseif (Test-Path -LiteralPath $full) { $there = 'there' }
+        else {
+          # A linked folder (junction, symlink, mount) above the program's place may point at what is offline: unknown.
+          $there = 'gone'
+          $d = [IO.Path]::GetDirectoryName($full)
+          while ($d.Length -gt 3 -and -not (Test-Path -LiteralPath $d)) { $d = [IO.Path]::GetDirectoryName($d) }
+          while ($d.Length -gt 3) { if (Test-Linked $d) { $there = 'unknown'; break }; $d = [IO.Path]::GetDirectoryName($d) }
+        }
+      } catch { $there = 'unknown' }
+    }
     $seenPath[$full] = $there
     $ra = $from[[string]$r.Name]
     if ($null -eq $ra -and $addrs.Count) { try { $ra = @(Get-NetFirewallRule -Name $r.Name | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) } catch { $ra = @() } }

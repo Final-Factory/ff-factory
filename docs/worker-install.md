@@ -1207,7 +1207,10 @@ makes the helpers" above):
   and never compared across machines while `PROMPT_RULES_STAGE` is `warn`; nothing removes them until lothsahn's go, and
   that enforce stage (firewall.ps1 removing them, helperDrift counting them) is not built. `install`/`update` on Windows
   says every one under a `WARNING: Windows-prompt firewall rules` line, and `node scripts/worker/worker.ts prompt-rules`
-  lists them alone, read only, as the account running it, each with its rule id; the install's firewall step still
+  lists them alone, read only, as the account running it, each with its rule id (`prompt-rules --root <root>
+  --remove-gone`, w8483, deletes through the administrator step only the listed rules whose program is gone, never one
+  naming port 22 or sshd, by `firewall.ps1 -RemoveGone`, which skips the groups' rebuild; run by hand per machine, and
+  the list said before and after); the install's firewall step still
   removes, as before, such rules on its own slot and editor programs and under its tmp folder). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MAX_STEPS_BYTES, SID_RE, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, type CheckContext, type ElevatedStep } from './elevatedCheck.ts';
-import { callerCheckMode, devDriveFlags, elevatedFromFile, firewallArgs, firewallSuffixFlag, instanceOptions, layoutOf, main, parseArgs, runElevatedSteps, uninstallElevated, windowsPathForm } from './worker.ts';
+import { callerCheckMode, devDriveFlags, elevatedFromFile, firewallArgs, firewallSuffixFlag, instanceOptions, layoutOf, main, parseArgs, removeGoneArgs, runElevatedSteps, uninstallElevated, windowsPathForm } from './worker.ts';
 
 const WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'worker.ts');
 const BLOB = 'AAAAC3NzaC1lZDI1NTE5AAAAIGgE0GjCLsOOdLNBCR5KKXguNoZCX0Mh7C3tZbQzCDQx';
@@ -81,6 +81,11 @@ test('w7032: the recovery (FFW_ELEVATED_HASH=warn, --hash warn) runs a mismatche
 test('w7032: the steps an install, an update and an uninstall make pass every field check', () => {
   assert.deepEqual(checkSteps(GOOD, WIN), []);
   assert.deepEqual(checkSteps([{ kind: 'firewall', args: [...FIREWALL.slice(0, 9), '-Remove'] }], WIN), []);
+  // w8483: prompt-rules --remove-gone's step (worker.ts removeGoneArgs).
+  const gl = layoutOf('D:\\work\\ffw');
+  const gone = removeGoneArgs(gl);
+  assert.deepEqual(checkSteps([{ kind: 'firewall', args: gone }], { ...WIN, firewallScript: gone[4] }), []);
+  assert.deepEqual(gone.slice(5), ['-Root', gl.players, '-RemoveGone']);
   assert.ok(SID_RE.test('S-1-5-18'));
   // w7034 review: an Entra ID account (S-1-12-1-…), a UPN and a non-ASCII name are real accounts, not problems.
   const dd = (user: string, sid: string) => [{ kind: 'dev-drive', args: DEVDRIVE.map((x) => (x === 'LOTHDESKTOP\\loth' ? user : x.startsWith('S-1-5-21') ? sid : x)) }] as ElevatedStep[];
