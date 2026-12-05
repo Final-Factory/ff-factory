@@ -8,7 +8,9 @@
  * - git-lfs 3.8.1 reads LFS objects through the alternate (`<alt>/../lfs/objects` is a LocalReferenceDir); what it puts
  *   into the slot takes no space. That is a hard link when the process may make one (git-lfs LinkOrCopy: os.Link first),
  *   which the daemon's checkouts can, so the main clone's object had a second name in the worker's folder (w8365, measured:
- *   680 such objects on lothdesktop); machine/lfsUnlink.ts replaces each with a clone of its own.
+ *   680 such objects on lothdesktop); machine/lfsUnlink.ts replaces each with a clone of its own. Since w8403 the alternate
+ *   is written so git-lfs cannot find that store (storeAlternate) and only the daemon's own git is given it (storeLfsEnv):
+ *   a worker's own git-lfs no longer links between sweeps.
  * - converting slot4 (a stopped worktree) kept its files and index: the next editor start imported nothing (Imports
  *   total=0, Asset File Changes 0/0/0/0), as a control start of the worktree did.
  * - a commit took 0.7-1.8 s in the slot repo against 9-11.5 s as a worktree; fetch and status did not change.
@@ -170,7 +172,63 @@ async function initGitDir(git: StoreGit, store: string, gd: string, branch: stri
     ...extra,
   ];
   fs.writeFileSync(path.join(gd, 'config'), configText(entries));
-  fs.writeFileSync(path.join(gd, 'objects', 'info', 'alternates'), `${gitPathForm(path.join(store, 'objects'))}\n`);
+  fs.writeFileSync(path.join(gd, 'objects', 'info', 'alternates'), `${storeAlternate(store)}\n`);
+}
+
+/**
+ * w8403: the alternates line for the store's objects, ending in `/`. git reads it as the same folder (it strips trailing
+ * slashes), but git-lfs finds its reference store as `dirname(line)/lfs/objects` (fs/fs.go existsAlternate), which for
+ * `<store>/objects/` is `<store>/objects/lfs/objects`: not there, so git-lfs run in the slot (a worker's own `git lfs
+ * pull`, `git checkout -- f`, `git restore`) sees no reference store and never hard-links the main clone's object into the
+ * slot (measured: machine/lfsRefHidden.test.ts, on macOS, Linux and Windows). The daemon's own checkouts get the store
+ * back through GIT_ALTERNATE_OBJECT_DIRECTORIES (storeLfsEnv), so they stay warm, and machine/lfsUnlink.ts sweeps what
+ * they link.
+ */
+export function storeAlternate(storeGitDir: string): string {
+  return `${gitPathForm(path.join(storeGitDir, 'objects'))}/`;
+}
+
+/** w8403: env for the daemon's own git in a slot repo: git-lfs reads the main clone's LFS store as its reference again. */
+export function storeLfsEnv(storeGitDir: string): Record<string, string> {
+  return { GIT_ALTERNATE_OBJECT_DIRECTORIES: path.resolve(storeGitDir, 'objects') };
+}
+
+/**
+ * w8403: a slot repo made before w8403 names the store without the trailing `/` (storeAlternate), so git-lfs in it links the
+ * main clone's objects: rewrite its alternates in the new form. Only the slot's own `.git/objects/info` is written, after
+ * checking each folder on the way is a real folder (not a link or junction), through a new file renamed over the old one
+ * (a name swapped for a link is replaced, never written through). Returns whether it changed the file. Never throws.
+ */
+export function hideStoreLfs(dir: string): boolean {
+  try {
+    const info = path.join(dir, '.git', 'objects', 'info');
+    let p = dir;
+    for (const part of ['.git', 'objects', 'info']) {
+      p = path.join(p, part);
+      const st = fs.lstatSync(p);
+      if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    }
+    const file = path.join(info, 'alternates');
+    const st = fs.lstatSync(file);
+    if (!st.isFile()) return false;
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    const next = lines.map((l) => {
+      const t = l.trim();
+      return !t || t.startsWith('#') || t.startsWith('"') || /[\\/]$/.test(t) ? l : `${t}/`;
+    });
+    if (next.join('\n') === lines.join('\n')) return false;
+    const tmp = path.join(info, `alternates.w8403-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(tmp, next.join('\n'), { flag: 'wx' });
+    try {
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      fs.rmSync(tmp, { force: true });
+      throw e;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -1003,7 +1003,19 @@ reachable. Workers off that LAN build as they did before.
     from there before it would copy (git-lfs `lfs/util.go` LinkOrCopy: `os.Link`, a copy only when that fails; no setting
     turns it off). The daemon's checkouts in a slot (provision's `reset --hard`, a switch) may make the link; a Low
     worker's own cannot (w8297). Since w8365 `machine/lfsUnlink.ts` replaces each such object with a clone of its own,
-    after provision's checkout, after a switch, and once per slot at each daemon start. The clone is made in the daemon's
+    after provision's checkout, after a switch, and once per slot at each daemon start. **A worker's own git-lfs makes no
+    such link (w8403).** Measured before the fix with real git and git-lfs (`machine/lfsRefHidden.test.ts`; git-lfs
+    3.8.1 on m5's macOS, and GitHub's Linux and Windows runners): after the sweep, a worker-side `git checkout -- f`,
+    `git restore`, `git lfs checkout` and `git lfs pull` each hard-linked the object it needed from the main clone's store
+    (4 of 4, on every OS), so the name stayed until the next switch or daemon start. git-lfs finds that store only as
+    `dirname(<alternates line>)/lfs/objects` (`fs/fs.go` existsAlternate), so a slot's alternate is now written as
+    `<repo>/.git/objects/` with a trailing `/` (`storeAlternate` in machine/slotRepo.ts): git strips the slash and reads
+    the same objects, while git-lfs looks for `<repo>/.git/objects/lfs/objects`, finds nothing and copies from GitHub
+    instead (0 of 4 linked, every OS). The daemon's own checkouts (provision's `reset --hard`, switch_branch) get the store
+    back through `GIT_ALTERNATE_OBJECT_DIRECTORIES` (`storeLfsEnv`), so they stay warm and take no space, and the sweep
+    still follows them. A slot repo made before w8403 has its alternate rewritten (`hideStoreLfs`) at its first sweep, at
+    the daemon start. What this does not stop: a worker that rewrites its slot's alternates, or links a file by hand, on
+    purpose; that is the fence's business, not git-lfs's. The clone is made in the daemon's
     own temp folder (`<root>/tmp-daemon`, same volume, closed to workers) and must hash to the object's id before it is
     renamed over the link, so a name swapped for a symbolic link shows the worker no copy of another file; every folder on
     the way is checked to be a real folder (not a link or junction) before it is read and again before the rename; and a

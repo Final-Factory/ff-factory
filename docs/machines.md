@@ -1966,6 +1966,9 @@ older daemon ignores it and keeps making worktrees.
   11.5 s in a worktree of the same clone (measured on lothdesktop/slot4, w5614 step 4).
 - **Git LFS reads objects through the alternates** (measured, w5614 step 1): the sandbox's own `.git/lfs` stays empty
   and the files check out from the clone's LFS store, as the LFS share (A3 in docs/sandbox-disk.md) does for worktrees.
+  Since w8403 only the daemon's own checkouts do: the alternate is written with a trailing `/`, which git reads as the
+  same folder but git-lfs does not map to the clone's LFS store, and the daemon gives it back to its own git through
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES` (docs/ffu-sandboxes.md, the hard-link audit).
 - **`all` converts a worktree in place** (`convertToSlotRepo`, from `SandboxPool.convertIdle`, at most one every 2
   minutes): only a `ready` sandbox with no live agent, no editor or batch run, no open project and no activity. Its
   `HEAD`, `index`, `config.worktree`, the branch and its upstream and `info/exclude` come along, so no file changes

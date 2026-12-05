@@ -61,14 +61,20 @@ export async function switchBranch(opts: {
    * its unpushed commits then go to the side branch ff-saved/<branch>-<sha> (savedBranch), so the run is not cancelled.
    */
   holdPush?: string;
+  /**
+   * w8403: added to the checkout's environment (the switch, its fast-forward, the CRLF restore): a slot repo's main-clone
+   * LFS store (machine/slotRepo.ts storeLfsEnv), which its alternate hides from a worker's own git-lfs.
+   */
+  lfsEnv?: Record<string, string>;
 }): Promise<SwitchResult> {
   const { dir, branch } = opts;
   const lock = opts.lock ?? (<T>(fn: () => Promise<T>) => fn());
   const notes: string[] = [];
+  const co = (args: string[]) => git(dir, args, undefined, opts.lfsEnv);
   if ((await git(dir, ['check-ref-format', '--branch', branch])).code !== 0 || branch.startsWith('-')) throw new Error(`"${branch}" is not a valid branch name`);
 
   // Before the dirty check: a stale CRLF copy of a -text file whose stat changed reads as an uncommitted change (w1275).
-  const restored = await restoreCommittedBytes(dir, (a) => git(dir, a)).catch(() => [] as string[]);
+  const restored = await restoreCommittedBytes(dir, co).catch(() => [] as string[]);
   // w6432: a lock a crashed git left fails the switch, and a status that must re-hash the LFS files (stale stat data, as a
   // dedup's new times left) takes minutes at 100% CPU: w6431's start in lothdesktop/slot1 timed out at 120 s.
   const unlocked = await clearStaleIndexLock(dir);
@@ -118,26 +124,26 @@ export async function switchBranch(opts: {
   const has = async (ref: string) => (await git(dir, ['show-ref', '--verify', '--quiet', ref])).code === 0;
   let r;
   if (await has(`refs/heads/${branch}`)) {
-    r = await git(dir, ['switch', branch]);
+    r = await co(['switch', branch]);
     if (r.code === 0) {
       notes.push(`switched to ${branch}`);
-      const ff = await git(dir, ['merge', '--ff-only', '@{u}']);
+      const ff = await co(['merge', '--ff-only', '@{u}']);
       if (ff.code === 0 && !/Already up to date/i.test(ff.stdout)) notes.push(`fast-forwarded ${branch} to its upstream`);
     }
   } else if (await has(`refs/remotes/origin/${branch}`)) {
-    r = await git(dir, ['switch', '-c', branch, '--track', `origin/${branch}`]);
+    r = await co(['switch', '-c', branch, '--track', `origin/${branch}`]);
     if (r.code === 0) notes.push(`checked out ${branch} from origin`);
   } else {
     const base = opts.createFrom?.trim() || 'origin/master';
     if ((await git(dir, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`])).code !== 0) throw new Error(`${branch} does not exist here or on origin, and ${base} (to create it from) is not a known commit`);
-    r = await git(dir, ['switch', '-c', branch, '--no-track', base]);
+    r = await co(['switch', '-c', branch, '--no-track', base]);
     if (r.code === 0) notes.push(`created ${branch} from ${base}`);
   }
   if (r.code !== 0) {
     throw new Error(explainCheckoutError(r.stderr, branch, opts.nameOf) ?? `git switch failed: ${r.stderr.trim().split('\n').slice(-3).join(' ')}`);
   }
   // The new branch may bring the .gitattributes rule that makes them -text: a switch rewrites only files whose blob changed.
-  restored.push(...(await restoreCommittedBytes(dir, (a) => git(dir, a)).catch(() => [] as string[])));
+  restored.push(...(await restoreCommittedBytes(dir, co).catch(() => [] as string[])));
   if (restored.length) notes.push(`put back the committed bytes of ${restored.length} file(s) checked out with CRLF (${restored.slice(0, 3).join(', ')}${restored.length > 3 ? ', …' : ''})`);
   if (st.untracked) notes.push(`${st.untracked} untracked file(s) came along unchanged`);
   return { from, to: branch, notes };

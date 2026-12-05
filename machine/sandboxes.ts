@@ -27,7 +27,7 @@ import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
 import type { RawGit } from '../server/isolatedFetch.ts';
 import { lfsUnlinkWords, unlinkLfsObjects } from './lfsUnlink.ts';
-import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
+import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, hideStoreLfs, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, storeLfsEnv, takeStoreBranch } from './slotRepo.ts';
 import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
@@ -100,7 +100,7 @@ export interface SandboxEditor {
 }
 
 export interface PoolDeps {
-  git(args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<RunResult>;
+  git(args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal; env?: Record<string, string> }): Promise<RunResult>;
   /** w7790: the daemon's git with no repository bound, for the store's own fetch (default: daemonRawGit). */
   rawGit?: RawGit;
   /** w6412: after a switch, what to say about git packages the cache lacks (and, editorGitPackages on, their mirrors begun). */
@@ -438,7 +438,7 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
   const shared: UnityDeps = { ...base, procs };
   return {
     // w5614: daemonGit marks the daemon's own git calls, which the store lock's warning leaves out (machine/storeLock.ts).
-    git: (args, opts = {}) => daemonGit(run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: ENV })),
+    git: (args, opts = {}) => daemonGit(run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...ENV, ...opts.env } })),
     rawGit: daemonRawGit,
     gitPackagesAfterSwitch: (dir) => gitPackages.afterSwitch(dir, lowFenced()),
     copyTree: (src, dst, signal, mode, exclude) => copyTree(src, dst, { signal, mode, exclude }),
@@ -970,7 +970,10 @@ export class SandboxPool {
         }
       });
       step(`checking out ${r.branch}`);
-      const co = await this.d.git(['-C', r.path, 'reset', '--hard', '--quiet'], { timeoutMs: 60 * 60_000, signal });
+      // w8403: a slot repo's alternate hides the main clone's LFS store from git-lfs (storeAlternate); this checkout, the
+      // daemon's own, gets it back so it takes no download and no space, and the sweep below gives each link its own copy.
+      const lfsRef = isSlotRepo(r.path) ? storeLfsEnv(await storeGitDir(this.d.git, signal)) : undefined;
+      const co = await this.d.git(['-C', r.path, 'reset', '--hard', '--quiet'], { timeoutMs: 60 * 60_000, signal, ...(lfsRef ? { env: lfsRef } : {}) });
       if (co.code !== 0) throw new Error(`checkout failed (${co.code}): ${tail(co.stderr || co.stdout)}`);
       // w8365: git-lfs hard-linked the main clone's objects into a slot repo's .git; give each its own copy.
       if (isSlotRepo(r.path)) await this.unlinkLfs(r, signal);
@@ -1737,6 +1740,8 @@ export class SandboxPool {
       createFrom,
       lock: withBaseRepoLock,
       env,
+      // w8403: the daemon's own checkout reads the main clone's LFS store (storeLfsEnv); a worker's own git-lfs cannot.
+      ...(slot ? { lfsEnv: storeLfsEnv(await storeGitDir(this.d.git)) } : {}),
       holdPush,
       nameOf: (p) => [...this.recs.values()].find((x) => path.resolve(x.path).toLowerCase() === path.resolve(p).toLowerCase())?.id ?? (path.resolve(p).toLowerCase() === path.resolve(this.o.repoPath).toLowerCase() ? 'the main clone' : undefined),
     });
@@ -1761,6 +1766,8 @@ export class SandboxPool {
 
   /** w8365: replace a slot repo's LFS objects that are second names of the main clone's with copies (machine/lfsUnlink.ts). Never throws. */
   private async unlinkLfs(r: Rec, signal?: AbortSignal): Promise<void> {
+    // w8403: a slot repo made before w8403 gets the alternate that hides the main clone's LFS store from git-lfs.
+    if (hideStoreLfs(r.path)) this.o.log?.(`sandbox ${r.id}: its alternate now hides the main clone's LFS store from git-lfs, so a worker's own git-lfs copies or downloads instead of linking (w8403)`);
     try {
       const res = await unlinkLfsObjects(r.path, signal);
       if (res.linked || res.skipped.length) this.o.log?.(`sandbox ${r.id}: ${lfsUnlinkWords(res)}`);
