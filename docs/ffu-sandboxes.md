@@ -887,7 +887,7 @@ reachable. Workers off that LAN build as they did before.
   hashes a proc-macro by that metadata, so a slot with its own cargo home missed every crate that uses a derive macro and every
   crate after those, 138 of 429 Rust compiles against CI's entries. On Windows `take` therefore also exports
   `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=<its cargo home>=/cargo`, as ffu's `ci.yml` sets it with
-  the runner's cargo home on the gate, `check` and `test` on Windows; the path in it is a base dir, so the value hashes the same
+  the runner's cargo home on the gate, `check` and `test`, and in repeat.yml and culprit.yml, on Windows; the path in it is a base dir, so the value hashes the same
   on both sides. Remapped on both sides a clean build hit 423 of 427 real Rust compiles (the 4 misses: khronos_api's generated
   sources and gl_generator, ring's C objects and sdl3-sys's CMake build carry their target folder's path). Linux and macOS do not
   set it yet: CI there would change FFBox's warm workspaces' fingerprints. A test fills with

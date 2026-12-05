@@ -2082,6 +2082,8 @@ test('the cargo home remap (w8324): Windows alone exports --remap-path-prefix fo
   const off = lines({ platform: 'win32', cargoHome: undefined, env: { ...ENV, dir: '' } }).out;
   assert.equal(off.length, 1);
   assert.ok(off[0]!.startsWith('unset RUSTC_WRAPPER ') && off[0]!.split(' ').at(-1) === CARGO_HOME_REMAP_VAR, off[0]);
+  const spaced = lines({ platform: 'win32', cargoHome: 'F:\a b\cargo' }).out;
+  assert.ok(spaced.length > 1 && !spaced.some((l) => l.startsWith(`export ${CARGO_HOME_REMAP_VAR}=`)), 'a cargo home with whitespace is not remapped: cargo would split the flag');
   const r = compileCacheCargoEnv({ cargoEnv: { [CARGO_HOME_REMAP_VAR]: 'x' } });
   assert.deepEqual(r.env, {}, 'left out');
   assert.ok(r.problem && r.problem.includes(CARGO_HOME_REMAP_VAR), String(r.problem));

@@ -95,7 +95,8 @@ export const cargoVarUnhashed = (name: string): boolean =>
  * proc-macro by that metadata, so a slot with its own cargo home missed every crate that uses a derive macro, and the crates after
  * them: 138 of 429 Rust compiles on BEAST against CI's entries. Both sides remapped to /cargo: 423 of 427 hit (measured). The
  * flag's path is a base dir of the cache (the slot's cargo home), so the variable's value hashes the same as CI's. Only the
- * Windows MSVC target: Linux and macOS CI do not set it yet (FFBox's warm workspaces on Linux are built without it).
+ * Windows MSVC target: Linux and macOS CI do not set it yet (FFBox's warm workspaces on Linux are built without it). ffu's
+ * ci.yml (gate, check, test), repeat.yml and culprit.yml set it on Windows after rust-cache's start.
  */
 export const CARGO_HOME_REMAP_VAR = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS';
 export const cargoHomeRemap = (cargoHome: string): string => `--remap-path-prefix=${fwd(cargoHome)}=/cargo`;
@@ -596,7 +597,9 @@ export function writeConfFile(file: string, text: string): void {
 export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   const { sccache, dir, url } = i.env;
   const cargo: Record<string, string> = { ...(i.env.cargoEnv ?? ciCargoEnv()) };
-  if (i.platform === 'win32' && i.cargoHome) cargo[CARGO_HOME_REMAP_VAR] = cargoHomeRemap(i.cargoHome);
+  // cargo splits the variable on whitespace, so a cargo home with a space would break every rustc call: not remapped (CI's step
+  // skips it the same way)
+  if (i.platform === 'win32' && i.cargoHome && !/\s/.test(i.cargoHome)) cargo[CARGO_HOME_REMAP_VAR] = cargoHomeRemap(i.cargoHome);
   // A machine with no compile cache set (no program, folder or server in the environment: nothing was ever configured here) gets no
   // line at all, as before w7864; one that has it set and could not use it clears what an earlier take left in the shell.
   const configured = Boolean(sccache || dir || url);
