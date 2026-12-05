@@ -611,7 +611,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   }
   const sep = i.platform === 'win32' ? ';' : ':';
   const writable = (i.dirWritable ?? writableDir)(dir);
-  if (!writable) i.say(`ffu-slot: the compile cache folder ${fwd(dir)} is locked (shared_lock on): this build reads it and writes nothing there\n`);
+  if (!writable) i.say(`ffu-slot: the compile cache folder ${fwd(dir)} is not writable from this slot: this build reads it and writes nothing there\n`);
   const local = slotLocalPairs(dir, [i.checkout, ...(i.cargoHome ? [i.cargoHome] : [])].map(fwd).join(sep), at, i.env.gb, writable);
   // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
   // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check

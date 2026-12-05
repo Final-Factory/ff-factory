@@ -1158,8 +1158,8 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    `FF_COMPILE_CACHE_URL` and `FF_SCCACHE_PORT`, as `KEY=value` lines; the work folder is the runner's `.runner` `workFolder`,
    default `_work`; only for ffu runners inside the worker root, whose work folder is inside it too), which ci-actions' `rust-cache.sh` reads at the start of each job: no runner's `.env`, service or plist is
    touched and no runner is restarted for it. `ffu-slot take` starts a slot's sccache
-   server and adds its lines, read-write on the machine's folder since w8290 (every ffu build writes it), read-only on the LAN cache server. `cache/sccache` is locked like the seeds (with `sharedLock` on), and then only the CI runners (and `worker.ts tools`) write it and a slot reads it only, and
-   same-user code on the machine can too (its trust limits: [ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864), w8107). daemon.json
+   server and adds its lines, read-write on the machine's folder since w8290 (every ffu build writes it), read-only on the LAN cache server. `cache/sccache` is written by the slots under `sharedLock` on too (w8290: no longer locked like the seeds), and
+   same-user code on the machine can write it (its trust limits: [ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864), w8107). daemon.json
    `compileCache` is the setting ([ffu-sandboxes.md](ffu-sandboxes.md#the-compile-cache-w7864)).
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled

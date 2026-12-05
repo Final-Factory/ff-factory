@@ -194,7 +194,7 @@ test('take (w8290): where the slot may not write the folder (shared_lock on) it 
   const locked = lines({ dirWritable: () => false });
   assert.ok(locked.out.includes('export SCCACHE_LOCAL_RW_MODE=READ_ONLY') && locked.out.includes('export SCCACHE_CACHE_SIZE=1000000G'), JSON.stringify(locked.out));
   assert.equal(locked.started[0].env.SCCACHE_LOCAL_RW_MODE, 'READ_ONLY');
-  assert.ok(locked.said.some((s) => s.includes('is locked (shared_lock on): this build reads it and writes nothing there')), JSON.stringify(locked.said));
+  assert.ok(locked.said.some((s) => s.includes('is not writable from this slot: this build reads it and writes nothing there')), JSON.stringify(locked.said));
   // the real check: a folder this process may write is written; one it may not (no write bit) is read only, and leaves nothing
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8290-'));
   t.after(() => { fs.chmodSync(dir, 0o755); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -3024,7 +3024,7 @@ test('real sccache: a fill with CI\'s environment (CARGO_HOME set and a base dir
     const said: string[] = [];
     const out = compileCacheLines({ sock: SOCK, slot: 'slot1', checkout: slot.co, cargoHome: slot.cargo, platform: process.platform, env: { sccache: REAL!, dir: cache, gb: 10, ports }, tmp: slotTmp, holder: HOLDER, fresh: true, say: (s) => void said.push(s) });
     // the folder is read-only here (as under shared_lock on): the slot reads it only (w8290)
-    assert.deepEqual(said, [`ffu-slot: the compile cache folder ${cache.replace(/\\/g, '/')} is locked (shared_lock on): this build reads it and writes nothing there\n`]);
+    assert.deepEqual(said, [`ffu-slot: the compile cache folder ${cache.replace(/\\/g, '/')} is not writable from this slot: this build reads it and writes nothing there\n`]);
     const env: Record<string, string> = {};
     for (const l of out.slice(1)) {
       const m = /^export (\w+)=(.*)$/.exec(l)!;

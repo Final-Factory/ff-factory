@@ -732,15 +732,15 @@ reachable. Workers off that LAN build as they did before.
   newline in it takes a delete outside (checks, not locks: where a worker can write the folder, one that swaps a link in and
   out while the trim runs can still redirect one, measured 10 in 16,595, as it can sccache's own writes; part of the
   follow-up below); the copy of a main push writes the same way, to a fresh random temp name opened with noclobber
-  (which refuses a regular file or a link to one there), then hard-linked to its key. A machine folder that is itself a link is not used. **Under `sharedLock` on the folder stays locked** like the seeds
-  (`SHARED_LOCK_CACHE_DIRS`), and a slot there reads it only: `take` tries to make and remove an empty folder in it, inside
-  its fence, and when it cannot, the server is READ_ONLY with a cap of 1000000G, as every slot was before w8290 (it says
-  "is locked (shared_lock on)"). Why not unlocked under `on` (review w8290, measured with sccache 0.20.1): an unfenced
-  sccache server, a runner's, follows links inside its folder, in READ_ONLY mode too (it rewrites `CACHEDIR.TAG` through a
-  link at that name), so a folder a worker can write lets the worker have a runner overwrite files outside the fence. Under
-  `off` and `warn` (the default) the folder is a worker's to write, so that route is open there; it was before w8290 too, but
-  then only a push to main ran an unfenced server on the folder, and now every CI job does, so the window is wider (and an
-  unfenced server may also make `<k0>/<k1>` and write entries through a link planted there, a guess). It is a follow-up (fence the runners' sccache, or a patched one that follows no link).
+  (which refuses a regular file or a link to one there), then hard-linked to its key. A machine folder that is itself a link is not used. **Under `sharedLock` on the folder is written too** (w8290, lothsahn 2026-12-05: "Fix the caches and just make them
+  work"; it was locked like the seeds before, and every slot on BEAST, biscuit and LothDesktop read it only): it is a worker
+  child of `cache` (`WORKER_CACHE_CHILDREN`), the daemon makes it before it labels, and on Windows an earlier "on" left it
+  and its entries Medium, so it is walked Low once (`lowIntegrity.ts`, links skipped). `take` still tries to make and remove
+  an empty folder in it, inside its fence, and a slot that cannot is READ_ONLY with a cap of 1000000G (it says "is not
+  writable from this slot"). The risk lothsahn accepted (2026-12-04, "Accept the risk, let every build write to it"): an
+  unfenced sccache server follows links inside its folder, in READ_ONLY mode too (it rewrites `CACHEDIR.TAG` through a link
+  at that name, measured with 0.20.1, review w8290), so a folder a worker writes would let it have a runner overwrite files
+  outside the fence; w8297 fences the runners' sccache and the stop step on the folder for that.
   `worker.ts tools` makes it.
   **Several writers on one folder.** sccache 0.20.1's disk level expects one server per folder (upstream #407: sharing one
   disk cache across servers is "not a supported use case"). Each server indexes the folder at its first compile (measured:

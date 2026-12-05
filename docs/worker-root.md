@@ -184,7 +184,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   cache-medium/<tool>/           Medium agents' pip, npm, upm, asset-store, nuget, dotnet, ms-playwright (and xdg) caches with "mediumAgentCaches": "on" (w5870)
   cache/uv-tools/                sandbox agents' and editors' UV_TOOL_DIR (uvx's temp files, w5693, w5745)
   cache/uv-bin/                  sandbox agents' and editors' UV_TOOL_BIN_DIR (`uv tool install`'s commands, w5745)
-  cache/sccache/                 the ffu builds' compile cache, disk level (w7864): written by every ffu build since w8290, the CI runners' jobs and the slots' sccache (read only while sharedLock is on); locked only with sharedLock on (off by default); same-user code can write it (w8107, ffu-sandboxes.md)
+  cache/sccache/                 the ffu builds' compile cache, disk level (w7864): written by every ffu build since w8290, the CI runners' jobs and the slots' sccache, under sharedLock on too (locked there until w8290); same-user code can write it (w8107, ffu-sandboxes.md)
   cache/sccache-ports/           the compile cache's server-port registry (ports.json and its lock, w7864): the daemons' alone; locked only with sharedLock on (off by default); only in the outermost root of the machine's nested instances
   steam/                         steamcmd, its config and cached login, FFBox's release scripts: the daemon's alone (w5551, steam-upload.md)
   tools-medium/final-factory-agents/  FF Factory's own checkout of final-factory-agents, taken forward by the agent tools
@@ -1775,8 +1775,7 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
 - **What `warn` watches**: the seeds, `players`, `seed` and `tools` (`sharedLockedFolders`), each folder and its first level
   (not recursive), one daemon log line per entry an hour: `shared lock (warn): <path> changed and the daemon did not write it`.
 - **What `on` adds** (the enforce PR, w5615): the seeds `cache/uv`, `pip`, `npm`, `nuget/packages`, `upm`, `dotnet`,
-  `ms-playwright`, then `players`, `seed` and `tools/node`, `low` and `unity-low` (and, w7864, `cache/sccache`, the compile
-  cache's disk level, which is no seed: the CI runners and, since w8290, the slots write it, but while it is locked the slots only read it (same-user code on the machine can write it too, w8107), `cache/sccache-ports`, the port registry the daemons write, and `tools/sccache-0.20.1`) become read-only to sandbox workers
+  `ms-playwright`, then `players`, `seed` and `tools/node`, `low` and `unity-low` (and, w7864, `cache/sccache-ports`, the port registry the daemons write, and `tools/sccache-0.20.1`) become read-only to sandbox workers
   (machine/sharedLockPaths.ts `sharedLockRel`, one list for the three fences). `on` with a sandbox that lacks a clone holds
   to `warn` for that daemon run and logs why (`sharedLockBlockers`); every check below reads the effective mode.
   - **Windows** (machine/lowIntegrity.ts `lowTargets`, `sharedLockLabels`): each locked folder gets a Medium No-Write-Up

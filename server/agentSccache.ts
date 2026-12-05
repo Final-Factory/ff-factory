@@ -20,8 +20,8 @@ import type { PinnedTarget } from './uvGhPin.ts';
  * (the only sccache the daemon's breaker runs, machine/compileCacheBreaker.ts), and `<root>/tools/sccache-0.20.1` is a plain
  * copy of that one's files with a whole-tree stamp (agentUvGh.ts stamped), labels read and never set (Windows).
  * Also makes `<root>/cache/sccache`, the local disk level, which every ffu build writes since w8290 (the CI runners, and the
- * slots' sccache where the folder lets them); a locked folder under the shared lock (machine/sharedLockPaths.ts
- * SHARED_LOCK_CACHE_DIRS), where a slot's sccache only reads it (machine/compileCache.ts writableDir).
+ * slots' sccache), under the shared lock too (a worker child of `cache` since w8290, machine/sharedLockPaths.ts
+ * WORKER_CACHE_CHILDREN); a slot that cannot write it reads it only (machine/compileCache.ts writableDir).
  *
  * Nothing waits on it (lothsahn's lockout rule): a failure only says WARNING and returns undefined, and a machine without it
  * builds as before, with no compile cache. The daemon and `ffu-slot take` use the copy only once its stamp checks
