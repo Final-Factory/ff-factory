@@ -311,13 +311,21 @@ ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
 The state file and the kept originals were in `<root>/tmp` until w8340, a folder a worker can write: a forged restart
 entry there was started by recovery (on macOS a `launchctl bootstrap` of the plist it named). They are in `tmp-daemon` now,
-which no worker writes. The old `<root>/tmp/runner-env.json` is read once when the new file is missing, moved and
-removed; its restart entries are started only for a runner `runners()` reports with the same name, folder and plist.
+which no worker writes. The old `<root>/tmp/runner-env.json` is looked at once per machine, when the new file is
+missing: read as a regular file only (no link, no FIFO, at most 1 MB), moved and removed, and a marker
+(`tmp-daemon/runner-env.migrated`) closes the old place for good, whatever that look found (w7241's pattern). What it
+held is read as a worker may have written it: restart entries need a name, a folder and a finite time, their times are
+clamped to the move's, the heal and revive marks are not carried. Its restart entries are started only for a runner
+`runners()` reports with the same name, folder and plist; one it does not know is dropped at the first look. The clean-up
+never ages out `runner-env.json`, the marker or `runner-env/`.
 The state files still in `<root>/tmp` (`runner-units.json`, `ci-load-gate.json`, `ci-first-lowered.json`) are written
 under a random name and renamed in, after a check that `tmp` is a real folder of the root (`ownFolderUnder`, then
 `writeFresh`), so no link planted there is written through. Left open: a worker can still swap `tmp` for a link in the
 moment between that check and the write, and those three files can still be edited by a worker (they are read back as
-the daemon's own state); moving them to `tmp-daemon` is a follow-up. Tests: `machine/w8340RunnerEnvCheckoutPin.test.ts`.
+the daemon's own state, with a plain read that a FIFO there would hold). `ci-load-gate.json` is the serious one: its
+`startOnLift` roots are started when a hold lifts (`loadRunners.ts` `startLifted`, on Windows through
+`runnerRestartScript`, which runs a `run.cmd` under a root it accepts), so a worker could name a folder of its own to be
+started; the same class as the runner-env forgery closed here. Moving the three to `tmp-daemon` is a follow-up (w8348). Tests: `machine/w8340RunnerEnvCheckoutPin.test.ts`.
 
 ### A runner whose live environment drifted is healed (w7013)
 

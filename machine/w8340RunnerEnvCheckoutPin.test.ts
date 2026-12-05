@@ -11,7 +11,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RunnerEnv, type RunnerEnvDeps, keepOriginal, oldRunnerEnvStateFile, runnerEnvOps, runnerEnvStateFile } from './runnerEnv.ts';
+import { RunnerEnv, type RunnerEnvDeps, keepOriginal, migrateOldState, oldRunnerEnvStateFile, readRegular, runnerEnvMarkerFile, runnerEnvOps, runnerEnvStateFile } from './runnerEnv.ts';
+import { execFileSync } from 'node:child_process';
 import { runnerUnitsStateFile, writeUnitHeals } from './runnerUnits.ts';
 import { loadGateFile, writeLoadGateFile, type LoadGateState } from './loadRunners.ts';
 import { loweredFile, writeLowered } from './ciFirstWin.ts';
@@ -361,6 +362,128 @@ test('runnerEnv state: the old file in <root>/tmp is read once, moved to tmp-dae
     // read once: a file planted at the old place later is never read
     fs.writeFileSync(oldRunnerEnvStateFile(root), JSON.stringify({ restarting: [], done: { planted: 'z' } }));
     assert.deepEqual(ops.readState()?.done, { x: 'y' });
+  } finally {
+    s.done();
+  }
+});
+
+for (const [kind, gate] of kinds) {
+  test(`runnerEnv at main's places: a ${kind} to a missing X at <root>/tmp/runner-env.json.tmp, the old state file and <root>/tmp/runner-env/<name>.orig makes no X`, gate, (t: TestContext) => {
+    // main wrote the state through `<root>/tmp/runner-env.json.tmp` with 'w' and kept originals in <root>/tmp/runner-env:
+    // a worker's links there are where main followed them
+    const s = scratch();
+    try {
+      const root = path.join(s.dir, 'root');
+      fs.mkdirSync(path.join(root, 'tmp', 'runner-env'), { recursive: true });
+      fs.symlinkSync(s.x, path.join(root, 'tmp', 'runner-env.json.tmp'), kind);
+      fs.symlinkSync(s.x, oldRunnerEnvStateFile(root), kind);
+      fs.symlinkSync(s.x, path.join(root, 'tmp', 'runner-env', 'runner.plist.orig'), kind);
+      const plist = path.join(s.dir, 'runner.plist');
+      fs.writeFileSync(plist, 'plist');
+      const ops = runnerEnvOps({ platform: process.platform === 'win32' ? 'win32' : 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' });
+      assert.equal(ops.readState(), undefined, 'a link at the old state file is not read');
+      ops.writeState({ restarting: [], done: { a: 'b' } });
+      keepOriginal(root, 'runner', plist, '.plist');
+      t.diagnostic(`${process.platform} ${kind}: X made: ${fs.existsSync(s.x)}`);
+      assert.equal(fs.existsSync(s.x), false, `X made through a ${kind} at main's places`);
+      assert.deepEqual(ops.readState(), { restarting: [], done: { a: 'b' } });
+    } finally {
+      s.done();
+    }
+  });
+}
+
+test('runnerEnv state: the old place is looked at once per machine, also when nothing was there and after the new file is gone', () => {
+  const s = scratch();
+  try {
+    const root = path.join(s.dir, 'root');
+    fs.mkdirSync(path.join(root, 'tmp'), { recursive: true });
+    const ops = runnerEnvOps({ platform: 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' });
+    assert.equal(ops.readState(), undefined, 'nothing at either place');
+    assert.ok(fs.existsSync(runnerEnvMarkerFile(root)), 'the marker written at the first look');
+    fs.writeFileSync(oldRunnerEnvStateFile(root), JSON.stringify({ restarting: [], done: { planted: 'z' } }));
+    assert.equal(ops.readState(), undefined, 'a file planted at the old place later is never read');
+    ops.writeState({ restarting: [], done: { a: 'b' } });
+    fs.rmSync(runnerEnvStateFile(root)); // aged out or removed by hand
+    assert.equal(ops.readState(), undefined, 'still never read');
+  } finally {
+    s.done();
+  }
+});
+
+test('runnerEnv migrateOldState: forged times are clamped, entries without a name, a root or a finite time dropped, marks not carried', () => {
+  const m = migrateOldState(
+    JSON.stringify({
+      restarting: [
+        { name: 'a', root: '/r', at: 9e15, startedAt: 9e15, pid: 1 },
+        { name: 'b', root: '/r', pid: 2 },
+        { name: 'c', root: '/r', at: 'soon' },
+        { root: '/r', at: 1 },
+        null,
+      ],
+      done: { k: 'v', n: 3 },
+      healed: { a: [] },
+      revived: { a: [1] },
+    }),
+    1000,
+  );
+  assert.deepEqual(m, { restarting: [{ name: 'a', root: '/r', at: 1000, pid: 1, startedAt: 1000, old: true }], done: { k: 'v' } });
+  assert.equal(migrateOldState('not json', 1), undefined);
+  assert.equal(migrateOldState('[1]', 1), undefined);
+});
+
+test('runnerEnv state: a forged old entry for a real runner\'s root with a time in the future is dropped at the first look, holding nothing off', async () => {
+  const s = scratch();
+  try {
+    const root = path.join(s.dir, 'root');
+    fs.mkdirSync(path.join(root, 'tmp'), { recursive: true });
+    const real = { name: 'actions.runner.real', root: path.join(s.dir, 'real'), plist: path.join(s.dir, 'real.plist') };
+    fs.writeFileSync(oldRunnerEnvStateFile(root), JSON.stringify({ restarting: [{ name: 'bogus', root: real.root, at: 9e15, pid: 1 }], done: {} }));
+    const ops = runnerEnvOps({ platform: 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' });
+    const started: string[] = [];
+    const deps: RunnerEnvDeps = {
+      platform: 'darwin',
+      runners: async () => [real],
+      tempDir: () => undefined,
+      configured: async () => new Map(),
+      configure: async () => undefined,
+      current: async () => true,
+      restart: async () => undefined,
+      alive: async () => false,
+      start: async (r) => {
+        started.push(r.name);
+        return 'started';
+      },
+      held: () => false,
+      opsRunner: () => false,
+      census: async () => ({ listeners: [], workers: [], leftovers: [] }),
+      diag: () => undefined,
+      paused: () => new Set(),
+      readState: ops.readState,
+      writeState: ops.writeState,
+      log: () => undefined,
+      now: () => 10 * 60_000,
+    };
+    const env = new RunnerEnv(deps);
+    assert.equal(env.restarting(real.root), true, 'read in, before any look');
+    await env.tick();
+    assert.equal(env.restarting(real.root), false, 'dropped at the first look');
+    assert.deepEqual(started, []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(runnerEnvStateFile(root), 'utf8')).restarting, []);
+  } finally {
+    s.done();
+  }
+});
+
+test('runnerEnv state: a FIFO at the old state file is not waited on', { skip: process.platform === 'win32' ? 'no FIFOs on Windows' : false }, () => {
+  const s = scratch();
+  try {
+    const root = path.join(s.dir, 'root');
+    fs.mkdirSync(path.join(root, 'tmp'), { recursive: true });
+    execFileSync('mkfifo', [oldRunnerEnvStateFile(root)]);
+    const ops = runnerEnvOps({ platform: 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' });
+    assert.equal(ops.readState(), undefined);
+    assert.equal(readRegular(oldRunnerEnvStateFile(root)), undefined);
   } finally {
     s.done();
   }

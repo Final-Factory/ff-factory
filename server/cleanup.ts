@@ -307,8 +307,9 @@ export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRul
       { id: 'agent-temp', dir: t, names: ['ffa-*'], olderThanHours: policy.sessionTempHours, what: "a finished agent session's own temp folder" },
       ...(policy.cloneOlderThanDays > 0 ? [{ id: 'temp-clones', dir: t, names: policy.clonePatterns, olderThanHours: policy.cloneOlderThanDays * D, repos: 'pushed' as const, what: 'an agent temp clone with nothing unpushed' }] : []),
       // Anything else in temp nobody touched for a week, clones included when fully pushed.
-      // w7241: the runner move's state (its failed entries and retried marks) and its migration marker are never aged out
-      { id: 'temp-old', dir: t, except: t === env.daemonTemp ? ['claude', 'claude-*', 'runner-place.json', 'runner-place.migrated'] : ['claude', 'claude-*'], olderThanHours: policy.tempAnyOlderThanDays * D, repos: 'pushed', what: 'temp entry untouched for a long time' },
+      // w7241: the runner move's state (its failed entries and retried marks) and its migration marker are never aged out;
+      // w8340: nor the runner env's state, its marker and its kept originals (runner-env/*.orig)
+      { id: 'temp-old', dir: t, except: t === env.daemonTemp ? ['claude', 'claude-*', 'runner-place.json', 'runner-place.migrated', 'runner-env.json', 'runner-env.migrated', 'runner-env'] : ['claude', 'claude-*'], olderThanHours: policy.tempAnyOlderThanDays * D, repos: 'pushed', what: 'temp entry untouched for a long time' },
     );
   }
   // Claude Code's task files (background task and subagent output) per project and session: the transcripts
