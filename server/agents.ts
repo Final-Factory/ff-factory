@@ -11743,17 +11743,17 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     return { ...portalSecretRules({ configFile: configPath(), appRoot: ROOT, dataDir: this.cfg.dataDir, secretFiles: secretFilesOf(this.cfg), allow: [memory, ...trash, path.join(this.cfg.dataDir, 'attachments'), ...reads.allow, ...config] }), list: reads.list };
   }
 
+  /** w8628: an ops process lives one job: the job's person's default model when they picked one, else the ops worker's own. */
+  opsModelFor(info: Pick<SessionInfo, 'requestedBy'>): string {
+    return this.claudeModelFor(info.requestedBy?.userId) ?? OPS_LIMITS.model;
+  }
+
   /**
    * The orchestration worker's process (w597, docs/ops-worker.md): Claude Code as the VM's fff-ops account, reached through
    * fff-ops.socket (opsSpawner), never as a child of the portal. A shell and file tools that its guard keeps to its scratch
    * folder, the portal's state read-only (list_machines, list_sandboxes, system_status) and its own wake_me, no plugins,
    * skills, web tools or connectors, on the orchestrators' account, with a spend cap per process.
    */
-  /** w8628: an ops process lives one job: the job's person's default model when they picked one, else the ops worker's own. */
-  opsModelFor(info: Pick<SessionInfo, 'requestedBy'>): string {
-    return this.claudeModelFor(info.requestedBy?.userId) ?? OPS_LIMITS.model;
-  }
-
   readonly opsOptions: OptionsFactory = (info: SessionInfo): Options => {
     const belt = beltFor('ops', this.toolSpecs('orchestrator', this.dispatcherActor, { role: 'ops', sessionId: info.id }));
     return {

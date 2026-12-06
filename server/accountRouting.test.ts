@@ -739,6 +739,7 @@ test("each person's default model (w8628): set_default_model on their own words,
   assert.deepEqual(store.settings.geminiModel, {});
   assert.equal(agents.setModelPref('Ben', 'claude', 'FABLE', 'Ben'), 'fable');
   assert.deepEqual(store.settings.model, { ben: 'fable' });
+  assert.equal(turn(disp.info, 'system', '[work request] w1'), cfg.orchestrator.model, "the dispatcher stays on Auto with the system payer's pick set");
   assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', 'Ben'), /sam is not a login here/);
   // work nobody asked for, filed under the system payer (Ben here), takes nobody's setting though Ben picked fable for his own
   const w = bug();
