@@ -665,8 +665,10 @@ interface UsageFile {
 
 /**
  * A vault token Claude refused (w1745, docs/vault.md "When a token runs out"): a session on it got a rejected rate-limit answer
- * or ended its turn on Claude's usage-limit line. That window counts as 100% (used up) until `until`, whatever a poll reads
- * meanwhile, so no agent is handed it again, and none is moved back onto it, before its reset.
+ * or ended its turn on Claude's usage-limit line. That window counts as 100% (used up) until `until`, so no agent is handed it
+ * again, and none is moved back onto it, before its reset. A poll's higher or equal figure never lowers it (a refused token
+ * can read 98%); only a plan limit reset ends it early (w8737, outCleared): a reading taken after the mark with that window
+ * under 100% and under what it read when the mark was set, since a window's figure only falls when it was reset.
  */
 export interface TokenOutMark {
   field: 'session' | 'weekly';
@@ -675,6 +677,22 @@ export interface TokenOutMark {
   /** Epoch ms: when it was refused. */
   at: number;
   why: string;
+  /** The window's percent as last read when the mark was set (w8737); none: no reading then, or a mark from before w8737. */
+  was?: number;
+}
+
+/**
+ * Whether a reading ends an out mark early (w8737: lothsahn used a plan limit reset on 2026-12-06 at 22:08Z, the polls read
+ * weekly 13% from 22:13Z, and the mark held his pool "used up" for a week more): the reading is this process's own good
+ * one, taken after the mark was set, and its refused window is under 100% and under the figure at the mark (a figure only
+ * falls on a reset; with none saved, under 100%). A reading at the limit, a failed one, or one from before the mark keeps it.
+ */
+export function outCleared(o: TokenOutMark, u: PlanUsage | undefined): boolean {
+  if (!u?.available || u.error) return false;
+  const taken = Date.parse(u.asOf);
+  const percent = u[o.field]?.percent;
+  if (!Number.isFinite(taken) || taken <= o.at || percent === undefined || !Number.isFinite(percent)) return false;
+  return percent < Math.min(100, o.was ?? 100);
 }
 
 /** A reading with an out mark applied (w1745): the refused window at 100% at least, resetting when the mark ends. */
@@ -803,14 +821,30 @@ export class UsageTracker {
   /**
    * Claude refused this token (w1745): a rejected rate-limit answer, or a turn that ended on its usage-limit line. Its window
    * counts as used up (100%) until `mark.until` (its reset), so the pool skips it for every new process and the agents on it
-   * move at their next turn. A mark that ends later replaces an earlier one; a poll never shortens it.
+   * move at their next turn. A mark that ends later replaces an earlier one. A poll never lowers it; a newer reading that
+   * shows the window was reset (a plan limit reset, w8737) removes it: clearOutIfReset, at the end of every token poll, which
+   * is also what the Refresh usage button runs (POST /api/usage/refresh → refreshNow → refresh).
    */
   markOut(key: string, mark: TokenOutMark, label?: string) {
     if (!key.startsWith('token:') || !(mark.until > mark.at)) return;
     const was = this.outOf(key, mark.at);
     if (was && was.until >= mark.until) return;
-    this.outs.set(key, mark);
+    this.outs.set(key, { ...mark, was: mark.was ?? this.entries.get(key)?.usage?.[mark.field]?.percent });
     this.log(`usage: ${label ?? 'a vault token'} is out (w1745): ${mark.why}; its ${mark.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(mark.until).toISOString()}`);
+    this.save();
+    this.changed();
+  }
+
+  /**
+   * A fresh reading of a token that is marked out (w8737): when it shows the refused window was reset (outCleared), the mark
+   * goes, from memory and from usage.json, so the pool, the held agents and the start checks count the token by its reading.
+   */
+  private clearOutIfReset(key: string, u: PlanUsage, label: string) {
+    const o = this.outOf(key);
+    if (!o || !outCleared(o, u)) return;
+    this.outs.delete(key);
+    const name = o.field === 'weekly' ? 'weekly' : '5-hour';
+    this.log(`usage: ${label} is no longer out (w8737): a reading taken after it was refused shows its ${name} window at ${Math.round(u[o.field]?.percent ?? 0)}%${o.was === undefined ? '' : ` (${Math.round(o.was)}% when refused)`}, so the window was reset; the mark until ${new Date(o.until).toISOString()} is removed`);
     this.save();
     this.changed();
   }
@@ -1086,6 +1120,7 @@ export class UsageTracker {
     if (!u.available) u.spendWeekUsd = weekSpend(this.ledger, localDay());
     this.entries.set(key, { kind: 'token', label, usage: u, direct: true });
     this.log(`usage: ${label} (${key}, asked with that token itself, via ${via}): ${u.available ? 'ok' : 'failed'}, ${brief(u)}`);
+    this.clearOutIfReset(key, u, label);
   }
 
   private save() {

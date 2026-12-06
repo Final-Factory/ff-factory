@@ -200,3 +200,52 @@ test('a token the API rejected (401) is unknown, not a kept reading; the usage e
   assert.equal(calls.length, 1, 'the endpoint was not asked again inside its Retry-After, even by a new process');
   assert.equal(restarted.t.usageOf(key)?.weekly?.percent, 12, 'the rate-limit headers answered');
 });
+
+test('w8737: a newer reading that shows the window was reset clears a token-out mark; one at the limit, or older than the mark, does not', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-out-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const key = tokenKey(TOKEN);
+  const DAY = 86_400_000;
+  let weekly = 99;
+  const a = trackerIn(dir, { fetchToken: async () => body(weekly, 20) });
+  const outsSaved = () => JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8')).outs;
+  await a.t.refresh();
+
+  // A reading older than the mark keeps it, however low (the mark is set "in a minute": every poll before then is older)
+  a.t.markOut(key, { field: 'weekly', until: Date.now() + 6 * DAY, at: Date.now() + 60_000, why: 'test' }, tokenLabel(TOKEN));
+  assert.equal(a.t.outOf(key)?.was, 99, 'the mark keeps the figure read when it was set');
+  weekly = 13;
+  await a.t.refresh();
+  assert.equal(a.t.usageOf(key)?.weekly?.percent, 100, 'a reading from before the mark does not clear it');
+  assert.ok(outsSaved()?.[key], 'and usage.json keeps it');
+
+  // A newer reading at the limit, or not below the figure at the mark (a refused token can read 98%), keeps it
+  weekly = 98;
+  await a.t.refresh();
+  a.t.markOut(key, { field: 'weekly', until: Date.now() + 6 * DAY + 1000, at: Date.now() - 1, why: 'test' }, tokenLabel(TOKEN));
+  for (const still of [100, 99, 98]) {
+    weekly = still;
+    await a.t.refresh();
+    assert.equal(a.t.usageOf(key)?.weekly?.percent, 100, `a newer reading at ${still}% keeps the mark`);
+    assert.ok(a.t.outOf(key), `out at ${still}%`);
+  }
+
+  // The plan limit reset: a newer reading at 13% removes the mark, in memory and in usage.json
+  weekly = 13;
+  await a.t.refresh();
+  assert.equal(a.t.outOf(key), undefined, 'a newer reading at 13% clears the mark');
+  assert.equal(a.t.usageOf(key)?.weekly?.percent, 13, 'the token counts by its reading again');
+  assert.equal(outsSaved(), undefined, 'usage.json holds no mark');
+  assert.ok(a.logs.some((l) => /is no longer out \(w8737\).*weekly window at 13% \(98% when refused\)/.test(l)), 'the journal says so');
+  assert.equal(trackerIn(dir, {}).t.outOf(key), undefined, 'a restart does not bring it back');
+
+  // A mark with no figure saved (set before this change, or with no reading): under 100% clears it
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-out-'));
+  t.after(() => fs.rmSync(dir2, { recursive: true, force: true }));
+  const b = trackerIn(dir2, { fetchToken: async () => body(13, 20) });
+  b.t.markOut(key, { field: 'weekly', until: Date.now() + 6 * DAY, at: Date.now() - 1, why: 'test' }, tokenLabel(TOKEN));
+  assert.equal(b.t.outOf(key)?.was, undefined);
+  assert.equal(b.t.usageOf(key)?.weekly?.percent, 100, 'out with no reading at all');
+  await b.t.refresh();
+  assert.equal(b.t.outOf(key), undefined, 'cleared by the first newer reading under 100%');
+});

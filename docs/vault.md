@@ -423,7 +423,7 @@ code and covered by `server/tokenSwitch.test.ts`:
   on any session, the dispatcher's included. It marks the token's refused window (the event's type, else the line's words, else
   the fuller meter) **used up** until that window's reset (the event's `resetsAt`, else the meter's, else an hour):
   `UsageTracker.markOut` in `server/usage.ts`, kept in `usage.json` as `outs` so a restart keeps it, and never lowered by a
-  poll before the reset (a poll at 98% would otherwise put it back in the pool, and its agents back onto it). The journal says
+  poll before the reset (a poll at 98% would otherwise put it back in the pool, and its agents back onto it). A **plan limit reset** ends it early (w8737): a reading taken after the mark, with that window under 100% and under what it read when the mark was set (a figure only falls on a reset), removes the mark from memory and `usage.json` (`outCleared`, at the end of every token poll, so the Refresh usage button does it on demand); the journal says `usage: … is no longer out (w8737): ...`. The journal says
   `usage: vault-ben-1 …nQAA is out (w1745): ...`.
 - **Every agent on it moves at its next turn** (w1375's path: `Agents.accountMove`, `tokenUnusable`): an idle worker's
   process stops before its next message and the message starts a new one, in the same conversation, sandbox and requests, on
