@@ -288,7 +288,12 @@ should use Neon", and "The model setting should be per user, as it is today for 
     unattributed work, which stay on Auto; a worker with no open request in hand; standing agents. A worker moved to another
     sandbox carries its pin.
   - **Back to Auto.** A worker forced onto a default model keeps the model Auto gave it (`SessionInfo.modelAuto`), and moves
-    back to it at its next turn once its person is on Auto again.
+    back to it at its next turn once its person is on Auto again. A worker with no `modelAuto` whose start line on its request
+    says a default put it on its model ("on fable (the person's default model)", from before w8703 kept `modelAuto`, or an
+    orchestrator's "on fable (lothsahn's default model)") moves back to config `defaultModel` the same way (w8742,
+    `startedOnDefault`). Only a model a person asked for ("asked: …") is kept, also when it is the same as their default.
+  - **No stale default at a start.** The default model is read when the worker is placed; on Auto, a model an orchestrator
+    names because it is "the person's default model" is not taken, and the worker starts on `defaultModel` (w8742).
   - **A model its account cannot run.** A worker whose new process still reports another model is not restarted for the same
     model again (`modelTried`), so it never restarts at every turn; its own person's next change of the setting asks it again, another
     person's change does not.

@@ -46,12 +46,17 @@ export function workerModelChoice(
   // (a dashboard start, or "asked: <their words>") still wins. startWorker puts the forced one on a start that names none.
   if (forced) {
     const asked = !!model && (from === 'human' || isAskedReason(a.model_reason));
-    if (!asked || model === forced) return { model: undefined, note: ` on ${forced} (the person's default model)` };
-    if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${forced})`);
+    if (!asked) return { model: undefined, note: ` on ${forced} (the person's default model)` };
     const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
+    // w8742: asked for the model that is their default as well: still asked, so a later default change leaves it alone.
+    if (sameModel(model, forced)) return { model: undefined, note: ` on ${forced}${reason && isAskedReason(reason) ? ` (${reason})` : " (the person's default model)"}`, ...(named ? { asked: true as const } : {}) };
+    if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${forced})`);
     return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}`, asked: true };
   }
   if (!model || model === cfg.defaultModel) return { model, note: '', ...(named ? { asked: true as const } : {}) };
+  // w8742 (lothsahn, 2026-12-06): on Auto, a model an orchestrator names because it is "the person's default model" is a
+  // stale copy (the default is read here, at the start, as `forced`): the worker starts on the default instead.
+  if (from === 'orchestrator' && !named && namesDefault(a.model_reason)) return { model: undefined, note: ` on ${cfg.defaultModel} (not ${model}: the person's default is Auto now)` };
   if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${cfg.defaultModel})`);
   const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
   if (from === 'orchestrator' && !reason) throw new Error(MODEL_REASON_HELP);
@@ -94,6 +99,22 @@ export function workerModelWant(
  */
 export function startedAsked(log: readonly string[] | undefined, sessionId: string): boolean {
   return (log ?? []).some((l) => l.includes(`started worker ${sessionId} `) && /\(asked\s*:/i.test(l));
+}
+
+/** w8742: whether a model reason says the model is someone's default ("the person's default model", "lothsahn's default model"). */
+const namesDefault = (reason: string | undefined) => !isAskedReason(reason) && /\bdefault model\b/i.test(reason ?? '');
+
+/**
+ * w8742 (lothsahn, 2026-12-06: "All fable should be paused", then back to Auto): whether worker `sessionId`'s start line in
+ * a request's log says its model came from a default ("on fable (the person's default model)", or an orchestrator's "on
+ * fable (lothsahn's default model)"), not from a person: a worker started so before w8703 recorded modelAuto (or one a
+ * dispatcher started on a stale copy of the default) follows a return to Auto like one started since.
+ */
+export function startedOnDefault(log: readonly string[] | undefined, sessionId: string): boolean {
+  return (log ?? []).some((l) => {
+    if (!l.includes(`started worker ${sessionId} `)) return false;
+    return [...l.matchAll(/\son (?:claude-)?(?:opus|sonnet|haiku|fable|mythos)[\w.\[\]-]* \(([^)]*)\)/gi)].some((m) => namesDefault(m[1]));
+  });
 }
 
 /**

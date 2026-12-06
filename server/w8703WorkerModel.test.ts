@@ -267,3 +267,33 @@ test('w8703 review: a start in flight is not renamed, a closed request moves nob
   assert.deepEqual(agents.modelMovesDue(), [], 'a closed request moves nobody');
   assert.equal(inner.modelMove(sa), undefined);
 });
+
+test("w8742: back on Auto, a worker whose model came from a default follows it (one from before modelAuto was kept, one a dispatcher named on a stale default); an asked-for one keeps its model", async (t) => {
+  const { store, agents, call, sessions, dispatcher } = await setup(t);
+  for (const w of ['w1', 'w2', 'w3']) store.putWork(item(w));
+  store.workSeq = Math.max(store.workSeq, 3);
+  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  const old = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Look at it.', title: 'A look', work_id: 'w1' })).text);
+  const asked = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look at it.', title: 'Another look', work_id: 'w2', model: 'fable', model_reason: 'asked: "Fable for this one"' })).text);
+  const all = [old, asked].map((id) => sessions.get(id));
+  await until('first turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 1));
+  assert.deepEqual(all.map((s) => s.info.model), ['fable', 'fable']);
+  // As a worker started before w8703 kept the model Auto gives: no modelAuto, its start line says the default put it there.
+  delete all[0].info.modelAuto;
+  assert.ok(store.work.get('w1')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes("on fable (the person's default model)")), store.work.get('w1')!.log.join('\n'));
+
+  agents.setModelPref('lothsahn', 'claude', 'auto', 'Lothsahn');
+  // The dispatcher names fable from a stale copy of the default: the start reads the default now, and it is Auto.
+  const stale = await call(dispatcher(), 'start_agent', { sandbox: 'pc/gamma', prompt: 'Look at it.', title: 'A third look', work_id: 'w3', model: 'fable', model_reason: "lothsahn's default model" });
+  assert.equal(stale.isError, false, stale.text);
+  assert.match(stale.text, /on opus \(not fable: the person's default is Auto now\)/);
+  const fresh = sessions.get(idOf(stale.text));
+  assert.equal(fresh.info.model, 'opus');
+  assert.equal(fresh.info.modelPinned, undefined);
+
+  assert.deepEqual(agents.modelMovesDue().map((d) => [d.sessionId, d.from, d.to]), [[old, 'fable', 'opus']], 'the asked-for worker stays');
+  for (const s of all) sessions.send(s.info.id, 'Carry on.', 'orchestrator');
+  await until('second turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 2));
+  assert.deepEqual(all.map((s) => s.info.model), ['opus', 'fable']);
+  assert.deepEqual(agents.modelMovesDue(), [], 'moved once; the start line does not move it again');
+});

@@ -8,7 +8,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { modelChoices, startedAsked, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
+import { modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -4219,9 +4219,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[] } | undefined {
     if (i.kind !== 'worker' || !i.machineId || i.modelPinned) return undefined;
-    // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this).
+    // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this). A worker
+    // off the default model may have been put there by a default before modelAuto was kept (w8742): its start line says.
     const prefs = this.store.settings.model;
-    if (!i.modelAuto && !Object.keys(prefs ?? {}).some((k) => claudeModelOf(prefs, k))) return undefined;
+    const offDefault = !!i.model && !!this.cfg.defaultModel && !sameModel(i.model, this.cfg.defaultModel);
+    if (!i.modelAuto && !offDefault && !Object.keys(prefs ?? {}).some((k) => claudeModelOf(prefs, k))) return undefined;
     const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
     // w6876: before start_agent links a new worker, the request it was started for; never one that closed since or that
     // it was moved off (review of w8703, finding 2: a worker with no open request in hand follows nobody).
@@ -4230,9 +4232,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // Two people's requests in one session (a take-over, vault.ts sessionPerson): the person its process last ran for.
     const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
     if (!w) return undefined;
-    if ([...hand, ...(starting ? [starting] : [])].some((x) => startedAsked(x.log, i.id))) return undefined;
+    const logs = [...hand, ...(starting ? [starting] : [])];
+    if (logs.some((x) => startedAsked(x.log, i.id))) return undefined;
     const person = this.modelPersonFor(w.id, undefined);
-    const want = workerModelWant(i, this.claudeModelFor(person));
+    // w8742: a worker its start put on a default model, with no modelAuto recorded (started before w8703, or named by a
+    // dispatcher's stale copy of the default), returns to the model Auto starts workers on.
+    const auto = i.modelAuto ?? (this.cfg.defaultModel && logs.some((x) => startedOnDefault(x.log, i.id)) ? this.cfg.defaultModel : undefined);
+    const want = workerModelWant({ ...i, ...(auto ? { modelAuto: auto } : {}) }, this.claudeModelFor(person));
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
     return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
