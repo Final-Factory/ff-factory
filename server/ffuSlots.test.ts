@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -71,6 +71,7 @@ function deps(root: string, session: string, o: { live?: string[]; max?: number;
   const real = realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: session });
   return {
     ...real,
+    procs: undefined, // w8597: the machine's process list is not read; a test that needs it sets its own
     max: o.max ?? 2,
     facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [] } as FfuSlotDeps['facts'],
     freeGB: () => o.freeGB ?? 500,
@@ -579,7 +580,7 @@ function settle(root: string, id: string) {
   const gd = path.resolve(wt, fs.readFileSync(path.join(wt, '.git'), 'utf8').replace(/^gitdir:\s*/, '').trim());
   const t = NOW / 1000;
   for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), t, t);
-  for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
+  for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps', 'build', 'incremental']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
 }
 
 test('w5885: a finished holder loses its slot at once; its uncommitted work is committed onto a pushed rescue branch and it is told', (t) => {
@@ -1782,4 +1783,115 @@ test('w8544: take sweeps a slot that changed hands, once, and never one this ses
   assert.equal(realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x' }).takeSweep, undefined, 'no mode set: a hand-run take sweeps nothing');
   assert.equal(realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x', FF_FFU_TAKE_SWEEP: 'off' }).takeSweep, undefined);
   assert.equal(typeof realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x', FF_FFU_TAKE_SWEEP: 'warn' }).takeSweep, 'function');
+});
+
+// w8597: the slots while others wait (LothDesktop, 2026-12-06: 1225a205 held slot1 47 min unused while five workers waited,
+// urgent w8564 among them).
+const ownP = (status: string, priority: 'low' | 'normal' | 'high' | 'urgent'): Owners[string] => ({ requests: [{ id: 'w1', status, with: true, priority }] });
+
+test('w8597: namesPath finds a slot folder in a command line in its Windows, forward-slash and Git Bash forms, not a longer name', () => {
+  const dir = 'V:\\ffw\\ffu-slots\\slot1';
+  assert.ok(namesPath('rustc --crate-name ffu --out-dir V:\\ffw\\ffu-slots\\slot1\\target\\debug\\deps -C x', dir));
+  assert.ok(namesPath('"V:/ffw/ffu-slots/slot1/target/debug/deps/ffu-1234.exe" --test-threads 4', dir));
+  assert.ok(namesPath('bash -c cd /v/ffw/ffu-slots/slot1/ffu && cargo test', dir));
+  assert.ok(namesPath('cargo build --manifest-path=v:\\FFW\\ffu-slots\\slot1', dir), 'case and a trailing end');
+  assert.ok(!namesPath('rustc --out-dir V:\\ffw\\ffu-slots\\slot10\\target\\debug\\deps', dir), 'slot10 is not slot1');
+  assert.ok(!namesPath('rustc --out-dir V:\\ffw\\ffu-slots\\slot2\\target', dir));
+  assert.ok(namesPath('/home/w/ffw/ffu-slots/slot1/target/release/ffu', '/home/w/ffw/ffu-slots/slot1'), 'macOS and Linux paths');
+});
+
+test('w8597: slotInUse names the process using a slot, says unknown when the list is unreadable, and nothing otherwise', (t) => {
+  const { root, remote } = world(t);
+  const a = at(root, 'aaaa1111', NOW);
+  takeSlot(a, { remote });
+  const s = readSlotState(root).slots[0];
+  const tgt = slotTarget(root, 'slot1');
+  assert.match(slotInUse(a, s, ['explorer.exe', `rustc --out-dir ${path.join(tgt, 'debug', 'deps')}`]) ?? '', /a running process uses it \(rustc/);
+  assert.equal(slotInUse(a, s, undefined), 'unknown');
+  assert.equal(slotInUse(a, s, ['explorer.exe', 'claude.exe --resume x']), undefined);
+});
+
+test('w8597: while others wait, a running holder on a working request keeps an unused slot 25 min, then gives it up with its work saved', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { branch: 'feat', remote });
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+  settle(root, 'slot1');
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  const early = at(root, 'bbbb2222', NOW + FFU_SLOT_CONTENDED_IDLE_MS - 60_000, { live, owners });
+  early.procs = () => ['explorer.exe'];
+  assert.throws(() => takeSlot(early, { remote }), /which runs, used 24 min ago/);
+  const late = at(root, 'bbbb2222', NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000, { live, owners });
+  late.procs = () => ['explorer.exe'];
+  assert.equal(takeSlot(late, { remote }), 'slot1');
+  assert.match(late.said.join(''), /saved aaaa1111's work in slot1/);
+  const r = readSlotState(root).rescues?.[0];
+  assert.equal(git(['show', `${r?.branch}:wip.rs`], remote), '// not committed', 'its work is on origin before the reset');
+});
+
+test('w8597: a process using the slot keeps it for its holder past every limit; an unreadable list keeps the older limits', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { remote });
+  settle(root, 'slot1');
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  const tgt = slotTarget(root, 'slot1').replace(/\\/g, '/');
+  const build = `cargo test --target-dir ${/^[A-Za-z]:/.test(tgt) ? `/${tgt[0]!.toLowerCase()}${tgt.slice(2)}` : tgt}`; // Git Bash's form on Windows
+  const b = at(root, 'bbbb2222', NOW + FFU_SLOT_IDLE_MS + 60_000, { live, owners });
+  b.procs = () => ['explorer.exe', build];
+  assert.throws(() => takeSlot(b, { remote }), /a running process uses it \(cargo test/, 'a build running in it, past even the 2 h idle limit');
+  // the holder stopped and finished its request while its build still runs: still kept
+  const gone = at(root, 'bbbb2222', NOW + FFU_SLOT_IDLE_MS + 2 * 60_000, { live: ['bbbb2222'], owners: { bbbb2222: own('active') } });
+  gone.procs = () => [build];
+  assert.throws(() => takeSlot(gone, { remote }), /a running process uses it/);
+  // the list cannot be read: 30 min unused is kept as before (the older 2 h limit), not freed on the shorter one
+  const blind = at(root, 'bbbb2222', NOW + 30 * 60_000, { live, owners });
+  blind.procs = () => undefined;
+  assert.throws(() => takeSlot(blind, { remote }), /which runs, used 30 min ago/);
+});
+
+test('w8597: while others wait, a stopped holder (even one on a check-in) or one whose requests all wait gives its slot up after 10 min', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW, { max: 2 }), { remote });
+  takeSlot(at(root, 'cccc3333', NOW, { max: 2, live: ['aaaa1111', 'cccc3333'] }), { remote });
+  settle(root, 'slot1');
+  settle(root, 'slot2');
+  // aaaa1111 stopped on a wake_me with its request open (resumable: kept however long before w8597); cccc3333 runs, blocked on CI
+  const owners = { aaaa1111: own('active'), cccc3333: own('blocked'), bbbb2222: own('active') };
+  const mk = (when: number) => {
+    const d = at(root, 'bbbb2222', when, { live: ['cccc3333', 'bbbb2222'], owners, max: 2 });
+    Object.assign(d.facts!, { resumable: ['aaaa1111'] });
+    d.procs = () => ['explorer.exe'];
+    return d;
+  };
+  assert.throws(() => takeSlot(mk(NOW + FFU_SLOT_CONTENDED_WAIT_MS - 60_000), { remote }), /stopped until its check-in/);
+  const got = takeSlot(mk(NOW + FFU_SLOT_CONTENDED_WAIT_MS + 60_000), { remote });
+  assert.ok(['slot1', 'slot2'].includes(got));
+  const r = slotsReport(mk(NOW + FFU_SLOT_CONTENDED_WAIT_MS + 60_000));
+  assert.deepEqual(r.slots.filter((s) => s.holder === 'bbbb2222').length, 1);
+  // with nobody else asking (no take, nobody in line) the older rules hold: the sweep keeps the other slot
+  const quiet = at(root, 'bbbb2222', NOW + FFU_SLOT_CONTENDED_WAIT_MS + 2 * 60_000, { live: ['cccc3333', 'bbbb2222'], owners, max: 2 });
+  Object.assign(quiet.facts!, { resumable: ['aaaa1111'] });
+  quiet.procs = () => ['explorer.exe'];
+  assert.deepEqual(sweepSlots(quiet), [], 'the sweep frees nothing on the shorter limits while nobody waits');
+});
+
+test('w8597: an urgent waiter goes ahead of older normal ones in line and gets the next free slot', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'];
+  const owners = { aaaa1111: own('active'), bbbb2222: ownP('active', 'normal'), cccc3333: ownP('active', 'low'), dddd4444: ownP('active', 'urgent') };
+  const a = at(root, 'aaaa1111', NOW, { live, owners });
+  takeSlot(a, { remote });
+  assert.equal(ffuSlotMain(['take'], at(root, 'bbbb2222', NOW + 60_000, { live, owners })), 4);
+  assert.equal(ffuSlotMain(['take'], at(root, 'cccc3333', NOW + 70_000, { live, owners })), 4);
+  assert.equal(ffuSlotMain(['take'], at(root, 'dddd4444', NOW + 90_000, { live, owners })), 4, 'urgent, but no slot is free');
+  const l = at(root, 'aaaa1111', NOW + 100_000, { live, owners });
+  assert.deepEqual(slotsReport(l).waiters?.map((w) => w.session), ['dddd4444', 'bbbb2222', 'cccc3333'], 'by priority, then by when each asked');
+  releaseSlot(a);
+  const b = at(root, 'bbbb2222', NOW + 120_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], b), 4, 'the older normal waiter is held back for the urgent one');
+  assert.match(b.said.join(''), /before you and still wait \(dddd4444\)/);
+  assert.equal(ffuSlotMain(['take'], at(root, 'dddd4444', NOW + 130_000, { live, owners })), 0);
+  // an older portal sends no priority: normal, first come first served as before
+  assert.equal(ffuSlotMain(['take'], at(root, 'cccc3333', NOW + 140_000, { live, owners: { ...owners, cccc3333: own('active') } })), 4);
 });

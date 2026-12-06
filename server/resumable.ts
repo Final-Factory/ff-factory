@@ -1,5 +1,5 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
-import { WORK_OPEN, type WorkItem } from '../shared/types.ts';
+import { WORK_OPEN, type WorkItem, type WorkPriority } from '../shared/types.ts';
 
 /**
  * The sessions whose temp folder must survive while they are stopped (w1097): a worker that a request it is on still
@@ -60,6 +60,8 @@ export interface OwnedRequest {
   status: string;
   /** The session is the one the request is with now (shared/blockers.ts isWith), not an earlier worker it moved on from. */
   with: boolean;
+  /** w8597: the request's priority, so a machine's ffu slot line puts an urgent waiter first (machine/ffuSlots.ts lineOf). Absent from an older portal: normal. */
+  priority?: WorkPriority;
 }
 
 /** What the ledger says about one session, for the clean-up of its folders on a machine (w1379). */
@@ -95,7 +97,7 @@ export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: strin
     if (!mine.some((w) => w.status !== 'merged' && (WORK_OPEN.includes(w.status) || w.status === 'stalled'))) continue;
     out[s.id] = {
       ...(s.machineSandbox ? { sandbox: s.machineSandbox } : {}),
-      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!gated.get(w)?.has(s.id) })).sort((a, b) => a.id.localeCompare(b.id)),
+      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
     };
   }
   return out;
