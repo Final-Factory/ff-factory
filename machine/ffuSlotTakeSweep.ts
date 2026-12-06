@@ -19,7 +19,11 @@
  *
  * Mode, the environment variable FF_FFU_TAKE_SWEEP (daemon.json "ffuTakeSweepMode" sets it for the daemon, its brokered takes
  * and its agents; a take where it is unset, run by hand or by a test, sweeps nothing, realFfuSlotDeps): off, warn (the
- * daemon's default: plan and log, delete nothing), on (delete). One line per take, in
+ * daemon's default: plan and log, delete nothing), on (delete). The live mode is the file the daemon writes at start
+ * (<root>/ffu-take-sweep.json, ffuSlots.ts liveTakeSweepMode), read on every take before the environment: agents' hosts
+ * outlive a daemon restart, so a flip back to off reaches them. On Windows below Medium integrity (a Low agent's own take,
+ * without the lease) the process list misses every Medium process, so mode on only plans there; a take the daemon brokers
+ * (ffuSlotLease) runs at Medium. One line per take (with the last holder and whether the cargo home changed), in
  * <root>/ffu-sandboxes/take-sweep.log and to the taker: the bytes it would take or took, the entries, and the plan and
  * delete times. It runs as its own process with a time limit (TAKE_SWEEP_TIMEOUT_MS), so a slow disk delays a take by at
  * most that and never fails it.
@@ -32,6 +36,10 @@ import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { realDeps, type UnityPlatform } from './unity.ts';
 import { sizeOf, within } from '../server/cleanup.ts';
 import { isMainModule } from './isMain.ts';
+import { appendTakeSweepLog, liveTakeSweepMode, takeSweepFile, takeSweepModeText, TAKE_SWEEP_LOG_FILE, type TakeSweepFrom } from './ffuSlots.ts';
+import { integrityOf } from './agentIntegrity.ts';
+import { writeFresh } from '../server/fsLink.ts';
+import { spawnSync } from 'node:child_process';
 
 export const TAKE_SWEEP_VAR = 'FF_FFU_TAKE_SWEEP';
 export type TakeSweepMode = 'off' | 'warn' | 'on';
@@ -41,26 +49,28 @@ export const TAKE_SWEEP_KEEP_HOURS = 1;
 export const TAKE_SWEEP_SETTLE_MS = 15 * 60_000;
 /** The whole sweep's limit, plan and delete; the take goes on without it past this. */
 export const TAKE_SWEEP_TIMEOUT_MS = 120_000;
-export const TAKE_SWEEP_LOG = 'take-sweep.log';
-const LOG_MAX_BYTES = 1024 * 1024;
+export const TAKE_SWEEP_LOG = TAKE_SWEEP_LOG_FILE;
 const GB = 1024 ** 3;
 
 export function takeSweepMode(env: NodeJS.ProcessEnv = process.env): TakeSweepMode {
-  const v = env[TAKE_SWEEP_VAR]?.trim().toLowerCase();
-  return v === 'off' || v === 'on' ? v : 'warn';
+  return takeSweepModeText(env[TAKE_SWEEP_VAR]);
+}
+
+/** The daemon, at start: the mode where every take reads it first (ffuSlots.ts liveTakeSweepMode), so a flip reaches running agents. */
+export function writeTakeSweepFile(root: string, mode: TakeSweepMode): void {
+  writeFresh(takeSweepFile(root), `${JSON.stringify({ mode })}\n`, true);
 }
 
 /** daemon.json `ffuTakeSweepMode`: on, warn or off; anything else (unset included) is warn. */
 export function takeSweepModeOf(cfg: { ffuTakeSweepMode?: unknown }): TakeSweepMode {
-  const v = cfg.ffuTakeSweepMode;
-  return v === 'on' || v === 'off' ? v : 'warn';
+  return takeSweepModeText(cfg.ffuTakeSweepMode);
 }
 
 /** The daemon's start line, so a person sees the switch took. */
 export function takeSweepModeLine(cfg: { ffuTakeSweepMode?: unknown }): string {
   const v = cfg.ffuTakeSweepMode;
   const mode = takeSweepModeOf(cfg);
-  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuTakeSweepMode)' : ` (daemon.json ffuTakeSweepMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  const said = v === undefined ? ' (the default)' : typeof v === 'string' && v.trim().toLowerCase() === mode ? ' (daemon.json ffuTakeSweepMode)' : ` (daemon.json ffuTakeSweepMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `ffu slots' stale units swept when a slot changes hands: ${mode}${said} (w8544)`;
 }
 
@@ -70,6 +80,13 @@ export interface TakeSweepOptions {
   /** The slot id, slot<N>. */
   slot: string;
   mode: TakeSweepMode;
+  /** Who had the slot and whether the cargo home changed, for the line. */
+  from?: TakeSweepFrom;
+  /**
+   * The integrity level this process runs at (Windows): below Medium, Win32_Process lists only part of the machine (a Low agent
+   * sees no Medium process: the daemon, a Medium agent's build, a person's shell), so mode on only plans there. Absent: measured.
+   */
+  integrity?: () => string | undefined;
   now?: number;
   procs?: () => Promise<ProcLite[] | undefined>;
   places?: () => Promise<ProcPlace[] | undefined>;
@@ -94,9 +111,10 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   const slotDir = path.join(o.root, 'ffu-sandboxes', o.slot);
   const target = path.join(slotDir, 'target');
   const stamp = new Date(now).toISOString();
+  const whose = o.from ? ` (from ${o.from.holder ?? 'nobody'}, cargo home ${o.from.homeChanged ? 'changed' : 'same'})` : '';
   const say = (text: string, bytes = 0, entries = 0, deleted = false): TakeSweepResult => {
-    const line = `${stamp} ffu-slot take sweep (w8544): ${o.slot} [${o.mode}] ${text}`;
-    appendLog(o.root, line);
+    const line = `${stamp} ffu-slot take sweep (w8544): ${o.slot} [${o.mode}] ${text}${whose}`;
+    appendTakeSweepLog(o.root, line);
     return { line, bytes, entries, deleted };
   };
   if (!fs.existsSync(target)) return say('no target yet, nothing to sweep');
@@ -129,6 +147,8 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
   if (!paths.length) return say(`nothing stale (${what})`);
   if (o.mode !== 'on') return say(`would take ${what}`, bytes, paths.length);
+  const level = process.platform === 'win32' || o.integrity ? (o.integrity ?? windowsIntegrity)() : 'medium';
+  if (level !== 'medium' && level !== 'high' && level !== 'system') return say(`would take ${what}; not deleted: at ${level ?? 'an unread'} integrity the process list is partial (w8544)`, bytes, paths.length);
   // Looked at again right before the delete: a program started from the slot meanwhile keeps it.
   const late = await keptWhy();
   if (late) return say(`planned ${what}, then kept whole: ${late}`, 0, 0);
@@ -165,29 +185,23 @@ async function listAllProcs(): Promise<ProcLite[] | undefined> {
   }
 }
 
-function appendLog(root: string, line: string): void {
-  try {
-    const file = path.join(root, 'ffu-sandboxes', TAKE_SWEEP_LOG);
-    const size = fs.existsSync(file) ? fs.statSync(file).size : 0;
-    if (size > LOG_MAX_BYTES) {
-      const text = fs.readFileSync(file, 'utf8');
-      fs.writeFileSync(file, text.slice(text.indexOf('\n', text.length / 2) + 1));
-    }
-    fs.appendFileSync(file, `${line}\n`);
-  } catch {
-    // The log is a measurement, never a reason to fail a take.
-  }
+/** This process's integrity level from `whoami /groups` (machine/agentIntegrity.ts), or undefined when it cannot be read. */
+function windowsIntegrity(): string | undefined {
+  const whoami = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe');
+  const r = spawnSync(whoami, ['/groups'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
+  return r.status === 0 ? integrityOf(r.stdout ?? '') : undefined;
 }
 
 if (isMainModule(import.meta.filename)) {
   void (async () => {
-    const [root, slot] = process.argv.slice(2);
+    const [root, slot, holder, home] = process.argv.slice(2);
     if (!root || !slot || !/^slot\d+$/.test(slot)) {
       process.stderr.write('usage: ffuSlotTakeSweep.ts <worker root> <slot id>\n');
       process.exit(2);
     }
     try {
-      const r = await takeSweep({ root, slot, mode: takeSweepMode() });
+      const from = home === 'changed' || home === 'same' ? { holder: holder || undefined, homeChanged: home === 'changed' } : undefined;
+      const r = await takeSweep({ root, slot, mode: liveTakeSweepMode(root), ...(from ? { from } : {}) });
       process.stderr.write(`${r.line}\n`, () => process.exit(0));
     } catch (e) {
       process.stderr.write(`ffu-slot take sweep (w8544): ${slot}: failed: ${(e as Error).message}\n`, () => process.exit(1));

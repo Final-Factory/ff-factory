@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf } from '../machine/ffuSlotTakeSweep.ts';
+import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from '../machine/ffuSlotTakeSweep.ts';
+import { FFU_SLOT_RPC_OWNED, liveTakeSweepMode, runTakeSweep } from '../machine/ffuSlots.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 
 /**
@@ -31,7 +32,7 @@ function slotWorld(t: { after: (fn: () => void) => void }) {
   return { root, slot, target, has, log };
 }
 
-const idle = { procs: async () => [], places: async () => [] };
+const idle = { procs: async () => [], places: async () => [], integrity: () => 'medium' };
 
 test('w8544: warn lists the last holder\'s stale units and deletes nothing; on deletes them and keeps the recent graph', async (t) => {
   const w = slotWorld(t);
@@ -106,4 +107,43 @@ test('w8544: the default process list sees a program whose command line names th
   const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW });
   assert.match(r.line, /kept whole: a running process (uses|names) it/, r.line);
   assert.ok(w.has('2222222222222222'), 'nothing was deleted');
+});
+
+test('w8544 review: below Medium integrity (a Low agent on Windows sees part of the process list) mode on only plans', async (t) => {
+  for (const level of ['low', 'untrusted', undefined]) {
+    const w = slotWorld(t);
+    const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle, integrity: () => level });
+    assert.equal(r.deleted, false, r.line);
+    assert.match(r.line, /not deleted: at (low|untrusted|an unread) integrity the process list is partial/);
+    assert.ok(w.has('2222222222222222'), 'nothing was deleted');
+  }
+});
+
+test('w8544 review: the line names the last holder and whether the cargo home changed', async (t) => {
+  const w = slotWorld(t);
+  const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'warn', now: NOW, ...idle, from: { holder: 'aaaa1111', homeChanged: true } });
+  assert.match(r.line, /\(from aaaa1111, cargo home changed\)$/);
+  const s = await takeSweep({ root: w.root, slot: 'slot1', mode: 'warn', now: NOW, ...idle, from: { homeChanged: false } });
+  assert.match(s.line, /\(from nobody, cargo home same\)$/);
+});
+
+test('w8544 review: the daemon\'s mode file beats the environment, so off reaches agents started before the flip', (t) => {
+  const w = slotWorld(t);
+  assert.equal(liveTakeSweepMode(w.root, { FF_FFU_TAKE_SWEEP: 'on' }), 'on', 'no file: the environment');
+  writeTakeSweepFile(w.root, 'off');
+  assert.equal(liveTakeSweepMode(w.root, { FF_FFU_TAKE_SWEEP: 'on' }), 'off');
+  // runTakeSweep starts no process and logs nothing when the file says off
+  assert.equal(runTakeSweep(w.root, 'slot1', { ...process.env, FF_FFU_TAKE_SWEEP: 'on' }), undefined);
+  assert.ok(!fs.existsSync(path.join(w.root, 'ffu-sandboxes', TAKE_SWEEP_LOG)), 'no sweep ran');
+  assert.ok(w.has('2222222222222222'));
+  assert.equal(takeSweepModeOf({ ffuTakeSweepMode: 'On' }), 'on', 'daemon.json is read without regard to case');
+  assert.ok((FFU_SLOT_RPC_OWNED as readonly string[]).includes(TAKE_SWEEP_LOG), 'the daemon\'s write of the log is no worker\'s');
+});
+
+test('w8544 review: a sweep that fails is logged by the take, with the last holder', (t) => {
+  const w = slotWorld(t);
+  writeTakeSweepFile(w.root, 'warn');
+  const said = runTakeSweep(w.root, 'slot1', { ...process.env, NODE_OPTIONS: '--require=./no-such-module-w8544.cjs' }, { holder: 'bbbb2222', homeChanged: false });
+  assert.match(said ?? '', /slot1 ended 1 \(from bbbb2222, cargo home same\)/);
+  assert.match(fs.readFileSync(path.join(w.root, 'ffu-sandboxes', TAKE_SWEEP_LOG), 'utf8'), /slot1 ended 1 \(from bbbb2222/);
 });

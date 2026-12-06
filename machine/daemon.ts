@@ -119,7 +119,7 @@ import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageR
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
-import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf } from './ffuSlotTakeSweep.ts';
+import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
@@ -1597,6 +1597,14 @@ export class Daemon {
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
+    // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
+    if (cfg.root) {
+      try {
+        writeTakeSweepFile(cfg.root, takeSweepModeOf(cfg));
+      } catch (e) {
+        log(`ffu take sweep: could not write its mode file: ${(e as Error).message}`);
+      }
+    }
     const ownerMode: unknown = cfg.runnerOwnership;
     // w7013: the runner environment heal's mode, said at start on every OS (it reads daemon.json again at every look)
     log(runnerEnvHealLine(cfg.runnerEnvHeal));
