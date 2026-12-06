@@ -1,4 +1,4 @@
-// w8420: the small timed computer here was lothlaptop, which now takes no build or test work (NO_BUILD_WORK); lunalaptop stands in (it sorts where lothlaptop did).
+// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork setting, w8509); lunalaptop stands in (it sorts where lothlaptop did).
 // w4870: nothing is placed, queued or planned on a computer that is offline or paused, and what waits on one moves; only
 // work pinned to it (decide_work pin, WorkItem.machinePin) waits for it, Blocked. A paused computer counts as an offline one
 // at once (shared/availability.ts). lothsahn, 2026-11-20: "Paused machines should be treated as offline--we don't know when

@@ -1683,8 +1683,8 @@ any other entry (sections 2 to 4), and added the same way: Settings → Vault �
 **Why an API key, not a Google sign-in** (w8013's research, 2026-12-04):
 
 - Gemini CLI's "Login with Google" no longer serves free, Google AI Pro or Ultra (Google One) accounts since 2026-06-18; those
-  moved to Antigravity CLI (`agy`), whose sign-in is interactive per machine and has no exportable long-lived token
-  (sourced: https://geminicli.com/docs/resources/quota-and-pricing/). The same page names an API key as the route for
+  moved to Antigravity CLI (`agy`), whose sign-in is interactive (sourced:
+  https://geminicli.com/docs/resources/quota-and-pricing/). Its sign-in files can be held after all: section 16. The same page names an API key as the route for
   headless runs (`GEMINI_API_KEY`). A Google One subscription's quota therefore cannot be handed to a run the way a
   `claude setup-token` token is.
 - Vertex AI needs a Google Cloud project, a billing account and a service-account key or ADC login: more to hold, no gain
@@ -1707,8 +1707,56 @@ URL. The vault page shows the result under the entry, and system_status gives on
 time for a key; a 200 carries no rate-limit headers. The limits are those of the key's project tier, on the AI Studio
 project page, so the status line says that rather than a number.
 
-**Next step toward running agents on it** (not built): a launch backend that runs one role's agent through Gemini CLI or
+**Next step toward running agents on it** (not built; ben chose the Antigravity CLI sign-in instead, section 16): a launch backend that runs one role's agent through Gemini CLI or
 `agy` headless with the key as `GEMINI_API_KEY`. It touches `eligible`/`forRun` (hand a `gemini` entry to that backend's
 runs only), `server/launch.ts` and `machine/agentHost.ts` (start a different CLI), `server/sessions.ts` and the transcript
 store (another event format), the MCP servers (stdio for that CLI), `server/guard.ts`'s hooks, and `server/spend.ts`
 (Gemini prices). w7970 holds the wider map.
+
+## 16. Antigravity CLI sign-ins (w8013)
+
+ben, 2026-12-05, on how Gemini should run: "i want to use the antigravity cli, like we use claude code, not api". So the
+account is held as an **Antigravity CLI (`agy`) sign-in** on his Google AI plan, not a per-token API key. A vault entry of
+kind **`antigravity`** holds the files `agy` writes when a Google account signs in, sealed like every other entry. The
+section 15 `gemini` key kind stays: no run is given one, and it checks only keys that exist.
+
+**How agy keeps its sign-in** (w8013's research):
+
+- On macOS it keeps it in the Keychain (Windows: Credential Manager) and falls back to a token file when the keychain is
+  locked or unreachable, a remote shell included; on Linux it skips the keyring when no D-Bus runs; token refreshes write to
+  that file (sourced: `agy changelog`, 1.5.23). `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` forces the file (measured: the string is in
+  the 1.5.23 binary; the portal sets it on every run).
+- On Linux the files are `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.config/antigravity/credential-user-scope`;
+  copied into a container (mode 600) they worked for `agy --print`, so a sign-in moves between machines (sourced:
+  https://github.com/harbor-framework/harbor/issues/4566). Not yet measured here across machines.
+- agy has no `login` subcommand: run with no arguments in a terminal it asks "Select login method: 1. Google OAuth / 2. Use a
+  Google Cloud project". When it sees a remote session (`SSH_CONNECTION` set), Google OAuth prints an accounts.google.com link
+  (PKCE S256, offline access, `prompt=consent`, 7 scopes, redirect `https://antigravity.google/oauth-callback`); the person
+  signs in, and the page shows a code to paste back (measured on m5, 2026-12-05; matches
+  https://maude.pilotdev.fr/guides/antigravity-cli-on-a-server/). Without a terminal it answers "empty prompt", and it waits
+  for answers to its terminal probes before drawing (measured).
+
+**Signing in** (`server/agyAccounts.ts`, `AgySignIn`): Settings → Vault → "Sign in a Google account (Antigravity CLI)", a name
+(e.g. `agy-ben`) and its owner. The portal runs `agy` in a pseudo-terminal (a small python3 relay) in a fresh, empty HOME under
+its data folder, with a minimal environment of its own (never the portal's), answers the probes, picks Google OAuth and shows
+Google's link. The owner opens it, signs in with their Google account, and pastes the code into the page. The portal then
+collects the token files agy wrote under `.gemini/` and `.config/antigravity/` (names holding oauth, token, credential or
+secret; at most 8 files of 16 KB), seals them as one entry (`{"v":1,"files":{path:base64}}`, shared owner-only), deletes the
+HOME and checks it at once. One sign-in runs at a time; it expires after 15 minutes. Only an owner can start one. The code and
+the files are never logged or shown; agy's output is masked before it is kept.
+
+The portal runs the pinned agy 1.5.23 build (the one w8014 put on machines), downloaded into its data folder and checked by
+SHA-256; Windows is refused.
+
+**What the portal does with it today.** No run is given one: `eligible` is false for every `antigravity` entry. Once a day,
+and on demand ("Check now" on the vault page), the portal restores each entry's files into a fresh HOME, runs `agy usage`, and
+keeps what it shows (the plan and the quota lines) and the account's email; at sign-in it also asks the default model for one
+word (`agy -p ... --output-format json`) and keeps which model answered. When agy refreshed the token, the new files replace
+the sealed ones (a vault rotate). system_status shows one line per sign-in, or a `WARNING:` when agy says to sign in again.
+
+**Next step toward running agents on it** (not built): an agy runtime for one role. At launch it restores the entry's files
+into the worker's HOME with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, runs `agy -p` headless, and writes refreshed files back.
+It touches `eligible`/`forRun` (an `antigravity` entry for that runtime's runs only), `server/launch.ts` and
+`machine/agentHost.ts` (start agy, not claude), `server/sessions.ts` and the transcript store (agy's event format), the MCP
+config (agy's own), `server/guard.ts`'s hooks, and `server/spend.ts` (plan quota, not dollars). Two runs sharing one sign-in
+may race on a refresh; that needs a lock or one sign-in per machine.

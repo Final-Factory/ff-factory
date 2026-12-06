@@ -884,26 +884,26 @@ test('w3855: keptWhy and releaseStep say the same with the sessions grouped by s
 });
 
 test('w8420 fifth review: a worker with build or test work on a computer that takes none is neither resumed nor placed there: its message waits as for room, so the room move takes it elsewhere; only a worker that reads only is answered as before', async (t) => {
-  const { NO_BUILD_WORK } = await import('./machines.ts');
+  const { WORK_SETTING_DEFAULTS } = await import('./machines.ts');
   const { ROOM_WAIT, SEAT_WAIT } = await import('./resumeMove.ts');
-  (NO_BUILD_WORK as Record<string, string>).pc = 'test: pc stands in for LothLaptop';
-  t.after(() => delete (NO_BUILD_WORK as Record<string, string>).pc);
+  WORK_SETTING_DEFAULTS.pc = { noBuildWork: 'test: pc stands in for LothLaptop' };
+  t.after(() => delete WORK_SETTING_DEFAULTS.pc);
   const w = worker('w1', { placeReleased: { at: iso(NOW), sandbox: 'slot1', branch: 'feature/w1', why: 'far' } });
   const held = worker('w2', { machineSandbox: 'slot1' });
   const ffu = worker('f1', { placeReleased: { at: iso(NOW), sandbox: 'slot1', branch: 'feature/f1', why: 'far' } });
   const ffuHeld = worker('f2', { machineSandbox: 'slot1' });
   const r = worker('r1', { placeReleased: { at: iso(NOW), sandbox: 'slot1', branch: 'feature/r1', why: 'far' } });
   const FFU = 'FFU work (an ffu build slot, cargo builds and tests)';
-  const p = new PlaceAgain(deps([w, held, ffu, ffuHeld, r], sandbox('slot1'), { agentOnly: (s) => s.id !== 'w1' && s.id !== 'w2', buildWork: (s) => (s.id.startsWith('f') ? FFU : undefined) }));
+  const p = new PlaceAgain(deps([w, held, ffu, ffuHeld, r], sandbox('slot1'), { agentOnly: (s) => s.id !== 'w1' && s.id !== 'w2', barredWork: (s) => (s.id.startsWith('f') ? { key: 'noBuildWork' as const, why: 'test: pc stands in for LothLaptop', what: FFU } : undefined) }));
   for (const [s, what] of [[w, 'game work'], [held, 'game work'], [ffu, 'FFU work'], [ffuHeld, 'FFU work']] as const) {
     const a = p.answer(s) ?? '';
     assert.ok(a.startsWith(`no sandbox on pc for ${what}`), `${s.id}: ${a}`);
-    assert.match(a, /it takes no build or test work \(test: pc stands in/);
+    assert.match(a, /it takes no build or test work \((noBuildWork: )?test: pc stands in/);
     assert.match(a, ROOM_WAIT, 'the room move reads it as a wait for room');
     assert.doesNotMatch(a, SEAT_WAIT, 'not a seat wait, which keeps a warm worker on its own computer');
   }
   assert.doesNotMatch(p.answer(r) ?? '', /takes no build or test work/, 'agent work that only reads is answered as before');
   assert.equal(new PlaceAgain(deps([held], sandbox('slot1'), { isLive: () => true })).answer(held), undefined, 'a live worker is not answered here');
-  delete (NO_BUILD_WORK as Record<string, string>).pc;
+  delete WORK_SETTING_DEFAULTS.pc;
   assert.doesNotMatch(new PlaceAgain(deps([w], sandbox('slot1'))).answer(w) ?? '', /takes no build or test work/, 'control: without the rule');
 });

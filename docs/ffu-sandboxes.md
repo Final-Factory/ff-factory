@@ -454,14 +454,30 @@ any sweep. Setting `ffuBusyRetry` to `off` (portal config `cleanup.staleOutput`)
 **Released targets first (w6044).** A pass plans and removes the released slots' targets before every slower step (the
 `ffu-slots` scope, `cleanupPass`'s `first` step in `server/staleOutput.ts`): a slot no running or resumable worker holds and
 nothing runs from, taken whole only. On a low pass a settled one goes, with no sweep or size walk; on any other pass one idle
-`ffuSlotIdleDays`. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step, and a held slot is never
-touched in the first step. Right before each rename `ffuSlotBusyNow` (`server/installLeftovers.ts`) reads `slots.json` and
+`ffuSlotIdleDays`. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step (and the first step's second
+part below, w8522), and a held slot is never touched in this part. Right before each rename `ffuSlotBusyNow` (`server/installLeftovers.ts`) reads `slots.json` and
 the process list again: a slot taken since the plan (holder or take time moved), a cargo build or a program in it, or an
 unreadable state keeps the target. With the stale-output mode `dry-run` the step only says its plan; `off` skips it. The
 daemon logs `clean-up: ffu slots first (w6044): N item(s) planned in S s, M removed (G GB): ...`. Why: on BEAST,
 2026-11-26, three released targets held 190.6 GB (49.2, 57.7 and 83.6 GB) while no pass had finished since 2026-11-25
 04:09Z; the 09:10Z low pass was cut off 4 min into its `regular` step, before the ffu rule ran in its `stale` step. Stage 1
 (#1353) only said the plan; stage 2 removes it.
+
+**Slots' stale units in the first step (w8522).** With daemon.json `ffuFirstSweepMode` `on`, the first step gets a second
+part (`cleanupPass`'s `firstSweep`, scope `ffu-slots-sweep`), planned only after the first part's released targets are
+removed, so its slower planning never delays them. It gives every slot the first part did not take whole, held or released,
+the later step's verdicts: the stale-unit sweep (`server/cargoGraphSweep.ts`, units no live fingerprint names), the
+incremental trim and the narrowed windows over `ffuSlotTargetCapGB`. On a low pass it is the low stale step's rule: every
+slot it looks at, held ones included and whatever their size, keeps only the units a workspace build used in the last
+15 minutes. A slot a cargo build or a program runs in is kept and noted for the busy re-check (`ffuBusyRetry`). Its items
+get the same re-check right before the rename as the cap step's (a program running from the slot, or on macOS and Linux a
+process whose working folder is in it); on Windows, which reports no working folder, a build that starts after the plan
+and whose command line names neither the checkout nor the target is not seen again, as in the cap step today. `warn` (the default) plans the same
+and only logs it: `clean-up: ffu slots first, sweep (w8522): N slot item(s) listed, none removed: ...`. `off` skips the part.
+The daemon says the mode in its start line. Why: on m3, 2026-12-05 22:36Z to 2026-12-06 00:42Z, three passes in a row were
+cut off by daemon updates in their `regular` or `own` step (29, 36 and 59 min in) while all three slots were held, so the cap
+step never ran; the targets grew to 10, 25 and 15 GB and the disk fell from 30 to 10 GB free in about an hour (w8520).
+Recovery: set it to `off` and restart the daemon; a unit swept by mistake is rebuilt by the next build in that slot.
 
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
@@ -929,7 +945,12 @@ reachable. Workers off that LAN build as they did before.
   In a test crate of those three crates, writer on and reader off gave 0 of 74, both off 74 of 74 from another checkout, cargo
   home and target (measured on LothDesktop). A clean LothDesktop slot build hit 74 of 74 from the machine folder (measured by
   w8432); that a slot wrote those entries is inferred (slots write since w8290; LothDesktop runs no ffu CI). A slot against a real
-  CI job's entries is still to be measured: CI jobs keep their target warm and rarely rebuild the C/C++ crates.
+  CI job's entries hit 74 of 74 too (measured by w8463, LothDesktop, 2026-12-06 UTC): a repeat.yml job on ffu-lothdesktop-2 (run
+  47585262519, CI's env), on a throwaway probe branch whose `build_gate.sh` built into a clean target with its own sccache server
+  writing into an empty folder, missed 74 C/C++ (74 `-EP` calls and no `-E` in its debug log); a build of the same commit in
+  slot1, into a new empty target, with a READ_ONLY server reading only that folder, hit 74 of 74 C/C++ (stopped once they were
+  done). Both ran on one machine, so the same cl.exe and Windows SDK; across two machines it is not measured. Normal CI
+  jobs keep their target warm and rarely rebuild the C/C++ crates, so they seldom write these entries.
   The slots stay off because of w8218; change the two together. Rust keys do not read the variable: sccache's rust.rs hashes
   CARGO_* and rustc's env-deps, and the test crate's Rust hits were 19 of 23 either way). A slot
   writes the disk level and never the LAN server's (its conf file's WebDAV level is READ_ONLY; the server then says

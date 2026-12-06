@@ -92,7 +92,7 @@ function Remove-DedupRepairAce {
   "removed $RepairTask's ACE from refsdedupsvc ($tsid)"
 }
 $results = Join-Path $dir 'results'
-$actions = if ($Actions.Count) { @($Actions | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) } else { @('mount', 'trim', 'compact', 'detach', 'reboot') + $(if ($PagefileGB -ge 4) { 'pagefile' } else { @() }) }
+$actions = if ($Actions.Count) { @($Actions | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) } else { @('mount', 'trim', 'compact', 'detach') + $(if ($PagefileGB -ge 4) { 'pagefile' } else { @() }) }
 
 if ($Uninstall) {
   # -Actions limits the uninstall too (devdrive.ps1 remove takes deduprepair away this way: its arguments name no VHDX).
@@ -147,6 +147,13 @@ function Register-DedupRepair([string]$appSid) {
 }
 $svc = New-Object -ComObject Schedule.Service
 $svc.Connect()
+# w8513 (lothsahn: "never reboot LothDesktop or BEAST"): the reboot task is no longer one of the defaults, and an install with
+# the defaults takes an earlier one away. -Actions reboot still registers it, and even then the helper refuses to reboot unless
+# an administrator put may-reboot beside it in $dir.
+if (-not $Actions.Count -and (Get-ScheduledTask -TaskName 'ffsb-helper-reboot' -ErrorAction SilentlyContinue)) {
+  Unregister-ScheduledTask -TaskName 'ffsb-helper-reboot' -Confirm:$false
+  'removed the task ffsb-helper-reboot (w8513: no machine reboots unless it opts in)'
+}
 foreach ($a in $actions) {
   $name = "ffsb-helper-$a"
   if ($a -eq 'deduprepair') { Register-DedupRepair $sid; continue }

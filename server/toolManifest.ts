@@ -102,6 +102,7 @@ export const TOOL_MANIFEST = {
   add_machine: { group: 'machines', kinds: [D, R] },
   set_machine_label: { group: 'machines', kinds: [D, R] },
   hold_machine: { group: 'machines', kinds: [D] },
+  machine_settings: { group: 'machines', kinds: [D, P] },
   machine_daemon: { group: 'machines', kinds: [D, R] },
   convert_machine: { group: 'machines', kinds: [D, R] },
   relocate_machines: { group: 'machines', kinds: [D, R] },

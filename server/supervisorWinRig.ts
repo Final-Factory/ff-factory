@@ -91,10 +91,13 @@ export const ELIGIBLE_PS = "param($taskName) [pscustomobject]@{ eligible = $true
 // "hang" for no answer); Nt-Reboot appends to nt.txt and answers as a refused NtShutdownSystem would.
 const FAKE_SHUTDOWN = `function Run-Shutdown($comment) { Add-Content -LiteralPath (Join-Path $F 'shutdown.txt') -Value $comment; $c = Get-Content -LiteralPath (Join-Path $F 'shutdown-code.txt') -Raw -ErrorAction SilentlyContinue; if (-not $c) { return 0 }; if ($c.Trim() -eq 'hang') { return $null }; [int]$c.Trim() }
 function Nt-Reboot { Add-Content -LiteralPath (Join-Path $F 'nt.txt') -Value 'nt'; 'test: NtShutdownSystem answered 0xC0000061' }`;
-const REAL_REBOOT = [/shutdown\.exe'/i, /\[FFSelfReboot\]::Reboot/, /NtShutdownSystem\(/, /DllImport/, /Restart-Computer|InitiateSystemShutdown|ExitWindowsEx/i];
+export const REAL_REBOOT = [/shutdown(?:\.exe)?'?\W{0,8}[-/][rsp]\b/i, /\[FFSelfReboot\]::Reboot/, /::Reboot\(/, /NtShutdownSystem\(/, /DllImport/, /Restart-Computer|Stop-Computer|InitiateSystemShutdown|ExitWindowsEx|Win32Shutdown|-MethodName\s+'?(?:Reboot|Shutdown)|\.Reboot\(\)/i];
 
 interface RigOpts {
   delay?: number;
+  // w8513: whether the machine opted in to rebooting itself (supervisor-may-reboot in its folder); on unless a test says no,
+  // so the w6792 tests below keep testing the guards after it.
+  optIn?: boolean;
   rebootAfterS?: number;
   // The live switch: off (warn only) unless a test asks, whatever SUPERVISOR_REBOOT_LIVE says.
   live?: boolean;
@@ -117,6 +120,7 @@ export function rig(t: { after: (fn: () => void) => void }, plan: string, opts: 
   fs.writeFileSync(path.join(dir, 'plan.txt'), plan);
   fs.writeFileSync(path.join(dir, 'elig.ps1'), NOT_ELIGIBLE_PS);
   fs.writeFileSync(path.join(dir, 'idle.txt'), '99999');
+  if (opts.optIn ?? true) fs.writeFileSync(path.join(dir, win.SUPERVISOR_MAY_REBOOT), '');
   let s = win.supervisorScript(process.execPath, false);
   const swap = (from: string, to: string) => {
     assert.ok(s.includes(from), `the supervisor has ${from}`);

@@ -1393,6 +1393,12 @@ export interface Machine {
    */
   noPlayers?: string;
   /**
+   * w8509: its work settings (noBuildWork, noLoadTests, noGpuWork) as machine_settings set them, with who, why and when. A
+   * setting with no entry takes its default (shared/workSettings.ts WORK_SETTING_DEFAULTS: LothLaptop no load tests and no
+   * GPU work, BEAST no load tests); an entry with on: false turns a default off.
+   */
+  workSettings?: import('./workSettings.ts').WorkSettingsRecord;
+  /**
    * Why it is play-only (w1946, add_machine play_only; docs/machines.md "A play-only timing machine"): it takes no workers,
    * no standing agents and no sandbox, and runs the timed A/B legs other computers build (timed_run, server/timedRuns.ts)
    * under its own exclusive bench ticket. Unset or "": an ordinary computer.
@@ -3908,7 +3914,7 @@ export interface AppState {
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */
-  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string }>;
+  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string; noLoadTests?: string; noGpuWork?: string }>;
   /** Since when each computer has had room, `${kind}:${id}` to epoch ms (w1944): room younger than ROOM_STAND_MS is not yet WRONG. */
   roomSince?: Record<string, number>;
   /** How many more workers each computer with room takes, `${kind}:${id}` (w1944): its room goes to that many queued requests, in queue order. */
@@ -4139,10 +4145,13 @@ export interface PermissionDecisionRequest {
 // ---------------------------------------------------------------- the token vault (docs/vault.md, w512)
 
 /**
+ * `antigravity` (w8013): a person's Google account signed in to Google's Antigravity CLI (`agy`) on the portal, the files agy
+ * wrote at sign-in (vault.ts agyBundleProblem); it runs on the person's Google AI plan, not per-token billing. No run is given
+ * it yet; server/agyAccounts.ts checks it daily with `agy usage`.
  * `gemini` (w8013): a Google Gemini credential, an AI Studio API key on a person's Google account, held for a later Gemini
  * runtime. No run is given it yet (vault.ts `eligible`); server/geminiAccounts.ts checks it with one tiny call a day.
  */
-export type VaultKind = 'claude' | 'github' | 'env' | 'github-app' | 'gemini';
+export type VaultKind = 'claude' | 'github' | 'env' | 'github-app' | 'gemini' | 'antigravity';
 /**
  * The roles a machine run has (config claudeAccounts' names): sandbox workers, standing agents. `releases` (w5551) is no
  * run's: an entry granted to it reaches no agent and is read by the portal only for the daemon's own release jobs
@@ -4213,6 +4222,36 @@ export type GithubAccess = 'read' | 'denied' | 'not-selected' | 'error';
  * quota or reset time for an API key (measured 2026-12-04: no rate-limit headers on a 200); a 429's QuotaFailure names the
  * limit that was hit, and that is all there is. Never its value.
  */
+/** A vault Antigravity CLI sign-in's last check (w8013, server/agyAccounts.ts): `agy usage`, and a one-word prompt when asked. */
+export interface AgyAccountHealth {
+  name: string;
+  owner?: string;
+  email?: string;
+  checkedAt: number;
+  ok: boolean;
+  /** What `agy usage` printed (quota lines), secrets masked, at most 20 lines. */
+  usage?: string[];
+  /** The one-word prompt's model and answer (a sign-in or a forced check only). */
+  model?: string;
+  reply?: string;
+  latencyMs?: number;
+  /** agy refreshed the sign-in during the check and the vault now holds the new files. */
+  refreshed?: boolean;
+  error?: string;
+}
+
+/** The vault page's Antigravity sign-in in progress (server/agySignIn.ts): never holds a code or a token. */
+export interface AgySignInView {
+  id: string;
+  name: string;
+  owner?: string;
+  state: 'starting' | 'link' | 'finishing' | 'done' | 'failed';
+  /** The Google sign-in link the person opens (no secret: the code it gives back needs this sign-in's own verifier). */
+  url?: string;
+  startedAt: number;
+  error?: string;
+}
+
 export interface GeminiAccountHealth {
   name: string;
   fingerprint: string;
@@ -4340,4 +4379,8 @@ export interface VaultView {
   githubApps?: GithubAppHealth[];
   /** The Gemini credentials' last checks (w8013). */
   gemini?: GeminiAccountHealth[];
+  /** The Antigravity CLI sign-ins' last checks (w8013). */
+  antigravity?: AgyAccountHealth[];
+  /** The Antigravity CLI sign-in in progress on the vault page, if any (w8013). */
+  agySignIn?: AgySignInView;
 }

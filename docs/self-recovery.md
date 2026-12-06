@@ -23,7 +23,7 @@ arguments. There is no arbitrary command path.
 | `ffsb-helper-trim` | `Optimize-Volume -ReTrim` on the Dev Drive: free space inside the volume is handed back to the VHDX |
 | `ffsb-helper-compact` | refuses while any `Unity.exe` has a project on the drive; retrim, detach, `Optimize-VHD` (Full with the disk attached read-only, else Pretrimmed), reattach; reports ok only if it reclaimed at least 1 GB. Without the Hyper-V module and with a ReFS volume it refuses up front, without detaching (see the VHDX policy) |
 | `ffsb-helper-detach` | detach the VHDX, for the recovery self-test; refuses while any `Unity.exe` uses the drive |
-| `ffsb-helper-reboot` | a reboot in 2 minutes (`shutdown /a` cancels it). Refused unless automatic logon is set up, and at most once per 6 hours |
+| `ffsb-helper-reboot` | a reboot in 2 minutes (`shutdown /a` cancels it). Since w8513 not installed by default (an install with the defaults removes it), and refused unless an administrator opted the machine in with `%ProgramData%\ffsb-helpers\may-reboot`; also refused unless automatic logon is set up, and at most once per 6 hours |
 | `ffsb-helper-pagefile` | only with `-PagefileGB N`: a fixed pagefile of N GB, from the next boot |
 
 **A worker install's Dev Drive (w900)** uses the same three tasks (`mount`, `trim`, `compact`; the others are not
@@ -36,7 +36,7 @@ Each writes `%ProgramData%\ffsb-helpers\results\<action>.json` (`ok`, `at`, `det
 starts one with `schtasks /run /tn ffsb-helper-<action>` and waits for that file
 (`server/privileged.ts`). Since w510 the only caller is BEAST's daemon's guard, and it starts `ffsb-helper-mount`
 only (`machine/hostGuard.ts`): the portal's `host_recovery` actions that started the others are gone. `trim`,
-`compact`, `detach`, `reboot` and `pagefile` stay installed, for a person to start by hand at BEAST
+`compact`, `detach` and `pagefile` stay installed, for a person to start by hand at BEAST
 (`schtasks /run /tn ffsb-helper-compact`).
 
 `-User` defaults to the account of the app's `ffsb-server` logon task (else the account running the
@@ -60,7 +60,8 @@ logon with Sysinternals Autologon, which stores the password as an LSA secret, n
 Prefer to leave it off and fix what makes reboots necessary. The daemon's supervisor reads the same setup (w6792) to tell a
 machine that comes back by itself after a reboot: on such a machine a daemon still stuck 15 minutes after the stuck state
 began, with no working daemon brought back, reboots the machine, and the portal shows when and why ([machines.md](machines.md),
-"A machine that reboots itself").
+"A machine that reboots itself"). Since w8513 both are opt-in per machine and off everywhere by default (lothsahn: "never
+reboot LothDesktop or BEAST").
 
 ## 2. The host guard (`server/hostHealth.ts`)
 

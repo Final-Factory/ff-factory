@@ -1,6 +1,6 @@
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
-import { noBuildWorkOf } from '../shared/noBuildWork.ts';
+import { kindBarOf, setWorkSettingsSource, settingSays } from '../shared/workSettings.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
@@ -38,7 +38,7 @@ import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
 import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
 import { sanitizeSteamClient, steamLabel } from '../shared/steam.ts';
-import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine } from '../shared/selfReboot.ts';
+import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine, type SelfRebootInfo } from '../shared/selfReboot.ts';
 import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
@@ -251,9 +251,9 @@ export function noPlayersOf(m: Pick<Machine, 'id' | 'noPlayers'>): string | unde
   return m.noPlayers !== undefined ? m.noPlayers.trim() || undefined : NO_PLAYERS[m.id];
 }
 
-// w8420: NO_BUILD_WORK and noBuildWorkOf live in shared/noBuildWork.ts (no imports), so a light module such as
-// server/machinePin.ts reads them without loading this one (CI's identity check runs without node_modules).
-export { NO_BUILD_WORK, noBuildWorkOf } from '../shared/noBuildWork.ts';
+// w8509: the work settings (noBuildWork, noLoadTests, noGpuWork) live in shared/workSettings.ts (no imports), read from each
+// machine's record (Machine.workSettings, set with machine_settings) over WORK_SETTING_DEFAULTS.
+export { WORK_SETTING_DEFAULTS, noBuildWorkOf, noGpuWorkOf, noLoadTestsOf, workBarsOf } from '../shared/workSettings.ts';
 
 /**
  * Why placement sends no timed work to a machine (w1861, w4621): its own no-timed-runs reason, else its no-players one, since
@@ -264,9 +264,9 @@ export { NO_BUILD_WORK, noBuildWorkOf } from '../shared/noBuildWork.ts';
 export function timedPlacementRefusalOf(m: Pick<Machine, 'id' | 'noTimedRuns' | 'noPlayers'>): string | undefined {
   const no = noTimedRunsOf(m);
   if (no) return no;
-  // w8420: timed work is build and test work
-  const nb = noBuildWorkOf(m);
-  if (nb) return `it takes no build or test work: ${nb}`;
+  // w8420, w8509: timed work is build work, GPU work (built players) and a load test
+  const bar = kindBarOf(m, 'timed');
+  if (bar) return `it ${settingSays(bar.key)}: ${bar.why}`;
   const np = noPlayersOf(m);
   return np ? `it runs no game players, and a timed leg runs them: ${np}; w4621` : undefined;
 }
@@ -585,6 +585,8 @@ export class MachineManager {
     this.cfg = cfg;
     this.store = store;
     this.sessions = sessions;
+    // w8509: the work settings read each machine's own entries (machine_settings) over the defaults
+    setWorkSettingsSource((id) => this.store.machines.get(id)?.workSettings);
     sessions.placeFull = (s) => this.placeFull(s);
     this.tokensFile = machineTokensFile(cfg.dataDir);
     this.joins = new JoinCodes(machineJoinsFile(cfg.dataDir));
@@ -1013,6 +1015,11 @@ export class MachineManager {
   readonly joins: JoinCodes;
   /** A machine has been offline OFFLINE_ALERT_MS with work waiting on it (w1249; wired by index.ts: the orchestrator and a push). */
   offlineAlert?: (machineId: string, title: string, text: string) => void;
+  /**
+   * w8521 (lothsahn: "if it can't be killed, alert instead"): a daemon its supervisor could not end, or a stuck episode it gave
+   * up on without a reboot (wired by index.ts like offlineAlert: the orchestrator and a push). Once per pid, once per episode.
+   */
+  stuckAlert?: (machineId: string, title: string, text: string) => void;
   /** The machines offlineAlert told about, with when they went offline, until they are back. */
   private offlineAlerted = new Map<string, number>();
   /**
@@ -1381,10 +1388,10 @@ export class MachineManager {
     const m = this.store.machines.get(id);
     // w1894: no timed leg starts while a person plays there (it would time their game, and its turn would close nothing new)
     const play = this.personPlayOf(id);
-    const nb = noBuildWorkOf(id);
-    const why = (m && noTimedRunsOf(m)) || (nb ? `it takes no build or test work: ${nb}` : undefined) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
+    const bar = kindBarOf(id, 'timed');
+    const why = (m && noTimedRunsOf(m)) || (bar ? `it ${settingSays(bar.key)}: ${bar.why}` : undefined) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
     if (!why) return undefined;
-    const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o) && !noBuildWorkOf(o));
+    const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o) && !kindBarOf(o, 'timed'));
     const elsewhere = [...others.filter((o) => this.isOnline(o.id)), ...others.filter((o) => !this.isOnline(o.id))].map((o) => o.id);
     return { why, elsewhere };
   }
@@ -1629,8 +1636,24 @@ export class MachineManager {
     const since = Math.min(this.offlineSince.get(m.id) ?? now, Date.parse(m.lastSeen ?? '') || now);
     if (now - since < OFFLINE_ALERT_MS.value) return;
     const stranded = this.strandedOn(m.id);
-    if (!stranded.length) return;
+    // w8521: one whose daemon was last seen stuck needs a person even with no work on it. A daemon left behind beside a working
+    // one (abandoned alone) is told when it happens (alertStuck); offline then is the ordinary case below.
+    const stuck = m.selfReboot?.stuckSince ? m.selfReboot : undefined;
+    if (!stranded.length && !stuck) return;
     this.offlineAlerted.set(m.id, since);
+    if (stuck) {
+      const pids = stuck.abandoned?.map((a) => a.pid) ?? [];
+      this.offlineAlert?.(
+        m.id,
+        `${m.name ?? m.id} offline for ${minutesText(now - since)}: its daemon was stuck`,
+        `[machines] ${m.id} has been offline for ${minutesText(now - since)} (since ${new Date(since).toISOString().slice(0, 16)}Z), and the last its daemon said was that it was stuck` +
+          `${stuck.stuckSince ? ` since ${stuck.stuckSince}` : ''}${pids.length ? `, with daemon process(es) its supervisor could not end still running (pid ${pids.join(', ')})` : ''}. ` +
+          `A daemon process would not end: this is not sleep or the network. FF Factory does not reboot a machine that has not opted in (w8513). ` +
+          `A person at ${m.id} needs to end the stuck node.exe process (Task Manager, as an administrator) or restart the machine.` +
+          (stranded.length ? ` Work waiting on it: ${stranded.join(', ')}; place it on another machine that fits, or leave it Queued.` : ''),
+      );
+      return;
+    }
     const titles = stranded.map((sid) => {
       const t = this.handle(sid)?.info.title;
       return t ? `${sid} "${t.length > 60 ? t.slice(0, 59) + '…' : t}"` : sid;
@@ -1642,6 +1665,32 @@ export class MachineManager {
         `Nothing runs there until its daemon is back. It may be asleep, off the network, or restarted after a crash and waiting at its login screen (a Mac with FileVault waits for its person to log in). ` +
         `Place the work on another machine that fits, or leave it Queued: it starts there by itself when it is back. Ask nobody to bring it online (w2147, lothsahn: "Use and schedule resources based on what you have. Don't ask for permission").`,
     );
+  }
+
+  /**
+   * w8521: tell a person, once each, about a daemon its supervisor could not end (a pid in `abandoned` it did not list before,
+   * including when a fresh daemon linked beside it) and about a stuck episode the supervisor gave up on without rebooting.
+   */
+  private alertStuck(id: string, name: string, now: SelfRebootInfo, was: SelfRebootInfo | undefined) {
+    const known = new Set((was?.abandoned ?? []).map((a) => `${a.pid}@${a.since}`));
+    for (const a of now.abandoned ?? []) {
+      if (known.has(`${a.pid}@${a.since}`)) continue;
+      this.stuckAlert?.(
+        id,
+        `${name}: a daemon process would not end (pid ${a.pid})`,
+        `[machine ${id}] Its supervisor could not end daemon pid ${a.pid} (${a.why}); left behind at ${a.since}, it still runs, and a fresh daemon was started beside it. ` +
+          `Nothing in FF Factory ends it: its supervisor does not try again, and no reboot follows while a daemon works (w8513). ` +
+          `A person at ${id} needs to end pid ${a.pid} (Task Manager or taskkill /F /PID ${a.pid}, as an administrator) or restart the machine.`,
+      );
+    }
+    if (now.skip && now.stuckSince && !(was?.skip && was.stuckSince === now.stuckSince)) {
+      this.stuckAlert?.(
+        id,
+        `${name}: its daemon was stuck, and its supervisor held back a reboot`,
+        `[machine ${id}] Its daemon has been stuck since ${now.stuckSince}, and its supervisor held back a reboot: ${now.skip.why}. ` +
+          `A daemon has linked again since (it sent this); a daemon process its supervisor could not end is told on its own, with its pid.`,
+      );
+    }
   }
 
   // ---------------------------------------------------------------- daemon versions
@@ -2210,7 +2259,7 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...m };
     const token = stageMachineToken(this.cfg.dataDir, m.id);
     this.store.putMachine(machine);
     return { machine, token };
@@ -3626,6 +3675,7 @@ export class MachineManager {
         if (!was || selfRebootEligibility(was) !== selfRebootEligibility(selfReboot)) console.log(`machine ${id}: ${selfRebootEligibility(selfReboot)}`);
         if (selfReboot.last && (!was?.last || selfRebootEventLine(selfReboot.last) !== selfRebootEventLine(was.last))) console.log(`machine ${id}: ${selfRebootEventLine(selfReboot.last)}`);
         if (selfReboot.skip && selfReboot.skip.why !== was?.skip?.why) console.log(`machine ${id}: self-reboot held: ${selfReboot.skip.why}`);
+        this.alertStuck(id, m.name ?? id, selfReboot, was);
         return;
       }
       case 'self_update_ack':

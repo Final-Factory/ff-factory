@@ -32,6 +32,8 @@ import type {
   TranscriptEvent,
   VaultEntryMeta,
   VaultView,
+  AgySignInView,
+  AgyAccountHealth,
   WorkPriority,
 } from '../../shared/types';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
@@ -181,6 +183,11 @@ export const api = {
   refreshUsage: () => request<{ started: boolean; machines: number }>('POST', '/api/usage/refresh'),
   // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
   vault: () => request<VaultView>('GET', '/api/vault'),
+  // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
+  agySignInStart: (name: string, owner?: string) => request<{ signIn: AgySignInView }>('POST', '/api/vault-agy/start', { name, owner }),
+  agySignInCode: (id: string, code: string) => request<{ signIn: AgySignInView; health?: AgyAccountHealth; vault: VaultView }>('POST', `/api/vault-agy/${id}/code`, { code }),
+  agySignInCancel: () => request<VaultView>('POST', '/api/vault-agy/cancel', {}),
+  agyRecheck: () => request<VaultView>('POST', '/api/vault-agy/check', {}),
   /** Probe every GitHub token and the portal's login again now (w904); ran false when the last one was under 30 s ago. */
   githubRecheck: () => request<{ ran: boolean }>('POST', '/api/github/recheck'),
   vaultAdd: (e: Pick<VaultEntryMeta, 'name' | 'kind' | 'share' | 'roles' | 'machines'> & { env?: string; owner?: string; email?: string; value: string; appId?: string; appOwners?: string[]; uninstallOthers?: boolean }) => request<VaultView>('POST', '/api/vault', e),

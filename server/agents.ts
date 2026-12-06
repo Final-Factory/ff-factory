@@ -73,7 +73,8 @@ import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
-import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
+import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, settingSays, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
+import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
 import { describeTurnTimings, turnTimings } from './turnTiming.ts';
@@ -142,7 +143,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -1118,16 +1119,9 @@ export class Agents {
         const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
         return open.length > 0 && open.every((w) => needsOf(w) === 'agent');
       },
-      // w8420: agent work that still builds or tests (FFU, a pair run, a timed leg, window work) is not resumed on a
-      // computer that takes no build or test work.
-      buildWork: (info) => {
-        const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
-        for (const w of open) {
-          const what = buildWorkOf(w);
-          if (what) return what;
-        }
-        return undefined;
-      },
+      // w8420, w8509: agent work its computer's work settings bar (FFU, a pair run, a timed leg, window work under
+      // noBuildWork; GPU work under noGpuWork; load tests under noLoadTests) is not resumed there.
+      barredWork: (info) => this.workBarOfWorker(info, info.machineId),
       reserved: (id) => this.builds.seats(id),
       seats: (id) => {
         const m = store.machines.get(id);
@@ -1438,16 +1432,16 @@ export class Agents {
             message_pair: async (a) => this.messagePair(info, a),
             unity: async (a) => {
               // w8420: no editor starts on a computer that takes no build or test work (a compile, a window).
-              const nbU = a.action === 'start' || a.action === 'restart' ? noBuildWorkOf(m.id) : undefined;
-              if (nbU) return `Refused: ${noBuildWorkText(m.id, nbU, 'a Unity editor (a compile and a window)')}.`;
+              const nbU = a.action === 'start' || a.action === 'restart' ? kindBarOf(m.id, 'editor') : undefined;
+              if (nbU) return `Refused: ${workBarText(m.id, nbU)}.`;
               const benched = a.action === 'start' || a.action === 'restart' ? this.liveBenchWait(info, m.id, 'start its editor') : undefined;
               // clear_batch carries the worker's session: its own stalled builds go by the owner rules (w1874).
               const out = benched ?? machines.unity(m.id, a.action as 'status' | 'start' | 'stop' | 'restart' | 'clear_batch', a.force === true, sb, info.id);
               return a.action === 'start' || a.action === 'restart' || a.action === 'stop' ? this.noteEditorStart(info.id, m.id, sb, out) : out;
             },
             live_view: async (a) => {
-              const nbL = a.action === 'start' ? noBuildWorkOf(m.id) : undefined;
-              if (nbL) return `Refused: ${noBuildWorkText(m.id, nbL, 'Live view work (an editor with a window)')}.`;
+              const nbL = a.action === 'start' ? kindBarOf(m.id, 'editor', 'Live view work (an editor with a window)') : undefined;
+              if (nbL) return `Refused: ${workBarText(m.id, nbL)}.`;
               if (!this.liveHub) return 'The live view is off on this portal.';
               const benched = a.action === 'start' ? this.liveBenchWait(info, m.id, 'start a Live view', true) : undefined;
               if (benched) return benched;
@@ -4402,6 +4396,63 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /**
+   * w8509: machine `id`'s three work settings read back live (never the arguments just given): each on or off, whether a
+   * person's orchestrator or the dispatcher set it (who, when, why) or it is the default.
+   */
+  workSettingsLine(id: string): string {
+    const m = this.store.machines.get(placeId(id));
+    const parts = WORK_SETTINGS.map((k) => {
+      const e = m?.workSettings?.[k];
+      const on = !!workSettingOf(placeId(id), k);
+      if (e) return `${k} ${on ? 'ON' : 'off'} (set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why})`;
+      const d = Object.hasOwn(WORK_SETTING_DEFAULTS, placeId(id)) ? WORK_SETTING_DEFAULTS[placeId(id)]![k] : undefined;
+      return d ? `${k} ON (default: ${d})` : `${k} off`;
+    });
+    return `work settings (w8509, machine_settings): ${parts.join('; ')}`;
+  }
+
+  /**
+   * w8509: set, clear or read machine `a.machine`'s work settings (machine_settings). `value` on or off sets an entry with
+   * who, why and when, kept on the machine record (it persists across portal restarts); default removes the entry so the
+   * default holds again. It steers only new work, from the next placement on: no running worker is ended or moved by it.
+   * Throws on a refusal. Answers the live read-back.
+   */
+  machineSettings(a: { machine: string; setting?: WorkSettingKey; value?: 'on' | 'off' | 'default'; why?: string }, by: string): string {
+    const mm = this.machines;
+    const m = mm.require(placeId(a.machine));
+    if (a.setting === undefined && a.value === undefined) return this.workSettingsLine(m.id);
+    if (!a.setting || !a.value) throw new Error('machine_settings: a change takes setting and value (on, off or default); with neither it reads them back');
+    if (!a.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
+    const was = !!workSettingOf(m.id, a.setting);
+    const rest = { ...(m.workSettings ?? {}) };
+    delete rest[a.setting];
+    const at = (this.orchestrators?.now() ?? new Date()).toISOString();
+    const next = a.value === 'default' ? rest : { ...rest, [a.setting]: { on: a.value === 'on', why: a.why!.trim(), by, at } };
+    mm.update(m.id, { workSettings: Object.keys(next).length ? next : undefined });
+    const now = !!workSettingOf(m.id, a.setting);
+    console.log(`[machines] ${m.id} ${a.setting} ${a.value === 'default' ? 'back to its default' : a.value} by ${by}${a.why?.trim() ? `: ${a.why.trim()}` : ''} (was ${was ? 'on' : 'off'}, now ${now ? 'on' : 'off'}; w8509)`);
+    if (was && !now) this.orchestrators?.capacityMayHaveFreed(`${m.id}'s ${a.setting} turned off`);
+    return `${m.id}: ${a.setting} is ${now ? 'ON' : 'off'} now (was ${was ? 'on' : 'off'}). It steers new work from the next placement on; workers already there go on.\n${this.workSettingsLine(m.id)}`;
+  }
+
+  /**
+   * w8420, w8509: the first of worker `info`'s open requests that computer `machine`'s work settings bar (barredWorkOf), or,
+   * when it serves none, its game work (kindBarOf 'game'); undefined when nothing it does is barred there.
+   */
+  workBarOfWorker(info: SessionInfo, machine: string | undefined): WorkBar | undefined {
+    if (!machine) return undefined;
+    const bars = workBarsOf(machine);
+    if (!Object.keys(bars).length) return undefined;
+    const open = this.workIdsOf(info, this.workByWorker, this.workByWorker && this.store.work).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
+    if (!open.length) return kindBarOf(machine, 'game', 'game work');
+    for (const w of open) {
+      const bar = barredWorkOf(bars, w);
+      if (bar) return bar;
+    }
+    return undefined;
+  }
+
+  /**
    * w5895: machine `id`'s hold read back live from placement() and the store (never the arguments just given): held or NOT
    * held, its exceptions, and every excepted or resuming worker that is not running there now, with when it resumes.
    */
@@ -5139,7 +5190,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6774 (review w6773, nit 4): placed as start_agent places it: where its .github/workflows push is allowed, and a Live
     // view, a player build or timed work on the computers that come first for it.
     const workflows = changesWorkflows(`${w.title}\n${w.brief}\n${w.repo ?? ''}\n`);
-    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => !pin?.ids?.length || namesMachine(pin.ids, p.id));
+    // w8509 second review: never a computer whose work settings bar it (startMoved would refuse it, and the restart wait 10 minutes)
+    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
     const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isCargoRepo(w.repo) && !w.pair), kind, workflows, first);
@@ -5524,7 +5576,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // w5942: a computer whose daemon just refused a start at its cap is no target, whatever the portal's count says.
     for (const [id, why] of Object.entries(this.moveGuard.refusals(Date.now()))) if (id !== placeId(info.machineId!)) held[id] ??= why;
-    const noBuild = noBuildWorkOf(info.machineId!);
+    // w8509 review: a computer whose work settings bar this worker's work is no move target (resumeMove reads held as unfit)
+    for (const m of this.store.machines.values()) {
+      if (m.id === placeId(info.machineId!) || held[m.id]) continue;
+      const bar = this.workBarOfWorker(info, m.id);
+      if (bar) held[m.id] = workBarText(m.id, bar);
+    }
+    // w8509: only a setting that bars this worker's own work moves a branchless worker off its computer
+    const noBuild = this.workBarOfWorker(info, info.machineId)?.why;
     return {
       machine: info.machineId!,
       released: !!r,
@@ -5958,6 +6017,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private async startMoved(info: SessionInfo, w: WorkItem, to: string, why: string, hold: string, branch: string | undefined, lead: string | undefined, hb: HandBack): Promise<string> {
     const m = this.store.machines.get(to);
     if (!m) throw new Error(`${to} is not known`);
+    // w8509 review: no move or lost-worker restart puts work on a computer whose work settings bar it
+    const bar = barredWorkOf(workBarsOf(to), w);
+    if (bar) throw new Error(`${workBarText(to, bar)}: ${w.id} is not moved there`);
     const agent = needsOf(w) === 'agent';
     const seats = poolSettingsOf(m)?.maxAgentsPerSandbox ?? 2;
     const live = (id: string) => !!this.sessions.sessions.get(id)?.live;
@@ -6493,8 +6555,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (held) throw new Error(`${held}; ${sessionId} stays on ${from}`);
     // w8420: nothing is moved to a computer that takes no build or test work (game work never has room there), checked before
     // a pin is saved so a refused move leaves none
-    const nbTo = noBuildWorkOf(target);
-    if (nbTo) throw new Error(`${target} takes no build or test work (${nbTo}): workers are not moved there; ${sessionId} stays on ${from}`);
+    const nbTo = this.workBarOfWorker(info, target);
+    if (nbTo) throw new Error(`${workBarText(target, nbTo)}: this worker is not moved there; ${sessionId} stays on ${from}`);
     // w2544: the person named this computer: each request it serves is pinned there, so the timing order lets it go.
     if (pinWords?.trim()) for (const w of this.openWorkOf(info)) this.orchestrators.pinByPerson(w, target, pinWords);
     const awayNo = this.openWorkOf(info).map((w) => this.awayProblem(target, w)).find(Boolean);
@@ -7127,7 +7189,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const extra = (m.protectedPaths ?? []).filter((p) => p !== m.repoPath);
     // w8420: a worker on a computer that takes no build or test work is told so in its first words
     const nbWhy = noBuildWorkOf(m);
-    const noBuildLine = nbWhy ? `\n\n**This computer takes no build or test work** (w8420: ${nbWhy}). Work here only by reading: no build (cargo, Unity, npm run build, a player), no test run (npm test, cargo test, EditMode or PlayMode tests), no timing or bench run, no game player and nothing that draws a window. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '';
+    const bars = workBarsOf(m);
+    const noBuildLine = (nbWhy ? `\n\n**This computer takes no build or test work** (w8420: ${nbWhy}). Work here only by reading: no build (cargo, Unity, npm run build, a player), no test run (npm test, cargo test, EditMode or PlayMode tests), no timing or bench run, no game player and nothing that draws a window. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noGpuWork ? `\n\n**This computer takes no GPU work** (noGpuWork, w8509: ${bars.noGpuWork}). CPU builds and tests, cargo and npm builds and tests are fine here. Nothing that runs on its GPU: no Unity editor (a game sandbox, play mode, EditMode or PlayMode tests in an editor), no game player or FFU window, no player build, no screenshot, capture or window, no timed or bench run. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noLoadTests ? `\n\n**This computer takes no load tests** (noLoadTests, w8509: ${bars.noLoadTests}). No load, stress, soak or CPU-saturation test, no busy loop or repeat loop that pins every core. Ordinary builds and tests are fine. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '');
     const hostLine = m.local
       ? `\n- This ${mac} is also FF Factory's own host: it runs the portal (the dashboard) and ${extra.length ? `the protected paths ${extra.map((p) => `\`${p}\``).join(', ')} (among them the live multiplayer game other agents are playing)` : 'other work'}. Never read-modify-write a protected path, never touch its Unity editor or its processes, and never stop FF Factory's processes (node, claude): the harness blocks writes and shell commands that name them.`
       : '';
@@ -7683,8 +7746,8 @@ A report is for a person who asked for one, and people want very few. File one w
       const drained = drainOf(m, this.orchestrators.now().getTime()) && !namesMachine(this.pinOf(w)?.ids, placeId(l.machine)) ? holdReason(l.machine, this.placement(), [w.id]) : undefined;
       if (drained) throw new Error(`${leg}: ${drained}. Nothing was started.`);
       // w8420: a pair leg runs a game player: never on a computer that takes no build or test work, pinned or not
-      const noBuild = noBuildWorkOf(l.machine);
-      if (noBuild) throw new Error(`${leg}: ${noBuildWorkText(l.machine, noBuild, 'a pair run (game players on two computers)')}. Nothing was started.`);
+      const noBuild = kindBarOf(l.machine, 'players');
+      if (noBuild) throw new Error(`${leg}: ${workBarText(l.machine, noBuild)}. Nothing was started.`);
       if (w.pair?.avoid?.includes(l.machine)) throw new Error(`${leg}: ${w.id} is a retry of ${w.pair.retryOf ?? 'a pair run'}, whose leg failed on ${l.machine}: its legs go on other computers (w2041). Nothing was started.`);
       try {
         this.sharedSandboxProblem(l.ref, undefined, w.id, false, 'game');
@@ -8394,8 +8457,9 @@ A report is for a person who asked for one, and people want very few. File one w
         ...(timedPlacementRefusalOf(m) ? { noTimedRuns: timedPlacementRefusalOf(m) } : {}),
         // It runs no game players (w4621): no pair-run leg goes there either.
         ...(noPlayersOf(m) ? { noPlayers: noPlayersOf(m) } : {}),
-        // It takes no build or test work (w8420, LothLaptop): no game room, no ffu slot, no timed, player or window work.
-        ...(noBuildWorkOf(m) ? { noBuildWork: noBuildWorkOf(m) } : {}),
+        // Its work settings (w8420, w8509): noBuildWork (no game room, no ffu slot, no timed, player or window work),
+        // noLoadTests (no load test, no timed run), noGpuWork (no editor, player, window or timed run).
+        ...workBarsOf(m),
         // When it dropped, while offline (w2048): a timed leg waits out a blip, not an outage.
         ...(!this.machines.isOnline(m.id) && m.lastSeen ? { offlineSince: m.lastSeen } : {}),
       });
@@ -8916,9 +8980,8 @@ A report is for a person who asked for one, and people want very few. File one w
             const pinOn = this.machineOf(a.sandbox, a.machine);
             // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
             // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
-            const noBuild = pinOn ? noBuildWorkOf(pinOn) : undefined;
-            const buildWhat = noBuild ? (a.pair_sandboxes?.length ? 'a pair run (game players on two computers)' : buildWorkOf(w ? { ...w, needs } : undefined, a.prompt)) : undefined;
-            if (noBuild && buildWhat) throw new Error(`${noBuildWorkText(pinOn!, noBuild, buildWhat)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
+            const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt);
+            if (noBuild) throw new Error(`${workBarText(pinOn!, noBuild)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
             if (a.pin_words?.trim()) {
               if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
               this.orchestrators.pinByPerson(w, pinOn, a.pin_words);
@@ -9158,9 +9221,8 @@ ${w.repo ?? ''}
             const reserved = item && !linked ? this.reservedProblem(w.info.machineId, item) : undefined;
             if (reserved) throw new Error(reserved);
             // w8420: nor is build or test work handed to a worker on a computer that takes none (LothLaptop)
-            const nbHere = item ? noBuildWorkOf(w.info.machineId) : undefined;
-            const nbWhat = nbHere && item ? buildWorkOf(item, text) : undefined;
-            if (nbHere && nbWhat) throw new Error(`${noBuildWorkText(w.info.machineId!, nbHere, nbWhat)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
+            const nbHere = item && w.info.machineId ? barredWorkOf(workBarsOf(w.info.machineId), item, text) : undefined;
+            if (nbHere) throw new Error(`${workBarText(w.info.machineId!, nbHere)}. Start a worker for ${item!.id} on another computer with start_agent, or leave it Queued.`);
             // A request the worker is not on (w740): related to what it did, it goes to this session (a fix for what it shipped,
             // the next step, a correction to its PR); unrelated, it starts a NEW session in the same sandbox. Related means a
             // concrete signal (Orchestrators.relationTo); nothing tying them is unrelated. The dispatcher may overrule either
@@ -9850,6 +9912,8 @@ ${w.repo ?? ''}
       ...(this.machines.personPlayOf(m.id) ? [`  playing: ${playLine(this.machines.personPlayOf(m.id)!)}`] : []),
       // Reserved for higher work (w1643, config placement.minPriority): who may be placed here.
       ...(this.reservedLine(m.id) ? [this.reservedLine(m.id)!] : []),
+      // w8509: its work settings (noBuildWork, noLoadTests, noGpuWork), on or off, set or default.
+      `  ${this.workSettingsLine(m.id)}`,
       // w5895: its hold, read back live, and a hold its person asked for that nobody set yet.
       ...(Object.keys(this.placement().hold ?? {}).some((k) => placeId(k) === m.id) ? [`  hold: ${this.holdReadbackOf(m.id).replace(/\n/g, '\n  ')}`] : []),
       ...this.unsetHoldAsks(m.id).map((l) => `  ${l}`),
@@ -10148,6 +10212,17 @@ ${w.repo ?? ''}
           work_id: z.string().optional().describe('The request (w12) whose person asked for it; its hold ask (update_work hold) is then marked set.'),
         },
         wrap(async ({ machine, action, words, who, hours, except, resumes, work_id }) => this.holdMachine({ machine, action, words, who, hours, except, resumes }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`, work_id)),
+      ),
+      tool(
+        'machine_settings',
+        "Read or change a computer's work settings (w8509; lothsahn: \"you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change\"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. With only machine it reads them back.",
+        {
+          machine: z.string(),
+          setting: z.enum(WORK_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
+          value: z.enum(['on', 'off', 'default']).optional().describe('on or off sets it (an off entry turns a default off); default removes the entry so the default holds again.'),
+          why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
+        },
+        wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),
       ),
       tool(
         'machine_daemon',

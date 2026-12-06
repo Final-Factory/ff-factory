@@ -148,6 +148,7 @@ test('w6000: ops_worker machine_update daemon_tmpdir reaches the installer on ev
  * temp moved (machine/daemonTemp.ts), os.tmpdir() in daemon code is <root>/tmp-daemon, so "the daemon" below is inside ffw.
  */
 const CENSUS: Record<string, [number, string]> = {
+  'server/agyAccounts.ts': [2, "mkdtemp in the portal's data folder (cfg.dataDir): the agy download's stage and each Antigravity CLI sign-in's own HOME (w8013), removed after use"],
   'server/sessionGit.ts': [9, "w8269: comments on Git Bash's /tmp mount, and '/tmp' as cygpath's msys path argument (probeSessionTmp asks which Windows folder a session's /tmp is); nothing is written there"],
   'machine/daemonTemp.ts': [16, 'the move itself: reads os.tmpdir() to keep it in FF_SYSTEM_TMPDIR, and names it in comments and log lines; defines systemTempDir, systemTempEnv and editorSystemTempEnv'],
   'machine/benchQueue.ts': [1, 'a bench status file with no root (w5834): os.tmpdir(), the daemon\'s own <root>/tmp-daemon once moved'],
