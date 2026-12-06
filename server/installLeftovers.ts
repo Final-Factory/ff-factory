@@ -1064,7 +1064,20 @@ export async function linkOnPath(root: string, p: string, walk: boolean, realRoo
     }
     for (const e of ents) {
       const c = path.join(d, e.name);
-      if (e.isSymbolicLink()) return `${c} is a link or junction`;
+      // review of #2045: a slot target holds harmless links of its own (sdl3-sys's CMake install: out/lib/libSDL3.dylib ->
+      // libSDL3.0.dylib); a link whose real path stays inside the item is allowed and not followed, as is a dangling one off
+      // Windows (rm unlinks a link there). Anything else, or unreadable, refuses.
+      if (e.isSymbolicLink()) {
+        let rl: string | null;
+        try {
+          rl = await fs.promises.realpath(c);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return `${c}: a link whose real path is unreadable (${errCode(err)})`;
+          rl = null;
+        }
+        if (rl === null ? process.platform !== 'win32' : within(rl, want(p))) continue;
+        return `${c} is a link or junction${rl ? ` to ${rl}` : ''}`;
+      }
       if (!e.isDirectory()) continue;
       try {
         const rc = await fs.promises.realpath(c);

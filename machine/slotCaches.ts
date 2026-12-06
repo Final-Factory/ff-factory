@@ -1263,19 +1263,23 @@ export class SlotCaches {
       let total = 0;
       // review w8594 3: measured off the loop (a dead clone is 80k to 110k files; entrySize's walk blocked 8 to 13 s each)
       const sizes: number[] = [];
-      for (const f of fresh) sizes.push(await (this.d.sizeOf ?? treeBytes)(f.dir).catch(() => 0));
+      // review of #2045 N3: the kept line is said inside the gone lane, so it is not sized (warn sizes with the lane let go)
+      if (!keep) for (const f of fresh) sizes.push(await (this.d.sizeOf ?? treeBytes)(f.dir).catch(() => 0));
       const parts = fresh.map((f, i) => {
         this.deadWarned.set(f.id.toLowerCase(), f.touched);
+        if (keep) return `${f.id} (untouched ${hours(f.touched)}, ${f.why})`;
         const b = sizes[i]!;
         total += b;
         return `${f.id} ${(b / 2 ** 30).toFixed(1)} GB (untouched ${hours(f.touched)}, ${f.why})`;
       });
       said = keep
-        ? `slot caches: on, kept warn-only: ${fresh.length} idle light folder cache${fresh.length === 1 ? "" : "s"}, ${(total / 2 ** 30).toFixed(1)} GB on paper: ${parts.join(", ")}; ${keep} (w8623)`
+        ? `slot caches: on, kept warn-only: ${fresh.length} idle light folder cache${fresh.length === 1 ? "" : "s"}: ${parts.join(", ")}; ${keep} (w8623)`
         : `slot caches: warn: would remove ${fresh.length} dead slot cache${fresh.length === 1 ? "" : "s"}, ${(total / 2 ** 30).toFixed(1)} GB on paper (block-cloned or hard-linked files free less): ${parts.join(", ")}; no worker runs or waits in their sandboxes. daemon.json deadSlotCacheMode "on" removes them, "off" stops this (w8594)`;
       this.d.log(said);
     }
     if (mode === "warn") return said;
+    // review of #2045 N1: a kept cache is not one the daemon removes, so ff-leftovers does not say it is
+    if (warnOnly.length) this.deadIds = this.deadIds.filter((id) => !warnOnly.some((f) => f.id === id));
     const t0 = this.now();
     const removed: string[] = [];
     const failed: string[] = [];
@@ -1312,7 +1316,7 @@ export class SlotCaches {
       // removed it, or nobody ran there yet): ensure() clones it when an agent starts there, so it is not made only to be
       // removed again DEAD_MS later.
       const waitsForEnsure = (s: { id: string; idle: boolean }) =>
-        this.d.deadMode === "on" && s.idle && LIGHT_SANDBOX.test(s.id) && !fs.existsSync(slotCacheDir(this.d.root, s.id));
+        this.d.deadMode === "on" && !this.d.keepIdleListed && s.idle && LIGHT_SANDBOX.test(s.id) && !fs.existsSync(slotCacheDir(this.d.root, s.id));
       const lacking = all.filter(
         (s) => due(s.id) && !waitsForEnsure(s) && missingSlotCaches(this.d.root, s.id).length > 0,
       );
@@ -1329,7 +1333,8 @@ export class SlotCaches {
           due(s.id) &&
           !waitsForEnsure(s) &&
           // review w8594 5: under on an idle light folder's cache is not refreshed: the dead rule takes it once 2 h old
-          !(this.d.deadMode === "on" && LIGHT_SANDBOX.test(s.id)) &&
+          // review of #2045 N2: with keepIdleListed the dead rule keeps them, so they are refreshed as under warn
+          !(this.d.deadMode === "on" && !this.d.keepIdleListed && LIGHT_SANDBOX.test(s.id)) &&
           !this.pruningUv(s.id) &&
           this.now() -
             (readMarker(slotCacheDir(this.d.root, s.id))?.made ?? 0) >

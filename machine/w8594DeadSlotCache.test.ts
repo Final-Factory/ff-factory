@@ -275,7 +275,9 @@ test("w8623 on with keepIdleListed (sharedLock on): an idle listed folder's cach
   assert.match(l ?? "", /removed 1 dead slot cache: agent7/);
   assert.ok(fs.existsSync(slotCacheDir(p.root, "agent3")), "the idle listed folder's cache stays");
   assert.ok(!fs.existsSync(slotCacheDir(p.root, "agent7")), "the gone folder's cache goes");
-  assert.ok(p.log.some((x) => /on, kept warn-only: 1 idle light folder cache, 3\.0 GB on paper: agent3 .*a resumed worker would start cold \(w8623\)/.test(x)), p.log.join("\n"));
+  assert.ok(p.log.some((x) => /on, kept warn-only: 1 idle light folder cache: agent3 .*a resumed worker would start cold \(w8623\)/.test(x)), p.log.join("\n"));
+  assert.deepEqual(p.caches.deadCaches(), [], "a kept cache is not listed as one the daemon removes");
+  assert.ok(!/GB/.test(p.log.find((x) => /kept warn-only/.test(x)) ?? ""), "the kept line is not sized inside the lane");
   const again = await p.caches.pruneDead(list);
   assert.equal(again, undefined, "said once while unchanged");
   assert.ok(fs.existsSync(slotCacheDir(p.root, "agent3")));

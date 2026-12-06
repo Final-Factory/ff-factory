@@ -456,3 +456,28 @@ test('w6291 (review w6301): the warn file is written whole through a rename, and
   assert.ok(JSON.parse(fs.readFileSync(warnFile, 'utf8')).targets);
   assert.deepEqual(fs.readdirSync(path.dirname(warnFile)), ['ffu-runner-sweep-warn.json']);
 });
+
+test('w8623 (review of #2045): a link inside the item that stays inside it passes (sdl3-sys out/lib/libSDL3.dylib); one leading out of the item refuses', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  const lib = path.join(w.target, 'debug', 'build', 'sdl3-sys-1', 'out', 'lib');
+  fs.mkdirSync(lib, { recursive: true });
+  fs.writeFileSync(path.join(lib, 'libSDL3.0.dylib'), 'x');
+  fs.symlinkSync('libSDL3.0.dylib', path.join(lib, 'libSDL3.dylib'));
+  const check = runnerTargetLinksNow(root);
+  assert.equal(await check({ rule: 'ffu-slot-target', path: w.target }), undefined, 'whole: an internal link passes');
+  const run = path.join(w.target, 'debug', 'build', 'sdl3-sys-1');
+  assert.equal(await check({ rule: 'ffu-slot-target', path: w.target, members: [run] }), undefined, 'member: an internal link passes');
+  // a member whose link leads elsewhere in the target (outside the member) refuses: rm of the member keeps what it points at,
+  // but the walk cannot tell that from a junction, so it keeps the item
+  const other = path.join(w.target, 'debug', 'build', 'other-2');
+  fs.mkdirSync(other, { recursive: true });
+  fs.symlinkSync(path.join(w.target, 'debug', 'deps'), path.join(other, 'deps-link'));
+  assert.match((await check({ rule: 'ffu-slot-target', path: w.target, members: [other] })) ?? '', /link or junction is in the target/);
+  if (process.platform !== 'win32') {
+    const dangling = path.join(w.target, 'debug', 'build', 'dangle-3');
+    fs.mkdirSync(dangling, { recursive: true });
+    fs.symlinkSync('missing.dylib', path.join(dangling, 'x.dylib'));
+    assert.equal(await check({ rule: 'ffu-slot-target', path: w.target, members: [dangling] }), undefined, 'a dangling link passes off Windows');
+  }
+});
