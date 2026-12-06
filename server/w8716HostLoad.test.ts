@@ -1,0 +1,89 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { HOST_LOAD, hostLoadCommand, startHostLoadSampler } from '../machine/hostLoad.ts';
+import { MacUnity, type Proc, type UnityDeps } from '../machine/unity.ts';
+
+// w8716: the daemon starts the game repo's host-load sampler beside every sandbox editor it launches, so a start's
+// record holds the machine's load from the editor's first seconds (the game's own editor hook loads only after the
+// script compile whenever the editor assembly is rebuilt).
+
+const REPO = '/Users/u/games/MyGame';
+const BIN = '/Applications/Unity/Hub/Editor/6000.3.19f1/Unity.app/Contents/MacOS/Unity';
+
+function fake(over: Partial<UnityDeps> = {}) {
+  const world = { now: Date.parse('2026-12-06T16:00:00Z'), procs: [] as Proc[], logs: [] as string[], sampled: [] as Array<[string, number, number]> };
+  const deps: UnityDeps = {
+    procs: async () => [...world.procs],
+    kill: () => undefined,
+    launch: (bin, args) => {
+      world.procs.push({ pid: 5010, ppid: 1, cmd: `${bin} ${args.join(' ')}` });
+      return 5010;
+    },
+    exists: () => false,
+    remove: () => undefined,
+    sleep: async (ms) => void (world.now += ms),
+    now: () => world.now,
+    log: (l) => void world.logs.push(l),
+    sampleLoad: (project, pid, t) => {
+      world.sampled.push([project, pid, t]);
+      return 'host load sampled';
+    },
+    ...over,
+  };
+  return { world, u: new MacUnity(REPO, deps, () => BIN) };
+}
+
+test('w8716: the sampler\'s command is the game repo\'s, named by the editor\'s pid, on each platform', () => {
+  const win = hostLoadCommand('V:\\ffw\\sandboxes\\slot3', 4242, 1.04, 'win32', () => true)!;
+  assert.equal(win.bin, 'python');
+  assert.deepEqual(win.args, [
+    'V:\\ffw\\sandboxes\\slot3\\scripts\\host_load.py', '--watch', '--interval', '5', '--max-seconds', '1800',
+    '--out', 'V:\\ffw\\sandboxes\\slot3\\Logs\\host-load-4242.jsonl', '--parent-pid', '4242', '--editor-t', '1.0',
+  ]);
+  for (const platform of ['darwin', 'linux'] as const) {
+    const c = hostLoadCommand(REPO, 77, 0, platform, () => true)!;
+    assert.equal(c.bin, 'python3');
+    assert.equal(c.args[0], `${REPO}/scripts/host_load.py`);
+    assert.equal(c.out, `${REPO}/Logs/host-load-77.jsonl`);
+    assert.equal(c.args.at(-1), '0.0');
+  }
+  assert.deepEqual([HOST_LOAD.INTERVAL_S, HOST_LOAD.MAX_S], [5, 1800]);
+});
+
+test('w8716: a project without the script, or no real pid, gets no sampler', () => {
+  const seen: string[] = [];
+  assert.equal(hostLoadCommand(REPO, 77, 0, 'linux', (p) => (seen.push(p), false)), undefined);
+  assert.deepEqual(seen, [`${REPO}/scripts/host_load.py`]);
+  assert.equal(hostLoadCommand(REPO, 0, 0, 'linux', () => true), undefined);
+  assert.equal(hostLoadCommand(REPO, Number.NaN, 0, 'linux', () => true), undefined);
+  assert.equal(hostLoadCommand(REPO, 77, Number.NaN, 'linux', () => true)!.args.at(-1), '0.0');
+  assert.equal(startHostLoadSampler('/no/such/project/w8716', 77, 0, 'linux'), undefined, 'nothing is spawned, nothing thrown');
+});
+
+test('w8716: start samples the load beside the editor it launched, once the editor is seen', async () => {
+  const { world, u } = fake();
+  assert.match(await u.start(), /Started .*\(pid 5010\)/);
+  assert.deepEqual(world.sampled, [[REPO, 5010, 1]], 'the editor\'s own pid, a second after its launch');
+  assert.deepEqual(world.logs.filter((l) => /host load/.test(l)), [`${REPO}: host load sampled`]);
+});
+
+test('w8716: an editor that never shows, or one already running, starts no sampler', async () => {
+  const gone = fake({ launch: () => 5010 });
+  await gone.u.start();
+  assert.deepEqual(gone.world.sampled, []);
+  const { world, u } = fake();
+  await u.start();
+  await u.start();
+  assert.equal(world.sampled.length, 1, 'the second start found the editor running and launched nothing');
+});
+
+test('w8716: a sampler that cannot start never fails the editor\'s start', async () => {
+  const { u } = fake({
+    sampleLoad: () => {
+      throw new Error('no python');
+    },
+  });
+  assert.match(await u.start(), /Started .*\(pid 5010\)/);
+  const none = fake({ sampleLoad: undefined });
+  assert.match(await none.u.start(), /Started .*\(pid 5010\)/);
+});

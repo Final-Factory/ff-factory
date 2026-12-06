@@ -7,6 +7,7 @@ import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, res
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
 import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
 import { editorStatusDir } from './editorHome.ts';
+import { startHostLoadSampler } from './hostLoad.ts';
 import { scoped } from './linuxScope.ts';
 import { DOTNET_DIR, FF_LANDLOCK, makeDotnetShm } from './writeLock.ts';
 import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
@@ -82,6 +83,11 @@ export interface UnityDeps {
    * with a client already up it joins its channel and licenses.
    */
   licensingClient?(bin: string): Promise<string | undefined>;
+  /**
+   * w8716: start the game repo's host-load sampler beside the editor `pid` of `project`, `editorT` seconds after its
+   * launch (machine/hostLoad.ts); a line for the log when it started. Absent: nothing is sampled.
+   */
+  sampleLoad?(project: string, pid: number, editorT: number): string | undefined;
 }
 
 /** w5630: Unity's licensing client inside the macOS editor app at `bin` (…/Unity.app/Contents/MacOS/Unity). */
@@ -782,6 +788,7 @@ export class MacUnity {
     await this.noAppNap(bin);
     const env = this.envOf();
     const args = ['-projectPath', this.repo, ...(this.logFile ? ['-logFile', this.logFile] : [])];
+    const startedAt = this.d.now();
     const wanted = this.fence?.();
     const seatbelt = this.platform === 'darwin' && isSeatbeltFence(wanted) ? wanted : undefined;
     const landlock = this.platform === 'linux' && isLandlockFence(wanted) ? wanted : undefined;
@@ -852,9 +859,21 @@ export class MacUnity {
       pid = await this.d.launch(bin, args, this.repo, env);
     }
     if (!(fence && fencedBin && this.d.launchFenced)) await this.prepareGitPackages(undefined, env, false);
+    let up: Proc[] = [];
     for (let i = 0; i < 10; i++) {
       await this.d.sleep(1000);
-      if (this.editors(await this.d.procs()).length) break;
+      up = this.editors(await this.d.procs());
+      if (up.length) break;
+    }
+    // w8716: the host's load from the editor's first seconds, for its start record. Named by the editor's own pid (a
+    // fenced launch answers its launcher's), which is the name the game's editor hook looks for.
+    if (up.length && this.d.sampleLoad) {
+      try {
+        const note = this.d.sampleLoad(this.repo, up[0]!.pid, (this.d.now() - startedAt) / 1000);
+        if (note) (this.d.log ?? console.log)(`${this.repo}: ${note}`);
+      } catch {
+        // the editor is up; its start is only not sampled
+      }
     }
     const onNote = seatbelt
       ? this.fenced?.warn
@@ -1005,7 +1024,11 @@ export function winLaunchScript(bin: string, args: string[], cwd: string): strin
 
 /** The real machine: ps, signals and a detached launch on a Mac (and Linux, without App Nap); CIM, taskkill and Start-Process on Windows. */
 export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string) => void = () => undefined): UnityDeps {
-  const base: UnityDeps = { ...realDepsMac(), burstPrefOn: () => ensureBurstPrefOn(realBurstPrefDeps(platform)) };
+  const base: UnityDeps = {
+    ...realDepsMac(),
+    burstPrefOn: () => ensureBurstPrefOn(realBurstPrefDeps(platform)),
+    sampleLoad: (project, pid, editorT) => startHostLoadSampler(project, pid, editorT, platform),
+  };
   if (platform === 'linux') {
     const { noAppNap: _n, launchFenced: _f, licensingClient: _l, ...linux } = base;
     // Each editor in a systemd scope of its own, out of the daemon's cgroup (machine/linuxScope.ts, w2474).
