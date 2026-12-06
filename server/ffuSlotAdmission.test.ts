@@ -178,6 +178,8 @@ test('w8726: the target walk counts files, follows no link, stops at its size ca
   const outside = path.join(base, 'outside');
   fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside, 'big'), Buffer.alloc(8 * 1024 * 1024));
+  // cargo's hard links (deps/ and the profile folder) count once.
+  fs.linkSync(path.join(target, 'debug', 'deps', 'a.rlib'), path.join(target, 'debug', 'a.rlib'));
   let linked = true;
   try {
     fs.symlinkSync(outside, path.join(target, 'link'), 'junction');
@@ -379,7 +381,7 @@ test('w8726 on: `take --wait` leaves the first refusal to the caller while the c
   assert.equal(takeSlotWaiting(a, { branch: 'feat', remote }, 9), 'slot1');
   assert.equal(r.now - t0, 90_000);
   assert.ok(a.said.some((l) => /^ffu-slot: no slot is free; waiting up to 9 min for one \(the disk cannot hold this slot's cold build \(w8726 admission\): needs 14 GB, 20 GB free/.test(l)), a.said.join(''));
-  assert.deepEqual(r.log.map((l) => l.replace(/: needs.*/, '')), ['ffu-slot w8726 admission (on): waits', 'ffu-slot w8726 admission (on): fits'], 'one line when the wait starts and one when it ends: how long it waited');
+  assert.deepEqual(r.log.map((l) => l.replace(/: needs.*/, '')), ['ffu-slot w8726 admission (on): waits', 'ffu-slot w8726 admission (on): waits (after the first clean-up step)', 'ffu-slot w8726 admission (on): fits'], 'one line when the wait starts, one after the clean-up ask, one when it ends: how long it waited');
 });
 
 test("w8726: the daemon's take asks the first clean-up step once for a look the disk refused, then looks again; never for another refusal or without the step", async () => {
@@ -486,4 +488,25 @@ test('w8726: the clean-up runner runs the first step for a take with no pass in 
   assert.deepEqual(alone.slice(1), ['asked low for a take']);
   endPass();
   await pass;
+});
+
+test('w8726 on: a take refused for disk sets no slot aside: a later take of a warm slot on its own branch is not held up behind it', (t) => {
+  const { root, remote } = world(t);
+  const r = rig({ free: 100 });
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const c = deps(root, 'cccc3333', r, { live, max: 2 });
+  assert.equal(takeSlot(c, { branch: 'other', remote }), 'slot1');
+  assert.equal(takeSlot(c, { branch: 'feat', remote }), 'slot2');
+  r.now += 2 * FFU_COLD_PENDING_MS;
+  r.sizes = { slot1: 9, slot2: 0 };
+  releaseSlot(c, { slot: 'slot1' });
+  releaseSlot(c, { slot: 'slot2' });
+  // 18 GB free, 3 above the warning line: slot2 (feat, empty) needs 14, slot1 (other, 9 GB) 5 for a feat take.
+  r.free = 18;
+  const a = deps(root, 'aaaa1111', r, { live, max: 2 });
+  assert.throws(() => takeSlot(a, { branch: 'feat', remote }), DiskShort);
+  assert.equal(readSlotState(root).waiters?.find((w) => w.session === 'aaaa1111')?.disk, true);
+  const b = deps(root, 'bbbb2222', r, { live, max: 2 });
+  assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot1', 'warm on its own branch: handed over, whoever waits for disk');
+  assert.match(r.log.at(-1) ?? '', /warm, nothing to check/);
 });

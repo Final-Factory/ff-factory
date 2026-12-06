@@ -104,6 +104,8 @@ export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: numbe
   const stop = (o.stopGB ?? FFU_COLD_BUILD_GB) * 1024 ** 3;
   let bytes = 0;
   let n = 0;
+  // cargo hard-links its outputs (deps/ and the profile folder): each file is counted once, by its device and inode.
+  const seen = new Set<string>();
   const todo = [dir];
   while (todo.length) {
     const d = todo.pop()!;
@@ -119,7 +121,13 @@ export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: numbe
       if (e.isDirectory()) todo.push(p);
       else if (e.isFile()) {
         try {
-          bytes += fs.statSync(p).size;
+          const st = fs.statSync(p, { bigint: true });
+          const id = st.ino ? `${st.dev}:${st.ino}` : '';
+          if (st.nlink > 1n && id) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+          }
+          bytes += Number(st.size);
         } catch {
           // gone since the listing
         }

@@ -628,8 +628,9 @@ clean-up pass could act. So before `takeLocked` hands a slot over (before any re
 - **what the hand-over is likely to write**: nothing for a target of 3.5 GB or more on the taker's own branch (a warm slot,
   never refused); else a cold build less what the target holds. A cold build is **14 GB, measured on m3 on 2026-12-06**
   (11 to 14 GB into a fresh target; 20 to 24 GB over a long session), **a guess on every other machine**. The target is
-  sized by a walk of at most 2 s that follows no link; a walk cut off counts as a full target, so a slow disk never makes a
-  worker wait. A size is reused for 2 min (a taker in line looks every 30 s).
+  sized by a walk of at most 2 s that follows no link and counts a hard-linked file once; a walk cut off counts as a full
+  target, so a slow disk never makes a worker wait. A size is reused for 2 min while the target folder's mtime is unchanged
+  (a taker in line looks every 30 s). The other holders' targets are walked only when the slot has a need.
 - **the room**: free disk, less what the other live holders' cold builds still have to write (a holder counts for an hour
   after its take, a guess from m3's three cold builds taking 22 to 40 min), less the machine's warning line
   (cleanup-facts.json `warnFreeGB`, the pool's `diskWarnGB`, else 15 GB).
@@ -641,9 +642,12 @@ of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMod
   and a would-wait one is said to the taker too.
 - `on`: a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
   w6044/w8603; `CleanupRunner.firstForTake`, at most every 5 min, only with the stale-output step on, never beside a pass
-  still in its own first step), then looks again. Still short, it answers as "no free slot" does: exit 4 with the reason and
-  the GB numbers, and the taker keeps its place in line, so `ffu-slot take --wait` queues it. The log gets one `waits` line
-  when the wait starts and one `fits` line when it ends, so a wait's length is the time between them.
+  still in its own first step), and looks again only when the step freed something. Still short, it answers as "no free
+  slot" does: exit 4 with the reason and the GB numbers, and the taker keeps its place in line, so `ffu-slot take --wait`
+  queues it. A taker waiting for disk sets no free slot aside (`disk` in the line), so a warm take behind it is never held
+  up. The log gets one `waits` line when the wait starts and one `fits` line when it ends, so a wait's length is the time
+  between them. The step takes released slots' targets only, never a live holder's; one of them may be the very slot the
+  taker wanted, which then needs its whole cold build, so the step helps through the other released targets it frees.
 - `off`: no check.
 
 The daemon sets `FF_FFU_TAKE_ADMISSION` for its brokered takes and every agent, says the mode in its start line and writes

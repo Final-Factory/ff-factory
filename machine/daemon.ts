@@ -2546,7 +2546,7 @@ export class Daemon {
 
   /** w8726: the last first clean-up step a take asked for, and the one in flight (every asker waits for the same one). */
   private admissionCleanupAt = 0;
-  private admissionCleanup: Promise<string> | undefined;
+  private admissionCleanup: Promise<{ again: boolean; say: string }> | undefined;
 
   /**
    * w8726: an `ffu-slot take` the disk could not admit asks for the ffu first clean-up step (the released slots' targets,
@@ -2558,11 +2558,10 @@ export class Daemon {
   private takeFirstCleanup(session: string): Promise<{ again: boolean; say: string }> {
     const root = this.cfg.root;
     if (!root || liveAdmissionMode(root, { [ADMISSION_VAR]: admissionModeOf(this.cfg) }) !== 'on') return Promise.resolve({ again: false, say: '' });
-    if (this.admissionCleanup) return this.admissionCleanup.then((say) => ({ again: true, say }));
+    if (this.admissionCleanup) return this.admissionCleanup;
     const now = Date.now();
     if (now - this.admissionCleanupAt < ADMISSION_CLEANUP_EVERY_MS) return Promise.resolve({ again: false, say: '' });
-    this.admissionCleanupAt = now;
-    const run = (async () => {
+    const run = (async (): Promise<{ again: boolean; say: string }> => {
       try {
         const r = await this.cleaner.firstForTake('for a take the disk could not admit (w8726)');
         const got = r.answer as { removed: number; bytes: number } | undefined;
@@ -2570,16 +2569,19 @@ export class Daemon {
           ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a clean-up pass is in its own first step now, so none ran beside it'
           : `ffu-slot: asked for the ffu first clean-up step (w8726): ${got && got.removed > 0 ? `it freed ${(got.bytes / 1024 ** 3).toFixed(1)} GB of released slots' targets` : 'it found nothing it may take'}`;
         log(`${line.replace(/^ffu-slot: /, 'ffu slots: ')} (for ${session})`);
-        return `${line}\n`;
+        // The 5 min spacing counts from a step that ran; a look again only when it freed something.
+        if (r.ran) this.admissionCleanupAt = now;
+        return { again: r.ran && !!got && got.removed > 0, say: `${line}\n` };
       } catch (e) {
+        this.admissionCleanupAt = now;
         log(`ffu slots: the first clean-up step a take asked for (w8726) failed: ${(e as Error).message}`);
-        return '';
+        return { again: false, say: '' };
       } finally {
         this.admissionCleanup = undefined;
       }
     })();
     this.admissionCleanup = run;
-    return run.then((say) => ({ again: true, say }));
+    return run;
   }
 
   /**

@@ -57,7 +57,7 @@ import { PINNED_RUST } from '../server/rustPin.ts';
 import { type SlotCacheEnv, type SlotServerAddr, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
-import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, admissionLine, judgeAdmission, liveAdmissionMode, pendingGB, targetSizeGB, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
+import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, admissionLine, admissionNeedGB, judgeAdmission, liveAdmissionMode, pendingGB, targetSizeGB, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
@@ -163,7 +163,7 @@ export interface FfuSlot {
   /** w8544: the session that last took it, kept after a release or a sweep frees it, so a take knows whether it changed hands. */
   lastHolder?: string;
   /** w8726: its cargo target's size as a take's admission last measured it (admit), used again for ADMISSION_SIZE_FRESH_MS. */
-  sized?: { gb: number; whole: boolean; at: string };
+  sized?: { gb: number; whole: boolean; at: string; mtime?: number };
 }
 
 /** w5885: work a freed slot's holder had left in it, kept on a branch of the shared clone (and pushed to origin when it could be). */
@@ -196,6 +196,8 @@ export interface FfuWaiter {
   /** When it last asked. */
   seen: string;
   branch?: string;
+  /** w8726: refused for disk, not for want of a slot: it sets no slot aside for itself (waitersAhead), so a warm take is never held up behind it. */
+  disk?: boolean;
 }
 
 export interface FfuSlotState {
@@ -266,7 +268,7 @@ export interface FfuSlotDeps {
    * target, and take-sweep.log). `canAsk`: a take refused here may ask the daemon's first clean-up step once (ffu-slot's
    * main does, outside the lock, then looks again); `refused` and `asked` are that exchange's marks.
    */
-  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean };
+  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean };
   /**
    * w8597: the command lines of the machine's running processes, or undefined when they cannot be read (slotInUse then
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
@@ -1449,19 +1451,34 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   const freeGB = d.freeGB(d.root);
   if (freeGB === undefined) return first;
   const now = d.now();
+  // A size is used again for ADMISSION_SIZE_FRESH_MS while the target folder's own mtime is the same: a clean-up that removed
+  // or emptied it (the first step a refused take asks for) or a build that wrote into it measures again.
+  const mtimeOf = (dir: string) => {
+    try {
+      return fs.statSync(dir).mtimeMs;
+    } catch {
+      return -1;
+    }
+  };
   const size = (s: FfuSlot): TargetSize => {
     const at = Date.parse(s.sized?.at ?? '') || 0;
-    if (s.sized && now >= at && now - at < ADMISSION_SIZE_FRESH_MS) return s.sized;
-    const m = (a.sizeOf ?? targetSizeGB)(slotTarget(d.root, s.id));
-    s.sized = { gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString() };
+    const dir = slotTarget(d.root, s.id);
+    const mtime = mtimeOf(dir);
+    if (s.sized && now >= at && now - at < ADMISSION_SIZE_FRESH_MS && s.sized.mtime === mtime) return s.sized;
+    const m = (a.sizeOf ?? targetSizeGB)(dir);
+    s.sized = { gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime };
     return s.sized;
   };
   const judge = (s?: FfuSlot): AdmissionVerdict => {
-    const others = st.slots
+    const ownBranch = !!s && !!o.branch && s.branch === o.branch;
+    const target = s ? size(s) : { gb: 0, whole: true };
+    // No need (a warm slot of the own branch, a full target): the other holders' targets are not walked.
+    const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch }) > 0;
+    const others = !needs ? [] : st.slots
       .filter((x) => x !== s && !!x.holder && now - (Date.parse(x.takenAt ?? '') || 0) <= FFU_COLD_PENDING_MS && (x.holder === d.session || holderRuns(d, x.holder)))
       .map((x) => ({ slot: x.id, gb: pendingGB({ targetGB: size(x).gb, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true }) }))
       .filter((x) => x.gb >= 0.5);
-    return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target: s ? size(s) : { gb: 0, whole: true }, ownBranch: !!s && !!o.branch && s.branch === o.branch, freeGB, others, warnGB: d.facts?.warnFreeGB });
+    return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB });
   };
   const log = (v: AdmissionVerdict) => (a.log ?? ((l: string) => appendTakeSweepLog(d.root, `${new Date(now).toISOString()} ${l}`)))(admissionLine(mode, d.session, v, a.asked));
   let pick = first;
@@ -1483,7 +1500,11 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   }
   a.refused = true;
   // One line per wait, not per look: a taker already in line said it at its first refusal.
-  if (!lineOf(d, st).some((w) => w.session === d.session)) log(v);
+  // After the clean-up ask, its line once: the waiting that follows looks again every 30 s.
+  if ((a.asked && !a.askLogged) || !lineOf(d, st).some((w) => w.session === d.session)) {
+    log(v);
+    if (a.asked) a.askLogged = true;
+  }
   tellAndKeep(d, st);
   throw new DiskShort(`${ADMISSION_REFUSED}: ${v.text}. ${NO_SLOT_ADVICE}`);
 }
@@ -1504,7 +1525,12 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       // w7548: a worker refused a slot is put in line (or keeps its place), and the line is written with the told marks. One
       // refused at its own cap (FFU_SLOTS_PER_WORKER) waits for its own slots, not in line.
       if (e instanceof NoFreeSlot) {
-        if (heldSlots(st, d.session).length < FFU_SLOTS_PER_WORKER) waitInLine(d, st, o.branch);
+        if (heldSlots(st, d.session).length < FFU_SLOTS_PER_WORKER) {
+          waitInLine(d, st, o.branch);
+          const me = st.waiters?.find((w) => w.session === d.session);
+          if (me && e instanceof DiskShort) me.disk = true;
+          else if (me) delete me.disk;
+        }
         writeSlotState(d.root, st);
       }
       throw e;
@@ -1610,7 +1636,7 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   const mine = me < 0 ? sessionPriority(d.facts, d.session) : 0;
-  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !w.disk && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
 }
 
 /**
@@ -1662,7 +1688,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     // fifth review: an edit in the checkout counts as a write, as slotFree counts it
     const back = freed?.freedContended && waitersAhead(d, st).length && Math.max(slotLastUsed(d, freed), editedAt(d, freed.id)) <= (Date.parse(freed.freedAt ?? '') || 0) ? undefined : freed;
     // w8726: a slot given back changes nobody's work, but its target may be gone since: judged like any hand-over.
-    if (back && !mine) admit(d, st, o, [back]);
+    // Given back with no --branch, it keeps its checkout as left: its own branch.
+    if (back && !mine) admit(d, st, { ...o, branch: o.branch ?? back.branch }, [back]);
     if (back) {
       const why = back.freedContended ? 'unused while other workers waited' : 'stopped';
       const state = back.freedRescue ? `it saved what you left uncommitted on branch ${back.freedRescue} and detached the checkout from your branch first: check git status and git log, and merge that branch back if you need it` : 'its checkout is as you left it';
@@ -2773,10 +2800,13 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
       const a = await once(args);
       if (a.code !== 4 || !o.firstCleanup || !a.say.includes(ADMISSION_REFUSED) || signal?.aborted) return a;
       const stop = new AbortController();
+      const hangUp = () => stop.abort();
+      signal?.addEventListener('abort', hangUp);
       const none = { again: false, say: '' };
       const r = await Promise.race([o.firstCleanup(c.session).catch(() => none), abortableSleep(ADMISSION_ASK_WAIT_MS, stop.signal).then(() => none)]);
       stop.abort();
-      if (!r.again) return a;
+      signal?.removeEventListener('abort', hangUp);
+      if (!r.again || signal?.aborted) return a;
       const b = await once(args);
       const notices = a.say.split('\n').filter((l) => l.trim()).slice(0, -1).map((l) => `${l}\n`).join('');
       return { ...b, say: `${notices}${r.say}${b.say}` };
