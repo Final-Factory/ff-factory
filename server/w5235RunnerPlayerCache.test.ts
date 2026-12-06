@@ -31,6 +31,8 @@ function world(t: { after: (fn: () => void) => void }) {
     open: ['w900'],
     closed: [],
     contextAt: new Date().toISOString(),
+    // w8691: a runner's job folder is a DELETE row only below the critical line; ctx() below reads 1 GB free.
+    criticalFreeGB: 10,
   };
   return { root, facts };
 }
@@ -64,7 +66,7 @@ function runners(root: string) {
 
 function ctx(o: { procs?: ProcLite[]; log?: (r: string) => string | undefined; alive?: (pid: number) => boolean } = {}): SlotContext {
   const procs = o.procs ?? [];
-  return { host: 'test', alive: o.alive ?? (() => false), procs: procs.map((p) => p.cmd), procList: procs, runnerLog: o.log ?? (() => idleLog(NOW - HOUR)) };
+  return { host: 'test', alive: o.alive ?? (() => false), procs: procs.map((p) => p.cmd), procList: procs, runnerLog: o.log ?? (() => idleLog(NOW - HOUR)), freeBytes: async () => 2 ** 30 };
 }
 
 test('w5235 runners: an idle runner\'s job folders are DELETE, its _tool, _actions, bin and settings KEEP', async (t) => {

@@ -746,6 +746,16 @@ dispatcher has it, and since w5929 so does a worker on a disk clean-up request o
 LothDesktop's 9.9 GB `_work\ffu` at 2026-11-24 19:34 and 2026-11-25 03:24 UTC (portal clean-up log); a CI job builds it
 again.
 
+Since w8507 that holds only below the pool's critical line (`diskCriticalGB`): a low or asked pass above it prunes the
+stale units of the runner's cargo targets (rule `ffu-runner-target`, `runnerLowKeepHours`) and keeps the job folder, by
+lothsahn's rule of 2026-12-06, "Prune only stale build parts; delete the whole workspace only when critical." `ff-leftovers`
+follows the same line since w8691 (`judgeRunnerWorkPath`, `server/cleanupFolders.ts`): `check` and `folders` give an idle
+runner's job folder a DELETE row only while free space on its volume, read at that moment, is below the critical line the
+daemon writes into the clean-up facts (`CleanupFacts.criticalFreeGB`). Above the line, or where the line or the free space
+is unknown (a daemon from before w8691, a machine with no pool), the row is KEEP and names the prune. Before w8691 the row
+was DELETE after 15 min idle whatever the disk, so a clean-up worker on Linux or macOS could wipe a warm workspace: on
+LothDesktop the next job then paid 115 to 140 s of checkout and a cold build of up to 1815 s (measured in w8507).
+
 ## The lease: the daemon takes and releases (w5616, daemon.json `ffuSlotLease`)
 
 lothsahn, 2026-12-02 (r406): "Lease one ffu slot to an FFU worker when it starts, writable by that worker only." The
