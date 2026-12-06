@@ -3,7 +3,7 @@
  * unityVersionsInUse (ownLeftovers.ts), each up to three folders deep.
  *
  * On m3 on 2026-12-06 the first clean-up pass of every daemon process stalled for 30 minutes to hours, in its `regular`
- * or `own` step, until a deploy restart cut it off. A stack sample of the daemon (06:29Z pass, 08:30Z) showed one libuv
+ * or `own` step, until a deploy restart cut it off. A stack sample of the daemon (its 06:29Z pass, sampled at 08:27Z) showed one libuv
  * worker thread in opendir() -> open() in all 669 of 669 samples. The first home entry m3's readdir answers is Music,
  * and ~/Music/Music (the Apple Music library) is one of the macOS privacy-guarded media libraries (TCC; with ~/Movies/TV
  * and ~/Pictures/*.photoslibrary). An unsandboxed process's open() there waits on the privacy check instead of failing,
