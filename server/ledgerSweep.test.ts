@@ -2236,3 +2236,42 @@ test('w8545 review 7: a rescue session lets go only on the plain form a stand-do
     assert.equal(to(line), undefined, line);
   }
 });
+
+test('w8661 (review 8): the plain form takes the stand-down lines workers write, markdown and first person included, and still refuses the ones that keep the work', () => {
+  const to = (line: string) => plainHandOverTo(`Stood down.\n\n${line}`, 'w8500');
+  for (const line of [
+    '**w8500: still open: handed to worker e85161c5 on m3**',
+    'w8500: still open: handed to worker **e85161c5** on m3',
+    'w8500: still open: handed to worker e85161c5**; standing down',
+    'w8500: still open: handed to worker e85161c5 on m3; I am standing down',
+    "w8500: still open: handed to worker e85161c5 on m3; I'm standing down",
+    'w8500: still open: handed to worker e85161c5; my session ends here',
+    'w8500: still open: handed to worker e85161c5; we stand down',
+    'w8500: still open: handed to worker e85161c5 on m3 and this session stands down',
+    'w8500: still open: moved to worker e85161c5 by the w2079 move; standing down',
+    'w8500: still open: handed to worker e85161c5 on the Mac',
+    'w8500: still open: handed to worker e85161c5 on m3 now',
+    'w8500: still open: handed to worker e85161c5 [w2544]',
+    'w8500: still open: handed to worker e85161c5 on m3: it has the branch',
+    'w8500: still open: handed to worker e85161c5 -- standing down',
+    'w8500: still open: handed to worker e85161c5!',
+    'w8500: still open: handed to worker e85161c5, i.e. the m3 worker',
+  ]) assert.equal(to(line), 'e85161c5', line);
+  for (const line of [
+    'w8500: still open: passed to worker e85161c5; merge after its PASS',
+    'w8500: still open: passed to worker e85161c5, to rerun the Mac tests, then the merge here',
+    'w8500: still open: passed to worker e85161c5; this BEAST session merges after',
+    'w8500: still open: passed to worker e85161c5 to rerun the Mac tests on beta; I merge after',
+    'w8500: still open: moved to worker e85161c5 on m3 but it never picked the fix up, so I keep it',
+    'w8500: still open: handed to worker e85161c5; back to me after its review',
+    'w8500: still open: handed to worker e85161c5 for testing',
+    'w8500: still open: handed to worker e85161c5 on m3; I push the rest next turn',
+  ]) assert.equal(to(line), undefined, line);
+});
+
+test('w8661 (review 8): handedAway reads a rescue session still on the request by the release\'s own test, so a line that keeps the work is no hand-over', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const base = { id: 'w8487', sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string>, rescueSessions: { '454c2019': at } };
+  assert.equal(handedAway({ ...base, findings: [{ at, by: '454c2019', text: 'w8487: still open: passed to worker 1d9bd364 to rerun the Mac tests; I merge after' }] }), undefined);
+  assert.equal(handedAway({ ...base, findings: [{ at, by: '454c2019', text: 'w8487: still open: handed to worker 1d9bd364 on m3' }] })?.to, '1d9bd364');
+});

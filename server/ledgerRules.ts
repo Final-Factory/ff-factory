@@ -826,17 +826,22 @@ export function handedOnTo(text: string, wid: string): string | undefined {
 }
 
 /**
- * handedOnTo, held to the plain form a stand-down writes (w8545 review 7), for letting a rescue session go: after the id only
- * "on <computer>", a bracket, or the end of a clause, and nothing later in the line that keeps the request with the reporter
- * ("I", "me", "my", "we", "but", "back"). "moved to worker X on m3; this BEAST session is standing down" and "handed to worker
- * X on m3" hand over; "passed to worker X to rerun the Mac tests; I merge after" and "moved to worker X on m3 but it never
- * picked the fix up, so I keep it" do not.
+ * handedOnTo, held to a hand-over that gives the work up (w8545 review 7, w8661 after review 8), for letting a rescue
+ * session go: refused when the words right after the id give it a purpose ("to rerun the Mac tests", "for testing", "and
+ * back to me"), or the line keeps work with the reporter ("I merge", "merge after", "I keep", "I push", "back to me", "then
+ * the merge", "this session merges"). Markdown around the id, a bracket, "on m3", "now", first person ("I'm standing
+ * down") and any clause after it are fine. "moved to worker X on m3; this BEAST session is standing down" and "**handed to
+ * worker X on m3**" hand over; "passed to worker X to rerun the Mac tests; I merge after" and "moved to worker X on m3 but
+ * it never picked the fix up, so I keep it" do not. Only a rescue session with something of its own pending reads this:
+ * one with nothing pending lets the request go whatever it says (Orchestrators.workerTurnEnded).
  */
 export function plainHandOverTo(text: string, wid: string): string | undefined {
   const h = handOver(text, wid);
   if (!h) return undefined;
-  if (!/^[`)]*(?:\s*\([^)\n]*\))?(?:\s+on [\w/.-]+)?\s*(?:$|[.;,]|\(|—|–| - )/i.test(h.after)) return undefined;
-  if (/\b(?:I|I'm|I'll|I've|I'd|me|my|mine|we|our|but|back)\b/i.test(h.after.split('\n')[0]!)) return undefined;
+  const line = h.after.split('\n')[0]!;
+  const rest = line.replace(/^[`*_)\]]*(?:\s*[([][^)\]\n]*[)\]])?(?:\s+on [\w/.-]+)?(?:\s+now)?[`*_]*\s*/i, '');
+  if (/^(?:to|for|so that|and (?:back|then))\b/i.test(rest)) return undefined;
+  if (/\b(?:I|we)(?:'ll| will| then)? (?:merge|keep|push|finish|rerun|run|review|take it back)\b|\bmerges? (?:it )?after\b|\bback to me\b|\bthen (?:I|we|the merge)\b|\bthis (?:\w+ )?session (?:merges|keeps|pushes|finishes|runs)\b/.test(line)) return undefined;
   return h.to;
 }
 
@@ -882,9 +887,12 @@ export function isRescueSession(w: Pick<WorkItem, 'rescueSessions'>, id: string)
 export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff' | 'rescueSessions'>): { by: string; at: string; to: string } | undefined {
   const last = [...(w.findings ?? [])].reverse().find((f) => f.by !== 'ledger');
   if (!last) return undefined;
-  const to = handedOnTo(last.text, w.id);
+  const on = onRequest(w, last.by);
+  // w8661 (review 8): a rescue session still on it read by the same test as its release (plainHandOverTo): a line that keeps
+  // the work with it ("I merge after") is no hand-over, so it holds the request.
+  const to = on && isRescueSession(w, last.by) ? plainHandOverTo(last.text, w.id) : handedOnTo(last.text, w.id);
   if (!to || to === last.by || !w.movedOff?.[to] || onRequest(w, to)) return undefined;
   // A reporter still on it holds it, unless it is a rescue session (isRescueSession), which is never the holder.
-  if (onRequest(w, last.by) && !isRescueSession(w, last.by)) return undefined;
+  if (on && !isRescueSession(w, last.by)) return undefined;
   return { by: last.by, at: last.at, to };
 }
