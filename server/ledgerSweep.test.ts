@@ -8,7 +8,8 @@ import { SessionManager, setQueryForTesting, type QueuedSend } from './sessions.
 import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
-import { LedgerSweep, handedAway, handledAfterAutoClose } from './ledgerSweep.ts';
+import { LedgerSweep, handledAfterAutoClose } from './ledgerSweep.ts';
+import { handedAway } from './ledgerRules.ts';
 import type { PrRecord } from './ledgerRules.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from '../shared/types.ts';
@@ -2173,4 +2174,6 @@ test('w8545: handedAway reads the request\'s own line, its common wordings, and 
   assert.equal(to('w8487', 'It was never handed to worker 1d9bd364.'), undefined, 'negated');
   assert.equal(to('w8487', 'w8487: still open: handed to worker 1d9bd364', ['1d9bd364']), undefined, 'that worker is on it');
   assert.equal(to('w8487', 'w8487: still open: waiting on CI.'), undefined);
+  assert.equal(to('w8487', 'w8487: still open: handed to the build of 20261206.'), undefined, 'a date, not a worker it moved off');
+  assert.equal(to('w8487', "It hasn't yet been handed to worker 1d9bd364."), undefined, 'negated');
 });

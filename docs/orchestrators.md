@@ -2329,10 +2329,12 @@ stalled. Ben's requests are included. In this order, the first that fits applies
 **Handed to a worker that is not on it** (w8545, lothsahn, 2026-12-06). Every pass (the 5-minute one too), before the
 rules above, a request whose last worker report says it was handed to worker X ("handed to worker X", "handed over to
 the new worker on m3 (X)"; its own still-open line when it has one, else the whole report when that names no other
-request; never a negated "not handed to") while X is not on it and no other worker with work left is, is flagged once
+request; never a negated "not handed to"; X a worker it was moved off, not a date or a commit) while X is not on it and
+no other worker with work left is, and the reporter is not mid-turn and the request not handed back to the queue, is flagged once
 per report (`LedgerSweep.handedAwayStep`, `handedAway`; `data/ledger.json` `handedNoted`): a `ledger cleanup: its last
 report (worker …) says it was handed to worker X, but X is not on it … (w8545)` line in its log, a note for its people,
-and a `[ledger cleanup]` notice for the dispatcher to place it again. w8487's stand-down session 454c2019 ended at
+and a `[ledger cleanup]` notice for the dispatcher to place it again (start_agent, or `decide_work` link X, then
+message_agent X). w8487's stand-down session 454c2019 ended at
 00:02Z on 2026-12-06 with "still open: handed to worker 1d9bd364 on m3" after the w2079 move had taken w8487 off
 1d9bd364, and it sat Stalled for 3 h with nobody on it.
 

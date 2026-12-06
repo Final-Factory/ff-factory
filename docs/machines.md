@@ -3733,7 +3733,10 @@ LothDesktop and Beast, not just when BEAST is full").
       the open request (`Agents.currentWorkerOf`: newest first, one at work with work left first), is refused: no new
       session starts, the answer names the worker holding it and how to reach the old worker (without `work_id`) or give
       the request back to it (`decide_work` link first), and a `… was not delivered (w8545)` line goes in the request's
-      log. With nobody else on it the message starts it again as before. That holds after a `session: "new"` restart in
+      log. With nobody else with work left on it the message starts it again as before. A worker whose last report
+      handed the request to a worker it was moved off (`ledgerRules.ts` `handedAway`, "still open: handed to worker X")
+      let it go: it is not the request's worker for the w2079 move (`otherWorkerOn`), a forwarded message (`heirOf`) or
+      this refusal. That holds after a `session: "new"` restart in
       the same sandbox too: the restarted worker holds it. At 00:00Z on 2026-12-06 a "Stand down" for w8487's moved
       worker c25439db started 454c2019 in beast/agent8, the w2079 move then took w8487 off its current worker 1d9bd364
       on m3 ("its worker 454c2019 works on it"), and 454c2019 ended "handed to 1d9bd364": nobody held it for 3 h.

@@ -6,6 +6,7 @@ import type { Config } from './config.ts';
 import { handUpsPending, requestWaitOf } from '../shared/workState.ts';
 import { discordThreadsIn, mergedText } from './mergedIntake.ts';
 import { afterReopen, doneOf, requestDonesOf } from './work.ts';
+import { onRequest } from '../shared/blockers.ts';
 
 export interface CleanupSettings {
   enabled: boolean;
@@ -807,6 +808,35 @@ export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong:
   for (const o of strong) {
     const y = newer.find((x) => x.id === o.ref);
     if (y) return y;
+  }
+  return undefined;
+}
+
+/**
+ * w8545: the worker request `w`'s last worker report says it was handed to ("handed to worker 1d9bd364", "handed it back to
+ * session …", "handed over to the new worker on m3 (1d9bd364)"), when that is a worker `w` was moved off (movedOff) and is
+ * not on now (onRequest), else undefined. The request's own still-open line is read when there is one, else the whole report
+ * when it names no other request; a negated one ("not handed to …") is no hand-over. The reporter (`by`) said it let `w` go:
+ * it is not `w`'s worker (Agents.otherWorkerOn, heirOf, currentWorkerOf; LedgerSweep.handedAwayStep). w8487's stand-down
+ * session 454c2019 ended at 00:02Z on 2026-12-06 with "still open: handed to worker 1d9bd364 on m3".
+ */
+export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff'>): { by: string; at: string; to: string } | undefined {
+  const last = [...(w.findings ?? [])].reverse().find((f) => f.by !== 'ledger');
+  if (!last) return undefined;
+  // Its own still-open line; the whole report only when the report names no other request (a report on several requests
+  // says which one went where).
+  const own = stillOpenIn(last.text).get(w.id);
+  const others = [...last.text.matchAll(/\bw\d+\b/gi)].some((m) => m[0].toLowerCase() !== w.id.toLowerCase());
+  const said = own ?? (others ? undefined : last.text);
+  if (!said) return undefined;
+  for (const m of said.matchAll(/\bhanded\b(?: it)?(?: back| over| on)? to\b([^.;\n]{0,60}?)[`(]?\b([0-9a-f]{8})\b/gi)) {
+    // "not handed", "never handed", "has not yet been handed", "hasn't yet been handed": no hand-over.
+    const before = said.slice(Math.max(0, m.index - 32), m.index);
+    if (/\b(?:not|never|nor)\s+(?:\w+\s+){0,2}$/i.test(before) || /n't\s+(?:\w+\s+){0,2}$/i.test(before)) continue;
+    const to = m[2]!.toLowerCase();
+    // Only a worker it was moved off: a date, a commit or another request's worker is no hand-over of this one.
+    if (to === last.by || !w.movedOff?.[to] || onRequest(w, to)) return undefined;
+    return { by: last.by, at: last.at, to };
   }
   return undefined;
 }

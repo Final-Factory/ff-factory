@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setupOnMachine, until, BEN } from './orchestratorsTestKit.ts';
 import type { SessionInfo } from '../shared/types.ts';
+import { onRequest } from '../shared/blockers.ts';
 
 /**
  * w8545: w8487's log, 2026-12-05/06 UTC.
@@ -41,7 +42,7 @@ test('w8545: message_agent with work_id for a worker the request moved off, whil
   assert.equal(r.isError, true, r.text);
   assert.match(r.text, new RegExp(`w1 was moved off worker ${a} .* its worker b0b0b0b0 in m3/agent12 holds it now \\(w8545\\)`));
   assert.match(r.text, /message_agent session_id "b0b0b0b0" with work_id "w1"/);
-  assert.match(r.text, new RegExp(`message_agent ${a} without work_id`));
+  assert.match(r.text, new RegExp(`stop_agent ${a}`));
   assert.equal([...store.sessions.keys()].length, before, 'no new session');
   assert.deepEqual(store.work.get('w1')!.sessionIds, ['b0b0b0b0'], 'w1 stays with its current worker');
   assert.match(store.work.get('w1')!.log.join('\n'), new RegExp(`a message_agent for its old worker ${a} with work_id w1 was not delivered \\(w8545\\).*worker b0b0b0b0 holds it`));
@@ -76,6 +77,34 @@ test('w8545: with no other worker on the request, message_agent with work_id for
   const r = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Go on with w1.', work_id: 'w1', title: 'Crafting window' });
   assert.notEqual(r.isError, true, r.text);
   assert.doesNotMatch(r.text, /w8545/);
-  assert.ok(store.work.get('w1')!.sessionIds.length >= 1, 'a worker on w1');
+  const after = store.work.get('w1')!;
+  assert.ok(after.sessionIds.some((id) => onRequest(after, id) && store.sessions.get(id)?.kind === 'worker'), `a worker on w1 again: ${r.text} | ${after.log.join('\n')}`);
   assert.ok(!store.work.get('w1')!.log.some((l) => /w8545/.test(l)), store.work.get('w1')!.log.join('\n'));
+});
+
+test('w8545 review: in the 00:02 state (the stand-down session handed it to the worker it moved to, both off it), message_agent with work_id for that worker is not refused for the stand-down session', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  // 1d9bd364 in the log: the worker w1 moved to, started in beta.
+  const w1 = store.work.get('w1')!;
+  o.moveOff(w1, a, 'moved off: its computer went offline (w2544)');
+  store.putWork(w1);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on with the crafting window', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('the moved worker idle', () => sessions.get(b).info.status === 'idle');
+  // 454c2019 in the log: the stand-down session in the old sandbox, linked; then w1 is taken off b, and 454c2019 reports.
+  const s: SessionInfo = { id: '454c2019', kind: 'worker', title: 'w1: Stand down', status: 'stopped', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'alpha' };
+  store.putSession(s);
+  o.linkWorker('w1', s, 'started worker 454c2019');
+  const w = store.work.get('w1')!;
+  o.moveOff(w, b, 'not moved (w2079): its worker 454c2019 works on it');
+  (w.findings ??= []).push({ at: new Date().toISOString(), by: '454c2019', text: `Stood down.
+
+w1: still open: handed to worker ${b} on m3` });
+  store.putWork(w);
+
+  const r = await call(dispatcher().info, 'message_agent', { session_id: b, text: 'Go on with w1: it is yours.', work_id: 'w1', title: 'Crafting window' });
+  assert.doesNotMatch(r.text, /w8545/, r.text);
+  assert.notEqual(r.isError, true, r.text);
+  const after = store.work.get('w1')!;
+  assert.ok(after.sessionIds.some((id) => id !== '454c2019' && onRequest(after, id)), `a worker other than the stand-down session on w1: ${r.text}`);
 });

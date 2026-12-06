@@ -54,6 +54,7 @@ import {
   prsOf,
   reportVerdict,
   stallCandidate,
+  handedAway,
   stillOpenIn,
   supersededBy,
   type OpenedPr,
@@ -1032,9 +1033,10 @@ export class LedgerSweep {
       console.warn(`ledger cleanup: reading ${w.id}'s last report for a hand-over failed: ${(e as Error).message}`);
       return;
     }
-    // Another worker with work left on it holds it (one that said DONE for its part does not).
+    // Another worker with work left on it holds it (one that said DONE for its part does not); a reporter mid-turn may
+    // still change its mind; a request handed back to the queue (HANDED BACK, w1532) was told already.
     const done = doneOf(w);
-    if (!h || workers.some((s) => s.id !== h.by && !done[s.id])) return;
+    if (!h || w.status === 'queued' || workers.some((s) => s.id !== h.by && !done[s.id]) || workers.some((s) => s.id === h.by && BUSY.has(s.status))) return;
     const key = `${h.by}@${h.at}`;
     const noted = (this.data.handedNoted ??= {});
     if (noted[w.id] === key) return;
@@ -1047,7 +1049,7 @@ export class LedgerSweep {
     const off = w.movedOff?.[h.to];
     const text = `its last report (worker ${h.by}, ${h.at.slice(11, 16)}Z) says it was handed to worker ${h.to}, but ${h.to} is not on it${off ? ` (moved off ${off.slice(11, 16)}Z)` : ''} and no other worker holds it (w8545)`;
     this.d.orchestrators.noteMove(w.id, `ledger cleanup: ${text}`);
-    this.d.orchestrators.toDispatcher(`[ledger cleanup] ${w.id} "${clip(w.title, 80)}": ${text}. Nobody may hold it: place it again (start_agent with work_id "${w.id}", or message_agent ${h.to} with it if that worker is to go on), or decide_work.`);
+    this.d.orchestrators.toDispatcher(`[ledger cleanup] ${w.id} "${clip(w.title, 80)}": ${text}. Nobody may hold it: place it again (start_agent with work_id "${w.id}"; or, if worker ${h.to} is to go on, decide_work ${w.id} action "link" with session_ids ["${h.to}"], then message_agent ${h.to}), or decide_work.`);
     acts.push({ id: w.id, title: w.title, who: w.requesters, kind: 'note', text });
   }
 
@@ -1123,32 +1125,6 @@ export function handledAfterAutoClose(log: readonly string[]): boolean {
     if (/^(reopened by the ledger cleanup|closed automatically|linked PR|pull request states|PR #|the ledger cleanup|stalled by the ledger cleanup|ledger cleanup)/.test(t)) return false;
     return /^dispatcher: (done|declined|rejected|cancelled|merged into)\b/.test(t) || /^worker \S+: (FIX-LANDED|RESOLVED)\b/.test(t) || /^[\w.-]+: (.*; )?(closed as done|cancelled|reopened)\b/.test(t) || /^[\w.-]+: note: .*; (closed as done|cancelled)$/.test(t);
   });
-}
-
-/**
- * w8545: the worker request `w`'s last worker report says it was handed to ("handed to worker 1d9bd364", "handed it back to
- * session …", "handed over to the new worker on m3 (1d9bd364)") when that worker is not on `w` (onRequest), else undefined.
- * The request's own still-open line is read when there is one, else the whole report when it names no other request; a
- * negated one ("not handed to …") is no hand-over.
- */
-export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff'>): { by: string; at: string; to: string } | undefined {
-  const last = [...(w.findings ?? [])].reverse().find((f) => f.by !== 'ledger');
-  if (!last) return undefined;
-  // Its own still-open line; the whole report only when the report names no other request (a report on several requests
-  // says which one went where).
-  const own = stillOpenIn(last.text).get(w.id);
-  const others = [...last.text.matchAll(/\bw\d+\b/gi)].some((m) => m[0].toLowerCase() !== w.id.toLowerCase());
-  const said = own ?? (others ? undefined : last.text);
-  if (!said) return undefined;
-  for (const m of said.matchAll(/\bhanded\b(?: it)?(?: back| over| on)? to\b([^.;\n]{0,60}?)[`(]?\b([0-9a-f]{8})\b/gi)) {
-    // "not handed", "never handed", "has not been handed", "wasn't handed": no hand-over.
-    const before = said.slice(Math.max(0, m.index - 24), m.index);
-    if (/\b(?:not|never|nor)\s+(?:\w+\s+)?$/i.test(before) || /n't\s+(?:\w+\s+)?$/i.test(before)) continue;
-    const to = m[2]!.toLowerCase();
-    if (to === last.by || onRequest(w, to)) return undefined;
-    return { by: last.by, at: last.at, to };
-  }
-  return undefined;
 }
 
 export function summaryOf(acts: readonly { kind: Kind }[]): string {
