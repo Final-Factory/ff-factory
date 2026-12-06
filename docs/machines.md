@@ -3731,7 +3731,7 @@ LothDesktop and Beast, not just when BEAST is full").
     - **A message for a worker a request moved off never takes the request back** (w8545, lothsahn, 2026-12-06).
       `message_agent` with a `work_id` for a worker the request was moved off (`offSince`), while another worker is on
       the open request (`Agents.currentWorkerOf`: newest first, one at work with work left first), is refused: no new
-      session starts, the answer names the worker holding it and how to reach the old worker (without `work_id`) or give
+      session starts, the answer names the worker holding it, says a stand-down needs no message (`stop_agent` ends the old worker; a message without `work_id` that waits for room is forwarded to the holder, w5942), or how to give
       the request back to it (`decide_work` link first), and a `… was not delivered (w8545)` line goes in the request's
       log. With nobody else with work left on it the message starts it again as before. A worker whose turn report hands
       the request to another of its workers (its own still-open line starts with it: "w8487: still open: handed to worker
