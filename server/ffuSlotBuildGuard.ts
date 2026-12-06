@@ -24,7 +24,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandVars, splitCommands } from './guard.ts';
-import { FFU_SLOTS_DIR, heldSlots, readSlotState } from '../machine/ffuSlots.ts';
+import { FFU_SLOTS_DIR, heldSlots, readSlotState, slotWriteRefusal } from '../machine/ffuSlots.ts';
 import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
 
 type ShellEnv = Record<string, string | undefined>;
@@ -426,6 +426,12 @@ export function checkFfuBuildOutsideSlot(cmd: string, cwd: string | undefined, c
   if (!/cargo/i.test(cmd)) return undefined;
   try {
     if (!ctx.root) return undefined;
+    // w8597 (fifth review): a holder the daemon freed while others waited is not told until its next take; a cargo it starts in
+    // that checkout, now another's or released, is refused like a git write there (slotWriteRefusal)
+    if (cwd && ffuSlotFenced(ctx) && /(^|[\s;&|(])cargo(\.exe)?(\s|$)/i.test(cmd)) {
+      const other = slotWriteRefusal(cwd, ctx.session, '`cargo`');
+      if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return other;
+    }
     const builds = ffuBuildsOutsideSlots(cmd, cwd, path.join(ctx.root, FFU_SLOTS_DIR), ctx.env, ctx.read);
     if (!builds.length) return undefined;
     if (!ffuSlotFenced(ctx) || holdsSlot(ctx)) return undefined;

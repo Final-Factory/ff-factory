@@ -2128,3 +2128,77 @@ test('w8597 (fourth review): the lowest priority holder gives up its slot first,
   assert.deepEqual(sweepSlots(daemon(when + 120_000)), []);
   assert.equal(readSlotState(root).slots[0].holder, 'aaaa1111');
 });
+
+test('w8597 (fifth review): the old holder that edited its freed checkout gets it back on its next take, edit and all', (t) => {
+  const { root, live, owners, when } = freedWhileWaiting(t);
+  const f = path.join(slotCheckout(root, 'slot1'), 'edit.rs');
+  fs.writeFileSync(f, '// written after the free\n');
+  fs.utimesSync(f, (when + 40_000) / 1000, (when + 40_000) / 1000);
+  const a = Object.assign(at(root, 'aaaa1111', when + 70_000, { live, owners }), { procs: () => ['explorer.exe'] });
+  assert.equal(ffuSlotMain(['take'], a), 0, a.said.join(''));
+  assert.equal(readSlotState(root).slots[0].holder, 'aaaa1111');
+  assert.ok(fs.existsSync(f), 'its edit is where it was');
+});
+
+test('w8597 (fifth review): a held checkout edited within the limit is kept, though git and its target say unused', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners }), { remote });
+  fs.mkdirSync(path.join(slotTarget(root, 'slot1'), 'debug'), { recursive: true });
+  settle(root, 'slot1');
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000;
+  const f = path.join(slotCheckout(root, 'slot1'), 'wip.rs');
+  fs.writeFileSync(f, '// being edited\n');
+  fs.utimesSync(f, (when - 60_000) / 1000, (when - 60_000) / 1000);
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  assert.equal(ffuSlotMain(['take'], Object.assign(at(root, 'bbbb2222', when, { live, owners }), { procs: () => ['explorer.exe'], partialView: partial })), 4);
+  assert.deepEqual(sweepSlots(Object.assign(at(root, '', when + 30_000, { live, owners }), { procs: () => ['explorer.exe'] })), [], 'edited 90 s before the sweep');
+  assert.equal(readSlotState(root).slots[0].holder, 'aaaa1111');
+  assert.ok(fs.existsSync(f));
+});
+
+test('w8597 (fifth review): an urgent and a low waiter free one normal holder\'s slot, not two (the low one takes no normal holder\'s)', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'cccc3333', 'dddd4444', 'eeee5555'];
+  const owners = { aaaa1111: own('active'), cccc3333: own('active'), dddd4444: ownP('active', 'urgent'), eeee5555: ownP('active', 'low') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 2 }), { remote }), 'slot1');
+  assert.equal(takeSlot(at(root, 'cccc3333', NOW, { live, owners, max: 2 }), { remote }), 'slot2');
+  for (const id of ['slot1', 'slot2']) {
+    fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
+    settle(root, id);
+  }
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 2 * 60_000;
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  const low = (who: string, w: number) => Object.assign(at(root, who, w, { live, owners, max: 2 }), { procs: () => ['explorer.exe'], partialView: partial });
+  assert.equal(ffuSlotMain(['take'], low('eeee5555', when)), 4);
+  assert.equal(ffuSlotMain(['take'], low('dddd4444', when + 5_000)), 4);
+  const daemon = Object.assign(at(root, '', when + 30_000, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] });
+  assert.equal(sweepSlots(daemon).length, 1, 'one slot, for the urgent waiter');
+  assert.equal(ffuSlotMain(['take'], low('dddd4444', when + 60_000)), 0);
+});
+
+test('w8597 (fifth review): a slot freed for a worker with none is not another holder\'s second', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active'), cccc3333: own('active') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 2 }), { remote }), 'slot1');
+  assert.equal(takeSlot(at(root, 'bbbb2222', NOW, { live, owners, max: 2 }), { remote }), 'slot2');
+  fs.mkdirSync(path.join(slotTarget(root, 'slot1'), 'debug'), { recursive: true });
+  settle(root, 'slot1');
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot2'), 'wip.rs'), 'wip'); // so its own slot cannot switch
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 2 * 60_000;
+  age(root, 'slot2', when);
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  const low = (who: string, w: number) => Object.assign(at(root, who, w, { live, owners, max: 2 }), { procs: () => ['explorer.exe'], partialView: partial });
+  // bbbb2222 asks for a second branch first, so it stands ahead of cccc3333 in line
+  const b0 = Object.assign(at(root, 'bbbb2222', when - 10_000, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] });
+  assert.equal(ffuSlotMain(['take', '--branch', 'other'], b0), 4, b0.said.join(''));
+  assert.equal(ffuSlotMain(['take'], low('cccc3333', when)), 4);
+  assert.deepEqual(sweepSlots(Object.assign(at(root, '', when + 30_000, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] })), ['slot1']);
+  const b = Object.assign(at(root, 'bbbb2222', when + 40_000, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] });
+  assert.equal(ffuSlotMain(['take', '--branch', 'other'], b), 4, b.said.join(''));
+  const c = low('cccc3333', when + 50_000);
+  assert.equal(ffuSlotMain(['take'], c), 0, c.said.join(''));
+  assert.equal(readSlotState(root).slots[0].holder, 'cccc3333');
+});

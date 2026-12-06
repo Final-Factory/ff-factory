@@ -217,8 +217,8 @@ and no new slot can be made (the cap, or under 40 GB free, `FFU_NEW_SLOT_MIN_FRE
 A take with room makes a new slot instead (review of w8597: a take freed an idle holder's slot with room for a new one).
 The second review of w8597 added four rules:
 - **No more than the line needs:** a sweep frees on these limits only as many slots as the workers asking can take.
-  A stopped or waiting holder's slot goes before a running one's, and the one unused longest first (`limitContended`). A take
-  picks the one unused longest.
+  The lowest priority holder's slot goes first, then a stopped or waiting holder's before a running one's, then the one unused
+  longest (`contendedOrder`, used by `limitContended` and a take's pick).
 - **One waiting in line keeps its own:** a holder that is itself in line for another slot keeps the one it has.
 - **The portal must know the holder:** with no word from the portal on holders (disconnected: state unknown), these limits
   free nothing.
@@ -248,6 +248,20 @@ The fourth review added:
 - **Not changed:** a finished holder's slot is kept while a process names it and its holder runs, with no time limit; a
   leftover `slotN/bin` server keeps it until it ends. Processes whose command line Windows does not give (elevated, another
   user) are not in the list.
+
+The fifth review added:
+- **Each slot freed goes to a worker of at least its holder's priority:** for each priority, no more slots of holders at or
+  above it are freed than workers at or above it ask (`askers`, `limitContended`). An urgent and a low waiter free one normal
+  holder's slot, not two.
+- **A slot freed for a worker with none is not another's second:** while a worker with no slot asks, a holder asking for a
+  second branch does not take a slot freed on these limits, and does not stand ahead of it in line for one.
+- **Edits keep a held slot too:** a held slot past the shorter limit by git and target times is kept while a file `git status`
+  lists was changed within the limit. The old holder's take-back counts edits as writes too.
+- **The build guard refuses cargo in a slot checkout another session holds or none holds** (`slotWriteRefusal`), so a freed
+  holder that was not told cannot build in the checkout handed to another.
+- **A stray process keeps a freed slot no longer than 2 h**, as it keeps a held one.
+- Still open: a waiter on a check-in longer than 3 min loses its place in line, and `freedChecked` is stamped only with the
+  auto sweep on.
 
 No rule frees a slot that a running process names (`slotInUse`), not these and not the older ones. That covers a cargo,
 rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.

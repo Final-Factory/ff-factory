@@ -303,3 +303,16 @@ test('w5920: the guard refuses only with ffuSlotEnforce (config ffuSlotFence "on
   const warn = (await sandboxGuard({ ...base, ffuSlotEnforce: false })(input, 'u2', { signal: new AbortController().signal })) as { hookSpecificOutput?: { permissionDecision?: string } };
   assert.notEqual(warn.hookSpecificOutput?.permissionDecision, 'deny');
 });
+
+test('w8597 (fifth review): cargo in a slot checkout another session holds, or none does, is refused; in its own slot it is not', (t) => {
+  const m = machine(t, { holder: 'aaaa1111' });
+  const co = path.join(m.slots, 'slot1', 'ffu');
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  assert.match(checkFfuBuildOutsideSlot('cargo build -p ffu-sim', co, m.ctx) ?? '', /refused: `cargo` in ffu slot slot1 .*which session bbbb2222 holds/);
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder\nbranch feat\n');
+  assert.match(checkFfuBuildOutsideSlot('cargo test', co, m.ctx) ?? '', /which no session holds \(released/);
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder aaaa1111\nbranch\n');
+  assert.equal(checkFfuBuildOutsideSlot('cargo build -p ffu-sim', co, m.ctx), undefined, 'its own slot');
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  assert.equal(checkFfuBuildOutsideSlot('git status', co, m.ctx), undefined, 'not a cargo command');
+});
