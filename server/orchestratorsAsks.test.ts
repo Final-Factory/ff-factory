@@ -644,6 +644,45 @@ test('w3328: disk_cleanup marks a request a disk clean-up of a machine, from req
   assert.equal(spec3().diskCleanup, undefined);
 });
 
+test("w8518: firewall_remove_gone has the worker's own Windows machine's daemon run prompt-rules --remove-gone in the background, one at a time, and the whole output comes as a message", async (t) => {
+  const { store, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const ben = chat(BEN);
+  const m = store.machines.get('pc')!;
+  await call(ben.info, 'request_work', { title: 'Remove gone firewall rules on pc', brief: 'Run prompt-rules --remove-gone on pc.', needs: 'agent' });
+  const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'go', title: 'w1: job', work_id: 'w1', override_duplicate: 'separate test request', extra_agent: true });
+  assert.equal(r.isError, false, r.text);
+  const info = store.sessions.get(/Started agent (\w+)/.exec(r.text)![1])!;
+  assert.ok(machines.hooks!.specFor(info, m).mcp!.tools.some((x) => x.name === 'firewall_remove_gone'), 'a worker is offered the tool');
+  const tool = () => machines.hooks!.handlersFor(info, m)!.firewall_remove_gone!({});
+  const asked: string[] = [];
+  let finish!: (a: { ok: boolean; output: string; error?: string }) => void;
+  t.mock.method(machines, 'removeGoneNow', (id: string) => {
+    asked.push(id);
+    return new Promise((resolve) => (finish = resolve));
+  });
+
+  // Not a Windows computer: refused, and the daemon is not asked.
+  m.platform = 'darwin';
+  await assert.rejects(tool(), /firewall_remove_gone is for Windows worker installs; pc is not one/);
+  assert.equal(asked.length, 0);
+
+  m.platform = 'win32';
+  assert.match(String(await tool()), /The daemon on pc is running prompt-rules --remove-gone.*UAC prompt.*\[remove-gone\] message/);
+  assert.deepEqual(asked, ['pc']);
+  assert.match(String(await tool()), /still running/, 'one at a time per machine');
+  assert.equal(asked.length, 1);
+  finish({ ok: true, output: 'Before:\nremoved: r1 | Rule r1 | F:\\gone\\finalfactory.exe\nOK: removed 1\nAfter:' });
+  await until('the worker hears the output', () => heard(info.id, '[remove-gone]').length === 1);
+  const said = heard(info.id, '[remove-gone]')[0]!.text;
+  assert.match(said, /The firewall_remove_gone you started on pc finished\. Its output:\nBefore:\nremoved: r1 .*\nOK: removed 1\nAfter:/);
+
+  // A failed run says why, with what it printed.
+  assert.match(String(await tool()), /is running/, 'free again once it finished');
+  finish({ ok: false, output: 'Before:\nAfter:', error: 'prompt-rules --remove-gone exited 1' });
+  await until('the worker hears the failure', () => heard(info.id, '[remove-gone]').length === 2);
+  assert.match(heard(info.id, '[remove-gone]')[1]!.text, /failed: prompt-rules --remove-gone exited 1\. Its output:\nBefore:\nAfter:/);
+});
+
 test("w5929: a disk clean-up request's worker runs machine_cleanup on its own machine, in the background, and hears the result; any other worker is refused", async (t) => {
   const { store, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
   const ben = chat(BEN);

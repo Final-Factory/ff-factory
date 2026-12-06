@@ -212,6 +212,22 @@ export function readManifest(root: string): Manifest | undefined {
   }
 }
 
+/**
+ * w8518: why readManifest answered nothing, in words: "holds no worker install" when root.json is missing, "cannot read
+ * root.json (access denied)" when its ACL refuses this account (BEAST's agent account), else the read or parse error.
+ */
+export function manifestProblem(root: string): string {
+  try {
+    JSON.parse(fs.readFileSync(layoutOf(root).manifest, 'utf8').replace(/^\uFEFF/, ''));
+    return 'reads';
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'holds no worker install';
+    if (code === 'EACCES' || code === 'EPERM') return 'cannot read root.json (access denied): have the daemon run it, the worker tool firewall_remove_gone (w8518)';
+    return `cannot read root.json (${(e as Error).message})`;
+  }
+}
+
 function writeManifest(root: string, m: Manifest) {
   const l = layoutOf(root, anchorOf(m));
   const text = JSON.stringify(m, null, 2) + '\n';
@@ -5704,7 +5720,7 @@ export async function main(argv = process.argv.slice(2)) {
       if (!opts.root) throw new Error(USAGE);
       const root = path.resolve(opts.root);
       const m = readManifest(root);
-      if (!m) throw new Error(`prompt-rules --remove-gone: ${root} holds no worker install`);
+      if (!m) throw new Error(`prompt-rules --remove-gone: ${root} ${manifestProblem(root)}`);
       const l = layoutOf(root, anchorOf(m));
       say('Before:');
       await sayPromptRules(os.tmpdir());

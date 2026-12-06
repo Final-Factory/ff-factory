@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { removeGoneCommand, runRemoveGone, type RemoveGoneAnswer } from './removeGone.ts';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
@@ -2902,6 +2903,30 @@ export class Daemon {
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
     };
+  }
+
+  /** w8518: one removal at a time on this machine (a second ask while one runs is answered at once). */
+  private removeGoneRunning = false;
+
+  /**
+   * w8518 (lothsahn, for w8483): `worker.ts prompt-rules --remove-gone` on this worker install, run by the daemon for a worker
+   * whose account cannot read root.json: the Before list, firewall.ps1 -RemoveGone through the administrator step (one UAC
+   * prompt on this PC's desktop: the daemon runs in the person's logged-on session), the After list, all its output answered.
+   */
+  private async removeGoneNow(): Promise<RemoveGoneAnswer> {
+    if (process.platform !== 'win32') return { ok: false, output: '', error: 'firewall_remove_gone is Windows only' };
+    if (!this.cfg.root) return { ok: false, output: '', error: `${this.cfg.id} has no worker install (no root): nothing to run it on` };
+    if (this.removeGoneRunning) return { ok: false, output: '', error: 'a removal is already running on this machine; its worker gets its answer' };
+    this.removeGoneRunning = true;
+    try {
+      const appDir = appDirOfConfig(this.cfg);
+      log(`w8518: prompt-rules --remove-gone on ${this.cfg.root}, asked by a worker`);
+      const a = await runRemoveGone({ node: process.execPath, args: removeGoneCommand({ appDir, root: this.cfg.root, nodeArgs: hostNodeArgs() }), cwd: appDir });
+      log(`w8518: prompt-rules --remove-gone ${a.ok ? 'finished' : `failed: ${a.error}`}`);
+      return a;
+    } finally {
+      this.removeGoneRunning = false;
+    }
   }
 
   private writeCleanupFacts() {
@@ -7576,6 +7601,10 @@ export class Daemon {
             if (msg.id) this.send({ type: 'cleanup_result', id: msg.id, ok: false, error: (e as Error).message });
           },
         );
+        return;
+      case 'remove_gone_now':
+        // w8518: the daemon reads root.json, which an agent account may not (BEAST's), and runs the removal for the worker.
+        void this.removeGoneNow().then((a) => this.send({ type: 'remove_gone_result', id: msg.id, ...a }));
         return;
       case 'resumable':
         this.resumable = new Set(msg.sessionIds);

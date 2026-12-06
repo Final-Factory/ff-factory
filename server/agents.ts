@@ -345,6 +345,9 @@ export const ownWorkNotice = (id: string, line: string) =>
 export const noTimedWaitNotice = (id: string, line: string, machine: string, why: string, takes: readonly string[]) =>
   `[FF Factory] Your report says ${id} waits on ${machine} for timed work: "${line.slice(0, 200)}". ${machine} takes no timed or exclusive-lock work (${why}; w1861), so that wait never ends. Place the timing by "Next timed work" (w1872), smallest computer first: ${takes.length ? takes.join(' > ') : 'none takes it now'}. Call timed_place now: a Windows player A/B goes to timed_run on a small computer while you carry on here; anything else, via "leg". With none online it still files the leg, Queued, and it starts by itself on the first that comes online or frees up (w2055 order); never ask a person for a computer (w2147).`;
 
+/** w8518: the worker's firewall_remove_gone (Agents.workerRemoveGone). */
+export const WORKER_REMOVE_GONE_TOOL = "Windows worker installs only (w8518, for w8483): ask this computer's daemon to run `worker.ts prompt-rules --remove-gone` on its install, for when your account cannot read the install's root.json (BEAST's agent account: `prompt-rules --remove-gone` there says it cannot read root.json). The daemon prints the Windows-prompt allow rules (Before), runs firewall.ps1 -RemoveGone through the installer's administrator step (one UAC prompt on the PC's desktop, which only the person at it may click: ask them with waiting_on_person, naming the prompt), then prints them again (After). It deletes only allow rules on finalfactory.exe or unity.exe whose program is gone from a fixed local drive, and keeps present programs, unknown ones (removable, network, linked folder, %VAR%), group and block rules, and any rule naming port 22 or sshd. Only on a request that asks for it. It runs in the background (up to 20 minutes, waiting for the click) and its whole output, both lists, every removed: and kept line and the OK or error line, comes to you as a [remove-gone] message.";
+
 /** w5929: the worker's machine_cleanup (Agents.workerCleanup). */
 export const WORKER_CLEANUP_TOOL = "Only on a disk clean-up request of this machine (one filed with disk_cleanup): ask this machine's daemon for one clean-up pass now, the pass the dispatcher's machine_cleanup runs. It counts as a low-disk pass, so the daemon's rules take FF Factory's own leftovers that wait 15 min untouched, not a day or two weeks: above all an FFU runner's job folder (ffu-runners/<runner>/_work/<entry>) that ff-leftovers remove cannot delete on Windows (the runners' Medium integrity label, w5499), which the hourly pass keeps 14 days on a disk that is not low (w5929). Every rule keeps its own checks (a runner running a job keeps its folders) and on a worker install it removes only inside the install folder. It runs in the background (minutes) and its result, what it removed and kept and why, comes to you as a [clean-up] message. dry_run: list what it would remove, removing nothing. Refused on any other request.";
 
@@ -1431,6 +1434,7 @@ export class Agents {
             request_pair: async (a) => this.requestPair(info.id, a),
             hand_up_requests: async (a) => this.orchestrators.handUp(info.id, a as { items: { title: string; brief: string }[]; request?: string }),
             machine_cleanup: async (a) => this.workerCleanup(info, m, a.dry_run === true),
+            firewall_remove_gone: async () => this.workerRemoveGone(info, m),
             message_pair: async (a) => this.messagePair(info, a),
             unity: async (a) => {
               // w8420: no editor starts on a computer that takes no build or test work (a compile, a window).
@@ -7240,6 +7244,37 @@ A report is for a person who asked for one, and people want very few. File one w
     return `The ${what} on ${m.id} is running (it walks the whole disk: minutes). Its result comes to you as a [clean-up] message; go on meanwhile, or end your turn and it resumes you. Then run \`ff-leftovers folders\` again to see what is left.`;
   }
 
+  /** w8518: machines with a firewall_remove_gone a worker started still running (one at a time per machine). */
+  private readonly workerRemoveGones = new Set<string>();
+
+  /**
+   * w8518 (lothsahn, for w8483/w8515): the worker tool firewall_remove_gone. The worker's own machine's daemon runs
+   * `worker.ts prompt-rules --remove-gone` (MachineManager.removeGoneNow), since the daemon reads root.json and BEAST's agent
+   * account cannot. Its whole output comes back as a message: the run waits up to 20 minutes for the UAC click.
+   */
+  async workerRemoveGone(info: SessionInfo, m: Machine): Promise<string> {
+    if (m.platform !== 'win32') throw new Error(`firewall_remove_gone is for Windows worker installs; ${m.id} is not one`);
+    if (m.local) throw new Error(`${m.id} is the portal's own host, not a worker install`);
+    if (this.workerRemoveGones.has(m.id)) return `A firewall_remove_gone a worker started on ${m.id} is still running; its output comes to that worker as a [remove-gone] message.`;
+    this.workerRemoveGones.add(m.id);
+    const tell = (text: string) => {
+      try {
+        this.sessions.send(info.id, `[remove-gone] The firewall_remove_gone you started on ${m.id} ${text}`, 'system');
+      } catch (e) {
+        console.warn(`firewall_remove_gone: could not tell ${info.id}: ${(e as Error).message}`);
+      }
+    };
+    this.machines
+      .removeGoneNow(m.id)
+      .then(
+        (r) => tell(`${r.ok ? 'finished' : `failed: ${r.error ?? 'no reason given'}`}. Its output:
+${r.output || '(none)'}`),
+        (e) => tell(`failed: ${(e as Error)?.message ?? String(e)}`),
+      )
+      .finally(() => this.workerRemoveGones.delete(m.id));
+    return `The daemon on ${m.id} is running prompt-rules --remove-gone: the Before list, then one UAC prompt on its desktop (the person at it clicks; ask them with waiting_on_person if nobody has been asked), then the After list. Its whole output comes to you as a [remove-gone] message (up to 20 minutes); end your turn meanwhile and it resumes you.`;
+  }
+
   /** w3328: the open or stalled requests this worker serves that are disk clean-ups of `m` (WorkItem.diskCleanup). */
   private diskCleanupOf(info: SessionInfo, m: Machine): string[] {
     return this.workIdsOf(info)
@@ -7282,6 +7317,7 @@ A report is for a person who asked for one, and people want very few. File one w
           request_pair: REQUEST_PAIR_TOOL,
           hand_up_requests: HAND_UP_TOOL,
           machine_cleanup: WORKER_CLEANUP_TOOL,
+          firewall_remove_gone: WORKER_REMOVE_GONE_TOOL,
           message_pair: MESSAGE_PAIR_TOOL,
           cancel_wake: "Cancel your own pending wake_me check-in (you have at most one). Use it when you no longer need it: when you go Blocked on other requests (blocked_on cancels it for you), or when what it was for is done. A check-in you leave behind wakes you later for nothing.",
           unity: `This sandbox's own Unity editor (${sb.path}) on this ${platformNoun(m.platform)}. action: status | start | stop | restart | clear_batch. clear_batch: when a start is refused because a \`-batchmode\` build (yours, another worker's, a nightly's) has held a slot for a long time, ask for this check: it ends the sandboxes' batch builds whose owner is gone, or that have made no log or CPU progress for 30 minutes after running an hour, and your own (started by your unity-slot run, or of your sandbox when its run recorded no session) once its log has been silent for 20 minutes, or log and CPU for 10, whatever its age; it removes the stale Temp/UnityLockfile, leaves every other build alone and says why, so do not wait hours for a stuck one. A unity-slot run ends with the shell or task that started it. Restart it whenever it is hung, crashed or misbehaving: stop asks it to quit and kills it (and what it started) after 30 s; force: true kills at once. Starting returns once the process is up; the MCP bridge follows once the project has loaded (poll status until "running"). A start takes one of the machine's Unity slots: it is refused while every Unity process there fills max_unity or other launches wait ahead (the reason says which); a restart keeps its slot. status lists every Unity editor on the machine, who holds a slot and who waits.`,

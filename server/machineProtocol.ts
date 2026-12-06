@@ -356,6 +356,8 @@ export type ToDaemon =
    * carrying the pass's summary; `dryRun`: plan only, nothing removed (older daemons ignore both and run a real pass).
    */
   | { type: 'cleanup_now'; id?: string; dryRun?: boolean }
+  /** w8518: run `worker.ts prompt-rules --remove-gone` now (a worker's firewall_remove_gone), answered by a `remove_gone_result`. */
+  | { type: 'remove_gone_now'; id: string }
   /**
    * w8091: the daemon's last du-style disk breakdown (machine/diskUsage.ts), answered by a `disk_usage_result`; `refresh`
    * starts a new scan too (at low priority, minutes on a big tree) unless one runs or ended in the last 10 min. An older
@@ -635,6 +637,8 @@ export type FromDaemon =
   | { type: 'cleanup_log'; entry: Record<string, unknown> }
   /** The answer to a `cleanup_now` with an id (w459). */
   | { type: 'cleanup_result'; id: string; ok: boolean; summary?: CleanupSummary; error?: string }
+  /** w8518: the answer to a `remove_gone_now`: the run's whole output (both lists, every removed: and kept line). */
+  | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
   | { type: 'disk_usage_result'; id: string; ok: boolean; answer?: DiskUsageAnswerWire; error?: string }
   /** A timed run's progress, its end (the table, the legs, the logs' size and hash) and the logs' attachment (w1946). */

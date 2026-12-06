@@ -1232,6 +1232,8 @@ export class MachineManager {
   /** A machine's clean-up pass, in full (what it removed, planned and listed, with why): kept on the portal (wired by index.ts). */
   cleanupLog?: (machineId: string, entry: Record<string, unknown>) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w8518: firewall_remove_gone runs waiting for their daemon's remove_gone_result. */
+  private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
   private readonly diskUsageCalls = new Map<string, { resolve: (a: DiskUsageAnswer) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** A machine's clean-up could not get above its soft threshold (wired by index.ts: the orchestrator and a push). */
@@ -1464,6 +1466,34 @@ export class MachineManager {
       } catch (e) {
         clearTimeout(timer);
         this.cleanupCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  /**
+   * w8518 (lothsahn, for w8483): ask a Windows worker install's daemon to run `worker.ts prompt-rules --remove-gone` (it reads
+   * root.json, which an agent account may not) and answer its whole output. The daemon's own limit is 20 min (one UAC prompt);
+   * this waits a little longer. A daemon from before w8518 ignores the message, and the call ends at the limit.
+   */
+  async removeGoneNow(machineId: string, opts: { timeoutMs?: number } = {}): Promise<{ ok: boolean; output: string; error?: string }> {
+    const m = this.require(machineId);
+    if (m.local) throw new Error(`${m.id} is this host, not a worker install`);
+    if (m.platform !== 'win32') throw new Error(`${m.id} is not a Windows computer: firewall_remove_gone is Windows only`);
+    if (!this.links.has(m.id)) throw new Error(`machine ${m.id} is offline`);
+    const id = randomUUID();
+    const ms = opts.timeoutMs ?? 22 * 60_000;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.removeGoneCalls.delete(id);
+        reject(new Error(`${m.id} did not answer within ${Math.round(ms / 60_000)} min (a daemon from before w8518 does not know the ask)`));
+      }, ms);
+      this.removeGoneCalls.set(id, { resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'remove_gone_now', id });
+      } catch (e) {
+        clearTimeout(timer);
+        this.removeGoneCalls.delete(id);
         reject(e as Error);
       }
     });
@@ -3693,6 +3723,14 @@ export class MachineManager {
         this.cleanupCalls.delete(msg.id);
         if (msg.ok && msg.summary) call.resolve(msg.summary);
         else call.reject(new Error(msg.error ?? `${id}: the clean-up pass failed`));
+        return;
+      }
+      case 'remove_gone_result': {
+        const call = this.removeGoneCalls.get(msg.id);
+        if (!call) return;
+        clearTimeout(call.timer);
+        this.removeGoneCalls.delete(msg.id);
+        call.resolve({ ok: msg.ok, output: msg.output ?? '', ...(msg.error ? { error: msg.error } : {}) });
         return;
       }
       case 'timed_run_status':

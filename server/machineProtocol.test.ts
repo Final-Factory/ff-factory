@@ -237,7 +237,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older), and an older portal never sends it.
 // w8417 (no bump): `longRuns` on `stats` (daemon to portal): the live agents a night runs under, optional; an older portal
 // drops it, and from an older daemon none comes, so the portal holds no move (as before).
-const DECIDED = { protocol: 9, fingerprint: '8f85583cfd0b3de6' };
+// w8518 (no bump): `remove_gone_now` (portal to daemon) and `remove_gone_result` (daemon to portal), both new; an older daemon
+// has no case for remove_gone_now and drops it (the worker's firewall_remove_gone ends at its 22-minute limit saying the
+// daemon is older), and an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '7b9edb39606be671' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
