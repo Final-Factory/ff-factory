@@ -18,8 +18,8 @@
  */
 import type { WorkItem } from '../shared/types.ts';
 import { placeId } from './placement.ts';
-import { noBuildWorkOf } from '../shared/noBuildWork.ts';
-import { buildWorkOf } from '../shared/capacity.ts';
+import { workBarsOf } from '../shared/workSettings.ts';
+import { barredWorkOf } from '../shared/capacity.ts';
 
 export interface MachinePin {
   /** The computers it may run on (machine ids, lower case); nearly always one. */
@@ -62,8 +62,8 @@ export function machinePinOf(w: Pick<WorkItem, 'constraints' | 'machinePin'> | u
   const ids = pin ? pin.ids : pinFromText(w.constraints, known);
   // w8420: a pin of build or test work to a computer that takes none (LothLaptop) is no pin: that work never runs there, and
   // a pin it cannot honour would keep it Queued for that computer forever. Only a whole request (with its words) is judged.
-  const nb = 'title' in w ? ids.filter((id) => noBuildWorkOf(id)) : [];
-  const kept = nb.length && buildWorkOf(w as Parameters<typeof buildWorkOf>[0]) ? ids.filter((id) => !nb.includes(id)) : ids;
+  // w8509: the same for a computer whose noGpuWork or noLoadTests setting bars the work.
+  const kept = 'title' in w ? ids.filter((id) => !barredWorkOf(workBarsOf(id), w as Parameters<typeof barredWorkOf>[1])) : ids;
   if (!kept.length) return undefined;
   if (pin) return { ids: kept, why: pin.why };
   return { ids: kept, why: `its constraints: "${w.constraints!.replace(/\s+/g, ' ').trim().slice(0, 200)}"` };

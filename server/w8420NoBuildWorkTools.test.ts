@@ -1,23 +1,25 @@
 // w8420: the tool paths that put work on a named computer refuse build and test work on one that takes none (LothLaptop):
 // a pair run's leg, message_agent handing a worker there a new request, a timed leg pinned there; and a worker that does
 // start there is told in its first words to work only by reading. The test kit's computers are pc and beast, so pc stands
-// in for LothLaptop here (NO_BUILD_WORK's one entry is lothlaptop).
+// in for LothLaptop here (the noBuildWork setting, w8509, set on pc).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { NO_BUILD_WORK, noBuildWorkOf } from './machines.ts';
+import { WORK_SETTING_DEFAULTS, noBuildWorkOf } from './machines.ts';
 import { agentsRoom, BEN, putRequests, setupOnMachine, startedFor, T0, twoComputers } from './orchestratorsTestKit.ts';
 import type { Machine, MachineSandbox } from '../shared/types.ts';
 import type { Agents } from './agents.ts';
 
 const WHY = 'test: pc stands in for LothLaptop, which takes no build or test work';
 function pcTakesNoBuildWork(t: { after: (fn: () => void) => void }) {
-  (NO_BUILD_WORK as Record<string, string>).pc = WHY;
-  t.after(() => delete (NO_BUILD_WORK as Record<string, string>).pc);
+  WORK_SETTING_DEFAULTS.pc = { noBuildWork: WHY };
+  t.after(() => delete WORK_SETTING_DEFAULTS.pc);
 }
 
 test('w8420: the policy reads any id case (a machine id is lower-case, a person writes LothLaptop)', () => {
-  assert.equal(noBuildWorkOf('LothLaptop'), NO_BUILD_WORK.lothlaptop);
-  assert.equal(noBuildWorkOf({ id: 'LOTHLAPTOP' }), NO_BUILD_WORK.lothlaptop);
+  WORK_SETTING_DEFAULTS.lothlaptop = { ...WORK_SETTING_DEFAULTS.lothlaptop, noBuildWork: WHY };
+  assert.equal(noBuildWorkOf('LothLaptop'), WHY);
+  assert.equal(noBuildWorkOf({ id: 'LOTHLAPTOP' }), WHY);
+  delete WORK_SETTING_DEFAULTS.lothlaptop!.noBuildWork;
 });
 
 test("w8420: a pair run's leg on a computer that takes no build or test work is refused, host or client, and nothing starts", async (t) => {
@@ -27,7 +29,7 @@ test("w8420: a pair run's leg on a computer that takes no build or test work is 
   for (const [host, client] of [['beast/slot1', 'pc/alpha'], ['pc/alpha', 'beast/slot1']]) {
     const r = await call(dispatcher().info, 'start_agent', { work_id: 'w2', prompt: 'Run MP-lowore-pin-pair.', title: 'pair', sandbox: host, pair_sandboxes: [client] });
     assert.equal(r.isError, true, r.text);
-    assert.match(r.text, /pc takes no build or test work \(test: pc stands in.*a pair run.*Nothing was started\./);
+    assert.match(r.text, /pc takes no build or test work \((noBuildWork: )?test: pc stands in.*a pair run.*Nothing was started\./);
     assert.deepEqual(store.work.get('w2')!.sessionIds, []);
   }
 });
@@ -42,7 +44,7 @@ test('w8420: message_agent hands a worker on that computer no new build or test 
   for (const id of ['w2', 'w3']) {
     const r = await call(dispatcher().info, 'message_agent', { session_id: a.id, work_id: id, text: 'Take this one too.' });
     assert.equal(r.isError, true, `${id}: ${r.text}`);
-    assert.match(r.text, new RegExp(`^(ERROR: )?pc takes no build or test work \\(test: pc stands in.*Start a worker for ${id} on another computer`));
+    assert.match(r.text, new RegExp(`^(ERROR: )?pc takes no build or test work \\((noBuildWork: )?test: pc stands in.*Start a worker for ${id} on another computer`));
     assert.ok(!store.work.get(id)!.sessionIds.includes(a.id), `${id} was not linked`);
   }
   const own = await call(dispatcher().info, 'message_agent', { session_id: a.id, work_id: 'w1', text: 'Carry on.' });
@@ -106,7 +108,7 @@ test('w8420 third review: an extra agent with no request is refused there (nothi
   const before = store.sessions.size;
   const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Build the Windows player and run the PlayMode tests', title: 'build', extra_agent: true, for_user: 'ben' });
   assert.equal(r.isError, true, r.text);
-  assert.match(r.text, /pc takes no build or test work \(test: pc stands in.*game-repo work/);
+  assert.match(r.text, /pc takes no build or test work \((noBuildWork: )?test: pc stands in.*game-repo work/);
   assert.equal(store.sessions.size, before, 'nothing started');
   const h = a.h as unknown as Record<string, (x: unknown) => Promise<string>>;
   for (const [name, args] of [['unity', { action: 'start' }], ['unity', { action: 'restart' }], ['live_view', { action: 'start' }]] as const) {

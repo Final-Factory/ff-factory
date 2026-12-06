@@ -105,11 +105,18 @@ export interface Computer {
   /** Why it runs no game players (w4621, server/machines.ts noPlayersOf; m3 by default): no pair-run leg goes there (its noTimedRuns says so for timed work). */
   noPlayers?: string;
   /**
-   * Why it takes no build or test work (w8420, server/machines.ts NO_BUILD_WORK; LothLaptop): it never has room for game work
-   * (busyReasons), FFU work passes it over, unfitWhy keeps timed, window, Live view and player work off it, and no ffu move is
-   * offered there. Read-only agent work still goes there.
+   * Why it takes no build or test work (w8420; the noBuildWork setting, shared/workSettings.ts): it never has room for game
+   * work (busyReasons), placement never picks it, unfitWhy keeps timed, window, Live view and player work off it, and no ffu
+   * move is offered there. Read-only agent work still goes there when started there by name.
    */
   noBuildWork?: string;
+  /** Why it takes no load tests (w8509; the noLoadTests setting): unfitWhy keeps load tests and timed runs off it. */
+  noLoadTests?: string;
+  /**
+   * Why it takes no GPU work (w8509; the noGpuWork setting): it never has room for game work (busyReasons: a Unity editor),
+   * and unfitWhy keeps pair runs, timed runs, Live view, player builds and window work off it. CPU agent and FFU work go there.
+   */
+  noGpuWork?: string;
   /** When its daemon dropped, while it is offline (Machine.lastSeen, w2048): a short drop is a blip, a long one an outage. */
   offlineSince?: string;
   /**
@@ -393,6 +400,8 @@ export function busyReasons(p: Computer): string[] {
   if (p.fenceFailed) out.push(`worker fence failed: ${p.fenceFailed}`);
   // w8420: game work is build and test work (a game sandbox, its Unity editor)
   if (p.noBuildWork) out.push(`it takes no build or test work (${p.noBuildWork})`);
+  // w8509: and GPU work (its Unity editor)
+  else if (p.noGpuWork) out.push(`it takes no GPU work, and game work runs a Unity editor (${p.noGpuWork})`);
   if (p.midTurn >= p.maxAgents) out.push(`${p.midTurn} agents mid-turn of ${p.maxAgents}`);
   const pct = memPct(p);
   if (pct !== undefined && pct >= RAM_BUSY_PCT) out.push(`RAM ${pct}% used`);
@@ -509,7 +518,7 @@ export function slotsOf(p: Computer, kind: NeedKind): number {
 }
 
 /** What decides which work can run on `p` (RoomNow.fit, shared/capacity.ts unfitWhy). */
-export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.noBuildWork ? { noBuildWork: p.noBuildWork } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree && !p.noBuildWork ? { ffuSlotFree: true } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
+export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.noBuildWork ? { noBuildWork: p.noBuildWork } : {}), ...(p.noLoadTests ? { noLoadTests: p.noLoadTests } : {}), ...(p.noGpuWork ? { noGpuWork: p.noGpuWork } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree && !p.noBuildWork ? { ffuSlotFree: true } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
 
 /**
  * Whether pair run `w` could ever get all its legs at once (w3530): pairRoom over every computer that is online and not held
@@ -702,7 +711,7 @@ function spread(open: Computer[], last: string | undefined, kind: NeedKind): { p
  */
 export function pickComputer(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, kind: NeedKind = 'game', workflows = false, live: boolean | FirstKind = false): { pick: Computer; why: string } | undefined {
   if (kind === 'agent' || prefs.ffu) {
-    // w8420: placement never picks a computer that takes no build or test work (LothLaptop), for any work: most agent work
+    // w8420: placement never picks a computer that takes no build or test work (its noBuildWork setting, w8509), for any work: most agent work
     // runs a repo's tests, and a move or a lost worker's restart does not know whether its work is read-only. Read-only
     // agent work goes there only when it is started there by name (start_agent with its sandbox); game work never has room.
     const never = places.filter((p) => p.noBuildWork);

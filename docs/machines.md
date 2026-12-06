@@ -1083,7 +1083,10 @@ CPU went to 93-94% (the portal's placement lines, 08:49-08:50Z), it stopped answ
 jobs died with it. So `machine/noCiRunners.ts` NO_CI_RUNNERS names the machines that run no CI runner, ffu's or the game's,
 by daemon id; lothlaptop is the only one. The rule is in the daemon's code, not in daemon.json or the portal's config,
 because the machine standard heal raises daemon.json's runner modes again at each update, and a portal hold lapses after
-12 h without the portal and resumes a suspended listener for 10 minutes a week. On a machine named there:
+12 h without the portal and resumes a suspended listener for 10 minutes a week. Since w8509 LothLaptop takes CPU build
+and test work from the portal again (its noGpuWork and noLoadTests settings, "A computer's work settings" below), but its
+CI runners stay off here: four gate builds at once are the load that took it down, and a runner takes jobs the portal
+cannot steer. On a machine named there:
 
 - **No start route.** RunnerEnv never restarts or revives a runner (`held`); the load gate starts none after a hold (its
   answer is "not started: this machine runs no CI runner", so the root is not tried again); the host guard starts none after
@@ -2264,9 +2267,49 @@ No pair-run leg goes there either (`shared/capacity.ts` `unfitWhy`, used by pair
 STATE flag). Its daemon's bench queue is unchanged (it follows `no_timed_runs` alone), so a worker already there may still
 time its editor.
 
-**A computer that takes no build or test work** (w8420; `server/machines.ts` `NO_BUILD_WORK`, in code so no machine record
-or update lifts it unsaid; lothlaptop is the only one, with lothsahn's standing rule: "LothLaptop takes no build or test
-work. It shuts off (overheats) when our work runs on it"). Only read-only agent work goes there: an agent slot that reads,
+**A computer's work settings: noBuildWork, noLoadTests, noGpuWork** (w8509; lothsahn, 2026-12-05: "lothLaptop can do
+build and test work. It just can't run load tests or stuff on its integrated GPU", then "We should have a no build work
+setting per worker, and you should be able to control all 3 settings you just mentioned, so you can adjust load on
+machines dynamically as things change. THose settings should be visible to you and changeable to you, like pausing is
+visible to you"). Each computer has three settings, each on or off:
+
+- **noBuildWork**: no build or test work at all, only read-only agent work started there by name (the rule below).
+- **noGpuWork**: nothing that runs on its GPU. GPU work is game-repo work (a game sandbox and its Unity editor: play
+  mode, EditMode or PlayMode tests in an editor), a Unity editor start or restart, Live view, a pair run or any game player,
+  a timed or bench run (built players), a player build, and anything that draws or captures a window or a screenshot
+  (`shared/capacity.ts` `gpuWorkOf`). CPU work still goes there: npm, cargo and other CPU builds and tests, FFU work in
+  an ffu slot, headless agent work and reading.
+- **noLoadTests**: no load test: work whose title, brief, notes or start prompt name a stress, soak, saturation, burn-in
+  or torture test or run, a load test (not a save or scene load's test), CPU saturation, a full-core run, a busy loop or
+  a CPU hog, other than to rule one out ("avoid load tests", "no stress tests") (`loadWorkOf`). Ordinary builds and tests
+  still go there, and so do timed runs: a timed run times one game player, which is GPU work (noGpuWork), not a load test,
+  so BEAST keeps its timed runs.
+
+Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
+deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
+noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). No computer has noBuildWork by default.
+The dispatcher and a person's orchestrator change them at runtime with **`machine_settings`** (machine, setting, value
+`on`, `off` or `default`, why): an entry is kept on the machine record (`Machine.workSettings`, saved with the store's
+state like a drain, so it survives portal restarts), wins over the default (an `off` entry turns a default off),
+`default` removes it, and each change is logged in the journal as `[machines] <id> <setting> <value> by <who>: <why>
+(was ..., now ...; w8509)`. A change steers new work from the next placement on: no running worker is ended or moved by
+it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
+reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
+it, when and why, or `(default: ...)`.
+
+Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
+game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the
+timed run queue (noBuildWork, noGpuWork), a pinned start, a pair leg, a `message_agent`, `decide_work` pin, link or queue, the
+`unity` and `live_view` tools (noBuildWork or noGpuWork), a worker's move or resume there (`PlaceAgain.answer`,
+`moveWorker`, the room and away moves' targets and `startMoved`, which a lost worker's restart uses too), `machinePinOf` and the exclusion audit. A worker that starts on a computer with noGpuWork or noLoadTests is
+told so in its first words. Only noBuildWork takes a computer out of `pickComputer` and `roomNow` for agent work; FFU work
+and ffu slots are barred by noBuildWork only. CI runners are not a setting: `machine/noCiRunners.ts` (w8413) still keeps
+LothLaptop's off. Tests: `server/w8509WorkSettings.test.ts`.
+
+**A computer that takes no build or test work** (w8420; since w8509 its noBuildWork setting, set with `machine_settings`;
+no computer has it by default. Until w8509 it was `server/machines.ts` `NO_BUILD_WORK` in code, with lothlaptop and
+lothsahn's rule of that day: "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it";
+lothsahn lifted it on 2026-12-05 for noLoadTests and noGpuWork above). Only read-only agent work goes there: an agent slot that reads,
 with no build, no test and no timing. Game-repo work never has room there (`busyReasons`, so no game placement, room
 move, away move or `moveWorker` names it); FFU work passes it over in `pickComputer` and its room fit never shows an ffu
 slot to take; no ffu move offer names it (`server/ffuMove.ts`); timed work skips it through `timedPlacementRefusalOf`
@@ -2277,7 +2320,7 @@ or a `decide_work` link that gives a worker there a request of that kind; a refu
 picks it for any work (`pickComputer`: agent work too; its line counts the computers left out and names none), since most agent work
 runs a repo's tests and a resume move, an away move or a lost worker's restart cannot tell read-only work; `moveWorker`
 moves nothing there. Read-only agent work goes there only when it is started there by name (start_agent with machine
-"lothlaptop"), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
+"lothlaptop"; any computer with the setting), and a worker that starts there is told in its first words to work only by reading (`machineSandboxBrief`).
 The ffu move pass still reads its slot report, so a worker waiting there for a slot is offered a move off it. Room now
 (`roomNow`: the ledger's room ping, a queue refusal, the "queued while room" flag) never offers it either, held or reserved alike, and
 `ffu_runner_adopt` refuses it. A worker there starts no Unity editor and no Live view (the `unity` and `live_view` tools
@@ -2286,7 +2329,7 @@ queue` refuses needs that name only it for build work, and the exclusion audit (
 capability reason, so enforcing exclusions never adds it back to a request's needs. The portal cannot tell a test run from reading in a brief (`buildWorkOf` sees game, FFU,
 pair, timed, Live view, build and window needs), so for work started there by name the guard is the brief's first line. The timed run queue
 never targets it, play-only or not (`server/timedRuns.ts` `targets()`). The machine id is read in any case. Its CI runners are the daemon's (`machine/noCiRunners.ts`
-`NO_CI_RUNNERS`, w8413). Lifting it is a PR that removes its line. A worker already there with build or test work (game work, or agent work that is FFU, a pair run, a timed leg or window work: `buildWorkOf`) is neither resumed nor placed again there: `PlaceAgain.answer` gives its message a wait for room ("no sandbox on lothlaptop for FFU work: ..."), so the room move takes it to another computer; a worker whose open requests only read resumes there. An urgent resume there frees nobody's sandbox there, and a worker in a light folder there (no branch known) is moved rather than kept for its branch. A pin of build work to it (`decide_work pin`, or a request's constraints) is refused or dropped (`machinePinOf`); read-only work may be pinned there. A timed run queued for it before the rule fails at dispatch with a note, and is never sent.
+`NO_CI_RUNNERS`, w8413). Lifting it is `machine_settings` with `noBuildWork` `off` or `default`. A worker already there with build or test work (game work, or agent work that is FFU, a pair run, a timed leg or window work: `buildWorkOf`) is neither resumed nor placed again there: `PlaceAgain.answer` gives its message a wait for room ("no sandbox on lothlaptop for FFU work: ..."), so the room move takes it to another computer; a worker whose open requests only read resumes there. An urgent resume there frees nobody's sandbox there, and a worker in a light folder there (no branch known) is moved rather than kept for its branch. A pin of build work to it (`decide_work pin`, or a request's constraints) is refused or dropped (`machinePinOf`); read-only work may be pinned there. A timed run queued for it before the rule fails at dispatch with a note, and is never sent.
 
 **Where a timed leg runs: the worker asks first** (w1969; lothsahn, 2026-10-24: "Why are these on the big machines and not
 scheduled for m3 or even biscuit? The scheduler should favor running exclusive locks on machines with a small number of
