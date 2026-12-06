@@ -85,9 +85,11 @@ export interface UnityDeps {
   licensingClient?(bin: string): Promise<string | undefined>;
   /**
    * w8716: start the game repo's host-load sampler beside the editor `pid` of `project`, `editorT` seconds after its
-   * launch (machine/hostLoad.ts); a line for the log when it started. Absent: nothing is sampled.
+   * launch (machine/hostLoad.ts); a line for the log when it started. Absent: nothing is sampled. `viaFence` starts a
+   * program inside the fence the editor itself started in: the sampler is the project's own script, which workers
+   * write, so beside a fenced editor it runs only there, never as the daemon.
    */
-  sampleLoad?(project: string, pid: number, editorT: number): string | undefined;
+  sampleLoad?(project: string, pid: number, editorT: number, viaFence?: (bin: string, args: string[]) => Promise<number>): string | undefined | Promise<string | undefined>;
 }
 
 /** w5630: Unity's licensing client inside the macOS editor app at `bin` (…/Unity.app/Contents/MacOS/Unity). */
@@ -795,12 +797,14 @@ export class MacUnity {
     const fence = this.platform === 'win32' && isLowFence(wanted) ? wanted : undefined;
     const fencedBin = fence ? fencedEditorBin(bin, fence.unityDir, (p) => this.d.exists(p)) : undefined;
     let pid: number;
+    let usedFence: EditorFence | undefined; // w8716: the fence this editor did start in
     if (seatbelt) {
       // w5630: the macOS editor under the workers' Seatbelt profile; a Mac without a fenced launcher starts it as before.
       if (this.d.launchFenced) {
         const lc = await this.d.licensingClient?.(bin).catch((e: Error) => `could not start Unity's licensing client: ${e.message}`);
         if (lc) this.burstNote = this.burstNote ? `${this.burstNote}. ${lc}` : lc;
         pid = await this.d.launchFenced(seatbelt, bin, args, this.repo, env);
+        usedFence = seatbelt;
         this.fenced = { on: true, ...(seatbelt.warn ? { warn: true } : {}) };
       } else {
         this.fenced = { on: false, why: 'no fenced launcher here' };
@@ -818,6 +822,7 @@ export class MacUnity {
       if (this.d.launchFenced && !lc) {
         try {
           lpid = await this.d.launchFenced(landlock, bin, args, this.repo, env);
+          usedFence = landlock;
           this.fenced = { on: true, ...(landlock.warn ? { warn: true } : {}) };
         } catch (e) {
           if (!landlock.warn) throw e;
@@ -851,6 +856,7 @@ export class MacUnity {
         pid = await launch();
       }
       this.fenced = { on: true, ...(fullEnv ? { fullEnv: true } : {}) };
+      usedFence = fence;
       if (!fullEnv && this.d.bridgeUpSince) this.bootChecking = this.bootCheck(gen, launchedAt, minimal);
     } else {
       // A fence the editor cannot use (no junction for its version, a unity_path not shaped <version>\Editor\Unity.exe):
@@ -866,10 +872,14 @@ export class MacUnity {
       if (up.length) break;
     }
     // w8716: the host's load from the editor's first seconds, for its start record. Named by the editor's own pid (a
-    // fenced launch answers its launcher's), which is the name the game's editor hook looks for.
+    // fenced launch answers its launcher's), which is the name the game's editor hook looks for. The sampler is the
+    // project's own script: beside a fenced editor it starts inside that same fence; beside an unfenced one (which runs
+    // the project's code as the daemon's user already) it starts as the editor did.
     if (up.length && this.d.sampleLoad) {
       try {
-        const note = this.d.sampleLoad(this.repo, up[0]!.pid, (this.d.now() - startedAt) / 1000);
+        const inFence = usedFence;
+        const viaFence = inFence && this.d.launchFenced ? (b: string, a: string[]) => this.d.launchFenced!(inFence, b, a, this.repo, env) : undefined;
+        const note = await this.d.sampleLoad(this.repo, up[0]!.pid, (this.d.now() - startedAt) / 1000, viaFence);
         if (note) (this.d.log ?? console.log)(`${this.repo}: ${note}`);
       } catch {
         // the editor is up; its start is only not sampled
@@ -1027,7 +1037,7 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
   const base: UnityDeps = {
     ...realDepsMac(),
     burstPrefOn: () => ensureBurstPrefOn(realBurstPrefDeps(platform)),
-    sampleLoad: (project, pid, editorT) => startHostLoadSampler(project, pid, editorT, platform),
+    sampleLoad: (project, pid, editorT, viaFence) => startHostLoadSampler(project, pid, editorT, platform, viaFence),
   };
   if (platform === 'linux') {
     const { noAppNap: _n, launchFenced: _f, licensingClient: _l, ...linux } = base;

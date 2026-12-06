@@ -35,12 +35,24 @@ export function hostLoadCommand(
 
 /**
  * Start the sampler, detached and unwaited; a line for the daemon log. It never throws: a machine without Python, or a
- * project without the script, starts its editor exactly as before.
+ * project without the script, starts its editor exactly as before. The script is the project's own, which workers
+ * write: `viaFence` (the launcher of the fence the editor started in) starts it inside that fence, at the editor's
+ * rights; without one the editor itself runs unfenced, and the sampler starts as it did.
  */
-export function startHostLoadSampler(project: string, pid: number, editorT: number, platform: HostLoadPlatform): string | undefined {
+export async function startHostLoadSampler(
+  project: string,
+  pid: number,
+  editorT: number,
+  platform: HostLoadPlatform,
+  viaFence?: (bin: string, args: string[]) => Promise<number>,
+): Promise<string | undefined> {
   try {
     const cmd = hostLoadCommand(project, pid, editorT, platform);
     if (!cmd) return undefined;
+    if (viaFence) {
+      await viaFence(cmd.bin, cmd.args);
+      return `host-load sampler started inside the editor's fence, beside its start (pid ${pid}), into ${cmd.out} (w8716)`;
+    }
     const child = spawn(cmd.bin, cmd.args, { cwd: project, detached: true, stdio: 'ignore', windowsHide: true });
     child.on('error', () => undefined); // no Python here: nothing is sampled
     child.unref();
