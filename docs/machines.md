@@ -3746,6 +3746,11 @@ LothDesktop and Beast, not just when BEAST is full").
       on m3 ("its worker 454c2019 works on it"), and 454c2019 ended "handed to 1d9bd364": nobody held it for 3 h. "Moved to
       worker X" and "passed to worker X" hand over the same way: w8500's stand-down session 1972c6ad ended 00:01Z "still
       open: moved to worker e85161c5 on m3", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
+      With X on the request the reporter must have been put on it after X (`linkedAfter`), so a worker writing "passed to
+      worker X for review" keeps it; text after the id that makes it a guess or a plan ("X's branch", a "?", "once", "when",
+      "if", "until", "unless", "for review") is no hand-over; a session standing down (`standsDown`: its title or its
+      still-open line says "stand down", "standing down" or "stood down") lets go in any order, and the request is checked for
+      a close at once (`recheckDone`), so a holder's DONE that came first closes it then.
     - Warn only (lothsahn's lockout rule): a worker whose work moved off it (`movedAway`) and that its daemon's hello still
       reports live, or that a resume after a drop would wake, is journalled and reported "[machines] … (w5942, warn only)"
       (`Machines.warnMovedAway`). On 2026-11-25 beast came back at 06:20:26Z still running d732483b and 847ebd50 while w5869

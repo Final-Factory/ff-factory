@@ -194,3 +194,49 @@ test('w8545 (w8500): a stand-down session that says "moved to worker X" lets the
   assert.doesNotMatch(after.log.join('\n'), /still on it/, after.log.join('\n'));
   assert.equal(after.status, 'done', after.log.slice(-5).join('\n'));
 });
+
+test('w8545 review 5: a worker that hands to a worker put on the request after it keeps it; text after the id that makes it a guess or a plan is no hand-over', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  // b is put on w1 after a (a reviewer, say): a writing that it handed w1 to b is not a stand-down.
+  await new Promise((res) => setTimeout(res, 20));
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Review', title: 'Crafting window', work_id: 'w1', override_duplicate: 'w8545 test: a reviewer worker' });
+  const b = /Started agent (\w+)/.exec(r0.text)?.[1];
+  assert.ok(b, r0.text);
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  for (const said of [`handed to worker ${b}`, `passed to worker ${b} for review; I merge after its PASS`, `handed to worker ${b} once its computer is back`, `handed to worker ${b}? not sure`, `moved to ${b}'s branch`]) {
+    o.workerTurnEnded(store.sessions.get(a)!, `w1: still open: ${said}`);
+    assert.equal(onRequest(store.work.get('w1')!, a), true, said);
+  }
+});
+
+test('w8545 review 5: the holder\'s DONE first, then the stand-down\'s hand-over, closes the request at once', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved to m3: beast offline (w2544)');
+  store.putWork(w);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  await new Promise((res) => setTimeout(res, 20));
+  o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  o.workerTurnEnded(store.sessions.get(b)!, 'Merged on green.\n\nDONE: w1\nLearned: nothing new');
+  assert.match(store.work.get('w1')!.log.join('\n'), new RegExp(`still on it: ${a}`), 'held open by the stand-down session');
+  o.workerTurnEnded(store.sessions.get(a)!, `Stood down.\n\nw1: still open: moved to worker ${b} on m3; standing down`);
+  assert.equal(store.work.get('w1')!.status, 'done', store.work.get('w1')!.log.slice(-4).join('\n'));
+});
+
+test('w8545 review 5: a stand-down session linked after the worker it hands to had left lets the request go, and the ledger cleanup flags it', async (t) => {
+  const { store, o, a } = await started(t);
+  const w = store.work.get('w1')!;
+  // X (here a) was moved off and the request handed back to the queue; then a stand-down session s was put on it.
+  o.moveOff(w, a, 'moved to m3: beast offline (w2544)');
+  store.putWork(w);
+  await new Promise((res) => setTimeout(res, 20));
+  const s: SessionInfo = { id: '5d5d5d5d', kind: 'worker', title: 'w1: Stand down: push w1 work, moved to m3', status: 'idle', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'alpha' };
+  store.putSession(s);
+  o.linkWorker('w1', s, 'started worker (stand-down)');
+  o.workerTurnEnded(store.sessions.get(s.id)!, `Nothing was unpushed.\n\nw1: still open: handed to worker ${a} on m3`);
+  const after = store.work.get('w1')!;
+  assert.equal(onRequest(after, s.id), false, after.log.slice(-3).join('\n'));
+  assert.equal(handedAway(after)?.to, a, 'nobody holds it: the cleanup flags it');
+});

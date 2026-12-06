@@ -2181,7 +2181,8 @@ test('w8545: handedAway reads only the request\'s own still-open line, and only 
   // w8500's stand-down session 1972c6ad, 00:01Z on 2026-12-06: "moved to" and "passed to" hand over as "handed to" does.
   assert.equal(handedOnTo('w8500: still open: moved to worker e85161c5 on m3; this BEAST session is standing down', 'w8500'), 'e85161c5');
   assert.equal(handedOnTo('w8500: still open: passed it on to worker e85161c5', 'w8500'), 'e85161c5');
-  for (const said of ['moved to me from worker e85161c5', 'should be moved to worker e85161c5', 'not moved to worker e85161c5', 'moved to m3; waiting on CI']) {
+  assert.equal(handedOnTo('w8487: still open: handed to worker 1d9bd364 on m3. It merges after CI.', 'w8487'), '1d9bd364', 'a later sentence is not read');
+  for (const said of ['moved to me from worker e85161c5', 'should be moved to worker e85161c5', 'not moved to worker e85161c5', 'moved to m3; waiting on CI', 'passed to worker e85161c5 for review', 'handed to worker e85161c5 once its computer is back', 'handed to worker e85161c5, if it comes back', 'handed to worker e85161c5? not sure', "moved to e85161c5's branch", 'handed to worker e85161c5 on m3 when it frees up']) {
     assert.equal(handedOnTo(`w8500: still open: ${said}`, 'w8500'), undefined, said);
   }
 });

@@ -831,7 +831,30 @@ export function handedOnTo(text: string, wid: string): string | undefined {
   const m = /^[*_`\s]*(?:it (?:was|is|has been) |was |has been )?(?:handed|moved|passed)(?: it)?(?: back| over| on| off)? to\b([^.;?\n]{0,60}?)[`(]?\b([0-9a-f]{8})\b/i.exec(detail);
   // "handed to me from worker X", "handed to this session by X": how it reached the reporter, not where it went.
   if (!m || /\b(?:me|us|this session|from|by)\b/i.test(m[1]!)) return undefined;
+  // After the id (w8545 review 5): "X's branch" names something of X's, a question mark or a condition ("once", "when", "if",
+  // "until", "unless") makes it a guess or a plan, and "for review" sends work to look at, not the request.
+  const after = detail.slice(m.index + m[0].length);
+  if (/^[`)]?['’]s\b/i.test(after) || /^[^.;\n]{0,80}\?/.test(after) || /^[`)]?[\s,]*(?:on [\w/-]+\s*,?\s*)?(?:once|when|if|until|unless|for (?:a )?review)\b/i.test(after)) return undefined;
   return m[2]!.toLowerCase();
+}
+
+/**
+ * w8545 review 5: a session that is standing down: its title ("w8487: Stand down: push w8487 work, moved to m3", as the
+ * dispatcher named 454c2019 and 1972c6ad) or its still-open line for `wid` ("this BEAST session is standing down") says so.
+ * Its hand-over lets the request go in whatever order it was linked.
+ */
+export function standsDown(title: string | undefined, text: string, wid: string): boolean {
+  const re = /\b(?:stand(?:s|ing)? down|stood down)\b/i;
+  return re.test(title ?? '') || re.test(stillOpenIn(text).get(wid.toLowerCase()) ?? '');
+}
+
+/**
+ * w8545 review 5: worker `by` was put on request `w` after worker `to` was (both linked or sent): a stand-down session started
+ * beside the worker holding the request. Unknown times count as no.
+ */
+export function linkedAfter(w: Pick<WorkItem, 'links'>, by: string, to: string): boolean {
+  const a = Date.parse(w.links?.[by]?.at ?? ''), b = Date.parse(w.links?.[to]?.at ?? '');
+  return Number.isFinite(a) && Number.isFinite(b) && a > b;
 }
 
 /**
