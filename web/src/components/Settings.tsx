@@ -113,31 +113,56 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
  * Whose Claude pool the signed-in person's work runs on (w1717, docs/vault.md section 4, "Picking another person's pool"):
  * "self" by default, or another operator's. lothsahn: "It should just be one row that allows me to override my default pool
  * for another operator (ben) and then all my billing goes there, or vice versa". The server checks the pick.
+ * Under it each person's Default model and Default Gemini model (w8628, lothsahn: "It should go under "Claude pool"").
  */
 function PoolSettings() {
   const me = useStore((s) => s.app?.me?.userId);
   const people = useStore((s) => s.app?.poolPeople);
-  const pools = useStore((s) => s.app?.settings?.pool);
-  if (!me || !people?.length) return null;
+  const settings = useStore((s) => s.app?.settings);
+  if (!me) return null;
+  const pools = settings?.pool;
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const set = Object.entries(pools ?? {}).find(([k]) => same(k, me))?.[1];
+  const mine = (m: Record<string, string> | undefined) => Object.entries(m ?? {}).find(([k]) => same(k, me))?.[1];
+  const set = mine(pools);
   const value = set && !same(set, me) ? set : 'self';
-  const others = people.filter((o) => !same(o.userId, me) && (o.hasPool || same(o.userId, value)));
-  if (!others.length && value === 'self') return null;
+  const others = (people ?? []).filter((o) => !same(o.userId, me) && (o.hasPool || same(o.userId, value)));
+  const showPool = others.length > 0 || value !== 'self';
   // No toast: the menu shows what the server kept (the settings event), and a refusal shows as an error.
   const pick = (to: string) => void attempt(api.setPool(to));
+  // w8628: each person's default models (server/modelPrefs.ts); no setting is Auto.
+  const model = mine(settings?.model) ?? 'auto';
+  const gemini = mine(settings?.geminiModel) ?? 'auto';
   return (
     <div className="field" data-testid="pool-settings">
       <span>Claude pool</span>
-      <label className="voice-engine pool-pick">
-        <span>Bill my work to</span>
-        <select className="input" value={value} onChange={(e) => pick(e.target.value)}>
-          <option value="self">My own pool</option>
-          {others.map((o) => (
-            <option key={o.userId} value={o.userId}>
-              {o.displayName}’s pool
-            </option>
-          ))}
+      {showPool && (
+        <label className="voice-engine pool-pick">
+          <span>Bill my work to</span>
+          <select className="input" value={value} onChange={(e) => pick(e.target.value)}>
+            <option value="self">My own pool</option>
+            {others.map((o) => (
+              <option key={o.userId} value={o.userId}>
+                {o.displayName}’s pool
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label className="voice-engine pool-pick" data-testid="default-model">
+        <span>Default model</span>
+        <select className="input" value={model} onChange={(e) => void attempt(api.setDefaultModel({ model: e.target.value }))}>
+          <option value="auto">Auto (Opus for orchestrators, Opus or Sonnet per worker)</option>
+          <option value="fable">Fable (claude-fable-5-2)</option>
+          <option value="opus">Opus (claude-opus-5-5)</option>
+          <option value="sonnet">Sonnet (claude-sonnet-5-5)</option>
+        </select>
+      </label>
+      <label className="voice-engine pool-pick" data-testid="default-gemini-model">
+        <span>Default Gemini model</span>
+        <select className="input" value={gemini} onChange={(e) => void attempt(api.setDefaultModel({ geminiModel: e.target.value }))}>
+          <option value="auto">Auto (Neon)</option>
+          <option value="neon">Neon (gemini-4-neon)</option>
+          <option value="neon-xhigh">Neon, extra-high effort (gemini-4-neon-xhigh)</option>
         </select>
       </label>
     </div>

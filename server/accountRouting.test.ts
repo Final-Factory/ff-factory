@@ -707,3 +707,35 @@ test('w4810: request_work files a game desync, crash or hang urgent unless asked
   assert.equal((await file({ title: 'Portal crashes on a bad config', brief: 'x', repo: 'Final-Factory/ff-factory' })).priority, 'normal', 'not a game request');
   assert.equal((await file({ title: 'Tidy the research panel', brief: 'x', priority: 'low' })).priority, 'low');
 });
+
+test("each person's default model (w8628): set_default_model on their own words, their orchestrator and ops jobs follow it, the dispatcher stays on Auto", async (t) => {
+  const { agents, store, call, human, o, cfg } = setup(t);
+  const turn = (info: SessionInfo, from: 'human' | 'system', text: string) => agents.sessions.turnModel!(info, from, text, true)?.model;
+  const loth = human(LOTH);
+  assert.equal(turn(loth.info, 'human', 'hi'), 'opus', 'Auto: today');
+  const set = await call(loth.info, 'set_default_model', { model: 'sonnet', gemini_model: 'neon' });
+  assert.equal(set.isError, false, set.text);
+  assert.deepEqual(store.settings.model, { lothsahn: 'sonnet' });
+  assert.deepEqual(store.settings.geminiModel, { lothsahn: 'neon' });
+  assert.equal(turn(loth.info, 'human', 'hi'), 'sonnet', 'his orchestrator from its next turn');
+  assert.equal(turn(loth.info, 'system', '[timer t-1 "x"] check'), 'sonnet', 'routine turns too');
+  assert.equal(turn(human(BEN).info, 'human', 'hi'), 'opus', "Ben's stays on Auto");
+  const disp = agents.sessions.sessions.get(agents.dispatcherId!)!;
+  assert.equal(turn(disp.info, 'system', '[work request] w1'), cfg.orchestrator.model, 'the dispatcher (nobody asked for it) stays on Auto');
+  assert.equal(agents.opsModelFor({ requestedBy: LOTH }), 'sonnet', 'an ops job for him');
+  assert.equal(agents.opsModelFor({ requestedBy: BEN }), 'opus', "an ops job for Ben: the ops worker's own");
+  // a new orchestrator of his starts on it
+  o.resetPersonal(LOTH);
+  assert.equal(o.personalOf('lothsahn')!.info.model, 'sonnet');
+  // checked: a bad value changes nothing; a harness turn is not his words
+  assert.equal((await call(human(LOTH).info, 'set_default_model', { model: 'haiku' })).isError, true);
+  assert.equal((await call(human(LOTH, 'system').info, 'set_default_model', { model: 'fable' })).isError, true);
+  assert.deepEqual(store.settings.model, { lothsahn: 'sonnet' });
+  // back to Auto: no key left
+  assert.equal((await call(human(LOTH).info, 'set_default_model', { model: 'auto', gemini_model: 'auto' })).isError, false);
+  assert.deepEqual(store.settings.model, {});
+  assert.deepEqual(store.settings.geminiModel, {});
+  assert.equal(agents.setModelPref('Ben', 'claude', 'FABLE', 'Ben'), 'fable');
+  assert.deepEqual(store.settings.model, { ben: 'fable' });
+  assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', 'Ben'), /sam is not a login here/);
+});

@@ -187,6 +187,12 @@ every leg included, and the reply says the model either way (`... on opus, reque
 job's `Model:` line stay suggestions under the same test. Tests: `server/workerModel.test.ts`, and the two w2010 tests in
 `server/orchestrators*.test.ts`.
 
+**A person's Default model (w8628).** When the person a worker is started for picked a Default model (Settings, "Claude pool";
+docs/vault.md section 4, "Default model"), every worker started for them runs on it: a `start_agent` that names no model,
+or names one with `small: …`, starts on the person's model, and only `asked: <their words>` (or a person's own start) keeps
+another. Auto, the default, is the rule above. The person's orchestrator follows it on every turn (`server/turnModel.ts`);
+the dispatcher stays on Auto.
+
 Opus workers in turn hand small, well-specified pieces to a Sonnet implementer subagent: that guidance is the game repo's
 (its `CLAUDE.md` "Delegation agents"), not this portal's.
 
