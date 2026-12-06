@@ -1775,6 +1775,10 @@ test('w8544: take sweeps a slot that changed hands, once, and never one this ses
   assert.doesNotMatch(b.out.join(''), /swept/, 'what the sweep said never reaches the lines eval runs');
   assert.equal(ffuSlotMain(['take'], b), 0);
   assert.deepEqual(swept, ['slot1'], 'a take of a slot this session holds sweeps nothing');
+  assert.deepEqual(releaseSlot(b), ['slot1']);
+  assert.equal(ffuSlotMain(['take'], b), 0);
+  assert.deepEqual(swept, ['slot1'], 'released and taken again by the same session: it did not change hands');
+  assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot1')?.lastHolder, 'bbbb2222');
   assert.equal(realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x' }).takeSweep, undefined, 'no mode set: a hand-run take sweeps nothing');
   assert.equal(realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x', FF_FFU_TAKE_SWEEP: 'off' }).takeSweep, undefined);
   assert.equal(typeof realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x', FF_FFU_TAKE_SWEEP: 'warn' }).takeSweep, 'function');

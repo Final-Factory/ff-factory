@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf } from '../machine/ffuSlotTakeSweep.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 
@@ -38,13 +38,13 @@ test('w8544: warn lists the last holder\'s stale units and deletes nothing; on d
   const warn = await takeSweep({ root: w.root, slot: 'slot1', mode: 'warn', now: NOW, ...idle });
   assert.ok(warn.bytes > 0 && warn.entries > 0, warn.line);
   assert.equal(warn.deleted, false);
-  assert.match(warn.line, /slot1 \[warn\] would take \d+ stale unit\(s\) of \d+/);
+  assert.match(warn.line, /slot1 \[warn\] would take 2 stale unit\(s\) of 4/);
   assert.ok(w.has('2222222222222222') && w.has('4444444444444444'), 'warn deletes nothing');
   assert.match(w.log(), /\[warn\] would take/);
 
   const on = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle });
   assert.equal(on.deleted, true, on.line);
-  assert.match(on.line, /\[on\] took \d+ stale unit\(s\) of \d+.*delete \d+ ms/);
+  assert.match(on.line, /\[on\] took 2 stale unit\(s\) of 4.*delete \d+ ms/);
   assert.ok(!w.has('2222222222222222') && !w.has('4444444444444444'), 'the old graph goes');
   assert.ok(w.has('1111111111111111') && w.has('3333333333333333'), 'the last build and what it uses stay');
   assert.equal(w.log().trim().split('\n').length, 2, 'one line per take');
@@ -96,4 +96,14 @@ test('w8544: the script runs as its own process and says its line on stderr only
   assert.equal(r.stdout, '', 'stdout is the take\'s environment: nothing of the sweep goes there');
   assert.match(r.stderr, /ffu-slot take sweep \(w8544\): slot1 \[warn\]/);
   assert.ok(w.has('2222222222222222'), 'warn deleted nothing');
+});
+
+test('w8544: the default process list sees a program whose command line names the target, on every OS, and keeps it whole', async (t) => {
+  const w = slotWorld(t);
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', w.target], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  await new Promise((r) => child.once('spawn', r));
+  const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW });
+  assert.match(r.line, /kept whole: a running process (uses|names) it/, r.line);
+  assert.ok(w.has('2222222222222222'), 'nothing was deleted');
 });

@@ -480,12 +480,13 @@ step never ran; the targets grew to 10, 25 and 15 GB and the disk fell from 30 t
 Recovery: set it to `off` and restart the daemon; a unit swept by mistake is rebuilt by the next build in that slot.
 
 **A slot's stale units go when it changes hands (w8544).** `ffu-slot take` sweeps the slot's target right after it claims a
-slot this session did not hold (`machine/ffuSlotTakeSweep.ts`), before the new holder gets its environment: every reuse
+slot whose `lastHolder` (the session that last took it, kept after a release or a sweep frees it) is another session (`machine/ffuSlotTakeSweep.ts`), before the new holder gets its environment: every reuse
 passes through a take (after a release, after the daemon's auto sweep frees a stale slot, a take that frees a stale holder),
 the claim keeps every other take off the slot, and the new holder has not built yet. It is `planCargoSweep` with the released
 window (1 h, `ffuSlotReleasedKeepHours`' default: units the last holder built within 1 h of its newest stay), sparing what was
 written in the last 15 min, plus `debug/incremental` once idle that long. A slot a cargo build or a program runs in is kept
-whole, as the clean-up pass keeps it. daemon.json `ffuTakeSweepMode` (every OS): `warn` (the default) logs what it would
+whole, as the clean-up pass keeps it (the process list is `machine/unity.ts` realDeps' on every OS; one that fails or is
+empty keeps it whole), and a running program's units are pinned. daemon.json `ffuTakeSweepMode` (every OS): `warn` (the default) logs what it would
 take, `on` takes it, `off` does nothing; the daemon sets `FF_FFU_TAKE_SWEEP` for its brokered takes and every agent, and says
 the mode in its start line. A take run outside FF Factory (no `FF_FFU_TAKE_SWEEP`) sweeps nothing. One line per take goes to the taker and to `<root>/ffu-sandboxes/take-sweep.log`: `ffu-slot take
 sweep (w8544): slotN [mode] would take|took K stale unit(s) of N, ...: E entries, G GB; plan P ms[; delete D ms]`. It runs as

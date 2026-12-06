@@ -29,7 +29,7 @@ import path from 'node:path';
 import { planCargoSweep } from '../server/cargoGraphSweep.ts';
 import { cargoTargetBusy, cargoTargetRunners, newestTopWrite, runsFromDir, type ProcLite } from '../server/installLeftovers.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
-import { listProcs } from '../server/reaper.ts';
+import { realDeps, type UnityPlatform } from './unity.ts';
 import { sizeOf, within } from '../server/cleanup.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -100,7 +100,7 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
     return { line, bytes, entries, deleted };
   };
   if (!fs.existsSync(target)) return say('no target yet, nothing to sweep');
-  const readProcs = o.procs ?? (() => listProcs().catch(() => undefined));
+  const readProcs = o.procs ?? listAllProcs;
   const readPlaces = o.places ?? (() => procPlaces().catch(() => undefined));
   const keptWhy = async () => {
     const procs = await readProcs();
@@ -110,19 +110,23 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   const kept = await keptWhy();
   if (kept) return say(`kept whole: ${kept}`);
   const t0 = clock();
-  const plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now });
+  // Programs started from the target since (a test binary) pin their units, as the clean-up pass's sweep pins them.
+  const pinned = cargoTargetRunners(target, await readProcs()).map((p) => p.cmd);
+  const plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
   const incremental = path.join(target, 'debug', 'incremental');
-  let paths = plan.paths;
+  // Only entries inside this target (the plan's own are; a link or a stray path never leads the delete outside it).
+  let paths = plan.paths.filter((p) => within(p, target) && path.resolve(p) !== path.resolve(target));
   let bytes = plan.bytes;
   let incText = '';
   if (fs.existsSync(incremental) && (await newestTopWrite(incremental)) <= now - TAKE_SWEEP_SETTLE_MS) {
     const inc = await sizeOf(incremental);
     paths = [...paths.filter((p) => !within(p, incremental)), incremental];
-    bytes = bytes - plan.incrementalBytes + inc;
+    const inDebugIncremental = plan.paths.filter((p) => within(p, incremental));
+    bytes = bytes - (await sizesOf(inDebugIncremental)) + inc;
     incText = `, debug/incremental ${gbs(inc)}`;
   }
   const planMs = clock() - t0;
-  const what = `${plan.units} stale unit(s) of ${plan.units + plan.live}, ${plan.objects} superseded object file(s)${incText}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
+  const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
   if (!paths.length) return say(`nothing stale (${what})`);
   if (o.mode !== 'on') return say(`would take ${what}`, bytes, paths.length);
   // Looked at again right before the delete: a program started from the slot meanwhile keeps it.
@@ -139,6 +143,26 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
     }
   }
   return say(`took ${what}; delete ${clock() - t1} ms${failed ? `, ${failed} entr${failed === 1 ? 'y' : 'ies'} could not be deleted` : ''}`, bytes, paths.length, true);
+}
+
+async function sizesOf(paths: string[]): Promise<number> {
+  let n = 0;
+  for (const p of paths) n += await sizeOf(p);
+  return n;
+}
+
+/**
+ * Every process with its command line, on every OS (machine/unity.ts realDeps: Win32_Process on Windows, ps on macOS and
+ * Linux; server/reaper.ts listProcs lists nothing off Windows). A list that fails or comes back empty is undefined, which
+ * keeps the slot whole (cargoTargetBusy, runsFromDir): this process itself is always in a real list.
+ */
+async function listAllProcs(): Promise<ProcLite[] | undefined> {
+  try {
+    const list = await realDeps(process.platform as UnityPlatform).procs();
+    return list.length ? list : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function appendLog(root: string, line: string): void {
@@ -164,11 +188,9 @@ if (isMainModule(import.meta.filename)) {
     }
     try {
       const r = await takeSweep({ root, slot, mode: takeSweepMode() });
-      process.stderr.write(`${r.line}\n`);
-      process.exit(0);
+      process.stderr.write(`${r.line}\n`, () => process.exit(0));
     } catch (e) {
-      process.stderr.write(`ffu-slot take sweep (w8544): ${slot}: failed: ${(e as Error).message}\n`);
-      process.exit(1);
+      process.stderr.write(`ffu-slot take sweep (w8544): ${slot}: failed: ${(e as Error).message}\n`, () => process.exit(1));
     }
   })();
 }
