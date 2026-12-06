@@ -9,7 +9,7 @@ import type { WorkItem } from '../shared/types.ts';
  * config defaultModel (Auto); a model the start names (a person's choice, or a moved worker's own) is kept.
  * One of the server/machineSandboxes*.test.ts files (docs/machines.md); helpers in machineSandboxesTestKit.ts.
  */
-test("w8628: a worker starts on its person's default model; Auto and work for nobody on defaultModel; a named model is kept", async (t) => {
+test("w8628, w8744: a worker starts on its person's default model; Auto and work for nobody on defaultModel; unattributed work on its payer's; a named model is kept", async (t) => {
   const { store, agents } = await twoSandboxes(t);
   const cfg = { defaultModel: 'opus' }; // machineSandboxesTestKit's config
   store.putSettings({ model: { lothsahn: 'sonnet' } });
@@ -28,8 +28,8 @@ test("w8628: a worker starts on its person's default model; Auto and work for no
   assert.equal(nobody.info.model, cfg.defaultModel, 'work nobody asked for: Auto');
   (agents as unknown as { sessions: SessionManager }).sessions.remove(named.info.id);
   (agents as unknown as { sessions: SessionManager }).sessions.remove(nobody.info.id);
-  // intake work filed under the system payer (Ben) stays on Auto though Ben picked fable for his own; a request that runs
-  // for lothsahn takes theirs
+  // w8744: intake work filed under the system payer (Ben) takes the setting of the person it bills to (vault.unattributed's
+  // intake, lothsahn), not Ben's fable; a request that runs for lothsahn takes theirs
   store.putSettings({ model: { lothsahn: 'sonnet', ben: 'fable' } });
   const now = new Date().toISOString();
   const BEN = { userId: 'ben', displayName: 'Ben' };
@@ -37,7 +37,7 @@ test("w8628: a worker starts on its person's default model; Auto and work for no
   store.putWork(item('w9001', { unattributed: true, source: { kind: 'intake', untrusted: true } as never }));
   store.putWork(item('w9002', { runsFor: { userId: 'lothsahn', displayName: 'Lothsahn', at: now, why: 'took it over' } }));
   const intake = agents.startWorker({ sandbox: 'pc/sb1', prompt: 'work', from: 'orchestrator', requestedBy: BEN, workId: 'w9001' });
-  assert.equal(intake.info.model, cfg.defaultModel, "intake work: Auto, not the system payer's pick");
+  assert.equal(intake.info.model, 'sonnet', "intake work: its payer lothsahn's pick, not the filer's");
   const taken = agents.startWorker({ sandbox: 'pc/sb2', prompt: 'work', from: 'orchestrator', requestedBy: BEN, workId: 'w9002' });
   assert.equal(taken.info.model, 'sonnet', 'a request that runs for lothsahn: their pick');
   (agents as unknown as { sessions: SessionManager }).sessions.remove(intake.info.id);

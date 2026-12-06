@@ -175,8 +175,10 @@ next message on, with no restart; `orchestrator.routineAfterMinutes` (0-1440) ch
 ### Which model a worker starts on (w2010)
 
 lothsahn, 2026-10-24: "workers should be opus medium thinking", then "if the dispatcher is confident the task is
-small, it can start a sonnet worker directly". A worker starts on config `defaultModel` (`opus`, `DEFAULT_WORKER_MODEL`
-in `server/config.ts`) at `worker.effort` (`medium`). `start_agent` keeps its `model` argument, and an orchestrator that
+small, it can start a sonnet worker directly". A worker starts on its person's own default model when they set one
+(Settings, read live at the start, w8628/w8744), else on Auto: config `defaultModel` is `"auto"`, which starts it on Opus
+(`DEFAULT_WORKER_MODEL` in `server/config.ts`, `autoWorkerModel`), at `worker.effort` (`medium`). Under Auto another
+model needs `small:` (Sonnet or Haiku) or `asked:`; any other reason is refused (w8744). `start_agent` keeps its `model` argument, and an orchestrator that
 names any other model must give `model_reason` (`server/workerModel.ts` `workerModelChoice`): `small: <why it is sure>`
 for a task it is sure is small (one or two named files, a mechanical or contained change with done-criteria in the brief,
 no simulation, determinism, netcode or save state, no design question, no investigation: the dispatcher's brief,

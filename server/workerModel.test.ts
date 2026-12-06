@@ -17,7 +17,20 @@ test('w2010: an orchestrator naming another model says why, and the reason is wh
     model: 'sonnet',
     note: ' on sonnet (small: one doc file, done-criteria in the brief)',
   });
-  assert.equal(workerModelChoice(cfg, { model: 'sonnet', model_reason: 'x'.repeat(500) }, 'orchestrator').note.length, ' on sonnet ()'.length + MODEL_REASON_MAX);
+  assert.equal(workerModelChoice(cfg, { model: 'sonnet', model_reason: `small: ${'x'.repeat(500)}` }, 'orchestrator').note.length, ' on sonnet ()'.length + MODEL_REASON_MAX);
+});
+
+test('w8744: under Auto an orchestrator\'s other model needs small: (sonnet, haiku) or asked:; "auto" is no model', () => {
+  const withFable = { models: ['opus', 'sonnet', 'haiku', 'fable'], defaultModel: 'auto' };
+  assert.throws(() => workerModelChoice(withFable, { model: 'fable', model_reason: 'a hard bug' }, 'orchestrator', undefined, 'Lothsahn'), /Lothsahn's default model is Auto now .*asked: <the person's words naming fable/);
+  assert.equal(workerModelChoice(withFable, { model: 'fable', model_reason: "lothsahn's default model" }, 'orchestrator').note, " on opus (not fable: the person's default is Auto now)", 'w8742: a stale copy of the default starts on Auto');
+  assert.throws(() => workerModelChoice(withFable, { model: 'fable', model_reason: 'small: one file' }, 'orchestrator'), /default model is Auto now/);
+  assert.throws(() => workerModelChoice(withFable, { model: 'sonnet', model_reason: 'cheaper' }, 'orchestrator'), /or "small: <why/);
+  assert.equal(workerModelChoice(withFable, { model: 'fable', model_reason: 'asked: "fable please"' }, 'orchestrator').model, 'fable');
+  assert.equal(workerModelChoice(withFable, { model: 'haiku', model_reason: 'small: a lookup' }, 'orchestrator').model, 'haiku');
+  assert.deepEqual(workerModelChoice(withFable, { model: 'opus', model_reason: 'anything' }, 'orchestrator'), { model: 'opus', note: '' });
+  assert.deepEqual(workerModelChoice(withFable, { model: 'auto' }, 'orchestrator'), { model: undefined, note: '' });
+  assert.equal(workerModelChoice(withFable, { model: 'fable' }, 'human').model, 'fable', "a person's own start needs no reason");
 });
 
 test("w2010: a person's own start names the model with no reason; an unknown model is refused for anyone", () => {
@@ -39,7 +52,7 @@ test('w5: a full model id of a listed family is taken by its id; another family,
   assert.throws(() => workerModelChoice(withFable, { model: 'claude-fable-5-2; rm' }, 'human'), /model must be one of/);
   assert.equal(modelAllowed(['claude-fable-5-2'], 'claude-fable-5-2'), true);
   assert.equal(modelAllowed(['opus'], 'claude-opus'), false);
-  assert.equal(modelChoices(withFable), 'One of opus, sonnet, haiku, fable or their full ids. Default opus.');
+  assert.match(modelChoices(withFable), /^One of opus, sonnet, haiku, fable or their full ids\. Omit it: .*else Auto \(opus\)/);
 });
 
 test('w5: Fable 5.2 is offered by its id with nothing configured', () => {

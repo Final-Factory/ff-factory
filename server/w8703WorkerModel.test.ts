@@ -176,7 +176,7 @@ test("w8703: a stopped worker's next start is on its person's default model (an 
   assert.doesNotMatch(store.readTranscript(a).filter((e) => e.kind === 'system').map((e) => e.text).join('\n'), /stops and starts again/, 'no restart of its own: the start it had anyway');
 });
 
-test('w8703: a model a person asked for, and the dispatcher\'s start for nobody, keep theirs; a worker from before the pin was recorded is read from its start line', async (t) => {
+test('w8703: a model a person asked for, and the dispatcher\'s start for nobody under someone else\'s change, keep theirs; a worker from before the pin was recorded is read from its start line', async (t) => {
   const { store, agents, call, sessions, dispatcher } = await setup(t);
   store.putWork(item('w1'));
   store.putWork(item('w2'));
@@ -187,12 +187,15 @@ test('w8703: a model a person asked for, and the dispatcher\'s start for nobody,
   const all = [asked, nobody, old].map((id) => sessions.get(id));
   await until('first turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 1));
   assert.equal(all[0].info.modelPinned, 'asked');
-  assert.equal(all[1].info.modelPinned, 'auto');
+  // w8744: the system payer's start for nobody is no longer pinned to Auto (it took Ben's setting at the start); with no
+  // request in hand it follows nobody's change.
+  assert.equal(all[1].info.modelPinned, undefined);
   // As a worker from before w8703: no pin on its record, its start line on the request says "asked:".
   delete all[2].info.modelPinned;
   assert.ok(store.work.get('w2')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes('(asked:')), store.work.get('w2')!.log.join('\n'));
   agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
-  agents.setModelPref('ben', 'claude', 'fable', 'Ben');
+  // w8744: Ben's own change would move the start for nobody too (its request bills to Ben, the system payer), so only
+  // lothsahn's changes here.
   assert.deepEqual(agents.modelMovesDue(), [], 'none of the three moves');
   for (const s of all) sessions.send(s.info.id, 'Carry on.', 'orchestrator');
   await until('second turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 2));
@@ -280,7 +283,7 @@ test("w8742: back on Auto, a worker whose model came from a default follows it (
   assert.deepEqual(all.map((s) => s.info.model), ['fable', 'fable']);
   // As a worker started before w8703 kept the model Auto gives: no modelAuto, its start line says the default put it there.
   delete all[0].info.modelAuto;
-  assert.ok(store.work.get('w1')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes("on fable (the person's default model)")), store.work.get('w1')!.log.join('\n'));
+  assert.ok(store.work.get('w1')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes("on fable (Lothsahn's default model)")), store.work.get('w1')!.log.join('\n'));
 
   agents.setModelPref('lothsahn', 'claude', 'auto', 'Lothsahn');
   // The dispatcher names fable from a stale copy of the default: the start reads the default now, and it is Auto.

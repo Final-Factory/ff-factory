@@ -253,8 +253,19 @@ should use Neon", and "The model setting should be per user, as it is today for 
   sessions now start on sonnet (was auto), set by …`). These are per-person settings, not config.json keys, so
   `set_app_config` does not take them (as it does not take `pool`); config `defaultModel` and `orchestrator.model` stay the
   values Auto uses.
+- **One setting, read live (w8744).** lothsahn, 2026-12-06: "The portal setting should be per user and apply a per user
+  setting. The global default should always be auto", "It should be honored unless I specifically tell you to dispatch a
+  workitem with a different model". The Settings select (now labelled "My default model (overrides the portal's Auto)") and
+  `set_default_model` write the same per-person setting, and every start reads it then (`Agents.claudeModelFor`). The
+  portal-wide default is config `defaultModel: "auto"` (Opus for a worker, `autoWorkerModel`); a portal that still says
+  `"opus"` has it rewritten to `"auto"` at start (`pruneRetiredConfig`, the old file kept as `config.json.prev`). Under Auto
+  an orchestrator names another model only with `small: …` (Sonnet or Haiku) or `asked: <the person's words>`; anything
+  else is refused with the person's live setting (on 2026-12-06 at 22:24Z the dispatcher started w8736 on Fable with
+  `model_reason: "lothsahn's default model"`, a copy from its context, 7 minutes after lothsahn had set Auto in Settings).
+  Work billed to a person takes that person's setting: intake, FFBox and nightly work the person `vault.unattributed`
+  names, and the dispatcher's start for nobody on the system payer (`Agents.modelPersonFor`).
 - **Auto** is today's per-role choice: the orchestrators on `orchestrator.model` (opus) with their routine turns on
-  `orchestrator.routineModel` (`server/turnModel.ts`), workers on `defaultModel` (opus) or the model the dispatcher names with
+  `orchestrator.routineModel` (`server/turnModel.ts`), workers on Opus (`defaultModel: "auto"`) or the model the dispatcher names with
   `small: …` (Sonnet), the ops worker on Opus, standing agents on the model each was made with.
 - **Fable, Opus or Sonnet forces that model** on the person's own Claude work: their orchestrator on every turn from its next
   one, routine turns included (`TurnModels.pick`, the session's per-turn `setModel`, so no restart); every worker started for

@@ -666,6 +666,8 @@ export interface Config {
   retiredKeys?: string[];
   /** The startup line for a defaultBase naming a retired branch, read as the trunk (w1517): retiredBaseLine. */
   retiredBase?: string;
+  /** w8744: config.json still says "defaultModel": "opus", which pruneRetiredConfig rewrites to "auto". */
+  retiredModel?: boolean;
   /** The startup line for a config with no "host" (w5538): hostDefaultWarning. Logged where the server listens, never by a CLI. */
   hostWarning?: string;
   repo: {
@@ -956,7 +958,7 @@ export const DEFAULT_USAGE_POLL_MINUTES = 15;
 
 /** Workers' reasoning effort when start_agent names none (config worker.effort, settable: set_app_config, w2000). */
 export const DEFAULT_WORKER_EFFORT: Config['worker']['effort'] = 'medium';
-/** The model workers start on when start_agent names none (config defaultModel; w2010). */
+/** The model Auto starts a worker on when start_agent names none and its person has no default model (w2010, w8744). */
 export const DEFAULT_WORKER_MODEL = 'opus';
 
 /** The models config offers when it names none (config models). */
@@ -975,9 +977,11 @@ const DEFAULTS: Omit<Config, 'sandboxRoot' | 'standingRoot' | 'repo' | 'unity' |
   // claude-fable-5-2 by its id for the pickers (w5, Ben: the Lens Scout weighing on Fable 5.2); start_agent also takes
   // any full id of a listed family (server/workerModel.ts modelAllowed).
   models: [...DEFAULT_CONFIG_MODELS],
-  // Workers start on Opus at medium effort (lothsahn, 2026-10-24, w2010: "workers should be opus medium thinking"); the
-  // dispatcher may name sonnet for a task it is sure is small, with a model_reason (server/workerModel.ts).
-  defaultModel: DEFAULT_WORKER_MODEL,
+  // The portal-wide default is Auto (w8744, lothsahn, 2026-12-06: "The global default should always be auto for both Claude
+  // and the Gemini"): workers start on DEFAULT_WORKER_MODEL (Opus) at medium effort (w2010), the dispatcher may name sonnet
+  // for a task it is sure is small (server/workerModel.ts autoWorkerModel), and each person's own default model (Settings,
+  // "Claude pool", server/modelPrefs.ts) replaces it for their work.
+  defaultModel: 'auto',
   orchestrator: { model: 'opus', effort: 'medium', notifyOnWorkerEvents: true },
   worker: { permissionMode: 'bypassPermissions', effort: DEFAULT_WORKER_EFFORT },
 };
@@ -1050,19 +1054,29 @@ export function withoutRetiredKeys(raw: any): any {
  * RETIRED_CONFIG_KEYS, which nothing reads, and defaultBase's value (trunkBase); every other key and its value stays as
  * it was. Returns the keys it took out and the base it changed (none, and nothing written, when there was nothing).
  */
-export function pruneRetiredConfig(file: string): { keys: string[]; base?: { from: string; to: string } } {
+export function pruneRetiredConfig(file: string): { keys: string[]; base?: { from: string; to: string }; model?: { from: string; to: 'auto' } } {
   const text = fs.readFileSync(file, 'utf8');
   const raw = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   const keys = retiredConfigKeys(raw);
   const from: unknown = raw?.defaultBase;
   const base = typeof from === 'string' && trunkBase(from) !== from ? { from, to: trunkBase(from) } : undefined;
-  if (!keys.length && !base) return { keys: [] };
+  const model = autoModelMigrates(raw) ? { from: raw.defaultModel as string, to: 'auto' as const } : undefined;
+  if (!keys.length && !base && !model) return { keys: [] };
   const out = withoutRetiredKeys(raw);
   if (base) out.defaultBase = base.to;
+  if (model) out.defaultModel = model.to;
   writeFileDurable(`${file}.prev`, text, { generations: 0 });
   writeFileDurable(file, JSON.stringify(out, null, 2) + '\n');
-  return base ? { keys, base } : { keys };
+  return { keys, ...(base ? { base } : {}), ...(model ? { model } : {}) };
 }
+
+/**
+ * Whether a raw config's "defaultModel" is the old shipped "opus", which the portal-wide Auto replaces (w8744, lothsahn:
+ * "The global default should always be auto"). Auto starts workers on Opus, so the rewrite changes no start; another value
+ * (a test portal's "haiku") is a rig's own pick and stays.
+ */
+export const autoModelMigrates = (raw: any): boolean =>
+  typeof raw?.defaultModel === 'string' && raw.defaultModel.trim().toLowerCase() === DEFAULT_WORKER_MODEL;
 
 /** The game repo's branches retired as a base (w1137: `develop`; `master` is the one trunk). */
 export const RETIRED_BASES = ['develop'];
@@ -1293,6 +1307,7 @@ export function loadConfig(): Config {
   const cfg = withDefaults(raw);
   cfg.retiredKeys = retiredConfigKeys(raw);
   cfg.retiredBase = retiredBaseLine(raw);
+  if (autoModelMigrates(raw)) cfg.retiredModel = true;
   cfg.hostWarning = hostDefaultWarning(file, raw);
   // The portal keeps no sandboxes (w510): only the base clone the orchestrators read is required.
   if (!cfg.repo) throw new Error('config.json is missing "repo"');
