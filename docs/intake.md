@@ -855,7 +855,10 @@ master batch, the revert is done already: what is left is landing the fix again.
   only a cancelled or rejected request): the ops people's orchestrators (`OPS_PEOPLE`, Lothsahn and Ben; else the system
   payer) get `[ffu post-merge] A person must look: …` with the run, and the portal log a warning.
 - **Logged only.** `not reproduced` (the red was the runner's), `already reverted` (another run's culprit job reverted it,
-  and that run was routed) and `would revert` (a dry run of the script).
+  and that run was routed), `would revert` (a dry run of the script) and `superseded` (w8718: the job ran no check
+  because a newer red's bisect, the culprit.yml run in the line's `superseded_by`, covers it; ffu's
+  `tools/ci-runners/culprit_queue.py`, w8713). A superseded run's verdict is not kept in the test history: the newer
+  run's verdict is the one that counts.
 - **Once.** Each run attempt is handled once, kept in `<dataDir>/ffu-postmerge.json`, and the mark on the request's log
   stops a second tell. No baseline on a first start (the culprit job is new); a run finished more than 48 hours ago is never
   acted on. `ffuPostMerge.enabled` (default true), `ffuPostMerge.repo` (`Final-Factory/ffu`), `ffuPostMerge.workflow`

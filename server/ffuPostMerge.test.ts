@@ -12,7 +12,7 @@ import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { useFakeVault } from './testVault.ts';
 import type { Config } from './config.ts';
 import { JOB_SKIPPED, ghMasterBatch, parseJobs, type BatchRun, type MasterBatchGh, type PrFacts, type RunJob } from './masterBatch.ts';
-import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict, RUNS_PER_PAGE } from './ffuPostMerge.ts';
+import { CULPRIT_JOB, FfuPostMergeWatch, ffuPostMergeSettings, parsePostMergeVerdict, type PostMergeVerdict, RUNS_PER_PAGE } from './ffuPostMerge.ts';
 import type { RunResult } from './proc.ts';
 import type { RevertOpened } from './batchRevert.ts';
 import type { Requester, UserInfo, WorkItem } from '../shared/types.ts';
@@ -162,7 +162,8 @@ function setup(t: { after: (fn: () => void) => void }) {
   const identity = { systemPayer: () => BEN, requester: (id?: string) => (id ? known.get(id) : undefined) };
   const gh = new FakeGh();
   const clock = { t: NOW };
-  const make = (reverts?: FakeReverts) => new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, now: () => clock.t });
+  const make = (reverts?: FakeReverts, onVerdict?: (repo: string, v: PostMergeVerdict) => void) =>
+    new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, onVerdict, now: () => clock.t });
   return { dir, work, told, people, answer, gh, make, clock };
 }
 
@@ -256,6 +257,47 @@ test('w4930: not reproduced, already reverted, a dry run, a skipped culprit job 
   const did = await make().tick();
   assert.deepEqual([told.length, people.length], [0, 0], did.join('; '));
   assert.ok(!gh.calls.includes('log 35'), 'a run still going is read when it finishes');
+});
+
+// w8718: what ffu's tools/ci-runners/culprit_queue.py prints (its turn(), ffu #2031, w8713) when a newer red's bisect covers
+// this one: the job ran no check. On 2026-12-06 that would have been several "verdict FF Factory does not know" a day.
+const superseded = (o: Record<string, unknown> = {}) => ({
+  tip: TIP,
+  branch: 'main',
+  check: '',
+  checks: [],
+  culprit: null,
+  pr: null,
+  revert: null,
+  verdict: 'superseded',
+  why: 'culprit run 47685885894 bisects the newer red of ci run 47680065487 at bfd27a7676 and covers this one (ci run 47637913784 attempt 1, early, a7cb4849d8): it bisects check-oracle over a range that holds this one. No check ran here',
+  superseded_by: 47685885894,
+  ...o,
+});
+
+test('w8718: a superseded culprit run opens no revert, tells nobody and stays out of the test history', async (t) => {
+  const { work, told, people, gh, make } = setup(t);
+  // A request that lists a PR: a superseded line that names one (it never does) still reverts nothing.
+  work.set('w900', item('w900', { prs: [{ repo: REPO, number: 921, state: 'merged', via: 'line' }] }));
+  gh.list = [run(36, { conclusion: 'success' }), run(37, { conclusion: 'success' }), run(38)];
+  gh.logs.set(36, `${ts} not superseded yet\n${ts} POSTMERGE_VERDICT ${JSON.stringify(superseded())}\n`);
+  gh.logs.set(37, logOf(superseded({ pr: 921, culprit: CULPRIT, superseded_by: 'the newest' })));
+  gh.logs.set(38, logOf(verdict({ verdict: 'not reproduced', culprit: null, pr: null, revert: null })));
+  const reverts = new FakeReverts();
+  const kept: string[] = [];
+  const w = make(reverts, (_repo, v) => void kept.push(v.verdict));
+  const did = await w.tick();
+  assert.deepEqual([people.length, told.length, reverts.asked.length], [0, 0, 0], did.join('; '));
+  assert.deepEqual(kept, ['not reproduced'], 'only a run that judged the commit reaches the test history');
+  assert.ok(did.includes('run 36: superseded by culprit run 47685885894, nobody told'), did.join('; '));
+  assert.ok(did.includes('run 37: superseded, nobody told'), did.join('; '));
+  // Handled once: the next look reads neither log again.
+  gh.calls.length = 0;
+  await w.tick();
+  assert.ok(!gh.calls.some((c) => c === 'log 36' || c === 'log 37'), gh.calls.join('; '));
+  const v = parsePostMergeVerdict(logOf(superseded()))!;
+  assert.deepEqual([v.verdict, v.said, v.tip, v.supersededBy, v.culprit, v.pr, v.revert], ['superseded', 'superseded', TIP, 47685885894, null, null, null]);
+  assert.equal(parsePostMergeVerdict(logOf(verdict()))!.supersededBy, null);
 });
 
 test('w4930: a run finished more than 48 hours ago is never acted on', async (t) => {
