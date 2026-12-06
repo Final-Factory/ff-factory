@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -1613,4 +1613,64 @@ test("w7946: a slot's cargo runner starts the workers' node, never the daemon's,
   writeSlotCargoConfig(root, 'slot2', inDaemon);
   assert.match(slotRunnerProblem(root, 'slot2', fs.existsSync, 'win32') ?? '', /in the daemon's folder/);
   assert.equal(slotRunnerProblem(root, 'slot2', fs.existsSync, 'linux'), undefined, "off Windows the daemon's node is the shims' node");
+});
+
+test('w8459: crlfCopies picks the LF files written CRLF, not an eol=crlf file, a binary or one committed CRLF', () => {
+  const out = [
+    'i/lf    w/crlf  attr/                 \tCargo.toml',
+    'i/lf    w/crlf  attr/text eol=crlf    \trun.cmd',
+    'i/lf    w/lf    attr/                 \tsrc/lib.rs',
+    'i/-text w/-text attr/-text            \tsave.bin',
+    'i/crlf  w/crlf  attr/                 \told.txt',
+    'i/lf    w/crlf  attr/                 \tdir with space/a.json\r',
+    '',
+  ].join('\n');
+  assert.deepEqual(crlfCopies(out), ['Cargo.toml', 'dir with space/a.json']);
+  // -z: NUL-separated entries, paths unquoted (as lfCheckout reads them)
+  const z = ['i/lf    w/crlf  attr/                 \tünï cödé.rs', 'i/lf    w/crlf  attr/text eol=crlf    \trun.cmd', 'i/lf    w/lf    attr/                 \ta.rs', ''].join('\0');
+  assert.deepEqual(crlfCopies(z), ['ünï cödé.rs']);
+});
+
+test("w8459: slots check out LF as committed: the shared clone sets core.autocrlf=input, and a take rewrites an older checkout's CRLF copies once, keeping *.cmd eol=crlf", (t) => {
+  const { root, remote } = world(t);
+  // origin gains a .gitattributes eol rule and a .cmd file, as ffu has
+  const work = path.join(path.dirname(remote), 'w8459');
+  git(['clone', '-q', remote, work]);
+  git(['config', 'user.email', 't@example.com'], work);
+  git(['config', 'user.name', 't'], work);
+  fs.writeFileSync(path.join(work, '.gitattributes'), '*.cmd text eol=crlf\n');
+  fs.writeFileSync(path.join(work, 'run.cmd'), '@echo off\necho hi\n');
+  fs.writeFileSync(path.join(work, 'data.json'), '{\n  "a": 1\n}\n');
+  git(['add', '.'], work);
+  git(['commit', '-qm', 'attrs'], work);
+  git(['push', '-q', 'origin', 'main'], work);
+  const a = deps(root, 'aaaa1111');
+  const id = takeSlot(a, { remote });
+  const wt = slotCheckout(root, id);
+  const repo = path.join(path.dirname(path.dirname(wt)), 'repo');
+  assert.equal(git(['config', '--local', '--get', 'core.autocrlf'], repo), 'input');
+  const crs = (f: string) => (fs.readFileSync(path.join(wt, f), 'latin1').match(/\r/g) ?? []).length;
+  assert.equal(crs('Cargo.toml'), 0);
+  assert.equal(crs('run.cmd'), 2, 'the eol=crlf rule still holds');
+  assert.deepEqual(releaseSlot(a), [id]);
+  // a checkout written before the fix, under core.autocrlf=true: CRLF copies of the LF files, status clean
+  for (const f of ['Cargo.toml', 'data.json']) fs.rmSync(path.join(wt, f));
+  git(['-c', 'core.autocrlf=true', 'checkout', '--', 'Cargo.toml', 'data.json'], wt);
+  assert.equal(crs('Cargo.toml'), 1);
+  // the index records the CRLF copies' stat, so status is clean under input too; an index newer than the files, as an old
+  // checkout's is, keeps git from comparing their content again (racy git)
+  const later = new Date(Date.now() + HOUR);
+  fs.utimesSync(git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], wt), later, later);
+  assert.equal(git(['status', '--porcelain'], wt), '', 'CRLF copies the index has the stat of are no change under input');
+  const b = deps(root, 'bbbb2222');
+  assert.equal(takeSlot(b, { remote }), id);
+  assert.equal(crs('Cargo.toml'), 0);
+  assert.equal(crs('data.json'), 0);
+  assert.equal(crs('run.cmd'), 2);
+  assert.ok(b.said.some((s) => s.includes('rewrote 2 file(s)')), b.said.join(''));
+  assert.deepEqual(releaseSlot(b), [id]);
+  // nothing left to rewrite: the next take says nothing of it
+  const c = deps(root, 'cccc3333');
+  assert.equal(takeSlot(c, { remote }), id);
+  assert.ok(!c.said.some((s) => s.includes('rewrote')), c.said.join(''));
 });

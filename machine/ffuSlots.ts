@@ -1024,6 +1024,11 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
     must(d.git(['fetch', '--prune', '--quiet', 'origin'], repo), 'git fetch');
     d.git(['worktree', 'prune'], repo);
   }
+  // w8459: slots check out what is committed (LF), as CI's runners do, so a workspace crate's sources hash as CI's do in the
+  // compile cache. PortableGit's system gitconfig sets core.autocrlf=true, which wrote CRLF copies of every text file; the
+  // shared clone's own value wins for every worktree of it, the worker's own git in a slot included. `input` (not `false`)
+  // keeps a CRLF line a worker's editor writes out of a commit. .gitattributes eol rules (ffu's `*.cmd text eol=crlf`) still hold.
+  if (d.git(['config', '--local', '--get', 'core.autocrlf'], repo).out.trim() !== 'input') must(d.git(['config', '--local', 'core.autocrlf', 'input'], repo), 'git config');
   // w6038: the slots' own git runs FF Factory's slot hooks. --local: gitSpawnSync's command-scope core.hooksPath would answer.
   const hooks = fwd(slotHooksDir(d));
   if (d.git(['config', '--local', '--get', 'core.hooksPath'], repo).out.trim() !== hooks) must(d.git(['config', '--local', 'core.hooksPath', hooks], repo), 'git config');
@@ -1130,6 +1135,45 @@ function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
 }
 
 function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: string): void {
+  prepareCheckout(d, id, branch, base);
+  const n = lfCheckout(d, id);
+  if (n) d.say(`ffu-slot: ${id}: rewrote ${n} file(s) checked out with CRLF as committed (LF), as CI checks them out (w8459)\n`);
+}
+
+/**
+ * w8459: the tracked files `git ls-files --eol` shows committed LF but written CRLF in the work tree, which an eol rule of
+ * .gitattributes does not ask for (`*.cmd text eol=crlf` keeps CRLF). Entries (NUL-separated from -z, which
+ * leaves paths unquoted; else lines): `i/lf    w/crlf  attr/text eol=crlf  \t<path>`.
+ */
+export function crlfCopies(eolOut: string): string[] {
+  const out: string[] = [];
+  for (const line of eolOut.split(eolOut.includes('\0') ? '\0' : '\n')) {
+    const tab = line.indexOf('\t');
+    if (tab < 0) continue;
+    const [index, work, ...attr] = line.slice(0, tab).trim().split(/\s+/);
+    if (index === 'i/lf' && work === 'w/crlf' && !attr.join(' ').includes('eol=crlf')) out.push(line.slice(tab + 1).replace(/\r$/, ''));
+  }
+  return out;
+}
+
+/**
+ * w8459: rewrite a slot's CRLF copies of LF files as committed, once (checkouts made before core.autocrlf=input keep them:
+ * a checkout rewrites only the files that change). Runs on a clean tree (prepare saved or refused any work first). git skips a
+ * file whose stat matches its index entry, so each copy is deleted and checked out again. The count rewritten.
+ */
+function lfCheckout(d: FfuSlotDeps, id: string): number {
+  const wt = slotCheckout(d.root, id);
+  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) });
+  const ls = d.git(['ls-files', '--eol', '-z'], wt, pin);
+  if (ls.code !== 0) return 0;
+  const files = crlfCopies(ls.out);
+  if (!files.length) return 0;
+  for (const f of files) fs.rmSync(path.join(wt, f), { force: true });
+  must(d.git(['checkout', '--quiet', '--', '.'], wt, pin), 'git checkout');
+  return files.length;
+}
+
+function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined, base: string): void {
   const repo = repoDir(d.root);
   const wt = slotCheckout(d.root, id);
   fs.mkdirSync(slotDir(d.root, id), { recursive: true });
