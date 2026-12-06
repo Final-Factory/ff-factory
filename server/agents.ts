@@ -47,7 +47,8 @@ import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
-import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, vaultContext, withPool } from './vault.ts';
+import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
+import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, vaultContext, withPool } from './vault.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
@@ -1071,7 +1072,8 @@ export class Agents {
     sessions.poolWait = (s) => this.poolWait(s.info);
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
     // The coordinators' routine turns on the routine model, a person's on their own (w1158, server/turnModel.ts).
-    const turnModels = new TurnModels(() => this.cfg);
+    // w8628: a person's default model (Settings, "Claude pool") forces their orchestrator's every turn; the dispatcher stays on Auto.
+    const turnModels = new TurnModels(() => this.cfg, Date.now, (info) => this.claudeModelFor(this.orchestrators.ownerOf(info)?.userId));
     sessions.turnModel = (info, from, text, opens) => turnModels.pick(info, from, text, opens);
     // What each agent waits on between turns (w475): its wake_me and a queued message, on its session for the page.
     this.waker.onChange = () => this.syncWaiting();
@@ -3619,7 +3621,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const s = this.machines.createSession(m.id, {
       kind: 'worker',
       title,
-      model: req.model || this.cfg.defaultModel,
+      model: req.model || this.claudeModelFor(this.modelPersonFor(req.workId, req.requestedBy?.userId)) || this.cfg.defaultModel,
       effort: req.effort,
       permissionMode: req.permissionMode || this.cfg.worker.permissionMode,
       requestedBy: req.requestedBy,
@@ -4356,6 +4358,51 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w5921: their orchestrator (and the dispatcher, when it runs on the payer's pool) moves now, not at its next message.
       this.applyAccountConfig(`${person}'s pool setting changed`);
     }
+    return after;
+  }
+
+  /**
+   * The Claude model `person`'s sessions are forced onto (w8628, Settings "Claude pool" > "Default model"), or undefined
+   * for Auto: today's per-role models (the orchestrators on orchestrator.model, workers on defaultModel or the dispatcher's
+   * pick). Work nobody asked for (the dispatcher, the system payer's) has no person and stays on Auto, as the pool setting
+   * leaves it on its own config (claudeAccounts.dispatcher).
+   */
+  claudeModelFor(person: string | undefined): string | undefined {
+    return claudeModelOf(this.store.settings.model, person);
+  }
+
+  /**
+   * Whose default model a start for `workId` takes (w8628): the person it runs for (runsFor), none for work nobody asked
+   * for (intake, FFBox, nightly and other unattributed work filed under the system payer: Auto, even when the system payer
+   * picked a model for their own work), else its requester; with no request, `person`.
+   */
+  modelPersonFor(workId: string | undefined, person: string | undefined): string | undefined {
+    let w: WorkItem | undefined;
+    try { w = workId ? this.orchestrators.requireWork(workId) : undefined; } catch { w = undefined; }
+    if (!w) return person;
+    if (w.runsFor) return w.runsFor.userId;
+    return unattributedKind(w) ? undefined : w.requestedBy.userId;
+  }
+
+  /**
+   * Set `person`'s default Claude model ("auto", "fable", "opus", "sonnet") or Antigravity model ("auto", "neon",
+   * "neon-xhigh") (w8628). New sessions start on it; their orchestrator's next turn moves to it; running workers keep theirs.
+   * Returns the value kept. Throws, nothing changed, on an unknown login or value.
+   */
+  setModelPref(person: string, kind: 'claude' | 'gemini', value: string | null | undefined, by: string): string {
+    const people = this.identity.list().map((u) => u.userId);
+    const who = people.find((u) => isSamePerson(u, person)) ?? person;
+    if (kind === 'claude') {
+      const before = this.claudeModelFor(who) ?? 'auto';
+      this.store.putSettings({ model: withModelPref(this.store.settings.model, who, value, people, CLAUDE_MODEL_CHOICES, 'the default model') });
+      const after = this.claudeModelFor(who) ?? 'auto';
+      if (before !== after) console.log(`default model (w8628): ${who}'s Claude sessions now start on ${after} (was ${before}), set by ${by}`);
+      return after;
+    }
+    const before = geminiChoiceOf(this.store.settings.geminiModel, who);
+    this.store.putSettings({ geminiModel: withModelPref(this.store.settings.geminiModel, who, value, people, GEMINI_MODEL_CHOICES, 'the default Gemini model') });
+    const after = geminiChoiceOf(this.store.settings.geminiModel, who);
+    if (before !== after) console.log(`default Gemini model (w8628): ${who}'s Antigravity runs now use ${after} (was ${before}), set by ${by}`);
     return after;
   }
 
@@ -6537,7 +6584,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const head = `[timed leg, w2055] FF Factory started this timed leg in ${key} by itself: ${why}. Build and time it here under this computer's exclusive bench ticket, as the brief says.\n\n${cur.brief}`;
     const t = this.target(sb.id, machine);
     const prompt = `${head}${requestAsFiled(cur, head)}${this.handoverFor(cur, t, handed.branch)}${cur.source ? workerRules(cur, handed.branch ?? this.sandboxBranchOf(t)) : ''}${requestLineRule(cur)}`;
-    const s = this.startWorker({ sandbox: sb.id, machine, prompt, title: jobTitle(cur.id, cur.title.replace(/^Timed leg for /, 'timed leg for '), { clip: true }), model: this.cfg.defaultModel, from: 'orchestrator', ...(cur.requestedBy ? { requestedBy: cur.requestedBy } : {}), workId: cur.id });
+    const s = this.startWorker({ sandbox: sb.id, machine, prompt, title: jobTitle(cur.id, cur.title.replace(/^Timed leg for /, 'timed leg for '), { clip: true }), from: 'orchestrator', ...(cur.requestedBy ? { requestedBy: cur.requestedBy } : {}), workId: cur.id });
     if (s.info.status === 'error') throw new Error(`its session ${s.info.id} did not start: ${s.info.statusDetail}`);
     this.lastPlaced = machine;
     this.orchestrators.linkWorker(cur.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)} in ${key} by FF Factory (w2055): ${why}`);
@@ -6559,6 +6606,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         told: this.ffuMoveTold,
         // machines.report logs the line itself (server/index.ts), so no console.log here (w7622: it showed twice).
         report: (text) => this.machines.report?.(text),
+        // w8539: as startLost and moveFacts since w8509, a computer whose work settings bar the waiter's work is not offered
+        barOf: (info, id) => {
+          const bar = this.workBarOfWorker(info, id);
+          return bar ? workBarText(id, bar) : undefined;
+        },
       },
       now,
     );
@@ -7739,7 +7791,7 @@ A report is for a person who asked for one, and people want very few. File one w
     requestedBy: Requester,
     override: string | undefined,
   ): Promise<string> {
-    const picked = workerModelChoice(this.cfg, a, from);
+    const picked = workerModelChoice(this.cfg, a, from, this.claudeModelFor(this.modelPersonFor(w.id, requestedBy.userId)));
     const crossOs = w.pair?.crossOs;
     const want = w.pair?.legs;
     const refs = [a.sandbox, ...(a.pair_sandboxes ?? [])].filter((x): x is string => !!x?.trim());
@@ -8986,7 +9038,14 @@ A report is for a person who asked for one, and people want very few. File one w
               }
             }
             // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
-            const picked = workerModelChoice(this.cfg, a, from);
+            // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
+            // Work nobody asked for: the dispatcher's start with no request, on the system payer (its brief puts a restart or a
+            // stuck editor there), stays on Auto; decided once here and passed to startWorker, which does not work it out again.
+            const modelBy = actor(a.for_user, a.work_id).userId;
+            const forcedModel = this.claudeModelFor(
+              this.modelPersonFor(a.work_id, ctx.role === 'dispatcher' && !a.work_id && isSamePerson(modelBy, this.identity.systemPayer().userId) ? undefined : modelBy),
+            );
+            const picked = workerModelChoice(this.cfg, a, from, forcedModel);
             // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
             if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
             if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
@@ -9117,7 +9176,7 @@ ${w.repo ?? ''}
               // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
               // The request as filed goes with every brief (w496), then the intake rules and the PR line.
               const prompt = `${a.prompt}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}`;
-              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model, effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? forcedModel ?? this.cfg.defaultModel, effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
               const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
               if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
               if (newOn) this.lastPlaced = newOn;
@@ -9140,7 +9199,7 @@ ${w.repo ?? ''}
               const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
               const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: the later pull request merges origin/main in and resolves the conflicts (only on a conflict).` : '';
               const lightNote = movedFrom ? ` It is in a new light agent folder, not in ${movedFrom} (not free): ${w ? `${w.id} needs` : 'work without a request needs'} an agent slot only${w ? ` (${needsHow(w)})` : ''}, so it has no editor, no slot player and no game tree there (w5924, w6931). If it needs them, stop_agent it, mark it needs game (decide_work seat "game") and start it in a FREE game sandbox.` : '';
-              return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${this.cfg.defaultModel}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
+              return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${s.info.model ?? this.cfg.defaultModel}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
             };
             if (!plan.pending) {
               // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
@@ -9449,6 +9508,9 @@ ${w.repo ?? ''}
             slot_fence: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md \"Per-slot fence\"). warn logs each change in the worker-root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts), whoever made it, and refuses nothing; on is the enforcing fence, not built yet: until it lands the daemon runs it as warn and says so; off (the default, and the recovery) stops the watch. Written as daemon.json slotFence; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines were read (lothsahn's lockout rule); warn and off need none. Unset: as daemon.json has it."),
             slot_claude_home: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): each sandbox slot's own Claude Code home, every OS (docs/worker-fence.md \"Per-slot Claude Code home\"). warn makes each slot's home (<root>/claude/ff-slots/<slot>, its projects a link, a junction on Windows, to the shared transcripts) and has the agent tools publish install the plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's, else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home. Restarts the daemon."),
             ffu_slot_lease: z.enum(['off', 'on']).optional().describe("action machine_update: w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. Restarts the daemon."),
+            ffu_take_sweep: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8623: daemon.json ffuTakeSweepMode (w8544, ffu-slot take's stale-unit sweep, every OS): off, warn or on; the default is warn, on deletes. Takes effect at the daemon's next start. Restarts the daemon."),
+            ffu_first_sweep: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8623: daemon.json ffuFirstSweepMode (w8522, the cleanup first step's stale-unit sweep of the ffu slots, every OS): off, warn or on; the default is warn, on deletes. Takes effect at the daemon's next start. Restarts the daemon."),
+            dead_slot_cache: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8623: daemon.json deadSlotCacheMode (w8594, the slot caches' removal of a dead slot cache, every OS): off, warn or on; the default is warn, on deletes. Takes effect at the daemon's next start. Restarts the daemon."),
             helper_heal: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6913, Windows: whether every update and tools run reports where the PC is off what the installer gives every Windows worker (its firewall rules with the agent node tailnet only, the player-slot config, the portal's ssh key where an sshd runs), read from the machine unelevated; on (the default, lothsahn: \"One admin prompt that fixes everything; if declined, don\'t ask again until something new is missing\") makes an update that finds it off make them again in one administrator prompt, on the PC's desktop over the daemon's link, asked again only when something new is missing; warn reports and changes nothing; off says nothing; warn and off are the way back; daemon.json helperHeal (docs/worker-install.md, \"The helper baseline\")."),
             machine_config: z.enum(['warn', 'enforce']).optional().describe("action machine_update: w6949, any OS: whether every update takes this machine's config file (docs/machine-config.md, outside the worker root) over daemon.json; warn (the default) only reports where daemon.json is off the file; enforce has the update take the file's chosen keys (a flag in the same update still wins) and write the file back, only with the worker fence on and the file owned by an administrator, SYSTEM or the task's user, else it is held and daemon.json stays as it was; send enforce only with a person's go; left out, the machine keeps what it has"),
             machine_config_writers: z.enum(['warn', 'enforce']).optional().describe("action machine_update: w7076, any OS: whether others who can write this machine's config file hold it (daemon.json machineConfigWriters, docs/machine-config.md); warn (the default) only says who; enforce, under machine_config enforce, has the update repair the file's permissions first and hold the file, daemon.json as it was, if others can still write it; warn is the way back: over the link it takes the file's values again, by ssh it also sets machine_config warn; send enforce only with lothsahn's go, over the daemon link only, to a daemon and portal on this code (an older daemon ignores it and stays warn); left out, the machine keeps what it has"),
@@ -9464,7 +9526,7 @@ ${w.repo ?? ''}
             editor_fence: z.enum(['true', 'false']).optional().describe("action machine_update: w6340: sandbox editors' fence: true enforces (macOS Seatbelt, Linux Landlock, Windows Low), false turns it off; unset carries daemon.json's. lothsahn's lockout rule: turning it on needs his go."),
             worker_pref_fence: z.enum(['true', 'false']).optional().describe("action machine_update, macOS only: w6340 (w5659): refuse macOS fenced workers' and sandbox editors' preference writes (cfprefsd); false is the recovery."),
           },
-          wrap(async ({ action, text, fresh, follow_up, diagnose, work_ids, machine, runner, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, update_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, worker_isolation, worker_ssh, editor_git_packages, read_log, slot_fence, helper_heal, machine_config, machine_config_writers, machine_standard, runner_place, integrity_lock_game_data, transcript_labels, slot_claude_home, ffu_slot_lease, runner_env_heal, player_max_fps, player_refused_args, editor_fence, worker_pref_fence, words }) => {
+          wrap(async ({ action, text, fresh, follow_up, diagnose, work_ids, machine, runner, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, update_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, worker_isolation, worker_ssh, editor_git_packages, read_log, slot_fence, helper_heal, machine_config, machine_config_writers, machine_standard, runner_place, integrity_lock_game_data, transcript_labels, slot_claude_home, ffu_slot_lease, ffu_take_sweep, ffu_first_sweep, dead_slot_cache, runner_env_heal, player_max_fps, player_refused_args, editor_fence, worker_pref_fence, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             if (action === 'send') return this.ops.send(caller, text ?? '', fresh === true, work_ids ?? [], false, follow_up === true, words, diagnose === true);
@@ -9472,7 +9534,7 @@ ${w.repo ?? ''}
             if (action === 'restart') return this.ops.restart(caller, text ?? '', work_ids ?? [], words);
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, runnerEnvHeal: runner_env_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, runnerEnvHeal: runner_env_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
             }
             if (action === 'ffu_runner_adopt') {
               // w7650: the daemon's named runner adoption, answered by it directly (no ops worker job, no shell).
@@ -9641,6 +9703,36 @@ ${w.repo ?? ''}
             const now = this.setPool(who, pool, `${by.displayName}'s orchestrator`);
             const whose = this.identity.list().find((u) => isSamePerson(u.userId, who))?.userId ?? who;
             return `${whose}'s work runs on ${isSamePerson(now, whose) ? 'their own Claude pool (self)' : `${now}'s Claude pool`} from each process's next start (${other ? 'their orchestrator' : 'this orchestrator'}'s at the next message after this turn).`;
+          }),
+        ),
+        tool(
+          'set_default_model',
+          "Set your person's default models (w8628, docs/vault.md section 4, \"Default model\"), the same as their Settings, \"Claude pool\". model: \"auto\" (the default: today's per-role models, Opus for you, and Opus or Sonnet for each worker as the dispatcher picks), or \"fable\", \"opus\" or \"sonnet\" to put all of their Claude work on it: you (from your next turn), and the workers, and ops jobs started for them from now on (a running worker keeps its model; a start where the person named a model, \"asked: …\", keeps that). gemini_model: the Antigravity CLI's (agy) model for their Google accounts: \"auto\" (agy's default, Neon), \"neon\" (gemini-4-neon) or \"neon-xhigh\" (gemini-4-neon-xhigh). The dispatcher and work nobody asked for stay on Auto. Only when your person asks for it, in their own words.",
+          {
+            model: z.string().optional().describe('"auto", "fable", "opus" or "sonnet".'),
+            gemini_model: z.string().optional().describe('"auto", "neon" or "neon-xhigh".'),
+            words: OWN_WORDS,
+            person: z.string().optional().describe("An owner's orchestrator only: another login whose setting to change. Default: your person."),
+          },
+          wrap(async ({ model, gemini_model, person, words }) => {
+            if (model === undefined && gemini_model === undefined) throw new Error('name model, gemini_model or both');
+            if (ctx.role === 'personal') {
+              const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
+              if (caller && !this.personTurn(caller.id, words)) throw new Error(`the default model changes only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words)}`);
+            }
+            const by = ctx.owner ?? actor();
+            const other = person?.trim() && !isSamePerson(person.trim(), by.userId) ? person.trim() : undefined;
+            if (other && this.identity.get(by.userId)?.role !== 'owner') throw new Error(`only an owner's orchestrator sets another person's default model; ${other} sets their own in Settings, "Claude pool"`);
+            const who = other ?? by.userId;
+            // Both checked before either is written, so a bad value changes nothing (withModelPref throws).
+            const people = this.identity.list().map((u) => u.userId);
+            if (model !== undefined) withModelPref(this.store.settings.model, who, model, people, CLAUDE_MODEL_CHOICES, 'model');
+            if (gemini_model !== undefined) withModelPref(this.store.settings.geminiModel, who, gemini_model, people, GEMINI_MODEL_CHOICES, 'gemini_model');
+            const canon = people.find((u) => isSamePerson(u, who)) ?? who;
+            const out: string[] = [];
+            if (model !== undefined) out.push(`default model ${this.setModelPref(who, 'claude', model, `${by.displayName}'s orchestrator`)}`);
+            if (gemini_model !== undefined) out.push(`default Gemini model ${this.setModelPref(who, 'gemini', gemini_model, `${by.displayName}'s orchestrator`)}`);
+            return `${canon}: ${out.join(', ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn; running workers keep theirs.`;
           }),
         ),
         tool(
@@ -11711,6 +11803,11 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     return { ...portalSecretRules({ configFile: configPath(), appRoot: ROOT, dataDir: this.cfg.dataDir, secretFiles: secretFilesOf(this.cfg), allow: [memory, ...trash, path.join(this.cfg.dataDir, 'attachments'), ...reads.allow, ...config] }), list: reads.list };
   }
 
+  /** w8628: an ops process lives one job: the job's person's default model when they picked one, else the ops worker's own. */
+  opsModelFor(info: Pick<SessionInfo, 'requestedBy'>): string {
+    return this.claudeModelFor(info.requestedBy?.userId) ?? OPS_LIMITS.model;
+  }
+
   /**
    * The orchestration worker's process (w597, docs/ops-worker.md): Claude Code as the VM's fff-ops account, reached through
    * fff-ops.socket (opsSpawner), never as a child of the portal. A shell and file tools that its guard keeps to its scratch
@@ -11721,7 +11818,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     const belt = beltFor('ops', this.toolSpecs('orchestrator', this.dispatcherActor, { role: 'ops', sessionId: info.id }));
     return {
       cwd: OPS_PATHS.scratch,
-      model: info.model ?? OPS_LIMITS.model,
+      model: this.opsModelFor(info),
       effort: info.effort ?? OPS_LIMITS.effort,
       settingSources: [],
       tools: ['Bash', 'Read', 'Glob', 'Grep', 'Write', 'Edit'],

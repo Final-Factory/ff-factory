@@ -164,6 +164,11 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w5616: ffu slot lease, off or on from the wire; anything else is dropped.
   for (const m of ['off', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { ffuSlotLease: m }), { source: '/src', ffuSlotLease: m });
   assert.deepEqual(updateFlagsOf('/src', { ffuSlotLease: 'warn' as never }), { source: '/src' });
+  // w8623: the delete rules' three switches, off, warn or on from the wire; anything else is dropped.
+  for (const k of ['ffuTakeSweep', 'ffuFirstSweep', 'deadSlotCache'] as const) {
+    for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { [k]: m }), { source: '/src', [k]: m });
+    assert.deepEqual(updateFlagsOf('/src', { [k]: 'enforce' as never }), { source: '/src' });
+  }
   assert.deepEqual(updateFlagsOf('/src', { workerCaps: 'on' as never }), { source: '/src' });
 });
 

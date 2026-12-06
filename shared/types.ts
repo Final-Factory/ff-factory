@@ -2269,6 +2269,14 @@ export interface CleanupSummary {
   freeReadAt?: string;
   /** The pass's interval in minutes, set when the pass ran longer than it (w6551). */
   overranMinutes?: number;
+  /** w8603: a pass a daemon restart cut off (cutOffEntry): its step, how long it was in it, and the line that says so. */
+  cutOff?: boolean;
+  cutOffStep?: string;
+  cutOffStepMs?: number;
+  text?: string;
+  /** w6044/w8603: the released ffu slots' first step run alone beside a pass; duringLow when that pass was low. */
+  ffuFirstAlone?: boolean;
+  duringLow?: boolean;
 }
 
 export interface DrainStatus {
@@ -2403,6 +2411,14 @@ export interface AppSettings {
    * set_pool. Only the Claude token follows it: the GitHub token stays the person's own.
    */
   pool?: Record<string, string>;
+  /**
+   * Each person's default Claude model, by user id (w8628, server/modelPrefs.ts): "fable", "opus" or "sonnet" forces that
+   * model on their orchestrator and the workers and ops jobs started for them; no key is "auto" (today's
+   * per-role models). Set in Settings, "Claude pool", or with set_default_model.
+   */
+  model?: Record<string, string>;
+  /** Each person's Antigravity CLI (agy) model, by user id (w8628): "neon" or "neon-xhigh"; no key is "auto" (agy's default, Neon). */
+  geminiModel?: Record<string, string>;
 }
 
 /** A person as the Settings pool menu lists them (w1717): whether they have a Claude pool another's work could run on. */

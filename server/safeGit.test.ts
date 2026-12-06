@@ -48,6 +48,8 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/ffuSlotTakeSweep.ts|whoami': "whoami.exe by full path (System32 under SystemRoot), `whoami /groups` for the take sweep's integrity level (windowsIntegrity, w8544)",
+  'machine/ffuSlotTakeSweep.ts|cmd': "/usr/bin/pgrep and /usr/sbin/lsof by full path, the macOS process list where ps is refused inside the worker fence (macProcsWithoutPs, w8651)",
   'server/agyAccounts.ts|cmd': "tar, `tar -xzf` of the pinned Antigravity CLI download into the portal's data folder (AgyRunner.agy, w8013)",
   'server/agyAccounts.ts|c': "the portal's pinned agy, or python3 running its pty relay around it (AgyRunner.run and pty, w8013)",
   'server/sessionGit.ts|path.join(dir': "the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269)",

@@ -3,6 +3,8 @@
 // defaultModel (opus) at worker.effort (medium); an orchestrator that names another model says why in model_reason, and
 // the reason goes into the request's log and the start reply. docs/orchestrators.md "Which model a worker starts on".
 
+import { isAskedReason } from './modelPrefs.ts';
+
 /** What start_agent says when an orchestrator names another model with no reason. */
 export const MODEL_REASON_HELP =
   'model_reason is required with a model other than the default: "small: <why you are sure the task is small>" (one or two named files, a mechanical or contained change with done-criteria in the brief, no simulation, determinism, netcode or save state, no design question, no investigation), or "asked: <the person\'s words naming the model>". Otherwise leave model out: workers start on the default.';
@@ -34,8 +36,18 @@ export function workerModelChoice(
   cfg: { models: string[]; defaultModel: string },
   a: { model?: string; model_reason?: string },
   from: 'human' | 'orchestrator',
+  forced?: string,
 ): { model?: string; note: string } {
   const model = a.model?.trim().toLowerCase() || undefined;
+  // w8628: the person's default model (Settings, "Claude pool") replaces the orchestrator's pick; a model the person named
+  // (a dashboard start, or "asked: <their words>") still wins. startWorker puts the forced one on a start that names none.
+  if (forced) {
+    const asked = !!model && (from === 'human' || isAskedReason(a.model_reason));
+    if (!asked || model === forced) return { model: undefined, note: ` on ${forced} (the person's default model)` };
+    if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${forced})`);
+    const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
+    return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}` };
+  }
   if (!model || model === cfg.defaultModel) return { model, note: '' };
   if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${cfg.defaultModel})`);
   const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);

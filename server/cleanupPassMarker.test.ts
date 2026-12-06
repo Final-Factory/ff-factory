@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CleanupRunner, passMarkerFile, describeCutOff, type CleanupRun } from './cleanup.ts';
+import { CleanupRunner, passMarkerFile, describeCutOff, cutOffEntry, type CleanupRun } from './cleanup.ts';
 
 const GB = 1024 ** 3;
 
@@ -348,4 +348,29 @@ test('cleanupPass plans firstSweep after the first removal and removes it before
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// w8603: m5's and m3's passes cut off by deploy restarts (2026-12-06) showed in no portal log, and the machine's own entry
+// said removed 0 whatever the pass had removed. The entry now carries the step, the time and what went by then.
+test('cutOffEntry: the step, how long, the steps done and what the pass removed before it was cut off (w8603)', () => {
+  const started = Date.parse('2026-12-06T03:32:00Z');
+  const now = Date.parse('2026-12-06T04:36:30Z');
+  const e = cutOffEntry({ startedAt: started, trigger: 'hourly', step: 'stale', stepAt: started + 20 * 60_000, done: { 'ffu first': 4_000, own: 60_000, regular: 1_100_000 }, soFar: { removed: 3, bytes: 5 * 1024 ** 3 } }, now);
+  assert.equal(e.cutOff, true);
+  assert.equal(e.trigger, 'hourly');
+  assert.equal(e.startedAt, '2026-12-06T03:32:00.000Z');
+  assert.equal(e.at, '2026-12-06T04:36:30.000Z');
+  assert.equal(e.passMs, now - started);
+  assert.equal(e.cutOffStep, 'stale');
+  assert.equal(e.cutOffStepMs, now - started - 20 * 60_000);
+  assert.deepEqual(e.phasesMs, { 'ffu first': 4_000, own: 60_000, regular: 1_100_000 });
+  assert.equal(e.removed, 3);
+  assert.equal(e.freedBytes, 5 * 1024 ** 3);
+  assert.match(String(e.text), /was cut off 6[45] min later, in its stale step/);
+  // A pass cut off before its first step: no step fields, nothing removed.
+  const bare = cutOffEntry({ startedAt: started, trigger: 'low-space' }, started + 1000);
+  assert.equal(bare.removed, 0);
+  assert.equal(bare.freedBytes, 0);
+  assert.equal('cutOffStep' in bare, false);
+  assert.equal('phasesMs' in bare, false);
 });

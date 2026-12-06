@@ -2,6 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
+import { claudeModelOf } from './modelPrefs.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
 import { crashHoldLine, crashHoldNote, liveCrashHolds } from './crashHolds.ts';
 import fs from 'node:fs';
@@ -1076,7 +1077,7 @@ export class Orchestrators {
   personalFor(r: Requester): SessionHandle {
     return (
       this.personalOf(r.userId) ??
-      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: r.displayName, model: this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r) })
+      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: r.displayName, model: claudeModelOf(this.store.settings.model, r.userId) ?? this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r) })
     );
   }
 
