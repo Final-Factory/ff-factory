@@ -137,6 +137,8 @@ export interface FfuSlot {
    * dependency once; a clean free slot goes first to a taker with the same one. None: not known (a slot taken before w5616).
    */
   cargoHome?: string;
+  /** w8544: the session that last took it, kept after a release or a sweep frees it, so a take knows whether it changed hands. */
+  lastHolder?: string;
 }
 
 /** w5885: work a freed slot's holder had left in it, kept on a branch of the shared clone (and pushed to origin when it could be). */
@@ -230,6 +232,9 @@ export interface FfuSlotDeps {
   lease?: boolean;
   /** w7548: whether a process runs (a lock or a place in its line whose process is gone is dropped at once); absent: pidRuns. */
   pidRuns?: (pid: number) => boolean;
+  /** w8544: sweep a slot's stale cargo units right after a take claims it from someone else (machine/ffuSlotTakeSweep.ts);
+   *  what it said goes to the taker. Absent (tests), no sweep. */
+  takeSweep?: (id: string, from?: TakeSweepFrom) => string | undefined;
 }
 
 /** w7548: whether process `pid` runs here. EPERM (another user's) counts as running; only "no such process" says it is gone. */
@@ -1242,6 +1247,8 @@ export interface TakeOptions {
   branch?: string;
   base?: string;
   remote?: string;
+  /** w8544: set under the lock as the slot is claimed: whether it was last someone else's (or never anyone's). */
+  claimed?: { changedHands?: boolean; from?: TakeSweepFrom };
 }
 
 /** No slot can be had now (all held, or no disk for a new one): `take --wait` waits on it; the CLI exits 4. */
@@ -1453,6 +1460,15 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     }
     const at = new Date(d.now()).toISOString();
     if (pick.holder !== d.session) pick.takenAt = at;
+    // w8544: decided here, under the lock: a slot this session held, was given back (freedFrom) or released and takes again
+    // has not changed hands; one last someone else's, or never anyone's, has.
+    if (o.claimed) {
+      const before = pick.holder ?? pick.freedFrom ?? pick.lastHolder;
+      o.claimed.changedHands = before !== d.session;
+      // Read before pick.cargoHome is set below: whether the last build's home differs from this holder's.
+      o.claimed.from = { holder: before, homeChanged: (pick.cargoHome ?? '') !== (recordedCargoHome(d, pick.id) ?? '') };
+    }
+    pick.lastHolder = d.session;
     pick.holder = d.session;
     delete pick.freedFrom;
     pick.usedAt = at;
@@ -1702,7 +1718,18 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       if (branch !== undefined && !/^[A-Za-z0-9._/-]+$/.test(branch)) throw new Error(`not a branch name: ${branch}`);
       const wait = opt('--wait');
       if (wait !== undefined && !(Number(wait) >= 0)) throw new Error(`not a number of minutes: ${wait}`);
-      const id = wait ? takeSlotWaiting(d, { branch, base: opt('--base') }, Number(wait)) : takeSlot(d, { branch, base: opt('--base') });
+      const claimed: NonNullable<TakeOptions['claimed']> = {};
+      const id = wait ? takeSlotWaiting(d, { branch, base: opt('--base'), claimed }, Number(wait)) : takeSlot(d, { branch, base: opt('--base'), claimed });
+      // w8544: a slot that changed hands (claimed under the lock) loses the last holder's stale units before this holder builds;
+      // the claim keeps every other session's take off it meanwhile. Never fails the take.
+      if (claimed.changedHands && d.takeSweep) {
+        try {
+          const said = d.takeSweep(id, claimed.from);
+          if (said) d.say(`${said.trimEnd()}\n`);
+        } catch (e) {
+          d.say(`ffu-slot take sweep (w8544): ${id}: ${(e as Error).message}; the take goes on\n`);
+        }
+      }
       d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say), cacheLines(d, id, cargoHomeFor(d, id), true)));
       d.say(`ffu-slot: ${id}: ${fwd(slotCheckout(d.root, id))} (target ${fwd(slotTarget(d.root, id))})\n`);
       return 0;
@@ -1780,6 +1807,85 @@ export function slotGitEnv(args: string[], env: NodeJS.ProcessEnv = process.env)
   return { ...env, GIT_CONFIG_COUNT: String(n + 1), [`GIT_CONFIG_KEY_${n}`]: 'core.hooksPath', [`GIT_CONFIG_VALUE_${n}`]: import.meta.filename };
 }
 
+/**
+ * w8544: run machine/ffuSlotTakeSweep.ts on a slot just taken, as its own process with a time limit (a slow disk delays the
+ * take by at most TAKE_SWEEP_TIMEOUT_MS, then the take goes on); realFfuSlotDeps calls it only in mode warn or on. What it printed
+ * goes to the taker on stderr; stdout is the take's environment and is never written here.
+ */
+export function runTakeSweep(root: string, id: string, env: NodeJS.ProcessEnv = process.env, from?: TakeSweepFrom): string | undefined {
+  const script = path.join(path.dirname(import.meta.filename), 'ffuSlotTakeSweep.ts');
+  const mode = liveTakeSweepMode(root, env);
+  if (mode === 'off') return undefined; // the daemon's file says off: reaches agents started before the flip
+  if (!fs.existsSync(script)) return undefined;
+  const stamp = () => new Date().toISOString();
+  const whose = from ? ` (from ${from.holder ?? 'nobody'}, cargo home ${from.homeChanged ? 'changed' : 'same'})` : '';
+  if (!fs.existsSync(slotTarget(root, id))) {
+    appendTakeSweepLog(root, `${stamp()} ffu-slot take sweep (w8544): ${id} no target yet, nothing to sweep${whose}`);
+    return undefined; // no process started
+  }
+  // TAKE_SWEEP_TIMEOUT_MS (on) and TAKE_SWEEP_WARN_TIMEOUT_MS (warn), as numbers here. Warn, which goes everywhere on deploy,
+  // gets 45 s: agents run a take inside a 2 min tool call (or `--wait 9` inside 10 min), and a take killed there has claimed
+  // the slot without giving its environment. A warn line that says "stopped at its 45 s limit" is a measurement too.
+  const limit = mode === 'on' ? 120_000 : 45_000;
+  const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script, root, id, ...(from ? [from.holder ?? '', from.homeChanged ? 'changed' : 'same'] : [])];
+  const r = spawnSync(process.execPath, args, { env, encoding: 'utf8', windowsHide: true, timeout: limit, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 });
+  // The slow and failed sweeps are logged here too: the script writes its own line only when it finishes.
+  if (r.error && (r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+    const line = `ffu-slot take sweep (w8544): ${id} stopped at its ${limit / 1000} s limit${whose}; the take goes on`;
+    appendTakeSweepLog(root, `${stamp()} ${line}`);
+    return line;
+  }
+  const out = `${r.stderr ?? ''}`.trim();
+  if (r.status === 0 && out) return out;
+  const line = `ffu-slot take sweep (w8544): ${id} ended ${r.status ?? r.signal ?? r.error?.message}${whose}${out ? `: ${out.slice(0, 400)}` : ''}`;
+  appendTakeSweepLog(root, `${stamp()} ${line}`);
+  return line;
+}
+
+/** w8544: who had a slot before a take that changed hands, and whether the new holder's CARGO_HOME differs (for the log). */
+export interface TakeSweepFrom {
+  holder?: string;
+  homeChanged: boolean;
+}
+
+export const TAKE_SWEEP_LOG_FILE = 'take-sweep.log';
+const TAKE_SWEEP_LOG_MAX = 1024 * 1024;
+
+/** One line in <root>/ffu-sandboxes/take-sweep.log, halved past 1 MB; never throws (the log is a measurement). */
+export function appendTakeSweepLog(root: string, line: string): void {
+  try {
+    const file = path.join(slotsBase(root), TAKE_SWEEP_LOG_FILE);
+    const size = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    if (size > TAKE_SWEEP_LOG_MAX) {
+      const text = fs.readFileSync(file, 'utf8');
+      fs.writeFileSync(file, text.slice(text.indexOf('\n', text.length / 2) + 1));
+    }
+    fs.appendFileSync(file, `${line}\n`);
+  } catch {
+    // never a reason to fail a take
+  }
+}
+
+export type TakeSweepModeName = 'off' | 'warn' | 'on';
+/** A mode as written (daemon.json, the env var, the file): on or off without regard to case, anything else warn. */
+export const takeSweepModeText = (v: unknown): TakeSweepModeName => {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s === 'on' || s === 'off' ? s : 'warn';
+};
+/**
+ * w8544: the file the daemon writes at start with the mode daemon.json gives (machine/ffuSlotTakeSweep.ts writeTakeSweepFile).
+ * An agent's environment is fixed when its host starts and hosts outlive a daemon restart, so FF_FFU_TAKE_SWEEP alone kept a
+ * running agent on "on" after daemon.json went back to off; every take reads this first (as w7100's checkout-pin.json).
+ */
+export const takeSweepFile = (root: string) => path.join(root, 'ffu-take-sweep.json');
+export function liveTakeSweepMode(root: string, env: NodeJS.ProcessEnv = process.env): TakeSweepModeName {
+  try {
+    return takeSweepModeText((JSON.parse(fs.readFileSync(takeSweepFile(root), 'utf8')) as { mode?: unknown }).mode);
+  } catch {
+    return takeSweepModeText(env.FF_FFU_TAKE_SWEEP);
+  }
+}
+
 export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDeps {
   const readFacts = () => {
     try {
@@ -1807,6 +1913,8 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     cache: { env: slotCacheEnv(env) },
     identity: rescueIdentity(env),
     readFacts,
+    // w8544: only where FF Factory set the mode (the daemon sets it for its agents and brokered takes): a hand-run take and the tests sweep nothing.
+    ...(['warn', 'on'].includes(env.FF_FFU_TAKE_SWEEP?.trim().toLowerCase() ?? '') ? { takeSweep: (id: string, from?: TakeSweepFrom) => runTakeSweep(root, id, env, from) } : {}),
     now: () => Date.now(),
     git: (args, cwd, extra) => {
       const r = gitSpawnSync(args, { cwd, env: slotGitEnv(args, extra ? { ...process.env, ...extra } : process.env), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 20 * 60_000 });
@@ -2197,7 +2305,7 @@ export const brokeredDeadlineMs = (waitMin?: number) => (waitMin ?? 0) * 60_000 
  * hooks with their `.build-*` folders (ensureNativeSlotHooks builds inside `hooks`). A slot's own folder is its holder's
  * (slotFence.ts slotOwnedTop skips it under the lease).
  */
-export const FFU_SLOT_RPC_OWNED = ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', 'repo', 'hooks'] as const;
+export const FFU_SLOT_RPC_OWNED = ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', 'repo', 'hooks', 'take-sweep.log'] as const;
 
 export interface FfuSlotRpcDeps {
   root: string;
