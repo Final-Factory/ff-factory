@@ -1,4 +1,4 @@
-// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork and noLoadTests settings, w8509); lunalaptop stands in (it sorts where lothlaptop did).
+// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork setting, w8509); lunalaptop stands in (it sorts where lothlaptop did).
 // w2048: timed runs fall back to BEAST or LothDesktop when no small computer can take them. lothsahn, 2026-10-24:
 // "sometimes machines go offline. We should still allow timed runs on larger machines if there are no other machines
 // available to take them"; "Timings can't be compared across machines at all"; "The dispatcher should have a rule to rerun

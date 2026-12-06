@@ -7,7 +7,7 @@
  * change"). Each steers only new work: placement, the capacity lines, timed_place and timed_run, the ffu move offers, a room
  * or away move, start_agent and the pins read them on their next decision; a running worker is never ended by a change.
  * - noBuildWork: no build or test work at all (w8420's rule): only read-only agent work goes there.
- * - noLoadTests: no load, stress, soak or CPU-saturation test, and no timed run (a benchmark or perf A/B saturates it).
+ * - noLoadTests: no load, stress, soak or CPU-saturation test (a timed run times one game player: GPU work, not a load test).
  * - noGpuWork: nothing that runs on its GPU: no Unity editor (game-repo work, Live view), no game player or pair-run leg, no
  *   player build, no window or GPU capture, no timed run (a timed leg runs built players). CPU builds and tests, FFU cargo
  *   work and headless agent work still go there.
@@ -93,7 +93,8 @@ const KIND_BARRED_BY: Record<WorkKind, readonly WorkSettingKey[]> = {
   game: ['noBuildWork', 'noGpuWork'],
   editor: ['noBuildWork', 'noGpuWork'],
   players: ['noBuildWork', 'noGpuWork'],
-  timed: ['noBuildWork', 'noGpuWork', 'noLoadTests'],
+  // w8509 review: a timed run times one game player (GPU work); it is no load test, so BEAST (noLoadTests) keeps them.
+  timed: ['noBuildWork', 'noGpuWork'],
   ffu: ['noBuildWork'],
 };
 

@@ -4418,7 +4418,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const m = mm.require(placeId(a.machine));
     if (a.setting === undefined && a.value === undefined) return this.workSettingsLine(m.id);
     if (!a.setting || !a.value) throw new Error('machine_settings: a change takes setting and value (on, off or default); with neither it reads them back');
-    if (a.value !== 'default' && !a.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
+    if (!a.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
     const was = !!workSettingOf(m.id, a.setting);
     const rest = { ...(m.workSettings ?? {}) };
     delete rest[a.setting];
@@ -5571,6 +5571,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // w5942: a computer whose daemon just refused a start at its cap is no target, whatever the portal's count says.
     for (const [id, why] of Object.entries(this.moveGuard.refusals(Date.now()))) if (id !== placeId(info.machineId!)) held[id] ??= why;
+    // w8509 review: a computer whose work settings bar this worker's work is no move target (resumeMove reads held as unfit)
+    for (const m of this.store.machines.values()) {
+      if (m.id === placeId(info.machineId!) || held[m.id]) continue;
+      const bar = this.workBarOfWorker(info, m.id);
+      if (bar) held[m.id] = workBarText(m.id, bar);
+    }
     // w8509: only a setting that bars this worker's own work moves a branchless worker off its computer
     const noBuild = this.workBarOfWorker(info, info.machineId)?.why;
     return {
@@ -6006,6 +6012,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private async startMoved(info: SessionInfo, w: WorkItem, to: string, why: string, hold: string, branch: string | undefined, lead: string | undefined, hb: HandBack): Promise<string> {
     const m = this.store.machines.get(to);
     if (!m) throw new Error(`${to} is not known`);
+    // w8509 review: no move or lost-worker restart puts work on a computer whose work settings bar it
+    const bar = barredWorkOf(workBarsOf(to), w);
+    if (bar) throw new Error(`${workBarText(to, bar)}: ${w.id} is not moved there`);
     const agent = needsOf(w) === 'agent';
     const seats = poolSettingsOf(m)?.maxAgentsPerSandbox ?? 2;
     const live = (id: string) => !!this.sessions.sessions.get(id)?.live;
@@ -7176,7 +7185,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w8420: a worker on a computer that takes no build or test work is told so in its first words
     const nbWhy = noBuildWorkOf(m);
     const bars = workBarsOf(m);
-    const noBuildLine = (nbWhy ? `\n\n**This computer takes no build or test work** (w8420: ${nbWhy}). Work here only by reading: no build (cargo, Unity, npm run build, a player), no test run (npm test, cargo test, EditMode or PlayMode tests), no timing or bench run, no game player and nothing that draws a window. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noGpuWork ? `\n\n**This computer takes no GPU work** (noGpuWork, w8509: ${bars.noGpuWork}). CPU builds and tests, cargo and npm builds and tests are fine here. Nothing that runs on its GPU: no Unity editor (a game sandbox, play mode, EditMode or PlayMode tests in an editor), no game player or FFU window, no player build, no screenshot, capture or window, no timed or bench run. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noLoadTests ? `\n\n**This computer takes no load tests** (noLoadTests, w8509: ${bars.noLoadTests}). No load, stress, soak or CPU-saturation test, no benchmark or timed run, no repeat loop that pins every core. Ordinary builds and tests are fine. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '');
+    const noBuildLine = (nbWhy ? `\n\n**This computer takes no build or test work** (w8420: ${nbWhy}). Work here only by reading: no build (cargo, Unity, npm run build, a player), no test run (npm test, cargo test, EditMode or PlayMode tests), no timing or bench run, no game player and nothing that draws a window. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noGpuWork ? `\n\n**This computer takes no GPU work** (noGpuWork, w8509: ${bars.noGpuWork}). CPU builds and tests, cargo and npm builds and tests are fine here. Nothing that runs on its GPU: no Unity editor (a game sandbox, play mode, EditMode or PlayMode tests in an editor), no game player or FFU window, no player build, no screenshot, capture or window, no timed or bench run. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noLoadTests ? `\n\n**This computer takes no load tests** (noLoadTests, w8509: ${bars.noLoadTests}). No load, stress, soak or CPU-saturation test, no busy loop or repeat loop that pins every core. Ordinary builds and tests are fine. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '');
     const hostLine = m.local
       ? `\n- This ${mac} is also FF Factory's own host: it runs the portal (the dashboard) and ${extra.length ? `the protected paths ${extra.map((p) => `\`${p}\``).join(', ')} (among them the live multiplayer game other agents are playing)` : 'other work'}. Never read-modify-write a protected path, never touch its Unity editor or its processes, and never stop FF Factory's processes (node, claude): the harness blocks writes and shell commands that name them.`
       : '';
@@ -8900,7 +8909,7 @@ A report is for a person who asked for one, and people want very few. File one w
             const pinOn = this.machineOf(a.sandbox, a.machine);
             // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
             // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
-            const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : undefined, a.prompt);
+            const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt);
             if (noBuild) throw new Error(`${workBarText(pinOn!, noBuild)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
             if (a.pin_words?.trim()) {
               if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
@@ -10135,12 +10144,12 @@ ${w.repo ?? ''}
       ),
       tool(
         'machine_settings',
-        "Read or change a computer's work settings (w8509; lothsahn: \"you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change\"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or benchmark run and no timed run), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. With only machine it reads them back.",
+        "Read or change a computer's work settings (w8509; lothsahn: \"you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change\"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. With only machine it reads them back.",
         {
           machine: z.string(),
           setting: z.enum(WORK_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
           value: z.enum(['on', 'off', 'default']).optional().describe('on or off sets it (an off entry turns a default off); default removes the entry so the default holds again.'),
-          why: z.string().optional().describe("on/off: why, with the person's words quoted when a person asked."),
+          why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),
       ),

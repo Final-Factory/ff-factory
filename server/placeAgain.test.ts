@@ -898,7 +898,7 @@ test('w8420 fifth review: a worker with build or test work on a computer that ta
   for (const [s, what] of [[w, 'game work'], [held, 'game work'], [ffu, 'FFU work'], [ffuHeld, 'FFU work']] as const) {
     const a = p.answer(s) ?? '';
     assert.ok(a.startsWith(`no sandbox on pc for ${what}`), `${s.id}: ${a}`);
-    assert.match(a, /it takes no build or test work \(test: pc stands in/);
+    assert.match(a, /it takes no build or test work \((noBuildWork: )?test: pc stands in/);
     assert.match(a, ROOM_WAIT, 'the room move reads it as a wait for room');
     assert.doesNotMatch(a, SEAT_WAIT, 'not a seat wait, which keeps a warm worker on its own computer');
   }

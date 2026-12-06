@@ -24,10 +24,10 @@ test('w8509: the defaults hold with nothing set: LothLaptop no load tests and no
   assert.deepEqual(Object.keys(workBarsOf('beast')), ['noLoadTests']);
   assert.match(noLoadTestsOf('beast') ?? '', /failing CPU/);
   for (const id of ['lothdesktop', 'm3', 'm5', 'biscuit', undefined]) assert.deepEqual(workBarsOf(id), {}, String(id));
-  // timed runs: barred on LothLaptop (GPU and load) and BEAST (load)
-  assert.ok(kindBarOf('lothlaptop', 'timed'));
-  assert.equal(kindBarOf('beast', 'timed')?.key, 'noLoadTests');
-  assert.match(timedPlacementRefusalOf({ id: 'beast' }) ?? '', /takes no load tests/);
+  // timed runs time one game player: GPU work, barred on LothLaptop; no load test, so BEAST keeps them (w8509 review)
+  assert.equal(kindBarOf('lothlaptop', 'timed')?.key, 'noGpuWork');
+  assert.equal(kindBarOf('beast', 'timed'), undefined);
+  assert.equal(timedPlacementRefusalOf({ id: 'beast' }), undefined);
   // ffu (cargo) work is CPU work: only noBuildWork bars it
   assert.equal(kindBarOf('lothlaptop', 'ffu'), undefined);
 });
@@ -50,7 +50,7 @@ test('w8509: unfitWhy sends CPU builds, CPU tests and FFU work to LothLaptop, ne
     assert.equal(unfitWhy(work(o) as W, 'lothdesktop', fit), undefined, `control: ${JSON.stringify(o)}`);
   }
   const load = work({ title: 'relay load test', brief: 'run a stress test on the relay for an hour' }) as W;
-  assert.match(unfitWhy(load, 'lothlaptop', fit) ?? '', /^lothlaptop takes no load tests \(noLoadTests: .*a load, stress, soak or benchmark run/);
+  assert.match(unfitWhy(load, 'lothlaptop', fit) ?? '', /^lothlaptop takes no load tests \(noLoadTests: .*a load, stress, soak or CPU-saturation test/);
   assert.match(unfitWhy(load, 'beast', fit) ?? '', /^beast takes no load tests \(noLoadTests: .*Avoid load tests on beast/);
   assert.equal(unfitWhy(load, 'lothdesktop', fit), undefined);
   // BEAST keeps its GPU work: game work and pair runs fit there
@@ -76,10 +76,26 @@ test('w8509: barredWorkOf: noBuildWork first, then noGpuWork, then noLoadTests; 
   const all = { noBuildWork: 'a', noGpuWork: 'b', noLoadTests: 'c' };
   assert.equal(barredWorkOf(all, work({ needs: 'game' }) as W)?.key, 'noBuildWork');
   assert.equal(barredWorkOf({ noGpuWork: 'b', noLoadTests: 'c' }, work({ timedLeg: true }) as W)?.key, 'noGpuWork');
-  assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ timedLeg: true }) as W)?.key, 'noLoadTests');
+  assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ timedLeg: true }) as W), undefined, 'a timed run is no load test');
   assert.equal(barredWorkOf({}, work({ needs: 'game' }) as W), undefined);
-  assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ brief: 'benchmark the solver' }) as W)?.key, 'noLoadTests');
-  assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ brief: 'do not run any benchmark' }) as W), undefined, 'a ruled-out benchmark is no load test');
+  for (const brief of ['run a soak test of the relay overnight', 'load test the portal with 200 clients', 'a CPU saturation run on all cores', 'start a busy-loop on every core'])
+    assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ brief }) as W)?.key, 'noLoadTests', brief);
+  assert.equal(barredWorkOf({ noLoadTests: 'c' }, undefined, 'run the stress test for an hour')?.key, 'noLoadTests', "a start's prompt counts without a request");
+});
+
+test('w8509 review: ordinary game and build work naming saves, loads, benchmarks or a ruled-out load test still goes to BEAST', () => {
+  const fit = { beast: fitOf(box('beast', workBarsOf('beast'))) };
+  const ok: Record<string, unknown>[] = [
+    { needs: 'game', title: 'Fix the save/load tests', brief: 'EditMode tests fail after the save format change' },
+    { needs: 'game', title: 'Old saves: add a save load test', brief: 'cover v12 saves' },
+    { needs: 'game', title: 'Fix BenchmarkRunner compile error', brief: 'it fails to compile on master' },
+    { needs: 'game', title: 'update the benchmarks section of README', brief: 'docs only' },
+    { needs: 'game', title: 'belt fix', brief: 'fix it', notes: [{ text: 'after this lands we will benchmark it on m5' }] },
+    { needs: 'game', title: 'the scene load runs slow', brief: 'profile the scene load' },
+    { needs: 'game', title: 'pathing fix', brief: 'avoid load tests on beast; EditMode tests only' },
+    { needs: 'game', title: 'parser fix', brief: 'no stress tests here, just the unit tests' },
+  ];
+  for (const o of ok) assert.equal(unfitWhy(work(o) as W, 'beast', fit), undefined, JSON.stringify(o));
 });
 
 test('w8509: machine_settings sets, reads back, persists on the record, logs who and why; default clears; list_machines shows all three', async (t) => {
@@ -94,9 +110,11 @@ test('w8509: machine_settings sets, reads back, persists on the record, logs who
   assert.ok(!rb.isError, rb.text);
   assert.match(rb.text, /noBuildWork off; noLoadTests ON \(default: .*Avoid load tests on beast.*\); noGpuWork off/);
   // a change needs why
-  const noWhy = await env.call(disp, 'machine_settings', { machine: 'pc', setting: 'noGpuWork', value: 'on' });
-  assert.equal(noWhy.isError, true);
-  assert.match(noWhy.text, /needs why/);
+  for (const value of ['on', 'off', 'default']) {
+    const noWhy = await env.call(disp, 'machine_settings', { machine: 'pc', setting: 'noGpuWork', value });
+    assert.equal(noWhy.isError, true, value);
+    assert.match(noWhy.text, /needs why/);
+  }
   // Lothsahn's orchestrator turns pc's GPU work off
   const set = await env.call(env.chat(LOTH).info, 'machine_settings', { machine: 'pc', setting: 'noGpuWork', value: 'on', why: 'test: its GPU overheats' });
   assert.ok(!set.isError, set.text);
@@ -116,9 +134,10 @@ test('w8509: machine_settings sets, reads back, persists on the record, logs who
   assert.match(lm.text, /work settings \(w8509, machine_settings\): noBuildWork off; noLoadTests off; noGpuWork ON \(set by Lothsahn's orchestrator at .*Z: test: its GPU overheats\)/);
   assert.match(lm.text, /noLoadTests off \(set by the dispatcher at .*Z: test: CPU replaced\)/);
   // default removes the entry: BEAST's default holds again, pc's record is empty
-  await env.call(disp, 'machine_settings', { machine: 'beast', setting: 'noLoadTests', value: 'default' });
+  await env.call(disp, 'machine_settings', { machine: 'beast', setting: 'noLoadTests', value: 'default', why: 'test: back to the default' });
+  assert.ok(logs.some((l) => /^\[machines\] beast noLoadTests back to its default by the dispatcher: test: back to the default/.test(l)), logs.join('\n'));
   assert.match(noLoadTestsOf('beast') ?? '', /failing CPU/);
-  await env.call(disp, 'machine_settings', { machine: 'pc', setting: 'noGpuWork', value: 'default' });
+  await env.call(disp, 'machine_settings', { machine: 'pc', setting: 'noGpuWork', value: 'default', why: 'test: done' });
   assert.equal(env.store.machines.get('pc')!.workSettings, undefined);
   assert.equal(noGpuWorkOf('pc'), undefined);
 });
@@ -133,4 +152,9 @@ test('w8509: noBuildWork set at runtime bars build work; an on entry wins over n
   // the entry persists on the machine record, which the store saves (drain's home: 'state')
   assert.equal(env.store.machines.get('pc')!.workSettings!.noBuildWork!.on, true);
   assert.equal(WORK_SETTING_DEFAULTS.pc, undefined, 'nothing was written to the defaults table');
+  // a re-registration (add_machine) keeps it, as it keeps a drain
+  const { sandboxes: _s, online: _o, sessionIds: _i, createdAt: _c, workSettings: _w, ...rest } = env.store.machines.get('pc')!;
+  env.machines.register(rest as Parameters<typeof env.machines.register>[0]);
+  assert.equal(env.store.machines.get('pc')!.workSettings?.noBuildWork?.on, true);
+  assert.match(noBuildWorkOf('pc') ?? '', /^test: pc is shutting off/);
 });

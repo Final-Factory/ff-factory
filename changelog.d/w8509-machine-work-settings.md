@@ -3,7 +3,7 @@
   worker, and you should be able to control all 3 settings ..."). w8420's hard-coded `NO_BUILD_WORK` is gone: LothLaptop
   takes CPU builds, CPU tests, FFU work and headless agent work again (still off `placement.prefer`, so overflow only).
   noGpuWork bars game-repo work (Unity editors), Live view, pair runs and game players, timed runs, player builds and
-  window or capture work; noLoadTests bars timed runs and load, stress, soak or benchmark work; noBuildWork bars all build
+  window or capture work; noLoadTests bars load, stress, soak and CPU-saturation tests (timed runs are GPU work, so BEAST keeps them); noBuildWork bars all build
   and test work as w8420 did. Defaults with nothing set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests ("Avoid
   load tests on beast as it has a failing CPU"). The new `machine_settings` tool (dispatcher and personal orchestrators)
   sets, clears and reads them at runtime; entries persist on the machine record, are logged with who and why, and steer

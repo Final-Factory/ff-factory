@@ -603,23 +603,45 @@ export function gpuWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): stri
   return undefined;
 }
 
-/** Words that name a load test (w8509), other than to rule one out ("no load tests"). */
+/**
+ * Words that name a load test (w8509): a stress, soak, saturation, burn-in or torture test, a load test (not a save or scene
+ * load's test), CPU saturation, a full-core run, a busy loop or a CPU hog. The w8509 review found "benchmark", "load runs"
+ * and a bare "load test" keeping ordinary game work (a save/load test, a BenchmarkRunner compile fix) off BEAST.
+ */
 const LOAD_WORDS: readonly RegExp[] = [
-  /\b(load|stress|soak|saturation|burn-?in|torture)[- ]?(test|tests|testing|run|runs)\b/i,
-  /\bcpu[- ]saturat/i,
-  /\bbenchmark(s|ing)?\b/i,
+  /\b(stress|soak|saturation|burn-?in|torture) (test|tests|testing|run|runs)\b/gi,
+  /\bload[- ](test|tests|testing)\b/gi,
+  /\bcpu[- ]saturat\w*/gi,
+  /\bfull[- ]core (load|run|runs|test)\b/gi,
+  /\b(busy[- ]loop|cpu hog)s?\b/gi,
 ];
+/** A load test word that is a save, scene or asset load's test, not a load test. */
+const NOT_LOAD_BEFORE = /\b(save|saves|saved|scene|asset|level|map|file|config|mod|world|game)s?\s*(\/|-|and)?\s*$/i;
+/** A load test ruled out in its own clause: "avoid", "no", "never", "without", "not", "don't". */
+const RULED_OUT_BEFORE = /\b(avoid\w*|no|never|without|not|don'?t|do not|instead of)\b[^.;:!?\n]*$/i;
+
+function namesLoadTest(t: string | undefined): boolean {
+  if (!t) return false;
+  for (const re of LOAD_WORDS) {
+    for (const m of t.matchAll(re)) {
+      const before = t.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0);
+      if (/^load/i.test(m[0]) && NOT_LOAD_BEFORE.test(before)) continue;
+      if (RULED_OUT_BEFORE.test(before)) continue;
+      if (!affirmedMention(t.slice(Math.max(0, (m.index ?? 0) - 80), (m.index ?? 0) + m[0].length), new RegExp(re.source, 'i'))) continue;
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * w8509: what makes `w` a load test, which a computer with the noLoadTests setting (LothLaptop and BEAST by default) never
- * gets: a timed run (a benchmark, a perf A/B or a probe saturates the computer), or words that name a load, stress, soak or
- * CPU-saturation test or a benchmark. Undefined for ordinary builds and tests.
+ * gets: its title, brief, notes or the start's prompt name one (namesLoadTest). Undefined for ordinary builds and tests,
+ * and for timed runs, which noGpuWork bars (a timed run times one game player).
  */
 export function loadWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): string | undefined {
-  if (!w) return undefined;
-  if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe)';
-  const words = [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text];
-  if (words.some((t) => !!t && LOAD_WORDS.some((re) => affirmedMention(t, re)))) return 'a load, stress, soak or benchmark run';
+  const words = [w?.title, w?.brief, ...(w?.notes ?? []).map((n) => n.text), text];
+  if (words.some((t) => namesLoadTest(t))) return 'a load, stress, soak or CPU-saturation test';
   return undefined;
 }
 

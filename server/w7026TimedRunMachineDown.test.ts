@@ -1,4 +1,4 @@
-// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork and noLoadTests settings, w8509); lunalaptop stands in (it sorts where lothlaptop did).
+// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork setting, w8509); lunalaptop stands in (it sorts where lothlaptop did).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

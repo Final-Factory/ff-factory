@@ -1459,7 +1459,7 @@ test('w2459: request_pair steam "none" files a pair with no Steam mark, whatever
 
 // ---------------------------------------------------------------- w2521: work that must run on one named computer
 
-// w8420: LothLaptop itself takes no timed runs (its noGpuWork and noLoadTests settings, w8509), so a timed leg pinned there
+// w8420: LothLaptop itself takes no timed runs (its noGpuWork setting, w8509), so a timed leg pinned there
 // is refused (server/w8420NoBuildWork.test.ts); this test keeps w2521's pin on a computer with no such rule, PanelLaptop.
 test('w2521: a request whose constraints say "Must run on PanelLaptop" is refused on another computer by start_agent, queued only for panellaptop, and its timed_place leg is pinned there', async (t) => {
   const { store, agents, o, dispatcher, call } = await setupOnMachine(t);

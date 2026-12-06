@@ -1,4 +1,4 @@
-// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork and noLoadTests settings, w8509); lunalaptop stands in (it sorts where lothlaptop did).
+// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork setting, w8509); lunalaptop stands in (it sorts where lothlaptop did).
 // w2442: LothDesktop takes timed runs. lothsahn, 2026-10-28: "Move that job to another machine" (w2434's A/B, off the paused
 // LunaLaptop); timed_run took only play-only computers and small ones (1..4 agent slots, w1996), and desktop-coosego was
 // offline. A big computer BIG_TIMED_RUNS names is a target too, ranked after every small one; other big ones stay out.

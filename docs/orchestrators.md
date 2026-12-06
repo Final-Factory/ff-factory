@@ -748,7 +748,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      `placement.avoid` is softer: an avoided computer takes work when nothing else has room, so it does count as room.
    - **A computer's work settings are `machine_settings`** (w8509; lothsahn: "you should be able to control all 3
      settings ... so you can adjust load on machines dynamically as things change"). The dispatcher and a person's
-     orchestrator turn `noBuildWork` (no build or test work), `noLoadTests` (no load, stress or benchmark run, no timed run)
+     orchestrator turn `noBuildWork` (no build or test work), `noLoadTests` (no load, stress, soak or CPU-saturation test)
      or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
      work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
      `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with

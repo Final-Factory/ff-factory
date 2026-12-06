@@ -2254,9 +2254,11 @@ visible to you"). Each computer has three settings, each on or off:
   a timed or bench run (built players), a player build, and anything that draws or captures a window or a screenshot
   (`shared/capacity.ts` `gpuWorkOf`). CPU work still goes there: npm, cargo and other CPU builds and tests, FFU work in
   an ffu slot, headless agent work and reading.
-- **noLoadTests**: no load test: a timed or bench run, and work whose words name a load, stress, soak, saturation,
-  burn-in or torture test or run, CPU saturation or a benchmark, other than to rule one out ("no load tests")
-  (`loadWorkOf`). Ordinary builds and tests still go there.
+- **noLoadTests**: no load test: work whose title, brief, notes or start prompt name a stress, soak, saturation, burn-in
+  or torture test or run, a load test (not a save or scene load's test), CPU saturation, a full-core run, a busy loop or
+  a CPU hog, other than to rule one out ("avoid load tests", "no stress tests") (`loadWorkOf`). Ordinary builds and tests
+  still go there, and so do timed runs: a timed run times one game player, which is GPU work (noGpuWork), not a load test,
+  so BEAST keeps its timed runs.
 
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
@@ -2272,9 +2274,9 @@ it, when and why, or `(default: ...)`.
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the
-timed run queue (all three), a pinned start, a pair leg, a `message_agent`, `decide_work` pin, link or queue, the
+timed run queue (noBuildWork, noGpuWork), a pinned start, a pair leg, a `message_agent`, `decide_work` pin, link or queue, the
 `unity` and `live_view` tools (noBuildWork or noGpuWork), a worker's move or resume there (`PlaceAgain.answer`,
-`moveWorker`), `machinePinOf` and the exclusion audit. A worker that starts on a computer with noGpuWork or noLoadTests is
+`moveWorker`, the room and away moves' targets and `startMoved`, which a lost worker's restart uses too), `machinePinOf` and the exclusion audit. A worker that starts on a computer with noGpuWork or noLoadTests is
 told so in its first words. Only noBuildWork takes a computer out of `pickComputer` and `roomNow` for agent work; FFU work
 and ffu slots are barred by noBuildWork only. CI runners are not a setting: `machine/noCiRunners.ts` (w8413) still keeps
 LothLaptop's off. Tests: `server/w8509WorkSettings.test.ts`.
