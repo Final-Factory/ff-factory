@@ -7896,7 +7896,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // no rescue session is on it, whatever its still-open line says ("w8500: still open: standing down"). Work it pushed
       // waits on CI with blocked_on, which is a wait it set, so it keeps the request then.
       if (!onRequest(w, s.id) || doneIdsIn(text).includes(w.id.toLowerCase())) continue;
-      const pending = !!this.d.pendingWake?.(s.id) || gatesOf(w).some((g) => gateSetter(g) === s.id) || w.needsYou?.worker === s.id;
+      // A question it asked this turn is not in needsYou yet (Agents.turnEnded sends it after this): its waiting_on_person
+      // (waitingOn) and a still-open line waiting on a person count too (PR #2042 review). A CI wait a repo-wide CI hold set
+      // aside (ciHeld, w7945) is still its wait.
+      const asks = (!!s.waitingOn && (!s.waitingOn.request || s.waitingOn.request === w.id)) || !!personWaitIn(text, w.id) || w.needsYou?.worker === s.id;
+      const pending = !!this.d.pendingWake?.(s.id) || [...gatesOf(w), ...(w.ciHeld?.gates ?? [])].some((g) => gateSetter(g) === s.id) || asks;
       const holder = w.sessionIds.find((id) => id !== s.id && onRequest(w, id) && !isRescueSession(w, id) && this.store.sessions.get(id)?.kind === 'worker');
       if (pending || !holder) continue;
       this.moveOff(w, s.id, `its rescue session ended its turn with nothing pending beside worker ${holder} (w8661)`);

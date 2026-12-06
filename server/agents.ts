@@ -1774,18 +1774,20 @@ export class Agents {
   }
 
   /**
+   * w8545, w8661: whether a message putting `oldId` back on `item` (moved off it) puts it beside another worker still on it,
+   * so the session it lands in is a rescue session (Orchestrators.markRescue). With nobody on it, it is its only worker. A
+   * rescue session beside it is nobody: two rescue sessions would leave the request with no holder (PR #2042 review).
+   */
+  private rescueBeside(item: WorkItem, oldId: string): boolean {
+    return !!offSince(item, oldId) && item.sessionIds.some((id) => id !== oldId && onRequest(item, id) && !isRescueSession(item, id) && this.store.sessions.get(id)?.kind === 'worker');
+  }
+
+  /**
    * w8545: the worker holding request `w` now, other than `old` (a worker `w` was moved off), or undefined when no other
    * worker with work left is on it: newest first (newestFirst, as latestWorker reads it), one at work on it (mid-turn or
    * live, with work left: stillWorkingOn) first, then the newest with work left. A worker whose report handed `w` on is off
    * it already (Orchestrators.workerTurnEnded).
    */
-  /**
-   * w8545, w8661: whether a message putting `oldId` back on `item` (moved off it) puts it beside another worker still on it,
-   * so the session it lands in is a rescue session (Orchestrators.markRescue). With nobody on it, it is its only worker.
-   */
-  private rescueBeside(item: WorkItem, oldId: string): boolean {
-    return !!offSince(item, oldId) && item.sessionIds.some((id) => id !== oldId && onRequest(item, id) && this.store.sessions.get(id)?.kind === 'worker');
-  }
 
   private currentWorkerOf(w: WorkItem, old: SessionInfo): SessionInfo | undefined {
     const on = newestFirst(w).filter((id) => id !== old.id && onRequest(w, id) && !isRescueSession(w, id)).map((id) => this.store.sessions.get(id)).filter((x): x is SessionInfo => !!x && x.kind === 'worker');
@@ -3525,11 +3527,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // (Orchestrators.workerTurnEnded). The message_agent refusal stops it while another worker with work left holds the
     // request. Only beside another worker still on it (one that said DONE for its part): a request with nobody
     // on it is put back in its old sandbox, and that session is its only worker (w8545 review 7).
-    const rescue = !a.moveFrom && this.rescueBeside(item, old.info.id);
+    // A rescue session on the request that a message replaces with a new session (session "new", an account clash) passes
+    // its mark on: that is no give-back (PR #2042 review).
+    const rescue = a.moveFrom ? isRescueSession(item, old.info.id) : this.rescueBeside(item, old.info.id);
     const s = this.startWorker({ sandbox, prompt, title, from: a.from, requestedBy: a.requestedBy, attachments: files, workId: item.id });
     if (s.info.status === 'error') return `Created agent ${s.info.id} in sandbox ${sandbox} for ${item.id}, but it did not start: ${s.info.statusDetail}`;
     orch.linkWorker(item.id, s.info, `new session ${orch.workerLine(s.info.id)} started in the same sandbox as ${orch.workerLine(old.info.id)}, which ${a.moveFrom ? `had ${item.id} until now` : `is not on ${item.id}`}: ${a.why}`, { overrideGate: a.overrideGate });
-    if (rescue) orch.markRescue(item, s.info.id, `a new session started by a message for worker ${old.info.id}, which ${item.id} was moved off, beside a worker still on it`);
+    if (rescue) orch.markRescue(item, s.info.id, a.moveFrom ? `a new session replacing rescue session ${old.info.id}` : `a new session started by a message for worker ${old.info.id}, which ${item.id} was moved off, beside a worker still on it`);
     const retired = orch.retireWhenFree(old.info.id);
     const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
     return `Started a NEW session ${s.info.id} "${s.info.title}" in sandbox ${sandbox} for ${item.id}, requested by ${a.requestedBy.displayName}; ${a.moveFrom ? `${item.id} is taken off ${old.info.id}` : `${old.info.id} was not on ${item.id}, and a request is never sent into another request's conversation`}. Why: ${a.why}. Its first message carries the brief, the request as filed and a handover (sandbox branch, related requests and their PRs). ${retired}.${withFiles}${Agents.goneLine(files)}${this.queuedLine(s.info.id)}${handed.note}`;
@@ -6116,7 +6120,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const brief = briefOf(transcript.find((e) => e.kind === 'user')?.text);
       const last = [...transcript].reverse().flatMap((e) => (e.kind === 'result' && e.text.trim() ? [e.text] : []))[0];
       const head = movedPrompt({ id: w.id, from: `${info.machineId}/${info.machineSandbox}`, to: key, old: info.id, hold, why, ...(lead ? { lead } : {}), ...(brief ? { brief } : {}), ...(last ? { report: last.length > 3000 ? `${last.slice(0, 3000)}…` : last } : {}) });
-      const rescued = isRescueSession(w, info.id); // w8661: read before the move takes it off
+      const rescued = isRescueSession(w, info.id); // w8661: the new session carries the mark
       this.orchestrators.movedForRoom(w, info, hb);
       const t = { machine: to, machineSandbox: sb.id };
       const prompt = `${head}${requestAsFiled(w, head)}${this.handoverFor(w, t, agent ? undefined : branch)}${w.source ? workerRules(w, agent ? this.sandboxBranchOf(t) : branch) : ''}${requestLineRule(w)}`;
@@ -9370,8 +9374,6 @@ ${w.repo ?? ''}
               if (!same) return this.startFreshSession(w, item, { text, title, requestedBy, attachments, from, why, overrideGate: override_gate });
             }
             const newTitle = item && title?.trim() ? jobTitle(item.id, title) : undefined;
-            // w8661: the same-sandbox route puts the old worker itself back beside a worker still on it: a rescue session too.
-            const rescue = !!item && !linked && this.rescueBeside(item, w.info.id);
             // A worker linked to a request (decide_work link) but never sent it gets its attachments and the request as filed
             // with this first message; one already on it has them.
             const unsent = !!item && (!linked || item.links?.[w.info.id]?.how === 'linked');
@@ -9385,6 +9387,9 @@ ${w.repo ?? ''}
             await this.sendWithAttachments(session_id, `${wrap}${text}${why ? `
 
 [session] ${item!.id} came to this session, not a new one: ${why}` : ''}${fresh ? requestAsFiled(item, text) : ''}${fresh && item.source ? workerRules(item, this.sandboxBranchOf({ machine: w.info.machineId, machineSandbox: w.info.machineSandbox })) : ''}${fresh ? requestLineRule(item) : ''}`, from, { requestedBy, attachments: files });
+            // w8661: the same-sandbox route puts the old worker itself back beside a worker still on it: a rescue session too.
+            // Read after the send, so a holder that left during it is seen (PR #2042 review).
+            const rescue = !!item && !linked && this.rescueBeside(item, w.info.id);
             // w6092, w6180: the request is linked as soon as the send returns, every time: that is still before the send queue's
             // first pass (it drains on setImmediate and on a timer, never inside send), so a 'running' drain never takes the
             // worker for one with no open request (Agents.drainOrphan). A send refused outright throws first and links nothing:

@@ -3753,16 +3753,19 @@ LothDesktop and Beast, not just when BEAST is full").
       `isRescueSession`), on both routes (w8661): a new session (`Agents.startFreshSession`) and the old session put back
       in place (message_agent `session` "same", `Agents.rescueBeside`). Each mark writes a `worker … is marked as …'s
       rescue session (w8545): <route>` line in the request's log. With nobody on it the session is its only worker and is
-      not marked. Only a deliberate give-back clears the mark: `decide_work` link, or a start or link of a session not on
+      not marked, and a rescue session on it is nobody to be beside (two would leave it with no holder). Only a
+      deliberate give-back clears the mark: `decide_work` link, or a start or link of a session not on
       the request already (`linkWorker`, `unmarkRescue`); a second message with its `work_id` to a marked session (a second
       "Stand down") keeps it. A merge of the request into another (`decide_work` merge) carries the mark with the session,
-      unless the target placed that session itself, and a rescue session moved for room is marked again in its new sandbox
-      (`Agents.startMoved`). The w2079 move (`otherWorkerOn` with `workLeft`) does not take the request off its worker
+      unless the target placed that session itself; a rescue session moved for room is marked again in its new sandbox
+      (`Agents.startMoved`), and one a message replaces with a new session (`session` "new", an account clash) passes the
+      mark to it. The w2079 move (`otherWorkerOn` with `workLeft`) does not take the request off its worker
       for a rescue session, this refusal does not name one as the holder, and a message queued for a worker the request
       was moved off goes to its real worker, never to a rescue session (`heirOf`, w5942). A rescue session lets the
       request go when its turn ends:
-      - with nothing of its own pending (no check-in, no gate it set such as CI on a PR it pushed, no question to a
-        person) and no DONE for it, while another worker that is not a rescue session is on it, whatever its report says
+      - with nothing of its own pending (no check-in, no gate it set such as CI on a PR it pushed, one a CI hold set
+        aside included, no question to a person: its `waiting_on_person` or a still-open line waiting on a person, read in
+        the turn that ends, before the question goes to the person's orchestrator) and no DONE for it, while another worker that is not a rescue session is on it, whatever its report says
         (a `taken off worker …: its rescue session ended its turn with nothing pending beside worker X (w8661)` line).
         lothsahn asked (w8661 item 5) whether a line that names no hand-over should let go: it does, because the session
         was never the request's worker, and work it did push waits on CI through `blocked_on`, a gate, so it keeps the

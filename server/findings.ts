@@ -27,6 +27,13 @@ export const FINDING_CHARS = 6_000;
  * was flagged (w8545 review 7).
  */
 export const FINDING_TAIL = 800;
+/**
+ * How far back the kept tail may reach (PR #2042 review): to the first request status line (still open, paused, DONE) in the
+ * report's last FINDING_TAIL_MAX characters, so a long Learned line after it, or a long still-open line, keeps it whole; else
+ * to a line start in the last FINDING_TAIL. personWaitIn reads the same last 2,000 characters.
+ */
+export const FINDING_TAIL_MAX = 2_000;
+const STATUS_LINE = /^[^\n]*\b(?:w\d+:\s*(?:still open|paused)\b|DONE:\s*w\d+)/im;
 /** The whole record's worker reports (a few KB a request; work.json keeps up to 2000 closed ones). */
 export const FINDINGS_CHARS = 15_000;
 /** An older report shrinks to this much of its head before any report is dropped. */
@@ -38,10 +45,16 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trim
 /** A report cut to FINDING_CHARS: its head, a marker, and its last lines (FINDING_TAIL, from a line start). */
 const clipReport = (s: string) => {
   if (s.length <= FINDING_CHARS) return s;
+  const far = s.slice(-FINDING_TAIL_MAX);
+  const start = far.slice(far.indexOf('\n') + 1); // from a line start
+  const status = STATUS_LINE.exec(start);
   const end = s.slice(-FINDING_TAIL);
-  const tail = end.includes('\n') ? end.slice(end.indexOf('\n') + 1) : end;
+  let tail = status ? start.slice(status.index) : end.includes('\n') ? end.slice(end.indexOf('\n') + 1) : end;
+  if (/^[\uDC00-\uDFFF]/.test(tail)) tail = tail.slice(1); // never half a surrogate pair
   const mark = '\n…\n';
-  return `${s.slice(0, FINDING_CHARS - tail.length - mark.length)}${mark}${tail}`;
+  let head = s.slice(0, FINDING_CHARS - tail.length - mark.length);
+  if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
+  return `${head}${mark}${tail}`;
 };
 const size = (fs: readonly WorkFinding[]) => fs.reduce((n, f) => n + f.text.length, 0);
 const isClosed = (w: WorkItem) => !!w.status && !WORK_OPEN.includes(w.status) && w.status !== 'stalled';

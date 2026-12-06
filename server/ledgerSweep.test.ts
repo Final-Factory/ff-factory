@@ -2309,3 +2309,20 @@ test('w8662: a long report keeps its tail, so the still-open line a hand-over is
   assert.equal(kept.chars, report.length);
   assert.equal(handedAway(w)?.to, '1d9bd364', kept.text.slice(-200));
 });
+
+test('PR #2042 review: the kept tail keeps the still-open line when a long Learned line follows it, or when it is long itself', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const findings = Array.from({ length: 80 }, (_, i) => `${i + 1}. A finding of a long review, with its file and line and what it means for the change under review.`).join('\n');
+  const cases = {
+    'a long Learned line after it': `TL;DR: stood down.\n\n${findings}\n\nw8487: still open: handed to worker 1d9bd364 on m3\nLearned: ${'a lesson '.repeat(95)}`,
+    'a long still-open line': `TL;DR: stood down.\n\n${findings}\n\nw8487: still open: handed to worker 1d9bd364 on m3, ${'with a long account of why '.repeat(35)}`,
+  };
+  for (const [name, report] of Object.entries(cases)) {
+    const w = { id: 'w8487', title: 't', brief: 'b', sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string>, rescueSessions: { '454c2019': at } } as unknown as WorkItem;
+    recordFinding(w, '454c2019', report);
+    const kept = w.findings!.at(-1)!;
+    assert.ok(kept.text.length <= FINDING_CHARS, name);
+    assert.ok(kept.text.startsWith('TL;DR: stood down.'), name);
+    assert.equal(handedAway(w)?.to, '1d9bd364', `${name}: ${kept.text.slice(-300)}`);
+  }
+});

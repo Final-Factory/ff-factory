@@ -2101,8 +2101,9 @@ characters, a log line at 300, and the first worker's findings were gone once th
 
 - **Worker reports, kept by the server.** Every report a worker (or the ops worker) ends a turn with joins the record of
   each request that turn was on (only the ones it names, when it names some), whole up to 6,000 characters
-  (`Orchestrators.workerTurnEnded`, `server/findings.ts`); a longer one keeps its head and its last 800 characters
-  (`FINDING_TAIL`), where its DONE, still-open and Learned lines are (w8662, lothsahn: 3,000 "cuts reviewers' lists", and
+  (`Orchestrators.workerTurnEnded`, `server/findings.ts`); a longer one keeps its head and its last lines from a line start:
+  from its first request status line (still open, paused, DONE) in the last 2,000 characters (`FINDING_TAIL_MAX`), else
+  up to its last 800 (`FINDING_TAIL`), where its DONE, still-open and Learned lines are (w8662, lothsahn: 3,000 "cuts reviewers' lists", and
   cut from the head it lost the still-open line the hand-over flag below reads). The record is on the request, so a
   hand-off or a move keeps the earlier worker's reports. It stays under 15,000 characters: older reports shrink to their first 600 characters (the
   TL;DR) and then the oldest go, each worker's first report after its later ones.
