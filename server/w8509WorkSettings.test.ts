@@ -176,6 +176,8 @@ test('w8539: gpuWorkOf counts FFU work that times or captures the renderer as GP
   const gpu: [W, RegExp][] = [
     [work(W8527) as W, /timed FFU work/],
     [ffu('FFU fog pass', 'measure the GPU time before and after'), /timed FFU work/],
+    [work({ title: 'Dyson Bot scale', brief: W8527.brief }) as W, /timed FFU work/],
+    [ffu('FFU fog pass', 'compare p95 frame times before and after'), /timed FFU work/],
     [ffu('FFU beams', 'an fps A/B on dy-040'), /timed FFU work/],
     [ffu('FFU belts', 'cargo test', { timedMark: { timed: true, at: '2026-12-05T10:00:00Z', by: 'dispatcher', note: 'timed' } }), /timed FFU work/],
     [ffu('FFU fog walls', 'take stills at d1000 and compare with FF1'), /FFU rendering/],
@@ -205,6 +207,19 @@ test('w8539: gpuWorkOf counts FFU work that times or captures the renderer as GP
     ffu('FFU beams: frame-time A/B', 'first fix it', { notes: [{ text: 'this is not timed work after all: just the fix', at: '2026-12-05T11:00:00Z' }] }),
     ffu('FFU beams: frame-time A/B', 'first fix it', { timedMark: { timed: false, at: '2026-12-05T10:00:00Z', by: 'dispatcher', note: 'not timed' } }),
     work({ title: 'portal: frame-time A/B dashboard column', brief: 'show the numbers in the UI table' }) as W,
+    // the second review: a portal request naming ffu is portal work; ruled-out or split-out timing; unit tests of fps code
+    work({ repo: 'Final-Factory/ff-factory', title: 'w8509 follow-up: ffu move offers skip computers whose work settings bar the worker', brief: 'it offered lothlaptop for w8527 (a frame-time A/B of the Dyson Bot, timed/GPU work); FFU work naming a timed leg' }) as W,
+    work({ repo: 'Final-Factory/ff-factory', title: 'show GPU time per ffu worker', brief: 'a dashboard column' }) as W,
+    ffu('FFU beam fix', 'Do not do a timed run; cargo test'),
+    ffu('FFU beam fix', "don't run a frame-time A/B, just cargo test"),
+    ffu('FFU beam fix', 'skip the timed run'),
+    ffu('FFU beam fix', 'leave any frame-time A/B for later'),
+    ffu('FFU beam fix', 'the frame-time A/B is a separate request (w8540)'),
+    ffu('FFU beam fix', 'the fps A/B was done on BEAST already'),
+    ffu('FFU beam fix', 'fix it', { notes: [{ text: 'the timed run is split out as w8541', at: '2026-12-05T11:00:00Z' }] }),
+    ffu('add frame-rate tests for belt animation', 'cargo test -p ffu-core'),
+    ffu('fix the frame-time measurement in the HUD', 'unit tests'),
+    ffu('FFU review', 'take the still-open review comments'),
   ];
   for (const w of cpu) assert.equal(gpuWorkOf(w), undefined, `${w.title} / ${w.brief}`);
   // a CPU benchmark of FFU code stays noLoadTests' (BENCH_WORDS), not noGpuWork
@@ -244,6 +259,11 @@ test('w8539: the ffu move pass never offers a waiter a computer whose work setti
   assert.doesNotMatch(gpu.said[0] ?? '', /lothlaptop/);
   const cpu = run(['de31db6e'], true);
   assert.match(cpu.said[0] ?? '', /while lothlaptop, beast have one to take\. stop_agent de31db6e with move_to "lothlaptop"/);
+  // one pass with both in line: the GPU waiter takes beast's slot, the CPU waiter lothlaptop's (no slot spent on a barred offer)
+  const both = run(['481d1fb0', 'de31db6e'], true);
+  assert.deepEqual(both.told.sort(), ['481d1fb0', 'de31db6e']);
+  assert.match(both.said.find((l) => l.includes('481d1fb0')) ?? '', /move_to "beast"/);
+  assert.match(both.said.find((l) => l.includes('de31db6e')) ?? '', /move_to "lothlaptop"/);
   // a GPU waiter with only lothlaptop free is not offered at all
   const only = ffuMovePass(
     {

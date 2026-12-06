@@ -2277,10 +2277,13 @@ visible to you"). Each computer has three settings, each on or off:
 - **noGpuWork**: nothing that runs on its GPU. GPU work is game-repo work (a game sandbox and its Unity editor: play
   mode, EditMode or PlayMode tests in an editor), a Unity editor start or restart, Live view, a pair run or any game player,
   a timed or bench run (built players), a player build, and anything that draws or captures a window or a screenshot
-  (`shared/capacity.ts` `gpuWorkOf`). FFU work (an ffu-repo request, or agent work naming ffu) counts too when it
-  times or captures the renderer (w8539): a frame-time, frame-rate or fps A/B, comparison, probe or drop, GPU time, a timed
-  run or leg, a decide_work timed mark, taking or rendering stills or an offscreen still, or a window, other than to rule
-  one out ("no frame-time A/B needed", "... is not needed", a later "not timed work" note, decide_work timed false). A bare
+  (`shared/capacity.ts` `gpuWorkOf`). FFU work (an ffu-repo request, or agent work with no repo whose words name
+  ffu, as w8527 was filed; a portal request naming ffu is portal work) counts too when it times or captures the renderer
+  (w8539): a frame-time, frame-rate or fps A/B, comparison, probe or drop, comparing or measuring frame times before and
+  after, GPU time, a timed run or leg, `timed_place`, an offscreen A/B, a decide_work timed mark, taking or rendering stills
+  or an offscreen still, or a window. A clause that rules it out does not count ("don't run a frame-time A/B", "skip the
+  timed run", "... is not needed", "... is a separate request", "... was done already"), nor does a newer "not timed work"
+  note or decide_work timed false. A bare
   "A/B" (an sccache build A/B), "perf fix", "profiling" or "frame-rate independent" is CPU work, and a CPU benchmark of
   FFU code is a load test (noLoadTests). CPU work still goes there: npm, cargo and other CPU builds and tests, FFU work in an ffu
   slot, headless agent work and reading.

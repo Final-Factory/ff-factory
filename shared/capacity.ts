@@ -594,7 +594,7 @@ export const noBuildWorkText = (id: string, why: string, what: string) => workBa
  */
 const FFU_RENDER_WORDS: readonly RegExp[] = [
   /\boffscreen\s+(?:renders?|stills?|captures?|frames?)\b/i,
-  /\b(?:take|takes|taking|capture|captures|capturing|render|renders|rendering)\s+(?:an?|the|some|two|three|\d+)\s+(?:stills?|clips?)\b(?!\s+planes?)/i,
+  /\b(?:take|takes|taking|capture|captures|capturing|render|renders|rendering)\s+(?:an?|the|some|two|three|\d+)\s+(?:stills?|clips?)\b(?![-\w]|\s+planes?)/i,
   /\b(?:take|takes|taking|capture|captures|capturing|render|renders|rendering)\s+stills\b/i,
 ];
 /**
@@ -603,15 +603,21 @@ const FFU_RENDER_WORDS: readonly RegExp[] = [
  * Narrow on purpose (review of w8539): a bare "A/B" (an sccache build A/B), "frame-rate independent", "perf fix", "bench" or
  * "profiling" is CPU work; a CPU benchmark of FFU code is noLoadTests' (BENCH_WORDS), not GPU work.
  */
-const FFU_TIMED_WORDS = /\b(?:(?:frame[- ]?times?|frame[- ]?rates?|fps)\s+(?:a\/b|before\/after|comparisons?|compares?|probes?|runs?|tests?|measurements?|legs?|drops?|regressions?|hitch(?:es)?)|gpu[- ]time|timed\s+(?:runs?|legs?|a\/b)|timing\s+(?:runs?|legs?))\b/i;
+const FFU_TIMED_WORDS = /\b(?:(?:frame[- ]?times?|frame[- ]?rates?|fps)\s+(?:a\/b|before\/after|comparisons?|probes?|runs?|legs?|drops?|regressions?|hitch(?:es)?)|(?:compare|compares|comparing|measure|measures|measuring)\s+(?:the\s+)?(?:p\d\d\s+|mean\s+)?frame[- ]?times?\s+(?:before|after|of)|gpu[- ]tim(?:e|es|ing)|timed\s+(?:runs?|legs?|a\/b)|timing\s+(?:runs?|legs?)|timed_place|offscreen\b[^.;:,!?\n]{0,30}\ba\/b)\b/i;
 
-/** A mention of `re` in `text` other than one ruled out before it ("no frame-time A/B") or after it ("... is not needed"). */
+// w8539 second review: a clause that rules the timing word after it out ("don't run", "skip the", "leave any ... for later")
+// or after it ("is not needed", "is a separate request (w8540)", "was done on BEAST already", "is split out as w8541").
+const FFU_OUT_BEFORE = /(?:\b(?:no|without|never|nor|none|not|neither|skip|skips|skipping|leave|leaves|leaving|drop|avoid|avoids)\b|n['’]t\b|\bcannot\b)(?:\s+\S+){0,3}\s*$|\bnon-\s*$/i;
+const FFU_OUT_AFTER = /^[^.;:!?\n]{0,50}?(?:\b(?:is|are|was|were)\s+(?:not\b|n't|already|done|a separate|separate|split|another|covered|out of scope)|\bnot\s+(?:needed|required|necessary|wanted)\b|n't\s+(?:needed|required)\b|\bfor later\b|\bsplit out\b|\bseparate request\b|\balready\b|\b(?:as|in) w\d+)/i;
+const FFU_CLAUSE_START = /[.;:,!?\n()]|\bbut\b|\bthen\b/i;
+
+/** A mention of `re` in `text` that its own clause does not rule out, before it or after it. */
 function heldMention(text: string, re: RegExp): boolean {
   for (const m of text.matchAll(new RegExp(re.source, 'gi'))) {
     const at = m.index ?? 0;
-    const before = text.slice(Math.max(0, at - 60), at).split(/[.;:,!?\n(]/).pop() ?? '';
-    const after = text.slice(at + m[0].length, at + m[0].length + 60);
-    if (!NEGATED_BEFORE.test(before) && !NEGATED_AFTER.test(after) && !/^[^.;:,!?\n]{0,25}?\b(?:is|are)\s+not\b/i.test(after)) return true;
+    const before = text.slice(Math.max(0, at - 80), at).split(new RegExp(FFU_CLAUSE_START.source, 'gi')).pop() ?? '';
+    const after = text.slice(at + m[0].length, at + m[0].length + 80);
+    if (!FFU_OUT_BEFORE.test(before) && !FFU_OUT_AFTER.test(after)) return true;
   }
   return false;
 }
@@ -633,11 +639,12 @@ function ffuTimesRenderer(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, tex
   return false;
 }
 /**
- * w8539: FFU work: an ffu-repo request, or agent work whose words name ffu. The real w8527 ("frame-time A/B of the Dyson Bot
+ * w8539: FFU work: an ffu-repo request, or agent work with no repo whose words name ffu. The real w8527 ("frame-time A/B of the Dyson Bot
  * per-axis scale", brief "ffu PR #1893 ... Run an offscreen ... A/B") was filed with no repo and given an agent slot.
  */
 function isFfuWork(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): boolean {
-  return isCargoRepo(w.repo) || [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text].some((t) => !!t && /\bffu\b/i.test(t));
+  // w8539 second review: words count only when no repo was given; a portal request naming ffu is portal work
+  return isCargoRepo(w.repo) || (!w.repo && [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text].some((t) => !!t && /\bffu\b/i.test(t)));
 }
 function mentionsFfuRender(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): boolean {
   return [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text].some((t) => !!t && FFU_RENDER_WORDS.some((re) => heldMention(t, re)));
