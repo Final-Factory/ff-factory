@@ -48,7 +48,7 @@ import { ciPushHold } from './savePushHold.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
-import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, vaultContext, withPool } from './vault.ts';
+import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, vaultContext, withPool } from './vault.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
@@ -3593,7 +3593,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const s = this.machines.createSession(m.id, {
       kind: 'worker',
       title,
-      model: req.model || this.claudeModelFor(req.requestedBy?.userId) || this.cfg.defaultModel,
+      model: req.model || this.claudeModelFor(this.modelPersonFor(req.workId, req.requestedBy?.userId)) || this.cfg.defaultModel,
       effort: req.effort,
       permissionMode: req.permissionMode || this.cfg.worker.permissionMode,
       requestedBy: req.requestedBy,
@@ -4341,6 +4341,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   claudeModelFor(person: string | undefined): string | undefined {
     return claudeModelOf(this.store.settings.model, person);
+  }
+
+  /**
+   * Whose default model a start for `workId` takes (w8628): the person it runs for (runsFor), none for work nobody asked
+   * for (intake, FFBox, nightly and other unattributed work filed under the system payer: Auto, even when the system payer
+   * picked a model for their own work), else its requester; with no request, `person`.
+   */
+  modelPersonFor(workId: string | undefined, person: string | undefined): string | undefined {
+    let w: WorkItem | undefined;
+    try { w = workId ? this.orchestrators.requireWork(workId) : undefined; } catch { w = undefined; }
+    if (!w) return person;
+    if (w.runsFor) return w.runsFor.userId;
+    return unattributedKind(w) ? undefined : w.requestedBy.userId;
   }
 
   /**
@@ -7747,7 +7760,7 @@ A report is for a person who asked for one, and people want very few. File one w
     requestedBy: Requester,
     override: string | undefined,
   ): Promise<string> {
-    const picked = workerModelChoice(this.cfg, a, from, this.claudeModelFor(requestedBy.userId));
+    const picked = workerModelChoice(this.cfg, a, from, this.claudeModelFor(this.modelPersonFor(w.id, requestedBy.userId)));
     const crossOs = w.pair?.crossOs;
     const want = w.pair?.legs;
     const refs = [a.sandbox, ...(a.pair_sandboxes ?? [])].filter((x): x is string => !!x?.trim());
@@ -8995,7 +9008,7 @@ A report is for a person who asked for one, and people want very few. File one w
             }
             // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
             // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
-            const picked = workerModelChoice(this.cfg, a, from, this.claudeModelFor(actor(a.for_user, a.work_id).userId));
+            const picked = workerModelChoice(this.cfg, a, from, this.claudeModelFor(this.modelPersonFor(a.work_id, ctx.role === 'dispatcher' && !a.work_id ? undefined : actor(a.for_user, a.work_id).userId)));
             // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
             if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
             if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
@@ -9628,7 +9641,7 @@ ${w.repo ?? ''}
         ),
         tool(
           'set_default_model',
-          "Set your person's default models (w8628, docs/vault.md section 4, \"Default model\"), the same as their Settings, \"Claude pool\". model: \"auto\" (the default: today's per-role models, Opus for you, and Opus or Sonnet for each worker as the dispatcher picks), or \"fable\", \"opus\" or \"sonnet\" to put all of their Claude work on it: you (from your next turn), and the workers, ops jobs and standing agents started for them from now on (a running worker keeps its model; a start where the person named a model, \"asked: …\", keeps that). gemini_model: the Antigravity CLI's (agy) model for their Google accounts: \"auto\" (agy's default, Neon), \"neon\" (gemini-4-neon) or \"neon-xhigh\" (gemini-4-neon-xhigh). The dispatcher and work nobody asked for stay on Auto. Only when your person asks for it, in their own words.",
+          "Set your person's default models (w8628, docs/vault.md section 4, \"Default model\"), the same as their Settings, \"Claude pool\". model: \"auto\" (the default: today's per-role models, Opus for you, and Opus or Sonnet for each worker as the dispatcher picks), or \"fable\", \"opus\" or \"sonnet\" to put all of their Claude work on it: you (from your next turn), and the workers, and ops jobs started for them from now on (a running worker keeps its model; a start where the person named a model, \"asked: …\", keeps that). gemini_model: the Antigravity CLI's (agy) model for their Google accounts: \"auto\" (agy's default, Neon), \"neon\" (gemini-4-neon) or \"neon-xhigh\" (gemini-4-neon-xhigh). The dispatcher and work nobody asked for stay on Auto. Only when your person asks for it, in their own words.",
           {
             model: z.string().optional().describe('"auto", "fable", "opus" or "sonnet".'),
             gemini_model: z.string().optional().describe('"auto", "neon" or "neon-xhigh".'),
@@ -9645,10 +9658,15 @@ ${w.repo ?? ''}
             const other = person?.trim() && !isSamePerson(person.trim(), by.userId) ? person.trim() : undefined;
             if (other && this.identity.get(by.userId)?.role !== 'owner') throw new Error(`only an owner's orchestrator sets another person's default model; ${other} sets their own in Settings, "Claude pool"`);
             const who = other ?? by.userId;
+            // Both checked before either is written, so a bad value changes nothing (withModelPref throws).
+            const people = this.identity.list().map((u) => u.userId);
+            if (model !== undefined) withModelPref(this.store.settings.model, who, model, people, CLAUDE_MODEL_CHOICES, 'model');
+            if (gemini_model !== undefined) withModelPref(this.store.settings.geminiModel, who, gemini_model, people, GEMINI_MODEL_CHOICES, 'gemini_model');
+            const canon = people.find((u) => isSamePerson(u, who)) ?? who;
             const out: string[] = [];
             if (model !== undefined) out.push(`default model ${this.setModelPref(who, 'claude', model, `${by.displayName}'s orchestrator`)}`);
             if (gemini_model !== undefined) out.push(`default Gemini model ${this.setModelPref(who, 'gemini', gemini_model, `${by.displayName}'s orchestrator`)}`);
-            return `${who}: ${out.join(', ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn; running workers keep theirs.`;
+            return `${canon}: ${out.join(', ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn; running workers keep theirs.`;
           }),
         ),
         tool(
@@ -11597,7 +11615,6 @@ ${quietChatOn(this.cfg.orchestrator?.quietChat, owner.userId) ? `- ${quietChatRu
 - **Review media goes inline, never a bare path, folder or name** (w1384; Ben: "Stop giving me paths to videos and inline the videos like you should be doing and I've reminded you as such like 100 times"): each still and clip is its own \`![name](<absolute path>)\` line; a folder (\`/srv/fff/review/<topic>/\`) is each of its files, newest first, never \`.preview/\`. Check before you send: FF Factory inlining what you name bare is only the backstop.
 - \`[for you]\` (w3253): start a message ${n} must act on, decide or answer (no ask_person card) with \`[for you]\`, the ask first. It waits over their message box until they reply, you close_question it, or they clear it. Never on relays.
 - **Claude pool** (w1717): \`set_pool\` bills all of ${n}'s Claude work to another operator's pool.
-- **Default model** (w8628): \`set_default_model\` sets ${n}'s default Claude model ("auto", the default, keeps today's per-role models; "fable", "opus" or "sonnet" puts you and the workers started for ${n} on it) and their Antigravity (agy) model ("auto" = Neon). The same as their Settings, "Claude pool". Only on ${n}'s own words. While ${n} has one set, leave model out of start_agent unless ${n} named a model ("asked: …"): the setting replaces a "small: …" pick.
 - **UI stills** (w1399): \`read_rules ui\` before you brief FF1 stills (w7865), show ${n} a UI still or mock or ask for a UI OK; look at each first; one without a critic report goes back.
 `.trim();
   }

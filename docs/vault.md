@@ -264,7 +264,11 @@ should use Neon", and "The model setting should be per user, as it is today for 
   words>"`. A running worker keeps its model (a worker moved to another sandbox keeps its own); a new standing agent's form
   offers the person's model first, and an existing standing agent keeps the model it was made with.
 - **Work nobody asked for** stays on Auto, as the pool setting leaves it on its own config: the dispatcher (it has no person;
-  `ownerOf` is undefined for it) and workers started for no person.
+  `ownerOf` is undefined for it), workers started for no person, and work filed under the system payer for nobody (intake,
+  FFBox, nightly and other unattributed work, `vault.ts` `unattributedKind`: `Agents.modelPersonFor`), even when the system
+  payer picked a model for their own work. A request that runs for someone (`runsFor`) takes that person's setting.
+- Both values are checked before either is written: a bad value changes nothing (`set_default_model`, `POST /api/settings`,
+  which answers 400).
 - **Gemini.** The Antigravity CLI (agy 1.5.23) takes `--model <id>` ("Model for the current CLI session", `agy --help`); its
   docs name Neon `gemini-4-neon` (https://antigravity.google/docs/models), which is also agy's own default. **Auto passes no
   `--model`**, so agy runs its default, Neon, exactly as before; Neon passes `--model gemini-4-neon`. Today the only agy run is

@@ -2405,7 +2405,7 @@ export interface AppSettings {
   pool?: Record<string, string>;
   /**
    * Each person's default Claude model, by user id (w8628, server/modelPrefs.ts): "fable", "opus" or "sonnet" forces that
-   * model on their orchestrator and the workers, standing agents and ops jobs started for them; no key is "auto" (today's
+   * model on their orchestrator and the workers and ops jobs started for them; no key is "auto" (today's
    * per-role models). Set in Settings, "Claude pool", or with set_default_model.
    */
   model?: Record<string, string>;

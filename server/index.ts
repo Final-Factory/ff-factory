@@ -2397,8 +2397,12 @@ route('POST', '/api/settings', async (req) => {
     if (v !== undefined && v !== null && (typeof v !== 'string' || !(choices as readonly string[]).includes(v.toLowerCase()))) throw new HttpError(400, `${k}: one of ${choices.join(', ')}`);
   }
   if (m !== undefined) agents.setHeartbeat(requesterOf(req).userId, m);
-  if (b.model !== undefined) agents.setModelPref(requesterOf(req).userId, 'claude', b.model as string | null, requesterOf(req).displayName);
-  if (b.geminiModel !== undefined) agents.setModelPref(requesterOf(req).userId, 'gemini', b.geminiModel as string | null, requesterOf(req).displayName);
+  try {
+    if (b.model !== undefined) agents.setModelPref(requesterOf(req).userId, 'claude', b.model as string | null, requesterOf(req).displayName);
+    if (b.geminiModel !== undefined) agents.setModelPref(requesterOf(req).userId, 'gemini', b.geminiModel as string | null, requesterOf(req).displayName);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
   if (p !== undefined) {
     const me = requesterOf(req);
     try {

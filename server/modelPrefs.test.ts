@@ -57,7 +57,7 @@ test("a worker's model (w8628): Auto keeps today's choice; a picked default repl
   assert.equal(isAskedReason('small: one file'), false);
 });
 
-test("an orchestrator's turns (w8628): a person's forced model on every turn, routine ones included; the dispatcher stays on Auto", () => {
+test("an orchestrator's turns (w8628): a person's forced model on every turn, routine ones included; one with no forced model stays on Auto", () => {
   const cfg = { orchestrator: { model: 'opus', routineModel: 'claude-sonnet-5-5', effort: 'low', notifyOnWorkerEvents: false } } as unknown as Pick<Config, 'orchestrator'>;
   const forced: Record<string, string> = { lothsahn: 'fable' };
   const tm = new TurnModels(() => cfg, () => 0, (i) => (i.orchestratorRole === 'personal' ? forced[i.requestedBy?.userId ?? ''] : undefined));

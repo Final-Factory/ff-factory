@@ -3907,7 +3907,7 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   `RELAYED_MARK` (`shared/conditional.ts`) in an orchestrator. In such a turn `Orchestrators.turnOwnWords` passes a gate
   above only with `words` quoted from the person's own message (`inPersonWords`), or their click on a card
   (`reactionTurn`); a turn only they wrote passes as before, words or not. The gates: `ops_worker` `send`/`deploy`/
-  `restart` (`deploy`'s text counts as words), `set_app_config`, `set_ffbox_config`, `set_pool`, `approve_delegation`,
+  `restart` (`deploy`'s text counts as words), `set_app_config`, `set_ffbox_config`, `set_pool`, `set_default_model`, `approve_delegation`,
   `delete_memory`, `restore_memory`, `request_work` and `update_work` (`humanAsked`, approve/decline, close/reopen of
   another's, `main_clone`, `when`, an owner acting on another owner's request), the `message_person` loop guard and
   `dispatcherHeardPerson`. A refusal inside `request_work`/`update_work` stays a `GateRefused`, so it is held and
