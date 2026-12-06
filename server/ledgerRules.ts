@@ -880,9 +880,11 @@ export function isRescueSession(w: Pick<WorkItem, 'rescueSessions'>, id: string)
 }
 
 /**
- * w8545: request `w`'s last worker report handed it to a worker (handedOnTo) that `w` was moved off and is not on now
- * (onRequest), else undefined: nobody may hold it (LedgerSweep.handedAwayStep flags it). A rescue session reporting it is
- * taken off `w` when its report is kept (Orchestrators.workerTurnEnded), so it holds nothing either.
+ * w8545: request `w`'s last worker report handed it to a worker (handedOnTo; plainHandOverTo for a rescue session still on
+ * it, w8661) that `w` was moved off and is not on now (onRequest: one linked again since is on it), else undefined: nobody
+ * may hold it (LedgerSweep.handedAwayStep flags it). A rescue session reporting it is taken off `w` when its report is kept
+ * (Orchestrators.workerTurnEnded), so it holds nothing either. It reads the report as kept: findings keep a long report's
+ * tail (FINDING_TAIL, w8662), where the still-open line is.
  */
 export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff' | 'rescueSessions'>): { by: string; at: string; to: string } | undefined {
   const last = [...(w.findings ?? [])].reverse().find((f) => f.by !== 'ledger');

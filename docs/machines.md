@@ -3733,20 +3733,41 @@ LothDesktop and Beast, not just when BEAST is full").
       the open request (`Agents.currentWorkerOf`: newest first, one at work with work left first), is refused: no new
       session starts, the answer names the worker holding it, says a stand-down needs no message (`stop_agent` ends the old worker; a message without `work_id` that waits for room is forwarded to the holder, w5942), or how to give
       the request back to it (`decide_work` link first), and a `… was not delivered (w8545)` line goes in the request's
-      log. With nobody else with work left on it the message starts it again as before. When another worker is still on
-      the request (one that said DONE for its part; at w8500's 00:00 stand-down e85161c5 still had work left, so this refusal is what stops that case), the session it starts is marked as the
-      request's rescue session (`WorkItem.rescueSessions`, set in `Agents.startFreshSession` after its link; read with
-      `ledgerRules.ts` `isRescueSession`); with nobody on it the new session is its only worker and is not marked. A
-      deliberate link (`linkWorker`, `decide_work` link) or a message with its `work_id` to a marked session clears the
-      mark (`unmarkRescue`). The w2079 move (`otherWorkerOn` with `workLeft`) does not take the request off its worker
-      for a rescue session, and this refusal does not name one as the holder. When a rescue session's turn report hands
-      the request to a worker on it or one it was moved off (its own still-open line starts with it: "w8487:
-      still open: handed to worker X", "moved to worker X", "passed to worker X"; `plainHandOverTo`: after the id only
-      "on <computer>", a bracket or the end of a clause, and no "I", "me", "my", "we", "but" or "back" later in the line,
-      so "passed to worker X to rerun the Mac tests; I merge after" keeps it), it is taken off the
-      request when the report is kept (`Orchestrators.workerTurnEnded`, a `taken off worker …: its report handed it to
-      worker X (w8545)` line; never a pair run's leg), and the request is checked for a close at once (`recheckDone`), so a
-      holder's DONE that came first closes it then. A worker placed any other way (start_agent, a link, a move, a later
+      log. With nobody else with work left on it the message starts it again as before. Nor does it while the request's
+      new worker is still starting (`Agents.startUnderWay`: a start_agent's sandbox prep, a timed leg, a lost check-in's
+      fresh worker) and nobody holds it yet: a stand-down sent in the same dispatcher turn as that start_agent is refused
+      the same way, with a `… was not delivered (w8662)` line (w8662, the race w8545's review 7 named).
+      When another worker is still on the request (one that said DONE for its part; at w8500's 00:00 stand-down e85161c5
+      still had work left, so this refusal is what stops that case), the session the message lands in is marked as the
+      request's rescue session (`WorkItem.rescueSessions`, `Orchestrators.markRescue`; read with `ledgerRules.ts`
+      `isRescueSession`), on both routes (w8661): a new session (`Agents.startFreshSession`) and the old session put back
+      in place (message_agent `session` "same", `Agents.rescueBeside`). Each mark writes a `worker … is marked as …'s
+      rescue session (w8545): <route>` line in the request's log. With nobody on it the session is its only worker and is
+      not marked. Only a deliberate give-back clears the mark: `decide_work` link, or a start or link of a session not on
+      the request already (`linkWorker`, `unmarkRescue`); a second message with its `work_id` to a marked session (a second
+      "Stand down") keeps it. A merge of the request into another (`decide_work` merge) carries the mark with the session,
+      unless the target placed that session itself, and a rescue session moved for room is marked again in its new sandbox
+      (`Agents.startMoved`). The w2079 move (`otherWorkerOn` with `workLeft`) does not take the request off its worker
+      for a rescue session, this refusal does not name one as the holder, and a message queued for a worker the request
+      was moved off goes to its real worker, never to a rescue session (`heirOf`, w5942). A rescue session lets the
+      request go when its turn ends:
+      - with nothing of its own pending (no check-in, no gate it set such as CI on a PR it pushed, no question to a
+        person) and no DONE for it, while another worker that is not a rescue session is on it, whatever its report says
+        (a `taken off worker …: its rescue session ended its turn with nothing pending beside worker X (w8661)` line).
+        lothsahn asked (w8661 item 5) whether a line that names no hand-over should let go: it does, because the session
+        was never the request's worker, and work it did push waits on CI through `blocked_on`, a gate, so it keeps the
+        request then;
+      - else when its report hands the request to a worker on it or one it was moved off (its own still-open line starts
+        with it: "w8487: still open: handed to worker X", "moved to worker X", "passed to worker X"; `plainHandOverTo`:
+        markdown, a bracket, "on m3", "now" and first person ("I'm standing down") are fine, but words right after the id
+        that give it a purpose ("to rerun the Mac tests", "for testing") or a line that keeps work with the reporter ("I
+        merge after", "I keep it", "back to me", "this session merges") are no hand-over).
+
+      Either way it is taken off the request when the report is kept (`Orchestrators.workerTurnEnded`, a `taken off
+      worker …: its report handed it to worker X (w8545)` line for the second; never a pair run's leg), and the request is
+      checked for a close at once (`recheckDone`), so a holder's DONE that came first closes it then. A worker the
+      request was moved off and later linked again (`decide_work` link, the fix for the w8487 shape) is on it, so a
+      rescue session handing to it lets go and nothing is flagged. A worker placed any other way (start_agent, a link, a move, a later
       message to it) keeps its request whatever its report says: its title, its wording and its link time
       (`links[].at`, rewritten on every message) say nothing about how it was placed. Text after the id that makes it a
       guess or a plan ("X's branch", a "?", "once", "when", "if", "until", "unless", "for review") is no hand-over. At
