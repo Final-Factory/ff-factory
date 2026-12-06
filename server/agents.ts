@@ -9243,7 +9243,18 @@ ${w.repo ?? ''}
             // session 454c2019 there, which took w8487 off its current worker 1d9bd364 on m3 and then ended "handed to
             // 1d9bd364": nobody held it for 3 h. The message is refused (the dispatcher hears why and where it goes instead) and
             // the request's log says so; nothing starts.
-            const holder = item && !linked && (WORK_OPEN.includes(item.status) || item.status === 'stalled') && offSince(item, w.info.id) ? this.currentWorkerOf(item, w.info) : undefined;
+            const movedOff = !!item && !linked && (WORK_OPEN.includes(item.status) || item.status === 'stalled') && offSince(item, w.info.id);
+            const holder = movedOff ? this.currentWorkerOf(item!, w.info) : undefined;
+            // w8662 (review 7's race): no worker holds it yet, but its new worker is starting (startUnderWay: a start_agent's
+            // 20-45 s sandbox prep, a timed leg, a lost check-in's fresh worker). A stand-down sent in the same dispatcher turn
+            // as that start_agent would otherwise start a second session in the old sandbox beside it.
+            const starting = movedOff && !holder ? this.startUnderWay(item!.id) : undefined;
+            if (item && starting) {
+              const off = item.movedOff?.[w.info.id] ?? '?';
+              this.orchestrators.noteMove(item.id, `a message_agent for its old worker ${w.info.id} with work_id ${item.id} was not delivered (w8662): it was moved off ${off} and ${starting}, so no second session starts`);
+              console.log(`message_agent: ${item.id} for worker ${w.info.id} refused (w8662): moved off it ${off}; ${starting}`);
+              throw new Error(`${item.id} was moved off worker ${w.info.id} (${off}) and ${starting} (w8662): a message for its old worker never starts a second session beside it. Updates for ${item.id} go to its new worker once it is linked (read_work ${item.id} names it). A stand-down needs no message: ${w.info.id} is off ${item.id} already, and stop_agent ${w.info.id} ends it. To give ${item.id} back to ${w.info.id}, decide_work id "${item.id}" action "link" with session_ids ["${w.info.id}"] and a note first, then send this again.`);
+            }
             if (item && holder) {
               const off = item.movedOff?.[w.info.id] ?? '?';
               this.orchestrators.noteMove(item.id, `a message_agent for its old worker ${w.info.id} with work_id ${item.id} was not delivered (w8545): it was moved off ${off} and its worker ${holder.id} holds it, so no new session starts`);
