@@ -860,6 +860,8 @@ export class Agents {
    * the label the ledger keeps and when its hold lifts; undefined when nothing answers to it. Wired by index.ts.
    */
   usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
+  /** w8685: the vault pool a usage gate's ref names, its person and whether it serves now (usageGate.ts poolForRef); wired by index.ts. */
+  usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
   /** One load line per machine (wired by index.ts). */
   machineStatusLines?: () => string[];
   /** The host guard (server/hostHealth.ts); wired by index.ts. */
@@ -1310,6 +1312,9 @@ export class Agents {
         }
       },
       usageRef: (ref) => this.usageRef?.(ref),
+      usagePool: (ref) => this.usagePool?.(ref),
+      poolOf: (person) => this.poolOf(person),
+      keepParked: (id) => this.sessions.keepParked(id),
     });
     // w6966: a nightly-run worker's exempt "nightly" mark goes to its daemon as it is linked, not at the next minute's push,
     // so the night's first runs/start (machine/longRuns.ts, seconds after its start) finds it. Only nightly-run requests:
@@ -4457,7 +4462,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * own. Each operator sets their own, in Settings or through their orchestrator's set_pool (lothsahn, 2026-10-21: "It should
    * just be one row that allows me to override my default pool for another operator (ben) and then all my billing goes
    * there, or vice versa"). Refused, nothing changed, for an unknown login or a person with no Claude pool. Applies at each
-   * process start of their workers, orchestrator and ops jobs (accountMove restarts an idle one at its next message).
+   * process start of their workers, orchestrator and ops jobs (accountMove restarts an idle one at its next message), and at
+   * once to their requests Blocked on the old pool's usage limit (w8685, Orchestrators.poolChanged).
    * Returns the pool now set.
    */
   setPool(person: string, from: string | null | undefined, by: string): string {
@@ -4471,6 +4477,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       console.log(`pool setting (w1717): ${person}'s work now runs on ${isSamePerson(after, person) ? 'their own pool' : `${after}'s pool`} (was ${isSamePerson(before, person) ? 'their own' : `${before}'s`}), set by ${by}`);
       // w5921: their orchestrator (and the dispatcher, when it runs on the payer's pool) moves now, not at its next message.
       this.applyAccountConfig(`${person}'s pool setting changed`);
+      // w8685: their requests Blocked on the old pool's usage limit are released now (the new pool has room: their workers
+      // start there) or follow the setting to the new pool's limit.
+      this.orchestrators.poolChanged(person);
     }
     return after;
   }

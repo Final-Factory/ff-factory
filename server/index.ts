@@ -1169,6 +1169,8 @@ setTimeout(() => void agents.orchestrators.boardWarmed(intake.settings.lookbackD
 agents.blockerWatch = blockerWatch;
 // A usage gate keeps the pool's own name for its ref and the hold's end (w1126: "vault-lothsahn-1" never matched and never cleared).
 agents.usageRef = (ref) => usageRefOf(ref);
+// w8685: a usage gate naming a pool its person no longer runs on is released or moved when their pool setting changes.
+agents.usagePool = (ref) => poolForRef(ref, gatePools());
 // A ci: wait is checked against its pull request when set (w907): a conflict or a push that did not land is refused.
 agents.prHealth = (ref) => ghPrHealth(ref, ghRunner(undefined, `the head of ${ref}`));
 // w4498: merge on green runs the merge's Evidence check when it is armed, so a PR that would be refused is refused then.
@@ -3320,9 +3322,21 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
 
 // The user's Claude plan usage (server/usage.ts): polled at startup, then every config usagePollMinutes (default 15).
 // Every account in use: this host's login and token here, each Mac's own login reported by its daemon.
+let poolPassDone = false;
 const usage = new UsageTracker(cfg, () => {
   if (usage.usage) broadcast({ type: 'usage', usage: usage.usage });
   broadcast({ type: 'accounts', accounts: accountsNow() });
+  // w8685: usage gates a pool switch left behind before this start (set_pool "self" on 2026-12-06 left about 40) go quietly,
+  // once, at the first usage reading (the pools cannot be read before it: gatePools needs this tracker): nothing is started,
+  // and the dispatcher is told the list.
+  if (!poolPassDone) {
+    poolPassDone = true;
+    try {
+      agents.orchestrators.poolChanged(undefined, { quiet: true });
+    } catch (e) {
+      console.error(`pool change (w8685): the pass at start failed: ${(e as Error).message}`);
+    }
+  }
   // w1126, w1129: each reading may free a held pool: its usage gates are looked at, and its waiting messages tried, at once.
   blockerWatch.kick();
   sessions.drain();
