@@ -141,7 +141,10 @@ function compare(t: { after: (fn: () => void) => void; diagnostic: (s: string) =
 
 test('w8730: the helper builds, reads a label and refuses what it does not know', { skip }, (t) => {
   const dir = tmpDir('w8730-', t);
-  assert.match(ask([`G\t${dir}`])[0], /^0\tS:/);
+  // A new folder may have no label of its own (it reads empty, Medium by default) or one it inherits.
+  assert.match(ask([`G\t${dir}`])[0], /^0\t(S:.*)?$/);
+  assert.match(ask([`S\tlow\t${dir}`])[0], /^0\t/);
+  assert.match(ask([`G\t${dir}`])[0], /^0\tS:.*\(ML;[^)]*;LW\)/);
   assert.match(ask([`S\thigh\t${dir}`])[0], /^87\t/);
   assert.match(ask([`S\tlow\t${path.join(dir, 'nope')}`])[0], /^2\t/);
   // It stops at its first failure: the label after it is not set, and helperBatch answers false.
