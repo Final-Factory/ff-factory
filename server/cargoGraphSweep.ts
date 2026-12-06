@@ -164,7 +164,8 @@ async function sweepProfile(prof: string, o: CargoSweepOptions, out: CargoSweep)
     }
   }
   out.units += deps.size;
-  out.live += live.size;
+  // Only units with a fingerprint count (w8651): a newest executable whose unit has none (an example's) made m3's slot3 line say -3 stale.
+  out.live += [...live].filter((h) => deps.has(h)).length;
   const fresh = o.now - o.settleMs;
   // Superseded objects need each live unit's newest other artifact first.
   const newestOther = new Map<string, number>();
