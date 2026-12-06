@@ -7,6 +7,7 @@ import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, res
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
 import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
 import { editorStatusDir } from './editorHome.ts';
+import { startHostLoadSampler } from './hostLoad.ts';
 import { scoped } from './linuxScope.ts';
 import { DOTNET_DIR, FF_LANDLOCK, makeDotnetShm } from './writeLock.ts';
 import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
@@ -82,6 +83,13 @@ export interface UnityDeps {
    * with a client already up it joins its channel and licenses.
    */
   licensingClient?(bin: string): Promise<string | undefined>;
+  /**
+   * w8716: start the game repo's host-load sampler beside the editor `pid` of `project`, `editorT` seconds after its
+   * launch (machine/hostLoad.ts); a line for the log when it started. Absent: nothing is sampled. `viaFence` starts a
+   * program inside the fence the editor itself started in: the sampler is the project's own script, which workers
+   * write, so beside a fenced editor it runs only there, never as the daemon.
+   */
+  sampleLoad?(project: string, pid: number, editorT: number, viaFence?: (bin: string, args: string[]) => Promise<number>): string | undefined | Promise<string | undefined>;
 }
 
 /** w5630: Unity's licensing client inside the macOS editor app at `bin` (…/Unity.app/Contents/MacOS/Unity). */
@@ -782,18 +790,21 @@ export class MacUnity {
     await this.noAppNap(bin);
     const env = this.envOf();
     const args = ['-projectPath', this.repo, ...(this.logFile ? ['-logFile', this.logFile] : [])];
+    const startedAt = this.d.now();
     const wanted = this.fence?.();
     const seatbelt = this.platform === 'darwin' && isSeatbeltFence(wanted) ? wanted : undefined;
     const landlock = this.platform === 'linux' && isLandlockFence(wanted) ? wanted : undefined;
     const fence = this.platform === 'win32' && isLowFence(wanted) ? wanted : undefined;
     const fencedBin = fence ? fencedEditorBin(bin, fence.unityDir, (p) => this.d.exists(p)) : undefined;
     let pid: number;
+    let usedFence: EditorFence | undefined; // w8716: the fence this editor did start in
     if (seatbelt) {
       // w5630: the macOS editor under the workers' Seatbelt profile; a Mac without a fenced launcher starts it as before.
       if (this.d.launchFenced) {
         const lc = await this.d.licensingClient?.(bin).catch((e: Error) => `could not start Unity's licensing client: ${e.message}`);
         if (lc) this.burstNote = this.burstNote ? `${this.burstNote}. ${lc}` : lc;
         pid = await this.d.launchFenced(seatbelt, bin, args, this.repo, env);
+        usedFence = seatbelt;
         this.fenced = { on: true, ...(seatbelt.warn ? { warn: true } : {}) };
       } else {
         this.fenced = { on: false, why: 'no fenced launcher here' };
@@ -811,6 +822,7 @@ export class MacUnity {
       if (this.d.launchFenced && !lc) {
         try {
           lpid = await this.d.launchFenced(landlock, bin, args, this.repo, env);
+          usedFence = landlock;
           this.fenced = { on: true, ...(landlock.warn ? { warn: true } : {}) };
         } catch (e) {
           if (!landlock.warn) throw e;
@@ -844,6 +856,7 @@ export class MacUnity {
         pid = await launch();
       }
       this.fenced = { on: true, ...(fullEnv ? { fullEnv: true } : {}) };
+      usedFence = fence;
       if (!fullEnv && this.d.bridgeUpSince) this.bootChecking = this.bootCheck(gen, launchedAt, minimal);
     } else {
       // A fence the editor cannot use (no junction for its version, a unity_path not shaped <version>\Editor\Unity.exe):
@@ -852,9 +865,25 @@ export class MacUnity {
       pid = await this.d.launch(bin, args, this.repo, env);
     }
     if (!(fence && fencedBin && this.d.launchFenced)) await this.prepareGitPackages(undefined, env, false);
+    let up: Proc[] = [];
     for (let i = 0; i < 10; i++) {
       await this.d.sleep(1000);
-      if (this.editors(await this.d.procs()).length) break;
+      up = this.editors(await this.d.procs());
+      if (up.length) break;
+    }
+    // w8716: the host's load from the editor's first seconds, for its start record. Named by the editor's own pid (a
+    // fenced launch answers its launcher's), which is the name the game's editor hook looks for. The sampler is the
+    // project's own script: beside a fenced editor it starts inside that same fence; beside an unfenced one (which runs
+    // the project's code as the daemon's user already) it starts as the editor did.
+    if (up.length && this.d.sampleLoad) {
+      try {
+        const inFence = usedFence;
+        const viaFence = inFence && this.d.launchFenced ? (b: string, a: string[]) => this.d.launchFenced!(inFence, b, a, this.repo, env) : undefined;
+        const note = await this.d.sampleLoad(this.repo, up[0]!.pid, (this.d.now() - startedAt) / 1000, viaFence);
+        if (note) (this.d.log ?? console.log)(`${this.repo}: ${note}`);
+      } catch {
+        // the editor is up; its start is only not sampled
+      }
     }
     const onNote = seatbelt
       ? this.fenced?.warn
@@ -1005,7 +1034,11 @@ export function winLaunchScript(bin: string, args: string[], cwd: string): strin
 
 /** The real machine: ps, signals and a detached launch on a Mac (and Linux, without App Nap); CIM, taskkill and Start-Process on Windows. */
 export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string) => void = () => undefined): UnityDeps {
-  const base: UnityDeps = { ...realDepsMac(), burstPrefOn: () => ensureBurstPrefOn(realBurstPrefDeps(platform)) };
+  const base: UnityDeps = {
+    ...realDepsMac(),
+    burstPrefOn: () => ensureBurstPrefOn(realBurstPrefDeps(platform)),
+    sampleLoad: (project, pid, editorT, viaFence) => startHostLoadSampler(project, pid, editorT, platform, viaFence),
+  };
   if (platform === 'linux') {
     const { noAppNap: _n, launchFenced: _f, licensingClient: _l, ...linux } = base;
     // Each editor in a systemd scope of its own, out of the daemon's cgroup (machine/linuxScope.ts, w2474).
