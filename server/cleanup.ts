@@ -1946,12 +1946,15 @@ function staleLine(s: CleanupSummary): string {
 
 /** One line about a summary, for system_status and the dashboard. */
 export function describeCleanup(s: CleanupSummary): string {
+  // w8603: a cut-off pass and a first step run alone say so, or the portal's clean-up log shows them as finished passes.
+  if (s.cutOff) return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}, cut off by a restart): ${s.text ?? 'the pass was cut off before it ended (w5795).'} Removed before then: ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}.`;
   const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
   const temp = s.temp?.length ? ` Temp, apart from the disk: ${s.temp.map((t) => `${t.path} ${t.freeBytes === undefined ? '?' : gb(t.freeBytes)} free of ${t.totalBytes === undefined ? '?' : gb(t.totalBytes)} (${t.ram ? 'RAM, tmpfs' : 'a disk volume of its own'})`).join(', ')}.` : '';
   const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Stale output in dry-run mode, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
-  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${staleLine(s)}`;
+  const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
+  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${alone}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${staleLine(s)}`;
 }
 
 /** The newest passes of a cleanup-log.jsonl (appendCleanupLog), in full, for the cleanup_log tool. */

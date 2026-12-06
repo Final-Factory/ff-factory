@@ -103,24 +103,49 @@ test('w8603: beside a low pass past its first step, free space back above the so
   await low;
 });
 
-test('w8603: the next pass starts its own first step afresh: a low pass after a finished one waits again', async () => {
-  const g = rig({ free: 40 * GB });
-  const first = g.r.tick();
-  await tickOnce();
-  g.pastFirst();
-  g.release();
-  await first;
-  // The rig's gates stay open, so a second rig keeps the next pass in its first step.
-  const h = rig({ free: 40 * GB });
-  const second = h.r.tick();
-  await tickOnce();
-  h.advance(30);
-  await h.r.tick();
-  assert.deepEqual(h.alone, [], 'a new low pass in its first step: nothing alone');
-  h.pastFirst();
-  h.release();
-  await second;
-});
+// One runner, two low passes: the first gets past its first step and finishes (or throws); the second sits in its first step.
+for (const throwFirst of [false, true]) {
+  test(`w8603: the next pass on the same runner starts its first step afresh (the one before ${throwFirst ? 'threw' : 'finished'})`, async () => {
+    let now = Date.parse('2026-12-06T03:42:00Z');
+    const alone: string[] = [];
+    let n = 0;
+    let openSecond!: () => void;
+    const secondGate = new Promise<void>((res) => (openSecond = res));
+    const r = new CleanupRunner({
+      settings: () => ({ everyMinutes: 60, softFreeGB: 60 }),
+      diskPaths: () => ['/'],
+      statfs: async () => ({ free: 40 * GB, total: 900 * GB }),
+      pass: async (_low, opts) => {
+        n++;
+        opts.step?.('stray temp', {});
+        opts.step?.('ffu first', {});
+        if (n === 1) {
+          opts.step?.('own', {});
+          if (throwFirst) throw new Error('boom');
+          return none;
+        }
+        await secondGate;
+        return none;
+      },
+      consumers: async () => [],
+      log: () => undefined,
+      done: () => undefined,
+      now: () => now,
+      firstAlone: async (t) => void alone.push(t),
+    });
+    await r.run('low-space').catch(() => undefined);
+    now += 16 * 60_000;
+    const second = r.run('low-space');
+    await tickOnce();
+    await tickOnce();
+    now += 16 * 60_000;
+    await r.tick();
+    assert.equal(await r.run('asked'), undefined);
+    assert.deepEqual(alone, [], 'past-first must not carry over from the pass before');
+    openSecond();
+    await second;
+  });
+}
 
 test('w8603: beside a pass that is not low the first step runs alone as before, said not during a low pass', async () => {
   const g = rig({ free: 200 * GB });
