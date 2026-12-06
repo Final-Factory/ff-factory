@@ -143,6 +143,7 @@ const KNOWN: Record<string, [number, string]> = {
   'shared/machineConfig.ts': [1, "w6949: the machine config's place, %ProgramData%\\FinalFactory\\machine.json on Windows (machineConfigPath; outside the root on purpose, lothsahn); the warn stage only reads it (docs/machine-config.md)"],
   'server/secretGuard.ts': [3, 'guard: path lists only'],
   'server/standingGuard.ts': [1, 'guard: path lists only'],
+  'server/staleOutput.ts': [1, "reads only (w8623): the home folder names the guarded macOS media folders the listed step's size walk never opens"],
   'server/testHistoryCi.ts': [1, 'the portal\'s own scratch'],
   'server/testMachine.ts': [2, 'the portal\'s test machine'],
   'server/orchestratorsTestKit.ts': [1, 'the orchestrator tests\' data folder (w5826)'],
