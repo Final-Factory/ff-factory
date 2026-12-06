@@ -1467,6 +1467,28 @@ export function describeCutOff(m: PassMarker, now: number): string {
   return `clean-up: the previous ${m.trigger} pass, started ${new Date(m.startedAt).toISOString().slice(0, 16).replace('T', ' ')}Z, was cut off ${min} min later${step}, before it finished: ${gone}${done} (w5795)`;
 }
 
+/**
+ * w8603: the clean-up history entry for a pass a restart cut off, for the machine's cleanup-log.jsonl and the portal's
+ * (portal_logs cleanup). Before w8603 only the machine's own log had it, with removed 0 whatever the pass had removed, so
+ * from the portal a machine whose passes a deploy restart cut off showed no pass at all (m5 and m3, 2026-12-06). It
+ * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then.
+ */
+export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown> {
+  return {
+    at: new Date(now).toISOString(),
+    trigger: m.trigger,
+    cutOff: true,
+    startedAt: new Date(m.startedAt).toISOString(),
+    passMs: Math.max(0, now - m.startedAt),
+    ...(m.step ? { cutOffStep: m.step } : {}),
+    ...(m.step && m.stepAt !== undefined ? { cutOffStepMs: Math.max(0, now - m.stepAt) } : {}),
+    ...(m.done && Object.keys(m.done).length ? { phasesMs: m.done } : {}),
+    removed: m.soFar?.removed ?? 0,
+    freedBytes: m.soFar?.bytes ?? 0,
+    text: describeCutOff(m, now),
+  };
+}
+
 // ---------------------------------------------------------------- the runner
 
 const GB = 1024 ** 3;
@@ -1615,11 +1637,19 @@ export interface CleanupRunnerDeps {
   cutOff?(text: string, m: PassMarker): void;
   /**
    * The released ffu slots' first step alone, at low (w6044 stage 3): run when a low trigger (a low-space tick, an asked or a
-   * critical pass) meets a pass in flight that is not low. That pass's own first step ran at its start with the 7-day idle
+   * critical pass) meets a pass in flight that is not low, or (w8603, `duringLow`) a low one past its own first step. That pass's own first step ran at its start with the 7-day idle
    * rule, and it runs on for an hour or more (BEAST, 2026-11-26: hourly passes of 59 to 72 min back to back, so a low tick
    * and six asked passes were all dropped, while free space can swing 40 GB in minutes). `trigger` says which. Absent: none.
    */
-  firstAlone?(trigger: CleanupSummary['trigger']): Promise<unknown>;
+  firstAlone?(trigger: CleanupSummary['trigger'], duringLow?: boolean): Promise<unknown>;
+}
+
+/**
+ * w8603: the steps a pass runs before and in its released ffu slots' first step (the daemon's own two, then cleanupPass's
+ * first and firstSweep, each with its removal). A low pass in flight runs the first step alone beside it only once it is past them.
+ */
+export function beforeOrInFirstStep(name: string): boolean {
+  return name === 'stray temp' || name === 'library seed' || /^ffu first/.test(name);
 }
 
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
@@ -1638,6 +1668,13 @@ export class CleanupRunner {
   private aloneDone: Promise<void> | undefined;
   /** The pass in flight has decided whether it is low: before that, nothing runs alone beside it (w6142 review). */
   private lowDecided = false;
+  /**
+   * w8603: the pass in flight is past its own first step (its step callback named a later step). A low pass's first step
+   * runs once, at its start; m3's low and asked passes then sat 51 and 62 min in their own step until a deploy restart cut
+   * them off (2026-12-06 02:49-04:44Z), and nothing took a target released meanwhile. Past it, the first step runs alone
+   * beside a low pass too, at most every LOW_PASS_MINUTES from a tick, counted from the pass's start.
+   */
+  private pastFirst = false;
   /** What deferred the last due pass, while it still does (said once). */
   private heldBy?: string;
   last?: CleanupSummary;
@@ -1726,12 +1763,14 @@ export class CleanupRunner {
    */
   async run(trigger: CleanupSummary['trigger'], opts: { dryRun?: boolean } = {}): Promise<CleanupSummary | undefined> {
     if (this.running) {
-      // w6044: an asked or critical pass that meets a pass in flight that is not low still has the released targets taken.
+      // w6044: an asked or critical pass that meets a pass in flight still has the released targets taken (w8603: a low one too,
+      // once past its first step: m5's asked pass at 06:50Z on 2026-12-06 was refused beside one, 8.9 GB free).
       if (!opts.dryRun && (trigger === 'asked' || trigger === 'critical')) await this.alone(trigger);
       return undefined;
     }
     this.running = true;
     this.lowDecided = false;
+    this.pastFirst = false;
     try {
       // w6142 review: a first step alone still in flight ends before this pass plans its own.
       if (this.aloneDone) await this.aloneDone;
@@ -1741,6 +1780,8 @@ export class CleanupRunner {
       const before = first.free;
       const low = trigger === 'critical' || trigger === 'asked' || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
       if (!dryRun) this.runningLow = low;
+      // w8603: a low pass's own first step counts as the last first step: the first alone beside it comes LOW_PASS_MINUTES on.
+      if (!dryRun && low) this.aloneAt = this.now();
       this.lowDecided = true;
       const st = s.staleOutput;
       const withStale = !!st && st.mode !== 'off' && (dryRun || low || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
@@ -1759,10 +1800,14 @@ export class CleanupRunner {
         this.d.marker?.save({ startedAt, trigger });
       }
       // Each step said in the marker, with the steps done (w5795): a pass cut off mid-plan then names the step that held it.
+      // w8603: and whether the pass is past its first step, for the first step alone (firstAlone), marker or not.
       const step =
-        dryRun || !this.d.marker
-          ? undefined
-          : (name: string, done: Record<string, number>, soFar?: PassSoFar) => this.d.marker?.save({ startedAt, trigger, step: name, stepAt: this.now(), done, ...(soFar?.removed ? { soFar } : {}) });
+        dryRun || (!this.d.marker && !this.d.firstAlone)
+        ? undefined
+        : (name: string, done: Record<string, number>, soFar?: PassSoFar) => {
+            if (!beforeOrInFirstStep(name)) this.pastFirst = true;
+            this.d.marker?.save({ startedAt, trigger, step: name, stepAt: this.now(), done, ...(soFar?.removed ? { soFar } : {}) });
+          };
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
       const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}) });
@@ -1829,12 +1874,16 @@ export class CleanupRunner {
       this.running = false;
       this.runningLow = false;
       this.lowDecided = false;
+      this.pastFirst = false;
     }
   }
 
-  /** A tick during a pass (w6044): below the soft threshold, a non-low pass in flight, no hold: the first step alone. */
+  /**
+   * A tick during a pass (w6044): below the soft threshold, no hold: the first step alone. w8603: beside a low pass too, once
+   * it is past its own first step.
+   */
   private async midPassLow() {
-    if (!this.d.firstAlone || !this.lowDecided || this.runningLow || this.aloneRunning) return;
+    if (!this.mayRunAlone()) return;
     if (this.now() - this.aloneAt < LOW_PASS_MINUTES * 60_000) return;
     const v = await this.volumes();
     const s = this.d.settings();
@@ -1844,13 +1893,19 @@ export class CleanupRunner {
     await this.alone('low-space');
   }
 
+  /** Whether the first step may run alone beside the pass in flight now (w6044; w8603: a low one once past its first step). */
+  private mayRunAlone() {
+    return !!this.d.firstAlone && this.lowDecided && !this.aloneRunning && (!this.runningLow || this.pastFirst);
+  }
+
   private async alone(trigger: CleanupSummary['trigger']) {
-    if (!this.d.firstAlone || !this.lowDecided || this.runningLow || this.aloneRunning) return;
+    if (!this.mayRunAlone()) return;
+    const duringLow = this.runningLow;
     this.aloneRunning = true;
     this.aloneAt = this.now();
     const done = (async () => {
       try {
-        await this.d.firstAlone!(trigger);
+        await this.d.firstAlone!(trigger, duringLow);
       } catch {
         // its own log line says it; the pass in flight goes on
       } finally {
@@ -1893,12 +1948,15 @@ function staleLine(s: CleanupSummary): string {
 
 /** One line about a summary, for system_status and the dashboard. */
 export function describeCleanup(s: CleanupSummary): string {
+  // w8603: a cut-off pass and a first step run alone say so, or the portal's clean-up log shows them as finished passes.
+  if (s.cutOff) return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}, cut off by a restart): ${s.text ?? 'the pass was cut off before it ended (w5795).'} Removed before then: ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}.`;
   const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
   const temp = s.temp?.length ? ` Temp, apart from the disk: ${s.temp.map((t) => `${t.path} ${t.freeBytes === undefined ? '?' : gb(t.freeBytes)} free of ${t.totalBytes === undefined ? '?' : gb(t.totalBytes)} (${t.ram ? 'RAM, tmpfs' : 'a disk volume of its own'})`).join(', ')}.` : '';
   const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Stale output in dry-run mode, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
-  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${staleLine(s)}`;
+  const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
+  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${alone}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${staleLine(s)}`;
 }
 
 /** The newest passes of a cleanup-log.jsonl (appendCleanupLog), in full, for the cleanup_log tool. */

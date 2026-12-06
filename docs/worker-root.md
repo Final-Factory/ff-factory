@@ -1666,6 +1666,34 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       per `rd` or `rm` call, as its copies do (on Windows a remove may run `rd` twice, by the plain path and then the
       `\\?\` one). A leftover `.ff-gone-` folder whose remove fails or runs out of time waits an hour and is named in the
       log line, and leftovers go after the gone sandboxes, so one never stops the rest.
+  - *Dead slot caches* (`pruneDead`, w8594, lothsahn: "why did they not get cleaned up by the daemon automatically?"). The
+    gone rule never takes a light folder's cache: a light folder stays listed (idle) until it is deleted, and its id is
+    reused. On 2026-12-06 w8581 freed about 19 GB of V: on LothDesktop by hand from 18 such caches (2.6 to 13.8 GB each).
+    In the same gone lane, a folder under `cache/slots` is dead when all of these hold:
+    - its sandbox is a light folder (`agentN`) the pool lists as idle, or a light folder the pool no longer lists, not on
+      disk, whose folder is younger than `GONE_MS` (older ones are the gone rule's);
+    - the daemon has its welcome and the ledger's owners, and no session of the ledger with a request not closed works in
+      that sandbox (this covers a stopped worker after a daemon restart). No entry of that sandbox runs (its process or agent
+      host) or is waited for (`resumable`). An agent host whose sandbox the daemon does not know counts every sandbox in use,
+      and so does a check that throws;
+    - it is a plain folder, not a link, its uv clone is not being pruned, and the clones' lane is not making or refreshing it;
+    - nothing in it two levels down changed for 2 h (`DEAD_MS`).
+
+    Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
+    happens, and takes effect at the daemon's next start (its start line says the mode):
+    - `"warn"` (the default) logs each dead cache once per daemon start (and again when it changes), with its size measured
+      off the daemon's loop and outside the gone lane (warn removes nothing), and lists it in the
+      cleanup facts (`deadSlotCaches`). `ff-leftovers` shows it as a KEEP row of kind `slot-cache` saying it is dead and
+      that the daemon would remove it under `"on"`. It is never a DELETE row: a worker's plain delete has no merge-back and
+      no last check, and under warn it would enforce the rule.
+    - `"on"` also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
+      renamed, merged back and removed (a light folder made again under that id meanwhile keeps it). Under `"on"` the clones' pass neither refreshes an idle light folder's cache nor
+      clones one for an idle light folder with no cache folder (otherwise it would be made only to be removed again 2 h
+      later). A worker that starts there makes the folder busy, so it gets a clone at the clones' next pass, and its tools
+      fill a cold cache until then. A newly made light folder is cloned at once (`ensure()`).
+    - `"off"` is the way back: nothing is judged or listed, as before w8594.
+
+    Turning it `"on"` is lothsahn's call.
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or
