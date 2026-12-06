@@ -38,7 +38,7 @@ import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
 import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
 import { sanitizeSteamClient, steamLabel } from '../shared/steam.ts';
-import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine } from '../shared/selfReboot.ts';
+import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine, type SelfRebootInfo } from '../shared/selfReboot.ts';
 import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
@@ -1013,6 +1013,11 @@ export class MachineManager {
   readonly joins: JoinCodes;
   /** A machine has been offline OFFLINE_ALERT_MS with work waiting on it (w1249; wired by index.ts: the orchestrator and a push). */
   offlineAlert?: (machineId: string, title: string, text: string) => void;
+  /**
+   * w8521 (lothsahn: "if it can't be killed, alert instead"): a daemon its supervisor could not end, or a stuck episode it gave
+   * up on without a reboot (wired by index.ts like offlineAlert: the orchestrator and a push). Once per pid, once per episode.
+   */
+  stuckAlert?: (machineId: string, title: string, text: string) => void;
   /** The machines offlineAlert told about, with when they went offline, until they are back. */
   private offlineAlerted = new Map<string, number>();
   /**
@@ -1599,8 +1604,23 @@ export class MachineManager {
     const since = Math.min(this.offlineSince.get(m.id) ?? now, Date.parse(m.lastSeen ?? '') || now);
     if (now - since < OFFLINE_ALERT_MS.value) return;
     const stranded = this.strandedOn(m.id);
-    if (!stranded.length) return;
+    // w8521: one whose daemon was last seen stuck (a process its supervisor could not end) needs a person even with no work on it.
+    const stuck = m.selfReboot?.stuckSince || m.selfReboot?.abandoned?.length ? m.selfReboot : undefined;
+    if (!stranded.length && !stuck) return;
     this.offlineAlerted.set(m.id, since);
+    if (stuck) {
+      const pids = stuck.abandoned?.map((a) => a.pid) ?? [];
+      this.offlineAlert?.(
+        m.id,
+        `${m.name ?? m.id} offline for ${minutesText(now - since)}: its daemon was stuck`,
+        `[machines] ${m.id} has been offline for ${minutesText(now - since)} (since ${new Date(since).toISOString().slice(0, 16)}Z), and the last its daemon said was that it was stuck` +
+          `${stuck.stuckSince ? ` since ${stuck.stuckSince}` : ''}${pids.length ? `, with daemon process(es) its supervisor could not end still running (pid ${pids.join(', ')})` : ''}. ` +
+          `A daemon process would not end: this is not sleep or the network. FF Factory does not reboot it (w8513: no machine reboots itself unless it opts in). ` +
+          `A person at ${m.id} needs to end the stuck node.exe process (Task Manager, as an administrator) or restart the machine.` +
+          (stranded.length ? ` Work waiting on it: ${stranded.join(', ')}; place it on another machine that fits, or leave it Queued.` : ''),
+      );
+      return;
+    }
     const titles = stranded.map((sid) => {
       const t = this.handle(sid)?.info.title;
       return t ? `${sid} "${t.length > 60 ? t.slice(0, 59) + '…' : t}"` : sid;
@@ -1612,6 +1632,32 @@ export class MachineManager {
         `Nothing runs there until its daemon is back. It may be asleep, off the network, or restarted after a crash and waiting at its login screen (a Mac with FileVault waits for its person to log in). ` +
         `Place the work on another machine that fits, or leave it Queued: it starts there by itself when it is back. Ask nobody to bring it online (w2147, lothsahn: "Use and schedule resources based on what you have. Don't ask for permission").`,
     );
+  }
+
+  /**
+   * w8521: tell a person, once each, about a daemon its supervisor could not end (a pid in `abandoned` it did not list before,
+   * including when a fresh daemon linked beside it) and about a stuck episode the supervisor gave up on without rebooting.
+   */
+  private alertStuck(id: string, name: string, now: SelfRebootInfo, was: SelfRebootInfo | undefined) {
+    const known = new Set((was?.abandoned ?? []).map((a) => `${a.pid}@${a.since}`));
+    for (const a of now.abandoned ?? []) {
+      if (known.has(`${a.pid}@${a.since}`)) continue;
+      this.stuckAlert?.(
+        id,
+        `${name}: a daemon process would not end (pid ${a.pid})`,
+        `[machine ${id}] Its supervisor could not end daemon pid ${a.pid} (${a.why}); left behind at ${a.since}, it still runs. ` +
+          `${now.stuckSince ? 'No working daemon has replaced it yet.' : 'A fresh daemon runs beside it.'} FF Factory does not reboot the machine for it (w8513: only a machine that opted in does). ` +
+          `A person at ${id} needs to end pid ${a.pid} (Task Manager or taskkill /F /PID ${a.pid}, as an administrator) or restart the machine.`,
+      );
+    }
+    if (now.skip && now.stuckSince && !(was?.skip && was.stuckSince === now.stuckSince)) {
+      this.stuckAlert?.(
+        id,
+        `${name}: its daemon is stuck, and it does not reboot`,
+        `[machine ${id}] Its daemon has been stuck since ${now.stuckSince} and its supervisor's recovery brought back no working daemon; it does not reboot the machine: ${now.skip.why}. ` +
+          `A person at ${id} needs to end the stuck daemon process (Task Manager, as an administrator) or restart the machine.`,
+      );
+    }
   }
 
   // ---------------------------------------------------------------- daemon versions
@@ -3595,12 +3641,8 @@ export class MachineManager {
         this.update(id, { selfReboot });
         if (!was || selfRebootEligibility(was) !== selfRebootEligibility(selfReboot)) console.log(`machine ${id}: ${selfRebootEligibility(selfReboot)}`);
         if (selfReboot.last && (!was?.last || selfRebootEventLine(selfReboot.last) !== selfRebootEventLine(was.last))) console.log(`machine ${id}: ${selfRebootEventLine(selfReboot.last)}`);
-        if (selfReboot.skip && selfReboot.skip.why !== was?.skip?.why) {
-          console.log(`machine ${id}: self-reboot held: ${selfReboot.skip.why}`);
-          // w8513 (lothsahn: "if it can't be killed, alert instead"): a daemon stuck 15 min that its supervisor could not end
-          // and will not end by a reboot (no opt-in, or a guard holds it) needs a person: said to the orchestrator, once per reason.
-          if (selfReboot.stuckSince) this.report?.(`[machine ${id}] Its daemon has been stuck since ${selfReboot.stuckSince} and its supervisor could not end it; it does not reboot the machine: ${selfReboot.skip.why}. The daemon's process needs ending by hand (Task Manager, as the daemon's user or an administrator), or the machine a restart by a person.`);
-        }
+        if (selfReboot.skip && selfReboot.skip.why !== was?.skip?.why) console.log(`machine ${id}: self-reboot held: ${selfReboot.skip.why}`);
+        this.alertStuck(id, m.name ?? id, selfReboot, was);
         return;
       }
       case 'self_update_ack':

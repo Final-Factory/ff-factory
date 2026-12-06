@@ -2231,21 +2231,71 @@ test('w6806: daemonStartingSince reads a start after a point in time that still 
   assert.equal(daemonStartingSince('', since, now), false);
 });
 
-test('machine: a stuck daemon its supervisor will not end by a reboot is reported, once per reason (w8513)', async (t) => {
+test('machine: a daemon its supervisor could not end is told to a person once per pid, and a stuck episode it gave up on once (w8513, w8521)', async (t) => {
   const { store, mm, daemon, cleanup } = await setup();
   t.after(cleanup);
   daemon();
   await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
-  const reports: string[] = [];
-  mm.report = (text) => reports.push(text);
+  const alerts: { id: string; title: string; text: string }[] = [];
+  mm.stuckAlert = (id, title, text) => alerts.push({ id, title, text });
   const send = (selfReboot: unknown) => (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', { type: 'self_reboot', selfReboot });
   const stuckSince = '2026-12-05T23:34:40.000Z';
   const why = 'this machine has not opted in to rebooting itself (F:\\ffw\\daemon\\supervisor-may-reboot is absent): a stuck daemon is reported, never ended by a reboot (w8513)';
-  send({ mode: 'live', eligible: false, why: 'not opted in' });
-  send({ mode: 'live', eligible: false, why: 'not opted in', stuckSince });
-  assert.deepEqual(reports, [], 'no alert before the supervisor gives up');
-  send({ mode: 'live', eligible: false, why: 'not opted in', stuckSince, skip: { at: '2026-12-05T23:49:40.000Z', why } });
-  send({ mode: 'live', eligible: false, why: 'not opted in', stuckSince, skip: { at: '2026-12-05T23:49:40.000Z', why } });
-  assert.equal(reports.length, 1, 'once per reason');
-  assert.match(reports[0], /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z and its supervisor could not end it; it does not reboot the machine: this machine has not opted in/);
+  const pid1 = { pid: 16100, since: '2026-12-05T23:34:55.000Z', why: 'it said it ends (freeze watch) and did not exit, and ending it did not take (Access is denied)' };
+  const base = { mode: 'live', eligible: false, why: 'not opted in' };
+  send(base);
+  send({ ...base, stuckSince });
+  assert.equal(alerts.length, 0, 'nothing while the supervisor is still trying');
+  // The common case: the kill is refused, a fresh daemon links beside the old one, and the episode is over at once.
+  send({ ...base, abandoned: [pid1] });
+  send({ ...base, abandoned: [pid1] });
+  assert.equal(alerts.length, 1, 'once per pid');
+  assert.equal(alerts[0].id, 'mx');
+  assert.equal(alerts[0].title, 'mx: a daemon process would not end (pid 16100)');
+  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100 \(it said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\); left behind at 2026-12-05T23:34:55\.000Z, it still runs\. A fresh daemon runs beside it\. FF Factory does not reboot the machine/);
+  assert.match(alerts[0].text, /taskkill \/F \/PID 16100/);
+  // A second one left behind is told too; the first is not told again.
+  const pid2 = { ...pid1, pid: 4242, since: '2026-12-06T00:10:00.000Z' };
+  send({ ...base, abandoned: [pid1, pid2] });
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[1].title, /pid 4242/);
+  // An episode the supervisor gave up on with no working daemon back: once per episode, whatever its reason says later.
+  send({ ...base, stuckSince, abandoned: [pid1, pid2], skip: { at: '2026-12-05T23:49:40.000Z', why } });
+  send({ ...base, stuckSince, abandoned: [pid1, pid2], skip: { at: '2026-12-05T23:55:00.000Z', why: 'someone used the console since' } });
+  assert.equal(alerts.length, 3, 'once per episode');
+  assert.equal(alerts[2].title, 'mx: its daemon is stuck, and it does not reboot');
+  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z and its supervisor's recovery brought back no working daemon; it does not reboot the machine: this machine has not opted in/);
+  // Sanitized: a bad pid or a missing reason never lands.
+  send({ ...base, abandoned: [{ pid: -1, since: pid1.since, why: 'x' }, { pid: 7, since: 'nope', why: 'x' }, { pid: 8, since: pid1.since }] });
+  assert.equal(store.machines.get('mx')?.selfReboot?.abandoned, undefined);
+  assert.equal(alerts.length, 3);
+  // PowerShell 5.1 can write a list of one as the object itself.
+  send({ ...base, abandoned: pid1 });
+  assert.deepEqual(store.machines.get('mx')?.selfReboot?.abandoned, [pid1]);
+});
+
+test('machine: one offline whose daemon was last stuck is alerted with no work waiting, and says a process would not end (w8521)', async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  fastReconnect(t);
+  const alerts: { title: string; text: string }[] = [];
+  mm.offlineAlert = (_id, title, text) => alerts.push({ title, text });
+  mm.report = () => {};
+  const unreachable = async () => false;
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', { type: 'self_reboot', selfReboot: { mode: 'live', eligible: false, why: 'not opted in', stuckSince: '2026-12-05T23:34:40.000Z', abandoned: [{ pid: 16100, since: '2026-12-05T23:34:55.000Z', why: 'it said it ends and did not exit' }] } });
+  d.shutdown();
+  await until('offline', () => !mm.isOnline('mx'));
+  const t0 = Date.now();
+  await mm.watchOffline(t0, unreachable);
+  await mm.watchOffline(t0 + 29 * 60_000, unreachable);
+  assert.equal(alerts.length, 0, 'not before 30 min');
+  await mm.watchOffline(t0 + 31 * 60_000, unreachable);
+  assert.equal(alerts.length, 1, 'with no work waiting on it');
+  assert.equal(alerts[0].title, 'mx offline for 31 min: its daemon was stuck');
+  assert.match(alerts[0].text, /stuck since 2026-12-05T23:34:40\.000Z, with daemon process\(es\) its supervisor could not end still running \(pid 16100\)\. A daemon process would not end: this is not sleep or the network\./);
+  assert.doesNotMatch(alerts[0].text, /asleep|Ask nobody/);
+  await mm.watchOffline(t0 + 300 * 60_000, unreachable);
+  assert.equal(alerts.length, 1, 'once per outage');
 });

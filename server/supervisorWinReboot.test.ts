@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import * as win from './machineDeployWin.ts';
 import { SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
+import { sanitizeSelfReboot } from '../shared/selfReboot.ts';
 import { powershell } from './testPowershell.ts';
 import { tmpDir } from './testTmp.ts';
 import { ELIGIBLE_PS, REAL_REBOOT, REBOOT_AFTER_S, lines, rebootState, rig, skip, skipWhy, stopRun, until } from './supervisorWinRig.ts';
@@ -382,4 +383,28 @@ test('windows: the install and the rollback set supervisor-no-reboot unless the 
   assert.ok(install.includes(guard), 'the install sets it');
   assert.ok(rollback.includes(guard), 'the rollback sets it');
   assert.ok(rollback.indexOf(guard) < rollback.indexOf("Move-Item -LiteralPath ($sup + '.old') -Destination $sup"), 'before the old supervisor comes back');
+});
+
+// w8521: a daemon its supervisor cannot end (its kill a no-op, as a process stuck mid-exit refuses TerminateProcess) is written
+// to the state file the portal reads, with its pid and why, while it runs, and a fresh daemon starts beside it.
+test('windows (real PowerShell): a daemon that ignores the kill is recorded for the portal with its pid while it runs (w8521)', { skip }, async (t) => {
+  const r = rig(t, 'stuck,live', { rebootAfterS: 600, optIn: false });
+  fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
+  const done = r.run({ noKill: true });
+  await until('the record', () => r.log().includes('could not be ended; the portal is told'));
+  await until('the fresh daemon', () => r.pids().length >= 2);
+  await new Promise((res) => setTimeout(res, 1000));
+  const st = rebootState(r.dir);
+  await stopRun(r, done);
+  const [stuck] = r.pids();
+  const log = r.log();
+  assert.match(log, new RegExp(`the daemon, pid ${stuck.pid}, could not be ended; the portal is told, and it is left running \\(w8521\\)`));
+  const ab = Array.isArray(st.abandoned) ? st.abandoned : [st.abandoned];
+  assert.equal(ab.length, 1, JSON.stringify(st));
+  assert.equal(ab[0].pid, stuck.pid);
+  assert.match(ab[0].why, /^it said it ends \(test: stuck\) and did not exit, and ending it did not take/);
+  assert.ok(!Number.isNaN(Date.parse(ab[0].since)));
+  // What the daemon would send passes the portal's sanitizer whole.
+  assert.deepEqual(sanitizeSelfReboot(st)?.abandoned, [{ pid: stuck.pid, since: ab[0].since, why: ab[0].why }]);
+  assert.ok(!fs.existsSync(path.join(r.dir, 'shutdown.txt')) && !fs.existsSync(path.join(r.dir, 'nt.txt')), 'no reboot');
 });

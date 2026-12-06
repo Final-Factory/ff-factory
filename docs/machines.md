@@ -144,6 +144,13 @@ reboots ("Build the live stage now; it gets its own independent review before it
   Each install and each rollback also writes `supervisor-no-reboot` on a machine without `supervisor-may-reboot`, since a
   supervisor from before w8513 (one a rollback puts back from `run-daemon.ps1.old`) reboots unless that file is there. To
   opt a machine in, an administrator creates `supervisor-may-reboot` and deletes `supervisor-no-reboot`.
+- **A daemon that won't end is told to a person (w8521).** Each daemon the supervisor could not end (its kill refused, stuck
+  mid-exit) goes into `logs/supervisor-reboot.json` as `abandoned` ({pid, since, why}) while it still runs (checked on the
+  held process handle, not by pid). The portal tells the orchestrator and the host's devices once per pid (`stuckAlert`),
+  even when a fresh daemon links beside it at once, and once per stuck episode the supervisor gave up on without rebooting;
+  the machine's panel shows the pid. A machine offline 30 minutes whose last state was stuck is alerted with or without work
+  waiting, saying a daemon process would not end. Ending it is a person's step at that machine (Task Manager or
+  `taskkill /F /PID <pid>` as an administrator, or a restart): FF Factory never reboots for it unless the machine opted in.
 - **A stuck episode** begins when `run-daemon.ps1` finds its daemon stuck mid-exit (its marker named it and it is still there,
   counted from the marker's time) or a restart asked of it ends nothing. It ends when the daemon running then says it works:
   every 30 s the daemon writes `logs\daemon-alive.json` (`{pid, at, linked}`, `machine/selfReboot.ts`), and one from the
