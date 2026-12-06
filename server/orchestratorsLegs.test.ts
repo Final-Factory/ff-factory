@@ -243,7 +243,7 @@ test('w2277: a timed request (not a leg) waiting on a big computer for a shared 
   assert.doesNotMatch(ok.text, /kept for timed work/, ok.text);
 });
 
-test('w2217: a request left undecided past the bound is offered to the dispatcher again, once, then shows Stalled, not Working', async (t) => {
+test('w2217: a request left undecided past the bound is offered to the dispatcher again, then shows Stalled, not Working, and is offered again every bound while it stays undecided (w8685)', async (t) => {
   const { store, o, dispatcher, chat, call, heard } = setup(t);
   await call(chat(BEN).info, 'request_work', { title: 'Pair run for w2090', brief: 'Two legs on computers that are not Macs.' });
   await until('the dispatcher hears it', () => heard(dispatcher().info.id, '[work request] w1').length === 1);
@@ -258,7 +258,7 @@ test('w2217: a request left undecided past the bound is offered to the dispatche
   // Past it (w2192 sat 3 h so): offered again, once, with the request in full, and its log says so.
   at(16);
   assert.deepEqual(o.undecidedBound(), ['w1']);
-  assert.deepEqual(o.undecidedBound(), [], 'once');
+  assert.deepEqual(o.undecidedBound(), [], 'not again inside the next bound');
   await until('the dispatcher hears it again', () => heard(dispatcher().info.id, '[work request] w1').length === 2);
   assert.match(heard(dispatcher().info.id, '[work request] w1')[1].text, /Offered again by FF Factory \(w2217\): it has sat undecided for 16 min/);
   assert.match(store.work.get('w1')!.log.join('\n'), /undecided for 16 min: offered to the dispatcher again \(w2217\)/);
@@ -267,6 +267,19 @@ test('w2217: a request left undecided past the bound is offered to the dispatche
   at(22);
   assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Stalled \(undecided for 22 min: its \[work request\] went to the dispatcher when it was filed and again 6 min ago/);
   assert.equal(store.work.get('w1')!.status, 'new', 'the live state only; nothing is changed');
+  // w8685 (2026-12-06: requests filed while the dispatcher could not run were offered once more and then never): a bound
+  // after the last offer it goes again, and each time after, saying which offer it is; Stalled still counts from the first, and names the last.
+  at(30);
+  assert.deepEqual(o.undecidedBound(), [], '14 minutes after the last offer');
+  at(32);
+  assert.deepEqual(o.undecidedBound(), ['w1']);
+  await until('the dispatcher hears it a third time', () => heard(dispatcher().info.id, '[work request] w1').length === 3);
+  assert.match(heard(dispatcher().info.id, '[work request] w1')[2].text, /Offered again by FF Factory \(w2217, offer 2 since it was filed, w8685\): it has sat undecided for 32 min/);
+  assert.equal(store.work.get('w1')!.undecided!.offers, 2);
+  at(40);
+  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Stalled \(undecided for 40 min: its \[work request\] went to the dispatcher when it was filed and again 8 min ago \(2 times\)/);
+  at(48);
+  assert.deepEqual(o.undecidedBound(), ['w1'], 'and again');
   // Decided: the mark goes, so a reopen counts afresh.
   const ok = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'reject', note: 'not needed' });
   assert.equal(ok.isError, false, ok.text);

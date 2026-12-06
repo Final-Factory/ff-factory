@@ -94,6 +94,11 @@ export interface QueuedSend {
    * limit (SessionManager.poolBlock), so it neither claims a sandbox nor counts as queued (queued()) until the block clears.
    */
   parked?: boolean;
+  /**
+   * w8685: a parked message whose usage gate FF Factory released without starting its worker (Orchestrators.poolChanged, the
+   * quiet pass at a start): it stays parked after the gate is gone, and goes with the worker's next message (unpark).
+   */
+  keep?: boolean;
 }
 
 /** How long a worker stopped to restart on another account may take to go before it is told to stop again (w1076). */
@@ -2063,10 +2068,24 @@ export class SessionManager {
     for (const q of this.queue) {
       if (q.id !== id || !q.parked) continue;
       q.parked = undefined;
+      q.keep = undefined;
       did = true;
     }
     if (did) this.saveQueue();
     return did;
+  }
+
+  /**
+   * w8685: keep session `id`'s parked messages parked once their usage gate is gone, until its next message (send unparks
+   * them): its gate was released without starting it. Returns how many are kept.
+   */
+  keepParked(id: string): number {
+    const mine = this.queue.filter((q) => q.id === id && q.parked);
+    if (!mine.length) return 0;
+    for (const q of mine) q.keep = true;
+    this.saveQueue();
+    this.store.append(id, { kind: 'system', text: `Its request's usage blocker was released without starting it (w8685): ${mine.length > 1 ? `its ${mine.length} parked messages stay` : 'its parked message stays'} parked and ${mine.length > 1 ? 'go' : 'goes'} with its next message.` });
+    return mine.length;
   }
 
   /**
@@ -2248,7 +2267,7 @@ export class SessionManager {
           this.store.append(q.id, { kind: 'error', text: `A message parked on its Claude pool could not be delivered within ${POOL_HOLD_MS / 3_600_000} hours and was given up. It began: ${q.text.replace(/\s+/g, ' ').slice(0, 200)}` });
           continue;
         }
-        if (this.poolWait?.(s)) {
+        if (q.keep || this.poolWait?.(s)) {
           held.add(q.id);
           continue;
         }
@@ -2416,9 +2435,14 @@ export class SessionManager {
     const pooled = (e: unknown) => s.info.kind === 'worker' && poolHeld(e);
     // w2231: a worker whose request is Blocked on its pool's usage limit: a harness message waits parked with the rest (no
     // placement, no start); a person's or an orchestrator's tries again now, its parked ones first.
-    const poolWait = s.info.kind === 'worker' && !isMidTurn(s.info) && !s.live ? this.poolWait?.(s) : undefined;
+    // w8685: the same for one whose parked messages are kept (its usage gate was released without starting it): a check-in
+    // or a gate's resume must not start a worker FF Factory left stopped; a person's or an orchestrator's message does.
+    // (Kept ones whether or not a process handle is attached: a machine's worker stays `live` between turns.)
+    const between = s.info.kind === 'worker' && !isMidTurn(s.info);
+    const kept = between && this.queue.some((q) => q.id === id && q.parked && q.keep);
+    const poolWait = (between && !s.live ? this.poolWait?.(s) : undefined) ?? (kept ? 'its usage blocker was released without starting it: it waits for its next message (w8685)' : undefined);
     if (poolWait && from === 'system' && this.parked(id).length) {
-      return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: poolWait, on: 'pool', parked: true });
+      return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: poolWait, on: 'pool', parked: true, ...(kept ? { keep: true } : {}) });
     }
     if (this.unpark(id)) this.drainSoon();
     // ANOTHER PERSON'S ACCOUNT (w1076): its process restarts on its requests' person's tokens first; the message waits.

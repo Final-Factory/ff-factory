@@ -511,6 +511,12 @@ export interface OrchestratorsDeps {
    * undefined for a ref no pool or account answers to.
    */
   usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
+  /** w8685: the vault pool a usage gate's ref names, with its person and whether it can serve a worker now (usageGate.ts poolForRef). */
+  usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
+  /** w8685: whose Claude pool a person's work runs on now (their pool setting, w1717; Agents.poolOf). */
+  poolOf?: (person: string) => string;
+  /** w8685: keep a worker's parked messages parked after its usage gate is released quietly (SessionManager.keepParked). */
+  keepParked?: (sessionId: string) => number;
   now?: () => Date;
   /** How long intake notices gather before they reach the dispatcher (tests shorten it). */
   intakeGatherMs?: number;
@@ -6491,8 +6497,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w2217 (lothsahn: "no request sits as "new: Working (the dispatcher has it to decide)" without a decision for more than a
    * few minutes"): w2192, a pair run request_pair filed at 20:56Z on 2026-10-25, got its one [work request] at filing and sat
    * undecided 3 h, while the capacity pings named only Queued requests. A request still `new` UNDECIDED_BOUND_MS after the
-   * blocker watch first saw it so is offered to the dispatcher again, once (its log says so); still undecided after that, its
-   * live state turns Stalled (shared/workState.ts). Its `undecided` mark goes when it leaves `new`, so a reopen counts afresh.
+   * blocker watch first saw it so is offered to the dispatcher again (its log says so), and again every UNDECIDED_BOUND_MS
+   * while it stays undecided (w8685; once, before); still undecided UNDECIDED_STALL_MS after the first, its live state turns
+   * Stalled (shared/workState.ts). Its `undecided` mark goes when it leaves `new`, so a reopen counts afresh.
    * Returns the ids offered again.
    */
   undecidedBound(): string[] {
@@ -6513,16 +6520,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         this.store.putWork(w);
       }
       const since = Date.parse(w.undecided.since) || now;
-      if (w.undecided.reofferedAt || now - since < UNDECIDED_BOUND_MS) continue;
+      // w8685: offered again every UNDECIDED_BOUND_MS, not once: 18 of lothsahn's requests sat up to 5 h on 2026-12-06 after
+      // their one re-offer was lost. `reofferedAt` stays the first one (its Stalled state counts from it).
+      const last = Date.parse(w.undecided.lastOfferAt ?? w.undecided.reofferedAt ?? '') || since;
+      if (now - last < UNDECIDED_BOUND_MS) continue;
       // w5921: offered again to a dispatcher whose every turn ends on the usage limit, it is lost too: it waits for the reset
       // (its live state says so), and is offered again once the dispatcher runs.
       if (limited) continue;
       const mins = Math.round((now - since) / 60_000);
-      w.undecided = { ...w.undecided, reofferedAt: new Date(now).toISOString() };
+      const at = new Date(now).toISOString();
+      w.undecided = { ...w.undecided, reofferedAt: w.undecided.reofferedAt ?? at, lastOfferAt: at, offers: (w.undecided.offers ?? 0) + 1 };
       this.stamp(w, `ledger: undecided for ${mins} min: offered to the dispatcher again (w2217)`);
       this.store.putWork(w);
       console.log(`ledger: ${w.id} undecided for ${mins} min: offered to the dispatcher again (w2217)`);
-      this.gatherForDispatcher(w.requestedBy, `${requestNotice(w, this.blockingOverlaps(w))}\n\nOffered again by FF Factory (w2217): it has sat undecided for ${mins} min since its first [work request]. Decide it now (start it, queue it for capacity, block it or ask); left undecided, it shows as Stalled.`);
+      this.gatherForDispatcher(w.requestedBy, `${requestNotice(w, this.blockingOverlaps(w))}\n\nOffered again by FF Factory (w2217${(w.undecided.offers ?? 1) > 1 ? `, offer ${w.undecided.offers} since it was filed, w8685` : ''}): it has sat undecided for ${mins} min since its first [work request]. Decide it now (start it, queue it for capacity, block it or ask); left undecided, it shows as Stalled.`);
       offered.push(w.id);
     }
     return offered;
@@ -7694,6 +7705,104 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   poolHoldBlocked(sessionId: string, a: { ref: string; what: string; until?: string }): string[] {
     return this.tokenStopBlocked(sessionId, a, { stamp: "could not start: its person's Claude pool is held (w2231)", told: 'could not start on its Claude pool; its sandbox goes to other work meanwhile, and it' }, (w) => !w.pair);
+  }
+
+  /**
+   * w8685 (lothsahn, 2026-12-06: "Move my work to my own pool now", then "Restart the usage limit blocked workers on my
+   * pool"): a person's pool setting changed, and each of their Blocked requests is looked at again at once. On 2026-12-06
+   * set_pool "self" at 16:16Z left about 40 of lothsahn's requests Blocked on ben's token's usage limit: the gate's ref names
+   * the token of the pool that held the worker's start (poolHoldBlocked), and the watch asks only whether THAT pool serves
+   * (index.ts usageClear), so they would have waited for ben's weekly reset while lothsahn's own pool sat at 0%.
+   *
+   * A usage gate naming a pool its request's person no longer runs on is stale. When the pool they run on now can serve, it
+   * is cleared like any gate (unblock, or gatesCleared beside other gates): the worker is resumed and its parked message
+   * goes, so its process starts on the new pool with nobody messaging it. When the new pool is held too, the gate is
+   * pointed at it (its token, its first reset), so the ledger's reason follows the setting and the watch clears it on that
+   * pool's room.
+   *
+   * `quiet` (the pass at a start, for a switch made before this code ran, or one the portal did not live to apply): the
+   * stale gate goes and the request is `active` again (`new` with no worker), but nothing is started: no resume, no check-in
+   * handed back (the ones the block held are dropped), and the worker's parked messages stay parked until its next message
+   * from a person or an orchestrator (a check-in or another gate's resume parks with them, sessions.ts send). Hours may have passed since the
+   * switch and its person may have stopped those workers since (lothsahn had, on 2026-12-06), so a start is not FF
+   * Factory's to make; the dispatcher is told the list once. `person` absent: everyone's.
+   * Returns the requests released and the ones whose gate moved to the new pool.
+   */
+  poolChanged(person?: string, o: { quiet?: boolean } = {}): { released: string[]; moved: string[] } {
+    const released: string[] = [];
+    const moved: string[] = [];
+    const withWorker: string[] = [];
+    const noWorker: string[] = [];
+    const usagePool = this.d.usagePool;
+    const poolOf = this.d.poolOf;
+    if (!usagePool || !poolOf) return { released, moved };
+    const now = this.now();
+    for (const w of [...this.store.work.values()]) {
+      if (w.status !== 'blocked' || !w.blocked) continue;
+      const who = personForWork(this.d.cfg, w);
+      if (!who || (person && !isSamePerson(who, person))) continue;
+      const pool = poolOf(who);
+      const gates = gatesOf(w);
+      const stale = gates.filter((g) => {
+        const p = g.kind === 'usage' && g.ref ? usagePool(g.ref) : undefined;
+        return !!p && !isSamePerson(p.person, pool);
+      });
+      if (!stale.length) continue;
+      const to = usagePool(pool);
+      if (!to) continue;
+      const theirs = isSamePerson(pool, who) ? 'their own' : `${pool}'s`;
+      const was = gatesName(stale, now.getTime());
+      if (!to.serves) {
+        // The new pool is held too: the gate follows the setting, and clears on that pool's room or its first reset.
+        const what = `${pool}'s Claude pool: held (${who}'s work runs on ${theirs} pool now: their pool setting changed, w8685)`;
+        for (const g of stale) {
+          g.ref = to.ref;
+          g.what = what;
+          if (to.until) g.until = to.until;
+          else delete g.until;
+        }
+        this.stamp(w, `${who}'s work runs on ${theirs} Claude pool now (their pool setting): its usage blocker moved from ${was} to ${gatesName(stale, now.getTime())}, which is held too (w8685)`);
+        this.store.putWork(w);
+        moved.push(w.id);
+        continue;
+      }
+      const why = `${who}'s work runs on ${theirs} Claude pool now (their pool setting), which has room (w8685)`;
+      released.push(w.id);
+      if (!o.quiet) {
+        if (stale.length === gates.length) this.unblock(w.id, why);
+        else this.gatesCleared(w.id, stale, why);
+        continue;
+      }
+      const left = gates.filter((g) => !stale.includes(g));
+      const workers = newestFirst(w).filter((sid) => !!this.store.sessions.get(sid) && onRequest(w, sid));
+      const kept = workers.reduce((n, sid) => n + (this.d.keepParked?.(sid) ?? 0), 0);
+      if (left.length) {
+        w.blocked = left[0];
+        w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;
+        this.stamp(w, `${was} cleared (${why}); still blocked on ${gatesName(left, now.getTime())}; found at FF Factory's start, so nothing was started${kept ? ` and its worker's parked message${kept > 1 ? 's wait' : ' waits'} for its next message` : ''}`);
+        this.store.putWork(w);
+        continue;
+      }
+      // The check-ins the block held (w829) are not handed back (stamp would wake their workers within a second): they go,
+      // and the log says so.
+      const dropped = (w.heldCheckIns ?? []).length;
+      w.heldCheckIns = undefined;
+      if (workers.length) withWorker.push(w.id);
+      else noWorker.push(w.id);
+      w.status = workers.length ? 'active' : 'new';
+      w.blocked = undefined;
+      w.alsoBlocked = undefined;
+      w.gateEndedAt = now.getTime();
+      w.gateResumes = undefined;
+      this.stamp(w, `unblocked, nothing started: ${was} cleared (${why}); found at FF Factory's start, so ${workers.length ? `its worker ${workers[0]} stays stopped${kept ? ` and its ${kept > 1 ? `${kept} parked messages wait` : 'parked message waits'} for its next message` : ''}${dropped ? `; ${dropped > 1 ? `${dropped} check-ins` : 'a check-in'} the block held ${dropped > 1 ? 'were' : 'was'} dropped, not handed back` : ''}: message it to carry on` : 'the dispatcher has it to decide'}`);
+      this.store.putWork(w);
+      console.log(`ledger: unblocked ${w.id} quietly: ${was} cleared (${why})`);
+    }
+    if (o.quiet && released.length) {
+      this.toDispatcher(`[ledger] FF Factory started and found ${released.length} request${released.length > 1 ? 's' : ''} still Blocked on the usage limit of a Claude pool ${released.length > 1 ? 'their' : 'its'} person no longer runs on (a pool setting changed earlier, w8685): ${released.join(', ')}. The stale blocker is cleared on each and NOTHING was started or messaged: a worker that was stopped stays stopped, and a message parked for it goes with its next one.${withWorker.length ? ` With a worker, nothing to do now: ${withWorker.join(', ')}. When its person wants one going, message_agent its worker: it starts on the pool its person runs on now, and a check-in or a gate's resume alone does not start it.` : ''}${noWorker.length ? ` With no worker, new again and yours to decide like any new request (start, queue or hold it by its person's standing instructions; each is offered to you again while undecided): ${noWorker.join(', ')}.` : ''}`);
+    }
+    if (released.length || moved.length) console.log(`pool change (w8685): ${person ?? 'everyone'}${o.quiet ? ' (at start, quiet)' : ''}: released ${released.join(', ') || 'none'}; moved to the new pool ${moved.join(', ') || 'none'}`);
+    return { released, moved };
   }
 
   /**

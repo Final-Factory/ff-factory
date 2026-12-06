@@ -320,6 +320,19 @@ my default pool for another operator (ben) and then all my billing goes there, o
   ("ben's Claude token pool is held (lothsahn's work runs on ben's pool: their pool setting, w1717): …") and waits; it never
   falls back to the person's own pool. A picked pool with no usable token does not start, with the reason and "set it back to
   self in Settings".
+- **A changed setting releases the old pool's holds at once (w8685).** A worker held so leaves its request Blocked on the
+  held pool's token (a usage blocker, w2231), and the watch clears that only when that token's pool has room. On 2026-12-06
+  lothsahn set his pool back to self at 16:16Z and about 40 of his requests stayed Blocked on ben's weekly limit while his
+  own pool sat at 0%. Now `Agents.setPool` has `Orchestrators.poolChanged` look at each of the person's Blocked requests
+  again: a usage blocker naming a pool they no longer run on is cleared when the pool they run on now has room (the worker
+  is resumed and its parked message goes, so it starts on the new pool with nobody messaging it), and is pointed at the new
+  pool (its token and reset, so the ledger's reason follows) when that one is held too. The portal runs the same look once
+  at each start (at its first usage reading) for switches made earlier, quietly: the blocker goes and the request is active
+  again (`new` with no worker), but nothing is started or messaged (its people may have stopped those workers since). A
+  parked message waits for the worker's next message from a person or an orchestrator (`SessionManager.keepParked`); a
+  check-in or another gate's resume parks with it instead of starting the worker, and a check-in the block held is dropped,
+  not handed back. The dispatcher gets one `[ledger]` line with the list. Tests:
+  `orchestratorsPoolSwitch.test.ts`.
 - **What the ledger shows.** The account each process started on (`SessionInfo.ranAs`) names the pool and whose work it is:
   `vault token vault-ben-1 …nQAA (ben's pool, for lothsahn's work by their pool setting, docs/vault.md)`; `ranFor` stays the
   person. `spend_report` attributes each turn to that account, and to the request and its person as before (`docs/spend.md`), so

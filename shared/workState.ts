@@ -1344,7 +1344,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     const again = Date.parse(u?.reofferedAt ?? '');
     if (u && again && f.now - again >= UNDECIDED_STALL_MS) {
       const mins = Math.round((f.now - (Date.parse(u.since) || again)) / 60_000);
-      return { state: 'stalled', why: `undecided for ${mins} min: ${f.dispatcherLimited ? `${f.dispatcherLimited} (w5921), so nothing decides it before then` : `its [work request] went to the dispatcher when it was filed and again ${ago(u.reofferedAt, f.now)}, and it has not decided it`}` };
+      return { state: 'stalled', why: `undecided for ${mins} min: ${f.dispatcherLimited ? `${f.dispatcherLimited} (w5921), so nothing decides it before then` : `its [work request] went to the dispatcher when it was filed and again ${ago(u.lastOfferAt ?? u.reofferedAt, f.now)}${(u.offers ?? 1) > 1 ? ` (${u.offers} times)` : ''}, and it has not decided it`}` };
     }
     // w5921: a dispatcher whose every turn ends on the usage limit decides nothing: say so, past the bound as Stalled.
     if (f.dispatcherLimited) {

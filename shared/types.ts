@@ -2965,10 +2965,11 @@ export interface WorkItem {
   crashHolds?: CrashHold[];
   /**
    * w2217 (w2192 sat 3 h as "the dispatcher has it to decide"): how long it has sat undecided, status `new`. `since`: when
-   * the blocker watch first saw it so (its updatedAt then); `reofferedAt`: when FF Factory offered it to the dispatcher again,
-   * once, past UNDECIDED_BOUND_MS (shared/workState.ts). Cleared when it leaves `new`.
+   * the blocker watch first saw it so (its updatedAt then); `reofferedAt`: when FF Factory first offered it to the dispatcher
+   * again, past UNDECIDED_BOUND_MS (shared/workState.ts; Stalled counts from it); w8685: `lastOfferAt` its latest such offer
+   * and `offers` how many, one every UNDECIDED_BOUND_MS while it stays undecided. Cleared when it leaves `new`.
    */
-  undecided?: { since: string; reofferedAt?: string };
+  undecided?: { since: string; reofferedAt?: string; lastOfferAt?: string; offers?: number };
   /** The computers the dispatcher said can take it when it queued it for capacity (decide_work queue `needs`, w643). */
   queuedFor?: { at: string; needs?: string[] };
   /**
