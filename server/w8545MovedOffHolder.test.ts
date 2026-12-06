@@ -169,3 +169,28 @@ test('w8545 review 4: the worker holding a moved request that tells how it reach
   assert.equal(onRequest(store.work.get('w1')!, b), true, 'X moved off before b was put on it: no hand-over');
   assert.equal(handedAway(store.work.get('w1')!), undefined);
 });
+
+test('w8545 (w8500): a stand-down session that says "moved to worker X" lets the request go, so X\'s DONE closes it', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  // 23:40: w8500 moved from its worker (here a) to e85161c5 (here b) on m3.
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved to m3: beast offline (w2544)');
+  store.putWork(w);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  // 00:00: a stand-down session (1972c6ad, here a again) was put on w1 beside b, which stayed on it.
+  await new Promise((res) => setTimeout(res, 20));
+  o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  assert.equal(onRequest(store.work.get('w1')!, b), true);
+  // 00:01: it pushed nothing and said so.
+  o.workerTurnEnded(store.sessions.get(a)!, `I've stood down; nothing was unpushed.\n\nw1: still open: moved to worker ${b} on m3; this BEAST session is standing down`);
+  assert.equal(onRequest(store.work.get('w1')!, a), false, 'the stand-down session let w1 go');
+  assert.equal(onRequest(store.work.get('w1')!, b), true, 'b keeps w1');
+  assert.equal(handedAway(store.work.get('w1')!), undefined, 'b holds it: nothing to flag');
+  // 05:11: b's DONE closes w1, with no "still on it" for the stand-down session.
+  o.workerTurnEnded(store.sessions.get(b)!, 'Merged on green.\n\nDONE: w1\nLearned: nothing new');
+  const after = store.work.get('w1')!;
+  assert.doesNotMatch(after.log.join('\n'), /still on it/, after.log.join('\n'));
+  assert.equal(after.status, 'done', after.log.slice(-5).join('\n'));
+});

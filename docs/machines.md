@@ -3743,7 +3743,9 @@ LothDesktop and Beast, not just when BEAST is full").
       one-worker check (`workersOn`) or this refusal, even after X is put back on it. That holds after a `session: "new"` restart in
       the same sandbox too: the restarted worker holds it. At 00:00Z on 2026-12-06 a "Stand down" for w8487's moved
       worker c25439db started 454c2019 in beast/agent8, the w2079 move then took w8487 off its current worker 1d9bd364
-      on m3 ("its worker 454c2019 works on it"), and 454c2019 ended "handed to 1d9bd364": nobody held it for 3 h.
+      on m3 ("its worker 454c2019 works on it"), and 454c2019 ended "handed to 1d9bd364": nobody held it for 3 h. "Moved to
+      worker X" and "passed to worker X" hand over the same way: w8500's stand-down session 1972c6ad ended 00:01Z "still
+      open: moved to worker e85161c5 on m3", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
     - Warn only (lothsahn's lockout rule): a worker whose work moved off it (`movedAway`) and that its daemon's hello still
       reports live, or that a resume after a drop would wake, is journalled and reported "[machines] … (w5942, warn only)"
       (`Machines.warnMovedAway`). On 2026-11-25 beast came back at 06:20:26Z still running d732483b and 847ebd50 while w5869

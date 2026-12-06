@@ -817,7 +817,9 @@ export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong:
  * the hand-over: "w8487: still open: handed to worker 1d9bd364 on m3", "still open: handed it back to session `1d9bd364`",
  * "still open: handed over to the new worker on m3 (1d9bd364)". Anything before "handed" ("should be handed", "not handed",
  * "if it is handed") or a question mark before the id is no hand-over, so a guess never takes a request off its worker.
- * w8487's stand-down session 454c2019 ended at 00:02Z on 2026-12-06 with that first line.
+ * w8487's stand-down session 454c2019 ended at 00:02Z on 2026-12-06 with that first line. "moved to worker X" and "passed
+ * to worker X" hand over too: w8500's stand-down session 1972c6ad ended at 00:01Z with "w8500: still open: moved to worker
+ * e85161c5 on m3; this BEAST session is standing down", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
  */
 export function handedOnTo(text: string, wid: string): string | undefined {
   const line = stillOpenIn(text).get(wid.toLowerCase());
@@ -826,7 +828,7 @@ export function handedOnTo(text: string, wid: string): string | undefined {
     .replace(/^.*?\b(?:still open|not[ -]done)\b[*_`]*\s*[:—–-]?\s*/i, '')
     .replace(/^[*_`]*w\d+[*_`]*\s*[:—–-]?\s*/i, '')
     .replace(/^[*_`]*(?:still open|not done)\b[*_`]*\s*[:—–-]?\s*/i, '');
-  const m = /^[*_`\s]*(?:it (?:was|is|has been) |was |has been )?handed(?: it)?(?: back| over| on| off)? to\b([^.;?\n]{0,60}?)[`(]?\b([0-9a-f]{8})\b/i.exec(detail);
+  const m = /^[*_`\s]*(?:it (?:was|is|has been) |was |has been )?(?:handed|moved|passed)(?: it)?(?: back| over| on| off)? to\b([^.;?\n]{0,60}?)[`(]?\b([0-9a-f]{8})\b/i.exec(detail);
   // "handed to me from worker X", "handed to this session by X": how it reached the reporter, not where it went.
   if (!m || /\b(?:me|us|this session|from|by)\b/i.test(m[1]!)) return undefined;
   return m[2]!.toLowerCase();
