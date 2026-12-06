@@ -1666,11 +1666,12 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
     retryRescuePushes(d, st);
     for (const s of st.slots) {
       if (!s.holder || s.holder === d.session) continue;
-      const f = slotFree(d, s, c);
-      if (!f.free) continue;
       // w8597: a running holder's slot only when another worker asks for one and none is free (the contended limits), so the
-      // next take in line gets it within a poll; else it is left to the next take, as before
-      if (!d.session && holderRuns(d, s.holder) && !f.contended) continue;
+      // next take in line gets it within a poll; else it is left to the next take, as before (and not judged: its git checks)
+      const runs = !d.session && holderRuns(d, s.holder);
+      if (runs && !c.contended) continue;
+      const f = slotFree(d, s, c);
+      if (!f.free || (runs && !f.contended)) continue;
       if (f.rescue) {
         // w7100: a rescue refused (enforce) or failed skips this slot, still held with its work, and the sweep goes on.
         try {
