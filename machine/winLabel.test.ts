@@ -70,7 +70,14 @@ function labels(root: string): string[] {
 }
 
 /** A small plugins-like tree: files and folders three deep, an empty folder, a dot file. */
-function fill(root: string): void {
+function fill(root: string, link = false): void {
+  if (link) {
+    // A junction a worker could have planted, to a folder beside the tree: named and labelled around, never through.
+    fs.mkdirSync(`${root}-out`);
+    fs.writeFileSync(`${root}-out/theirs.txt`, 'x');
+    fs.mkdirSync(path.join(root, 'cache', 'b'), { recursive: true });
+    fs.symlinkSync(`${root}-out`, path.join(root, 'cache', 'b', 'link'), 'junction');
+  }
   for (const d of ['cache/a/1.0', 'cache/b', 'marketplaces/m/.git', 'empty']) fs.mkdirSync(path.join(root, d), { recursive: true });
   for (const f of ['installed_plugins.json', '.hidden', 'cache/a/1.0/skill.md', 'cache/a/1.0/run.py', 'cache/b/x.txt', 'marketplaces/m/.git/HEAD', 'marketplaces/m/readme.md']) fs.writeFileSync(path.join(root, f), 'x');
 }
@@ -118,7 +125,10 @@ function compare(t: { after: (fn: () => void) => void; diagnostic: (s: string) =
     fs.mkdirSync(r);
     prepare(r);
   }
-  const same = (what: string) => assert.deepEqual(labels(b).map((l) => l.replace(b, a)), labels(a), `${name}: ${what}`);
+  const same = (what: string) => {
+    assert.deepEqual(labels(b).map((l) => l.replace(b, a)), labels(a), `${name}: ${what}`);
+    if (fs.existsSync(`${a}-out`)) assert.deepEqual(labels(`${b}-out`).map((l) => l.replace(`${b}-out`, `${a}-out`)), labels(`${a}-out`), `${name}: ${what}, beyond the junction`);
+  };
   same('prepared alike');
   for (const w of walks) {
     const was = classic(a, w);
@@ -155,7 +165,12 @@ test('w8730: walks one level down (untrusted to Low) leave the labels icacls lea
     fill(root);
     for (const l of ask(entries(root).map((r) => `S\tuntrusted\t${path.join(root, r)}`))) assert.match(l, /^0\t/);
   };
-  for (const [name, prepare] of [['inherited', inherited], ['explicit', explicit]] as const) {
+  // As inherited, with a junction in cache/b to a folder beside the tree (labelled alike before the walks).
+  const linked = (root: string) => {
+    assert.match(ask([`S	(OI)(CI)untrusted	${root}`])[0], /^0	/);
+    fill(root, true);
+  };
+  for (const [name, prepare] of [['inherited', inherited], ['explicit', explicit], ['with a junction', linked]] as const) {
     compare(t, `${name}, bottom up as the seed's walk to Low`, prepare, [{ level: 'low', fresh: true }]);
     compare(t, `${name}, top down as the walk to Medium`, prepare, [{ level: 'medium', to: 'low' }]);
     compare(t, `${name}, to Low and back as two seeds`, prepare, [{ level: 'low', fresh: true }, { level: 'medium', to: 'low' }, { level: 'low', fresh: true }]);
@@ -197,4 +212,24 @@ test('w8730: the helper never labels through a junction, where icacls does', { s
   assert.equal(n, 1);
   assert.deepEqual(found, [path.join(tree, 'link')]);
   assert.deepEqual(labels(outside), before, 'nothing outside the tree was labelled');
+});
+
+test('w8730: a helper that stops part way through a walk to Low still has every link named (review w8730)', { skip }, (t) => {
+  // root\a\b\link: the calls go a\b's file first, then a\*, which makes a\b Low; the walk after a failure skips a Low
+  // folder, so only the first walk's list can name the link in it.
+  for (const k of [0, 1, 2, 3, 4]) {
+    const tree = path.join(tmpDir('w8730-', t), 'tree');
+    fs.mkdirSync(path.join(tree, 'a', 'b'), { recursive: true });
+    fs.mkdirSync(path.join(tree, 'c'));
+    fs.mkdirSync(`${tree}-out`);
+    fs.writeFileSync(path.join(tree, 'a', 'b', 'z.txt'), 'x');
+    fs.symlinkSync(`${tree}-out`, path.join(tree, 'a', 'b', 'link'), 'junction');
+    const real = helperBatch(helper(), () => undefined);
+    const partial: LabelBatch = (calls) => (real(calls.slice(0, k)), false);
+    const found: string[] = [];
+    const n = labelTreeSync(tree, 'low', icacls, undefined, found, undefined, { fresh: true, oneCall: true, batch: partial });
+    assert.deepEqual(found, [path.join(tree, 'a', 'b', 'link')], `${k} labels set before the failure`);
+    assert.equal(n, 1);
+    assert.match(icacls([tree]).out, /Low Mandatory Level/, 'icacls finished the walk');
+  }
 });

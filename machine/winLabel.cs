@@ -32,7 +32,7 @@ public static class FFLabel {
   const uint LABEL = 0x10;
   const uint DIRECTORY = 0x10, REPARSE_POINT = 0x400;
   const int SE_FILE_OBJECT = 1;
-  const int ERROR_INVALID_PARAMETER = 87, ERROR_REPARSE_POINT = 4390;
+  const int ERROR_INVALID_PARAMETER = 87, ERROR_NO_MORE_FILES = 18, ERROR_INVALID_NAME = 123, ERROR_REPARSE_POINT = 4390;
 
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern SafeFileHandle CreateFileW(string n, uint access, uint share, IntPtr sa, uint create, uint flags, IntPtr t);
@@ -82,7 +82,8 @@ public static class FFLabel {
     return new Failed(code, path + ": " + new Win32Exception(code).Message);
   }
 
-  // `\\?\` so a long path, and a name CreateFile would trim (a dot or a space at its end), open as they are written.
+  // `\\?\` so a long path opens. A path given without it goes through GetFullPath first, which trims a dot or a space at its
+  // end: the walks never send such a name, and the entries of `<folder>\*` are joined to a path that already has it.
   static string Long(string p) {
     if (p.StartsWith(@"\\?\")) return p;
     if (p.StartsWith(@"\\")) return @"\\?\UNC\" + p.Substring(2);
@@ -168,6 +169,9 @@ public static class FFLabel {
       do {
         if (d.name != "." && d.name != "..") names.Add(d.name);
       } while (FindNextFileW(find, out d));
+      // A listing that stopped early is a failure, not a shorter folder: what it missed would keep its label (review w8730).
+      int last = Marshal.GetLastWin32Error();
+      if (last != ERROR_NO_MORE_FILES) throw Win32(last, dir);
     } finally {
       FindClose(find);
     }
@@ -182,8 +186,12 @@ public static class FFLabel {
       if (target.EndsWith(@"\*")) {
         string dir = target.Substring(0, target.Length - 2);
         int n = 0;
+        // Each entry by its exact name, joined to the folder's \\?\ path (so nothing trims it), and a name Windows would open
+        // as another (a dot or a space at its end) refused: the walks never hand on a folder holding one (review w8730).
+        string full = Long(dir);
         foreach (string name in Entries(dir)) {
-          SetOne(dir + @"\" + name, f[1]);
+          if (name.EndsWith(".") || name.EndsWith(" ")) throw new Failed(ERROR_INVALID_NAME, dir + @"\" + name + ": a name ending in a dot or a space; not labelled");
+          SetOne(full + @"\" + name, f[1]);
           n++;
         }
         return n.ToString();

@@ -186,7 +186,7 @@ export const helperBatch =
     if (calls.some((c) => /[\t\r\n]/.test(c.target) || /[\t\r\n]/.test(c.label))) return false;
     try {
       labelLaunches.helper++;
-      const r = spawnSync(exe, [], { input: calls.map((c) => `S\t${c.label}\t${c.target}\n`).join(''), encoding: 'utf8', windowsHide: true, timeout: HELPER_MS, maxBuffer: 64 * 1024 * 1024 });
+      const r = spawnSync(exe, [], { cwd: path.dirname(exe), input: calls.map((c) => `S\t${c.label}\t${c.target}\n`).join(''), encoding: 'utf8', windowsHide: true, timeout: HELPER_MS, maxBuffer: 64 * 1024 * 1024 });
       const lines = (r.stdout ?? '').split(/\r?\n/).filter(Boolean);
       if (r.status === 0 && lines.length === calls.length && lines.every((l) => l.startsWith('0\t'))) return true;
       const bad = lines.find((l) => !l.startsWith('0\t'));
@@ -289,12 +289,17 @@ function labelLowBatched(root: string, account: string | undefined, found: strin
     else all = false;
     return { code: 0, out: '' };
   });
-  if (all && batch(calls)) {
-    found?.push(...links);
-    odd?.push(...tricks);
-    return n;
-  }
-  return runSteps(labelTreeSteps(root, 'low', account, found, odd, { ...opts, fresh: false }), icacls);
+  // What the walk found while all of it was Medium is reported whatever happens next: a walk that is not fresh skips the
+  // folders the helper already made Low, so it would not see a link in one (review w8730).
+  found?.push(...links);
+  odd?.push(...tricks);
+  if (all && batch(calls)) return n;
+  const more: string[] = [];
+  const moreOdd: string[] = [];
+  const m = runSteps(labelTreeSteps(root, 'low', account, more, moreOdd, { ...opts, fresh: false }), icacls);
+  found?.push(...more.filter((p) => !links.includes(p)));
+  odd?.push(...moreOdd.filter((p) => !tricks.includes(p)));
+  return Math.max(n, m);
 }
 
 /**
