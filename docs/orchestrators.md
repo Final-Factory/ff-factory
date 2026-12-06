@@ -2100,9 +2100,12 @@ were the vSync findings?" for w3639 had meant reading two workers' transcripts: 
 characters, a log line at 300, and the first worker's findings were gone once the second took the request.
 
 - **Worker reports, kept by the server.** Every report a worker (or the ops worker) ends a turn with joins the record of
-  each request that turn was on (only the ones it names, when it names some), whole up to 3,000 characters
-  (`Orchestrators.workerTurnEnded`, `server/findings.ts`). The record is on the request, so a hand-off or a move keeps
-  the earlier worker's reports. It stays under 9,000 characters: older reports shrink to their first 600 characters (the
+  each request that turn was on (only the ones it names, when it names some), whole up to 6,000 characters
+  (`Orchestrators.workerTurnEnded`, `server/findings.ts`); a longer one keeps its head and its last lines from a line start:
+  from its first request status line (still open, paused, DONE) in the last 2,000 characters (`FINDING_TAIL_MAX`), else
+  up to its last 800 (`FINDING_TAIL`), where its DONE, still-open and Learned lines are (w8662, lothsahn: 3,000 "cuts reviewers' lists", and
+  cut from the head it lost the still-open line the hand-over flag below reads). The record is on the request, so a
+  hand-off or a move keeps the earlier worker's reports. It stays under 15,000 characters: older reports shrink to their first 600 characters (the
   TL;DR) and then the oldest go, each worker's first report after its later ones.
 - **The final outcome, written by every close.** `Store.putWork`, the one place a request is saved, writes
   `finalOutcome` whenever the request is closed (done, cancelled, rejected, merged), whatever closed it: a DONE, a
@@ -2336,14 +2339,15 @@ stalled. Ben's requests are included. In this order, the first that fits applies
 rules above, a request whose last worker report hands it to worker X (its own still-open line starts with the hand-over:
 "w8487: still open: handed to worker X", "still open: handed over to the new worker on m3 (X)"; `handedOnTo`: anything
 before "handed", such as "not", "should be" or "if it is", a question mark before X, or "me", "from" or "by" between
-them, is no hand-over; a reporter still on it counts only when it is the request's rescue session, `isRescueSession`, and not mid-turn; X a worker it
-was moved off, not a date or a commit) while X is not on it and no other worker with work left is, and the request not
+them, is no hand-over; a reporter still on it counts only when it is the request's rescue session, `isRescueSession`, and not mid-turn, and is read by
+the test its release uses, `plainHandOverTo` (w8661), so a line that keeps the work ("I merge after") is no hand-over; X a worker it
+was moved off, not a date or a commit) while X is not on it (one moved off and linked again since is on it) and no other worker with work left is, and the request not
 handed back to the queue, is flagged once
 per report (`LedgerSweep.handedAwayStep`, `handedAway`; `data/ledger.json` `handedNoted`): a `ledger cleanup: its last
 report (worker …) says it was handed to worker X, but X is not on it … (w8545)` line in its log, a note for its people,
 and a `[ledger cleanup]` notice for the dispatcher to place it again (start_agent with its work_id, or `decide_work` id,
-action link, session_ids [X] and a note, then message_agent X). The reporter itself was taken off it when its report was
-kept (machines.md, w8545), so it holds it no more either. w8487's stand-down session 454c2019 ended at
+action link, session_ids [X] and a note, then message_agent X). A rescue session reporting it was taken off it when its
+report was kept (machines.md, w8545, w8661), so it holds it no more either. w8487's stand-down session 454c2019 ended at
 00:02Z on 2026-12-06 with "still open: handed to worker 1d9bd364 on m3" after the w2079 move had taken w8487 off
 1d9bd364, and it sat Stalled for 3 h with nobody on it.
 

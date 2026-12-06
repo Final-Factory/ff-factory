@@ -3037,9 +3037,12 @@ export interface WorkItem {
    */
   movedOff?: Record<string, string>;
   /**
-   * Sessions started for it by a message for a worker it had been moved off (w8545: Agents.startFreshSession), session id to
-   * when: a stand-down or rescue session. It is never the worker the w2079 move or a message for its old worker counts as
-   * holding the request, and a report of it that hands the request on (handedOnTo) takes it off.
+   * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
+   * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a
+   * stand-down or rescue session. It is never the worker the w2079 move, a message for its old worker or a forwarded
+   * message (heirOf) counts as holding the request. Its turn end takes it off when nothing of its own is pending beside
+   * another worker, or its report hands the request on (plainHandOverTo). Only a give-back (decide_work link) clears it;
+   * a merge and a move for room carry it.
    */
   rescueSessions?: Record<string, string>;
   /**

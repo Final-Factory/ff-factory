@@ -342,26 +342,286 @@ test('w8545 review 7 (w8500 by the real route): beside a worker that said DONE f
   assert.equal(store.work.get('w1')!.status, 'done', store.work.get('w1')!.log.slice(-4).join('\n'));
 });
 
-test('w8545 review 7: a rescue session keeps the request when it hands to a worker of another request, or its line is a guess or a plan; a link or a message on purpose clears its mark', async (t) => {
-  const { store, o, sessions, dispatcher, call, a } = await started(t);
+test('w8545 review 7: a rescue session with a check-in pending keeps the request when it hands to a worker of another request, or its line is a guess or a plan; a link clears its mark, a message does not (w8661)', async (t) => {
+  const { store, o, sessions, dispatcher, call, a, agents } = await started(t);
   const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Review', title: 'Crafting window', work_id: 'w1', override_duplicate: 'w8545 test: a reviewer worker' });
   const b = /Started agent (\w+)/.exec(r0.text)![1]!;
   await until('b idle', () => sessions.get(b).info.status === 'idle');
   await call(dispatcher().info, 'stop_agent', { session_id: b });
   rescue(store, a);
+  agents.waker.schedule(a, 30, 'look at the A/B'); // w8661: something of its own pending, so only the wording counts
   const { id: other } = otherWorker(store);
-  for (const said of [`passed to worker ${other} to run the timed A/B; I merge after`, `passed to worker ${b} for review; I merge after its PASS`, `handed to worker ${b} once its computer is back`, `handed to worker ${b}? not sure`, `moved to ${b}'s branch`]) {
+  for (const said of [`passed to worker ${other} to run the timed A/B; I merge after`, `passed to worker ${b} for review; I merge after its PASS`, `handed to worker ${b} once its computer is back`, `handed to worker ${b}? not sure`, `moved to ${b}'s branch`, `passed to worker ${b} to rerun the Mac tests on beta; I merge after`, `moved to worker ${b} on m3 but it never picked the fix up, so I keep it and push the fix next turn`, `handed to worker ${b} and back to me after its review`]) {
     o.workerTurnEnded(store.sessions.get(a)!, `w1: still open: ${said}`);
     assert.equal(onRequest(store.work.get('w1')!, a), true, said);
   }
   const l = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'link', note: 'Yours.', session_ids: [a], title: 'Crafting window' });
   assert.notEqual(l.isError, true, l.text);
   assert.equal(store.work.get('w1')!.rescueSessions?.[a], undefined, 'a link clears the mark');
-  rescue(store, a);
-  const m = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Go on.', work_id: 'w1', title: 'Crafting window' });
-  assert.notEqual(m.isError, true, m.text);
-  assert.equal(store.work.get('w1')!.rescueSessions?.[a], undefined, 'a message with its work_id clears the mark');
   await until('a idle', () => sessions.get(a).info.status === 'idle');
   o.workerTurnEnded(store.sessions.get(a)!, `w1: still open: handed to worker ${b}`);
   assert.equal(onRequest(store.work.get('w1')!, a), true, 'unmarked: it keeps w1');
+});
+
+// ---- w8661: the mark on every stand-down route, kept until a deliberate give-back ----
+
+/** w1 moved off a; b took it, said DONE for its part while PR 9 is open (the w8500 shape: nobody with work left holds it). */
+async function doneBeside(t: Parameters<typeof setupOnMachine>[0]) {
+  const kit = await started(t);
+  const { store, o, sessions, dispatcher, call, a } = kit;
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved to m3: beast offline (w2544)');
+  store.putWork(w);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  const held = store.work.get('w1')!;
+  held.prs = [{ repo: 'Final-Factory/ff-factory', number: 9, state: 'open' }] as WorkItem['prs'];
+  store.putWork(held);
+  o.workerTurnEnded(store.sessions.get(b)!, 'PR #9 is green.\n\nDONE: w1\nLearned: nothing new');
+  assert.notEqual(store.work.get('w1')!.status, 'done');
+  return { ...kit, b };
+}
+
+test('w8661 item 1 and 6: the same-sandbox route (the old session resumed in place) marks it as the rescue session and says so in the log', async (t) => {
+  const { store, sessions, dispatcher, call, a, b } = await doneBeside(t);
+  const m = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down: w1 moved to m3.', work_id: 'w1', title: 'Crafting window', session: 'same', session_reason: 'its own request, moved off it' });
+  assert.notEqual(m.isError, true, m.text);
+  assert.match(m.text, /Same session/, m.text);
+  const w = store.work.get('w1')!;
+  assert.equal(onRequest(w, a), true, 'a is back on w1');
+  assert.ok(w.rescueSessions?.[a], `a marked: ${JSON.stringify(w.rescueSessions)}`);
+  assert.equal(w.rescueSessions?.[b], undefined, 'the real worker is not marked');
+  assert.match(w.log.join('\n'), new RegExp(`worker ${a} is marked as w1's rescue session \\(w8545\\): the same session`));
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+});
+
+test('w8661 item 6: the new-session route logs the mark too', async (t) => {
+  const { store, dispatcher, call, a } = await doneBeside(t);
+  const m = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down: w1 moved to m3.', work_id: 'w1', title: 'Crafting window', session: 'new', session_reason: 'a stand-down' });
+  assert.notEqual(m.isError, true, m.text);
+  const w = store.work.get('w1')!;
+  const s = Object.keys(w.rescueSessions ?? {})[0];
+  assert.ok(s, m.text);
+  assert.match(w.log.join('\n'), new RegExp(`worker ${s} is marked as w1's rescue session \\(w8545\\): a new session started by a message for worker ${a}`));
+});
+
+test('w8661 item 2: a second stand-down message with work_id to a marked session keeps its mark; decide_work link clears it', async (t) => {
+  const { store, sessions, dispatcher, call, a } = await doneBeside(t);
+  await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down.', work_id: 'w1', title: 'Crafting window', session: 'same', session_reason: 'its own request' });
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  assert.ok(store.work.get('w1')!.rescueSessions?.[a], 'marked');
+  const m = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down, again: push nothing.', work_id: 'w1', title: 'Crafting window' });
+  assert.notEqual(m.isError, true, m.text);
+  assert.ok(store.work.get('w1')!.rescueSessions?.[a], 'a second message is no give-back: still marked');
+  await until('a idle again', () => sessions.get(a).info.status === 'idle');
+  const l = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'link', note: 'Yours now.', session_ids: [a], title: 'Crafting window' });
+  assert.notEqual(l.isError, true, l.text);
+  assert.equal(store.work.get('w1')!.rescueSessions?.[a], undefined, 'a link gives it back');
+});
+
+test('w8661 item 3: a merge keeps the mark on the request it merges into, but never marks a worker that request placed itself', async (t) => {
+  const { store, o, call, chat, a } = await started(t);
+  await call(chat(BEN).info, 'request_work', { title: 'Crafting window again', brief: 'Same thing.' });
+  rescue(store, a);
+  const q = store.work.get('w1')!;
+  q.status = 'queued'; // merge takes a request not under way
+  store.putWork(q);
+  o.decide({ id: 'w1', action: 'merge', into: 'w2', note: 'it repeats w2 (test)' });
+  const t2 = store.work.get('w2')!;
+  assert.ok(t2.sessionIds.includes(a), 'a came with w1');
+  assert.ok(t2.rescueSessions?.[a], `the mark came with it: ${JSON.stringify(t2.rescueSessions)}`);
+  // A worker w2 linked itself keeps holding it, whatever w1 said of it.
+  const x = store.work.get('w1')!;
+  x.rescueSessions = { [a]: new Date().toISOString() };
+  const t3 = store.work.get('w2')!;
+  t3.rescueSessions = undefined;
+  t3.links = { ...t3.links, [a]: { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(t3);
+  x.status = 'queued';
+  store.putWork(x);
+  o.decide({ id: 'w1', action: 'merge', into: 'w2', note: 'again (test)' });
+  assert.equal(store.work.get('w2')!.rescueSessions?.[a], undefined, 'w2 placed a itself: not marked');
+});
+
+test('w8661 item 3: a rescue session moved for room is still one in its new sandbox', async (t) => {
+  const { store, agents, a } = await started(t);
+  rescue(store, a);
+  const ag = agents as unknown as { startMoved: (info: SessionInfo, w: WorkItem, to: string, why: string, hold: string, branch: string | undefined, lead: string | undefined, hb: { machine: string; sandbox?: string; why: string; note: string; how: string; to?: string }) => Promise<string> };
+  const said = await ag.startMoved(store.sessions.get(a)!, store.work.get('w1')!, 'pc', 'no room (test)', 'its computer is full', undefined, undefined, { machine: 'pc', sandbox: 'alpha', why: 'no room (test)', note: 'moved', how: 'by FF Factory', to: 'pc' });
+  const w = store.work.get('w1')!;
+  const s = w.sessionIds.find((id) => id !== a && onRequest(w, id));
+  assert.ok(s, `a new session on w1: ${said}`);
+  assert.equal(onRequest(w, a), false, 'the old one is off w1');
+  assert.ok(w.rescueSessions?.[s!], `the new session is marked: ${JSON.stringify(w.rescueSessions)}`);
+});
+
+test('w8661 item 4: a message forwarded from a worker w1 moved off goes to its real worker, never to a newer rescue session', async (t) => {
+  const { store, o, sessions, dispatcher, call, a, agents } = await started(t);
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved to m3 (w2544)');
+  store.putWork(w);
+  // b is between turns and not live, so heirOf's first pick (one at work) finds nobody and the newest worker on w1
+  // decides: without the rescue filter that is the rescue session (PR #2042 review: a live b hid it).
+  const b = 'bbbb0004';
+  const bi: SessionInfo = { id: b, kind: 'worker', title: 'w1: Crafting window', status: 'idle', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'beta' };
+  store.putSession(bi);
+  o.linkWorker('w1', bi, 'started worker bbbb0004');
+  const r: SessionInfo = { id: 'resc0001', kind: 'worker', title: 'w1: Stand down', status: 'stopped', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'alpha' };
+  store.putSession(r);
+  o.linkWorker('w1', r, 'started worker resc0001 (stand-down)');
+  rescue(store, r.id);
+  const ag = agents as unknown as { heirOf: (w: WorkItem, info: SessionInfo) => SessionInfo | undefined };
+  assert.equal(ag.heirOf(store.work.get('w1')!, store.sessions.get(a)!)?.id, b);
+});
+
+test('w8661 item 5: a rescue session that ends its turn with nothing pending lets the request go whatever its line says, so the real worker\'s DONE closes it; one with a check-in keeps it', async (t) => {
+  const { store, o, sessions, dispatcher, call, a, agents } = await doneBeside(t);
+  await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down.', work_id: 'w1', title: 'Crafting window', session: 'same', session_reason: 'its own request' });
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  assert.ok(store.work.get('w1')!.rescueSessions?.[a], 'marked');
+  // With a check-in of its own pending it keeps w1.
+  agents.waker.schedule(a, 30, 'look again');
+  o.workerTurnEnded(store.sessions.get(a)!, 'Standing down.\n\nw1: still open: standing down, nothing pushed');
+  assert.equal(onRequest(store.work.get('w1')!, a), true, 'a check-in pending: it keeps w1');
+  agents.waker.cancel(a);
+  // Nothing pending: it lets w1 go, and the merge of PR 9 closes w1 on b's DONE.
+  o.workerTurnEnded(store.sessions.get(a)!, 'Standing down.\n\nw1: still open: standing down, nothing pushed');
+  assert.equal(onRequest(store.work.get('w1')!, a), false, 'nothing pending: it let w1 go');
+  assert.match(store.work.get('w1')!.log.join('\n'), /ended its turn with nothing pending beside worker \w+ \(w8661\)/);
+  const merged = store.work.get('w1')!;
+  merged.prs = [{ repo: 'Final-Factory/ff-factory', number: 9, state: 'merged' }] as WorkItem['prs'];
+  store.putWork(merged);
+  o.recheckDone('w1', 'its PR merged');
+  assert.equal(store.work.get('w1')!.status, 'done', store.work.get('w1')!.log.slice(-4).join('\n'));
+});
+
+test('w8661 item 5: an unmarked worker that ends its turn with nothing pending keeps its request', async (t) => {
+  const { store, o, b } = await doneBeside(t);
+  const c = 'cccc0001';
+  store.putSession({ id: c, kind: 'worker', title: 'w1: Help', status: 'idle', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'gamma' });
+  o.linkWorker('w1', store.sessions.get(c)!, 'started worker cccc0001');
+  o.workerTurnEnded(store.sessions.get(c)!, 'Looked.\n\nw1: still open: standing down');
+  assert.equal(onRequest(store.work.get('w1')!, c), true, 'not marked: it keeps w1');
+  assert.ok(b);
+});
+
+test('w8662 (e): a stand-down with work_id for the worker w1 moved off, while w1\'s new worker is still starting, starts no second session', async (t) => {
+  const { store, o, agents, dispatcher, call, a } = await started(t);
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'handed back to the queue (test)');
+  store.putWork(w);
+  // The dispatcher's start_agent for w1 is in its sandbox prep (Agents.agentStarting, the state startUnderWay reads), and
+  // in the same turn it sends the old worker a stand-down.
+  const starting = (agents as unknown as { agentStarting: Map<string, string> }).agentStarting;
+  starting.set('w1', 'pc/beta');
+  const before = [...store.sessions.keys()].length;
+  const r = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down: w1 goes to a new worker.', work_id: 'w1', title: 'Crafting window' });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, new RegExp(`w1 was moved off worker ${a} .* a start_agent for it is starting it in pc/beta now \\(w8662\\)`));
+  assert.equal([...store.sessions.keys()].length, before, 'no second session');
+  assert.equal(onRequest(store.work.get('w1')!, a), false, 'w1 not put back on its old worker');
+  assert.match(store.work.get('w1')!.log.join('\n'), /was not delivered \(w8662\)/);
+  // Once that start is over (linked or failed), the w8545 rules decide as before: nobody holds it, so it starts again.
+  starting.delete('w1');
+  const r2 = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Go on with w1.', work_id: 'w1', title: 'Crafting window' });
+  assert.notEqual(r2.isError, true, r2.text);
+});
+
+test('w8662 (c, review 7 M24): a message with work_id to a worker w1 never moved off goes through beside the worker holding w1, whether it is on w1 or not', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  const b = 'bbbb0001';
+  store.putSession({ id: b, kind: 'worker', title: 'w1: Help', status: 'idle', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'beta' });
+  o.linkWorker('w1', store.sessions.get(b)!, 'started worker bbbb0001');
+  // On w1 beside b: the message is its own work.
+  const m1 = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Also label the tabs.', work_id: 'w1', title: 'Crafting window' });
+  assert.notEqual(m1.isError, true, m1.text);
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  // Only unlinked from w1, never moved off it (no movedOff entry): the w8545 refusal is not for it.
+  const w = store.work.get('w1')!;
+  w.sessionIds = w.sessionIds.filter((id) => id !== a);
+  store.putWork(w);
+  const m2 = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Back on w1: label the tabs.', work_id: 'w1', title: 'Crafting window' });
+  assert.doesNotMatch(m2.text, /w8545|w8662/, m2.text);
+  assert.notEqual(m2.isError, true, m2.text);
+});
+
+test('w8662 (f): the w8487 shape put right by re-linking the real worker: its rescue session keeps its mark, lets w1 go at its turn end, and the real worker\'s DONE closes w1', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  // 00:00Z: w8487 moved off c25439db (a, beast) to 1d9bd364 (b, m3).
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved to m3: beast offline (w2544)');
+  store.putWork(w);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  // 00:01Z: the stand-down put a back on w1 as its rescue session (as it did before w8545: the message is refused now while
+  // b has work left, so the state is set up here); 00:02Z: the w2079 move takes w1 off b for it.
+  o.linkWorker('w1', store.sessions.get(a)!, 'the stand-down session (test)');
+  rescue(store, a);
+  assert.equal(onRequest(store.work.get('w1')!, a), true);
+  o.moveOff(store.work.get('w1')!, b, `not moved (w2079): its worker ${a} works on it`);
+  assert.equal(onRequest(store.work.get('w1')!, b), false);
+  // The fix by hand: decide_work link puts b back.
+  const l = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'link', note: 'Back to its real worker.', session_ids: [b], title: 'Crafting window' });
+  assert.notEqual(l.isError, true, l.text);
+  const relinked = store.work.get('w1')!;
+  assert.equal(onRequest(relinked, b), true, 'b is on w1 again');
+  assert.ok(relinked.rescueSessions?.[a], 'linking b is no give-back to a: a stays marked');
+  // a ends its turn handing to b, which is on w1 again: it lets go, and nothing is flagged.
+  o.workerTurnEnded(store.sessions.get(a)!, `Stood down.\n\nw1: still open: handed to worker ${b} on m3`);
+  const after = store.work.get('w1')!;
+  assert.equal(onRequest(after, a), false, 'a let w1 go');
+  assert.equal(handedAway(after), undefined, 'b holds it: no hand-over flag');
+  o.workerTurnEnded(store.sessions.get(b)!, 'Merged.\n\nDONE: w1\nLearned: nothing new');
+  assert.equal(store.work.get('w1')!.status, 'done', store.work.get('w1')!.log.slice(-4).join('\n'));
+});
+
+test('PR #2042 review: a rescue session that asks a person something this turn keeps the request', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await doneBeside(t);
+  await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down.', work_id: 'w1', title: 'Crafting window', session: 'same', session_reason: 'its own request' });
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  assert.ok(store.work.get('w1')!.rescueSessions?.[a], 'marked');
+  // Its still-open line waits on a person: needsYou is not filled in yet when workerTurnEnded reads it.
+  o.workerTurnEnded(store.sessions.get(a)!, 'Asked Ben.\n\nw1: still open: waiting on Ben to approve the rollback');
+  assert.equal(onRequest(store.work.get('w1')!, a), true, 'a question in its line: it keeps w1');
+  // Its waiting_on_person (waitingOn) with a line that names no person.
+  const s = store.sessions.get(a)!;
+  s.waitingOn = { who: 'Ben', what: 'approve the rollback', at: new Date().toISOString(), request: 'w1' };
+  store.putSession(s);
+  o.workerTurnEnded(store.sessions.get(a)!, 'Standing down.\n\nw1: still open: standing down');
+  assert.equal(onRequest(store.work.get('w1')!, a), true, 'waiting_on_person: it keeps w1');
+  delete s.waitingOn;
+  store.putSession(s);
+  o.workerTurnEnded(store.sessions.get(a)!, 'Standing down.\n\nw1: still open: standing down');
+  assert.equal(onRequest(store.work.get('w1')!, a), false, 'nothing pending: it lets w1 go');
+});
+
+test('PR #2042 review: a rescue session is nobody to be beside, so a message for the old worker next to it alone marks nothing', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved to m3 (w2544)');
+  store.putWork(w);
+  const r: SessionInfo = { id: 'resc0002', kind: 'worker', title: 'w1: Stand down', status: 'idle', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'beta' };
+  store.putSession(r);
+  o.linkWorker('w1', r, 'started worker resc0002 (stand-down)');
+  rescue(store, r.id);
+  await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Go on with it.', work_id: 'w1', title: 'Crafting window', session: 'same', session_reason: 'its own request' });
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  assert.equal(onRequest(store.work.get('w1')!, a), true);
+  assert.equal(store.work.get('w1')!.rescueSessions?.[a], undefined, 'a is w1\'s worker again, not a second rescue session');
+});
+
+test('PR #2042 review: a rescue session replaced by a new session (session "new") passes its mark on', async (t) => {
+  const { store, sessions, dispatcher, call, a } = await doneBeside(t);
+  await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down.', work_id: 'w1', title: 'Crafting window', session: 'same', session_reason: 'its own request' });
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  assert.ok(store.work.get('w1')!.rescueSessions?.[a], 'marked');
+  const r = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down again.', work_id: 'w1', title: 'Crafting window', session: 'new', session_reason: 'a clean context' });
+  const n = /Started a NEW session (\w+)/.exec(r.text)?.[1];
+  assert.ok(n, r.text);
+  const w = store.work.get('w1')!;
+  assert.equal(onRequest(w, n), true);
+  assert.ok(w.rescueSessions?.[n], `the new session is the rescue session now: ${w.log.slice(-3).join(' | ')}`);
+  assert.match(w.log.join('\n'), /a new session replacing rescue session/);
 });
