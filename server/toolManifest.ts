@@ -99,6 +99,8 @@ export const TOOL_MANIFEST = {
   // machines
   list_machines: { group: 'machines', kinds: [D, P, R, O], always: [D, P, O] },
   system_status: { group: 'machines', kinds: [D, P, R, O], always: [D, P, O] },
+  // w8737: an owner's orchestrator clears a token-out mark (w1745) after a plan limit reset
+  clear_token_mark: { group: 'machines', kinds: [P] },
   add_machine: { group: 'machines', kinds: [D, R] },
   set_machine_label: { group: 'machines', kinds: [D, R] },
   hold_machine: { group: 'machines', kinds: [D] },

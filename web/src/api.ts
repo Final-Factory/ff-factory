@@ -180,7 +180,7 @@ export const api = {
   maxActivity: (limit = 200) => request<MaxEvent[]>('GET', `/api/max/activity?limit=${limit}`),
   maxInbound: () => request<(MaxInboundChannel & { items: MaxInboundItem[] })[]>('GET', '/api/max/inbound'),
   maxSeen: (alias: string) => request<{ ok: boolean }>('POST', `/api/max/inbound/${encodeURIComponent(alias)}/seen`),
-  refreshUsage: () => request<{ started: boolean; machines: number }>('POST', '/api/usage/refresh'),
+  refreshUsage: () => request<{ started: boolean; machines: number; cleared?: string[] }>('POST', '/api/usage/refresh'),
   // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
   vault: () => request<VaultView>('GET', '/api/vault'),
   // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
