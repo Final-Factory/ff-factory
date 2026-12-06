@@ -217,7 +217,7 @@ test("w5499: remove of a runner job folder a fenced worker gets EPERM on says th
   const code = await removeFolders([job], facts, NOW, (s) => void out.push(s), async () => c, new Map(), { log: path.join(root, 'removed.jsonl'), cwd: root });
   rm.mock.restore();
   assert.equal(code, 1);
-  assert.match(out.join(''), /KEEP .*\n.*a fenced worker cannot delete an FFU runner's folders \(EPERM.*the daemon's rule ffu-runner-work takes it while no job runs: by itself only after 14 days untouched, or 15 min when the disk is low, and at once on a machine_cleanup pass/);
+  assert.match(out.join(''), /KEEP .*\n.*a fenced worker cannot delete an FFU runner's folders \(EPERM.*the daemon's rule ffu-runner-work takes it while no job runs: by itself only after 14 days untouched, or 15 min when the disk is critically low .*a low or machine_cleanup pass above that line prunes/);
   assert.match(out.join(''), /On a disk clean-up request of this machine run mcp__machine__machine_cleanup yourself; on any other request it stays until then/, 'w5929: says up front how it goes, or that it stays and why');
 });
 
