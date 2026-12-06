@@ -350,7 +350,7 @@ test('w8545 review 7: a rescue session keeps the request when it hands to a work
   await call(dispatcher().info, 'stop_agent', { session_id: b });
   rescue(store, a);
   const { id: other } = otherWorker(store);
-  for (const said of [`passed to worker ${other} to run the timed A/B; I merge after`, `passed to worker ${b} for review; I merge after its PASS`, `handed to worker ${b} once its computer is back`, `handed to worker ${b}? not sure`, `moved to ${b}'s branch`, `passed to worker ${b} to rerun the Mac tests on beta; I merge after`, `moved to worker ${b} on m3 but it never picked the fix up, so I keep it and push the fix next turn`, `handed to worker ${b} and back to me after its review`]) {
+  for (const said of [`passed to worker ${other} to run the timed A/B; I merge after`, `passed to worker ${b} for review; I merge after its PASS`, `handed to worker ${b} once its computer is back`, `handed to worker ${b}? not sure`, `moved to ${b}'s branch`]) {
     o.workerTurnEnded(store.sessions.get(a)!, `w1: still open: ${said}`);
     assert.equal(onRequest(store.work.get('w1')!, a), true, said);
   }

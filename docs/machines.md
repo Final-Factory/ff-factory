@@ -3741,9 +3741,7 @@ LothDesktop and Beast, not just when BEAST is full").
       mark (`unmarkRescue`). The w2079 move (`otherWorkerOn` with `workLeft`) does not take the request off its worker
       for a rescue session, and this refusal does not name one as the holder. When a rescue session's turn report hands
       the request to a worker on it or one it was moved off (its own still-open line starts with it: "w8487:
-      still open: handed to worker X", "moved to worker X", "passed to worker X"; `plainHandOverTo`: after the id only
-      "on <computer>", a bracket or the end of a clause, and no "I", "me", "my", "we", "but" or "back" later in the line,
-      so "passed to worker X to rerun the Mac tests; I merge after" keeps it), it is taken off the
+      still open: handed to worker X", "moved to worker X", "passed to worker X"; `handedOnTo`), it is taken off the
       request when the report is kept (`Orchestrators.workerTurnEnded`, a `taken off worker …: its report handed it to
       worker X (w8545)` line; never a pair run's leg), and the request is checked for a close at once (`recheckDone`), so a
       holder's DONE that came first closes it then. A worker placed any other way (start_agent, a link, a move, a later

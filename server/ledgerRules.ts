@@ -822,25 +822,6 @@ export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong:
  * e85161c5 on m3; this BEAST session is standing down", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
  */
 export function handedOnTo(text: string, wid: string): string | undefined {
-  return handOver(text, wid)?.to;
-}
-
-/**
- * handedOnTo, held to the plain form a stand-down writes (w8545 review 7), for letting a rescue session go: after the id only
- * "on <computer>", a bracket, or the end of a clause, and nothing later in the line that keeps the request with the reporter
- * ("I", "me", "my", "we", "but", "back"). "moved to worker X on m3; this BEAST session is standing down" and "handed to worker
- * X on m3" hand over; "passed to worker X to rerun the Mac tests; I merge after" and "moved to worker X on m3 but it never
- * picked the fix up, so I keep it" do not.
- */
-export function plainHandOverTo(text: string, wid: string): string | undefined {
-  const h = handOver(text, wid);
-  if (!h) return undefined;
-  if (!/^[`)]*(?:\s*\([^)\n]*\))?(?:\s+on [\w/.-]+)?\s*(?:$|[.;,]|\(|—|–| - )/i.test(h.after)) return undefined;
-  if (/\b(?:I|I'm|I'll|I've|I'd|me|my|mine|we|our|but|back)\b/i.test(h.after.split('\n')[0]!)) return undefined;
-  return h.to;
-}
-
-function handOver(text: string, wid: string): { to: string; after: string } | undefined {
   const line = stillOpenIn(text).get(wid.toLowerCase());
   if (!line) return undefined;
   const detail = line
@@ -854,7 +835,7 @@ function handOver(text: string, wid: string): { to: string; after: string } | un
   // "until", "unless") makes it a guess or a plan, and "for review" sends work to look at, not the request.
   const after = detail.slice(m.index + m[0].length);
   if (/^[`)]?['’]s\b/i.test(after) || /^[^.;\n]{0,80}\?/.test(after) || /^[`)]?[\s,]*(?:on [\w/-]+\s*,?\s*)?(?:once|when|if|until|unless|for (?:a )?review)\b/i.test(after)) return undefined;
-  return { to: m[2]!.toLowerCase(), after };
+  return m[2]!.toLowerCase();
 }
 
 /**
