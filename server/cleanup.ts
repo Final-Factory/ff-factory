@@ -11,6 +11,7 @@ import { LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
 import { renameAway } from './renameAway.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
+import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
 export { DEFAULT_CLEANUP, type CleanupPolicy } from './config.ts';
@@ -1013,6 +1014,7 @@ export async function staleUnityLibraries(roots: string[], minDays: number, now 
   const skip = /^(\.|node_modules$|appdata$|library$|temp$|logs$|packages$|assets$)/i;
   const mtime = async (p: string) => (await fs.promises.lstat(p).catch(() => undefined))?.mtimeMs ?? 0;
   const visit = async (dir: string, left: number) => {
+    if (guardedMediaFolder(dir, roots)) return;
     const lib = path.join(dir, 'Library');
     if (fs.existsSync(path.join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
       const st = await fs.promises.lstat(lib).catch(() => undefined);
@@ -1024,7 +1026,7 @@ export async function staleUnityLibraries(roots: string[], minDays: number, now 
       return;
     }
     if (left <= 0) return;
-    for (const e of await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [] as fs.Dirent[])) {
+    for (const e of await homeWalkEntries(dir, { roots })) {
       if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
     }
   };

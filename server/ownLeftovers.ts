@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
+import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 
 /**
@@ -396,6 +397,7 @@ export async function unityVersionsInUse(o: { projects: string[]; clones: string
   const recent = (o.recentDays ?? OWN_LEFTOVER_DEFAULTS.recentProjectDays) * DAY;
   const skip = /^(\.|node_modules$|appdata$|library$|temp$|logs$|packages$|assets$)/i;
   const visit = async (dir: string, left: number) => {
+    if (guardedMediaFolder(dir, roots)) return;
     const pv = path.join(dir, 'ProjectSettings', 'ProjectVersion.txt');
     if (fs.existsSync(pv)) {
       let newest = Math.max(await mtime(path.join(dir, 'Library')), await mtime(path.join(dir, 'Temp')), await mtime(path.join(dir, 'Logs')), await mtime(path.join(dir, 'UserSettings')));
@@ -404,9 +406,10 @@ export async function unityVersionsInUse(o: { projects: string[]; clones: string
       return;
     }
     if (left <= 0) return;
-    for (const e of await children(dir)) if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
+    for (const e of await homeWalkEntries(dir, { roots })) if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
   };
-  for (const r of new Set(o.recentRoots)) await visit(r, 3);
+  const roots = [...new Set(o.recentRoots)];
+  for (const r of roots) await visit(r, 3);
   return out;
 }
 
