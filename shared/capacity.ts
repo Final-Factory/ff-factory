@@ -613,16 +613,18 @@ const LOAD_WORDS: readonly RegExp[] = [
   /\bload[- ](test|tests|testing)\b/gi,
   /\bcpu[- ]saturat\w*/gi,
   /\bfull[- ]core (load|run|runs|test)\b/gi,
-  /\b(busy[- ]loop|cpu hog)s?\b/gi,
+  /\b(run|runs|running|start|starts|starting|launch|launches) (a |an |the )?(\w+ )?(busy[- ]loops?|cpu hogs?|hogs?)\b/gi,
 ];
+/** w8509 second review: a benchmark of non-game work (cargo bench, criterion), which no timed mark catches. */
+const BENCH_WORDS: readonly RegExp[] = [/\bcargo bench\b/gi, /\bcriterion\b/gi, /\b(run|runs|running) (the |a |an )?(\w+ )?bench(mark)?(s|es)?\b/gi];
 /** A load test word that is a save, scene or asset load's test, not a load test. */
-const NOT_LOAD_BEFORE = /\b(save|saves|saved|scene|asset|level|map|file|config|mod|world|game)s?\s*(\/|-|and)?\s*$/i;
+const NOT_LOAD_BEFORE = /\b(save|saves|saved|scene|asset|level|map|file|config|mod|world)s?\s*(\/|-|and)?\s*$/i;
 /** A load test ruled out in its own clause: "avoid", "no", "never", "without", "not", "don't". */
-const RULED_OUT_BEFORE = /\b(avoid\w*|no|never|without|not|don'?t|do not|instead of)\b[^.;:!?\n]*$/i;
+const RULED_OUT_BEFORE = /\b(avoid\w*|no|never|without|not|don'?t|do not|instead of)\b[^.;:!?\n,]*$/i;
 
-function namesLoadTest(t: string | undefined): boolean {
+function namesLoadTest(t: string | undefined, words: readonly RegExp[] = LOAD_WORDS): boolean {
   if (!t) return false;
-  for (const re of LOAD_WORDS) {
+  for (const re of words) {
     for (const m of t.matchAll(re)) {
       const before = t.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0);
       if (/^load/i.test(m[0]) && NOT_LOAD_BEFORE.test(before)) continue;
@@ -642,6 +644,8 @@ function namesLoadTest(t: string | undefined): boolean {
 export function loadWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): string | undefined {
   const words = [w?.title, w?.brief, ...(w?.notes ?? []).map((n) => n.text), text];
   if (words.some((t) => namesLoadTest(t))) return 'a load, stress, soak or CPU-saturation test';
+  // a game-repo benchmark is timed work (noGpuWork); another repo's (cargo bench) pins the CPU like a load test
+  if (w?.needs !== 'game' && words.some((t) => namesLoadTest(t, BENCH_WORDS))) return 'a benchmark run (cargo bench or the like)';
   return undefined;
 }
 

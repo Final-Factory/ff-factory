@@ -81,6 +81,9 @@ test('w8509: barredWorkOf: noBuildWork first, then noGpuWork, then noLoadTests; 
   for (const brief of ['run a soak test of the relay overnight', 'load test the portal with 200 clients', 'a CPU saturation run on all cores', 'start a busy-loop on every core'])
     assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ brief }) as W)?.key, 'noLoadTests', brief);
   assert.equal(barredWorkOf({ noLoadTests: 'c' }, undefined, 'run the stress test for an hour')?.key, 'noLoadTests', "a start's prompt counts without a request");
+  for (const brief of ['run cargo bench on the solver for an hour', 'run the criterion benchmarks across all cores', 'If the relay does not crash, run a soak test overnight', 'Run a game load test with 8 players'])
+    assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ repo: 'Final-Factory/ffu', brief }) as W)?.key, 'noLoadTests', brief);
+  assert.equal(barredWorkOf({ noLoadTests: 'c' }, work({ needs: 'game', brief: 'Fix BenchmarkRunner and run the benchmarks' }) as W), undefined, 'a game benchmark is timed work, not a load test');
 });
 
 test('w8509 review: ordinary game and build work naming saves, loads, benchmarks or a ruled-out load test still goes to BEAST', () => {
@@ -94,6 +97,8 @@ test('w8509 review: ordinary game and build work naming saves, loads, benchmarks
     { needs: 'game', title: 'the scene load runs slow', brief: 'profile the scene load' },
     { needs: 'game', title: 'pathing fix', brief: 'avoid load tests on beast; EditMode tests only' },
     { needs: 'game', title: 'parser fix', brief: 'no stress tests here, just the unit tests' },
+    { needs: 'game', title: 'the CPU hog fix', brief: 'make the busy loop yield' },
+    { needs: 'game', title: 'poller', brief: 'remove the busy-loop in the poller' },
   ];
   for (const o of ok) assert.equal(unfitWhy(work(o) as W, 'beast', fit), undefined, JSON.stringify(o));
 });

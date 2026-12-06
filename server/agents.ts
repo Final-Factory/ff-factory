@@ -5186,7 +5186,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6774 (review w6773, nit 4): placed as start_agent places it: where its .github/workflows push is allowed, and a Live
     // view, a player build or timed work on the computers that come first for it.
     const workflows = changesWorkflows(`${w.title}\n${w.brief}\n${w.repo ?? ''}\n`);
-    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => !pin?.ids?.length || namesMachine(pin.ids, p.id));
+    // w8509 second review: never a computer whose work settings bar it (startMoved would refuse it, and the restart wait 10 minutes)
+    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
     const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isCargoRepo(w.repo) && !w.pair), kind, workflows, first);

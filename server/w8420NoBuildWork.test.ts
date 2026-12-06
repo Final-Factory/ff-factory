@@ -52,7 +52,7 @@ test('w8420, w8509: the noBuildWork setting reads any id case and bars timed wor
 test('w8420: no game room on LothLaptop (so no game placement, room move or away move goes there); agent room stays', () => {
   const p = laptop();
   assert.equal(hasRoom(p), false);
-  assert.ok(busyReasons(p).some((r) => /takes no build or test work \(lothsahn/.test(r)), busyReasons(p).join('; '));
+  assert.ok(busyReasons(p).some((r) => /takes no build or test work \(test: the noBuildWork/.test(r)), busyReasons(p).join('; '));
   assert.equal(hasAgentRoom(p), true, 'read-only agent work still has room there');
   assert.equal(pickComputer(fleet(), undefined, {}, 'game'), undefined, 'game work waits; it never names lothlaptop');
   assert.equal(pickComputer(fleet(), 'lothlaptop', {}, 'game'), undefined, 'not even as the last computer used');
@@ -116,7 +116,7 @@ test('w8420: unfitWhy keeps build, test, timed, player, Live view and window wor
   ];
   for (const [o, re] of cases) {
     const why = unfitWhy(work(o) as Parameters<typeof unfitWhy>[0], 'lothlaptop', fit);
-    assert.match(why ?? '', /^lothlaptop takes no build or test work \(lothsahn.*w8420\)+, and this is .*: only read-only agent work goes there$/, JSON.stringify(o));
+    assert.match(why ?? '', /^lothlaptop takes no build or test work \(noBuildWork: test: the noBuildWork[^)]*\), and this is .*: only read-only agent work goes there$/, JSON.stringify(o));
     assert.match(why ?? '', re, JSON.stringify(o));
     assert.equal(unfitWhy(work(o) as Parameters<typeof unfitWhy>[0], 'beast', fit) === why, false);
   }
@@ -129,7 +129,7 @@ test('w8420: the exclusion audit has a reason that keeps build work off LothLapt
   const facts = { crashHolds: [], prefs: {}, computers: [laptop()] };
   const game = exclusionReason('lothlaptop', { id: 'w1', needs: 'game', notes: [] } as never, facts);
   assert.equal(game?.kind, 'capability');
-  assert.match(game?.reason ?? '', /lothlaptop takes no build or test work \(lothsahn.*game-repo work/);
+  assert.match(game?.reason ?? '', /lothlaptop takes no build or test work \(noBuildWork: test: the noBuildWork.*game-repo work/);
   assert.equal(exclusionReason('lothlaptop', { id: 'w2', needs: 'agent', notes: [] } as never, facts), undefined);
 });
 
@@ -217,7 +217,7 @@ test('w8420 fifth review: a timed run queued for LothLaptop before the rule fail
   tr.onHello('lothlaptop', []);
   await new Promise((r) => setImmediate(r));
   assert.equal(tr.get('t1')?.state, 'failed');
-  assert.match(tr.get('t1')?.error ?? '', /^lothlaptop takes no build or test work \(lothsahn.*w8420\), so it never runs there/);
+  assert.match(tr.get('t1')?.error ?? '', /^lothlaptop takes no build or test work \(noBuildWork: test: the noBuildWork[^)]*\), so it never runs there/);
   assert.ok(!posted.includes('lothlaptop'), 'nothing is sent to it');
   assert.match(notes.join('\n'), /timed run t1 for lothlaptop FAILED before it started/);
   tr.onHello('beast', []);
