@@ -1680,7 +1680,8 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     - nothing in it two levels down changed for 2 h (`DEAD_MS`).
 
     Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
-    happens, and takes effect at the daemon's next start (its start line says the mode):
+    happens, and takes effect at the daemon's next start (its start line says the mode; from the portal: `ops_worker
+    machine_update` with `dead_slot_cache: "off"|"warn"|"on"`, w8623):
     - `"warn"` (the default) logs each dead cache once per daemon start (and again when it changes), with its size measured
       off the daemon's loop and outside the gone lane (warn removes nothing), and lists it in the
       cleanup facts (`deadSlotCaches`). `ff-leftovers` shows it as a KEEP row of kind `slot-cache` saying it is dead and
