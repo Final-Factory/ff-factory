@@ -201,12 +201,20 @@ const BLIND = 'the process list could not be read';
  * m3, 2026-12-06), so every agent's take kept its slot whole. `pgrep -lf .` (each process's pid and command line, through
  * sysctl like ps) and `lsof -R -d cwd` (each of this user's processes with its parent pid) still answer there: 412
  * processes in 0.23 s on m3. A process lsof gives no parent for (another user's) gets ppid 0: it is in no worker's tree.
- * Either tool failing, or an empty answer, is undefined (kept whole).
+ * pgrep runs with -a: without it pgrep leaves out itself and all its ancestors (the take, the agent's shell, its host).
+ * Either tool failing (killed at the timeout, over maxBuffer, or any exit but lsof's 1, which it gives when some process
+ * could not be read), or an empty answer, is undefined (kept whole). A command line with a newline in it loses what follows
+ * the newline; cargo, rustc and the linker write none, and a shell working in the slot is seen by its working folder.
  */
 async function macProcsWithoutPs(): Promise<ProcLite[] | undefined> {
-  const run = (cmd: string, args: string[]) =>
-    new Promise<string | undefined>((res) => execFile(cmd, args, { timeout: 15_000, maxBuffer: 32 * 1024 * 1024 }, (e, out) => res(e && !out ? undefined : `${out}`)));
-  const [pg, ls] = await Promise.all([run('/usr/bin/pgrep', ['-lf', '.']), run('/usr/sbin/lsof', ['-nP', '-w', '-R', '-d', 'cwd', '-FpR'])]);
+  const run = (cmd: string, args: string[], okCodes: number[]) =>
+    new Promise<string | undefined>((res) =>
+      execFile(cmd, args, { timeout: 15_000, maxBuffer: 32 * 1024 * 1024 }, (e, out) => {
+        const code = (e as { code?: unknown } | null)?.code;
+        res(!e || (typeof code === 'number' && okCodes.includes(code) && !(e as { killed?: boolean }).killed) ? `${out}` : undefined);
+      }),
+    );
+  const [pg, ls] = await Promise.all([run('/usr/bin/pgrep', ['-alf', '.'], []), run('/usr/sbin/lsof', ['-nP', '-w', '-R', '-d', 'cwd', '-FpR'], [1])]);
   if (!pg || !ls) return undefined;
   const list = pgrepLsofProcs(pg, ls);
   return list.length ? list : undefined;
