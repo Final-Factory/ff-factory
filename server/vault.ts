@@ -13,7 +13,7 @@ import { POOL_DEFAULTS, pickOrder, pickPool, reserveOf, usable, type PoolLimits,
  */
 
 export type { VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus } from '../shared/types.ts';
-export const VAULT_KINDS: readonly VaultKind[] = ['claude', 'github', 'env', 'github-app', 'gemini'];
+export const VAULT_KINDS: readonly VaultKind[] = ['claude', 'github', 'env', 'github-app', 'gemini', 'antigravity'];
 export const VAULT_ROLES: readonly VaultRole[] = ['workers', 'standing', 'releases'];
 /**
  * Variables no agent's environment gets, whatever their entry's roles (w5551): the Steam build account's credential. The
@@ -52,6 +52,33 @@ const MACHINE = /^[a-z0-9][a-z0-9-]*$/;
 const OAUTH = /^sk-ant-oat01-[A-Za-z0-9_-]{40,}$/;
 /** A Google AI Studio API key (w8013): "AIza" and 35 more characters (measured on a live key, 39 in all). */
 const GEMINI = /^AIza[0-9A-Za-z_-]{35}$/;
+
+/**
+ * An Antigravity CLI sign-in (w8013, kind antigravity): the files `agy` wrote under its HOME when a person signed in with
+ * Google on the portal (server/agySignIn.ts), as one compact JSON value `{"v":1,"files":{"<path under HOME>":"<base64>"}}`.
+ * Each path stays under .gemini/ or .config/antigravity/, with no `..`; at most 8 files and 48 KB in all.
+ */
+export const AGY_BUNDLE_MAX = 48 * 1024;
+export const AGY_FILE_PATH = /^(\.gemini\/|\.config\/antigravity\/)[A-Za-z0-9._\/-]{1,160}$/;
+export function agyBundleProblem(value: string): string | undefined {
+  const bad = 'not an Antigravity CLI sign-in (it is made by the portal\'s "Sign in with Google" on the vault page)';
+  if (value.length > AGY_BUNDLE_MAX || /\s/.test(value)) return bad;
+  let b: unknown;
+  try {
+    b = JSON.parse(value);
+  } catch {
+    return bad;
+  }
+  const files = (b as { v?: unknown; files?: unknown })?.files;
+  if ((b as { v?: unknown }).v !== 1 || !files || typeof files !== 'object' || Array.isArray(files)) return bad;
+  const entries = Object.entries(files as Record<string, unknown>);
+  if (entries.length < 1 || entries.length > 8) return bad;
+  for (const [rel, data] of entries) {
+    if (!AGY_FILE_PATH.test(rel) || rel.split('/').some((p) => p === '..' || p === '.' || p === '')) return bad;
+    if (typeof data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return bad;
+  }
+  return undefined;
+}
 const GITHUB = /^(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})$/;
 const ENV_NAME = /^[A-Z][A-Z0-9_]{1,63}$/;
 const ENV_SUFFIX = /_(?:TOKEN|KEY|SECRET|PASSWORD)$/;
@@ -85,7 +112,7 @@ export function canonicalPem(value: string): string | undefined {
 export const vaultValue = (kind: VaultKind, value: string) => (kind === 'github-app' ? (canonicalPem(value) ?? value) : value);
 
 /** The last four characters shown for a value: of a GitHub App key, its base64 body's (its footer is the same for every key). */
-export const lastFourOf = (kind: VaultKind, value: string) => (kind === 'github-app' ? value.replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, '').slice(-4) : value.slice(-4));
+export const lastFourOf = (kind: VaultKind, value: string) => (kind === 'antigravity' ? fingerprintOf(value).slice(-4) : kind === 'github-app' ? value.replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, '').slice(-4) : value.slice(-4));
 
 /** Why `value` cannot be an entry of `kind` (never quoting it), or undefined. */
 export function valueProblem(kind: VaultKind, value: string): string | undefined {
@@ -99,6 +126,7 @@ export function valueProblem(kind: VaultKind, value: string): string | undefined
     }
     return undefined;
   }
+  if (kind === 'antigravity') return agyBundleProblem(value);
   if (/\s/.test(value)) return 'the value holds whitespace (put it alone in the file, on one line)';
   if (kind === 'claude' && !OAUTH.test(value)) return 'not a Claude OAuth token (one sk-ant-oat01-… token from `claude setup-token`)';
   if (kind === 'github' && !GITHUB.test(value)) return 'not a GitHub token (ghp_, gho_, ghu_, ghs_, ghr_ or github_pat_…)';
@@ -410,7 +438,7 @@ const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.t
 export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
   if (e.disabled) return false;
   // w8013: a Gemini credential is held for a later Gemini runtime; no run, of any role, is given it yet.
-  if (e.kind === 'gemini') return false;
+  if (e.kind === 'gemini' || e.kind === 'antigravity') return false;
   if (run.role !== 'orchestrator') {
     if (!e.roles.includes(run.role === 'ops' ? 'workers' : run.role)) return false;
     if (run.role !== 'ops' && !e.machines.includes('*') && !e.machines.some((m) => same(m, run.machineId))) return false;
@@ -602,7 +630,7 @@ export class Vault {
     const app = appProblem(i.kind, i, adding, name);
     if (app) throw new Error(app);
     if (i.email !== undefined && i.email !== '') {
-      if (i.kind !== 'claude' && i.kind !== 'gemini') throw new Error('an email is only for a Claude token or a Gemini credential (the account it belongs to)');
+      if (i.kind !== 'claude' && i.kind !== 'gemini' && i.kind !== 'antigravity') throw new Error('an email is only for a Claude token or a Gemini credential (the account it belongs to)');
       const why = emailProblem(i.email);
       if (why) throw new Error(why);
     }
@@ -791,6 +819,17 @@ export class Vault {
     const { key } = this.key();
     if (!key) return false;
     return this.data.entries.some((e) => e.kind === 'claude' && !e.disabled && same(e.owner, person) && !!this.open(key, e));
+  }
+
+  /** Every enabled Antigravity CLI sign-in the key opens, with its bundle: the daily check's list (server/agyAccounts.ts, w8013). */
+  agySignIns(): { entry: VaultEntryMeta; token: string }[] {
+    this.reload();
+    const { key } = this.key();
+    if (!key) return [];
+    return this.data.entries
+      .filter((e) => e.kind === 'antigravity' && !e.disabled)
+      .map((e) => ({ entry: this.meta(e), token: this.open(key, e) }))
+      .filter((x): x is { entry: VaultEntryMeta; token: string } => !!x.token);
   }
 
   /** Every enabled Gemini entry the key opens, with its value: the daily check's list (server/geminiAccounts.ts, w8013). */
