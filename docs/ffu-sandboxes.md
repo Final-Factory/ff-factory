@@ -479,6 +479,23 @@ cut off by daemon updates in their `regular` or `own` step (29, 36 and 59 min in
 step never ran; the targets grew to 10, 25 and 15 GB and the disk fell from 30 to 10 GB free in about an hour (w8520).
 Recovery: set it to `off` and restart the daemon; a unit swept by mistake is rebuilt by the next build in that slot.
 
+**A slot's stale units go when it changes hands (w8544).** `ffu-slot take` sweeps the slot's target right after it claims a
+slot this session did not hold (`machine/ffuSlotTakeSweep.ts`), before the new holder gets its environment: every reuse
+passes through a take (after a release, after the daemon's auto sweep frees a stale slot, a take that frees a stale holder),
+the claim keeps every other take off the slot, and the new holder has not built yet. It is `planCargoSweep` with the released
+window (1 h, `ffuSlotReleasedKeepHours`' default: units the last holder built within 1 h of its newest stay), sparing what was
+written in the last 15 min, plus `debug/incremental` once idle that long. A slot a cargo build or a program runs in is kept
+whole, as the clean-up pass keeps it. daemon.json `ffuTakeSweepMode` (every OS): `warn` (the default) logs what it would
+take, `on` takes it, `off` does nothing; the daemon sets `FF_FFU_TAKE_SWEEP` for its brokered takes and every agent, and says
+the mode in its start line. A take run outside FF Factory (no `FF_FFU_TAKE_SWEEP`) sweeps nothing. One line per take goes to the taker and to `<root>/ffu-sandboxes/take-sweep.log`: `ffu-slot take
+sweep (w8544): slotN [mode] would take|took K stale unit(s) of N, ...: E entries, G GB; plan P ms[; delete D ms]`. It runs as
+its own process with a 120 s limit, so a slow disk delays a take by at most that and never fails it. Why: the clean-up pass
+skips a slot while a build or a program runs from it and keeps 48 h of units under the cap, and m3's slots are almost always
+busy: its 02:49Z pass on 2026-12-06 planned nothing while about 10 GB of units under older hashes sat in them (w8541 took them
+by hand). Each holder builds with its own `CARGO_HOME`, which is part of cargo's unit hash, so the last holder's units are dead
+weight to the next one; a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart
+the daemon; a unit swept by mistake is rebuilt by the next build.
+
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
 `server/cleanup.ts`; the daemon's `ffuFirstAlone`, `machine/daemon.ts`): a tick at most every 15 min, a hold (a timed run)

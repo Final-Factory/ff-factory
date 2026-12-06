@@ -1760,3 +1760,22 @@ test('w8522: ffuFirstSweepMode parses on, warn and off, falls back to warn, and 
   assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 'on' }), /: on \(daemon.json ffuFirstSweepMode\)/);
   assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 1 }), /: warn \(daemon.json ffuFirstSweepMode 1 is not/);
 });
+
+test('w8544: take sweeps a slot that changed hands, once, and never one this session already held', (t) => {
+  const { root, remote } = world(t);
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { remote }); // the shared clone on the local remote, as ffuSlotMain takes the default one
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  const swept: string[] = [];
+  const b = { ...deps(root, 'bbbb2222', { live: ['bbbb2222'] }), takeSweep: (id: string) => (swept.push(id), `swept ${id}`) };
+  assert.equal(ffuSlotMain(['take'], b), 0);
+  assert.deepEqual(swept, ['slot1'], 'a slot taken from someone else is swept');
+  assert.ok(b.said.some((s) => s === 'swept slot1\n'), b.said.join(''));
+  assert.match(b.out.join(''), /^export FFU_SLOT='slot1'$/m, 'the take still prints its environment');
+  assert.doesNotMatch(b.out.join(''), /swept/, 'what the sweep said never reaches the lines eval runs');
+  assert.equal(ffuSlotMain(['take'], b), 0);
+  assert.deepEqual(swept, ['slot1'], 'a take of a slot this session holds sweeps nothing');
+  assert.equal(realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x' }).takeSweep, undefined, 'no mode set: a hand-run take sweeps nothing');
+  assert.equal(realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x', FF_FFU_TAKE_SWEEP: 'off' }).takeSweep, undefined);
+  assert.equal(typeof realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: 'x', FF_FFU_TAKE_SWEEP: 'warn' }).takeSweep, 'function');
+});

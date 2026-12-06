@@ -1,0 +1,174 @@
+/**
+ * w8544 (part of w8522): sweep an ffu slot's cargo target when the slot changes hands, before the new holder builds in it.
+ *
+ * Why: the clean-up pass's slot sweep (server/installLeftovers.ts ffuSlotTargets) skips a slot while a build or a program
+ * runs from it, and keeps every unit built within ffuSlotKeepHours (48 h) of the newest one on a pass under the cap. m3's
+ * slots are almost always busy, so its 02:49Z pass on 2026-12-06 planned nothing while about 10 GB of units under older
+ * hashes sat in them (w8541 took them by hand). Each holder builds with its own CARGO_HOME, whose path is part of cargo's
+ * metadata hash, so a new holder rebuilds every unit under new hashes and the last holder's graph is dead weight.
+ *
+ * When: on `ffu-slot take`, right after the slot is claimed (takeSlot) and before the taker gets its environment. Every reuse
+ * passes through a take: after a release, after the daemon's auto sweep frees a stale slot (machine/ffuSlotAutoSweep.ts), and
+ * a take that frees a stale holder itself. The claim already keeps every other take off the slot, and the taker has not
+ * built yet, so nothing writes the target while it is swept. A take of a slot this session already held sweeps nothing.
+ *
+ * What: planCargoSweep (server/cargoGraphSweep.ts) with the released window (ffuSlotReleasedKeepHours, 1 h: units the last
+ * holder built within 1 h of its newest stay), sparing anything written within the settle time, and the slot's
+ * debug/incremental once nothing wrote it for the settle time (the w5499 trim). Kept whole when a build runs in it or a
+ * program runs from it (cargoTargetBusy, runsFromDir), as the clean-up pass keeps it.
+ *
+ * Mode, the environment variable FF_FFU_TAKE_SWEEP (daemon.json "ffuTakeSweepMode" sets it for the daemon, its brokered takes
+ * and its agents; a take where it is unset, run by hand or by a test, sweeps nothing, realFfuSlotDeps): off, warn (the
+ * daemon's default: plan and log, delete nothing), on (delete). One line per take, in
+ * <root>/ffu-sandboxes/take-sweep.log and to the taker: the bytes it would take or took, the entries, and the plan and
+ * delete times. It runs as its own process with a time limit (TAKE_SWEEP_TIMEOUT_MS), so a slow disk delays a take by at
+ * most that and never fails it.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { planCargoSweep } from '../server/cargoGraphSweep.ts';
+import { cargoTargetBusy, cargoTargetRunners, newestTopWrite, runsFromDir, type ProcLite } from '../server/installLeftovers.ts';
+import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
+import { listProcs } from '../server/reaper.ts';
+import { sizeOf, within } from '../server/cleanup.ts';
+import { isMainModule } from './isMain.ts';
+
+export const TAKE_SWEEP_VAR = 'FF_FFU_TAKE_SWEEP';
+export type TakeSweepMode = 'off' | 'warn' | 'on';
+/** ffuSlotReleasedKeepHours' default (server/installLeftovers.ts): a released slot's sweep window. */
+export const TAKE_SWEEP_KEEP_HOURS = 1;
+/** lowCacheSettleMinutes' default: nothing written within this long goes. */
+export const TAKE_SWEEP_SETTLE_MS = 15 * 60_000;
+/** The whole sweep's limit, plan and delete; the take goes on without it past this. */
+export const TAKE_SWEEP_TIMEOUT_MS = 120_000;
+export const TAKE_SWEEP_LOG = 'take-sweep.log';
+const LOG_MAX_BYTES = 1024 * 1024;
+const GB = 1024 ** 3;
+
+export function takeSweepMode(env: NodeJS.ProcessEnv = process.env): TakeSweepMode {
+  const v = env[TAKE_SWEEP_VAR]?.trim().toLowerCase();
+  return v === 'off' || v === 'on' ? v : 'warn';
+}
+
+/** daemon.json `ffuTakeSweepMode`: on, warn or off; anything else (unset included) is warn. */
+export function takeSweepModeOf(cfg: { ffuTakeSweepMode?: unknown }): TakeSweepMode {
+  const v = cfg.ffuTakeSweepMode;
+  return v === 'on' || v === 'off' ? v : 'warn';
+}
+
+/** The daemon's start line, so a person sees the switch took. */
+export function takeSweepModeLine(cfg: { ffuTakeSweepMode?: unknown }): string {
+  const v = cfg.ffuTakeSweepMode;
+  const mode = takeSweepModeOf(cfg);
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuTakeSweepMode)' : ` (daemon.json ffuTakeSweepMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' stale units swept when a slot changes hands: ${mode}${said} (w8544)`;
+}
+
+export interface TakeSweepOptions {
+  /** The worker install folder (FF_WORKER_ROOT). */
+  root: string;
+  /** The slot id, slot<N>. */
+  slot: string;
+  mode: TakeSweepMode;
+  now?: number;
+  procs?: () => Promise<ProcLite[] | undefined>;
+  places?: () => Promise<ProcPlace[] | undefined>;
+  remove?: (p: string) => void;
+  clock?: () => number;
+}
+
+export interface TakeSweepResult {
+  /** The log line. */
+  line: string;
+  bytes: number;
+  entries: number;
+  deleted: boolean;
+}
+
+const gbs = (b: number) => `${(b / GB).toFixed(2)} GB`;
+
+/** Plan (and in mode on, delete) a slot's stale cargo units; returns the line it logged. */
+export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
+  const clock = o.clock ?? Date.now;
+  const now = o.now ?? clock();
+  const slotDir = path.join(o.root, 'ffu-sandboxes', o.slot);
+  const target = path.join(slotDir, 'target');
+  const stamp = new Date(now).toISOString();
+  const say = (text: string, bytes = 0, entries = 0, deleted = false): TakeSweepResult => {
+    const line = `${stamp} ffu-slot take sweep (w8544): ${o.slot} [${o.mode}] ${text}`;
+    appendLog(o.root, line);
+    return { line, bytes, entries, deleted };
+  };
+  if (!fs.existsSync(target)) return say('no target yet, nothing to sweep');
+  const readProcs = o.procs ?? (() => listProcs().catch(() => undefined));
+  const readPlaces = o.places ?? (() => procPlaces().catch(() => undefined));
+  const keptWhy = async () => {
+    const procs = await readProcs();
+    const runners = cargoTargetRunners(target, procs);
+    return (await cargoTargetBusy(target, path.join(slotDir, 'ffu'), procs, Infinity, now, runners)) ?? runsFromDir(target, slotDir, procs, await readPlaces());
+  };
+  const kept = await keptWhy();
+  if (kept) return say(`kept whole: ${kept}`);
+  const t0 = clock();
+  const plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now });
+  const incremental = path.join(target, 'debug', 'incremental');
+  let paths = plan.paths;
+  let bytes = plan.bytes;
+  let incText = '';
+  if (fs.existsSync(incremental) && (await newestTopWrite(incremental)) <= now - TAKE_SWEEP_SETTLE_MS) {
+    const inc = await sizeOf(incremental);
+    paths = [...paths.filter((p) => !within(p, incremental)), incremental];
+    bytes = bytes - plan.incrementalBytes + inc;
+    incText = `, debug/incremental ${gbs(inc)}`;
+  }
+  const planMs = clock() - t0;
+  const what = `${plan.units} stale unit(s) of ${plan.units + plan.live}, ${plan.objects} superseded object file(s)${incText}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
+  if (!paths.length) return say(`nothing stale (${what})`);
+  if (o.mode !== 'on') return say(`would take ${what}`, bytes, paths.length);
+  // Looked at again right before the delete: a program started from the slot meanwhile keeps it.
+  const late = await keptWhy();
+  if (late) return say(`planned ${what}, then kept whole: ${late}`, 0, 0);
+  const t1 = clock();
+  const remove = o.remove ?? ((p: string) => fs.rmSync(p, { recursive: true, force: true, maxRetries: 2 }));
+  let failed = 0;
+  for (const p of paths) {
+    try {
+      remove(p);
+    } catch {
+      failed++;
+    }
+  }
+  return say(`took ${what}; delete ${clock() - t1} ms${failed ? `, ${failed} entr${failed === 1 ? 'y' : 'ies'} could not be deleted` : ''}`, bytes, paths.length, true);
+}
+
+function appendLog(root: string, line: string): void {
+  try {
+    const file = path.join(root, 'ffu-sandboxes', TAKE_SWEEP_LOG);
+    const size = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    if (size > LOG_MAX_BYTES) {
+      const text = fs.readFileSync(file, 'utf8');
+      fs.writeFileSync(file, text.slice(text.indexOf('\n', text.length / 2) + 1));
+    }
+    fs.appendFileSync(file, `${line}\n`);
+  } catch {
+    // The log is a measurement, never a reason to fail a take.
+  }
+}
+
+if (isMainModule(import.meta.filename)) {
+  void (async () => {
+    const [root, slot] = process.argv.slice(2);
+    if (!root || !slot || !/^slot\d+$/.test(slot)) {
+      process.stderr.write('usage: ffuSlotTakeSweep.ts <worker root> <slot id>\n');
+      process.exit(2);
+    }
+    try {
+      const r = await takeSweep({ root, slot, mode: takeSweepMode() });
+      process.stderr.write(`${r.line}\n`);
+      process.exit(0);
+    } catch (e) {
+      process.stderr.write(`ffu-slot take sweep (w8544): ${slot}: failed: ${(e as Error).message}\n`);
+      process.exit(1);
+    }
+  })();
+}

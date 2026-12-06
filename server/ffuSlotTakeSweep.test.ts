@@ -1,0 +1,99 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf } from '../machine/ffuSlotTakeSweep.ts';
+import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
+
+/**
+ * w8544: the sweep `ffu-slot take` runs on a slot that changed hands (machine/ffuSlotTakeSweep.ts). The last holder's units
+ * under an older hash (another CARGO_HOME) go; what it built within the released 1 h window stays.
+ */
+
+const NOW = Date.now();
+const HOUR = 3_600_000;
+
+function slotWorld(t: { after: (fn: () => void) => void }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8544-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const slot = path.join(root, 'ffu-sandboxes', 'slot1');
+  const target = path.join(slot, 'target');
+  fs.mkdirSync(path.join(slot, 'ffu'), { recursive: true });
+  const serde: FakeUnit = { name: 'serde', hash: '1111111111111111', fp: 18_000_000_000_000_000_001n, ageH: 30, bytes: 4096 };
+  const serdeOld: FakeUnit = { name: 'serde', hash: '2222222222222222', fp: 17_000_000_000_000_000_003n, ageH: 30, bytes: 8192 };
+  const simNow: FakeUnit = { name: 'ffu_sim', hash: '3333333333333333', fp: 16_000_000_000_000_000_005n, deps: [serde], workspace: true, ageH: 0.5, bytes: 4096 };
+  const simOld: FakeUnit = { name: 'ffu_sim', hash: '4444444444444444', fp: 15_000_000_000_000_000_007n, deps: [serdeOld], workspace: true, ageH: 5, bytes: 8192 };
+  for (const u of [serde, serdeOld, simNow, simOld]) writeCargoUnit(target, u, NOW);
+  const has = (hash: string) => fs.readdirSync(path.join(target, 'debug', '.fingerprint')).some((n) => n.endsWith(`-${hash}`));
+  const log = () => fs.readFileSync(path.join(root, 'ffu-sandboxes', TAKE_SWEEP_LOG), 'utf8');
+  return { root, slot, target, has, log };
+}
+
+const idle = { procs: async () => [], places: async () => [] };
+
+test('w8544: warn lists the last holder\'s stale units and deletes nothing; on deletes them and keeps the recent graph', async (t) => {
+  const w = slotWorld(t);
+  const warn = await takeSweep({ root: w.root, slot: 'slot1', mode: 'warn', now: NOW, ...idle });
+  assert.ok(warn.bytes > 0 && warn.entries > 0, warn.line);
+  assert.equal(warn.deleted, false);
+  assert.match(warn.line, /slot1 \[warn\] would take \d+ stale unit\(s\) of \d+/);
+  assert.ok(w.has('2222222222222222') && w.has('4444444444444444'), 'warn deletes nothing');
+  assert.match(w.log(), /\[warn\] would take/);
+
+  const on = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle });
+  assert.equal(on.deleted, true, on.line);
+  assert.match(on.line, /\[on\] took \d+ stale unit\(s\) of \d+.*delete \d+ ms/);
+  assert.ok(!w.has('2222222222222222') && !w.has('4444444444444444'), 'the old graph goes');
+  assert.ok(w.has('1111111111111111') && w.has('3333333333333333'), 'the last build and what it uses stay');
+  assert.equal(w.log().trim().split('\n').length, 2, 'one line per take');
+
+  const again = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle });
+  assert.match(again.line, /nothing stale/);
+});
+
+test('w8544: a build or a program running from the slot keeps it whole; an idle incremental cache goes with the sweep', async (t) => {
+  const w = slotWorld(t);
+  const building = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, procs: async () => [{ pid: 7, ppid: 1, cmd: `rustc --out-dir ${w.target}/debug/deps` }], places: async () => [] });
+  assert.match(building.line, /kept whole: a running process uses it/);
+  const working = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, procs: async () => [{ pid: 8, ppid: 1, cmd: 'python3 tools/run_tests_parallel.py' }], places: async () => [{ pid: 8, cwd: path.join(w.slot, 'ffu') }] });
+  assert.match(working.line, /kept whole: a process works in it/);
+  const blind = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, procs: async () => undefined, places: async () => [] });
+  assert.match(blind.line, /kept whole: the process list could not be read/);
+  assert.ok(w.has('2222222222222222'), 'nothing was deleted');
+
+  const inc = path.join(w.target, 'debug', 'incremental', 'ffu_sim-abc');
+  fs.mkdirSync(inc, { recursive: true });
+  fs.writeFileSync(path.join(inc, 'query-cache.bin'), Buffer.alloc(1000));
+  const old = (NOW - 2 * HOUR) / 1000;
+  for (const p of [path.join(inc, 'query-cache.bin'), inc, path.dirname(inc)]) fs.utimesSync(p, old, old);
+  const on = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle });
+  assert.match(on.line, /debug\/incremental/);
+  assert.ok(!fs.existsSync(path.dirname(inc)), 'the idle incremental cache goes');
+});
+
+test('w8544: the mode and the start line; off does nothing; a slot with no target yet says so', async (t) => {
+  assert.equal(takeSweepMode({}), 'warn');
+  assert.equal(takeSweepMode({ FF_FFU_TAKE_SWEEP: 'ON' }), 'on');
+  assert.equal(takeSweepMode({ FF_FFU_TAKE_SWEEP: 'off' }), 'off');
+  assert.equal(takeSweepModeOf({}), 'warn');
+  assert.equal(takeSweepModeOf({ ffuTakeSweepMode: 'on' }), 'on');
+  assert.equal(takeSweepModeOf({ ffuTakeSweepMode: 'yes' }), 'warn');
+  assert.match(takeSweepModeLine({}), /: warn \(the default\) \(w8544\)/);
+  assert.match(takeSweepModeLine({ ffuTakeSweepMode: 'yes' }), /is not "on", "warn" or "off"/);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8544e-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'ffu-sandboxes', 'slot2'), { recursive: true });
+  assert.match((await takeSweep({ root, slot: 'slot2', mode: 'on', ...idle })).line, /no target yet/);
+});
+
+test('w8544: the script runs as its own process and says its line on stderr only', (t) => {
+  const w = slotWorld(t);
+  const script = path.join(import.meta.dirname, '..', 'machine', 'ffuSlotTakeSweep.ts');
+  const r = spawnSync(process.execPath, [script, w.root, 'slot1'], { env: { ...process.env, FF_FFU_TAKE_SWEEP: 'warn' }, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '', 'stdout is the take\'s environment: nothing of the sweep goes there');
+  assert.match(r.stderr, /ffu-slot take sweep \(w8544\): slot1 \[warn\]/);
+  assert.ok(w.has('2222222222222222'), 'warn deleted nothing');
+});

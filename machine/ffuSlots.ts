@@ -230,6 +230,9 @@ export interface FfuSlotDeps {
   lease?: boolean;
   /** w7548: whether a process runs (a lock or a place in its line whose process is gone is dropped at once); absent: pidRuns. */
   pidRuns?: (pid: number) => boolean;
+  /** w8544: sweep a slot's stale cargo units right after a take claims it from someone else (machine/ffuSlotTakeSweep.ts);
+   *  what it said goes to the taker. Absent (tests), no sweep. */
+  takeSweep?: (id: string) => string | undefined;
 }
 
 /** w7548: whether process `pid` runs here. EPERM (another user's) counts as running; only "no such process" says it is gone. */
@@ -1702,7 +1705,14 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       if (branch !== undefined && !/^[A-Za-z0-9._/-]+$/.test(branch)) throw new Error(`not a branch name: ${branch}`);
       const wait = opt('--wait');
       if (wait !== undefined && !(Number(wait) >= 0)) throw new Error(`not a number of minutes: ${wait}`);
+      const had = new Set(heldSlots(readSlotState(d.root), d.session).map((s) => s.id));
       const id = wait ? takeSlotWaiting(d, { branch, base: opt('--base') }, Number(wait)) : takeSlot(d, { branch, base: opt('--base') });
+      // w8544: a slot that changed hands loses the last holder's stale units before this holder builds (the claim keeps every
+      // other take off it meanwhile). Never fails the take.
+      if (!had.has(id) && d.takeSweep) {
+        const said = d.takeSweep(id);
+        if (said) d.say(`${said.trimEnd()}\n`);
+      }
       d.write(envLines(d.root, id, cargoHomeFor(d, id), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say), cacheLines(d, id, cargoHomeFor(d, id), true)));
       d.say(`ffu-slot: ${id}: ${fwd(slotCheckout(d.root, id))} (target ${fwd(slotTarget(d.root, id))})\n`);
       return 0;
@@ -1780,6 +1790,21 @@ export function slotGitEnv(args: string[], env: NodeJS.ProcessEnv = process.env)
   return { ...env, GIT_CONFIG_COUNT: String(n + 1), [`GIT_CONFIG_KEY_${n}`]: 'core.hooksPath', [`GIT_CONFIG_VALUE_${n}`]: import.meta.filename };
 }
 
+/**
+ * w8544: run machine/ffuSlotTakeSweep.ts on a slot just taken, as its own process with a time limit (a slow disk delays the
+ * take by at most TAKE_SWEEP_TIMEOUT_MS, then the take goes on); realFfuSlotDeps calls it only in mode warn or on. What it printed
+ * goes to the taker on stderr; stdout is the take's environment and is never written here.
+ */
+export function runTakeSweep(root: string, id: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const script = path.join(path.dirname(import.meta.filename), 'ffuSlotTakeSweep.ts');
+  if (!fs.existsSync(script)) return undefined;
+  const limit = 120_000; // TAKE_SWEEP_TIMEOUT_MS (not imported: that module imports server/installLeftovers.ts, which imports this one)
+  const r = spawnSync(process.execPath, [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script, root, id], { env, encoding: 'utf8', windowsHide: true, timeout: limit, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 });
+  if (r.error && (r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') return `ffu-slot take sweep (w8544): ${id}: stopped at its ${limit / 1000} s limit; the take goes on`;
+  const out = `${r.stderr ?? ''}`.trim();
+  return out || (r.status ? `ffu-slot take sweep (w8544): ${id}: ended ${r.status ?? r.signal}` : undefined);
+}
+
 export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDeps {
   const readFacts = () => {
     try {
@@ -1807,6 +1832,8 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     cache: { env: slotCacheEnv(env) },
     identity: rescueIdentity(env),
     readFacts,
+    // w8544: only where FF Factory set the mode (the daemon sets it for its agents and brokered takes): a hand-run take and the tests sweep nothing.
+    ...(env.FF_FFU_TAKE_SWEEP === 'warn' || env.FF_FFU_TAKE_SWEEP === 'on' ? { takeSweep: (id: string) => runTakeSweep(root, id, env) } : {}),
     now: () => Date.now(),
     git: (args, cwd, extra) => {
       const r = gitSpawnSync(args, { cwd, env: slotGitEnv(args, extra ? { ...process.env, ...extra } : process.env), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 20 * 60_000 });
