@@ -209,6 +209,8 @@ export interface LinkUpdateFlags {
   ffuFirstSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
   deadSlotCache?: 'off' | 'warn' | 'on';
+  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start; unset: carried. */
+  ffuTakeAdmission?: 'off' | 'warn' | 'on';
 }
 
 /**

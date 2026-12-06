@@ -1,0 +1,191 @@
+/**
+ * w8726 (part of w8623, lothsahn: "figure out a plan to not run out of space"): `ffu-slot take` admits a hand-over by the disk
+ * its build will need, not only by the 40 GB a NEW slot needs (FFU_NEW_SLOT_MIN_FREE_GB). A take of an existing slot whose
+ * cargo target is empty, or was removed by the clean-up, costs the same cold build as a new slot and had no check: on m3 on
+ * 2026-12-06 two or three cold builds started together and took the disk under its 10 GB critical line (17:18Z) before any
+ * clean-up pass could act.
+ *
+ * Before a take hands a slot over (machine/ffuSlots.ts takeLocked), it works out what the hand-over is likely to write
+ * (admissionNeedGB) and compares it with free disk, less what the other live holders' cold builds still have to write
+ * (pendingGB), less the machine's warning line. When it does not fit, under mode "on" the daemon's ffu first clean-up step
+ * (the released slots' targets, w6044/w8603) is asked first, and if it still does not fit the take answers as "no free slot"
+ * does (exit 4, with the GB numbers), so `ffu-slot take --wait` queues it. A warm slot on the worker's own branch is never
+ * refused, and a slot the worker already holds is never checked. Mode "warn" (the default) refuses nothing: it writes one
+ * line per hand-over in `ffu-sandboxes/take-sweep.log` ("would wait: needs N GB, M GB free"), and says the would-wait ones to
+ * the taker. daemon.json `ffuTakeAdmissionMode`, `ops_worker machine_update ffu_take_admission`; docs/ffu-sandboxes.md.
+ *
+ * Nothing here deletes anything, and nothing here imports machine/ffuSlots.ts (which imports this).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { writeFresh } from '../server/fsLink.ts';
+import { DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
+
+/**
+ * What a cold ffu build writes into a fresh target, in GB. MEASURED ON M3 on 2026-12-06 (lothsahn's orchestrator's figures on
+ * w8623: 11-14 GB into a fresh target; 28-32 GB into m3's three slot targets in 22-40 min): the top of that range. A GUESS on
+ * every other machine (Windows and Linux targets differ in debug info and binary sizes); the warn lines are there to check it.
+ */
+export const FFU_COLD_BUILD_GB = 14;
+/**
+ * What a target grows to over a long session, in GB: 20-24 measured on m3 the same day, a guess elsewhere. Not used to refuse
+ * (the clean-up's 16 GB cap and its stale-unit sweeps answer that growth); each line says it, so the switch can be judged.
+ */
+export const FFU_LONG_SESSION_GB = 24;
+/**
+ * A target under this many GB is cold ("far under a warm size"): its next build writes most of a cold build. A GUESS: a
+ * quarter of the measured cold build, well under the 6.8 GB a workspace test build left (docs/ffu-sandboxes.md), and above
+ * the 1 GB m3's slot1 held after the clean-up took its units (2026-12-06 21:09Z).
+ */
+export const FFU_WARM_TARGET_MIN_GB = 3.5;
+/**
+ * How long after its take a holder's cold build is counted as still writing. A GUESS from the same m3 measurement (three cold
+ * builds wrote their 28-32 GB in 22-40 min), rounded up to an hour; past it a target still small is a holder that does not
+ * build, and counts for nothing.
+ */
+export const FFU_COLD_PENDING_MS = 60 * 60_000;
+/** A measured size is used again this long (takers in line look every 30 s; a build moves a target by GBs in minutes). */
+export const ADMISSION_SIZE_FRESH_MS = 2 * 60_000;
+/** The longest one target's size walk runs, under the slots' lock; a walk cut off answers what it counted ("at least"). */
+export const ADMISSION_WALK_MS = 2_000;
+/** The daemon runs the first clean-up step for takes at most this often (it is a walk of every slot). */
+export const ADMISSION_CLEANUP_EVERY_MS = 5 * 60_000;
+/** In every refusal and warn line: the daemon's `ffu/slot` handler and the CLI know a disk refusal by it. */
+export const ADMISSION_TAG = 'w8726 admission';
+
+export type AdmissionMode = 'off' | 'warn' | 'on';
+export const ADMISSION_VAR = 'FF_FFU_TAKE_ADMISSION';
+/** A mode as written (daemon.json, the env var, the file): on or off without regard to case, anything else warn. */
+export const admissionModeText = (v: unknown): AdmissionMode => {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s === 'on' || s === 'off' ? s : 'warn';
+};
+/** daemon.json `ffuTakeAdmissionMode`: on, warn or off; anything else (unset included) is warn. */
+export const admissionModeOf = (cfg: { ffuTakeAdmissionMode?: unknown }): AdmissionMode => admissionModeText(cfg.ffuTakeAdmissionMode);
+/**
+ * The file the daemon writes at start with the mode daemon.json gives. An agent's environment is fixed when its host starts
+ * and hosts outlive a daemon restart, so every take reads this first (as ffu-take-sweep.json, w8544): a flip back to warn or
+ * off reaches a running agent.
+ */
+export const admissionFile = (root: string) => path.join(root, 'ffu-take-admission.json');
+export function writeAdmissionFile(root: string, mode: AdmissionMode): void {
+  writeFresh(admissionFile(root), `${JSON.stringify({ mode })}\n`, true);
+}
+export function liveAdmissionMode(root: string, env: NodeJS.ProcessEnv = process.env): AdmissionMode {
+  try {
+    return admissionModeText((JSON.parse(fs.readFileSync(admissionFile(root), 'utf8')) as { mode?: unknown }).mode);
+  } catch {
+    return admissionModeText(env[ADMISSION_VAR]);
+  }
+}
+/** The daemon's start line, so a person sees the switch took. */
+export function admissionModeLine(cfg: { ffuTakeAdmissionMode?: unknown }): string {
+  const v = cfg.ffuTakeAdmissionMode;
+  const mode = admissionModeOf(cfg);
+  const said = v === undefined ? ' (the default)' : typeof v === 'string' && v.trim().toLowerCase() === mode ? ' (daemon.json ffuTakeAdmissionMode)' : ` (daemon.json ffuTakeAdmissionMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  const what = mode === 'on' ? 'a take waits when the disk cannot hold its cold build' : mode === 'warn' ? 'a take that would wait is only logged' : 'not checked';
+  return `ffu slots' takes admitted by the disk their cold build needs: ${mode}${said}: ${what} (w8726)`;
+}
+
+/** A target's size as a walk found it: `whole` false when the walk was cut off (its time, or `stopGB` reached), so `gb` is "at least". */
+export interface TargetSize {
+  gb: number;
+  whole: boolean;
+}
+
+/**
+ * The size of a cargo target, by a walk that stops at `budgetMs` or once it has counted `stopGB` (past a cold build's size
+ * there is nothing more to learn). Links and junctions are never followed. A folder that is not there is 0 GB, whole.
+ * Never throws: what cannot be read counts for nothing.
+ */
+export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: number; now?: () => number } = {}): TargetSize {
+  const now = o.now ?? Date.now;
+  const until = now() + (o.budgetMs ?? ADMISSION_WALK_MS);
+  const stop = (o.stopGB ?? FFU_COLD_BUILD_GB) * 1024 ** 3;
+  let bytes = 0;
+  let n = 0;
+  const todo = [dir];
+  while (todo.length) {
+    const d = todo.pop()!;
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of ents) {
+      if (e.isSymbolicLink()) continue;
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) todo.push(p);
+      else if (e.isFile()) {
+        try {
+          bytes += fs.statSync(p).size;
+        } catch {
+          // gone since the listing
+        }
+        if (bytes >= stop || (++n % 256 === 0 && now() > until)) return { gb: bytes / 1024 ** 3, whole: false };
+      }
+    }
+    if (now() > until && todo.length) return { gb: bytes / 1024 ** 3, whole: false };
+  }
+  return { gb: bytes / 1024 ** 3, whole: true };
+}
+
+/**
+ * What handing a slot over is likely to write, in GB: nothing for a warm target on the taker's own branch (never refused),
+ * else what a cold build's target still lacks (a warm target of another branch rebuilds what differs, at most that).
+ */
+export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean }): number {
+  if (o.ownBranch && o.targetGB >= FFU_WARM_TARGET_MIN_GB) return 0;
+  return Math.max(0, FFU_COLD_BUILD_GB - o.targetGB);
+}
+
+/** What another holder's cold build still has to write: only within FFU_COLD_PENDING_MS of its take, and only while it runs. */
+export function pendingGB(o: { targetGB: number; takenMsAgo: number; live: boolean }): number {
+  if (!o.live || !(o.takenMsAgo >= 0) || o.takenMsAgo > FFU_COLD_PENDING_MS) return 0;
+  return Math.max(0, FFU_COLD_BUILD_GB - o.targetGB);
+}
+
+export interface AdmissionInput {
+  slot: string;
+  /** The slot is new: no target yet. */
+  fresh?: boolean;
+  target: TargetSize;
+  ownBranch: boolean;
+  freeGB: number;
+  /** Each other holder's cold build still writing: the slot and what it has left. */
+  others: { slot: string; gb: number }[];
+  /** The machine's warning line (cleanup-facts.json warnFreeGB, the pool's diskWarnGB); absent: DISK_WARN_GB_DEFAULT. */
+  warnGB?: number;
+}
+
+export interface AdmissionVerdict {
+  fits: boolean;
+  needGB: number;
+  /** Free disk less the others' pending builds and the warning line: what a hand-over may use. */
+  roomGB: number;
+  pendingGB: number;
+  warnGB: number;
+  /** The numbers, for the log, the taker and the refusal. */
+  text: string;
+}
+
+const n0 = (v: number) => v.toFixed(0);
+
+export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
+  const needGB = i.fresh ? FFU_COLD_BUILD_GB : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch });
+  const pending = i.others.reduce((a, o) => a + o.gb, 0);
+  const warnGB = i.warnGB !== undefined && i.warnGB >= 0 ? i.warnGB : DISK_WARN_GB_DEFAULT;
+  const roomGB = i.freeGB - pending - warnGB;
+  const fits = needGB <= 0 || needGB <= roomGB;
+  const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
+  const others = i.others.length ? `${n0(pending)} GB the other holders' cold builds still have to write (${i.others.map((o) => `${o.slot} ${n0(o.gb)}`).join(', ')})` : 'no other cold build writing';
+  const text = `needs ${n0(needGB)} GB, ${n0(i.freeGB)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n0(warnGB)} GB; ${n0(roomGB)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3, a guess elsewhere)`;
+  return { fits, needGB, roomGB, pendingGB: pending, warnGB, text };
+}
+
+/** The line take-sweep.log gets for every hand-over judged (and the taker, when it would wait). */
+export function admissionLine(mode: AdmissionMode, session: string, v: AdmissionVerdict, asked?: boolean): string {
+  const verdict = v.needGB <= 0 ? 'warm, nothing to check' : v.fits ? 'fits' : mode === 'on' ? `waits${asked ? ' (after the first clean-up step)' : ''}` : 'would wait';
+  return `ffu-slot ${ADMISSION_TAG} (${mode}): ${verdict}: ${v.text}${session ? ` for ${session}` : ''}`;
+}

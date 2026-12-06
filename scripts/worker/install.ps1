@@ -134,6 +134,11 @@
   With -Update (w8623): set daemon.json's deadSlotCacheMode (w8594, a dead slot cache), as ops_worker machine_update dead_slot_cache does, every OS. warn (the
   daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
   out: the install keeps what it has.
+
+.PARAMETER FfuTakeAdmission
+  With -Update (w8726): set daemon.json's ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS), as ops_worker
+  machine_update ffu_take_admission does. off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait
+  (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -271,6 +276,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuTakeAdmission,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
@@ -573,6 +579,7 @@ if ($Update) {
     if ($FfuTakeSweep) { $argv += @('--ffu-take-sweep', $FfuTakeSweep) }
     if ($FfuFirstSweep) { $argv += @('--ffu-first-sweep', $FfuFirstSweep) }
     if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }
+    if ($FfuTakeAdmission) { $argv += @('--ffu-take-admission', $FfuTakeAdmission) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }

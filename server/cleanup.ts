@@ -1664,7 +1664,7 @@ export interface CleanupRunnerDeps {
    * rule, and it runs on for an hour or more (BEAST, 2026-11-26: hourly passes of 59 to 72 min back to back, so a low tick
    * and six asked passes were all dropped, while free space can swing 40 GB in minutes). `trigger` says which. Absent: none.
    */
-  firstAlone?(trigger: CleanupSummary['trigger'], duringLow?: boolean): Promise<unknown>;
+  firstAlone?(trigger: CleanupSummary['trigger'], duringLow?: boolean, why?: string): Promise<unknown>;
 }
 
 /**
@@ -1939,12 +1939,16 @@ export class CleanupRunner {
 
   private async alone(trigger: CleanupSummary['trigger']) {
     if (!this.mayRunAlone()) return;
-    const duringLow = this.runningLow;
+    await this.startAlone(trigger, this.runningLow);
+  }
+
+  private async startAlone(trigger: CleanupSummary['trigger'], duringLow: boolean, why?: string): Promise<unknown> {
     this.aloneRunning = true;
     this.aloneAt = this.now();
+    let answer: unknown;
     const done = (async () => {
       try {
-        await this.d.firstAlone!(trigger, duringLow);
+        answer = await this.d.firstAlone!(trigger, duringLow, why);
       } catch {
         // its own log line says it; the pass in flight goes on
       } finally {
@@ -1954,6 +1958,20 @@ export class CleanupRunner {
     })();
     this.aloneDone = done;
     await done;
+    return answer;
+  }
+
+  /**
+   * w8726: the first step alone (the released ffu slots' targets, at low) because an `ffu-slot take` found the disk cannot
+   * hold its cold build (machine/ffuSlotAdmission.ts). Unlike a tick's, it runs with no pass in flight too, and whatever the
+   * free space: the take's own sum said the disk is short. Not while one is in flight already, nor beside a pass that has not
+   * decided whether it is low or is still in its own first step (that step takes the same targets). Answers whether it ran,
+   * and what `firstAlone` answered. The caller limits how often it asks.
+   */
+  async firstForTake(why: string): Promise<{ ran: boolean; answer?: unknown }> {
+    if (!this.d.firstAlone || this.aloneRunning) return { ran: false };
+    if (this.running && !this.mayRunAlone()) return { ran: false };
+    return { ran: true, answer: await this.startAlone('asked', this.running && this.runningLow, why) };
   }
 }
 
