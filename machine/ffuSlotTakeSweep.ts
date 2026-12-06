@@ -198,9 +198,9 @@ const BLIND = 'the process list could not be read';
 
 /**
  * macOS's process list without ps (w8651): inside the worker fence `ps` is refused ("operation not permitted", w8585 on
- * m3, 2026-12-06), so every agent's take kept its slot whole. `pgrep -lf .` (each process's pid and command line, through
+ * m3, 2026-12-06), so every agent's take kept its slot whole. `pgrep -alf .` (each process's pid and command line, through
  * sysctl like ps) and `lsof -R -d cwd` (each of this user's processes with its parent pid) still answer there: 412
- * processes in 0.23 s on m3. A process lsof gives no parent for (another user's) gets ppid 0: it is in no worker's tree.
+ * processes in 0.23 s on m3. A process lsof gives no parent for (another user's, or a setuid one such as login) gets ppid 0: it is in no worker's tree.
  * pgrep runs with -a: without it pgrep leaves out itself and all its ancestors (the take, the agent's shell, its host).
  * Either tool failing (killed at the timeout, over maxBuffer, or any exit but lsof's 1, which it gives when some process
  * could not be read), or an empty answer, is undefined (kept whole). A command line with a newline in it loses what follows
@@ -220,7 +220,7 @@ async function macProcsWithoutPs(): Promise<ProcLite[] | undefined> {
   return list.length ? list : undefined;
 }
 
-/** `pgrep -lf` lines (`<pid> <command line>`) joined with `lsof -FpR` records (`p<pid>` then `R<ppid>`). Exported for tests. */
+/** `pgrep -alf` lines (`<pid> <command line>`) joined with `lsof -FpR` records (`p<pid>` then `R<ppid>`). Exported for tests. */
 export function pgrepLsofProcs(pgrep: string, lsof: string): ProcLite[] {
   const parent = new Map<number, number>();
   let pid = 0;
